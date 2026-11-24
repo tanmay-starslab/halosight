@@ -1,4 +1,4 @@
-# Cosmic Gas Studio — User Guide & Technical Documentation (v0.5.0)
+# Cosmic Gas Studio — User Guide & Technical Documentation (v0.6.0)
 
 **Cosmic Gas Studio** is a multi-scale astrophysical gas visualization and synthetic spectroscopy workstation spanning 10 orders of magnitude in physical scale — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
 
@@ -6,7 +6,7 @@
 
 ## 1. 5-Tab Unified Workspace & 100% Web Parity
 
-Cosmic Gas Studio v0.5.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the upgraded native Rust HDF5 3D workbench (multi-level `L0/L1/L2` WebGL2 raymarching, all 5 `tf.js` 2D transfer functions, all `colormaps.js` colormaps, 5 Dust Radiative Transfer Laws, Lupton `asinh` stars, and `Hands-Free` head & hand tracking):
+Cosmic Gas Studio v0.6.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the native Rust HDF5 3D workbench powered by the exact `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` + `hands.js` + `temet.js` + `cloudy_emissivity.js` engine (`/portals/local3d/index.html` backed by Rust `/api/local-viz/` `tng50-viz/2` manifest + gzipped `L0/L1/L2` gas and `S0/S1/S2` star cubes):
 
 | Tab | Objects | Engine & Features |
 | --- | --- | --- |

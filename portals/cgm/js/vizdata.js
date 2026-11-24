@@ -188,8 +188,10 @@ export function validateManifestV2(m) {
     ["Lhat", x => isVec(x, 3)], ["xhat", x => isVec(x, 3)], ["yhat", x => isVec(x, 3)]]);
   need(m.frame, "frame", [["name", isStr], ["rows", x => Array.isArray(x) && x.length === 3 && x.every(r => isVec(r, 3))]]);
   need(m.encoding, "encoding", [["type", x => x === "log10-u8"], ["empty", x => x === 0], ["q_min", x => x === 1], ["q_max", x => x === 255]]);
-  need(m.formats, "formats", [["webp", isObj], ["gz", isObj]]);
-  need(m.formats.webp, "formats.webp", [["parts", x => x === 4], ["slices_per_part", x => x === 64], ["cols", x => x === 16], ["rows", x => x === 4]]);
+  need(m.formats, "formats", [["gz", isObj]]);
+  if (m.formats.webp !== undefined) {
+    need(m.formats.webp, "formats.webp", [["parts", x => x === 4], ["slices_per_part", x => x === 64], ["cols", x => x === 16], ["rows", x => x === 4]]);
+  }
   const levelKeys = Object.keys(m.levels);
   for (const L of levelKeys) {
     if (!/^[LS][0-4]$/.test(L)) bad(`levels.${L}`, "unknown level");
@@ -198,17 +200,30 @@ export function validateManifestV2(m) {
     const v = m.levels[L]; if (Math.abs(v.voxel_kpc - 2 * v.half_kpc / v.n) > 1e-9 * v.half_kpc) bad(`levels.${L}.voxel_kpc`, "≠ 2*half_kpc/n");
   }
   const cube = (c, where, kind, L, vmin, vmax) => {
-    need(c, where, [["vmin", isNum], ["vmax", isNum], ["raw_bytes", isInt], ["raw_sha256", x => isHex(x, 64)], ["webp", isObj], ["gz", isObj], ["stats", isObj], ["deposit", isObj]]);
+    need(c, where, [["vmin", isNum], ["vmax", isNum], ["raw_bytes", isInt], ["gz", isObj]]);
     if (!(c.vmax > c.vmin)) bad(where, "vmax ≤ vmin");
     if (vmin !== undefined && (c.vmin !== vmin || c.vmax !== vmax)) bad(where, "cube vmin/vmax differ from the field's");
     const n = m.levels[L]?.n; if (!n) bad(where, `level ${L} not in levels`);
     if (c.raw_bytes !== (kind === "stars" ? 4 : 1) * n * n * n) bad(`${where}.raw_bytes`, `expected ${(kind === "stars" ? "4*" : "") + n}³`);
-    need(c.webp, `${where}.webp`, [["paths", x => Array.isArray(x) && x.length === 4 && x.every(isStr)], ["bytes", x => Array.isArray(x) && x.length === 4 && x.every(isInt)],
-      ["sha256", x => Array.isArray(x) && x.length === 4 && x.every(s => isHex(s, 64))]]);
-    need(c.gz, `${where}.gz`, [["path", isStr], ["bytes", isInt], ["sha256", x => isHex(x, 64)]]);
-    const id12 = c.raw_sha256.slice(0, 12), stem = where.startsWith("gas") ? `gas/${L}/${where.split(".")[2]}` : `stars/${L}/gri`;
-    c.webp.paths.forEach((p, i) => { if (p !== `${stem}.${id12}.p${i}.webp`) bad(`${where}.webp.paths[${i}]`, `expected ${stem}.${id12}.p${i}.webp`); });
-    if (c.gz.path !== `${stem}.${id12}.${kind === "stars" ? "rgba" : "u8"}.gz`) bad(`${where}.gz.path`, "does not follow the §2.6 naming");
+    const hasHash = isHex(c.raw_sha256, 64);
+    const stem = where.startsWith("gas") ? `gas/${L}/${where.split(".")[2]}` : `stars/${L}/gri`;
+    const ext = kind === "stars" ? "rgba" : "u8";
+    if (c.webp !== undefined && c.webp !== null) {
+      if (!hasHash) bad(`${where}.raw_sha256`, "missing or wrong type");
+      need(c.webp, `${where}.webp`, [["paths", x => Array.isArray(x) && x.length === 4 && x.every(isStr)], ["bytes", x => Array.isArray(x) && x.length === 4 && x.every(isInt)],
+        ["sha256", x => Array.isArray(x) && x.length === 4 && x.every(s => isHex(s, 64))]]);
+      const id12 = c.raw_sha256.slice(0, 12);
+      c.webp.paths.forEach((p, i) => { if (p !== `${stem}.${id12}.p${i}.webp`) bad(`${where}.webp.paths[${i}]`, `expected ${stem}.${id12}.p${i}.webp`); });
+    }
+    need(c.gz, `${where}.gz`, [["path", isStr]]);
+    const gzBase = c.gz.path.split("?")[0];
+    if (hasHash) {
+      need(c.gz, `${where}.gz`, [["bytes", isInt], ["sha256", x => isHex(x, 64)]]);
+      const id12 = c.raw_sha256.slice(0, 12);
+      if (gzBase !== `${stem}.${id12}.${ext}.gz` && gzBase !== `${stem}.${ext}.gz`) bad(`${where}.gz.path`, "does not follow the §2.6 naming");
+    } else if (gzBase !== `${stem}.${ext}.gz`) {
+      bad(`${where}.gz.path`, `expected ${stem}.${ext}.gz`);
+    }
   };
   need(m.gas, "gas", [["levels", x => Array.isArray(x) && x.every(L => /^[LS][0-4]$/.test(L) && L[0] === "L")], ["fields", isObj]]);
   for (const [k, f] of Object.entries(m.gas.fields)) {
@@ -253,7 +268,10 @@ export function cubeRef(manifest, kind, key, level) {
   if (!c) throw new Error(`no ${kind === "stars" ? "star" : key} cube at ${level}`);
   return c;
 }
-export function cubeUrls(cube, base) { return {webp: cube.webp.paths.map(p => base + p), gz: base + cube.gz.path}; }
+export function cubeUrls(cube, base) {
+  const webp = Array.isArray(cube?.webp?.paths) ? cube.webp.paths.map(p => base + p) : [];
+  return {webp, gz: base + cube.gz.path};
+}
 
 /* §2.4 inverse. parts: 4 RGBA image-data arrays (16n × 4n px each). Gas -> n³ bytes (R channel); stars -> 4n³ RGBA,
    A = 255 if any of R, G, B > 0. Slice k lives in part k >> 6, tile (column s % 16, row s >> 4) with s = k & 63. */

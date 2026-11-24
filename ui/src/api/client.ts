@@ -679,6 +679,14 @@ export async function castSightlineRay(params: {
           run_voigt_fit: false,
         },
         include_samples: false,
+        ...(!object.hdf5Path && !object.id.startsWith('native-')
+          ? {
+              object_id: object.id,
+              scale: object.scale,
+              suite: object.suite,
+              box_size: object.boxSize,
+            }
+          : {}),
       }),
       signal,
     });

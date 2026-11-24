@@ -1021,7 +1021,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (kind === "cloudy") { const c = fld("nH")?.cubes?.[L]; return c?.raw_bytes ?? BYTES.gas; }
     const c = kind === "stars" ? manifest.stars?.cubes?.[L] : fld(kk)?.cubes?.[L]; return c?.raw_bytes ?? BYTES[kind]; }
   /* vel3d: the download size of a key (the three component cubes for "vel||L") */
-  const dlBytes = key => { const [kind, kk, L] = key.split("|"), sum = c => c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? 0;
+  const dlBytes = key => { const [kind, kk, L] = key.split("|"), sum = c => c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0;
     if (kind === "vel") return VEL_COMP_KEYS.reduce((a, c) => a + sum(fld(c)?.cubes?.[L]), 0);
     if (kind === "cloudy") { const deps = ["nH", "T", ...(manifest?.gas?.fields?.Z?.cubes?.[L] ? ["Z"] : [])];
       return deps.reduce((a, d) => a + sum(manifest?.gas?.fields?.[d]?.cubes?.[L]), 0); }
@@ -1076,7 +1076,7 @@ vec3 starAt(vec3 p, int l) {`)
       if (kind === "vel") return velTex(key, L, prio);
       if (kind === "cloudy") return cloudyTex(key, k, L, prio);
       if (kind === "gas" && isTemetKey(k)) return temetTex(key, k, L, prio);
-      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c.webp.bytes.reduce((a, b) => a + b, 0)}; PROG.set(key, pr);
+      const c = kind === "stars" ? manifest.stars.cubes[L] : fld(k).cubes[L], pr = {got: 0, total: c?.webp?.bytes?.reduce((a, b) => a + b, 0) ?? c?.gz?.bytes ?? c?.raw_bytes ?? 0}; PROG.set(key, pr);
       const r = await loader.load(kind, k || null, L, {prio, onBytes: b => { pr.got += b; progressSoon(); }}).finally(() => { PROG.delete(key); progressSoon(); });
       const sk = kind === "stars" ? "stars" : k, np = smoothPasses(sk) ? smoothPasses(sk)[+L[1]] || 0 : 0;
       if (np) { const rg = kind === "stars" ? c : fld(k), q0 = r.data;

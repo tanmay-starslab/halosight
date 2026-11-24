@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local HDF5 3D Renderer — Cosmic Gas Studio</title>
+<link rel="stylesheet" href="/portals/cgm/css/tokens.css">
+<link rel="stylesheet" href="/portals/cgm/css/page.css">
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: var(--bg, #05070b);
+    color: var(--ink, #eef0f7);
+    font-family: var(--sans, system-ui, -apple-system, sans-serif);
+  }
+  #local3d-shell {
+    display: flex;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    background: #05070b;
+  }
+  #v3d-stage {
+    position: relative;
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 0;
+    width: auto !important;
+    height: 100% !important;
+    aspect-ratio: auto !important;
+    border-radius: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    background: #05070b;
+  }
+  #v3d-root {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+  #v3d-controls {
+    flex: 0 0 296px;
+    width: 296px;
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 10px;
+    box-sizing: border-box;
+    border-left: 1px solid var(--gline, rgba(160, 175, 220, 0.14));
+    background: var(--bg, #0a0d14);
+  }
+  #v3d-controls .v3c-body,
+  #v3d-controls .v3c-col {
+    display: flex !important;
+    flex-direction: column;
+    gap: 10px;
+  }
+  #v3d-controls .v3c-tabbar,
+  #v3d-controls .v3c-head {
+    display: none !important;
+  }
+  .local-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+  .local-picker-row {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr) 40px;
+    align-items: center;
+    gap: 6px;
+  }
+  .local-picker-row label {
+    font: 500 10.5px var(--mono, ui-monospace, monospace);
+    color: var(--muted, #98a0b8);
+  }
+  .local-picker-row output {
+    font: 500 10.5px var(--mono, ui-monospace, monospace);
+    text-align: right;
+    color: var(--ink, #eef0f7);
+  }
+  .local-picker-note {
+    font: 500 10px var(--mono, ui-monospace, monospace);
+    color: var(--faint, #7a83a0);
+    margin-top: 2px;
+  }
+  @media (max-width: 720px) {
+    #local3d-shell { flex-direction: column; }
+    #v3d-controls {
+      flex: 0 0 230px;
+      width: 100%;
+      border-left: 0;
+      border-top: 1px solid var(--gline, rgba(160, 175, 220, 0.14));
+    }
+  }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
+</head>
+<body>
+<div id="local3d-shell">
+  <div id="v3d-stage"><div id="v3d-root"></div></div>
+  <aside id="v3d-controls" aria-label="3D controls"></aside>
+</div>
+
+<script type="module">
+import { mount } from "/portals/cgm/js/viewer3d.js";
+import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+
+const qs = new URLSearchParams(location.search);
+const themeParam = qs.get("theme");
+if (themeParam === "light" || themeParam === "dark") {
+  document.documentElement.dataset.theme = themeParam;
+}
+
+const manifestParams = new URLSearchParams();
+for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
+  const v = qs.get(k);
+  if (v) manifestParams.set(k, v);
+}
+const manifestUrl = "/api/local-viz/manifest_v2.json" + (manifestParams.toString() ? `?${manifestParams.toString()}` : "");
+
+// Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
+function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
+  const phi = (azimuthDeg * Math.PI) / 180;
+  const theta = (inclinationDeg * Math.PI) / 180;
+  const dx = Math.sin(theta) * Math.cos(phi);
+  const dy = Math.cos(theta);
+  const dz = Math.sin(theta) * Math.sin(phi);
+
+  const rx = Math.abs(dy) > 0.9 ? 1 : 0;
+  const ry = Math.abs(dy) > 0.9 ? 0 : 1;
+  const rz = 0;
+  let px = dy * rz - dz * ry;
+  let py = dz * rx - dx * rz;
+  let pz = dx * ry - dy * rx;
+  const plen = Math.hypot(px, py, pz) || 1;
+  px /= plen; py /= plen; pz /= plen;
+
+  const bKpc = Math.max(0, Math.min(1.5, impactB)) * halfKpc * 0.85;
+  const halfLen = halfKpc * 1.1;
+  return {
+    p0: [px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen],
+    p1: [px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen],
+    b_kpc: bKpc,
+  };
+}
+
+class LocalStudioApp extends EventTarget {
+  constructor() {
+    super();
+    this.halfKpc = 200;
+    this.selectedId = "custom-ray";
+    this.customRay = {
+      impactB: Number(qs.get("impactB") ?? 0.28),
+      azimuthDeg: Number(qs.get("azimuthDeg") ?? 38),
+      inclinationDeg: Number(qs.get("inclinationDeg") ?? 64),
+    };
+    this.config = {
+      viz: {
+        base: "/api/local-viz/",
+        manifest_url: manifestUrl,
+        cache: false,
+      },
+      galaxy: {
+        sim: "Local HDF5 (Rust)",
+        redshift: 0.0,
+        subhalo_id: "local-hdf5",
+        R200c_kpc: 200,
+        Lhat: [0, 0, 1],
+        xhat: [1, 0, 0],
+        yhat: [0, 1, 0],
+      },
+      frame: {
+        Lhat: [0, 0, 1],
+        xhat: [1, 0, 0],
+        yhat: [0, 1, 0],
+        R200c_kpc: 200,
+      },
+      ions: ION_FALLBACK.map((x, idx) => ({ ...x, order: idx })),
+    };
+    this._catalogRays = [
+      { id: "ray-inner-1", impactB: 0.10, azimuthDeg: 15, inclinationDeg: 52, source: "library" },
+      { id: "ray-inner-2", impactB: 0.18, azimuthDeg: 110, inclinationDeg: 70, source: "library" },
+      { id: "ray-mid-1",   impactB: 0.32, azimuthDeg: 215, inclinationDeg: 45, source: "library" },
+      { id: "ray-mid-2",   impactB: 0.45, azimuthDeg: 300, inclinationDeg: 78, source: "library" },
+      { id: "ray-outer-1", impactB: 0.62, azimuthDeg: 65, inclinationDeg: 35, source: "library" },
+      { id: "ray-outer-2", impactB: 0.78, azimuthDeg: 160, inclinationDeg: 82, source: "library" },
+    ];
+  }
+
+  setHalfKpc(h) {
+    if (Number.isFinite(h) && h > 0) this.halfKpc = h;
+  }
+
+  getState() {
+    return { id: this.selectedId };
+  }
+
+  entries() {
+    const out = this._catalogRays.map((r) => ({
+      ...r,
+      ...rayEndpoints(this.halfKpc, r.impactB, r.azimuthDeg, r.inclinationDeg),
+    }));
+    out.push({
+      id: "custom-ray",
+      impactB: this.customRay.impactB,
+      azimuthDeg: this.customRay.azimuthDeg,
+      inclinationDeg: this.customRay.inclinationDeg,
+      source: "custom",
+      ...rayEndpoints(this.halfKpc, this.customRay.impactB, this.customRay.azimuthDeg, this.customRay.inclinationDeg),
+    });
+    return out;
+  }
+
+  entry(id) {
+    return this.entries().find((e) => e.id === id) || null;
+  }
+
+  select(id, opts = {}) {
+    const e = this.entry(id);
+    if (!e) return;
+    this.selectedId = e.id;
+    this.customRay = {
+      impactB: e.impactB,
+      azimuthDeg: e.azimuthDeg,
+      inclinationDeg: e.inclinationDeg,
+    };
+    this.dispatchEvent(new CustomEvent("select", { detail: { id: e.id } }));
+    syncPickerInputs(this.customRay);
+    if (opts.source !== "parent" && window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: "cgs-ray-selected",
+        rayId: e.id,
+        impactB: e.impactB,
+        azimuthDeg: e.azimuthDeg,
+        inclinationDeg: e.inclinationDeg,
+      }, "*");
+    }
+  }
+}
+
+const app = new LocalStudioApp();
+let viewer = null;
+
+function syncPickerInputs(r) {
+  const bEl = document.getElementById("lp-b");
+  const azEl = document.getElementById("lp-az");
+  const incEl = document.getElementById("lp-inc");
+  if (bEl) { bEl.value = String(r.impactB); document.getElementById("lp-b-o").textContent = r.impactB.toFixed(2); }
+  if (azEl) { azEl.value = String(r.azimuthDeg); document.getElementById("lp-az-o").textContent = `${Math.round(r.azimuthDeg)}°`; }
+  if (incEl) { incEl.value = String(r.inclinationDeg); document.getElementById("lp-inc-o").textContent = `${Math.round(r.inclinationDeg)}°`; }
+}
+
+function attachLocalPicker() {
+  const host = document.getElementById("picker-root");
+  if (!host) return;
+  host.innerHTML = `
+    <div class="local-picker">
+      <div class="local-picker-row">
+        <label for="lp-b">impact b</label>
+        <input id="lp-b" type="range" min="0.02" max="0.95" step="0.01" value="${app.customRay.impactB}">
+        <output id="lp-b-o">${app.customRay.impactB.toFixed(2)}</output>
+      </div>
+      <div class="local-picker-row">
+        <label for="lp-az">azimuth</label>
+        <input id="lp-az" type="range" min="0" max="360" step="1" value="${app.customRay.azimuthDeg}">
+        <output id="lp-az-o">${Math.round(app.customRay.azimuthDeg)}°</output>
+      </div>
+      <div class="local-picker-row">
+        <label for="lp-inc">inclin.</label>
+        <input id="lp-inc" type="range" min="5" max="175" step="1" value="${app.customRay.inclinationDeg}">
+        <output id="lp-inc-o">${Math.round(app.customRay.inclinationDeg)}°</output>
+      </div>
+      <div class="local-picker-note">Click any 3D sightline or drag sliders to update Rust Voigt spectra</div>
+    </div>
+  `;
+  const onInput = () => {
+    app.customRay = {
+      impactB: Number(document.getElementById("lp-b").value),
+      azimuthDeg: Number(document.getElementById("lp-az").value),
+      inclinationDeg: Number(document.getElementById("lp-inc").value),
+    };
+    app.selectedId = "custom-ray";
+    syncPickerInputs(app.customRay);
+    viewer?.refreshLines?.();
+    viewer?.select?.("custom-ray");
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({
+        type: "cgs-ray-selected",
+        rayId: "custom-ray",
+        ...app.customRay,
+      }, "*");
+    }
+  };
+  for (const id of ["lp-b", "lp-az", "lp-inc"]) {
+    document.getElementById(id)?.addEventListener("input", onInput);
+  }
+}
+
+const root = document.getElementById("v3d-root");
+const controls = document.getElementById("v3d-controls");
+
+mount(root, app, {
+  controls,
+  viz: app.config.viz,
+  species: qs.get("species") || "nH",
+}).then((v) => {
+  viewer = v;
+  const h0 = v.manifest?.levels?.L0?.half_kpc;
+  if (h0) {
+    app.setHalfKpc(h0);
+    v.refreshLines?.();
+    v.select?.(app.selectedId);
+  }
+  window.__local3dViewer = v;
+  v.setStars?.({ on: true });
+  attachLocalPicker();
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({
+      type: "cgs-local3d-ready",
+      snapshot: v.manifest?.galaxy?.subhalo_id ?? "local-hdf5",
+      halfKpc: h0 ?? 200,
+    }, "*");
+  }
+}).catch((err) => {
+  console.error("[local3d] mount failed:", err);
+});
+
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+    document.documentElement.dataset.theme = msg.theme;
+  } else if (msg.type === "cgs-recenter") {
+    viewer?.setPreset?.("reset");
+  } else if (msg.type === "cgs-toggle-handsfree") {
+    document.getElementById("v3-head")?.click();
+  } else if (msg.type === "cgs-export-png") {
+    const canvas = viewer?.canvas;
+    if (canvas) {
+      try {
+        viewer.drawNow?.();
+        const a = document.createElement("a");
+        a.href = canvas.toDataURL("image/png");
+        a.download = `cosmic-gas-studio-local3d-${Date.now()}.png`;
+        a.click();
+      } catch (e) {
+        console.warn("PNG export failed:", e);
+      }
+    }
+  } else if (msg.type === "cgs-sync-ray") {
+    if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
+      app.customRay = {
+        impactB: msg.impactB,
+        azimuthDeg: msg.azimuthDeg,
+        inclinationDeg: msg.inclinationDeg,
+      };
+      app.selectedId = "custom-ray";
+      syncPickerInputs(app.customRay);
+      viewer?.refreshLines?.();
+      viewer?.select?.("custom-ray");
+    }
+  } else if (msg.type === "cgs-reload-manifest") {
+    const nextUrl = new URL(location.href);
+    const params = msg.params || {};
+    for (const k of ["n", "object_id", "scale", "suite", "box_size", "species"]) {
+      if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {
+        nextUrl.searchParams.set(k, String(params[k]));
+      } else {
+        nextUrl.searchParams.delete(k);
+      }
+    }
+    nextUrl.searchParams.set("theme", document.documentElement.dataset.theme || "dark");
+    nextUrl.searchParams.set("impactB", String(app.customRay.impactB));
+    nextUrl.searchParams.set("azimuthDeg", String(app.customRay.azimuthDeg));
+    nextUrl.searchParams.set("inclinationDeg", String(app.customRay.inclinationDeg));
+    nextUrl.searchParams.set("_v", String(Date.now()));
+    location.replace(nextUrl.toString());
+  }
+});
+
+window.addEventListener("resize", () => viewer?.resize?.());
+</script>
+</body>
+</html>

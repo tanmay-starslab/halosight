@@ -1,5 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod local_viz;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -23,7 +25,10 @@ use cgs_core::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, RwLock,
+};
 use std::time::Duration;
 use sysinfo::System;
 use tower_http::compression::CompressionLayer;
@@ -80,6 +85,8 @@ pub struct PerfCounters {
 #[derive(Clone)]
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
+    pub snapshot_version: Arc<AtomicU64>,
+    pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCacheMap>>,
     pub object_cache: Arc<RwLock<HashMap<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
     pub registry: Arc<AtlasRegistry>,
@@ -99,6 +106,8 @@ impl AppState {
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
+            snapshot_version: Arc::new(AtomicU64::new(1)),
+            local_viz_cache: Arc::new(RwLock::new(HashMap::new())),
             object_cache: Arc::new(RwLock::new(HashMap::new())),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
             registry: Arc::new(AtlasRegistry::new()),
@@ -114,6 +123,28 @@ impl AppState {
         self
     }
 
+    pub fn current_snapshot_version(&self) -> u64 {
+        self.snapshot_version.load(Ordering::SeqCst)
+    }
+
+    pub fn set_loaded_snapshot_arc(&self, entry: Arc<LoadedSnapshot>) -> u64 {
+        if let Ok(guard) = self.loaded.read() {
+            if let Some(existing) = guard.as_ref() {
+                if Arc::ptr_eq(existing, &entry) {
+                    return self.current_snapshot_version();
+                }
+            }
+        }
+        if let Ok(mut guard) = self.loaded.write() {
+            *guard = Some(entry);
+        }
+        let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut cache) = self.local_viz_cache.write() {
+            cache.clear();
+        }
+        ver
+    }
+
     pub fn load_snapshot_blocking(
         &self,
         snapshot: GasSnapshot,
@@ -127,9 +158,7 @@ impl AppState {
             index,
             source: source.clone(),
         });
-        if let Ok(mut guard) = self.loaded.write() {
-            *guard = Some(entry);
-        }
+        let _ = self.set_loaded_snapshot_arc(entry);
         SnapshotOpenResponse {
             status: "ok".into(),
             source,
@@ -213,6 +242,30 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/volume/multilevel",
             get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
+        )
+        .route(
+            "/api/local-viz/manifest_v2.json",
+            get(local_viz::manifest_v2_handler),
+        )
+        .route(
+            "/api/local-viz/gas/{level}/{file}",
+            get(local_viz::gas_cube_handler),
+        )
+        .route(
+            "/api/local-viz/stars/{level}/{file}",
+            get(local_viz::stars_cube_handler),
+        )
+        .route(
+            "/api/local-viz/luts/luts.json",
+            get(local_viz::luts_json_handler),
+        )
+        .route(
+            "/api/local-viz/cloudy_emissivity_z0.bin",
+            get(local_viz::cloudy_bin_handler),
+        )
+        .route(
+            "/api/local-viz/cloudy_emissivity_meta.json",
+            get(local_viz::cloudy_meta_handler),
         )
         .route("/api/hf-cache", get(hf_cache_query_handler))
         .route("/api/hf/{*path}", get(hf_proxy_handler))
@@ -1774,7 +1827,7 @@ async fn portals_asset_handler(
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
     // Redirect bare `/portals/{portal}` -> `/portals/{portal}/index.html` so relative URLs resolve cleanly
-    if matches!(trimmed, "cgm" | "icm" | "igm" | "ism") {
+    if matches!(trimmed, "cgm" | "icm" | "igm" | "ism" | "local3d") {
         let mut headers = HeaderMap::new();
         if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/index.html")) {
             headers.insert(header::LOCATION, loc);
@@ -1790,7 +1843,7 @@ async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
-    if !matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+    if !matches!(portal, "cgm" | "icm" | "igm" | "ism" | "local3d") {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Unknown portal" })),
@@ -1814,6 +1867,18 @@ async fn portals_asset_handler(
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
         headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
         return (StatusCode::OK, headers, bytes).into_response();
+    }
+
+    // 1b. For `local3d`, transparently share static data/css/fonts/vendor assets from `portals/cgm/`
+    if portal == "local3d" {
+        if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), inside) {
+            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
     }
 
     // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream
@@ -2093,7 +2158,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(upd["current_version"], "0.5.0");
+        assert_eq!(upd["current_version"], "0.6.0");
         assert!(upd["latest_version"].is_string());
         assert!(upd["update_available"].is_boolean());
         assert!(upd["release_url"]
@@ -2450,5 +2515,128 @@ mod tests {
         assert_eq!(meta["field_name"], "OVI");
         assert_eq!(meta["levels"].as_array().unwrap().len(), 3);
         assert!(meta["levels"][2]["non_empty_voxels"].as_u64().unwrap() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_manifest_and_gzipped_cubes() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-localviz")
+            .with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // Open a fast synthetic CGM snapshot
+        let open_body = serde_json::json!({
+            "path_or_preset": "demo-cgm",
+            "num_cells": 20000
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(open_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1. GET /api/local-viz/manifest_v2.json?n=16
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let manifest: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(manifest["schema"], "tng50-viz/2");
+        assert_eq!(manifest["levels"]["L0"]["n"], 16);
+        assert_eq!(manifest["levels"]["S0"]["n"], 16);
+        assert!(manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["webp"].is_null());
+        assert!(manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("gas/L0/nH.u8.gz"));
+        assert!(manifest["stars"]["cubes"]["S0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with("stars/S0/gri.rgba.gz"));
+
+        // 2. GET /api/local-viz/gas/L0/nH.u8.gz?n=16 -> valid gzipped n^3 bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-store"
+        );
+        let gz_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+        let mut raw_gas = Vec::new();
+        GzDecoder::new(&gz_bytes[..])
+            .read_to_end(&mut raw_gas)
+            .unwrap();
+        assert_eq!(raw_gas.len(), 16 * 16 * 16);
+        assert!(raw_gas.iter().any(|&b| b > 0));
+
+        // 3. GET /api/local-viz/stars/S0/gri.rgba.gz?n=16 -> valid gzipped 4*n^3 RGBA8 bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/stars/S0/gri.rgba.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let gz_stars = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(gz_stars.len() >= 2 && gz_stars[0] == 0x1f && gz_stars[1] == 0x8b);
+        let mut raw_stars = Vec::new();
+        GzDecoder::new(&gz_stars[..])
+            .read_to_end(&mut raw_stars)
+            .unwrap();
+        assert_eq!(raw_stars.len(), 4 * 16 * 16 * 16);
+
+        // 4. GET /api/local-viz/luts/luts.json -> 200 JSON (if portals/cgm/data/luts exists)
+        if portals_root.join("cgm/data/luts/luts.json").exists() {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/local-viz/luts/luts.json")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
     }
 }

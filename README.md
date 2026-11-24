@@ -10,7 +10,7 @@ Built with **100% first-party MIT-licensed code** (`Copyright (c) 2026 Tanmay Si
 
 ---
 
-## Download Standalone Desktop App (v0.5.0)
+## Download Standalone Desktop App (v0.6.0)
 
 One-click native desktop installers (bundled with the bespoke Cosmic Gas Studio icon, all 4 exact production web portals `ISM / CGM / ICM / IGM`, pure-Rust `cgs-core` SALSA + CLOUDY c17.03 engine, embedded `cgs-server` with local SSD Hugging Face caching, and all 901 catalog objects — no Python or Rust toolchain required) are published automatically via GitHub Releases:
 
@@ -32,6 +32,10 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
 ```
 
 ---
+
+## What's New in v0.6.0
+- **Exact `viewer3d.js` + `raymarch.js` Engine in `Local HDF5 (Rust)` Tab**: Mounted the exact production `viewer3d.js`, `raymarch.js`, `tf.js`, `tfeditor.js`, `colormaps.js`, `hands.js`, `temet.js`, and `cloudy_emissivity.js` renderer inside `/portals/local3d/index.html`, backed by dynamic Rust `/api/local-viz/` (`tng50-viz/2` manifest + gzipped `L0/L1/L2` gas and `S0/S1/S2` star cubes).
+- **Live Sightline Sync**: Clicking any 3D sightline or moving the ray in `viewer3d.js` immediately updates the Rust SALSA Voronoi + CLOUDY + FP64 Voigt `SpectraPane`.
 
 ## What's New in v0.5.0
 

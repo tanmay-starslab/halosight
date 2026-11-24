@@ -160,10 +160,12 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     const t0 = performance.now(), g = await get(U.gz, readCache, {prio}), name = U.gz.split("/").pop();
     const raw = await gunzipIfNeeded(await g.blob.arrayBuffer());
     if (raw.length !== cube.raw_bytes) throw Object.assign(new Error(`${name}: ${raw.length} bytes after decoding, expected ${cube.raw_bytes}`), {cached: g.cached});
-    const h = await sha256Hex(raw);
-    if (h !== cube.raw_sha256) throw Object.assign(new Error(`${name}: sha256 mismatch`), {cached: g.cached});
+    if (typeof cube.raw_sha256 === "string" && /^[0-9a-f]{64}$/.test(cube.raw_sha256)) {
+      const h = await sha256Hex(raw);
+      if (h !== cube.raw_sha256) throw Object.assign(new Error(`${name}: sha256 mismatch`), {cached: g.cached});
+    }
     if (!g.cached) cachePut(U.gz, g.blob);
-    return {data: raw, format: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes};
+    return {data: raw, format: "gz", fetchMs: performance.now() - t0, decodeMs: 0, bytes: cube.gz.bytes ?? g.blob.size};
   }
   /* run once from the cache (if any); a cached copy that fails decoding or the hash is deleted and refetched once */
   async function verified(fn, urls) {
@@ -172,10 +174,12 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
   }
   async function fromBase(cube, n, kind, b, onBytes, prio) {
     const U = cubeUrls(cube, b), errs = [];
-    try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio), U.webp); }     // 1-2: WebP parts, decode, verify
-    catch (x) { errs.push(x); }
-    if (!errs[0].timeout) {                                  // 3: the gzip fallback (not after a stall: same host, it would stall too)
-      try { const r = await verified(rc => gzOnce(cube, U, rc, prio), [U.gz]); r.webpError = errs[0].message; return r; }
+    if (U.webp.length > 0) {
+      try { return await verified(rc => webpOnce(cube, U, n, kind, rc, onBytes, prio), U.webp); }     // 1-2: WebP parts, decode, verify
+      catch (x) { errs.push(x); }
+    }
+    if (!errs[0]?.timeout) {                                  // 3: the gzip path (or fallback when webp is absent)
+      try { const r = await verified(rc => gzOnce(cube, U, rc, prio), [U.gz]); if (errs[0]) r.webpError = errs[0].message; return r; }
       catch (x) {
         if (x.http === 404 && errs[0]?.raw?.length === cube.raw_bytes)
           return {data: errs[0].raw, format: "webp", fetchMs: 0, decodeMs: 0, bytes: cube.webp.bytes.reduce((a, v) => a + v, 0), webpError: errs[0].message};
