@@ -119,6 +119,7 @@ export class Hdf5Modal {
     const res = await openNativeSnapshot(path, preset);
     const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
     store.patch({
+      activeWorkspace: 'local-hdf5',
       engineMode: 'rust-local',
       nativeSnapshots: [res.object, ...existing],
       hdf5ModalOpen: false,

@@ -1,0 +1,47 @@
+{
+  "source": "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)",
+  "units": "log10(ion_fraction)",
+  "logf_min": -12.0,
+  "logf_max": 0.0,
+  "shape": [
+    16,
+    5,
+    56,
+    6,
+    61
+  ],
+  "redshifts": [
+    0.0,
+    0.5,
+    1.0,
+    2.0,
+    3.0
+  ],
+  "nH_min": -7.0,
+  "nH_max": 3.999999999999961,
+  "nH_len": 56,
+  "Z_min": -3.0,
+  "Z_max": 0.9999999999999991,
+  "Z_len": 6,
+  "T_min": 3.0,
+  "T_max": 8.999999999999979,
+  "T_len": 61,
+  "ions": [
+    "HI",
+    "OI",
+    "MgII",
+    "FeII",
+    "SiII",
+    "CII",
+    "SiIII",
+    "CIII",
+    "SiIV",
+    "CIV",
+    "NV",
+    "OVI",
+    "NeVIII",
+    "OVII",
+    "OVIII",
+    "FeXVII"
+  ]
+}

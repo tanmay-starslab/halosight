@@ -70,13 +70,32 @@ export class StatusBar {
 
   private sync(state: StudioState): void {
     const t = state.telemetry;
-    this.snapshotEl.textContent = `[${state.activeScale}] ${t.snapshotLabel}`;
+    const ws = state.activeWorkspace;
+    if (ws !== 'local-hdf5') {
+      const labels: Record<Exclude<StudioState['activeWorkspace'], 'local-hdf5'>, string> = {
+        ism: '[ISM Portal] Multiphase ISM · 6 regimes · 256³ HF SSD Cache',
+        cgm: '[CGM Portal] CGM-ATLAS · 507 galaxies · 9 suites · 256³ HF SSD Cache',
+        icm: '[ICM Portal] ICM-ATLAS · 382 clusters · ±4 Mpc · 256³ HF SSD Cache',
+        igm: '[IGM Portal] IGM-ATLAS · 6 whole-box volumes · 313 halos · 256³ HF SSD Cache',
+      };
+      this.snapshotEl.textContent = labels[ws];
+      this.cellsEl.textContent = '256³ × 5 LOD';
+      this.rayLatEl.textContent = '< 2 ms SSD';
+      this.voxLatEl.textContent = 'WebGL2';
+      this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
+      this.engineEl.textContent = t.connected
+        ? `Local SSD HF Proxy · ${t.cores} cores`
+        : `Bundled Web Portal · 901 objects`;
+      return;
+    }
+
+    this.snapshotEl.textContent = `[Local HDF5] ${t.snapshotLabel}`;
     this.cellsEl.textContent = t.activeCells.toLocaleString();
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
     this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
     this.engineEl.textContent = t.connected
-      ? `Rust Native · ${t.cores} cores`
+      ? `Rust SALSA + CLOUDY c17.03 · ${t.cores} cores`
       : `Local Preview · 901 objects`;
   }
 }

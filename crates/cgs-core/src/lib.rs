@@ -27,7 +27,10 @@ pub use emissivity::{
     surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
 };
-pub use ionization::{all_16_ion_densities, ion_fraction, ion_number_density, IonId, IonSpec, ALL_IONS};
+pub use ionization::{
+    all_16_ion_densities, ion_fraction, ion_fraction_cloudy, ion_number_density,
+    log10_ion_fraction, IonId, IonSpec, ALL_IONS, CLOUDY_ION_PROVENANCE,
+};
 pub use raycast::{RayCastResult, RayCellSample, RaySpec, SpatialIndex};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{

@@ -1,9 +1,37 @@
-//! 16-ion atomic transition database and fast analytic CIE + PIE ionization equilibrium.
+//! 16-ion atomic transition database and exact CLOUDY c17.03 4D ionization equilibrium table.
+//!
+//! Embeds the pre-computed CLOUDY c17.03 4D ionization fraction lookup table
+//! (FG11 UVB, GASS10 solar abundances, `temet` `hydrogen.uvbPhotoionAtten` self-shielding)
+//! across `(redshift z in [0, 0.5, 1, 2, 3], log10 nH in [-7..+4], log10 Z/Zsun in [-3..+1], log10 T in [3..9])`.
 //!
 //! Covers neutral, low, intermediate, high, and X-ray ions across ISM, CGM, ICM, and IGM:
 //! `HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII`.
 
 use serde::{Deserialize, Serialize};
+
+/// Embedded CLOUDY c17.03 uint8 lookup table `(16, 5, 56, 6, 61)` = 1,639,680 bytes.
+static CLOUDY_ION_LUT: &[u8] = include_bytes!("../data/cloudy_ions_16.bin");
+
+pub const CLOUDY_ION_PROVENANCE: &str =
+    "CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)";
+
+pub const Z_RED_LEN: usize = 5;
+pub const REDSHIFT_GRID: [f64; Z_RED_LEN] = [0.0, 0.5, 1.0, 2.0, 3.0];
+
+pub const NH_LEN: usize = 56;
+pub const NH_MIN: f64 = -7.0;
+pub const NH_MAX: f64 = 4.0;
+
+pub const Z_LEN: usize = 6;
+pub const Z_MIN: f64 = -3.0;
+pub const Z_MAX: f64 = 1.0;
+
+pub const T_LEN: usize = 61;
+pub const T_MIN: f64 = 3.0;
+pub const T_MAX: f64 = 9.0;
+
+pub const LOGF_MIN: f64 = -12.0;
+pub const LOGF_MAX: f64 = 0.0;
 
 /// Canonical 16 astrophysical ions tracked by Cosmic Gas Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -428,71 +456,157 @@ impl IonId {
     }
 }
 
-/// Haardt & Madau (2012) ionizing photon flux Phi_UVB(z) [photons cm^-2 s^-1].
 #[inline]
-fn uvb_flux_hm12(redshift: f64) -> f64 {
-    let z = redshift.clamp(0.0, 6.0);
-    // Smooth analytic fit to HM12 ionizing photon flux peaking around z ~ 2
-    let log_phi = 4.15 + 1.65 * (z / (1.0 + 0.35 * z * z));
-    10.0_f64.powf(log_phi)
+fn decode_u8_logf(q: u8) -> f64 {
+    if q == 0 {
+        LOGF_MIN
+    } else {
+        LOGF_MIN + (q as f64 / 255.0) * (LOGF_MAX - LOGF_MIN)
+    }
 }
 
-/// Rahmati et al. (2013) self-shielding transmission factor f_ssh(n_H, T, z) in (0, 1].
 #[inline]
-fn self_shielding_factor(n_h: f64, temp_k: f64, redshift: f64) -> f64 {
-    let phi = uvb_flux_hm12(redshift);
-    // Characteristic self-shielding density n_ssh ~ 6.7e-3 cm^-3 at z=0
-    let n_ssh = 6.73e-3 * (temp_k / 1e4).clamp(0.1, 10.0).powf(0.17) * (phi / 1.4e4).powf(2.0 / 3.0);
-    let x = (n_h / n_ssh).max(1e-10);
-    let f = 0.98 * (1.0 + x.powf(1.64)).powf(-2.28) + 0.02 * (1.0 + x).powf(-0.84);
-    f.clamp(1e-5, 1.0)
+fn lut_raw(ion_idx: usize, iz_red: usize, i_nh: usize, i_z: usize, i_t: usize) -> u8 {
+    let flat = ((((ion_idx * Z_RED_LEN + iz_red) * NH_LEN + i_nh) * Z_LEN + i_z) * T_LEN) + i_t;
+    CLOUDY_ION_LUT[flat]
 }
 
-/// Analytic CIE + PIE ionization fraction f_ion(n_H, T, z) in [0, 1].
-#[inline]
-pub fn ion_fraction(ion: IonId, n_h_cm3: f64, temp_k: f64, redshift: f64) -> f64 {
-    let spec = ion.spec();
-    let nh = n_h_cm3.max(1e-12);
-    let t = temp_k.max(10.0);
-    let log_t = t.log10();
+/// Precomputed 4D quadrilinear interpolation coordinates for `(z, log10 nH, log10 Z/Zsun, log10 T)`.
+#[derive(Debug, Clone, Copy)]
+struct InterpCoords4D {
+    iz_r0: usize,
+    fz_r: f64,
+    i_nh0: usize,
+    f_nh: f64,
+    i_z0: usize,
+    f_z: f64,
+    i_t0: usize,
+    f_t: f64,
+}
 
-    // Special physically motivated neutral-hydrogen balance (CIE + PIE + self-shielding)
-    if ion == IonId::HI {
-        let f_ssh = self_shielding_factor(nh, t, redshift);
-        let gamma_phot = 2.5e-14 * (uvb_flux_hm12(redshift) / 1.4e4) * f_ssh;
-        // Case-A recombination coefficient alpha_A(T) [cm^3 s^-1]
-        let alpha_a = 4.18e-13 * (t / 1e4).powf(-0.75);
-        // Collisional ionization rate gamma_coll(T) [cm^3 s^-1]
-        let gamma_coll = 5.85e-11 * t.sqrt() * (-157_809.1 / t).exp() / (1.0 + (t / 1e5).sqrt());
-        let ne_approx = nh;
-        let denom = gamma_phot + (gamma_coll + alpha_a) * ne_approx;
-        let x_hi = if denom > 0.0 {
-            (alpha_a * ne_approx) / denom
-        } else {
-            0.0
-        };
-        return x_hi.clamp(0.0, 1.0);
+impl InterpCoords4D {
+    #[inline]
+    fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Self {
+        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
+        let log_z = metallicity_zsun.max(1e-6).log10().clamp(Z_MIN, Z_MAX);
+        let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
+        Self::from_log(log_nh, log_z, log_t, redshift)
     }
 
-    // 1. Collisional Ionization Equilibrium (CIE)
-    let dt = (log_t - spec.log_t_cie) / spec.sigma_log_t;
-    let f_cie = spec.f_cie_peak * (-0.5 * dt * dt).exp();
+    #[inline]
+    fn from_log(log_nh: f64, log_z: f64, log_t: f64, redshift: f64) -> Self {
+        // Non-uniform redshift grid [0.0, 0.5, 1.0, 2.0, 3.0]
+        let z_clamped = redshift.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1]);
+        let mut iz_r0 = 0usize;
+        for (k, &zg) in REDSHIFT_GRID.iter().enumerate().take(Z_RED_LEN - 1) {
+            if z_clamped >= zg {
+                iz_r0 = k;
+            }
+        }
+        let z0 = REDSHIFT_GRID[iz_r0];
+        let z1 = REDSHIFT_GRID[iz_r0 + 1];
+        let fz_r = ((z_clamped - z0) / (z1 - z0)).clamp(0.0, 1.0);
 
-    // 2. Photoionization Equilibrium (PIE) with self-shielding
-    let f_pie = if log_t < spec.log_t_pie_max + 0.5 {
-        let f_ssh = self_shielding_factor(nh, t, redshift);
-        let c_cms = 2.99792458e10;
-        let u_param = (uvb_flux_hm12(redshift) * f_ssh) / (nh * c_cms);
-        let log_u = u_param.max(1e-12).log10();
-        let du = (log_u - spec.log_u_pie) / spec.sigma_log_u;
-        let t_suppress = 1.0 / (1.0 + (10.0_f64.powf(log_t - spec.log_t_pie_max)).powi(3));
-        spec.f_pie_peak * (-0.5 * du * du).exp() * t_suppress
-    } else {
-        0.0
-    };
+        let x_nh =
+            ((log_nh.clamp(NH_MIN, NH_MAX) - NH_MIN) / (NH_MAX - NH_MIN)) * (NH_LEN - 1) as f64;
+        let x_z = ((log_z.clamp(Z_MIN, Z_MAX) - Z_MIN) / (Z_MAX - Z_MIN)) * (Z_LEN - 1) as f64;
+        let x_t = ((log_t.clamp(T_MIN, T_MAX) - T_MIN) / (T_MAX - T_MIN)) * (T_LEN - 1) as f64;
 
-    // Combine CIE and PIE smoothly (bounded by [0, 1])
-    (f_cie + f_pie * (1.0 - f_cie)).clamp(0.0, 1.0)
+        let i_nh0 = (x_nh.floor() as usize).min(NH_LEN - 2);
+        let i_z0 = (x_z.floor() as usize).min(Z_LEN - 2);
+        let i_t0 = (x_t.floor() as usize).min(T_LEN - 2);
+
+        Self {
+            iz_r0,
+            fz_r,
+            i_nh0,
+            f_nh: (x_nh - i_nh0 as f64).clamp(0.0, 1.0),
+            i_z0,
+            f_z: (x_z - i_z0 as f64).clamp(0.0, 1.0),
+            i_t0,
+            f_t: (x_t - i_t0 as f64).clamp(0.0, 1.0),
+        }
+    }
+
+    /// Evaluate exact 4D quadrilinear interpolation in `log10(f_ion)` for `ion_idx`.
+    /// Returns `None` when all 16 bounding grid corners are quantized zero (`q == 0`).
+    #[inline]
+    fn eval_log10_fraction(&self, ion_idx: usize) -> Option<f64> {
+        let mut any_nonzero = false;
+        let mut z_vals = [0.0_f64; 2];
+
+        for (dz, z_out) in z_vals.iter_mut().enumerate() {
+            let iz = self.iz_r0 + dz;
+            let mut nh_vals = [0.0_f64; 2];
+            for (dnh, nh_out) in nh_vals.iter_mut().enumerate() {
+                let inh = self.i_nh0 + dnh;
+                let mut met_vals = [0.0_f64; 2];
+                for (dm, met_out) in met_vals.iter_mut().enumerate() {
+                    let im = self.i_z0 + dm;
+                    let q0 = lut_raw(ion_idx, iz, inh, im, self.i_t0);
+                    let q1 = lut_raw(ion_idx, iz, inh, im, self.i_t0 + 1);
+                    if (q0 | q1) != 0 {
+                        any_nonzero = true;
+                    }
+                    let v0 = decode_u8_logf(q0);
+                    let v1 = decode_u8_logf(q1);
+                    *met_out = v0 + (v1 - v0) * self.f_t;
+                }
+                *nh_out = met_vals[0] + (met_vals[1] - met_vals[0]) * self.f_z;
+            }
+            *z_out = nh_vals[0] + (nh_vals[1] - nh_vals[0]) * self.f_nh;
+        }
+
+        if !any_nonzero {
+            None
+        } else {
+            Some((z_vals[0] + (z_vals[1] - z_vals[0]) * self.fz_r).clamp(LOGF_MIN, LOGF_MAX))
+        }
+    }
+
+    #[inline]
+    fn eval_fraction(&self, ion_idx: usize) -> f64 {
+        match self.eval_log10_fraction(ion_idx) {
+            None => 0.0,
+            Some(log_f) if log_f <= LOGF_MIN + 1e-12 => 0.0,
+            Some(log_f) => 10.0_f64.powf(log_f).clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Exact CLOUDY c17.03 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
+#[inline]
+pub fn ion_fraction_cloudy(
+    ion: IonId,
+    n_h_cm3: f64,
+    temp_k: f64,
+    metallicity_zsun: f64,
+    redshift: f64,
+) -> f64 {
+    let coords = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift);
+    coords.eval_fraction(ion.index())
+}
+
+/// Exact CLOUDY c17.03 4D quadrilinear `log10(f_ion)` given `(log10 nH, log10 Z/Zsun, log10 T, z)`.
+/// Returns `f64::NEG_INFINITY` when the ionization fraction is below the `-12.0` table floor.
+#[inline]
+pub fn log10_ion_fraction(
+    ion: IonId,
+    log_nh: f64,
+    log_z_sun: f64,
+    log_t: f64,
+    redshift: f64,
+) -> f64 {
+    let coords = InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift);
+    coords
+        .eval_log10_fraction(ion.index())
+        .unwrap_or(f64::NEG_INFINITY)
+}
+
+/// CLOUDY c17.03 ionization fraction `f_ion(n_H, T, z)` at solar metallicity (`Z = Z_sun`).
+#[inline]
+pub fn ion_fraction(ion: IonId, n_h_cm3: f64, temp_k: f64, redshift: f64) -> f64 {
+    ion_fraction_cloudy(ion, n_h_cm3, temp_k, 1.0, redshift)
 }
 
 /// Ion number density n_ion [cm^-3] given (n_H [cm^-3], T [K], Z [Zsun], redshift).
@@ -505,7 +619,7 @@ pub fn ion_number_density(
     redshift: f64,
 ) -> f64 {
     let spec = ion.spec();
-    let f_ion = ion_fraction(ion, n_h_cm3, temp_k, redshift);
+    let f_ion = ion_fraction_cloudy(ion, n_h_cm3, temp_k, metallicity_zsun, redshift);
     let z_factor = if spec.scales_with_z {
         metallicity_zsun.max(0.0)
     } else {
@@ -514,7 +628,7 @@ pub fn ion_number_density(
     n_h_cm3.max(0.0) * spec.solar_abundance * z_factor * f_ion
 }
 
-/// Compute all 16 ion number densities [cm^-3] in one pass.
+/// Compute all 16 ion number densities [cm^-3] in one pass using exact 4D CLOUDY interpolation.
 #[inline]
 pub fn all_16_ion_densities(
     n_h_cm3: f64,
@@ -523,8 +637,16 @@ pub fn all_16_ion_densities(
     redshift: f64,
 ) -> [f64; NUM_IONS] {
     let mut out = [0.0_f64; NUM_IONS];
-    for ion in ALL_IONS {
-        out[ion.index()] = ion_number_density(ion, n_h_cm3, temp_k, metallicity_zsun, redshift);
+    let nh_pos = n_h_cm3.max(0.0);
+    if nh_pos == 0.0 {
+        return out;
+    }
+    let z_pos = metallicity_zsun.max(0.0);
+    let coords = InterpCoords4D::from_physical(nh_pos, temp_k, metallicity_zsun, redshift);
+    for (idx, spec) in ION_SPECS.iter().enumerate() {
+        let f_ion = coords.eval_fraction(idx);
+        let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+        out[idx] = nh_pos * spec.solar_abundance * z_factor * f_ion;
     }
     out
 }
@@ -534,8 +656,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_cloudy_lut_dimensions() {
+        assert_eq!(
+            CLOUDY_ION_LUT.len(),
+            NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN
+        );
+        assert_eq!(CLOUDY_ION_LUT.len(), 1_639_680);
+    }
+
+    #[test]
+    fn test_cloudy_c1703_exact_benchmarks() {
+        // HI at (nH=1, T=1e4, Z=1, z=0) -> log10(f) in [-0.1, 0.0]
+        let log_f_hi = ion_fraction_cloudy(IonId::HI, 1.0, 1.0e4, 1.0, 0.0).log10();
+        assert!(
+            (-0.1..=0.0).contains(&log_f_hi),
+            "HI log10(f) = {log_f_hi:.4}, expected [-0.1, 0.0]"
+        );
+
+        // MgII at (nH=1, T=1e4, Z=1, z=0) -> log10(f) in [-0.15, 0.0]
+        let log_f_mgii = ion_fraction_cloudy(IonId::MgII, 1.0, 1.0e4, 1.0, 0.0).log10();
+        assert!(
+            (-0.15..=0.0).contains(&log_f_mgii),
+            "MgII log10(f) = {log_f_mgii:.4}, expected [-0.15, 0.0]"
+        );
+
+        // OVI at (nH=1e-3, T=3e5, Z=1, z=0) -> log10(f) in [-0.8, -0.45]
+        let log_f_ovi = ion_fraction_cloudy(IonId::OVI, 1.0e-3, 3.0e5, 1.0, 0.0).log10();
+        assert!(
+            (-0.8..=-0.45).contains(&log_f_ovi),
+            "OVI log10(f) = {log_f_ovi:.4}, expected [-0.8, -0.45]"
+        );
+
+        // OVII at (nH=1e-3, T=2e6, Z=1, z=0) -> log10(f) in [-0.45, -0.15]
+        let log_f_ovii = ion_fraction_cloudy(IonId::OVII, 1.0e-3, 2.0e6, 1.0, 0.0).log10();
+        assert!(
+            (-0.45..=-0.15).contains(&log_f_ovii),
+            "OVII log10(f) = {log_f_ovii:.4}, expected [-0.45, -0.15]"
+        );
+
+        // OVIII at (nH=1e-3, T=2e6, Z=1, z=0) -> log10(f) in [-0.55, -0.25]
+        let log_f_oviii = ion_fraction_cloudy(IonId::OVIII, 1.0e-3, 2.0e6, 1.0, 0.0).log10();
+        assert!(
+            (-0.55..=-0.25).contains(&log_f_oviii),
+            "OVIII log10(f) = {log_f_oviii:.4}, expected [-0.55, -0.25]"
+        );
+
+        // FeXVII at (nH=1e-3, T=2e6, Z=1, z=0) -> log10(f) in [-0.9, -0.55]
+        let log_f_fexvii = ion_fraction_cloudy(IonId::FeXVII, 1.0e-3, 2.0e6, 1.0, 0.0).log10();
+        assert!(
+            (-0.9..=-0.55).contains(&log_f_fexvii),
+            "FeXVII log10(f) = {log_f_fexvii:.4}, expected [-0.9, -0.55]"
+        );
+    }
+
+    #[test]
+    fn test_all_16_ion_densities_matches_single_lookup() {
+        let nh = 3.2e-4;
+        let temp = 4.5e5;
+        let z_met = 0.3;
+        let z_red = 0.75;
+        let all = all_16_ion_densities(nh, temp, z_met, z_red);
+        for ion in ALL_IONS {
+            let single = ion_number_density(ion, nh, temp, z_met, z_red);
+            assert!(
+                (all[ion.index()] - single).abs() <= 1e-18 * single.abs().max(1.0),
+                "Mismatch for {:?}: batch={} vs single={}",
+                ion,
+                all[ion.index()],
+                single
+            );
+        }
+    }
+
+    #[test]
     fn test_cie_peaks_match_astrophysics() {
-        // OVI peaks around 3e5 K, OVII around 1e6 K, FeXVII around 4.5e6 K
         let f_ovi_hot = ion_fraction(IonId::OVI, 1e-4, 3.0e5, 0.0);
         let f_ovi_cold = ion_fraction(IonId::OVI, 1e-1, 1.0e3, 0.0);
         assert!(f_ovi_hot > 0.15, "OVI at 3e5 K should be significant: {f_ovi_hot}");

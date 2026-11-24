@@ -1,5 +1,7 @@
 export type ScaleId = 'ISM' | 'CGM' | 'ICM' | 'IGM';
 
+export type WorkspaceTabId = 'ism' | 'cgm' | 'icm' | 'igm' | 'local-hdf5';
+
 export type EngineMode = 'rust-local' | 'hf-cloud';
 
 export type LayoutMode = 'split' | '3d' | 'spectra';
@@ -248,6 +250,7 @@ export interface TelemetryState {
 }
 
 export interface StudioState {
+  activeWorkspace: WorkspaceTabId;
   engineMode: EngineMode;
   layoutMode: LayoutMode;
   theme: ThemeMode;

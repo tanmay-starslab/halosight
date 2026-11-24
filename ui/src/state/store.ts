@@ -30,6 +30,7 @@ export class StudioStore {
     document.documentElement.setAttribute('data-theme', theme);
 
     this.state = {
+      activeWorkspace: 'cgm',
       engineMode: 'rust-local',
       layoutMode: 'split',
       theme,

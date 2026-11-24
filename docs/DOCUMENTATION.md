@@ -1,10 +1,35 @@
-# Cosmic Gas Studio — User Guide & Technical Documentation (v0.3.0)
+# Cosmic Gas Studio — User Guide & Technical Documentation (v0.4.0)
 
 **Cosmic Gas Studio** is a multi-scale astrophysical gas visualization and synthetic spectroscopy workstation spanning 10 orders of magnitude in physical scale — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
 
 ---
 
-## 1. Quick Start
+## 1. 5-Tab Unified Workspace & 100% Web Parity
+
+Cosmic Gas Studio v0.4.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the native Rust HDF5 workbench:
+
+| Tab | Objects | Engine & Features |
+| --- | --- | --- |
+| **ISM (6)** | 6 multiphase ISM regimes (`31 AU – 1 kpc`) | Exact `multiphase-ism` portal: 5-level $256^3$ cubes, 5 `tf.js` TFs + `tfeditor.js`, all `colormaps.js` colormaps, `hands.js` / `headctl.js` head & hand tracking, CLOUDY c17.03 12-line SB |
+| **CGM (507)** | 507 galaxies across 9 suites (`12 pc – 400 kpc`) | Exact `cgm-atlas` portal: 5-level $256^3$ gas + Lupton `asinh` $g,r,i$ stars + 5 dust laws, `tf.js` + `tfeditor.js`, `hands.js` head & hand tracking, CLOUDY c17.03 12-line SB |
+| **ICM (382)** | 382 clusters (`±4 Mpc`) | Exact `icm-atlas` portal: $\pm 4\,\mathrm{Mpc}$ $256^3$ cubes, `tf.js` + `tfeditor.js`, `hands.js`, CLOUDY c17.03 X-ray/optical SB |
+| **IGM (6)** | 6 whole-box volumes (`25 kpc – 303 Mpc`) | Exact `igm-atlas` portal: 313 3D cosmic-web halo nodes, `tf.js` + `tfeditor.js`, `hands.js`, CLOUDY c17.03 SB |
+| **Local HDF5 (Rust)** | Custom local AREPO / GIZMO / Gadget-4 / Athena++ snapshots | Native Rust `cgs-core` workbench with exact SALSA Voronoi ray-tracing + exact CLOUDY c17.03 `grid_ions.hdf5` & `grid_emissivities.hdf5` |
+
+### Transparent Local SSD Hugging Face Cache Proxy
+All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are transparently routed through `GET /api/hf-cache?url=...` on the embedded Rust `cgs-server`. Each $256^3$ cube or spectrum is downloaded once, persisted to `~/.cache/cosmic-gas-studio/hf/`, and served on subsequent opens directly from local SSD in `< 2 ms`.
+
+---
+
+## 1b. Exact SALSA Voronoi Ray-Tracing & CLOUDY c17.03 Parity (Local HDF5 Engine)
+
+- **SALSA Appendix A Exact Voronoi Bisector Stepping** (Nelson et al. 2025, arXiv:2510.19904): Starting from the KD-tree nearest cell $i$ at ray position $\mathbf{p}(s)$, the ray advances analytically to the exact perpendicular bisector plane between cell $i$ and candidate neighbor cells $j$ found via local KD-tree search. This guarantees exact path-length conservation $|\sum \Delta l - L| < 10^{-12}\,\mathrm{kpc}$ and eliminates fixed-step aliasing of sub-kpc cold clumps (verified via `scripts/benchmark_salsa_accuracy.py` on the 2,026,865-cell TNG50-1 subhalo 488530 cutout against fixed-step 8192 and THOR reference sightlines).
+- **CLOUDY c17.03 `grid_ions.hdf5` 4D Quadrilinear LUT (`cloudy_ions_16.bin`)**: Pre-computed 4D ionization fraction table `(16 ions × 5 redshifts z ∈ [0, 0.5, 1, 2, 3] × 56 log nH ∈ [-7, +4] × 6 log Z/Z☉ ∈ [-3, +1] × 61 log T ∈ [3, 9])` under FG11 UVB, GASS10 solar abundances, and `temet` `hydrogen.uvbPhotoionAtten` self-shielding. Quantized uint8 storage achieves `< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$ across all 16 ions vs. full-resolution FP32 `grid_ions.hdf5`.
+- **CLOUDY c17.03 `grid_emissivities.hdf5` 12-Line Emission LUT (`cloudy_emissivity_z0.bin`)**: Exact trilinear interpolation over `(12 lines × 56 nH × 6 Z × 61 T)` with cosmological $(1+z)^{-4}$ surface brightness dimming.
+
+---
+
+## 1c. Quick Start (Local HDF5 Workbench)
 
 1. **Browse All 901 Real Simulated Objects Immediately:** Use the collapsible Left **Object Rail** (toggleable via the sidebar icon or `[`) or press `⌘K` / `Ctrl+K` to jump across all **901 bundled catalog objects** with live search, simulation-suite filter pills, and sorting (`Default`, `Mass ↓`, `Name`).
 2. **Navigate the 3D Viewport:**

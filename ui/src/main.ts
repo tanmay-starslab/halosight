@@ -3,6 +3,7 @@ import { checkBackendHealth } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
+import { PortalHost } from './components/PortalHost';
 import { ScaleRail } from './components/ScaleRail';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
@@ -18,6 +19,7 @@ function bootstrap(): void {
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
 
+  const portalHost = new PortalHost();
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
   const spectra = new SpectraPane();
@@ -29,6 +31,7 @@ function bootstrap(): void {
   });
 
   const handleResize = () => {
+    if (store.get().activeWorkspace !== 'local-hdf5') return;
     viewport.resize();
     spectra.resize();
   };
@@ -41,9 +44,22 @@ function bootstrap(): void {
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
 
+  const nativeWorkbench = document.createElement('div');
+  nativeWorkbench.className = 'native-workbench';
+  nativeWorkbench.append(rail.el, split.el);
+
+  const syncWorkspaceVisibility = () => {
+    const isLocal = store.get().activeWorkspace === 'local-hdf5';
+    nativeWorkbench.classList.toggle('hidden', !isLocal);
+    if (isLocal) {
+      window.setTimeout(handleResize, 30);
+    }
+  };
+  syncWorkspaceVisibility();
+
   const body = document.createElement('div');
   body.className = 'studio-body';
-  body.append(rail.el, split.el);
+  body.append(portalHost.el, nativeWorkbench);
 
   shell.append(header.el, body, statusBar.el);
   root.append(shell, palette.el, hdf5Modal.el, helpModal.el, helpModal.updateEl);
@@ -52,6 +68,9 @@ function bootstrap(): void {
   ro.observe(split.el);
   window.addEventListener('resize', handleResize);
   store.subscribe((_, changed) => {
+    if (changed.has('activeWorkspace')) {
+      syncWorkspaceVisibility();
+    }
     if (changed.has('railCollapsed') || changed.has('layoutMode')) {
       window.setTimeout(handleResize, 165);
     }

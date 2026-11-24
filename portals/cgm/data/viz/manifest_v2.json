@@ -1,0 +1,4916 @@
+{
+ "schema": "tng50-viz/2",
+ "created": "2026-11-22T17:12:26Z",
+ "generator": {
+  "deposit": "tngsight.deposit/1",
+  "vizpack": "tngsight.vizpack/1",
+  "gas": "tngsight.volume/2",
+  "stars": "tngsight.stars/1",
+  "pillow": "13.0.0",
+  "libwebp": "1.6.0",
+  "numpy": "1.26.4"
+ },
+ "galaxy": {
+  "sim": "TNG50-1",
+  "snapshot": 99,
+  "redshift": 0.0,
+  "subhalo_id": 488530,
+  "TNG_H": 0.6774,
+  "center_kpc": [
+   41686.448184233835,
+   29121.34632418069,
+   6969.309123117804
+  ],
+  "R200c_kpc": 246.35226737104722,
+  "Lhat": [
+   0.04170790684964916,
+   -0.8403492677980035,
+   -0.5404383023228281
+  ],
+  "xhat": [
+   -0.9968862719846454,
+   -0.07122981073705145,
+   0.03382417465245191
+  ],
+  "yhat": [
+   -0.0669194383925682,
+   0.5373447889146441,
+   -0.8407034950513171
+  ],
+  "SubhaloVel_kms": [
+   85.6135,
+   -84.1245,
+   44.9702
+  ]
+ },
+ "frame": {
+  "name": "disk",
+  "origin": "galaxy.center_kpc",
+  "units": "physical kpc",
+  "rows": [
+   [
+    -0.9968862719846454,
+    -0.07122981073705145,
+    0.03382417465245191
+   ],
+   [
+    -0.0669194383925682,
+    0.5373447889146441,
+    -0.8407034950513171
+   ],
+   [
+    0.04170790684964916,
+    -0.8403492677980035,
+    -0.5404383023228281
+   ]
+  ],
+  "definition": "d = R (x_box_kpc - center_kpc); cube axes (i,j,k) = (x_d, y_d, z_d), z_d along Lhat"
+ },
+ "order": "x-fastest: index = i + n*(j + n*k); voxel centre = -half_kpc + (i + 0.5) * voxel_kpc",
+ "kernel": {
+  "name": "cubic_spline",
+  "support": "h",
+  "h_gas": "2.0*(3*m/(4*pi*rho))**(1/3)",
+  "h_stars": "StellarHsml/TNG_H",
+  "h_min_voxels": 1.0,
+  "h_min_voxels_gas": 2.0,
+  "k_max": 16,
+  "prolongation": "conservative minmod-linear"
+ },
+ "encoding": {
+  "type": "log10-u8",
+  "empty": 0,
+  "q_min": 1,
+  "q_max": 255,
+  "decode": "log10(v) = vmin + (q - 1) * (vmax - vmin) / 254",
+  "clamp_low": "q = 1 also encodes v < 10^vmin"
+ },
+ "formats": {
+  "webp": {
+   "parts": 4,
+   "slices_per_part": 64,
+   "cols": 16,
+   "rows": 4,
+   "part_px": [
+    4096,
+    1024
+   ],
+   "map": "part p, slice k = 64p + s; pixel (x = (s % 16)*n + i, y = floor(s / 16)*n + j)",
+   "gas_channels": "R=G=B=q",
+   "star_channels": "R=q_i G=q_r B=q_g",
+   "lossless": true
+  },
+  "gz": {
+   "gzip": "level 9, mtime 0, no name",
+   "gas_raw": "n^3 bytes",
+   "star_raw": "4 n^3 bytes RGBA, A = 255 if R|G|B else 0"
+  }
+ },
+ "levels": {
+  "L0": {
+   "half_kpc": 400.0,
+   "n": 256,
+   "voxel_kpc": 3.125,
+   "r_mask_kpc": 400.0
+  },
+  "L1": {
+   "half_kpc": 100.0,
+   "n": 256,
+   "voxel_kpc": 0.78125,
+   "r_mask_kpc": null
+  },
+  "L2": {
+   "half_kpc": 25.0,
+   "n": 256,
+   "voxel_kpc": 0.1953125,
+   "r_mask_kpc": null
+  },
+  "L3": {
+   "half_kpc": 6.25,
+   "n": 256,
+   "voxel_kpc": 0.048828125,
+   "r_mask_kpc": null
+  },
+  "L4": {
+   "half_kpc": 1.5,
+   "n": 256,
+   "voxel_kpc": 0.01171875,
+   "r_mask_kpc": null
+  },
+  "S0": {
+   "half_kpc": 400.0,
+   "n": 256,
+   "voxel_kpc": 3.125,
+   "r_mask_kpc": 400.0
+  },
+  "S1": {
+   "half_kpc": 100.0,
+   "n": 256,
+   "voxel_kpc": 0.78125,
+   "r_mask_kpc": null
+  },
+  "S2": {
+   "half_kpc": 25.0,
+   "n": 256,
+   "voxel_kpc": 0.1953125,
+   "r_mask_kpc": null
+  },
+  "S3": {
+   "half_kpc": 6.25,
+   "n": 256,
+   "voxel_kpc": 0.048828125,
+   "r_mask_kpc": null
+  },
+  "S4": {
+   "half_kpc": 1.5,
+   "n": 256,
+   "voxel_kpc": 0.01171875,
+   "r_mask_kpc": null
+  }
+ },
+ "gas": {
+  "levels": [
+   "L0",
+   "L1",
+   "L2",
+   "L3",
+   "L4"
+  ],
+  "fields": {
+   "nH": {
+    "label": "n_H",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','H_nuclei_density') * V_cell",
+    "vmin": -6.0,
+    "vmax": 0.7,
+    "cmap": "tng_dusk",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 19.3,
+     "vmax": 22.5
+    },
+    "vol_window": [
+     -4.4,
+     0.7
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "e538ade63e9d2ff0c6da0b5b5a2781cf9a8eefbf91d2b0bd14cf2f390ab41199",
+      "webp": {
+       "paths": [
+        "gas/L0/nH.e538ade63e9d.p0.webp",
+        "gas/L0/nH.e538ade63e9d.p1.webp",
+        "gas/L0/nH.e538ade63e9d.p2.webp",
+        "gas/L0/nH.e538ade63e9d.p3.webp"
+       ],
+       "bytes": [
+        804984,
+        1812132,
+        1797206,
+        806420
+       ],
+       "sha256": [
+        "f1dc23530bd07ddf05fb5775e25d173540825d1f624967da27acea5c5ac1d323",
+        "41b0165a1694b2be1af2f7872901bbd882619d64ef5d692f0375edcaa0e91a9f",
+        "26ff683e6b58ffcdb76077df98181dfc6b30dfa94809dda21e448de8fb130e29",
+        "1edaaa557b47ee6eeffc99d1a108b6fc5b293fffaf2861a2f52273fe65167dc2"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/nH.e538ade63e9d.u8.gz",
+       "bytes": 6599375,
+       "sha256": "93e924254401dd700b08bd23ab90fb07d34dc2f19584387948a576a042973a42"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -5.8929,
+       "p50": -5.0211,
+       "p99": -3.9328,
+       "max": -0.663
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000617,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "a6ea00db0105e4adce60cfd9d0c6bb3a5748c722214b12126fb6455ff5ef64b4",
+      "webp": {
+       "paths": [
+        "gas/L1/nH.a6ea00db0105.p0.webp",
+        "gas/L1/nH.a6ea00db0105.p1.webp",
+        "gas/L1/nH.a6ea00db0105.p2.webp",
+        "gas/L1/nH.a6ea00db0105.p3.webp"
+       ],
+       "bytes": [
+        1456274,
+        1810868,
+        1870490,
+        1633400
+       ],
+       "sha256": [
+        "34e3cf8940e93e7830f0e546850d5a48e973e4506ed4f25a32d1580a2f12e601",
+        "a8cd7a4b95f895c959f9972cf2d0fea5d2717d2d79d8fb575f7b719a314e71a9",
+        "dd2344d4615751398c1a87af7fc0e3850923f5575610608e29e3679043c111ed",
+        "cb8dba017817aa672be2babe420a0ac64de26aad64727ee2a563b5190f66c9af"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/nH.a6ea00db0105.u8.gz",
+       "bytes": 10449470,
+       "sha256": "13d0b0ec223b7fc242e844e89945a3513d82192f9a5f13460725ada7c885af1f"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -5.1789,
+       "p50": -4.3356,
+       "p99": -2.6405,
+       "max": 0.0377
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.029958,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "df323947788b9e9d105a5e08f6897164875ceb3b923a250657d1bee9f23a4eb7",
+      "webp": {
+       "paths": [
+        "gas/L2/nH.df323947788b.p0.webp",
+        "gas/L2/nH.df323947788b.p1.webp",
+        "gas/L2/nH.df323947788b.p2.webp",
+        "gas/L2/nH.df323947788b.p3.webp"
+       ],
+       "bytes": [
+        1038812,
+        1483816,
+        1537042,
+        1105286
+       ],
+       "sha256": [
+        "56fcef8cb2035c648b14493d6994157a6f81686b447fb34264536cc271e74d36",
+        "64907a3185cad1577add6d8358624967dfba8455f094d5062bc4840ebc31ff99",
+        "e683068a3c6597e39cbdec3d47de12a5edacb8869e8f241c79fbbb1de3310100",
+        "124621b176267ee1fe1f73c544b74e977521bf3085eef4dc6ec28814f1f53b2a"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/nH.df323947788b.u8.gz",
+       "bytes": 9616146,
+       "sha256": "6a11019c8cc2a768b707c2bea37018f9eff0f8a54b4b525816bb2a4e5c12c93b"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -4.4812,
+       "p50": -3.4154,
+       "p99": -0.8606,
+       "max": 0.3457
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.038825,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9727b40fbe611ffdf6575bd49c76e407bca0e129da9cee1940550edce90a4c02",
+      "webp": {
+       "paths": [
+        "gas/L3/nH.9727b40fbe61.p0.webp",
+        "gas/L3/nH.9727b40fbe61.p1.webp",
+        "gas/L3/nH.9727b40fbe61.p2.webp",
+        "gas/L3/nH.9727b40fbe61.p3.webp"
+       ],
+       "bytes": [
+        538222,
+        969928,
+        954648,
+        623462
+       ],
+       "sha256": [
+        "30a4d14aa2ad58178134dd39970ff096b3820b0c4345671bbfeec407b1026c66",
+        "55b307f05d3ef783fed5691be87590cdc422f0c67640f3760d8a8935e9532568",
+        "7f5a4e9bef6f35bccca20169ce3488b7c4a6dff9f9bf201749f01381ebe4b30d",
+        "8a0cd0e13511e7000bc2c12fec7aa827e156b3f15e3ce3950f464375118ff2c1"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/nH.9727b40fbe61.u8.gz",
+       "bytes": 5865737,
+       "sha256": "ff0ac918d7dd9a3b2adcfd81f6383bc2e65b454a6b3b70ec401873964625e93b"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -4.2256,
+       "p50": -3.1495,
+       "p99": -0.4015,
+       "max": 0.6542
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.166699,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -6.0,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "658c1f94e2d3bd75e2e862cb2a498ba63aa4a2bc5b6dd8118bb9c87c52cda55a",
+      "webp": {
+       "paths": [
+        "gas/L4/nH.658c1f94e2d3.p0.webp",
+        "gas/L4/nH.658c1f94e2d3.p1.webp",
+        "gas/L4/nH.658c1f94e2d3.p2.webp",
+        "gas/L4/nH.658c1f94e2d3.p3.webp"
+       ],
+       "bytes": [
+        228700,
+        358086,
+        352912,
+        256808
+       ],
+       "sha256": [
+        "321f2a23fa61bc6537267d311b9a209d0997c609412f089c6ba2e85814378720",
+        "0ca81bf96d3bc88a861378dd85b7674d204754b9c4f576182ce2bcf6b6f66e92",
+        "2ccda7b0c0d83a3201c64edd87101d4597d4b1f229ddb882dd5f309ba11ffb05",
+        "7874316ab615ef26ccad677b3ef739c9005ad7a0eff782e082ab08877a3627d1"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/nH.658c1f94e2d3.u8.gz",
+       "bytes": 2188191,
+       "sha256": "77a1d5ee45df3aa2dc1975b70921dc37ea54e444c830b4e4e110c806f4737b4d"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -3.4113,
+       "p50": -2.6713,
+       "p99": -1.1739,
+       "max": -0.2278
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750149,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "T": {
+    "label": "T",
+    "units": "K",
+    "kind": "mass_weighted",
+    "source": "mass-weighted ('gas','temperature')",
+    "vmin": 3.9,
+    "vmax": 7.6,
+    "cmap": "inferno",
+    "proj": {
+     "kind": "weighted_mean",
+     "weight": "nH",
+     "units": "K",
+     "vmin": 5.2,
+     "vmax": 6.6
+    },
+    "vol_window": [
+     6.0,
+     7.6
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": 3.9,
+      "vmax": 7.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "7c213b202ab6621c7a2cd72a4c493807e9ca85c1f285db8a03b4b0bb0e5c2ff6",
+      "webp": {
+       "paths": [
+        "gas/L0/T.7c213b202ab6.p0.webp",
+        "gas/L0/T.7c213b202ab6.p1.webp",
+        "gas/L0/T.7c213b202ab6.p2.webp",
+        "gas/L0/T.7c213b202ab6.p3.webp"
+       ],
+       "bytes": [
+        602946,
+        1346462,
+        1369644,
+        607504
+       ],
+       "sha256": [
+        "6e33f6cd6b1c3a793813e8f74df549e559347aa98d2f3ebdb1365549e82351be",
+        "da16c10ca3a47960a7f1c293f59897fe7e088f28f6a2f7717f342c60a7f2a979",
+        "8dee174c0c7aa5217302f14dab2827175d84a282a8ebaa90fe210bc0fcf4887e",
+        "b56705dbd37342d305ffb1bf9e2cd26dc4dce3c290b4934ea38b85d1ecfd823e"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/T.7c213b202ab6.u8.gz",
+       "bytes": 5943505,
+       "sha256": "4a405ed23d933b456eabe6092542132fb4e1c87781b10c4fedb106733134b7ca"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": 4.88,
+       "p50": 5.7233,
+       "p99": 6.2509,
+       "max": 7.3091
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": 3.9,
+      "vmax": 7.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "49892af3e35ff9c180be3e6796b6546ce58b71a608e1a5f07e2dc8d1ab01ed97",
+      "webp": {
+       "paths": [
+        "gas/L1/T.49892af3e35f.p0.webp",
+        "gas/L1/T.49892af3e35f.p1.webp",
+        "gas/L1/T.49892af3e35f.p2.webp",
+        "gas/L1/T.49892af3e35f.p3.webp"
+       ],
+       "bytes": [
+        1179298,
+        1508752,
+        1484618,
+        1286314
+       ],
+       "sha256": [
+        "369196c5367f65a25d6fb567998130e5a2ae45d2feea98b22b740d402b5c4251",
+        "4eca145df0b13f256fd47cd45f8c691a032db8c35f7c1d50653885563ebcaf3b",
+        "678eb1833979c0eb1d9d93c683bcafc7d4e45c3ddff7590a4b370232eec708b6",
+        "5101b2b11be5223bbebc5490f9a3aaf3bda754a2c7db8dd42a816f9e8fdf2b25"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/T.49892af3e35f.u8.gz",
+       "bytes": 8722202,
+       "sha256": "d750c9eb570f823b6e0f4f5043ed75d4d5ab58b8767ed964df7111365f25f3e7"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": 4.1966,
+       "p50": 6.0641,
+       "p99": 6.6903,
+       "max": 7.5138
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.02943,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": 3.9,
+      "vmax": 7.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "db65a3bef17a00398bc23d86a134655ea1e7d203d6674a9e711c1cd6afe1a2a6",
+      "webp": {
+       "paths": [
+        "gas/L2/T.db65a3bef17a.p0.webp",
+        "gas/L2/T.db65a3bef17a.p1.webp",
+        "gas/L2/T.db65a3bef17a.p2.webp",
+        "gas/L2/T.db65a3bef17a.p3.webp"
+       ],
+       "bytes": [
+        1050048,
+        1505430,
+        1508326,
+        1110258
+       ],
+       "sha256": [
+        "8fcec2923790141ef167c967782fe3987d65141ac702bb37777cf6915bfb3139",
+        "5735a8facb4f908a3f4b093e055f9b42c035f6bf22e0aa5e243d7ebc3703762a",
+        "b69773f777777d382f38e5bac3d14c6b632c22eb61353416bf2dfed68ecb4c02",
+        "57ab273b65e56fec06b32b6a614d7b28e2a03143882e69d46dad32159885f180"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/T.db65a3bef17a.u8.gz",
+       "bytes": 9759475,
+       "sha256": "391413b0fcd2a9c81306458eb3c977af72ab8c9149587ceb3418b00ab02151c1"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": 3.9845,
+       "p50": 6.4013,
+       "p99": 7.2559,
+       "max": 7.5292
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037928,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": 3.9,
+      "vmax": 7.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "4319a8908dd63dbfc1d9057a52e60779bf770ff2737769991f5699cbe2603978",
+      "webp": {
+       "paths": [
+        "gas/L3/T.4319a8908dd6.p0.webp",
+        "gas/L3/T.4319a8908dd6.p1.webp",
+        "gas/L3/T.4319a8908dd6.p2.webp",
+        "gas/L3/T.4319a8908dd6.p3.webp"
+       ],
+       "bytes": [
+        506526,
+        928994,
+        899488,
+        612424
+       ],
+       "sha256": [
+        "3e51522f879bd69b0f4363314f0972a8437a79a6d5dd0abe2e7d132e36c98ba8",
+        "7d47144bac941a5cc5d8fc8689e5662ede67fd2262e1da8aacccc2db0e5faaf6",
+        "e4aff908c07bd39b71090abc874e900825b23eb36830690af23032c95fa35796",
+        "810f55a2ace67ca73f0c62c395cc9a553df3041657ae3d95a6779fe2e3e29ea8"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/T.4319a8908dd6.u8.gz",
+       "bytes": 6350206,
+       "sha256": "8b9359f4302cc8e8ab59f997d85b1713c9abcb5e3d4c11e07e1013ca7a54145f"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": 4.0067,
+       "p50": 6.5845,
+       "p99": 7.0917,
+       "max": 7.2621
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.165844,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": 3.9,
+      "vmax": 7.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "533159c8d1c0c4934c6364687500ee1357e27186b85fb7d321b3765c88ecfdb9",
+      "webp": {
+       "paths": [
+        "gas/L4/T.533159c8d1c0.p0.webp",
+        "gas/L4/T.533159c8d1c0.p1.webp",
+        "gas/L4/T.533159c8d1c0.p2.webp",
+        "gas/L4/T.533159c8d1c0.p3.webp"
+       ],
+       "bytes": [
+        256698,
+        393790,
+        404820,
+        299058
+       ],
+       "sha256": [
+        "4f8fe0110ffba85928a8270fb2df14f52b8ebf7886d62919a290acc723b92fb7",
+        "5b4d8a7b08a3daae25c78bad0930b30e77c26a25cbf6639680fd99e1d4a79fb9",
+        "9b739de4283d7390d5c8d106089420df4c03fa2a1c6815cd05ad3d364c267d55",
+        "aead7d5b60b60ed0bdc80cf1aa6a8f3d2922f304b5a857da128edffae1f1d2f3"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/T.533159c8d1c0.u8.gz",
+       "bytes": 2666288,
+       "sha256": "4c3ac4c1d42bc9e21d3ee834efdc18db47418dafa8577166c59f539d896a3fda"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": 4.9475,
+       "p50": 6.6977,
+       "p99": 6.9781,
+       "max": 6.9983
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750961,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "Z": {
+    "label": "Z",
+    "units": "Zsun",
+    "kind": "mass_weighted",
+    "source": "mass-weighted ('gas','metallicity') / Z_SUN",
+    "vmin": -2.8,
+    "vmax": 0.7,
+    "cmap": "cividis",
+    "proj": {
+     "kind": "weighted_mean",
+     "weight": "nH",
+     "units": "Zsun",
+     "vmin": -1.1,
+     "vmax": 0.5
+    },
+    "vol_window": [
+     -0.4,
+     0.7
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -2.8,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9f37c66a9739959b001f837e4b5af77debc8f87ddef6c311d7afef8b80b57c05",
+      "webp": {
+       "paths": [
+        "gas/L0/Z.9f37c66a9739.p0.webp",
+        "gas/L0/Z.9f37c66a9739.p1.webp",
+        "gas/L0/Z.9f37c66a9739.p2.webp",
+        "gas/L0/Z.9f37c66a9739.p3.webp"
+       ],
+       "bytes": [
+        656118,
+        1681878,
+        1708452,
+        699868
+       ],
+       "sha256": [
+        "90baae7801c64053ffba20ef395802c88fa1e7640006be394ddb38eac1185936",
+        "1ea53f28d31efb9bfa172a84c2454cedede748b2c86439a25b308d38587e5d78",
+        "d1294084b419eec6d1ed50108604eed37b6b6aad925d73923f8cd212bb478f4b",
+        "057eab68f5c1ffcaee3dc8143bff45d120320e7d7b8ab9962936defd027a8c50"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/Z.9f37c66a9739.u8.gz",
+       "bytes": 7503639,
+       "sha256": "52c8f8ffea50de0bb92616b1af3c39c01e265e89e9d936ea646e9d00aa0cf009"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -2.5223,
+       "p50": -0.5303,
+       "p99": 0.4333,
+       "max": 0.5994
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -2.8,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "31d8537f7847f69de570f1d66e22bfaf7b471a7fa74be5fb71549247e47325f8",
+      "webp": {
+       "paths": [
+        "gas/L1/Z.31d8537f7847.p0.webp",
+        "gas/L1/Z.31d8537f7847.p1.webp",
+        "gas/L1/Z.31d8537f7847.p2.webp",
+        "gas/L1/Z.31d8537f7847.p3.webp"
+       ],
+       "bytes": [
+        1079186,
+        1267646,
+        1378382,
+        1308946
+       ],
+       "sha256": [
+        "f7ef7c4becdc0253cadd603481332f79155ad8f795edc1406a576b3f8f5513b9",
+        "6e48177762911adbce7a4fa481f15259786119edcc5e463c052f85670fe8c0ef",
+        "ed61ad856e747124505a25500a0502004ca4f5ec46ffe9269f2067afe786d76a",
+        "b33de1c17b1b3b9739f4e68932276ff4cdcb501637b4b79853d75a680aee5f5a"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/Z.31d8537f7847.u8.gz",
+       "bytes": 9470946,
+       "sha256": "f45d5840072151bba3e477c4475f26e3b1bf8e29b9c51515a2650bce1f13681a"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -1.7401,
+       "p50": -0.3837,
+       "p99": 0.3654,
+       "max": 0.5919
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.02943,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -2.8,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "cfd07e89a9c494fca1c258b0cc36704cd1608ee83854aee5c1c8c737d99f023a",
+      "webp": {
+       "paths": [
+        "gas/L2/Z.cfd07e89a9c4.p0.webp",
+        "gas/L2/Z.cfd07e89a9c4.p1.webp",
+        "gas/L2/Z.cfd07e89a9c4.p2.webp",
+        "gas/L2/Z.cfd07e89a9c4.p3.webp"
+       ],
+       "bytes": [
+        744042,
+        795958,
+        856140,
+        762636
+       ],
+       "sha256": [
+        "78378a5a2a03639f81fa1a47e13e4e4704c4923bab06e0638a1a1f261dae0d6b",
+        "09f1360dfeeab6f332a5ef3f2d074c1a7db43e8f0bbb25b9b7e1ecaf823ca210",
+        "7a13f4d7badb00f943855092869c0ec063db70fc461cf11b978bbe559607e4a9",
+        "8dcb4f00f0cbd25dd25f9a3a60540f83baaf9210cd62aacee50308ba1eeec357"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/Z.cfd07e89a9c4.u8.gz",
+       "bytes": 5005905,
+       "sha256": "6da77decdbf979a9dceb65a0ff55be815dc5d16af0a99dbd6fe9eaa4c102ac10"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -0.3875,
+       "p50": -0.0065,
+       "p99": 0.4775,
+       "max": 0.5937
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037928,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -2.8,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "41d1e776610086c147f9823d30db61563abf928c52c2a33e59dc83bfcd7936e5",
+      "webp": {
+       "paths": [
+        "gas/L3/Z.41d1e7766100.p0.webp",
+        "gas/L3/Z.41d1e7766100.p1.webp",
+        "gas/L3/Z.41d1e7766100.p2.webp",
+        "gas/L3/Z.41d1e7766100.p3.webp"
+       ],
+       "bytes": [
+        263670,
+        424690,
+        494828,
+        445528
+       ],
+       "sha256": [
+        "98f7a7b58e4dc218abc2e1c567baa23750057ae8c4d37d639b22d88417bd6ebf",
+        "f5f7ac0457a03a2fb082e27394ea1ae9186f13c0fe672e32e970ebd5abfb06a0",
+        "e70c7838557fbe2c7702496352ec63f88f1b2e1c7f75af706d283f71e8206d67",
+        "d973463d18cf742d840591532c213ad71d7c2100e57f7b683aed8282a17fd427"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/Z.41d1e7766100.u8.gz",
+       "bytes": 2345750,
+       "sha256": "1f78fcf6b89d56f7800cade031e2fa18b28fd50329c8fcdc32b44e164dd051de"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -0.0201,
+       "p50": 0.3989,
+       "p99": 0.5557,
+       "max": 0.6114
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.165844,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -2.8,
+      "vmax": 0.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "f2cc6ccc11a6147aa6bf5f662ed8c9865339f336447000d7cec1bc931b949342",
+      "webp": {
+       "paths": [
+        "gas/L4/Z.f2cc6ccc11a6.p0.webp",
+        "gas/L4/Z.f2cc6ccc11a6.p1.webp",
+        "gas/L4/Z.f2cc6ccc11a6.p2.webp",
+        "gas/L4/Z.f2cc6ccc11a6.p3.webp"
+       ],
+       "bytes": [
+        111242,
+        198396,
+        176882,
+        140322
+       ],
+       "sha256": [
+        "34b42bbfca047a286d446c8dc634d361e6ca5d9284d47c7a63f70c6891b65615",
+        "9b7244194a8436b5734ff2e687d1bf1420acc9dab779dc434ceb7a25a4aa8594",
+        "2f190f8d3b0376e457007cd404c97b8d81ec32791112f754c5ca6c5a043d99cc",
+        "76b3b9e8e9a7584237f4c7ae9d3a0e57c4c59694e16367cf332826af0a56a73b"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/Z.f2cc6ccc11a6.u8.gz",
+       "bytes": 1053464,
+       "sha256": "3a81e1e9b6025e11e75a55ced77ae9cb823a164f0f96806c157a887470f76b49"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": 0.1534,
+       "p50": 0.5195,
+       "p99": 0.592,
+       "max": 0.6008
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750961,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "HI": {
+    "label": "n(H I)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','H_p0_number_density') * V_cell",
+    "vmin": -12.3,
+    "vmax": -0.6,
+    "cmap": "tng_ice",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 13.5,
+     "vmax": 21.9
+    },
+    "vol_window": [
+     -10.5,
+     -0.6
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -12.3,
+      "vmax": -0.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "0e7133e5802e50d3bdbb6698852a49c881603965f8dc089d047ee8e270dea200",
+      "webp": {
+       "paths": [
+        "gas/L0/HI.0e7133e5802e.p0.webp",
+        "gas/L0/HI.0e7133e5802e.p1.webp",
+        "gas/L0/HI.0e7133e5802e.p2.webp",
+        "gas/L0/HI.0e7133e5802e.p3.webp"
+       ],
+       "bytes": [
+        714382,
+        1667582,
+        1668324,
+        728750
+       ],
+       "sha256": [
+        "445c57199167f0f7696e73e79e1cf42be785fc958dc961c02f5e8153b605e5b2",
+        "1ad230282cadbe08b28991abb7fb1fc98cf99235c08e529ec03a9b9baa085c02",
+        "0d15dd2b1c619ee8eb83ddfbb6a5549d8575509825081e4147841b508922fa62",
+        "2bd4676b556a277ccf35b73b00e12ce43b4f38afc9cc47447a7856451e81839f"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/HI.0e7133e5802e.u8.gz",
+       "bytes": 6402214,
+       "sha256": "2e5c2e28f6cb3ade37a1b096f1d6ca368593979817dea3b5efa9f394c4336088"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -12.1253,
+       "p50": -10.8142,
+       "p99": -6.6784,
+       "max": -1.3732
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.0,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -12.3,
+      "vmax": -0.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "30b9827ae61045d78f0815121132efbaeebf288804df0be1a08eec4abbd82742",
+      "webp": {
+       "paths": [
+        "gas/L1/HI.30b9827ae610.p0.webp",
+        "gas/L1/HI.30b9827ae610.p1.webp",
+        "gas/L1/HI.30b9827ae610.p2.webp",
+        "gas/L1/HI.30b9827ae610.p3.webp"
+       ],
+       "bytes": [
+        1331202,
+        1747202,
+        1772634,
+        1505914
+       ],
+       "sha256": [
+        "f0864223e47c8a7814e21bd2f064adf257091a853d9e07bf57625ed40b724faa",
+        "ad51de40571f3dad9fb84cabf52b040a65adde3eaa2847a4bb01123a35224b61",
+        "1ee3a73f23c3ec80316b22650102882b49ff168c7d7898f905a8f3187efea40e",
+        "153fa085e337bb637a5ccd626e18d80f00bfa3bc202b9e57f7b997d7e5060076"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/HI.30b9827ae610.u8.gz",
+       "bytes": 9770157,
+       "sha256": "ce5bbe7bbb5165cd12a80bf10705b446bac169a38950cb5034bd2547d3effab0"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -11.578,
+       "p50": -10.494,
+       "p99": -3.0147,
+       "max": -1.0942
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.002137,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -12.3,
+      "vmax": -0.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "d6769358db6fcefadaf375ab7f25780d95007944ad9b0d0ed31e9d9065769b89",
+      "webp": {
+       "paths": [
+        "gas/L2/HI.d6769358db6f.p0.webp",
+        "gas/L2/HI.d6769358db6f.p1.webp",
+        "gas/L2/HI.d6769358db6f.p2.webp",
+        "gas/L2/HI.d6769358db6f.p3.webp"
+       ],
+       "bytes": [
+        1178814,
+        1697122,
+        1709356,
+        1245140
+       ],
+       "sha256": [
+        "9711e158279443cf9e3cfb4a9ada370c95dae741b39189249afb4251d41153ce",
+        "7c272c806beadd606956e4740e197222851e69bb5f45a3dba1772811a1f1cf78",
+        "561e92472e3d7e6c06ec5af1dbb4e937f278b33ed52bbb36069390369705c7b2",
+        "1d72b40a484ab0bc47ffd739641ffc2bfbbcc36c29645c229f5dc37d9eb459e9"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/HI.d6769358db6f.u8.gz",
+       "bytes": 10241594,
+       "sha256": "26e8185b80720afcaa680d2dd90a4716867592032249bb035ac8c8314823fe1b"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -11.8703,
+       "p50": -9.9224,
+       "p99": -1.1959,
+       "max": -0.6569
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.042632,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -12.3,
+      "vmax": -0.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "973340e399c4ad504ee39c229b911b8573effeb597bf98d1c16dc4b7efa1be42",
+      "webp": {
+       "paths": [
+        "gas/L3/HI.973340e399c4.p0.webp",
+        "gas/L3/HI.973340e399c4.p1.webp",
+        "gas/L3/HI.973340e399c4.p2.webp",
+        "gas/L3/HI.973340e399c4.p3.webp"
+       ],
+       "bytes": [
+        544986,
+        1113094,
+        1087292,
+        661528
+       ],
+       "sha256": [
+        "aaed7de07ad5770b6c1fee0b83fb6848fcb3233cdb4bb24fcb92093824ddf300",
+        "7db55fa2784ddef246608d09a9821f520dab4d5dfd9e1452f172ad3b72559a4e",
+        "659d25cd8d681a697f4b4777c0ec3ce8eb7e193629afe87a9ef0c0f96eff8575",
+        "829548c4a0b5fc583a2ca5d2f71da981d05e73780151a5105304689c7bfdcd69"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/HI.973340e399c4.u8.gz",
+       "bytes": 6339666,
+       "sha256": "b9c2b403f4672d4328958c5cca20f01dd032792c42931767741f3e5c957b97d9"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -11.3424,
+       "p50": -9.826,
+       "p99": -0.9888,
+       "max": -0.6164
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.189993,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -12.3,
+      "vmax": -0.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "eb434f52439bdba2359319fff33a364a7cb1e97bce328211c63b65fa6cc5daab",
+      "webp": {
+       "paths": [
+        "gas/L4/HI.eb434f52439b.p0.webp",
+        "gas/L4/HI.eb434f52439b.p1.webp",
+        "gas/L4/HI.eb434f52439b.p2.webp",
+        "gas/L4/HI.eb434f52439b.p3.webp"
+       ],
+       "bytes": [
+        258602,
+        427194,
+        461452,
+        349726
+       ],
+       "sha256": [
+        "d432b82cd9591c465dd62d904d972b5f8ee64e4db74b344d6ec8aadda1963c3a",
+        "d2ba9a0e977aac934d81ab9242933efd84346dcc99ef4456881057b7dd71c60d",
+        "74e5c875317be7c20df9fcde1fcb373a08b9134ea5b07e1983dfa1c00e86ccf1",
+        "c45fda712dcb2dab3e4214dc87a5596c814efe55bcd03a3f34be74a3930fd049"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/HI.eb434f52439b.u8.gz",
+       "bytes": 2993381,
+       "sha256": "d3ca5579a89ae54b18af0c9ae8d9474437263af6315c3967db055b4cc6b5d350"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -10.4251,
+       "p50": -9.5475,
+       "p99": -1.3698,
+       "max": -0.618
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.755287,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "MgII": {
+    "label": "n(Mg II)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','Mg_p1_number_density') * V_cell",
+    "vmin": -24.9,
+    "vmax": -4.5,
+    "cmap": "tng_ice",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 8.1,
+     "vmax": 17.7
+    },
+    "vol_window": [
+     -15.3,
+     -4.5
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -24.9,
+      "vmax": -4.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "181651c456f684e7c759f0d6a13254d75b0874534a397fe4125248adeaa8772a",
+      "webp": {
+       "paths": [
+        "gas/L0/MgII.181651c456f6.p0.webp",
+        "gas/L0/MgII.181651c456f6.p1.webp",
+        "gas/L0/MgII.181651c456f6.p2.webp",
+        "gas/L0/MgII.181651c456f6.p3.webp"
+       ],
+       "bytes": [
+        418828,
+        1269024,
+        1445974,
+        621736
+       ],
+       "sha256": [
+        "d3b7341dac1b1e78da472552bb24072c4776caee549ad48f552c45a93ef93ae5",
+        "92b6f24632bc29d7135c6d05c60aec929bbc384ba8a5abe0c3ecd4efa9b7a1bc",
+        "75bbfd0bd2df314d25705bcb75d351b243ca2e50339feb97bad0c11baeb64faa",
+        "67e5f20be7ad995c2ef115a6a568c9dfd6771761076fa139bd4b94fb40281397"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/MgII.181651c456f6.u8.gz",
+       "bytes": 4335384,
+       "sha256": "f9e399f06ae36a05ec7b3a4f3f8c220aa4c089b6e78acfcad1b0144d1f5e3df4"
+      },
+      "stats": {
+       "frac_empty": 0.74698,
+       "p01": -23.9604,
+       "p50": -18.6679,
+       "p99": -10.2469,
+       "max": -5.5727
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.0,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -24.9,
+      "vmax": -4.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "334c9d04841687ac77d045db80e0c1ea840f33b8aa157085f6aeeb2719e4aeac",
+      "webp": {
+       "paths": [
+        "gas/L1/MgII.334c9d048416.p0.webp",
+        "gas/L1/MgII.334c9d048416.p1.webp",
+        "gas/L1/MgII.334c9d048416.p2.webp",
+        "gas/L1/MgII.334c9d048416.p3.webp"
+       ],
+       "bytes": [
+        631012,
+        917514,
+        820780,
+        724692
+       ],
+       "sha256": [
+        "3e6d1e6182ddcec8ccea62611147945149d60820b504cdfc29d1e81577a80fc5",
+        "e55cd208cc235421777d0257d135cf0f128bca054ddeab45056a5d38598869e6",
+        "3d2ae9974413282f66ca3bfc757858533581a88a9f455fde2598510a14a45697",
+        "5b57f6c5632d4c679a2efcb02aed4c4bf64ce544757861bb8141ba35484354b7"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/MgII.334c9d048416.u8.gz",
+       "bytes": 3816090,
+       "sha256": "ba0c11008f8630bb63940114673c5c1f040cf99cea43a95ca939bb3db8ef8a00"
+      },
+      "stats": {
+       "frac_empty": 0.787292,
+       "p01": -22.4141,
+       "p50": -15.2508,
+       "p99": -7.0088,
+       "max": -5.0758
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.000765,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -24.9,
+      "vmax": -4.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "66fba402d73d3f8d59dd4f2c5ce1a48931c223a3af8480b28eae3fca06ced1c0",
+      "webp": {
+       "paths": [
+        "gas/L2/MgII.66fba402d73d.p0.webp",
+        "gas/L2/MgII.66fba402d73d.p1.webp",
+        "gas/L2/MgII.66fba402d73d.p2.webp",
+        "gas/L2/MgII.66fba402d73d.p3.webp"
+       ],
+       "bytes": [
+        682134,
+        1266944,
+        1159890,
+        593270
+       ],
+       "sha256": [
+        "2c9553249cb96032823dc09b64002cce3cc7d1f8ce9939003a0c19c0029ce2b8",
+        "99c9ef839b11e4c28c5b0745fee7181eeb2fa9f87028848bb615dc2d46193b0c",
+        "8f6da80cf6d939786643102505d8bfa9f930609ce33bbbe105755077adb7a812",
+        "3e838da20cfa7383adfab9d444feacb05d3431d1919646babec22d45cd5719f3"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/MgII.66fba402d73d.u8.gz",
+       "bytes": 5454722,
+       "sha256": "8bf75aa50442c879acb29eb7d68a74b70c07da5c85e5b16e5f84d89ba5842a4f"
+      },
+      "stats": {
+       "frac_empty": 0.571143,
+       "p01": -18.9914,
+       "p50": -8.3863,
+       "p99": -5.286,
+       "max": -4.6771
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.012949,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -24.9,
+      "vmax": -4.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "ee3b1ed5be18547c7cfdb6019163a052a74cd1900fac59a56f81d14b0e0cabc3",
+      "webp": {
+       "paths": [
+        "gas/L3/MgII.ee3b1ed5be18.p0.webp",
+        "gas/L3/MgII.ee3b1ed5be18.p1.webp",
+        "gas/L3/MgII.ee3b1ed5be18.p2.webp",
+        "gas/L3/MgII.ee3b1ed5be18.p3.webp"
+       ],
+       "bytes": [
+        218928,
+        914918,
+        844592,
+        226176
+       ],
+       "sha256": [
+        "b394473c583f8a47661b636527297b6919919203040f28b79e8c6622302b5ace",
+        "c5ae70310c1d1b3a37388c01394b1186d9d43ce456e5910f25f26406f61bc39d",
+        "76acb2ca222bfb4fcf9d096245ed61102659aca8368108d5be5dc414378cca27",
+        "e962f82d7dde18de8a5c84d4984e337186e79091974e4dc53c5bdd99aec06744"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/MgII.ee3b1ed5be18.u8.gz",
+       "bytes": 3752263,
+       "sha256": "70383cbfc59b4577b07a6d049d0a0596085dfc9e020f1eda5d90f02021163143"
+      },
+      "stats": {
+       "frac_empty": 0.538534,
+       "p01": -17.7207,
+       "p50": -7.0289,
+       "p99": -4.8869,
+       "max": -4.524
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.178027,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -24.9,
+      "vmax": -4.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "01876998a590df0346f810e41d34b307d3c163de72d0c7cc4e688a3428f20344",
+      "webp": {
+       "paths": [
+        "gas/L4/MgII.01876998a590.p0.webp",
+        "gas/L4/MgII.01876998a590.p1.webp",
+        "gas/L4/MgII.01876998a590.p2.webp",
+        "gas/L4/MgII.01876998a590.p3.webp"
+       ],
+       "bytes": [
+        158024,
+        309132,
+        361258,
+        233814
+       ],
+       "sha256": [
+        "53b52e6f7c1c3a70f516848d0fd70f30d50fab96f7e385a6e92f84286256c8f3",
+        "098eb417a5c1f54b872524d97451f917662ca24c9d463e2b8c43d5af7c52e2d5",
+        "143309bc38d76704829aa0fc8cfd71e31a29256325b06f632a0256b86a3c4586",
+        "b35af6788e4cb39abc5de91610b8cba8a2e9c6e16e260b689192d9bc97543b31"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/MgII.01876998a590.u8.gz",
+       "bytes": 2050099,
+       "sha256": "da6914c367fc4a56aa7cd6a6012707cbba8d3d86122387b06b28ea36f740da70"
+      },
+      "stats": {
+       "frac_empty": 0.615421,
+       "p01": -19.0374,
+       "p50": -12.0788,
+       "p99": -5.4157,
+       "max": -4.9233
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.761533,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "SiII": {
+    "label": "n(Si II)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','Si_p1_number_density') * V_cell",
+    "vmin": -25.2,
+    "vmax": -4.3,
+    "cmap": "tng_ice",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 8.9,
+     "vmax": 17.9
+    },
+    "vol_window": [
+     -13.3,
+     -4.3
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -25.2,
+      "vmax": -4.3,
+      "raw_bytes": 16777216,
+      "raw_sha256": "8ed6d15253f274e3db282e59756c40bcb5051b1383d3b3d7ce6b0f8779bb413a",
+      "webp": {
+       "paths": [
+        "gas/L0/SiII.8ed6d15253f2.p0.webp",
+        "gas/L0/SiII.8ed6d15253f2.p1.webp",
+        "gas/L0/SiII.8ed6d15253f2.p2.webp",
+        "gas/L0/SiII.8ed6d15253f2.p3.webp"
+       ],
+       "bytes": [
+        253126,
+        747854,
+        912064,
+        341762
+       ],
+       "sha256": [
+        "1e61887f7265bd2545ca5e5363214ed994904dcb873ea275597a67ac983e37e9",
+        "8d99c645faaa216e9d5cef0a41d43c3827df21e15cc94ef39d4c59415e3f660c",
+        "890bb5454052dcb174e576b3a6276a258f1b6950c7f44402b29905a21f6d64ed",
+        "3d3512dbc2432bc00d7aaf4e4f652f88dfef6de9e30ddae24ddbaab5ea5f6aa8"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/SiII.8ed6d15253f2.u8.gz",
+       "bytes": 2460900,
+       "sha256": "e5a8d7913a69376186fa34963ff0950a8540f1cb32abb3d970857c3d3cd3459c"
+      },
+      "stats": {
+       "frac_empty": 0.87828,
+       "p01": -24.1953,
+       "p50": -18.2139,
+       "p99": -8.9894,
+       "max": -5.3918
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.0,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -25.2,
+      "vmax": -4.3,
+      "raw_bytes": 16777216,
+      "raw_sha256": "05f885aa5bffac2b009af80f2ec54a06e5eb57a0409c849586654302a38e30fb",
+      "webp": {
+       "paths": [
+        "gas/L1/SiII.05f885aa5bff.p0.webp",
+        "gas/L1/SiII.05f885aa5bff.p1.webp",
+        "gas/L1/SiII.05f885aa5bff.p2.webp",
+        "gas/L1/SiII.05f885aa5bff.p3.webp"
+       ],
+       "bytes": [
+        490134,
+        836940,
+        741084,
+        606116
+       ],
+       "sha256": [
+        "051725eb4a4d1be906725f76ed20cfba004930c52b1fbb52ea59aa2b1aa4e19a",
+        "62a1bfbc8b60fab021b84589d83f55a163058fcf120722aabc21e34962609ffa",
+        "b7d2368608edb141fc7374e1f1d5a45c607aa0f5a8605d2bb4220fccf344960e",
+        "b623841dc57af2cf1eb175ad18ccf4c376f2e8cbc20d0f3f0f1d962bc2c540c8"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/SiII.05f885aa5bff.u8.gz",
+       "bytes": 3229066,
+       "sha256": "d6ddfc3d04b9f0fd80fac5831d4800ae3eb3f9d552d8b5aef2451918d20770c7"
+      },
+      "stats": {
+       "frac_empty": 0.824845,
+       "p01": -22.2361,
+       "p50": -13.2311,
+       "p99": -6.6733,
+       "max": -4.8815
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.001402,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -25.2,
+      "vmax": -4.3,
+      "raw_bytes": 16777216,
+      "raw_sha256": "162c122f70ee8c8e9def8eccb4587e01b1f73176991afc24f5f39c21137cc12d",
+      "webp": {
+       "paths": [
+        "gas/L2/SiII.162c122f70ee.p0.webp",
+        "gas/L2/SiII.162c122f70ee.p1.webp",
+        "gas/L2/SiII.162c122f70ee.p2.webp",
+        "gas/L2/SiII.162c122f70ee.p3.webp"
+       ],
+       "bytes": [
+        653792,
+        1210774,
+        1101390,
+        555878
+       ],
+       "sha256": [
+        "f50a3ef0361fd328db1340140fe4c4710222e832089918036fb7cf165e071d76",
+        "79898bf9b9f83178b1a43eb14ce5e13449efea3a2516d55fc7c1c946352a3197",
+        "af487b156ce583152502611a88cb9411357fa1f4c8fcf1c5630a239d4cdf3f51",
+        "a7ef6ade450e9b54147fa2765eb4919f10723f9070526d741e7c78b8331184d1"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/SiII.162c122f70ee.u8.gz",
+       "bytes": 5145183,
+       "sha256": "1a601a8ed7fabf6bab06c6de1bd65bf2a9079e5f5d44e0d6a4e173b64ff9c783"
+      },
+      "stats": {
+       "frac_empty": 0.580359,
+       "p01": -19.0137,
+       "p50": -7.9296,
+       "p99": -5.1029,
+       "max": -4.5389
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.015479,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -25.2,
+      "vmax": -4.3,
+      "raw_bytes": 16777216,
+      "raw_sha256": "f03e87d3f5c60cd37aa1efbe0912491139e85c6638c473abe1a5f02364d9bca0",
+      "webp": {
+       "paths": [
+        "gas/L3/SiII.f03e87d3f5c6.p0.webp",
+        "gas/L3/SiII.f03e87d3f5c6.p1.webp",
+        "gas/L3/SiII.f03e87d3f5c6.p2.webp",
+        "gas/L3/SiII.f03e87d3f5c6.p3.webp"
+       ],
+       "bytes": [
+        214930,
+        883622,
+        810714,
+        214494
+       ],
+       "sha256": [
+        "99801778f6d0677cd0049609bde1580ccee1537ced91b17cb03394b9a01b9973",
+        "c883524590f153ad692ddc58c93eb7ccbcfcae6f45d8f6411b1babde94fc8e25",
+        "8590795b197576520d90184c8626bcf3740dc23ab33f16a315ed6e7855700791",
+        "221a419b70b158f4d0fc195e10505545c68ce713d927dc60c3ca573ce4912943"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/SiII.f03e87d3f5c6.u8.gz",
+       "bytes": 3570868,
+       "sha256": "b48992e91683fefa53bb518546efd78516ab1f74fa4e0fefbc69a4d693e30d11"
+      },
+      "stats": {
+       "frac_empty": 0.54334,
+       "p01": -18.0553,
+       "p50": -6.7483,
+       "p99": -4.7014,
+       "max": -4.3262
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.174369,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -25.2,
+      "vmax": -4.3,
+      "raw_bytes": 16777216,
+      "raw_sha256": "a00af041cdcc08b21e7f403addcf11cd3193f8d545aa99d8c9632cc97c6eccb7",
+      "webp": {
+       "paths": [
+        "gas/L4/SiII.a00af041cdcc.p0.webp",
+        "gas/L4/SiII.a00af041cdcc.p1.webp",
+        "gas/L4/SiII.a00af041cdcc.p2.webp",
+        "gas/L4/SiII.a00af041cdcc.p3.webp"
+       ],
+       "bytes": [
+        144010,
+        288484,
+        356956,
+        228642
+       ],
+       "sha256": [
+        "c33a6a6408d14871d58378a525b921bb9c05ae264df63a889110ba8cd5b6871b",
+        "f94c4dca9dafe16ed234f4d5d7714cf269fbfa07b6b8ba9eca71bda90030ecf8",
+        "7da09778dca887e41a5110df10e63f0328d17430d4c71f801eb2f18e5f260c7a",
+        "2381a7da1293e1610801b20864d9a45bf75b1672c359b339782f9737bb357ac7"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/SiII.a00af041cdcc.u8.gz",
+       "bytes": 1967305,
+       "sha256": "cd64b42c7b0dc864759e44d19c6f456504ade3618482370b81f94f3e37b5adae"
+      },
+      "stats": {
+       "frac_empty": 0.624809,
+       "p01": -19.2847,
+       "p50": -10.5037,
+       "p99": -5.279,
+       "max": -4.7387
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.780008,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "CII": {
+    "label": "n(C II)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','C_p1_number_density') * V_cell",
+    "vmin": -24.0,
+    "vmax": -2.9,
+    "cmap": "tng_ice",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 10.6,
+     "vmax": 19.1
+    },
+    "vol_window": [
+     -12.9,
+     -2.9
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -24.0,
+      "vmax": -2.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "55731c5e1cd6609e79039ef16fa777a3e257eb85b7c534d6be6beaedee16d27f",
+      "webp": {
+       "paths": [
+        "gas/L0/CII.55731c5e1cd6.p0.webp",
+        "gas/L0/CII.55731c5e1cd6.p1.webp",
+        "gas/L0/CII.55731c5e1cd6.p2.webp",
+        "gas/L0/CII.55731c5e1cd6.p3.webp"
+       ],
+       "bytes": [
+        450564,
+        1293362,
+        1496344,
+        697622
+       ],
+       "sha256": [
+        "4af43480b6257cd47c12fe57cd9e2ad5570c4f5b1dba914880283e0154b6cbc7",
+        "177ee7fec47fb1125e39cefd831356f33148845293a1896fb834963deaea0f40",
+        "2b198a161dbc2da671f82aeee34f2a0803ad09b8e44652e042f6fcd0d18f231a",
+        "1dfc5acf143af986cab0511afbed3bd266410a49953d1aaece581237a710bdbb"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/CII.55731c5e1cd6.u8.gz",
+       "bytes": 4621860,
+       "sha256": "c16f008fd7e408766dc530df6b21ebccd11549a4ad0a98b42eecd3c92815612d"
+      },
+      "stats": {
+       "frac_empty": 0.735897,
+       "p01": -22.9955,
+       "p50": -17.5513,
+       "p99": -8.5024,
+       "max": -4.1154
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.0,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -24.0,
+      "vmax": -2.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "21a52bfdcaf0532cee3f2c2bb63d8a71ed1ff2336fc4a21d489595fa17f9db99",
+      "webp": {
+       "paths": [
+        "gas/L1/CII.21a52bfdcaf0.p0.webp",
+        "gas/L1/CII.21a52bfdcaf0.p1.webp",
+        "gas/L1/CII.21a52bfdcaf0.p2.webp",
+        "gas/L1/CII.21a52bfdcaf0.p3.webp"
+       ],
+       "bytes": [
+        653588,
+        949156,
+        847122,
+        759502
+       ],
+       "sha256": [
+        "15d7d0d812d50d5b69d2d1499f8b6909f639fd234028049c3a07eaec8276a0f9",
+        "c4a556d9bae55fbbacc68b5593a044504d8a5006f0503a3aeeb9a11d114bbe3c",
+        "9df743c21950bbf873c96ecf3c77be9b936a01053c9f34275044c8aa36ac93c2",
+        "31e6d7292e00fdfaa11b63d9452a248cf8c6ce5d11d81bf3c638e3077948ac41"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/CII.21a52bfdcaf0.u8.gz",
+       "bytes": 3914260,
+       "sha256": "281815742071da495789347bea1b5300ee2ed013826d5d23ca3d56033ae59bfa"
+      },
+      "stats": {
+       "frac_empty": 0.780663,
+       "p01": -21.7922,
+       "p50": -12.8975,
+       "p99": -5.9458,
+       "max": -3.4854
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.001104,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -24.0,
+      "vmax": -2.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "8f95dfa4ad128d3f6f3167f1bd44e625349ea1f26b5af6e0ad995cbb14e4726f",
+      "webp": {
+       "paths": [
+        "gas/L2/CII.8f95dfa4ad12.p0.webp",
+        "gas/L2/CII.8f95dfa4ad12.p1.webp",
+        "gas/L2/CII.8f95dfa4ad12.p2.webp",
+        "gas/L2/CII.8f95dfa4ad12.p3.webp"
+       ],
+       "bytes": [
+        665298,
+        1193522,
+        1095950,
+        579722
+       ],
+       "sha256": [
+        "7e70ea075a9bf1b39edb8d8e0581a6554c8df988da8f41f7776c48dc66cd35ed",
+        "c6cb393c7d1e5fae1673d709ba263bf26b63a2f8a0a0e216526d908befe8f918",
+        "71edef208c4d60b9e4eed0407512012c112a4005c0568be0a24a1ef9cd15858a",
+        "7a9f9e402d66a58511ab71d6969e7988fe8ec75f58dfc2239c512c0955443bff"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/CII.8f95dfa4ad12.u8.gz",
+       "bytes": 5111276,
+       "sha256": "95cc1f4b1e35dad8665078eeed5fd6bedb607b80f73d6b0d8b8905876c109452"
+      },
+      "stats": {
+       "frac_empty": 0.568151,
+       "p01": -18.472,
+       "p50": -6.9671,
+       "p99": -3.9229,
+       "max": -3.2522
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.009509,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -24.0,
+      "vmax": -2.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "84c7f126a933155acf66cbc9c79d51e30f254f4326c04dd7c08bad92dd199fba",
+      "webp": {
+       "paths": [
+        "gas/L3/CII.84c7f126a933.p0.webp",
+        "gas/L3/CII.84c7f126a933.p1.webp",
+        "gas/L3/CII.84c7f126a933.p2.webp",
+        "gas/L3/CII.84c7f126a933.p3.webp"
+       ],
+       "bytes": [
+        214550,
+        865576,
+        799558,
+        219318
+       ],
+       "sha256": [
+        "88f505186f8b4550cca739237ff93b593fd8e08701b0257d0b69e4523a3562c9",
+        "53fd06be04d21c388fa8f5efc4e67b106256a9b317ff53dc0733e6bb3c767f72",
+        "e3e6f059a84d67c984c51577a0f010c3bd5bb7dce5a6663dd1349975098aa0cb",
+        "8cabfc29035d67145fc27999bf6c5350d546a3e0afbf835392ad1056cb680b08"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/CII.84c7f126a933.u8.gz",
+       "bytes": 3469250,
+       "sha256": "dbebce73b46b57311b60e5454b1a060a972a9483f39a42e9e51885567163811a"
+      },
+      "stats": {
+       "frac_empty": 0.537605,
+       "p01": -16.935,
+       "p50": -5.719,
+       "p99": -3.3961,
+       "max": -2.9101
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.144254,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -24.0,
+      "vmax": -2.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "aac20b68f3b4af54da785107316d1a4388eda98bb579ea3733e88a32d46f0146",
+      "webp": {
+       "paths": [
+        "gas/L4/CII.aac20b68f3b4.p0.webp",
+        "gas/L4/CII.aac20b68f3b4.p1.webp",
+        "gas/L4/CII.aac20b68f3b4.p2.webp",
+        "gas/L4/CII.aac20b68f3b4.p3.webp"
+       ],
+       "bytes": [
+        156846,
+        293118,
+        343328,
+        217710
+       ],
+       "sha256": [
+        "cbad7a30bd6741f81d6c129131296d0a90cee8b6d26f8c2afeea4aca330e2e48",
+        "9018e75f3201dfd4edeb944c2174e0dce723863c752b873270f8a3bb40257488",
+        "5ea2b93b917b0d9635e005157a460b9ace956ed9cb006427f1144d58ff41993b",
+        "7ce2db05e4f4aadf9eb43b4b03aa7d8d15f1dc417e8642e6d492d7ea23ba2d2c"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/CII.aac20b68f3b4.u8.gz",
+       "bytes": 1933491,
+       "sha256": "9fa400816e24ffaf7cb735b7578d0a3a703956460285c612983f8daa5aab596a"
+      },
+      "stats": {
+       "frac_empty": 0.615421,
+       "p01": -18.2032,
+       "p50": -8.8674,
+       "p99": -4.4357,
+       "max": -3.7759
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.820127,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "SiIII": {
+    "label": "n(Si III)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','Si_p2_number_density') * V_cell",
+    "vmin": -23.5,
+    "vmax": -3.5,
+    "cmap": "tng_ice",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 10.0,
+     "vmax": 18.2
+    },
+    "vol_window": [
+     -16.7,
+     -3.5
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -23.5,
+      "vmax": -3.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "6cf874cc3c45f12eb8ae538d0a8f90a4a0a3758435cb32ff11df45a1701c9a67",
+      "webp": {
+       "paths": [
+        "gas/L0/SiIII.6cf874cc3c45.p0.webp",
+        "gas/L0/SiIII.6cf874cc3c45.p1.webp",
+        "gas/L0/SiIII.6cf874cc3c45.p2.webp",
+        "gas/L0/SiIII.6cf874cc3c45.p3.webp"
+       ],
+       "bytes": [
+        748954,
+        1723758,
+        1770836,
+        774042
+       ],
+       "sha256": [
+        "10487a97af3b48a37bcf97e4a7af8ffe9cb44093deb733091a433db2eaba57a1",
+        "78707d83a3ffb01be53233ce91caac87002ecf9bc834989875a6f9f44e7580e1",
+        "e57208d897d80155d1ba7bd5342f4a4590db4c95b8cf9c97610e96c19a1cc6d4",
+        "d76af66add42a88f54364cec08c200597ee8f397561874e297b51ec0a9d84ed5"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/SiIII.6cf874cc3c45.u8.gz",
+       "bytes": 6777591,
+       "sha256": "9e5bd5af8cf8254c1beca388dd085925b5c5c4362ea6120362de1231866e014f"
+      },
+      "stats": {
+       "frac_empty": 0.533102,
+       "p01": -21.9977,
+       "p50": -17.3235,
+       "p99": -9.3976,
+       "max": -4.9104
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.0,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -23.5,
+      "vmax": -3.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "760ba3a7479a5f765f384f193ebf63ac17ef9fa411591743deb73a80e48cb377",
+      "webp": {
+       "paths": [
+        "gas/L1/SiIII.760ba3a7479a.p0.webp",
+        "gas/L1/SiIII.760ba3a7479a.p1.webp",
+        "gas/L1/SiIII.760ba3a7479a.p2.webp",
+        "gas/L1/SiIII.760ba3a7479a.p3.webp"
+       ],
+       "bytes": [
+        1177174,
+        1378030,
+        1242180,
+        1239672
+       ],
+       "sha256": [
+        "916fab387b9c7630e15cad782bb6135d7d1304b7044a2ee722ebf908bcad4fc9",
+        "1cc0187f2a8f7f31b9cb4163c1e0a2d380289cdbb82eb8b620011c4883d4fa6a",
+        "e1cdefea4789e5f5bdef03835d250c28f320e0b4bc9973327fcf685759537931",
+        "afc4c3ac30b260235257f4b7cb2ef3d882cf8e1d46a034467fe466616c36f773"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/SiIII.760ba3a7479a.u8.gz",
+       "bytes": 6746816,
+       "sha256": "f8afa6dc90a76b0736e2f0ec074f35964ecabeb1adb2b8a639d35cdb0e9017b5"
+      },
+      "stats": {
+       "frac_empty": 0.568461,
+       "p01": -22.491,
+       "p50": -16.6464,
+       "p99": -7.5582,
+       "max": -4.185
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.002848,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -23.5,
+      "vmax": -3.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "a14939db2f0dd0145b8e862e0953945826d0eb4b9eb006e2f8ccb6ecc2179ffa",
+      "webp": {
+       "paths": [
+        "gas/L2/SiIII.a14939db2f0d.p0.webp",
+        "gas/L2/SiIII.a14939db2f0d.p1.webp",
+        "gas/L2/SiIII.a14939db2f0d.p2.webp",
+        "gas/L2/SiIII.a14939db2f0d.p3.webp"
+       ],
+       "bytes": [
+        719722,
+        1255150,
+        1152460,
+        701056
+       ],
+       "sha256": [
+        "3e79001aca862dbefa2e72622db9afaf1bcb57a53dc2ff3633316eab3da741f8",
+        "04016ff45e811e834b218adf9341464b0a03b247a25b1b9dc592b2d8b9338c98",
+        "df0086e68136e17e6a1964febfe61927f59df48b6389c592612eb216938c484c",
+        "549f22d5447d8978bdbd40e13ae79bfa438e564beff824662b23a8fa59c533ac"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/SiIII.a14939db2f0d.u8.gz",
+       "bytes": 5459527,
+       "sha256": "ca7e7bdd61ecf7ec94a986b904f927d42687809df7e47eb7eb6682835874b20b"
+      },
+      "stats": {
+       "frac_empty": 0.529933,
+       "p01": -19.4176,
+       "p50": -8.0123,
+       "p99": -5.1291,
+       "max": -3.9424
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.007372,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -23.5,
+      "vmax": -3.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "13e930760a3ec369cb966d47f43d5ee012f464f1b84c2ddb5449c1042643cd2c",
+      "webp": {
+       "paths": [
+        "gas/L3/SiIII.13e930760a3e.p0.webp",
+        "gas/L3/SiIII.13e930760a3e.p1.webp",
+        "gas/L3/SiIII.13e930760a3e.p2.webp",
+        "gas/L3/SiIII.13e930760a3e.p3.webp"
+       ],
+       "bytes": [
+        226572,
+        877488,
+        827158,
+        266532
+       ],
+       "sha256": [
+        "442e359f4cf2358cbf330a8dc765bb3f7ed3324611572ba99bda097efa8a9838",
+        "b92051ad896833f88329f7c29cdd24ad7e1870ae9ecf1fdb96190974e45d475c",
+        "c9a221a1d372e1b5a0a81aed5157711bffe0af2b8457dec0ed8edd6e9a9ffc34",
+        "e9effe4f28cf0b4e3586e25a4dc59a1baa94bef6cb41e5c0defd69ac5541a403"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/SiIII.13e930760a3e.u8.gz",
+       "bytes": 3643199,
+       "sha256": "073983d26299bf6d39e1dbb350d1c14a556d00894d1ddda442b493666e71f108"
+      },
+      "stats": {
+       "frac_empty": 0.521255,
+       "p01": -17.9504,
+       "p50": -7.079,
+       "p99": -4.2962,
+       "max": -3.5764
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.106048,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -23.5,
+      "vmax": -3.5,
+      "raw_bytes": 16777216,
+      "raw_sha256": "1bafb0d0178fa19ace4696d749f4b8ee09cdb1f085063ff3ded37c0c7d186e23",
+      "webp": {
+       "paths": [
+        "gas/L4/SiIII.1bafb0d0178f.p0.webp",
+        "gas/L4/SiIII.1bafb0d0178f.p1.webp",
+        "gas/L4/SiIII.1bafb0d0178f.p2.webp",
+        "gas/L4/SiIII.1bafb0d0178f.p3.webp"
+       ],
+       "bytes": [
+        174204,
+        291820,
+        354148,
+        221772
+       ],
+       "sha256": [
+        "bc189c0fe45346e810e7f8c076bb81333ce44d7b84196f6693d2cc75735a2805",
+        "ca2cdb964bf5c2a60f03fc19f4d710e53475864b11f4f9f924682df7b0b29be8",
+        "30bca10f7613d0ee656855065112f0671665ada8b90682e127d6e1017a505c8b",
+        "e4b4a382e914e35bfb4ca8ccfc0756444c453bdcca3aa4d8cfe9d0e687a5bbfc"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/SiIII.1bafb0d0178f.u8.gz",
+       "bytes": 1987715,
+       "sha256": "75ac152d32afd9b33b40ae64f623e862a1e2cc33851bfa83fbc05855ad744373"
+      },
+      "stats": {
+       "frac_empty": 0.591404,
+       "p01": -18.0382,
+       "p50": -10.0079,
+       "p99": -6.0406,
+       "max": -5.1469
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.879298,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "CIII": {
+    "label": "n(C III)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','C_p2_number_density') * V_cell",
+    "vmin": -20.5,
+    "vmax": -2.6,
+    "cmap": "viridis",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 11.4,
+     "vmax": 18.6
+    },
+    "vol_window": [
+     -15.8,
+     -2.6
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -20.5,
+      "vmax": -2.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9ed3207a6f4bb2a5d370e487c28d3d7f535e3a0d3a04410f55bdc5543eda71ad",
+      "webp": {
+       "paths": [
+        "gas/L0/CIII.9ed3207a6f4b.p0.webp",
+        "gas/L0/CIII.9ed3207a6f4b.p1.webp",
+        "gas/L0/CIII.9ed3207a6f4b.p2.webp",
+        "gas/L0/CIII.9ed3207a6f4b.p3.webp"
+       ],
+       "bytes": [
+        744824,
+        1722430,
+        1763508,
+        771790
+       ],
+       "sha256": [
+        "97e571c43d10a3dd0b19f15bb43a07377642443c868575f23cb676f26b7295cf",
+        "851fbb65aaa2e4670551b8943ed2ee9b7a18e0b62a7e7e09da0ccc104ed8b8f5",
+        "f747f7d45c902cf318ade5b14b0c2c4a94faba92be5009e9c4cc6b87e16db5ff",
+        "ed34c31c4bbb97257974bd98d1b1b74a030eac07f0bfc253f310debac1416ae8"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/CIII.9ed3207a6f4b.u8.gz",
+       "bytes": 7160363,
+       "sha256": "dd340d55e412404e2948317441baa4a0ce5d40997016b3bdc46f09e21cb8d7cc"
+      },
+      "stats": {
+       "frac_empty": 0.477447,
+       "p01": -18.4501,
+       "p50": -15.504,
+       "p99": -8.2556,
+       "max": -4.3791
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 8e-06,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -20.5,
+      "vmax": -2.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "8067aa459579794b2bc663b2a5dc0037edf447e629aa19b6a32eda8fc454a814",
+      "webp": {
+       "paths": [
+        "gas/L1/CIII.8067aa459579.p0.webp",
+        "gas/L1/CIII.8067aa459579.p1.webp",
+        "gas/L1/CIII.8067aa459579.p2.webp",
+        "gas/L1/CIII.8067aa459579.p3.webp"
+       ],
+       "bytes": [
+        1463114,
+        1813790,
+        1807636,
+        1636392
+       ],
+       "sha256": [
+        "b9f3d761f404fa63a9632063e60af86b1f4a697b427e141200174519a5f323f6",
+        "144a9a7f803ae14287f7ede249e1eacb7a8597fd0f9c933fdc3708b1b1560917",
+        "ec48f14eee86f3245dbcf6d6feebab48e35e9478eb5cc2526c7c8691fa9d9430",
+        "bf500029bb7c056391c53950a4160a27c693f62492f5de51c478dd015bded795"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/CIII.8067aa459579.u8.gz",
+       "bytes": 10650011,
+       "sha256": "cc6cbffcccde7736c61808b0be9d6e687cbba5c3c3f4d6d86bf76f5039c9789d"
+      },
+      "stats": {
+       "frac_empty": 0.049229,
+       "p01": -19.277,
+       "p50": -15.7168,
+       "p99": -6.8615,
+       "max": -3.4007
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.012963,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -20.5,
+      "vmax": -2.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "470492d6e2b3611fb33009d59aee32ed51e6fff72558e9c9dbaff6986c3714c0",
+      "webp": {
+       "paths": [
+        "gas/L2/CIII.470492d6e2b3.p0.webp",
+        "gas/L2/CIII.470492d6e2b3.p1.webp",
+        "gas/L2/CIII.470492d6e2b3.p2.webp",
+        "gas/L2/CIII.470492d6e2b3.p3.webp"
+       ],
+       "bytes": [
+        881858,
+        1402898,
+        1358920,
+        1001134
+       ],
+       "sha256": [
+        "9d4f55bf4b9a1ba457d05370692461f54c863bad5b932206d7f5be579b63d5dd",
+        "718c4d461cd8806527d6c53d8ec158796bf5e337d41cddcc1c8798a7888468f5",
+        "7efb1badb81314fa4c8de79b0a31e66e192f7d1e5f9019b6d61ec1fb68bd9353",
+        "389f3d404cf6a5c6ae231affa55e6f787251b2a6d013d17ec898d6e5ca69dc32"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/CIII.470492d6e2b3.u8.gz",
+       "bytes": 7034428,
+       "sha256": "fb4ca2d5860e0ae8d72d32e85a5ce6d98b2ea93ffeff7eb93f3db119e72f3f42"
+      },
+      "stats": {
+       "frac_empty": 0.404091,
+       "p01": -19.5532,
+       "p50": -7.6435,
+       "p99": -5.8193,
+       "max": -2.978
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037623,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -20.5,
+      "vmax": -2.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "c54b6b020cf697300958de4fa8bc83e3c2210823acd8c95175692ba35339ecb9",
+      "webp": {
+       "paths": [
+        "gas/L3/CIII.c54b6b020cf6.p0.webp",
+        "gas/L3/CIII.c54b6b020cf6.p1.webp",
+        "gas/L3/CIII.c54b6b020cf6.p2.webp",
+        "gas/L3/CIII.c54b6b020cf6.p3.webp"
+       ],
+       "bytes": [
+        280018,
+        928666,
+        923970,
+        419570
+       ],
+       "sha256": [
+        "770ac0d779adc01ed8d8a9de625a65d32811bc64322abd8c60dca1ffd7afee04",
+        "effc9c6c1920b379604bc62227d302b329389af8bb6b9e2ac525c29bd20997b7",
+        "db697cec951ad03fd6ece5beb57bb25a45e2e729d175b40f4f805f14b9ffbb20",
+        "5970676d887be3382e38d435b405f85bea868ce5acb0c7ae7da269084d3b43ce"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/CIII.c54b6b020cf6.u8.gz",
+       "bytes": 4290108,
+       "sha256": "44b96a8c096142d0fe02702801d1d55d89e7ab7d7d50e6060fc02bb35d316c13"
+      },
+      "stats": {
+       "frac_empty": 0.447011,
+       "p01": -18.5622,
+       "p50": -6.5343,
+       "p99": -4.8762,
+       "max": -2.6245
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.128594,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -20.5,
+      "vmax": -2.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "3d6b5ea0dd994bf7815627e365601c0877340fd931a0c181582795566fb76475",
+      "webp": {
+       "paths": [
+        "gas/L4/CIII.3d6b5ea0dd99.p0.webp",
+        "gas/L4/CIII.3d6b5ea0dd99.p1.webp",
+        "gas/L4/CIII.3d6b5ea0dd99.p2.webp",
+        "gas/L4/CIII.3d6b5ea0dd99.p3.webp"
+       ],
+       "bytes": [
+        299150,
+        422514,
+        462850,
+        342446
+       ],
+       "sha256": [
+        "a7bd83b38a6b733676cadca99736d6289052017c599ead864b8e9f70b8c61a1e",
+        "82194474fc519bae450d4651283574fc02db99d6adaf60cf20be93d0c88be475",
+        "20998f8b6353b1d26dad6fe00c0414515d03a57580f9a1a669b7ab064e0b5302",
+        "bf02dd628bc4ef428b376cb4127cce4ea6b1781e2a6981ee0292c67529d210a9"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/CIII.3d6b5ea0dd99.u8.gz",
+       "bytes": 3021991,
+       "sha256": "d2ba8541c9a11d9c95a336b74548651185f65a2e7d3cf58f67ab5d35abc434e7"
+      },
+      "stats": {
+       "frac_empty": 0.372696,
+       "p01": -19.0486,
+       "p50": -11.0062,
+       "p99": -5.2416,
+       "max": -4.8581
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.820045,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "SiIV": {
+    "label": "n(Si IV)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','Si_p3_number_density') * V_cell",
+    "vmin": -22.5,
+    "vmax": -3.8,
+    "cmap": "viridis",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 9.9,
+     "vmax": 17.2
+    },
+    "vol_window": [
+     -16.1,
+     -3.8
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -22.5,
+      "vmax": -3.8,
+      "raw_bytes": 16777216,
+      "raw_sha256": "ffa3ab887c3f5b9804858541ed29ac08c5decc75f820ae3cb4bfa4f6bfc4b71a",
+      "webp": {
+       "paths": [
+        "gas/L0/SiIV.ffa3ab887c3f.p0.webp",
+        "gas/L0/SiIV.ffa3ab887c3f.p1.webp",
+        "gas/L0/SiIV.ffa3ab887c3f.p2.webp",
+        "gas/L0/SiIV.ffa3ab887c3f.p3.webp"
+       ],
+       "bytes": [
+        748114,
+        1690454,
+        1688290,
+        716598
+       ],
+       "sha256": [
+        "91fb6af7594cdc301f9e31fe54fcd00aa6000d833b4982cc7b49a684148f352b",
+        "6dbd64985cfd14e7f4846391a8f0919a55c08383821365aea8025cfdc37412ea",
+        "2e002b46401c91f276a2e0dbe6b4c30d0477628ebbc664c6135350aab7a8ed33",
+        "1b3d4868d3e91dc65dda629c892f6163431666dd2e595cd3ba3f57ee243ce0c6"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/SiIV.ffa3ab887c3f.u8.gz",
+       "bytes": 7050201,
+       "sha256": "fdb38edead2dfeb8ca79c5cb18fa7fc15d54ae1af5f32c86251a4351cfa18cba"
+      },
+      "stats": {
+       "frac_empty": 0.482048,
+       "p01": -19.4881,
+       "p50": -15.1584,
+       "p99": -9.9826,
+       "max": -5.8038
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 2e-06,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -22.5,
+      "vmax": -3.8,
+      "raw_bytes": 16777216,
+      "raw_sha256": "067dd5060244d5cc0ca127adb96d37a167d085a237644a7b6ade80080218dbf8",
+      "webp": {
+       "paths": [
+        "gas/L1/SiIV.067dd5060244.p0.webp",
+        "gas/L1/SiIV.067dd5060244.p1.webp",
+        "gas/L1/SiIV.067dd5060244.p2.webp",
+        "gas/L1/SiIV.067dd5060244.p3.webp"
+       ],
+       "bytes": [
+        1589216,
+        1897370,
+        1869104,
+        1747850
+       ],
+       "sha256": [
+        "c976fc282a251896b3739d02b6f288dad681eed4f2e1dffa1b97f4f3dcee0c65",
+        "59e40ea3f22453107a636070a45eb5f523d540021cfabf00f041885a3c9a103f",
+        "b61db95f498f417997fc56dfb2d7495b8fe03df561f5d088cd4d763ce6ff71e4",
+        "7cbf77f6d8a163df308a7d9c32a6bcd7045be57069e8142d50d639dda0fe7579"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/SiIV.067dd5060244.u8.gz",
+       "bytes": 11038603,
+       "sha256": "790c7a06d9195833b6fa9436b96fab0664e773453e907bd865866de320c1acac"
+      },
+      "stats": {
+       "frac_empty": 0.158182,
+       "p01": -21.5326,
+       "p50": -16.0766,
+       "p99": -8.6704,
+       "max": -4.7849
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.012501,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -22.5,
+      "vmax": -3.8,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9a5cdc3957942a1d1bd620bc57c55d66ae7204fe0f1a04b658fdccc87f8809e3",
+      "webp": {
+       "paths": [
+        "gas/L2/SiIV.9a5cdc395794.p0.webp",
+        "gas/L2/SiIV.9a5cdc395794.p1.webp",
+        "gas/L2/SiIV.9a5cdc395794.p2.webp",
+        "gas/L2/SiIV.9a5cdc395794.p3.webp"
+       ],
+       "bytes": [
+        790176,
+        1325484,
+        1273374,
+        884290
+       ],
+       "sha256": [
+        "e6da1b1ed9c3260c8d8fb576a880da7e92a67114df0293b81e068582d6530891",
+        "cd6ed9f1dcd71e64c7da8ce00fba0fe58e1d0a641b486941b658bffa1c5ccc49",
+        "db6f933a0c9810d6ab29ddb8cb9bb7d8883ee47663df9d886f1bf6de6e66c433",
+        "a9eb0c769ff9679b1fdbbebf23466bf0aad9855c9679a5ca72b55d766d4f5c60"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/SiIV.9a5cdc395794.u8.gz",
+       "bytes": 6418933,
+       "sha256": "cd9db20fea44373dca2995cd5a9ffb19a3e220f63c7b4a399ee308e4925a4b6e"
+      },
+      "stats": {
+       "frac_empty": 0.458978,
+       "p01": -19.79,
+       "p50": -9.4708,
+       "p99": -7.3201,
+       "max": -4.2031
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.019834,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -22.5,
+      "vmax": -3.8,
+      "raw_bytes": 16777216,
+      "raw_sha256": "0654bba7466c90f50700773b5fe4c779899e3b74efd940faef305aae7a45c98d",
+      "webp": {
+       "paths": [
+        "gas/L3/SiIV.0654bba7466c.p0.webp",
+        "gas/L3/SiIV.0654bba7466c.p1.webp",
+        "gas/L3/SiIV.0654bba7466c.p2.webp",
+        "gas/L3/SiIV.0654bba7466c.p3.webp"
+       ],
+       "bytes": [
+        258422,
+        917300,
+        923734,
+        367722
+       ],
+       "sha256": [
+        "63e0256bf8d3cd14a2eed8834efa217c4986da7e936c003920ccef8fc2d86cf0",
+        "7b85cbe88f2de8605263e5c042ffaa03651ce38b4df068b9502b8e6f8dc96e99",
+        "bf8b70a10508901c32fbeded4df33a091d72281cd2e742df50e8c71e287c87a0",
+        "98fad559208787ad81367e3d1b3b652f51254bb8f119a9e7f1b6abe89b63166e"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/SiIV.0654bba7466c.u8.gz",
+       "bytes": 4194289,
+       "sha256": "6a2a7260f59aa1da23a997a4b265946646c037e7f1d9b73bac5900149db0f381"
+      },
+      "stats": {
+       "frac_empty": 0.46431,
+       "p01": -19.0658,
+       "p50": -8.9453,
+       "p99": -6.3889,
+       "max": -3.8908
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.104724,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -22.5,
+      "vmax": -3.8,
+      "raw_bytes": 16777216,
+      "raw_sha256": "5b36ab4439f75f191b46c9d33131ac125cc02ab3cd113709c2ba7c4db9749550",
+      "webp": {
+       "paths": [
+        "gas/L4/SiIV.5b36ab4439f7.p0.webp",
+        "gas/L4/SiIV.5b36ab4439f7.p1.webp",
+        "gas/L4/SiIV.5b36ab4439f7.p2.webp",
+        "gas/L4/SiIV.5b36ab4439f7.p3.webp"
+       ],
+       "bytes": [
+        285734,
+        376344,
+        411414,
+        332288
+       ],
+       "sha256": [
+        "c48cafb6bb989f6067e25967c8d59dc70b10a952b06fd55980d4d8d87120a565",
+        "5398af39aadf523c4cec6c7cc2d14ea805b792fc2204a243f1b16ed61d92ecca",
+        "0000e6c7087caf200bd798ccc10aa924fc7605c86cffffbc0d377288a9911e9a",
+        "e5f8e84f11b36c00132c9b21f2531be6762725d74ccd4e2d632cfecfb1039c0a"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/SiIV.5b36ab4439f7.u8.gz",
+       "bytes": 2770218,
+       "sha256": "dab43c045c327d07ca79222812f6a6ae6386241a74796251389b0b244f3aa977"
+      },
+      "stats": {
+       "frac_empty": 0.412479,
+       "p01": -19.9894,
+       "p50": -10.7622,
+       "p99": -6.5384,
+       "max": -6.1506
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.777865,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "CIV": {
+    "label": "n(C IV)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','C_p3_number_density') * V_cell",
+    "vmin": -19.3,
+    "vmax": -4.7,
+    "cmap": "viridis",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 11.8,
+     "vmax": 15.9
+    },
+    "vol_window": [
+     -12.6,
+     -4.7
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -19.3,
+      "vmax": -4.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "95565040eacb5568e1288f32b358480bd81bfcf15982a4022f17abdc5daf0e69",
+      "webp": {
+       "paths": [
+        "gas/L0/CIV.95565040eacb.p0.webp",
+        "gas/L0/CIV.95565040eacb.p1.webp",
+        "gas/L0/CIV.95565040eacb.p2.webp",
+        "gas/L0/CIV.95565040eacb.p3.webp"
+       ],
+       "bytes": [
+        716930,
+        1660144,
+        1685384,
+        740562
+       ],
+       "sha256": [
+        "591ab491653d64272a23d667a000de4f343c01d6471cc8a7f5d4873db6cde0db",
+        "eee347ed7e1a83e56712e0cf8e961c10c9541d9828d6d9af9e8c7dbec7bd2b00",
+        "2fb806b08241e0bf39bc811b62a2e199114108a88eb5392e191503b9b6bdd7cd",
+        "4f614c0dc7d419ff2c06ca5548e8e9f179fccad8da48e320ff34cc55b505e62b"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/CIV.95565040eacb.u8.gz",
+       "bytes": 6927095,
+       "sha256": "e2d1255e24aad9c24d8ecbc11d9c5be9fdc0799b4e6b0073f0d174c4afa16533"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -15.3011,
+       "p50": -12.9003,
+       "p99": -8.9362,
+       "max": -7.4496
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000109,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -19.3,
+      "vmax": -4.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "5128d85488bee0a29594bc87b7964dbbeb2ef143c73682bfc74937483f360614",
+      "webp": {
+       "paths": [
+        "gas/L1/CIV.5128d85488be.p0.webp",
+        "gas/L1/CIV.5128d85488be.p1.webp",
+        "gas/L1/CIV.5128d85488be.p2.webp",
+        "gas/L1/CIV.5128d85488be.p3.webp"
+       ],
+       "bytes": [
+        1338138,
+        1700060,
+        1734960,
+        1491336
+       ],
+       "sha256": [
+        "45ebf776c0b0922922d6221cb09ac8ba3b9563d881618c7a6b3f0648040dc109",
+        "9dc00b0da327a28a819042a91a1b049b796cae9786eaf45c90aaed3e5165c1b9",
+        "9d60d60a4c92769fe6ea7ac9bf2432a375a12a0913deaee69237767f65fcd3bf",
+        "1d2f873f65e1407c0c4a6f6d277e57190ddcff1b0a779cb8b37fc6b8b971ba5d"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/CIV.5128d85488be.u8.gz",
+       "bytes": 10513997,
+       "sha256": "d3922b98b53a43bfe53e8bcbd579845dd6ae931b06a2c0468e1c8def532b98a7"
+      },
+      "stats": {
+       "frac_empty": 0.000797,
+       "p01": -15.191,
+       "p50": -12.5399,
+       "p99": -8.2805,
+       "max": -6.0902
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.042768,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -19.3,
+      "vmax": -4.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "af55584dc3e69f59c8702b6bf4d6f59662da6a5b06852d645f9be0e303b6f337",
+      "webp": {
+       "paths": [
+        "gas/L2/CIV.af55584dc3e6.p0.webp",
+        "gas/L2/CIV.af55584dc3e6.p1.webp",
+        "gas/L2/CIV.af55584dc3e6.p2.webp",
+        "gas/L2/CIV.af55584dc3e6.p3.webp"
+       ],
+       "bytes": [
+        1132310,
+        1598942,
+        1678484,
+        1314602
+       ],
+       "sha256": [
+        "c630a2fb84eee35720589d212b1870ed3ab8951baaf96a627ecd9c013b60b068",
+        "f5520b3ebc2799203e93103acd6d98a2ef6aa06455415f330afe7bb6b086a410",
+        "eb57453c80b1229d6a912a32f25b1c02db47eada1cd80c2d0fa0611b6299a973",
+        "98b5ade9c8b0202852eba379d77a9cd68e56726229c4d36884c3327ad74e7f48"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/CIV.af55584dc3e6.u8.gz",
+       "bytes": 10428106,
+       "sha256": "2922aaa68e72a6f7a9b8cc38889e8cbb4d98d6ca4436b33b6752bf4dea18c3bf"
+      },
+      "stats": {
+       "frac_empty": 0.035482,
+       "p01": -18.4205,
+       "p50": -11.9393,
+       "p99": -7.3672,
+       "max": -5.186
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.112511,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -19.3,
+      "vmax": -4.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "d974d979c361bae1046ebb5468c550dcd61ca9395f6c76212d2a1d8d3f99ba73",
+      "webp": {
+       "paths": [
+        "gas/L3/CIV.d974d979c361.p0.webp",
+        "gas/L3/CIV.d974d979c361.p1.webp",
+        "gas/L3/CIV.d974d979c361.p2.webp",
+        "gas/L3/CIV.d974d979c361.p3.webp"
+       ],
+       "bytes": [
+        650036,
+        1080984,
+        1123144,
+        793100
+       ],
+       "sha256": [
+        "27a944398d8995faea3fd8eeb2a5506a15ba2c1af8a018c564bb9963bab1d05d",
+        "c443fbb1f50b64a668fbe876f4c5a5b9f1a835affa685e57e0db7867d7279304",
+        "31c37c0e44c4786b73ebbdb310c4ccc39b26825a27235196cfb54b729a839e7b",
+        "13a99d637907e68b2308acb10d2e8b753bef8a007ec56aacdb4cee21aaa11a31"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/CIV.d974d979c361.u8.gz",
+       "bytes": 6676819,
+       "sha256": "dbd5c251114186ba969f381fc832e31b7e7cf0f79153de1d3cb8bed320610104"
+      },
+      "stats": {
+       "frac_empty": 0.026447,
+       "p01": -17.7354,
+       "p50": -12.3341,
+       "p99": -6.714,
+       "max": -4.7667
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.279035,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -19.3,
+      "vmax": -4.7,
+      "raw_bytes": 16777216,
+      "raw_sha256": "16f53b21847744cee0381866260f1dc89ad19b178b8df7bd9ee36737cefb1b7e",
+      "webp": {
+       "paths": [
+        "gas/L4/CIV.16f53b218477.p0.webp",
+        "gas/L4/CIV.16f53b218477.p1.webp",
+        "gas/L4/CIV.16f53b218477.p2.webp",
+        "gas/L4/CIV.16f53b218477.p3.webp"
+       ],
+       "bytes": [
+        332958,
+        472558,
+        455634,
+        385292
+       ],
+       "sha256": [
+        "2f7fd47c356d7ae83fda68a417a15c60535fa75571a9f92040a2e8402c00b32e",
+        "b05f86a20335c6a61097be2e1d23cbc109f9c285a3895bc80e4c5e6bbcea44a7",
+        "2be3abc477eff5aed361a67b2d1cd46adbc7aab7d1f3ec746548b122797b7d01",
+        "7174f8c36af5e42649766e85953cc4a69a15539361255902be23186106ef7992"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/CIV.16f53b218477.u8.gz",
+       "bytes": 3238748,
+       "sha256": "c2d8acd05a4e520c0ae60462208ec28318b0d02318d8ce25cdd3c4df539dcd1d"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -14.9688,
+       "p50": -11.5061,
+       "p99": -6.373,
+       "max": -5.66
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.748267,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "NV": {
+    "label": "n(N V)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','N_p4_number_density') * V_cell",
+    "vmin": -17.5,
+    "vmax": -6.4,
+    "cmap": "viridis",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 12.3,
+     "vmax": 15.0
+    },
+    "vol_window": [
+     -12.0,
+     -6.4
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -17.5,
+      "vmax": -6.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "6b121d1581b8c006022dfaa8d2da52f8d8a49556d4e8b4dcccc3bfb64af76fc4",
+      "webp": {
+       "paths": [
+        "gas/L0/NV.6b121d1581b8.p0.webp",
+        "gas/L0/NV.6b121d1581b8.p1.webp",
+        "gas/L0/NV.6b121d1581b8.p2.webp",
+        "gas/L0/NV.6b121d1581b8.p3.webp"
+       ],
+       "bytes": [
+        765532,
+        1762396,
+        1782938,
+        788052
+       ],
+       "sha256": [
+        "9e0b6ac20c21bde76b0c61df4b683a33dfd5096f5eec50ef05c4f7c9a646536d",
+        "d75403274e2cfc058f7111d942700440e1cc3b92153c32027f7cbe7920148369",
+        "bcb9f2281247c98d8c9e0366d84bf79439c911b1745982887b415e2e99a590a3",
+        "bbb3cd17a792668b2d12eec1d34acf40f5ea4415392b26c4d6a92bc88396b413"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/NV.6b121d1581b8.u8.gz",
+       "bytes": 7283123,
+       "sha256": "d89706b1e231b9602ccf88082d1932f720df7c4851400c7e0e21ad8bfb187caa"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -14.7138,
+       "p50": -12.3156,
+       "p99": -9.6379,
+       "max": -8.2779
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -17.5,
+      "vmax": -6.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "66dd68c0efa937fc1e7421dd784da091d049a00bb1dea8f35e46a0c9e4efaeb9",
+      "webp": {
+       "paths": [
+        "gas/L1/NV.66dd68c0efa9.p0.webp",
+        "gas/L1/NV.66dd68c0efa9.p1.webp",
+        "gas/L1/NV.66dd68c0efa9.p2.webp",
+        "gas/L1/NV.66dd68c0efa9.p3.webp"
+       ],
+       "bytes": [
+        1372996,
+        1754972,
+        1802862,
+        1527606
+       ],
+       "sha256": [
+        "dfbdb3b89d7063d4865038405aa34a46d637cc8824acebd5b1e7438c9606fb64",
+        "5bfb7c55fe69721cd2ff4df71c0ea34dd06c7b07567369e07ef245cdbe68acf4",
+        "88a199cd08ae2f179cfc4f6b06fb7fd14aa7b5e5b58dc59d8a1756ab2359d086",
+        "3d1b7d1e159c0c11eed23414692e125b6a208e151d98b9d5de624225da8036b4"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/NV.66dd68c0efa9.u8.gz",
+       "bytes": 10830575,
+       "sha256": "51dd2fe9cbbb040edf19ee44583e136fbb08d236d45385fc3a453cc0bf0bd8db"
+      },
+      "stats": {
+       "frac_empty": 0.000281,
+       "p01": -14.1105,
+       "p50": -11.9365,
+       "p99": -9.016,
+       "max": -6.8513
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.0498,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -17.5,
+      "vmax": -6.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "080c452d97a3cb3eee08c6d3e36c97c80ca8c57199d5124c3130654ff5574ea8",
+      "webp": {
+       "paths": [
+        "gas/L2/NV.080c452d97a3.p0.webp",
+        "gas/L2/NV.080c452d97a3.p1.webp",
+        "gas/L2/NV.080c452d97a3.p2.webp",
+        "gas/L2/NV.080c452d97a3.p3.webp"
+       ],
+       "bytes": [
+        1197170,
+        1642526,
+        1705866,
+        1303504
+       ],
+       "sha256": [
+        "63803c19b2012112845da1259d1ecfa8b856ce7123e30c5562e9eb73ef183459",
+        "410199ccfad55ac62130638046b243ce1303185fee879db09bc607e4ad830f00",
+        "856d1e969d368eb415617043291dedf82e0096ad06220a893018d6ceb575df8c",
+        "78fec99b5edd1597662d9418f4d14c5cc3c82c7dac1a0070efb5ba0e540f08fc"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/NV.080c452d97a3.u8.gz",
+       "bytes": 11039188,
+       "sha256": "2030b45db6b5b9a485cb87b6c3f3bc7e0924c673dc335d1875d174805bfed1b4"
+      },
+      "stats": {
+       "frac_empty": 0.039964,
+       "p01": -16.905,
+       "p50": -12.0223,
+       "p99": -8.0128,
+       "max": -6.4056
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.122755,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -17.5,
+      "vmax": -6.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "4f68abc9572980fdb3ceddd22cc300b196b398c07cda2866f4b9d48ca9fd2eed",
+      "webp": {
+       "paths": [
+        "gas/L3/NV.4f68abc95729.p0.webp",
+        "gas/L3/NV.4f68abc95729.p1.webp",
+        "gas/L3/NV.4f68abc95729.p2.webp",
+        "gas/L3/NV.4f68abc95729.p3.webp"
+       ],
+       "bytes": [
+        675338,
+        970434,
+        971180,
+        772180
+       ],
+       "sha256": [
+        "a88903094f7361b72e07f3953d2af86acbd1efa77d58dc23ca1b5be99854bafd",
+        "47922bd0f04a78464a2fa769e933703222f0720a821729be0b1e3ec05b270874",
+        "ebdef23c84bc1867f98f1fd55ec3f01ab49e5a0cb3c2a57f18977b7a176a1fd1",
+        "333fb6386860cdadc18f098902c20722484f6f8f4737dc72aa83de111df10014"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/NV.4f68abc95729.u8.gz",
+       "bytes": 6597869,
+       "sha256": "878d2e26695940d5cefccd441a3e5a51149eca9881c622ab96231ffdd80c086b"
+      },
+      "stats": {
+       "frac_empty": 0.071047,
+       "p01": -15.5864,
+       "p50": -12.1126,
+       "p99": -7.2721,
+       "max": -6.4776
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.242968,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -17.5,
+      "vmax": -6.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "81cb85fbbe7e22aa98f1d2604e3c42c861c411c2394aaaf0bd13ddbd7caea7b4",
+      "webp": {
+       "paths": [
+        "gas/L4/NV.81cb85fbbe7e.p0.webp",
+        "gas/L4/NV.81cb85fbbe7e.p1.webp",
+        "gas/L4/NV.81cb85fbbe7e.p2.webp",
+        "gas/L4/NV.81cb85fbbe7e.p3.webp"
+       ],
+       "bytes": [
+        343750,
+        472488,
+        464120,
+        385584
+       ],
+       "sha256": [
+        "b1555ca053737e5c0f32f360779ee53ec82ae2c4f3719674e26cbd8ccc5b89c5",
+        "a99e92fc11d350a7acac4894c0cc7ce08bc553e93db591f888b2cb1ce3e2c991",
+        "e73cf39dfc9f7033b290e9d3e68098b571e71a14974bff2c98c79d02b153ed1a",
+        "b5a32b0d6a23ab52f19d426bfce0883c8cd4c711de9a4febb10a0fa97131418d"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/NV.81cb85fbbe7e.u8.gz",
+       "bytes": 3311411,
+       "sha256": "74b80169c0dc55f3da9c5f17e65017d98effca791e204e5bca220b96240e5ff2"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -13.7369,
+       "p50": -10.8237,
+       "p99": -6.8421,
+       "max": -6.5789
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.685081,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "OVI": {
+    "label": "n(O VI)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','O_p5_number_density') * V_cell",
+    "vmin": -16.2,
+    "vmax": -5.6,
+    "cmap": "magma",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 13.8,
+     "vmax": 15.6
+    },
+    "vol_window": [
+     -10.6,
+     -5.6
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -16.2,
+      "vmax": -5.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "08e7da5430049d562c63baca0e3c4003c2bc1e7159031ad2d8b1077d7b4f2c3f",
+      "webp": {
+       "paths": [
+        "gas/L0/OVI.08e7da543004.p0.webp",
+        "gas/L0/OVI.08e7da543004.p1.webp",
+        "gas/L0/OVI.08e7da543004.p2.webp",
+        "gas/L0/OVI.08e7da543004.p3.webp"
+       ],
+       "bytes": [
+        757280,
+        1741608,
+        1750642,
+        770568
+       ],
+       "sha256": [
+        "6fe05625530d90b711cd0271ca8e9b473525223254afff23f5cdfa1f5eebac4e",
+        "5da28ba13f69adfe1e49a70dc49480e9be1d9d8a82c6c404e45e79fb0fda0426",
+        "40c5cf98325a90a53a8e12a7eb0ec45bef0e8a03d9757ae2baa8117e1776bbc1",
+        "f2a9c3b6837b6ffad691d1841bd542c3be166abe02e4101278050bb8d427482e"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/OVI.08e7da543004.u8.gz",
+       "bytes": 7128631,
+       "sha256": "a4c733cd1899cf32cd9cf58b085ba072dab4ec7ba85e34d106e3466885e1cfc2"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -13.1268,
+       "p50": -10.7256,
+       "p99": -9.0108,
+       "max": -7.6474
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.001373,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -16.2,
+      "vmax": -5.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "ec404f9e28faf0e143c53e2639a9d2c93f2392990427763e10fada1a5d3e3904",
+      "webp": {
+       "paths": [
+        "gas/L1/OVI.ec404f9e28fa.p0.webp",
+        "gas/L1/OVI.ec404f9e28fa.p1.webp",
+        "gas/L1/OVI.ec404f9e28fa.p2.webp",
+        "gas/L1/OVI.ec404f9e28fa.p3.webp"
+       ],
+       "bytes": [
+        1348100,
+        1732636,
+        1778846,
+        1499376
+       ],
+       "sha256": [
+        "c9966516008791b74e4200dec3cce9279f13bd10431aee8c19883d9c4edacdfa",
+        "a1ab4feb37a2106e72f3dfbdb88c024037332d6bdd331896f0ab379a44d63820",
+        "f8285e64e72b5823c1810ddad0ed1fdb57705bfba8fd94466fe238ba46723efd",
+        "b6632114321974681d2d6a7a00caf57beea16b4adad05bde7660186b2fce1cfa"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/OVI.ec404f9e28fa.u8.gz",
+       "bytes": 10541956,
+       "sha256": "093b42229bae867495839107b3e99381c11f141dfafb3f022b57431c803bd1b9"
+      },
+      "stats": {
+       "frac_empty": 0.001979,
+       "p01": -12.449,
+       "p50": -10.5296,
+       "p99": -8.3003,
+       "max": -6.2908
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.062033,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -16.2,
+      "vmax": -5.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9daa056ca1f468c13a808c21b82d7a107776dff35148f656ccc6a0deab45dd7f",
+      "webp": {
+       "paths": [
+        "gas/L2/OVI.9daa056ca1f4.p0.webp",
+        "gas/L2/OVI.9daa056ca1f4.p1.webp",
+        "gas/L2/OVI.9daa056ca1f4.p2.webp",
+        "gas/L2/OVI.9daa056ca1f4.p3.webp"
+       ],
+       "bytes": [
+        1189078,
+        1597932,
+        1561818,
+        1237958
+       ],
+       "sha256": [
+        "0e90c241f3514095f59d8edaca93a27c00d4bc55676cd178514a4f3037c94b4d",
+        "66d9074b01b496ae000ee53845dc0ebdd7c5169777f58ea2b97db2b3e475a359",
+        "3de09bd77cd90509b01995f7a2622448a1007ea712452a6e0ece504cf4b7b47b",
+        "f8ecfdda961d4a62c0b8febdeb44fc137d08be289b88a9250cacef9be87de813"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/OVI.9daa056ca1f4.u8.gz",
+       "bytes": 10432147,
+       "sha256": "28ca81afc3f9409ddbc09b0b4df40ce0b820a8640715d2a5fd816e4d8d040f20"
+      },
+      "stats": {
+       "frac_empty": 0.073634,
+       "p01": -15.1666,
+       "p50": -10.5206,
+       "p99": -7.2665,
+       "max": -5.6136
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.132107,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -16.2,
+      "vmax": -5.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "5da909f5f7af592162352b1f382fd6f4600c360534e25e6ff559d441ca0f2638",
+      "webp": {
+       "paths": [
+        "gas/L3/OVI.5da909f5f7af.p0.webp",
+        "gas/L3/OVI.5da909f5f7af.p1.webp",
+        "gas/L3/OVI.5da909f5f7af.p2.webp",
+        "gas/L3/OVI.5da909f5f7af.p3.webp"
+       ],
+       "bytes": [
+        652052,
+        926900,
+        941164,
+        734688
+       ],
+       "sha256": [
+        "c5c6806209eb95bfe1ff9d01f075810fcce6e0eb39c9f02af9fb466d1310b08a",
+        "f7eb93d398bda25bc7eca7c63bb5af815c902e0c62da7b11143c11c5bf319b69",
+        "0d91e4b288bbc7edbeae50576c2a24c2106021febec06c3b898ab308c1151a2c",
+        "fe6c7c23d5a0ab7304593587ea182b36dd9444d66ece10a42fcecdf453e998cd"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/OVI.5da909f5f7af.u8.gz",
+       "bytes": 6279954,
+       "sha256": "b74ad9bf985dcf178a722871ccfe9ca62e9ec433499c3d828ee048fe25e4faa3"
+      },
+      "stats": {
+       "frac_empty": 0.076002,
+       "p01": -13.7151,
+       "p50": -10.5098,
+       "p99": -6.8387,
+       "max": -5.8632
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.414077,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -16.2,
+      "vmax": -5.6,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9ff96245d8f4def26f1c5b428348a588b1efea29c266fea963958f12b60cbc37",
+      "webp": {
+       "paths": [
+        "gas/L4/OVI.9ff96245d8f4.p0.webp",
+        "gas/L4/OVI.9ff96245d8f4.p1.webp",
+        "gas/L4/OVI.9ff96245d8f4.p2.webp",
+        "gas/L4/OVI.9ff96245d8f4.p3.webp"
+       ],
+       "bytes": [
+        322926,
+        427534,
+        415880,
+        346010
+       ],
+       "sha256": [
+        "616e2162df02f2c2fd20a60275ab50fa136ea536baaa1b674b467eb2b500ff30",
+        "23daa59658807fb673a36c09ef2dc828639654c0dfa27837d646c005eb683bb0",
+        "65e7002ebca3d992d3476cae6c7429e1647994bcdb1d6067289181906ea35e45",
+        "ac6574f0de6644c0e3bb047cef32f8a0f7253f021da2c1927e81090d0a5b8b28"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/OVI.9ff96245d8f4.u8.gz",
+       "bytes": 3014577,
+       "sha256": "5ec12f00018001cea31433e5e9bfcc677640998f041de2a577651c75157185ae"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -11.5427,
+       "p50": -9.2948,
+       "p99": -6.2052,
+       "max": -5.9959
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.594632,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "NeVIII": {
+    "label": "n(Ne VIII)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','Ne_p7_number_density') * V_cell",
+    "vmin": -17.3,
+    "vmax": -5.9,
+    "cmap": "magma",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 13.6,
+     "vmax": 15.3
+    },
+    "vol_window": [
+     -10.3,
+     -5.9
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -17.3,
+      "vmax": -5.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "8adfeb8d82afe59cb504ee6713a97dae9d98bb66723b81abd4c33f6675971a0c",
+      "webp": {
+       "paths": [
+        "gas/L0/NeVIII.8adfeb8d82af.p0.webp",
+        "gas/L0/NeVIII.8adfeb8d82af.p1.webp",
+        "gas/L0/NeVIII.8adfeb8d82af.p2.webp",
+        "gas/L0/NeVIII.8adfeb8d82af.p3.webp"
+       ],
+       "bytes": [
+        704146,
+        1643284,
+        1629366,
+        709122
+       ],
+       "sha256": [
+        "15cb642d1ff90365bcfa62b4e4fd61167e230079e105d9ec1a535e21704f8fa0",
+        "0203d4b0b4a963befb8d2e55030eedad6b5fa8db1704fa0eff4401e51307a3c6",
+        "fdf70db6f53cee09214a0ba31731f29a188f1c3ad8287d183bf49360be55b072",
+        "953053c8a764028f67d22605ccb7a4cd92b46d7553f40cc1ccb59bd58148fb72"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/NeVIII.8adfeb8d82af.u8.gz",
+       "bytes": 6620345,
+       "sha256": "cbfc912547c0a968ad55a34a01d3d4a494c23dec6ba61901b10f5deb616217a6"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -12.9543,
+       "p50": -10.7131,
+       "p99": -9.5102,
+       "max": -7.961
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.00113,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -17.3,
+      "vmax": -5.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "52912b3033cad86ae686139fbe37901a697c68d16808528d10cd4229e0a68e7d",
+      "webp": {
+       "paths": [
+        "gas/L1/NeVIII.52912b3033ca.p0.webp",
+        "gas/L1/NeVIII.52912b3033ca.p1.webp",
+        "gas/L1/NeVIII.52912b3033ca.p2.webp",
+        "gas/L1/NeVIII.52912b3033ca.p3.webp"
+       ],
+       "bytes": [
+        1268254,
+        1645580,
+        1681788,
+        1415294
+       ],
+       "sha256": [
+        "b0c49c4cf354ab36da5dda3b62c11846f0034b814fa22f69e8e9c354325578c9",
+        "7d5431a8b2392b250953974fd04ce597722f4c055aab8c7152d04048faf451fe",
+        "e6c379fddd379385a971fe430159cde59b5afdcd89fd92665f13acdcd3972242",
+        "31e8b1613b74c6403f4042b20b337e0bd43db65540d0189b741ff5a54d4e44f7"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/NeVIII.52912b3033ca.u8.gz",
+       "bytes": 9785139,
+       "sha256": "965762ff9a4f163fbdbdb8ef85411c3fe864f0d32c96a74a11a667410a02f18a"
+      },
+      "stats": {
+       "frac_empty": 0.005132,
+       "p01": -12.5325,
+       "p50": -10.2233,
+       "p99": -8.82,
+       "max": -6.7037
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.087683,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -17.3,
+      "vmax": -5.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "80267283700e2ecbb64048af6c998b892b3141df70eca4f59a8a537fc513f3cf",
+      "webp": {
+       "paths": [
+        "gas/L2/NeVIII.80267283700e.p0.webp",
+        "gas/L2/NeVIII.80267283700e.p1.webp",
+        "gas/L2/NeVIII.80267283700e.p2.webp",
+        "gas/L2/NeVIII.80267283700e.p3.webp"
+       ],
+       "bytes": [
+        1128936,
+        1416864,
+        1370224,
+        1118000
+       ],
+       "sha256": [
+        "ce4908381934137b6fe019c4dc1767663f8bc00723924edb23176ceddef200b0",
+        "d753811dbea2af0ebafe110b6c62f194514509a95363ebb419bb2ca53558f500",
+        "aaadce864d0382fdd5797394ef334316a1e4145bcb6c41fce3916f3bbef10910",
+        "ab49f4ef2e01cb2fdfc7a197eec541dce1e012aa3fe731fb52a30c8196ea5b71"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/NeVIII.80267283700e.u8.gz",
+       "bytes": 8970700,
+       "sha256": "fff203d5a2d90bdd0b9ba3fa71d5cf5b2fc85e384fa531ad75665b5b905f3e86"
+      },
+      "stats": {
+       "frac_empty": 0.105211,
+       "p01": -16.0457,
+       "p50": -10.0379,
+       "p99": -7.6469,
+       "max": -5.9983
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.117811,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -17.3,
+      "vmax": -5.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "52fac37c01e9a3df83cb74e956137876500d8fc6c83e2f4098012ddf4e0a3b06",
+      "webp": {
+       "paths": [
+        "gas/L3/NeVIII.52fac37c01e9.p0.webp",
+        "gas/L3/NeVIII.52fac37c01e9.p1.webp",
+        "gas/L3/NeVIII.52fac37c01e9.p2.webp",
+        "gas/L3/NeVIII.52fac37c01e9.p3.webp"
+       ],
+       "bytes": [
+        563366,
+        852380,
+        865384,
+        672276
+       ],
+       "sha256": [
+        "f63df454bcbf5efdec4a746671bcf936d6b1d0cc4b5761a2485de5880861c387",
+        "a9afd4e3b261eb99540804412f442aefb12e76166ce137a069e4151e5422808a",
+        "c2df56752e723a6416ea2540b57a3a3555aa70bbe30f6a6b1b99a28047447447",
+        "b8add66aa53c7e66cc13fef4b1a8a801daa184a397950956fe5e88c26f4b880e"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/NeVIII.52fac37c01e9.u8.gz",
+       "bytes": 5354506,
+       "sha256": "445412102c1d6ebc1824da0e603549a0e9d11a240100a60cbf9345bf9637a2ef"
+      },
+      "stats": {
+       "frac_empty": 0.086278,
+       "p01": -13.2415,
+       "p50": -9.7477,
+       "p99": -7.1062,
+       "max": -5.9322
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.345832,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -17.3,
+      "vmax": -5.9,
+      "raw_bytes": 16777216,
+      "raw_sha256": "11f1a43446fa4ece2a0d3150907edff0cd9ac4ec3d1308dac0409c8387ee46e2",
+      "webp": {
+       "paths": [
+        "gas/L4/NeVIII.11f1a43446fa.p0.webp",
+        "gas/L4/NeVIII.11f1a43446fa.p1.webp",
+        "gas/L4/NeVIII.11f1a43446fa.p2.webp",
+        "gas/L4/NeVIII.11f1a43446fa.p3.webp"
+       ],
+       "bytes": [
+        269260,
+        349154,
+        310916,
+        256656
+       ],
+       "sha256": [
+        "38a29e0473c488c9b3cbcc08b4c014a3b7233f86a92d7b8e9e6821b725c07945",
+        "cf9da37ea60466e122ab8f6a0efacd2ea20e6522848566ecc82587eb74ffe782",
+        "f7196005194295abb8b55314ead964b9ab09170db59566b2fe1b0c8a4997f104",
+        "7a2e386b55ad306dc5eabceec07a1b1ea034b1df8d051a0bae9ab59a4d4c4f99"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/NeVIII.11f1a43446fa.u8.gz",
+       "bytes": 2263944,
+       "sha256": "9180cb559ba57089d1c1dd96a58d4dbb084c08f7097dca486179df99a5c04f04"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -10.2003,
+       "p50": -8.8389,
+       "p99": -6.7036,
+       "max": -6.2355
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.774341,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "OVII": {
+    "label": "n(O VII)",
+    "units": "cm^-3",
+    "kind": "density",
+    "source": "('gas','O_p6_number_density') * V_cell",
+    "vmin": -14.6,
+    "vmax": -4.4,
+    "cmap": "magma",
+    "proj": {
+     "kind": "column",
+     "units": "cm^-2",
+     "vmin": 15.1,
+     "vmax": 16.9
+    },
+    "vol_window": [
+     -8.3,
+     -4.4
+    ],
+    "cubes": {
+     "L0": {
+      "vmin": -14.6,
+      "vmax": -4.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "1df10cabc1599e3fb65afda16e2fabafde4886f6ad30281d68cac646969294aa",
+      "webp": {
+       "paths": [
+        "gas/L0/OVII.1df10cabc159.p0.webp",
+        "gas/L0/OVII.1df10cabc159.p1.webp",
+        "gas/L0/OVII.1df10cabc159.p2.webp",
+        "gas/L0/OVII.1df10cabc159.p3.webp"
+       ],
+       "bytes": [
+        717372,
+        1657172,
+        1649172,
+        725904
+       ],
+       "sha256": [
+        "311cbddb1ddf6f6a85a451efa5b3d7f38750453af29650c586467373868ccf2d",
+        "e96cd94f3c8b40f917eca6efefaa4e00eaaaee0559ed7d1e0cf43666ccee61a7",
+        "365bb3139fb54010703e90ad7343efe4fd48d2845c95c098138496ba7b1453e4",
+        "c6524c8fb2f96d286c122d1dfe825aa8de2af6a2025fa0efb2d608948da8661c"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/OVII.1df10cabc159.u8.gz",
+       "bytes": 6739308,
+       "sha256": "ba0146ad3e7a28462ff9cdc8eb2468c459f3c0caa92f237323d8748ac8a6bd78"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -11.2744,
+       "p50": -9.1424,
+       "p99": -7.9093,
+       "max": -6.2366
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000918,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -14.6,
+      "vmax": -4.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "ce1d7672fc7cb369454003dd90b7afdfc55c3d698d12a5370bdb2a96b3ad8be8",
+      "webp": {
+       "paths": [
+        "gas/L1/OVII.ce1d7672fc7c.p0.webp",
+        "gas/L1/OVII.ce1d7672fc7c.p1.webp",
+        "gas/L1/OVII.ce1d7672fc7c.p2.webp",
+        "gas/L1/OVII.ce1d7672fc7c.p3.webp"
+       ],
+       "bytes": [
+        1260100,
+        1640698,
+        1686832,
+        1405310
+       ],
+       "sha256": [
+        "dfc4cdf2c24fd1219020d0032e125aaff8573ffe544bc790de40d9224d7bd2c6",
+        "32553a7e8a405be1601a9a45e59a7abb2216b17f449578092fd862bf4448dac2",
+        "4653fb1143d7addc29bb239946b68160ea09fdb0f2b49198919a53195abe0e93",
+        "948f0fba0e89a5ecc46b9c7c397bd223c65194807478e501ed729ca6e7982fae"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/OVII.ce1d7672fc7c.u8.gz",
+       "bytes": 9669899,
+       "sha256": "b1dd0fb468f99b2fc5622c2a9ecd6b1409d7f92f3408d85063c3f3a9d49d4d0b"
+      },
+      "stats": {
+       "frac_empty": 0.004457,
+       "p01": -10.3779,
+       "p50": -8.2733,
+       "p99": -7.1232,
+       "max": -5.2752
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.070701,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -14.6,
+      "vmax": -4.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "64d22c9e1a352c35245469e76f8b7f19cadc398e9766ac3f91bc0fe45dc7169d",
+      "webp": {
+       "paths": [
+        "gas/L2/OVII.64d22c9e1a35.p0.webp",
+        "gas/L2/OVII.64d22c9e1a35.p1.webp",
+        "gas/L2/OVII.64d22c9e1a35.p2.webp",
+        "gas/L2/OVII.64d22c9e1a35.p3.webp"
+       ],
+       "bytes": [
+        1152068,
+        1477590,
+        1449090,
+        1165566
+       ],
+       "sha256": [
+        "9ae5b4d19f77500f89ee9088674cf30a8ba5542bbcf5d016430f35c203428a3a",
+        "2dbee195f67ac76a09358ab8bec7c0e39f6f564bf2237a142b9991c95d4f16ed",
+        "cb55768241b17d1531b1d36e13252605d8722a3a2e7e084dee9425475ae8d520",
+        "860b013227df29b2ba9b4c2a551a5b8940829d34e78dc794aa18944fb4a5ccd3"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/OVII.64d22c9e1a35.u8.gz",
+       "bytes": 9505728,
+       "sha256": "bbd6e24102c503a875a30133e55180cd6c9ee935fc4a4185c053d1268343c3de"
+      },
+      "stats": {
+       "frac_empty": 0.098096,
+       "p01": -13.3596,
+       "p50": -8.1693,
+       "p99": -5.987,
+       "max": -4.5396
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.133133,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -14.6,
+      "vmax": -4.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "4f7fb3576461cc7cc74b3f6c02f38816ee54f524ad649365c2bd4a11e195aece",
+      "webp": {
+       "paths": [
+        "gas/L3/OVII.4f7fb3576461.p0.webp",
+        "gas/L3/OVII.4f7fb3576461.p1.webp",
+        "gas/L3/OVII.4f7fb3576461.p2.webp",
+        "gas/L3/OVII.4f7fb3576461.p3.webp"
+       ],
+       "bytes": [
+        617186,
+        891628,
+        909370,
+        712474
+       ],
+       "sha256": [
+        "cb24aa8a5fe4d5f8a997683f3f1f672cebeb32d7a947fcdc54f2a755904b9f20",
+        "fc592f62417d31c0e5e2a34ec6547c11b3f7bab89778884c7026e1b256168cd5",
+        "c3bd6e0694c76aa57b473c9da6155dcc97184780a505b692ffc8f9441342a8cb",
+        "c075a6b0c46b446b3a152cdd191df6bebbfae2757e5396352a0601ccde02dcf6"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/OVII.4f7fb3576461.u8.gz",
+       "bytes": 5854483,
+       "sha256": "43f236c3fec779be6bf7e4d3a492b4b7f28a04bc92778c7ee342e45b8907ab79"
+      },
+      "stats": {
+       "frac_empty": 0.084957,
+       "p01": -11.2334,
+       "p50": -8.0731,
+       "p99": -5.4424,
+       "max": -4.4737
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.381692,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -14.6,
+      "vmax": -4.4,
+      "raw_bytes": 16777216,
+      "raw_sha256": "aa44caeebb0d56cb9ea80647954d96ac52565b7cc282ebf2f833a1a605d87672",
+      "webp": {
+       "paths": [
+        "gas/L4/OVII.aa44caeebb0d.p0.webp",
+        "gas/L4/OVII.aa44caeebb0d.p1.webp",
+        "gas/L4/OVII.aa44caeebb0d.p2.webp",
+        "gas/L4/OVII.aa44caeebb0d.p3.webp"
+       ],
+       "bytes": [
+        295776,
+        392990,
+        364350,
+        303816
+       ],
+       "sha256": [
+        "41658bc42e92ca60acf5f76dd4ea29306c0b4c237b056cd3fcb419cb54eb79d6",
+        "a0f8ca8bed37712f1165027a41a71e73b2d151455354cde37e1eceb04abcd6c2",
+        "7eb0e9070816aad3cfa15b314b1c4c6665b771afb7e593095118465e9cc39d87",
+        "fefefbaa8635fccda1e467b75ab3628553ec431f15eaacef33cfc810b577b46d"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/OVII.aa44caeebb0d.u8.gz",
+       "bytes": 2686727,
+       "sha256": "cd71a9b0500727e2481fb8952c7950a189105741586dc3ce663afb0157ee5ea0"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -8.8325,
+       "p50": -7.0606,
+       "p99": -5.0939,
+       "max": -4.8983
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.787726,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "vx": {
+    "label": "v_x",
+    "units": "km/s",
+    "kind": "velocity",
+    "encoding": "linear",
+    "component": "x",
+    "vmin": -600.0,
+    "vmax": 600.0,
+    "cmap": "tng_vel",
+    "source": "mass-weighted PartType0/Velocities (km/s, a = 1) minus SubhaloVel, rotated to the disk frame (component x = xhat); no Hubble flow",
+    "frame": "disk (xhat, yhat, Lhat), relative to SubhaloVel",
+    "cubes": {
+     "L0": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "9f036b1f928054eedff8509480b3e6e880ff7890409303c3444b3062b1d809b1",
+      "webp": {
+       "paths": [
+        "gas/L0/vx.9f036b1f9280.p0.webp",
+        "gas/L0/vx.9f036b1f9280.p1.webp",
+        "gas/L0/vx.9f036b1f9280.p2.webp",
+        "gas/L0/vx.9f036b1f9280.p3.webp"
+       ],
+       "bytes": [
+        427640,
+        925490,
+        879914,
+        389748
+       ],
+       "sha256": [
+        "d3ccec41da92343db0c5d9a76c02452bed16b0f2ce9357aa34f1c8bbdcef4ea2",
+        "aaf880d7042ff27544da6d7fcccc402eea9880324ed2c45e453ecc0e9c94845a",
+        "0799af30e331e66a7abc8d73d4c97d3aee10fbc340d1a0b782322986ecfbc09f",
+        "bbdd82aa1a54d16c4369e9623561369516c19e4730d7dc9689003d7da41e93eb"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/vx.9f036b1f9280.u8.gz",
+       "bytes": 4366657,
+       "sha256": "bb6d9059b84826d0ac9f000dbfb256f411fa47510d4f4e56fda32c98e086ebdb"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -155.114,
+       "p50": 14.142,
+       "p99": 280.101,
+       "max": 939.421,
+       "min": -357.99,
+       "frac_clipped": 4e-06,
+       "mean_mass_weighted": 8.9917
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "784cc962e4bc0ba4d95b17666f63fc5a41a16b320786733fe2e3850c4ac1eb2c",
+      "webp": {
+       "paths": [
+        "gas/L1/vx.784cc962e4bc.p0.webp",
+        "gas/L1/vx.784cc962e4bc.p1.webp",
+        "gas/L1/vx.784cc962e4bc.p2.webp",
+        "gas/L1/vx.784cc962e4bc.p3.webp"
+       ],
+       "bytes": [
+        869764,
+        998844,
+        1009320,
+        886648
+       ],
+       "sha256": [
+        "52bfe36a47d62428ad3eff4c811f3413f17344195dfd3f021229d8c24e56dcd1",
+        "4fae253a0027208b594851285bf51cd1b3609b41410d54d9cae462b8c87787e0",
+        "b5c062bbe009349ab1f32c4687709224fa69f117071c58d1f9e94846cd4f3344",
+        "bbba6dc9a27a21d592f7e9d699360f92e370c78a630cb2f32c5f3e4a99c6feae"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/vx.784cc962e4bc.u8.gz",
+       "bytes": 6529874,
+       "sha256": "56ab085e362512de3716466de966172f646552abd92c101eac9eb7fb77342b13"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -199.901,
+       "p50": 17.702,
+       "p99": 210.152,
+       "max": 1346.38,
+       "min": -580.353,
+       "frac_clipped": 0.000166,
+       "mean_mass_weighted": -5.6967
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.02943,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "c3e1892bf05ec6f347d88f9c73aa53dfe8c8e5ea39d7988fede9b1a7cd8e102a",
+      "webp": {
+       "paths": [
+        "gas/L2/vx.c3e1892bf05e.p0.webp",
+        "gas/L2/vx.c3e1892bf05e.p1.webp",
+        "gas/L2/vx.c3e1892bf05e.p2.webp",
+        "gas/L2/vx.c3e1892bf05e.p3.webp"
+       ],
+       "bytes": [
+        802124,
+        963744,
+        1005964,
+        891746
+       ],
+       "sha256": [
+        "3623741a651a4051be0505c526268647873c8a795f5998dceb8537777d530ccd",
+        "b397dd8c3bf3d933fcdff08ea436fa7fd1940b36cc7d4eab71b67bd477e20844",
+        "236ffd741dc1c0a65718bd380d5666707ae46a3c9792d6fa9f5e3061168f33bd",
+        "a6fd9cfb2cd2303a11549719616fd4c5014177d5a09e6079b90c3d2ec4ea912b"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/vx.c3e1892bf05e.u8.gz",
+       "bytes": 6921603,
+       "sha256": "7bf92ab71d414553631922f970a95829423095215896f5f74484a89cdf943361"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -282.573,
+       "p50": 25.266,
+       "p99": 508.621,
+       "max": 1362.955,
+       "min": -904.239,
+       "frac_clipped": 0.006483,
+       "mean_mass_weighted": -18.5242
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037928,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "0ac25f7d23d6fd80fc58c13c009974e22f064b0a5826d0403bf2f16b14afcc01",
+      "webp": {
+       "paths": [
+        "gas/L3/vx.0ac25f7d23d6.p0.webp",
+        "gas/L3/vx.0ac25f7d23d6.p1.webp",
+        "gas/L3/vx.0ac25f7d23d6.p2.webp",
+        "gas/L3/vx.0ac25f7d23d6.p3.webp"
+       ],
+       "bytes": [
+        559142,
+        744694,
+        762964,
+        668680
+       ],
+       "sha256": [
+        "c82cdf26ca3af25883db2f9ff6ef5a861c220292378c4a5711a57dd4544f612c",
+        "d0f64739a74ebcaaec40a057e992d848e196349150c76ccc414d6cd053cc4616",
+        "4cabcf513e5bcfa161d2ab1a626c1f28221889c8682a4d9c861dd1e6d0781606",
+        "8573b5a7ce203ea13ecfb1c5cd248d28010f71872e6a6811e6e93a4b966a468c"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/vx.0ac25f7d23d6.u8.gz",
+       "bytes": 4958463,
+       "sha256": "fda175d1b585136e47c4210eaf6119b89e85319d05112e88adacc6f7d4bed038"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -337.073,
+       "p50": 18.838,
+       "p99": 428.885,
+       "max": 625.29,
+       "min": -907.78,
+       "frac_clipped": 0.000745,
+       "mean_mass_weighted": 45.8874
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.165844,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "edb6b75e5fe5aeacfcdd2dcee3bad52b09e7a588d44e37f27b7aa6b48130f50c",
+      "webp": {
+       "paths": [
+        "gas/L4/vx.edb6b75e5fe5.p0.webp",
+        "gas/L4/vx.edb6b75e5fe5.p1.webp",
+        "gas/L4/vx.edb6b75e5fe5.p2.webp",
+        "gas/L4/vx.edb6b75e5fe5.p3.webp"
+       ],
+       "bytes": [
+        323930,
+        437534,
+        355590,
+        259702
+       ],
+       "sha256": [
+        "3c35e819fc312abf6c42d71106632ceeba22f02e011f4c75128f3dc9dd66e5ff",
+        "6a6c8e6a834c8620e22c435ca0ab49d7ae923543a72f3f451a653ee555e06fc1",
+        "71d46dc0c2a740b637d5b7c1b244a1628f2738b6c4ae2297d27ce274bf98a0ed",
+        "f68c14a040b26874ebef179e86d726e6981fe94e5be4af5694fed587d480bc42"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/vx.edb6b75e5fe5.u8.gz",
+       "bytes": 2599668,
+       "sha256": "058dc77acca3d3e2a4cab2b0c2bba496f61e43e49bc74ffeeb2fc8f161d6cf80"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -280.44,
+       "p50": -36.261,
+       "p99": 529.78,
+       "max": 616.412,
+       "min": -350.66,
+       "frac_clipped": 0.000338,
+       "mean_mass_weighted": -117.4926
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750961,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "vy": {
+    "label": "v_y",
+    "units": "km/s",
+    "kind": "velocity",
+    "encoding": "linear",
+    "component": "y",
+    "vmin": -600.0,
+    "vmax": 600.0,
+    "cmap": "tng_vel",
+    "source": "mass-weighted PartType0/Velocities (km/s, a = 1) minus SubhaloVel, rotated to the disk frame (component y = yhat); no Hubble flow",
+    "frame": "disk (xhat, yhat, Lhat), relative to SubhaloVel",
+    "cubes": {
+     "L0": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "118f6af61e44a7727590f324d96308fb6ac552485d8479e545bcd0b5f7fe668d",
+      "webp": {
+       "paths": [
+        "gas/L0/vy.118f6af61e44.p0.webp",
+        "gas/L0/vy.118f6af61e44.p1.webp",
+        "gas/L0/vy.118f6af61e44.p2.webp",
+        "gas/L0/vy.118f6af61e44.p3.webp"
+       ],
+       "bytes": [
+        420598,
+        929204,
+        897154,
+        390624
+       ],
+       "sha256": [
+        "7ff7b21b1f05a24450627ed5cb7745977aaec564ae614452f9f3d53181c85d03",
+        "c7a2339daa76ed4a278a44367d95b57e9c79b27b163c7d74f63e16cee6c0ce15",
+        "60c45c936dad518aa3da2382544bdaab79e726f3ddd64719b76a5b9753c423ba",
+        "1686963f6db2b681de516d590223b897b0664f047f8af8bf6f7bb76ad662b6d4"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/vy.118f6af61e44.u8.gz",
+       "bytes": 4601991,
+       "sha256": "9aa83744dcb20d89598854c228dceaecd0814b504cd0a6042bacd00e112f0705"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -273.286,
+       "p50": 10.518,
+       "p99": 217.599,
+       "max": 652.558,
+       "min": -644.663,
+       "frac_clipped": 1.1e-05,
+       "mean_mass_weighted": 13.9162
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "76f3042f9aa97f534b524d2ce59cd102123b84ad612895e05ebf6462acb0ff71",
+      "webp": {
+       "paths": [
+        "gas/L1/vy.76f3042f9aa9.p0.webp",
+        "gas/L1/vy.76f3042f9aa9.p1.webp",
+        "gas/L1/vy.76f3042f9aa9.p2.webp",
+        "gas/L1/vy.76f3042f9aa9.p3.webp"
+       ],
+       "bytes": [
+        883722,
+        995744,
+        1021352,
+        901654
+       ],
+       "sha256": [
+        "ee041a1d302990875ae28d3d3ae21c45d2c4980e051f42a8c142b5c39328a7b6",
+        "f4b2434c1394e6fa7ef2150076e5e11f744e74871cf89303e314acf451d7b990",
+        "fc3a909ff652387bdeea90318cb77c318a3f968979d7052be1222730d0e119e2",
+        "7c67cf3062c22a120aceb493824d14a24c8353da87b9a5b4a8f828e71a4b4d00"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/vy.76f3042f9aa9.u8.gz",
+       "bytes": 6867331,
+       "sha256": "44879123728d65e200fab7768b8bc67f4225cc8102ebce054562756c2bc27c2c"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -425.734,
+       "p50": 23.224,
+       "p99": 226.38,
+       "max": 939.844,
+       "min": -647.096,
+       "frac_clipped": 0.000485,
+       "mean_mass_weighted": 2.0261
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.02943,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "e5d085c76f3bc37906b9f4b8ff7ce6f2feb60f59668d1b5c5f4b29d432f24d88",
+      "webp": {
+       "paths": [
+        "gas/L2/vy.e5d085c76f3b.p0.webp",
+        "gas/L2/vy.e5d085c76f3b.p1.webp",
+        "gas/L2/vy.e5d085c76f3b.p2.webp",
+        "gas/L2/vy.e5d085c76f3b.p3.webp"
+       ],
+       "bytes": [
+        836402,
+        971834,
+        995666,
+        876900
+       ],
+       "sha256": [
+        "d558019f06e480854d2c2cb71030e9657a03166c9bb057fe5dc64f8691abffbe",
+        "20115193d6a8ac17af9a9603afc556bd07e4bbec936853d79b14283ff9f24ade",
+        "26356b63ceddd61b33097164675e159bdd214c62966e52b80c9249f3ff0e7e17",
+        "f975257c13cc12594cd1f51c4ac50f53d1624fa2a4c4c13e0356cce64e94fafe"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/vy.e5d085c76f3b.u8.gz",
+       "bytes": 7213086,
+       "sha256": "e0e3b19d1471b2f7a35d4fcb3faa7ddb00e93d6306e4d655c2a8ff7a38737d4f"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -394.288,
+       "p50": -43.38,
+       "p99": 480.713,
+       "max": 976.847,
+       "min": -746.796,
+       "frac_clipped": 0.003769,
+       "mean_mass_weighted": 9.7467
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037928,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "b932177195f347b9435737c4f0274b7e398ac4bcf6f8d59157462e92f28ebaf9",
+      "webp": {
+       "paths": [
+        "gas/L3/vy.b932177195f3.p0.webp",
+        "gas/L3/vy.b932177195f3.p1.webp",
+        "gas/L3/vy.b932177195f3.p2.webp",
+        "gas/L3/vy.b932177195f3.p3.webp"
+       ],
+       "bytes": [
+        571002,
+        726790,
+        685238,
+        623944
+       ],
+       "sha256": [
+        "4bce7f354ebcf355a76f190b06b8a0f715c7c7195672eaac55cd5019e33814a5",
+        "0759bd72170b44195ef247c49a50e0b2553a8372afa389268dc6bfb4f57c76fb",
+        "8ec472d4f5dd5705377e0396188c5dbcf08444327eade083d25e5a54c5bd9d8e",
+        "2c9660c7df8e5832fa3ae7a4861b118f3685c80ef6913b2574fcf864903c4522"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/vy.b932177195f3.u8.gz",
+       "bytes": 4519991,
+       "sha256": "775256ff3e002a6d80a1127c12ae0e180cd8a4bc43946aa318c510d32b8ee2ff"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -292.556,
+       "p50": -25.119,
+       "p99": 277.383,
+       "max": 869.369,
+       "min": -507.769,
+       "frac_clipped": 0.000358,
+       "mean_mass_weighted": -5.5408
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.165844,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "f8b2f8a8065fe1c83dcfb3834b0242ba69cb676ccbbc2b590b6e36dfd9ad8885",
+      "webp": {
+       "paths": [
+        "gas/L4/vy.f8b2f8a8065f.p0.webp",
+        "gas/L4/vy.f8b2f8a8065f.p1.webp",
+        "gas/L4/vy.f8b2f8a8065f.p2.webp",
+        "gas/L4/vy.f8b2f8a8065f.p3.webp"
+       ],
+       "bytes": [
+        294646,
+        335934,
+        277384,
+        216854
+       ],
+       "sha256": [
+        "d8a3230d53c4bc75a100a4f5b834c9dc861165a4dab4882e46a3830dbca0ebfa",
+        "eec64a67a7634afef23c71bdb43265c1ae5ea16857bd0b95041cc648c6d3d7f6",
+        "475ef2cf5e0ce8e0cb0a4f5303a0f098dd0b9e2ad92d7f070a22bf4d9a4eba28",
+        "1756eaae5587b09f9ccfd7211e0516b4ce581c856671051bc398d5b995d85227"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/vy.f8b2f8a8065f.u8.gz",
+       "bytes": 2012202,
+       "sha256": "3fa826598cace1f837afb94620f5193e6f01d40d7cdfbdb34207ff48f2aca83a"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -183.569,
+       "p50": 27.191,
+       "p99": 374.09,
+       "max": 399.088,
+       "min": -227.0,
+       "frac_clipped": 0.0,
+       "mean_mass_weighted": 87.0414
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750961,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   },
+   "vz": {
+    "label": "v_z",
+    "units": "km/s",
+    "kind": "velocity",
+    "encoding": "linear",
+    "component": "z",
+    "vmin": -600.0,
+    "vmax": 600.0,
+    "cmap": "tng_vel",
+    "source": "mass-weighted PartType0/Velocities (km/s, a = 1) minus SubhaloVel, rotated to the disk frame (component z = Lhat); no Hubble flow",
+    "frame": "disk (xhat, yhat, Lhat), relative to SubhaloVel",
+    "cubes": {
+     "L0": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "c39deec4d0ded4f52ab3fa3cd6140425871a49b64eef7e3b239bd9b69ae111ee",
+      "webp": {
+       "paths": [
+        "gas/L0/vz.c39deec4d0de.p0.webp",
+        "gas/L0/vz.c39deec4d0de.p1.webp",
+        "gas/L0/vz.c39deec4d0de.p2.webp",
+        "gas/L0/vz.c39deec4d0de.p3.webp"
+       ],
+       "bytes": [
+        461632,
+        938282,
+        909710,
+        425780
+       ],
+       "sha256": [
+        "17d628070633b41da13ecfe2b6e5df4b6dc825eabda53dc8c28d53352ea49ddf",
+        "d9e977ba9af8fee44c145de41648bda4785d29f71c875fedfb3dffd7b7b489ca",
+        "875d8e7475fcbde5be9e1eee4abe515bff9a87b62a46a977197d012c0feff040",
+        "1db97362d376fbce932037704859e36cf808a2508b8c1bb9c528f405159fdf1e"
+       ]
+      },
+      "gz": {
+       "path": "gas/L0/vz.c39deec4d0de.u8.gz",
+       "bytes": 4786222,
+       "sha256": "7b5216f77100b030d37df2f8555c43d405bc2f22ea5bc09e9b73c77b92ee2366"
+      },
+      "stats": {
+       "frac_empty": 0.476442,
+       "p01": -538.51,
+       "p50": 3.522,
+       "p99": 363.275,
+       "max": 1129.537,
+       "min": -1060.048,
+       "frac_clipped": 0.005645,
+       "mean_mass_weighted": 4.357
+      },
+      "deposit": {
+       "n_elements": 2026865,
+       "n_straddling": 4640,
+       "lost_fraction": 0.000614,
+       "seconds": 59.61,
+       "workers": 8
+      }
+     },
+     "L1": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "295c5fcdcdff437683e90a91ee721b5878cb22e02e5ef76f5e368b9e70c46dd0",
+      "webp": {
+       "paths": [
+        "gas/L1/vz.295c5fcdcdff.p0.webp",
+        "gas/L1/vz.295c5fcdcdff.p1.webp",
+        "gas/L1/vz.295c5fcdcdff.p2.webp",
+        "gas/L1/vz.295c5fcdcdff.p3.webp"
+       ],
+       "bytes": [
+        924066,
+        1007334,
+        998178,
+        941532
+       ],
+       "sha256": [
+        "20c7ffe5e6103e89d36a75c7290f079a66f43aa8384eb0b3b94074d480737400",
+        "14253425870cc5680d63446099aa568659ea468ec01fcc962fe95f994c8dc4e2",
+        "614eb4456ca09ae451c1bcde9de2c0fc6333c641726ce80f770a6a1d380c1dc4",
+        "a5ddbe85dea44beb5d18276e06e0651b728537fa5a812642a80d965839a24302"
+       ]
+      },
+      "gz": {
+       "path": "gas/L1/vz.295c5fcdcdff.u8.gz",
+       "bytes": 6954732,
+       "sha256": "a1903525e8179f04aeb082ffeb60d69c8bdeae7e3cfdd140c94e5dcd5a39543d"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -593.526,
+       "p50": 1.628,
+       "p99": 450.619,
+       "max": 1278.278,
+       "min": -1323.031,
+       "frac_clipped": 0.013031,
+       "mean_mass_weighted": -2.6245
+      },
+      "deposit": {
+       "n_elements": 619194,
+       "n_straddling": 36710,
+       "lost_fraction": 0.02943,
+       "seconds": 70.15,
+       "workers": 8
+      }
+     },
+     "L2": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "313ec87f25a2a45656c3cadd2d18c1963bfbc0d13dda433452eaeba6bd8f29fb",
+      "webp": {
+       "paths": [
+        "gas/L2/vz.313ec87f25a2.p0.webp",
+        "gas/L2/vz.313ec87f25a2.p1.webp",
+        "gas/L2/vz.313ec87f25a2.p2.webp",
+        "gas/L2/vz.313ec87f25a2.p3.webp"
+       ],
+       "bytes": [
+        813902,
+        977132,
+        1014052,
+        912928
+       ],
+       "sha256": [
+        "079cf96763960a206dc7ff73fb192d094b8275b0c45ee04db490577386d949e1",
+        "07c91d104192b2786a08e3a3024d24e4a73065dd468034f69c6a5955cfa96b80",
+        "58a6726a11c84f2e0a3d5aebed5b11a597aace1d620c3d5304b7369c60b7b085",
+        "ae2dbe33588c968e40494a2746fd8942582cdd83206c79d89f32ca55530b5f87"
+       ]
+      },
+      "gz": {
+       "path": "gas/L2/vz.313ec87f25a2.u8.gz",
+       "bytes": 7134451,
+       "sha256": "24f0fe15e8423480b8a7a5173fc3cb11964c7dc9ba52c6c2ccbdef67418d261b"
+      },
+      "stats": {
+       "frac_empty": 4e-06,
+       "p01": -841.334,
+       "p50": 5.028,
+       "p99": 649.566,
+       "max": 1008.549,
+       "min": -1339.565,
+       "frac_clipped": 0.042313,
+       "mean_mass_weighted": -6.0385
+      },
+      "deposit": {
+       "n_elements": 281652,
+       "n_straddling": 20372,
+       "lost_fraction": 0.037928,
+       "seconds": 57.04,
+       "workers": 8
+      }
+     },
+     "L3": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "dfad137bd065112d7fcfa90afcb80868dfbea8cb1b510bae7ad1f4c27b8954d3",
+      "webp": {
+       "paths": [
+        "gas/L3/vz.dfad137bd065.p0.webp",
+        "gas/L3/vz.dfad137bd065.p1.webp",
+        "gas/L3/vz.dfad137bd065.p2.webp",
+        "gas/L3/vz.dfad137bd065.p3.webp"
+       ],
+       "bytes": [
+        613580,
+        709438,
+        696634,
+        676418
+       ],
+       "sha256": [
+        "4efcc8882756e8a49a670d2a8f77c598123c6c11d8fac26c19ca3907905950cb",
+        "bbf8e3efa7bb5899c4058775ac86bc78d10ff5813467b8bc1c190c576660ea09",
+        "af70bc0ca487a9614a6f9b7d138bea6954eb05076c9151094a00c3611119dee6",
+        "12936b4e9f317ebc8839ffdd05b191c658ad9e8b9065db59977ff7f7f285673c"
+       ]
+      },
+      "gz": {
+       "path": "gas/L3/vz.dfad137bd065.u8.gz",
+       "bytes": 4580041,
+       "sha256": "632fe3747ca7010c10bcb619024d625348073f02f475271e35587dbbaacecb7b"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -515.215,
+       "p50": -27.73,
+       "p99": 432.492,
+       "max": 633.289,
+       "min": -655.967,
+       "frac_clipped": 0.000561,
+       "mean_mass_weighted": -4.627
+      },
+      "deposit": {
+       "n_elements": 18483,
+       "n_straddling": 5493,
+       "lost_fraction": 0.165844,
+       "seconds": 38.79,
+       "workers": 8
+      }
+     },
+     "L4": {
+      "vmin": -600.0,
+      "vmax": 600.0,
+      "raw_bytes": 16777216,
+      "raw_sha256": "6c7febdb5a5947aa171617a151ee760b62ede8fac3876c70a092d589efe1c091",
+      "webp": {
+       "paths": [
+        "gas/L4/vz.6c7febdb5a59.p0.webp",
+        "gas/L4/vz.6c7febdb5a59.p1.webp",
+        "gas/L4/vz.6c7febdb5a59.p2.webp",
+        "gas/L4/vz.6c7febdb5a59.p3.webp"
+       ],
+       "bytes": [
+        171966,
+        218634,
+        234150,
+        233090
+       ],
+       "sha256": [
+        "5fcfffcb6d2642faca2b72fe1e10f2e29af518dde7e247eabfef5db9110cdbb1",
+        "e787cae3db246b455005df97799f16daecb8925928a007e0609401478fed1193",
+        "d5c91a582e6428de966590ef0cc6b43ab22741515dfd2eda17c3431fc2b48169",
+        "f8f4101f14ddd89c1b11ca024c3919ef6ec2a22a2997e938bcc1e700bc6c9387"
+       ]
+      },
+      "gz": {
+       "path": "gas/L4/vz.6c7febdb5a59.u8.gz",
+       "bytes": 1401487,
+       "sha256": "591837f44eb35933fa7a94f81d6ce0fa8e6512229f1e1acfa430a59a9cc1e5cb"
+      },
+      "stats": {
+       "frac_empty": 0.0,
+       "p01": -230.26,
+       "p50": -94.126,
+       "p99": 28.283,
+       "max": 47.593,
+       "min": -266.949,
+       "frac_clipped": 0.0,
+       "mean_mass_weighted": -143.7204
+      },
+      "deposit": {
+       "n_elements": 199,
+       "n_straddling": 199,
+       "lost_fraction": 0.750961,
+       "seconds": 37.35,
+       "workers": 8
+      }
+     }
+    }
+   }
+  },
+  "vectors": {
+   "v": {
+    "components": [
+     "vx",
+     "vy",
+     "vz"
+    ],
+    "units": "km/s",
+    "frame": "disk (xhat, yhat, Lhat), relative to SubhaloVel",
+    "V": 600.0
+   }
+  }
+ },
+ "stars": {
+  "levels": [
+   "S0",
+   "S1",
+   "S2",
+   "S3",
+   "S4"
+  ],
+  "bands": [
+   "i",
+   "r",
+   "g"
+  ],
+  "units": "L_AB0 kpc^-3 (L_AB0 = luminosity of an M_AB = 0 source)",
+  "photometry": "GFM_StellarPhotometrics columns i=6 r=5 g=4",
+  "exclude": "GFM_StellarFormationTime <= 0",
+  "display": {
+   "Q": 8.0,
+   "mu0": 21.5,
+   "mu_zero": 36.57212566588,
+   "balance": [
+    1.0,
+    1.0,
+    1.0
+   ],
+   "formula": "lupton2004"
+  },
+  "cubes": {
+   "S0": {
+    "vmin": -8.6,
+    "vmax": 6.2,
+    "raw_bytes": 67108864,
+    "raw_sha256": "ea738701460044eb71eb277227eaad52c88bfedb05e3ddf514fb4b1d8bc11241",
+    "webp": {
+     "paths": [
+      "stars/S0/gri.ea7387014600.p0.webp",
+      "stars/S0/gri.ea7387014600.p1.webp",
+      "stars/S0/gri.ea7387014600.p2.webp",
+      "stars/S0/gri.ea7387014600.p3.webp"
+     ],
+     "bytes": [
+      596774,
+      1399168,
+      1512552,
+      602966
+     ],
+     "sha256": [
+      "3317b96a4dd66798bce4038d2ee2e0c6eccf3f670cf633c51063b3603e7bf90d",
+      "923fb71bff910b228579e191b27e0b38fd47c3f9a9f49474855151e495e6b824",
+      "cf91acc9cdece14326f3486afc7b07b3a087d545f5eb41bc38d6a229b953d705",
+      "3602e6071c0c3cc9ea0bc1e628eec38653df777af8967f046ffc34387817565b"
+     ]
+    },
+    "gz": {
+     "path": "stars/S0/gri.ea7387014600.rgba.gz",
+     "bytes": 7464757,
+     "sha256": "003264136da90561c1ea60352d1ca195788b8a91c7350bffcdc8e903f50f54fb"
+    },
+    "stats": {
+     "frac_empty": 0.4977148771286011,
+     "p01": -7.4449,
+     "p50": -3.4313,
+     "p99": -0.2103,
+     "max": 6.062
+    },
+    "deposit": {
+     "n_elements": 1897329,
+     "n_straddling": 107,
+     "lost_fraction": 5.939118226030727e-06,
+     "seconds": 30.934,
+     "workers": 16
+    }
+   },
+   "S1": {
+    "vmin": -3.7,
+    "vmax": 7.7,
+    "raw_bytes": 67108864,
+    "raw_sha256": "c658cf68ac56713d521c46aae91f4657daf5173ded68553633457f32ffd15936",
+    "webp": {
+     "paths": [
+      "stars/S1/gri.c658cf68ac56.p0.webp",
+      "stars/S1/gri.c658cf68ac56.p1.webp",
+      "stars/S1/gri.c658cf68ac56.p2.webp",
+      "stars/S1/gri.c658cf68ac56.p3.webp"
+     ],
+     "bytes": [
+      1276226,
+      2198280,
+      2193064,
+      1508152
+     ],
+     "sha256": [
+      "68eedfd9681ebf704aaf68957f9790674d45ba2e80b93d554a223033ce3c3476",
+      "f41bc93fadcafe8a9a621cf73f40eb9585739600f9bff982bd90028a34ae5924",
+      "3ac3130f03f282c47255b4b6c969ab95dcab7d19c5850002bf9a7f249f39df67",
+      "a46aae9183f988ad9d48eb77bed83d265f68e9ea871d49766e2d45db4de83bac"
+     ]
+    },
+    "gz": {
+     "path": "stars/S1/gri.c658cf68ac56.rgba.gz",
+     "bytes": 11961036,
+     "sha256": "1117df9aa497fda2a931814678c3d20c84bae8abed8757550f05160c0be4b74e"
+    },
+    "stats": {
+     "frac_empty": 0.0,
+     "p01": -3.0488,
+     "p50": -0.6413,
+     "p99": 2.4471,
+     "max": 7.5127
+    },
+    "deposit": {
+     "n_elements": 1856162,
+     "n_straddling": 3625,
+     "lost_fraction": 0.0005622369598320203,
+     "seconds": 19.118,
+     "workers": 16
+    }
+   },
+   "S2": {
+    "vmin": 0.5,
+    "vmax": 8.8,
+    "raw_bytes": 67108864,
+    "raw_sha256": "66660ea09198940feaa71dd0f744ef60add440daf6afc1bc27d7c65bc96b3196",
+    "webp": {
+     "paths": [
+      "stars/S2/gri.66660ea09198.p0.webp",
+      "stars/S2/gri.66660ea09198.p1.webp",
+      "stars/S2/gri.66660ea09198.p2.webp",
+      "stars/S2/gri.66660ea09198.p3.webp"
+     ],
+     "bytes": [
+      2235152,
+      4193940,
+      4137378,
+      2075892
+     ],
+     "sha256": [
+      "bd4cd88caff4e73488045e56a023cd5e09b8f7a2c50b74458d6a179788e1793b",
+      "a632978c29d806eda23d3497b7dbb8ecebe3d7cbe40d02562b8d724ccce8a7ef",
+      "33e254545e05d682613f0482c6ae25c3048c4e0fd7ca8b06bb2c75cdf7677429",
+      "50af0cfbfa605f8d66b550d2ee26108f387aa647476d3d520b4470b4da5b1ffb"
+     ]
+    },
+    "gz": {
+     "path": "stars/S2/gri.66660ea09198.rgba.gz",
+     "bytes": 22509649,
+     "sha256": "e2f11b94b9c8da037b05028f731bd08241af41dd66f6f76aaee9d6ff4bd43c45"
+    },
+    "stats": {
+     "frac_empty": 0.0,
+     "p01": 0.9054,
+     "p50": 2.3278,
+     "p99": 5.2332,
+     "max": 8.6449
+    },
+    "deposit": {
+     "n_elements": 1771990,
+     "n_straddling": 34981,
+     "lost_fraction": 0.005918209946566308,
+     "seconds": 34.489,
+     "workers": 16
+    }
+   },
+   "S3": {
+    "vmin": 2.8,
+    "vmax": 9.4,
+    "raw_bytes": 67108864,
+    "raw_sha256": "934ae009126c1a9da51f261be85a1277d44382b394a27e25f7c73b7086f78c84",
+    "webp": {
+     "paths": [
+      "stars/S3/gri.934ae009126c.p0.webp",
+      "stars/S3/gri.934ae009126c.p1.webp",
+      "stars/S3/gri.934ae009126c.p2.webp",
+      "stars/S3/gri.934ae009126c.p3.webp"
+     ],
+     "bytes": [
+      2189770,
+      4010988,
+      3956018,
+      2138800
+     ],
+     "sha256": [
+      "4148940c3a9a69a6d0133af043477282f3b948707c48da05de8d2a7128fed5c8",
+      "10d17fd9d027b67e2722a7a2f28745cf0d180cb32bd7c15644dec06386f7ad7c",
+      "9093a82c6befad4d099f38b2e5b35c4a987f28ef307464bcc9a0bec757bc138a",
+      "5c033d0d4fccf65af78232a8a26704af88222965a5d27c209102b95340ba5912"
+     ]
+    },
+    "gz": {
+     "path": "stars/S3/gri.934ae009126c.rgba.gz",
+     "bytes": 24379942,
+     "sha256": "c846f4d56b4bcdc2a92573c3ebb097183664a66af0007ba3b506fbc4f68740a2"
+    },
+    "stats": {
+     "frac_empty": 0.0,
+     "p01": 3.2365,
+     "p50": 4.5227,
+     "p99": 6.3053,
+     "max": 9.2681
+    },
+    "deposit": {
+     "n_elements": 826536,
+     "n_straddling": 60842,
+     "lost_fraction": 0.04573383324808555,
+     "seconds": 24.303,
+     "workers": 16
+    }
+   },
+   "S4": {
+    "vmin": 4.9,
+    "vmax": 9.9,
+    "raw_bytes": 67108864,
+    "raw_sha256": "362df604875b80dce03c87729b7b2aaf07808eac4ababa82e547e52bef314451",
+    "webp": {
+     "paths": [
+      "stars/S4/gri.362df604875b.p0.webp",
+      "stars/S4/gri.362df604875b.p1.webp",
+      "stars/S4/gri.362df604875b.p2.webp",
+      "stars/S4/gri.362df604875b.p3.webp"
+     ],
+     "bytes": [
+      2333656,
+      2916048,
+      2903384,
+      2331180
+     ],
+     "sha256": [
+      "527ef1070af573375e44c39316a7d89db591789e541648f0332c5ff52a371aa7",
+      "80d1486e33fbebf8ead1ae700c20d08200a88e912bdc65f520450684ec51c0e5",
+      "592e4f846c9f56b534d5b113a79627eec3c688415d483ce21f7ccf64a7fc7679",
+      "5da9aea0037b70f197d20b6804e029abcb2f42a9496bdbfb568cf2f544ce829d"
+     ]
+    },
+    "gz": {
+     "path": "stars/S4/gri.362df604875b.rgba.gz",
+     "bytes": 22315385,
+     "sha256": "114c9b5c30643866495fa8fcfa8ba85f48a6f9417cc72f3d75e0479fd70f2104"
+    },
+    "stats": {
+     "frac_empty": 0.0,
+     "p01": 5.3635,
+     "p50": 6.141,
+     "p99": 7.8924,
+     "max": 9.707
+    },
+    "deposit": {
+     "n_elements": 314332,
+     "n_straddling": 37355,
+     "lost_fraction": 0.06468141741260004,
+     "seconds": 28.012,
+     "workers": 16
+    }
+   }
+  }
+ },
+ "luts": {
+  "path": "luts/luts.json",
+  "sha256": "3c6ced143607cbf68a5d79642ebfabda563aada2aed0ecbe921c5ab42166f597",
+  "names": [
+   "tng_dusk",
+   "tng_ice",
+   "magma",
+   "inferno",
+   "viridis",
+   "cividis",
+   "grey"
+  ]
+ }
+}

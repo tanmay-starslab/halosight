@@ -1,5 +1,6 @@
+import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
-import type { LayoutMode, StudioState } from '../types';
+import type { LayoutMode, StudioState, WorkspaceTabId } from '../types';
 
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -24,6 +25,8 @@ type MenuName = 'file' | 'view' | 'window' | 'help' | null;
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
+  private workspaceBtns = new Map<WorkspaceTabId, HTMLButtonElement>();
+  private localOnlyEls: HTMLElement[] = [];
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -39,7 +42,7 @@ export class TopHeader {
   private render(): void {
     this.el.innerHTML = `
       <div class="header-left">
-        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
+        <button class="icon-btn-flat" data-local-only data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
             <path d="M9 4v16"/>
@@ -114,6 +117,12 @@ export class TopHeader {
           <div class="menu-item-wrap">
             <button class="menu-trigger" data-menu="window">Window</button>
             <div class="menu-dropdown" data-dropdown="window">
+              <button class="menu-option" data-cmd="ws-ism"><span>ISM (6) Portal</span></button>
+              <button class="menu-option" data-cmd="ws-cgm"><span>CGM (507) Portal</span></button>
+              <button class="menu-option" data-cmd="ws-icm"><span>ICM (382) Portal</span></button>
+              <button class="menu-option" data-cmd="ws-igm"><span>IGM (6) Portal</span></button>
+              <button class="menu-option" data-cmd="ws-local-hdf5"><span>Local HDF5 (Rust)</span></button>
+              <div class="menu-divider"></div>
               <button class="menu-option" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
                 <span class="menu-kbd">1</span>
@@ -151,30 +160,41 @@ export class TopHeader {
                 <span>Check for Updates…</span>
               </button>
               <button class="menu-option" data-cmd="help-about">
-                <span>About Cosmic Gas Studio v0.3.0</span>
+                <span>About Cosmic Gas Studio v${APP_VERSION}</span>
               </button>
             </div>
           </div>
         </nav>
       </div>
 
-      <button class="palette-trigger" data-action="open-palette" title="Command Palette (⌘K / Ctrl+K)">
-        <span class="palette-trigger-left">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="11" cy="11" r="7"/>
-            <path d="M20 20l-3.5-3.5" stroke-linecap="round"/>
-          </svg>
-          <span>Search 901 objects, fields, lines…</span>
-        </span>
-        <span class="kbd">⌘K</span>
-      </button>
+      <nav class="workspace-tabs" role="tablist" aria-label="Cosmic Scale Workspaces">
+        <button class="workspace-tab" role="tab" data-workspace="ism" title="Multiphase ISM Atlas (6 regimes · 31 AU – 1 kpc)">
+          <span>ISM</span><span class="workspace-count">6</span>
+        </button>
+        <button class="workspace-tab" role="tab" data-workspace="cgm" title="CGM-ATLAS (507 galaxies · 9 suites · 12 pc – 400 kpc)">
+          <span>CGM</span><span class="workspace-count">507</span>
+        </button>
+        <button class="workspace-tab" role="tab" data-workspace="icm" title="ICM-ATLAS (382 clusters · ±4 Mpc)">
+          <span>ICM</span><span class="workspace-count">382</span>
+        </button>
+        <button class="workspace-tab" role="tab" data-workspace="igm" title="IGM-ATLAS (6 whole-box volumes · 313 cosmic-web halos)">
+          <span>IGM</span><span class="workspace-count">6</span>
+        </button>
+        <button class="workspace-tab workspace-tab-rust" role="tab" data-workspace="local-hdf5" title="Native Rust SALSA Voronoi Ray-Tracer &amp; CLOUDY c17.03 Local HDF5 Workbench">
+          <span>Local HDF5</span><span class="workspace-count">Rust</span>
+        </button>
+      </nav>
 
       <div class="header-right">
-        <div class="segmented" role="group" aria-label="Workspace layout">
+        <div class="segmented" data-local-only role="group" aria-label="Workspace layout">
           <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (1)">Split</button>
           <button class="segmented-btn" data-layout="3d" title="3D Focus (2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (3)">Spectra</button>
         </div>
+
+        <button class="header-pill-btn" data-action="open-hdf5" title="Open Local HDF5 Snapshot (AREPO / GIZMO / Gadget-4 / Athena++)">
+          <span>HDF5</span>
+        </button>
 
         <button class="header-pill-btn" data-action="open-update" title="Check for Cosmic Gas Studio Updates">
           <span>Update</span>
@@ -186,6 +206,14 @@ export class TopHeader {
       </div>
     `;
 
+    this.localOnlyEls = Array.from(this.el.querySelectorAll<HTMLElement>('[data-local-only]'));
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-workspace]').forEach((btn) => {
+      const ws = btn.dataset.workspace as WorkspaceTabId;
+      this.workspaceBtns.set(ws, btn);
+      btn.addEventListener('click', () => store.patch({ activeWorkspace: ws }));
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
       const mode = btn.dataset.layout as LayoutMode;
       this.layoutBtns.set(mode, btn);
@@ -196,8 +224,8 @@ export class TopHeader {
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
-    this.el.querySelector('[data-action="open-palette"]')?.addEventListener('click', () => {
-      store.patch({ paletteOpen: true });
+    this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
+      store.patch({ hdf5ModalOpen: true });
     });
 
     this.el.querySelector('[data-action="open-update"]')?.addEventListener('click', () => {
@@ -286,17 +314,32 @@ export class TopHeader {
       case 'toggle-theme':
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
+      case 'ws-ism':
+        store.patch({ activeWorkspace: 'ism' });
+        break;
+      case 'ws-cgm':
+        store.patch({ activeWorkspace: 'cgm' });
+        break;
+      case 'ws-icm':
+        store.patch({ activeWorkspace: 'icm' });
+        break;
+      case 'ws-igm':
+        store.patch({ activeWorkspace: 'igm' });
+        break;
+      case 'ws-local-hdf5':
+        store.patch({ activeWorkspace: 'local-hdf5' });
+        break;
       case 'layout-split':
-        store.patch({ layoutMode: 'split' });
+        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'split' });
         break;
       case 'layout-3d':
-        store.patch({ layoutMode: '3d' });
+        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: '3d' });
         break;
       case 'layout-spectra':
-        store.patch({ layoutMode: 'spectra' });
+        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'spectra' });
         break;
       case 'open-palette':
-        store.patch({ paletteOpen: true });
+        store.patch({ activeWorkspace: 'local-hdf5', paletteOpen: true });
         break;
       case 'help-docs':
       case 'help-about':
@@ -312,6 +355,15 @@ export class TopHeader {
   }
 
   private sync(state: StudioState): void {
+    const isLocal = state.activeWorkspace === 'local-hdf5';
+    for (const el of this.localOnlyEls) {
+      el.style.display = isLocal ? '' : 'none';
+    }
+    for (const [ws, btn] of this.workspaceBtns) {
+      const active = state.activeWorkspace === ws;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    }
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
     }

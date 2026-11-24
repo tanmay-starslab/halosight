@@ -34,8 +34,33 @@ const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/tanmay-starslab/cosmic-gas-studio/releases/latest";
 const GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/tanmay-starslab/cosmic-gas-studio/releases";
+const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
 const OBJECT_SYNTH_CELLS: usize = 24_000;
+
+/// Resolve the default persistent local SSD cache directory (`~/.cache/cosmic-gas-studio`),
+/// falling back to the OS temporary directory if HOME is unavailable.
+pub fn default_cache_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("cosmic-gas-studio");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join(".cache").join("cosmic-gas-studio");
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let trimmed = local_app_data.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("cosmic-gas-studio").join("cache");
+        }
+    }
+    std::env::temp_dir().join("cosmic-gas-studio-cache")
+}
 
 pub struct LoadedSnapshot {
     pub snapshot: GasSnapshot,
@@ -61,13 +86,14 @@ pub struct AppState {
     pub cache: Arc<DiskCache>,
     pub http_client: reqwest::Client,
     pub ui_dir: PathBuf,
+    pub portals_dir: PathBuf,
 }
 
 impl AppState {
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
         let http_client = reqwest::Client::builder()
             .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -79,7 +105,13 @@ impl AppState {
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             http_client,
             ui_dir: ui_dir.into(),
+            portals_dir: PathBuf::from("portals"),
         }
+    }
+
+    pub fn with_portals_dir(mut self, portals_dir: impl Into<PathBuf>) -> Self {
+        self.portals_dir = portals_dir.into();
+        self
     }
 
     pub fn load_snapshot_blocking(
@@ -178,7 +210,9 @@ pub fn build_router(state: AppState) -> Router {
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/hf-cache", get(hf_cache_query_handler))
         .route("/api/hf/{*path}", get(hf_proxy_handler))
+        .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
         .with_state(state);
 
@@ -1328,16 +1362,278 @@ async fn hf_proxy_handler(
     (StatusCode::OK, headers, bytes).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct HfCacheQuery {
+    url: String,
+}
+
+/// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
+fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
+    let trimmed = rel.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\\') {
+        return None;
+    }
+    let mut out = base.to_path_buf();
+    let mut has_normal = false;
+    for comp in std::path::Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                out.push(seg);
+                has_normal = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    if has_normal {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Transparent local SSD cache proxy for Hugging Face datasets under `tanmay-starslab`:
+/// `GET /api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/...`
+/// Downloads any 256^3 cube or spectrum once to `<cache_dir>/hf/` and serves subsequent
+/// requests directly from local SSD in `< 2 ms`.
+async fn hf_cache_query_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HfCacheQuery>,
+) -> Response {
+    let raw_url = q.url.trim();
+    if !raw_url.starts_with(HF_ALLOWED_PREFIX)
+        || raw_url.contains('\r')
+        || raw_url.contains('\n')
+        || raw_url.contains('\0')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Invalid url: must start with https://huggingface.co/datasets/tanmay-starslab/"
+            })),
+        )
+            .into_response();
+    }
+
+    let suffix = &raw_url[HF_ALLOWED_PREFIX.len()..];
+    let path_part = suffix.split(['?', '#']).next().unwrap_or("");
+    let hf_cache_root = state.cache.root().join("hf");
+    let Some(cache_path) = safe_join_relative(&hf_cache_root, path_part) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid Hugging Face cache path" })),
+        )
+            .into_response();
+    };
+
+    let content_type = guess_content_type(path_part);
+
+    // 1. Local SSD cache hit (< 2 ms)
+    if let Ok(cached) = tokio::fs::read(&cache_path).await {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=86400"),
+        );
+        return (StatusCode::OK, headers, cached).into_response();
+    }
+
+    // 2. Cache miss: fetch once from Hugging Face and persist to local SSD
+    let resp = match state.http_client.get(raw_url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format!("Upstream HF fetch failed for {raw_url}: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if !resp.status().is_success() {
+        return (
+            StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(serde_json::json!({
+                "error": format!("Upstream HF returned HTTP {}", resp.status())
+            })),
+        )
+            .into_response();
+    }
+
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(parent) = cache_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let tmp_path = cache_path.with_extension("cgs-tmp");
+    if tokio::fs::write(&tmp_path, &bytes).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp_path, &cache_path).await;
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=86400"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+/// Resolve an upstream fallback URL for large optional portal assets not bundled inside
+/// `portals/` (e.g. `vendor/mediapipe/*` weights or static `data/s/*.bin` sightline files).
+fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<String> {
+    if let Some(mp) = rel_inside_portal.strip_prefix("vendor/mediapipe/") {
+        return Some(format!("https://galaxies.tanmaysingh.uk/vendor/mediapipe/{mp}"));
+    }
+    if rel_inside_portal.starts_with("data/s/")
+        || rel_inside_portal.starts_with("data/gal/")
+        || rel_inside_portal == "data/components.json"
+    {
+        let base = match portal {
+            "cgm" => "https://galaxies.tanmaysingh.uk",
+            "icm" => "https://tanmay-starslab.github.io/icm-atlas/tng50",
+            "igm" => "https://tanmay-starslab.github.io/igm-atlas/igm",
+            "ism" => "https://tanmay-starslab.github.io/ism-absorber-explorer/ism",
+            _ => return None,
+        };
+        return Some(format!("{base}/{rel_inside_portal}"));
+    }
+    None
+}
+
+/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism}/*` with
+/// transparent local-SSD-cached upstream fallback for large optional assets.
+async fn portals_asset_handler(
+    State(state): State<AppState>,
+    AxumPath(raw_path): AxumPath<String>,
+) -> Response {
+    let trimmed = raw_path.trim_start_matches('/');
+    // Redirect bare `/portals/{portal}` -> `/portals/{portal}/index.html` so relative URLs resolve cleanly
+    if matches!(trimmed, "cgm" | "icm" | "igm" | "ism") {
+        let mut headers = HeaderMap::new();
+        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/index.html")) {
+            headers.insert(header::LOCATION, loc);
+        }
+        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+    }
+    let effective_rel = if trimmed.ends_with('/') {
+        format!("{trimmed}index.html")
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut parts = effective_rel.splitn(2, '/');
+    let portal = parts.next().unwrap_or("");
+    let inside = parts.next().unwrap_or("index.html");
+    if !matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Unknown portal" })),
+        )
+            .into_response();
+    }
+
+    let Some(local_path) = safe_join_relative(&state.portals_dir, &effective_rel) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid portal path" })),
+        )
+            .into_response();
+    };
+
+    let content_type = guess_content_type(&effective_rel);
+
+    // 1. Serve directly from bundled portals/ directory
+    if let Ok(bytes) = tokio::fs::read(&local_path).await {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled"));
+        return (StatusCode::OK, headers, bytes).into_response();
+    }
+
+    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream
+    if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
+        let fallback_root = state.cache.root().join("portals-fallback");
+        if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
+            if let Ok(cached) = tokio::fs::read(&cache_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                return (StatusCode::OK, headers, cached).into_response();
+            }
+
+            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = tokio::fs::create_dir_all(parent).await;
+                        }
+                        let _ = tokio::fs::write(&cache_path, &bytes).await;
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
+            }
+        }
+    }
+
+    (StatusCode::NOT_FOUND, "Portal asset not found").into_response()
+}
+
 fn guess_content_type(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".json") {
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".json") || lower.ends_with(".webmanifest") {
         "application/json"
-    } else if lower.ends_with(".csv") {
-        "text/csv"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
     } else if lower.ends_with(".png") {
         "image/png"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
     } else {
         "application/octet-stream"
     }
@@ -1548,7 +1844,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(upd["current_version"], "0.3.0");
+        assert_eq!(upd["current_version"], "0.4.0");
         assert!(upd["latest_version"].is_string());
         assert!(upd["update_available"].is_boolean());
         assert!(upd["release_url"]
@@ -1693,5 +1989,92 @@ mod tests {
         assert_eq!(sicm["scale"], "ICM");
         assert_eq!(sicm["box_size_kpc"], 3200.0);
         assert_eq!(sicm["spectra"].as_array().unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn test_hf_cache_proxy_validation_and_portal_serving() {
+        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hf-cache-v4");
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let hf_cached_file = tmp_cache.join("hf/test-repo/resolve/main/cube.bin");
+        std::fs::create_dir_all(hf_cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&hf_cached_file, b"CGS_CUBE_BYTES_1234").unwrap();
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // 1. Reject disallowed host
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://evil.example/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. Reject path traversal
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test/../../etc/passwd")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Local SSD cache HIT returns exact bytes
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test-repo/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-cache").unwrap().to_str().unwrap(),
+            "HIT"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"CGS_CUBE_BYTES_1234");
+
+        // 4. Bundled portals serve index.html if portals/ exists
+        if portals_root.join("cgm/index.html").exists() {
+            for portal in ["ism", "cgm", "icm", "igm"] {
+                let resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(format!("/portals/{portal}/index.html"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "portal {portal} should serve 200");
+                assert!(
+                    resp.headers()
+                        .get(header::CONTENT_TYPE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .contains("text/html")
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 }

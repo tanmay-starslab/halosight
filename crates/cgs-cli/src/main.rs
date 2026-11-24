@@ -66,6 +66,9 @@ enum Commands {
         /// Ray path length in kpc.
         #[arg(long, default_value_t = 400.0)]
         length: f64,
+        /// Optional fixed step size in kpc (omit for exact SALSA Voronoi bisector ray-tracing).
+        #[arg(long)]
+        step_kpc: Option<f64>,
         /// Resolving power R (e.g. 20000 for COS/FUV, 45000 for HIRES).
         #[arg(short = 'r', long, default_value_t = 20_000.0)]
         resolving_power: f64,
@@ -195,6 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             origin,
             direction,
             length,
+            step_kpc,
             resolving_power,
             snr,
             fit,
@@ -208,11 +212,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 origin_kpc,
                 direction: dir,
                 length_kpc: length,
-                step_kpc: None,
+                step_kpc,
                 num_samples: Some(512),
                 redshift: Some(snap.meta.redshift),
             };
             let rc = idx.cast_ray(&snap, &ray);
+            let total_dl_kpc: f64 = rc.samples.iter().map(|s| s.dl_kpc).sum();
             let cfg = SynthesisConfig {
                 resolving_power: Some(resolving_power),
                 snr: Some(snr),
@@ -226,7 +231,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "raycast_ms": rc.elapsed_ms,
+                        "kdtree_build_ms": idx.build_ms,
+                        "num_cells": snap.len(),
+                        "num_segments": rc.samples.len(),
+                        "total_dl_kpc": total_dl_kpc,
                         "total_nh_cm2": rc.total_nh_cm2,
+                        "column_densities_cm2": rc.column_densities_cm2,
                         "spectra": spectra
                     }))?
                 );
