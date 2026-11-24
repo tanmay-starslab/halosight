@@ -1827,7 +1827,7 @@ async fn portals_asset_handler(
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
     // Redirect bare `/portals/{portal}` -> `/portals/{portal}/index.html` so relative URLs resolve cleanly
-    if matches!(trimmed, "cgm" | "icm" | "igm" | "ism" | "local3d") {
+    if matches!(trimmed, "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d") {
         let mut headers = HeaderMap::new();
         if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/index.html")) {
             headers.insert(header::LOCATION, loc);
@@ -1843,7 +1843,7 @@ async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
-    if !matches!(portal, "cgm" | "icm" | "igm" | "ism" | "local3d") {
+    if !matches!(portal, "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d") {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Unknown portal" })),
@@ -1869,8 +1869,8 @@ async fn portals_asset_handler(
         return (StatusCode::OK, headers, bytes).into_response();
     }
 
-    // 1b. For `local3d`, transparently share static data/css/fonts/vendor assets from `portals/cgm/`
-    if portal == "local3d" {
+    // 1b. For `local3d` and `unified3d`, transparently share static data/css/fonts/vendor assets from `portals/cgm/`
+    if portal == "local3d" || portal == "unified3d" {
         if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), inside) {
             if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
                 let mut headers = HeaderMap::new();
@@ -2443,7 +2443,7 @@ mod tests {
         );
         assert_eq!(
             resp.headers().get("x-cgs-levels").unwrap().to_str().unwrap(),
-            "3"
+            "5"
         );
         assert_eq!(
             resp.headers().get("x-cgs-channels").unwrap().to_str().unwrap(),
@@ -2457,17 +2457,19 @@ mod tests {
             .unwrap()
             .to_string();
         let hws: Vec<f64> = hw_hdr.split(',').map(|s| s.parse().unwrap()).collect();
-        assert_eq!(hws.len(), 3);
+        assert_eq!(hws.len(), 5);
         assert!((hws[0] - 200.0).abs() < 1e-4);
-        assert!((hws[1] - 80.0).abs() < 1e-4);
-        assert!((hws[2] - 30.0).abs() < 1e-4);
+        assert!((hws[1] - 50.0).abs() < 1e-4);
+        assert!((hws[2] - 12.5).abs() < 1e-4);
+        assert!((hws[3] - 3.125).abs() < 1e-4);
+        assert!((hws[4] - 0.75).abs() < 1e-4);
         let lo: f32 = resp.headers().get("x-cgs-lo").unwrap().to_str().unwrap().parse().unwrap();
         let hi: f32 = resp.headers().get("x-cgs-hi").unwrap().to_str().unwrap().parse().unwrap();
         assert!(hi > lo);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(bytes.len(), 3 * n * n * n);
+        assert_eq!(bytes.len(), 5 * n * n * n);
 
-        // 2. POST /api/volume/multilevel (stars_gri -> 3 * 4 * N^3 RGBA8)
+        // 2. POST /api/volume/multilevel (stars_gri -> 5 * 4 * N^3 RGBA8)
         let stars_body = serde_json::json!({
             "center_kpc": [0.0, 0.0, 0.0],
             "half_width_kpc": 200.0,
@@ -2496,7 +2498,7 @@ mod tests {
             "4"
         );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(bytes.len(), 3 * 4 * n * n * n);
+        assert_eq!(bytes.len(), 5 * 4 * n * n * n);
 
         // 3. GET /api/volume/multilevel (ion OVI + JSON metadata mode)
         let resp = app
@@ -2513,7 +2515,7 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(meta["field_name"], "OVI");
-        assert_eq!(meta["levels"].as_array().unwrap().len(), 3);
+        assert_eq!(meta["levels"].as_array().unwrap().len(), 5);
         assert!(meta["levels"][2]["non_empty_voxels"].as_u64().unwrap() > 0);
     }
 

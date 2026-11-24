@@ -2,10 +2,17 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 
+function isLocalHdf5Object(obj: CosmicObject): boolean {
+  return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+}
+
 /**
- * Exact `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` +
- * `hands.js` + `temet.js` + `cloudy_emissivity.js` 3D engine embedded inside the
- * `Local HDF5 (Rust)` tab via `/portals/local3d/index.html` backed by `/api/local-viz/`.
+ * Unified single-workspace 3D stage backed by `/portals/unified3d/index.html`
+ * (`viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` +
+ * `hands.js` + `temet.js` + `cloudy_emissivity.js`).
+ *
+ * - Hosted 901 catalog objects stream real 5-level 256^3 HF cubes via `/api/hf-cache` SSD proxy.
+ * - Local HDF5 snapshots stream live 5-level Rust cubes via `/api/local-viz/`.
  */
 export class Viewport3D {
   readonly el: HTMLElement;
@@ -22,19 +29,24 @@ export class Viewport3D {
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
 
-    if (store.get().activeWorkspace === 'local-hdf5') {
-      this.ensureMounted(store.get());
-    }
+    this.ensureMounted(store.get());
 
     this.unsubscribe = store.subscribe((state, changed) => {
-      if (changed.has('activeWorkspace') && state.activeWorkspace === 'local-hdf5') {
-        this.ensureMounted(state);
-      }
-
       if (!this.iframe) return;
 
       if (changed.has('theme')) {
         this.post({ type: 'cgs-set-theme', theme: state.theme });
+      }
+
+      if (changed.has('layers')) {
+        this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
+        this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
+        this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
+        this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
+      }
+
+      if (changed.has('autoOrbit')) {
+        this.post({ type: 'cgs-set-orbit', value: state.autoOrbit });
       }
 
       if (changed.has('activeObject') || changed.has('nativeSnapshots')) {
@@ -61,27 +73,57 @@ export class Viewport3D {
   }
 
   private objectReloadKey(obj: CosmicObject): string {
-    return `${obj.id}|${obj.hdf5Path ?? ''}|${obj.scale}|${obj.suite}|${obj.boxSize}`;
+    return `${obj.id}|${obj.hdf5Path ?? ''}|${obj.vizBaseUrl ?? ''}|${obj.scale}|${obj.suite}|${obj.boxSize}`;
+  }
+
+  private buildParams(state: StudioState): Record<string, string | number | null> {
+    const obj = state.activeObject;
+    const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
+    if (isLocal) {
+      return {
+        mode: 'local',
+        viz_base: null,
+        manifest_url: null,
+        catalog_url: null,
+        galaxy_name: obj.name,
+        object_id: isLocalHdf5Object(obj) ? null : obj.id,
+        scale: obj.scale,
+        suite: obj.suite,
+        box_size: obj.boxSize,
+        r200c: obj.r200c ?? obj.boxSize * 0.5,
+        redshift: obj.redshift,
+      };
+    }
+    return {
+      mode: 'hosted',
+      viz_base: obj.vizBaseUrl!,
+      manifest_url: obj.vizManifestUrl!,
+      catalog_url: obj.baseUrl ? `${obj.baseUrl}catalog.json` : null,
+      galaxy_name: obj.name,
+      object_id: obj.id,
+      scale: obj.scale,
+      suite: obj.suite,
+      box_size: obj.boxSize,
+      r200c: obj.r200c ?? obj.boxSize * 0.5,
+      redshift: obj.redshift,
+    };
   }
 
   private buildIframeUrl(state: StudioState): string {
-    const obj = state.activeObject;
     const params = new URLSearchParams();
     params.set('theme', state.theme);
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
     params.set('inclinationDeg', String(state.ray.inclinationDeg));
 
-    // Native HDF5 snapshots opened via POST /api/snapshot/open live in server state.loaded;
-    // catalog objects pass object_id so /api/local-viz/ synthesizes & caches them on-demand.
-    if (!obj.hdf5Path && !obj.id.startsWith('native-')) {
-      params.set('object_id', obj.id);
-      params.set('scale', obj.scale);
-      params.set('suite', obj.suite);
-      params.set('box_size', String(obj.boxSize));
+    const p = this.buildParams(state);
+    for (const [k, v] of Object.entries(p)) {
+      if (v !== null && v !== undefined && String(v).length > 0) {
+        params.set(k, String(v));
+      }
     }
 
-    return `${API_BASE}/portals/local3d/index.html?${params.toString()}`;
+    return `${API_BASE}/portals/unified3d/index.html?${params.toString()}`;
   }
 
   private ensureMounted(state: StudioState): void {
@@ -94,7 +136,7 @@ export class Viewport3D {
     iframe.style.border = '0';
     iframe.style.display = 'block';
     iframe.style.background = '#05070b';
-    iframe.title = 'Local HDF5 (Rust) 3D Renderer';
+    iframe.title = 'Cosmic Gas Studio Unified 3D Renderer';
     iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
     iframe.setAttribute('allowfullscreen', 'true');
     iframe.src = this.buildIframeUrl(state);
@@ -103,17 +145,7 @@ export class Viewport3D {
   }
 
   private reloadManifest(state: StudioState): void {
-    const obj = state.activeObject;
-    const isNative = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    const params: Record<string, string | number | null> = isNative
-      ? { object_id: null, scale: null, suite: null, box_size: null }
-      : {
-          object_id: obj.id,
-          scale: obj.scale,
-          suite: obj.suite,
-          box_size: obj.boxSize,
-        };
-    this.post({ type: 'cgs-reload-manifest', params });
+    this.post({ type: 'cgs-reload-manifest', params: this.buildParams(state) });
   }
 
   private post(payload: Record<string, unknown>): void {
@@ -137,7 +169,7 @@ export class Viewport3D {
         this.ignoreNextRaySync = true;
         store.updateRay({ impactB, azimuthDeg, inclinationDeg });
       }
-    } else if (msg.type === 'cgs-local3d-ready') {
+    } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       store.updateTelemetry({ lastError: null });
     }
   }

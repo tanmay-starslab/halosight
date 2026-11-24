@@ -30,8 +30,7 @@ export class StudioStore {
     document.documentElement.setAttribute('data-theme', theme);
 
     this.state = {
-      activeWorkspace: 'cgm',
-      engineMode: 'rust-local',
+      engineMode: 'hf-cloud',
       layoutMode: 'split',
       theme,
       railCollapsed: false,
@@ -142,7 +141,9 @@ export class StudioStore {
 
   selectObject(obj: CosmicObject): void {
     const scaleChanged = obj.scale !== this.state.activeScale;
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     this.patch({
+      engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       activeScale: obj.scale,
       activeObject: obj,
       suiteFilter: scaleChanged ? 'ALL' : this.state.suiteFilter,

@@ -207,6 +207,67 @@ interface RawCatalogEntry {
   boxSize?: number;
   unit?: 'AU' | 'pc' | 'kpc' | 'Mpc';
   nRays?: number;
+  baseUrl?: string | null;
+  vizUrl?: string | null;
+}
+
+function ensureTrailingSlash(u: string): string {
+  return u.endsWith('/') ? u : `${u}/`;
+}
+
+function resolveHostedPack(raw: RawCatalogEntry): {
+  baseUrl?: string;
+  vizBaseUrl?: string;
+  vizManifestUrl?: string;
+} {
+  const rawId = raw.rawId ?? raw.id.replace(/^(ism|cgm|icm|igm)-/i, '');
+  const expand = (tpl: string) => ensureTrailingSlash(tpl.replace(/\{id\}/g, rawId));
+
+  if (raw.scale === 'ISM') {
+    const vizBaseUrl = raw.vizUrl
+      ? expand(raw.vizUrl)
+      : `https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/${rawId}/viz/`;
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/ism/data/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
+  }
+
+  if (raw.scale === 'CGM') {
+    if (raw.id === 'cgm-488530') {
+      return {
+        baseUrl: '/portals/cgm/data/',
+        vizBaseUrl: 'https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/',
+        vizManifestUrl: '/portals/cgm/data/viz/manifest_v2.json',
+      };
+    }
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/cgm/data/gal/${rawId}/`;
+    const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
+  }
+
+  if (raw.scale === 'ICM') {
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/icm/data/gal/${rawId}/`;
+    const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${baseUrl}viz/manifest_v2.json` };
+  }
+
+  // IGM
+  const vizBaseUrl = raw.vizUrl
+    ? expand(raw.vizUrl)
+    : `https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/${rawId}/viz/`;
+  const baseUrl =
+    raw.baseUrl && raw.baseUrl.startsWith('http')
+      ? ensureTrailingSlash(raw.baseUrl)
+      : `/portals/igm/data/`;
+  return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
 }
 
 function toSuperscript(numStr: string): string {
@@ -270,6 +331,7 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     massLabel = formatLogMass(raw.mstar, 'M★') ?? formatLogMass(raw.m200c, 'M₂₀₀') ?? 'Galaxy';
   }
 
+  const hosted = resolveHostedPack(raw);
   return {
     id: raw.id,
     rawId: raw.rawId,
@@ -288,6 +350,9 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     unit,
     cells: estimateCells(scale, raw.m200c),
     isNativeBenchmark: raw.id === 'cgm-488530' || raw.id === 'icm-tngc_h14258311',
+    baseUrl: hosted.baseUrl,
+    vizBaseUrl: hosted.vizBaseUrl,
+    vizManifestUrl: hosted.vizManifestUrl,
   };
 }
 

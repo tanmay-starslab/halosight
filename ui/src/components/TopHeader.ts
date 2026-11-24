@@ -1,6 +1,6 @@
-import { APP_VERSION } from '../data/catalog';
+import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
-import type { LayoutMode, StudioState, WorkspaceTabId } from '../types';
+import type { LayoutMode, ScaleId, StudioState } from '../types';
 
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -26,8 +26,7 @@ type MenuName = 'file' | 'view' | 'window' | 'help' | null;
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
-  private workspaceBtns = new Map<WorkspaceTabId, HTMLButtonElement>();
-  private localOnlyEls: HTMLElement[] = [];
+  private breadcrumbEl!: HTMLElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -43,7 +42,7 @@ export class TopHeader {
   private render(): void {
     this.el.innerHTML = `
       <div class="header-left">
-        <button class="icon-btn-flat" data-local-only data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
+        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
             <path d="M9 4v16"/>
@@ -122,11 +121,11 @@ export class TopHeader {
           <div class="menu-item-wrap">
             <button class="menu-trigger" data-menu="window">Window</button>
             <div class="menu-dropdown" data-dropdown="window">
-              <button class="menu-option" data-cmd="ws-ism"><span>ISM (6) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-cgm"><span>CGM (507) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-icm"><span>ICM (382) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-igm"><span>IGM (6) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-local-hdf5"><span>Local HDF5 (Rust)</span></button>
+              <button class="menu-option" data-cmd="scale-ism"><span>Jump to ISM (6)</span></button>
+              <button class="menu-option" data-cmd="scale-cgm"><span>Jump to CGM (507)</span></button>
+              <button class="menu-option" data-cmd="scale-icm"><span>Jump to ICM (382)</span></button>
+              <button class="menu-option" data-cmd="scale-igm"><span>Jump to IGM (6)</span></button>
+              <button class="menu-option" data-cmd="open-hdf5"><span>Open Local HDF5…</span></button>
               <div class="menu-divider"></div>
               <button class="menu-option" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
@@ -172,26 +171,10 @@ export class TopHeader {
         </nav>
       </div>
 
-      <nav class="workspace-tabs" role="tablist" aria-label="Cosmic Scale Workspaces">
-        <button class="workspace-tab" role="tab" data-workspace="ism" title="Multiphase ISM Atlas (6 regimes · 31 AU – 1 kpc)">
-          <span>ISM</span><span class="workspace-count">6</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="cgm" title="CGM-ATLAS (507 galaxies · 9 suites · 12 pc – 400 kpc)">
-          <span>CGM</span><span class="workspace-count">507</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="icm" title="ICM-ATLAS (382 clusters · ±4 Mpc)">
-          <span>ICM</span><span class="workspace-count">382</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="igm" title="IGM-ATLAS (6 whole-box volumes · 313 cosmic-web halos)">
-          <span>IGM</span><span class="workspace-count">6</span>
-        </button>
-        <button class="workspace-tab workspace-tab-rust" role="tab" data-workspace="local-hdf5" title="Native Rust SALSA Voronoi Ray-Tracer &amp; CLOUDY c17.03 Local HDF5 Workbench">
-          <span>Local HDF5</span><span class="workspace-count">Rust</span>
-        </button>
-      </nav>
+      <div class="header-breadcrumb mono" data-slot="breadcrumb" title="Active Object &amp; Data Source"></div>
 
       <div class="header-right">
-        <div class="segmented" data-local-only role="group" aria-label="Workspace layout">
+        <div class="segmented" role="group" aria-label="Workspace layout">
           <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (1)">Split</button>
           <button class="segmented-btn" data-layout="3d" title="3D Focus (2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (3)">Spectra</button>
@@ -211,13 +194,7 @@ export class TopHeader {
       </div>
     `;
 
-    this.localOnlyEls = Array.from(this.el.querySelectorAll<HTMLElement>('[data-local-only]'));
-
-    this.el.querySelectorAll<HTMLButtonElement>('[data-workspace]').forEach((btn) => {
-      const ws = btn.dataset.workspace as WorkspaceTabId;
-      this.workspaceBtns.set(ws, btn);
-      btn.addEventListener('click', () => store.patch({ activeWorkspace: ws }));
-    });
+    this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
       const mode = btn.dataset.layout as LayoutMode;
@@ -241,7 +218,6 @@ export class TopHeader {
       store.openHelp('quickstart');
     });
 
-    // Menu bar triggers
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const menu = btn.dataset.menu as Exclude<MenuName, null>;
       btn.addEventListener('click', (e) => {
@@ -255,7 +231,6 @@ export class TopHeader {
       });
     });
 
-    // Menu commands
     this.el.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -280,6 +255,16 @@ export class TopHeader {
     });
   }
 
+  private jumpScale(scale: ScaleId): void {
+    const st = store.get();
+    const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
+    if (first) {
+      store.selectObject(first);
+    } else {
+      store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+    }
+  }
+
   private runCommand(cmd: string): void {
     const st = store.get();
     switch (cmd) {
@@ -302,9 +287,6 @@ export class TopHeader {
         this.actions.onRecenter();
         break;
       case 'toggle-handsfree':
-        if (st.activeWorkspace !== 'local-hdf5') {
-          store.patch({ activeWorkspace: 'local-hdf5' });
-        }
         this.actions.onToggleHandsFree();
         break;
       case 'toggle-orbit':
@@ -325,32 +307,29 @@ export class TopHeader {
       case 'toggle-theme':
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
-      case 'ws-ism':
-        store.patch({ activeWorkspace: 'ism' });
+      case 'scale-ism':
+        this.jumpScale('ISM');
         break;
-      case 'ws-cgm':
-        store.patch({ activeWorkspace: 'cgm' });
+      case 'scale-cgm':
+        this.jumpScale('CGM');
         break;
-      case 'ws-icm':
-        store.patch({ activeWorkspace: 'icm' });
+      case 'scale-icm':
+        this.jumpScale('ICM');
         break;
-      case 'ws-igm':
-        store.patch({ activeWorkspace: 'igm' });
-        break;
-      case 'ws-local-hdf5':
-        store.patch({ activeWorkspace: 'local-hdf5' });
+      case 'scale-igm':
+        this.jumpScale('IGM');
         break;
       case 'layout-split':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'split' });
+        store.patch({ layoutMode: 'split' });
         break;
       case 'layout-3d':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: '3d' });
+        store.patch({ layoutMode: '3d' });
         break;
       case 'layout-spectra':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'spectra' });
+        store.patch({ layoutMode: 'spectra' });
         break;
       case 'open-palette':
-        store.patch({ activeWorkspace: 'local-hdf5', paletteOpen: true });
+        store.patch({ paletteOpen: true });
         break;
       case 'help-docs':
       case 'help-about':
@@ -366,18 +345,14 @@ export class TopHeader {
   }
 
   private sync(state: StudioState): void {
-    const isLocal = state.activeWorkspace === 'local-hdf5';
-    for (const el of this.localOnlyEls) {
-      el.style.display = isLocal ? '' : 'none';
-    }
-    for (const [ws, btn] of this.workspaceBtns) {
-      const active = state.activeWorkspace === ws;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    }
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
     }
+
+    const obj = state.activeObject;
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ HF SSD';
+    this.breadcrumbEl.textContent = `${obj.scale} · ${obj.name} · ${sourceBadge}`;
 
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
       const node = this.el.querySelector(`[data-check="${key}"]`);

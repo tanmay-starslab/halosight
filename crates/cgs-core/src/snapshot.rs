@@ -81,6 +81,18 @@ impl SimFormat {
     }
 }
 
+fn default_xhat() -> [f64; 3] {
+    [1.0, 0.0, 0.0]
+}
+
+fn default_yhat() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_lhat() -> [f64; 3] {
+    [0.0, 0.0, 1.0]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotMeta {
     pub name: String,
@@ -92,6 +104,36 @@ pub struct SnapshotMeta {
     pub rvir_kpc: f64,
     pub eeos_reconstructed_cells: usize,
     pub eeos_cold_fraction: f64,
+    #[serde(default = "default_xhat")]
+    pub xhat: [f64; 3],
+    #[serde(default = "default_yhat")]
+    pub yhat: [f64; 3],
+    #[serde(default = "default_lhat")]
+    pub lhat: [f64; 3],
+}
+
+/// Optional SoA `PartType4` stellar particle container with exact AB band luminosities [`L_AB0`].
+#[derive(Debug, Clone)]
+pub struct StarParticles {
+    pub x_kpc: Vec<f32>,
+    pub y_kpc: Vec<f32>,
+    pub z_kpc: Vec<f32>,
+    pub hsml_kpc: Vec<f32>,
+    pub lum_g: Vec<f32>,
+    pub lum_r: Vec<f32>,
+    pub lum_i: Vec<f32>,
+}
+
+impl StarParticles {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.x_kpc.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.x_kpc.is_empty()
+    }
 }
 
 /// Structure-of-Arrays (SoA) gas cell container optimized for cache locality and rayon parallelism.
@@ -110,6 +152,8 @@ pub struct GasSnapshot {
     pub hsml_kpc: Vec<f32>,
     pub mass_msun: Vec<f32>,
     pub x_hi: Vec<f32>,
+    /// Optional real `PartType4` star particles loaded from HDF5 / CGS1 v2.
+    pub stars: Option<StarParticles>,
 }
 
 impl GasSnapshot {
@@ -276,15 +320,21 @@ impl GasSnapshot {
             snap.meta.box_size_kpc = b;
             snap.meta.rvir_kpc *= spatial_scale;
         }
+        // Record the exact rotated disk frame basis (xhat, yhat, lhat) = R * I_3
+        let (ci64, si64) = (inc.cos(), inc.sin());
+        let (cp64, sp64) = (pa.cos(), pa.sin());
+        snap.meta.xhat = [cp64, sp64, 0.0];
+        snap.meta.yhat = [-ci64 * sp64, ci64 * cp64, si64];
+        snap.meta.lhat = [si64 * sp64, -si64 * cp64, ci64];
         snap.meta.name = format!("{object_id} ({inferred_scale} / {suite_str})");
         snap.apply_eeos_cold_phase();
         snap
     }
 
-    /// Write snapshot in compact pure-Rust `CGS1` binary format.
+    /// Write snapshot in compact pure-Rust `CGS1` v2 binary format (includes disk frame + optional stars).
     pub fn write_cgs1<W: Write>(&self, mut w: W) -> Result<(), SnapshotError> {
         w.write_all(CGS1_MAGIC)?;
-        w.write_u32::<LittleEndian>(1)?;
+        w.write_u32::<LittleEndian>(2)?;
         w.write_u64::<LittleEndian>(self.len() as u64)?;
         w.write_f64::<LittleEndian>(self.meta.redshift)?;
         w.write_f64::<LittleEndian>(self.meta.box_size_kpc)?;
@@ -312,10 +362,33 @@ impl GasSnapshot {
                 w.write_f32::<LittleEndian>(val)?;
             }
         }
+
+        // CGS1 v2 trailer: disk frame + optional PartType4 star particles
+        for v in self.meta.xhat.iter().chain(&self.meta.yhat).chain(&self.meta.lhat) {
+            w.write_f64::<LittleEndian>(*v)?;
+        }
+        if let Some(stars) = &self.stars {
+            w.write_u64::<LittleEndian>(stars.len() as u64)?;
+            for arr in [
+                &stars.x_kpc,
+                &stars.y_kpc,
+                &stars.z_kpc,
+                &stars.hsml_kpc,
+                &stars.lum_g,
+                &stars.lum_r,
+                &stars.lum_i,
+            ] {
+                for &val in arr {
+                    w.write_f32::<LittleEndian>(val)?;
+                }
+            }
+        } else {
+            w.write_u64::<LittleEndian>(0)?;
+        }
         Ok(())
     }
 
-    /// Read snapshot from a `CGS1` binary stream.
+    /// Read snapshot from a `CGS1` v1 or v2 binary stream.
     pub fn read_cgs1<R: Read>(mut r: R, name: String) -> Result<Self, SnapshotError> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
@@ -326,7 +399,7 @@ impl GasSnapshot {
             )));
         }
         let version = r.read_u32::<LittleEndian>()?;
-        if version != 1 {
+        if version != 1 && version != 2 {
             return Err(SnapshotError::InvalidFormat(format!(
                 "unsupported CGS1 version {version}"
             )));
@@ -363,6 +436,48 @@ impl GasSnapshot {
         let mass_msun = read_vec(&mut r, num_cells)?;
         let x_hi = read_vec(&mut r, num_cells)?;
 
+        let (xhat, yhat, lhat, stars) = if version == 2 {
+            let xh = [
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+            ];
+            let yh = [
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+            ];
+            let lh = [
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+                r.read_f64::<LittleEndian>()?,
+            ];
+            let num_stars = r.read_u64::<LittleEndian>()? as usize;
+            let stars_opt = if num_stars > 0 {
+                let sx = read_vec(&mut r, num_stars)?;
+                let sy = read_vec(&mut r, num_stars)?;
+                let sz = read_vec(&mut r, num_stars)?;
+                let sh = read_vec(&mut r, num_stars)?;
+                let slg = read_vec(&mut r, num_stars)?;
+                let slr = read_vec(&mut r, num_stars)?;
+                let sli = read_vec(&mut r, num_stars)?;
+                Some(StarParticles {
+                    x_kpc: sx,
+                    y_kpc: sy,
+                    z_kpc: sz,
+                    hsml_kpc: sh,
+                    lum_g: slg,
+                    lum_r: slr,
+                    lum_i: sli,
+                })
+            } else {
+                None
+            };
+            (xh, yh, lh, stars_opt)
+        } else {
+            (default_xhat(), default_yhat(), default_lhat(), None)
+        };
+
         Ok(Self {
             meta: SnapshotMeta {
                 name,
@@ -374,6 +489,9 @@ impl GasSnapshot {
                 rvir_kpc,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat,
+                yhat,
+                lhat,
             },
             x_kpc,
             y_kpc,
@@ -387,6 +505,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars,
         })
     }
 
@@ -513,6 +632,9 @@ impl GasSnapshot {
                 rvir_kpc: max_r * 0.85,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: default_xhat(),
+                yhat: default_yhat(),
+                lhat: default_lhat(),
             },
             x_kpc,
             y_kpc,
@@ -526,6 +648,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars: None,
         })
     }
 
@@ -685,6 +808,9 @@ impl GasSnapshot {
                 rvir_kpc: rvir,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: default_xhat(),
+                yhat: default_yhat(),
+                lhat: default_lhat(),
             },
             x_kpc,
             y_kpc,
@@ -698,6 +824,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars: None,
         }
     }
 
@@ -759,6 +886,9 @@ impl GasSnapshot {
                 rvir_kpc: r200,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: default_xhat(),
+                yhat: default_yhat(),
+                lhat: default_lhat(),
             },
             x_kpc,
             y_kpc,
@@ -772,6 +902,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars: None,
         }
     }
 
@@ -833,6 +964,9 @@ impl GasSnapshot {
                 rvir_kpc: 0.5,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: default_xhat(),
+                yhat: default_yhat(),
+                lhat: default_lhat(),
             },
             x_kpc,
             y_kpc,
@@ -846,6 +980,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars: None,
         }
     }
 
@@ -906,6 +1041,9 @@ impl GasSnapshot {
                 rvir_kpc: 12_500.0,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: default_xhat(),
+                yhat: default_yhat(),
+                lhat: default_lhat(),
             },
             x_kpc,
             y_kpc,
@@ -919,6 +1057,7 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            stars: None,
         }
     }
 }

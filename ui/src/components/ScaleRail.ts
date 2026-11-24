@@ -29,7 +29,7 @@ export class ScaleRail {
   private render(): void {
     this.el.innerHTML = `
       <div class="rail-top">
-        <span class="rail-section-title rail-hide-collapsed">Cosmic Scales · 901</span>
+        <span class="rail-section-title rail-hide-collapsed">Atlas · 901 Objects</span>
         <button class="icon-btn-flat" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Collapse sidebar">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
@@ -37,7 +37,14 @@ export class ScaleRail {
         </button>
       </div>
 
-      <div class="rail-scales" data-slot="scales"></div>
+      <div class="rail-top-actions rail-hide-collapsed">
+        <button class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5/.h5 snapshot into Rust SALSA + CLOUDY">
+          <span>+ Open Local HDF5</span>
+          <span class="mono" style="font-size:10px;opacity:0.85;">Rust</span>
+        </button>
+      </div>
+
+      <div class="rail-scale-pills" data-slot="scales"></div>
 
       <div class="rail-objects-wrap rail-hide-collapsed">
         <div class="rail-objects-header">
@@ -60,12 +67,6 @@ export class ScaleRail {
         <div class="rail-suite-pills" data-slot="suite-pills"></div>
 
         <div class="rail-object-list" data-slot="object-list"></div>
-
-        <div class="rail-footer-actions">
-          <button class="mini-pill-btn" style="width:100%;" data-action="open-hdf5-modal">
-            + Open Local HDF5 Snapshot…
-          </button>
-        </div>
       </div>
     `;
 
@@ -102,23 +103,20 @@ export class ScaleRail {
       this.sortSelect.value = state.sortBy;
     }
 
-    // 4 cosmic scales
+    // 4 compact scale pills: ISM (6), CGM (507), ICM (382), IGM (6)
     this.scalesWrap.innerHTML = '';
     for (const scaleId of SCALE_ORDER) {
       const meta = SCALES[scaleId];
       const btn = document.createElement('button');
-      btn.className = `scale-card${state.activeScale === scaleId ? ' active' : ''}`;
+      btn.className = `rail-scale-pill${state.activeScale === scaleId ? ' active' : ''}`;
       btn.title = `${meta.id} — ${meta.rangeLabel} (${meta.statsLabel})`;
 
       if (state.railCollapsed) {
         btn.innerHTML = `<span class="scale-badge" style="font-size:10px;">${meta.id}</span>`;
       } else {
         btn.innerHTML = `
-          <div class="scale-card-row">
-            <span class="scale-badge">${meta.id}</span>
-            <span class="scale-range mono">${meta.rangeLabel}</span>
-          </div>
-          <div class="scale-stats">${meta.statsLabel}</div>
+          <span class="scale-badge">${meta.id}</span>
+          <span class="rail-scale-count mono">${meta.objectCount}</span>
         `;
       }
 
@@ -132,7 +130,6 @@ export class ScaleRail {
       (obj) => obj.scale === state.activeScale,
     );
 
-    // Build suite filter pills (group CAMELS-* under 'CAMELS' pill as well as exact suites)
     const suiteCounts = new Map<string, number>();
     for (const obj of allForScale) {
       const key = obj.suite.startsWith('CAMELS') ? 'CAMELS' : obj.suite;
@@ -146,7 +143,6 @@ export class ScaleRail {
     if (listKey === this.lastListKey) return;
     this.lastListKey = listKey;
 
-    // Render suite pills
     const pillsFrag = document.createDocumentFragment();
     const makePill = (label: string, value: string) => {
       const btn = document.createElement('button');
@@ -163,7 +159,6 @@ export class ScaleRail {
     this.suitesWrap.innerHTML = '';
     this.suitesWrap.appendChild(pillsFrag);
 
-    // Filter + sort objects
     const q = state.searchQuery.trim().toLowerCase();
     let filtered = allForScale.filter((obj) => {
       if (state.suiteFilter !== 'ALL') {
@@ -193,11 +188,12 @@ export class ScaleRail {
 
     const frag = document.createDocumentFragment();
     for (const obj of filtered) {
+      const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
       const item = document.createElement('button');
       item.className = `object-item${state.activeObject.id === obj.id ? ' active' : ''}`;
       item.dataset.objectId = obj.id;
       item.innerHTML = `
-        <div class="object-name">${obj.name}</div>
+        <div class="object-name">${isLocal ? '⬡ ' : ''}${obj.name}</div>
         <div class="object-meta">
           <span>${obj.suite} · z=${obj.redshift.toFixed(1)}</span>
           <span class="mono">${obj.massLabel}</span>
