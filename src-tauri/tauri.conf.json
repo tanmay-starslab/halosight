@@ -4,7 +4,10 @@
   "version": "0.2.0",
   "identifier": "com.starslab.cosmic-gas-studio",
   "build": {
-    "beforeBuildCommand": "npm --prefix ui ci && npm --prefix ui run build",
+    "beforeBuildCommand": {
+      "script": "npm ci && npm run build",
+      "cwd": "../ui"
+    },
     "frontendDist": "../ui/dist",
     "devUrl": "http://localhost:5173"
   },
