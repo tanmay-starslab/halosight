@@ -1,4 +1,31 @@
-import type { CosmicObject, FieldMeta, IonTransition, ScaleId, ScaleMeta } from '../types';
+import type {
+  CosmicObject,
+  EmissionLineId,
+  EmissionLineSpec,
+  FieldMeta,
+  IonTransition,
+  ScaleId,
+  ScaleMeta,
+} from '../types';
+
+export const EMISSION_LINES_12: EmissionLineSpec[] = [
+  { id: 'Ha_6563', label: 'Hα 6563 Å', short: 'Hα', wave_a: 6562.81, band: 'Optical', sb_min: -21.5, sb_max: -14.5, colormap: 'inferno' },
+  { id: 'Lya_1216', label: 'Lyα 1216 Å', short: 'Lyα', wave_a: 1215.67, band: 'FUV', sb_min: -21.0, sb_max: -14.0, colormap: 'plasma' },
+  { id: 'OII_3727', label: '[O II] 3727/29 Å', short: '[O II]', wave_a: 3727.42, band: 'Optical', sb_min: -22.0, sb_max: -15.0, colormap: 'viridis' },
+  { id: 'OIII_5007', label: '[O III] 5007 Å', short: '[O III]', wave_a: 5006.84, band: 'Optical', sb_min: -22.0, sb_max: -15.0, colormap: 'cyan-gold' },
+  { id: 'NII_6583', label: '[N II] 6583 Å', short: '[N II]', wave_a: 6583.45, band: 'Optical', sb_min: -22.5, sb_max: -15.5, colormap: 'inferno' },
+  { id: 'MgII_2798', label: 'Mg II 2796/03 Å', short: 'Mg II', wave_a: 2798.0, band: 'NUV', sb_min: -22.5, sb_max: -15.5, colormap: 'cyan-gold' },
+  { id: 'CIII_977', label: 'C III 977 Å', short: 'C III', wave_a: 977.02, band: 'FUV', sb_min: -22.5, sb_max: -16.0, colormap: 'plasma' },
+  { id: 'CIV_1548', label: 'C IV 1548/51 Å', short: 'C IV', wave_a: 1549.06, band: 'FUV', sb_min: -23.0, sb_max: -16.5, colormap: 'plasma' },
+  { id: 'OVI_1032', label: 'O VI 1032/38 Å', short: 'O VI', wave_a: 1033.82, band: 'FUV', sb_min: -23.0, sb_max: -16.5, colormap: 'inferno' },
+  { id: 'OVII_21.6', label: 'O VII 21.6 Å', short: 'O VII', wave_a: 21.602, band: 'X-ray', sb_min: -24.0, sb_max: -17.5, colormap: 'magma' },
+  { id: 'OVIII_18.97', label: 'O VIII 18.97 Å', short: 'O VIII', wave_a: 18.971, band: 'X-ray', sb_min: -24.0, sb_max: -17.0, colormap: 'cyan-gold' },
+  { id: 'FeXXV_1.85', label: 'Fe XXV 1.85 Å', short: 'Fe XXV', wave_a: 1.8504, band: 'X-ray', sb_min: -24.5, sb_max: -16.5, colormap: 'inferno' },
+];
+
+export const EMISSION_LINE_MAP: Record<EmissionLineId, EmissionLineSpec> = Object.fromEntries(
+  EMISSION_LINES_12.map((l) => [l.id, l]),
+) as Record<EmissionLineId, EmissionLineSpec>;
 
 export const SCALES: Record<ScaleId, ScaleMeta> = {
   ISM: {

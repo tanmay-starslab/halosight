@@ -116,10 +116,37 @@ export interface SpectraControls {
   bandFilter: 'ALL' | SpectralBand;
 }
 
+export type EmissionLineId =
+  | 'Ha_6563'
+  | 'Lya_1216'
+  | 'OII_3727'
+  | 'OIII_5007'
+  | 'NII_6583'
+  | 'MgII_2798'
+  | 'CIII_977'
+  | 'CIV_1548'
+  | 'OVI_1032'
+  | 'OVII_21.6'
+  | 'OVIII_18.97'
+  | 'FeXXV_1.85';
+
+export type EmissionBand = 'Optical' | 'NUV' | 'FUV' | 'X-ray';
+
+export interface EmissionLineSpec {
+  id: EmissionLineId;
+  label: string;
+  short: string;
+  wave_a: number;
+  band: EmissionBand;
+  sb_min: number;
+  sb_max: number;
+  colormap: 'inferno' | 'viridis' | 'plasma' | 'cyan-gold' | 'magma';
+}
+
 export interface VolumeCube {
   dim: number;
   data: Float32Array<ArrayBuffer>;
-  field: FieldId;
+  field: string;
   center: [number, number, number];
   halfExtent: number;
   unit: string;
@@ -128,6 +155,9 @@ export interface VolumeCube {
   maxVal: number;
   latencyMs: number;
   source: 'rust-local' | 'hf-cloud' | 'synthetic';
+  isPhysicalEmission?: boolean;
+  sbMin?: number;
+  sbMax?: number;
 }
 
 export interface TelemetryState {
@@ -150,6 +180,7 @@ export interface StudioState {
   activeObject: CosmicObject;
   renderMode: RenderMode;
   activeField: FieldId;
+  activeEmissionLine: EmissionLineId;
   ray: RayGeometry;
   spectraControls: SpectraControls;
   zoomCenter: [number, number, number];

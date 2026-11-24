@@ -10,10 +10,26 @@ Built with **100% first-party MIT-licensed code** (`Copyright (c) 2026 Tanmay Si
 
 ---
 
+## Download Standalone Desktop App (v0.2.0)
+
+One-click native desktop installers (bundled with the pure-Rust `cgs-core` engine, embedded `cgs-server`, and the 12-line CLOUDY c17.03 emissivity LUT — no Python or Rust toolchain required) are published automatically via GitHub Releases:
+
+| Platform | Architecture | Installer Format |
+| :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`aarch64` — M1/M2/M3/M4) | `.dmg` |
+| **macOS** | Intel (`x86_64`) | `.dmg` |
+| **Windows** | 64-bit (`x86_64`) | `.msi` & NSIS `.exe` |
+| **Linux** | 64-bit (`x86_64`) | `.AppImage` & `.deb` |
+
+Download the latest installers from the [GitHub Releases](https://github.com/tanmay-starslab/cosmic-gas-studio/releases) page.
+
+---
+
 ## Key Capabilities
 
+- **Scientifically Exact CLOUDY c17.03 12-Line Emission Engine**: Embeds a pre-computed CLOUDY c17.03 (FG11 UVB, GASS10 solar abundances, `temet` self-shielding) lookup table `(12 lines × 56 nH × 6 Z × 61 T)` with exact trilinear interpolation and physical surface brightness integration $\mathrm{SB} = \frac{1}{4\pi(1+z)^4 \cdot 4.254517\times 10^{10}} \int \epsilon\,ds_{\mathrm{cm}}$ in $\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}$ across **12 Optical, NUV, FUV, and X-ray lines**: `Hα 6563 Å`, `Lyα 1216 Å`, `[O II] 3727/29 Å`, `[O III] 5007 Å`, `[N II] 6583 Å`, `Mg II 2796/03 Å`, `C III 977 Å`, `C IV 1548/51 Å`, `O VI 1032/38 Å`, `O VII 21.6 Å`, `O VIII 18.97 Å`, and `Fe XXV 1.85 Å`.
 - **Multi-Core KD-Tree Ray Casting & Exact FP64 Voigt Synthesis**: Cast arbitrary 3D sightlines through millions of Voronoi/SPH gas cells (`kiddo` + `rayon`) and synthesize all **16 UV / EUV / X-ray ions** (HI 1216 through FeXVII 15.01) using a 40-term Weideman (1994) rational Faddeeva expansion ($< 10^{-12}$ accuracy), Gaussian LSF convolution, deterministic photon noise, and multi-component Voigt fitting.
-- **On-Demand $N^3$ TEMET Thermodynamic & Emission Voxelizer**: Dynamically splat native simulation cells into $128^3$ or $256^3$ binary `f32` / `u8` cubes for base fields (`nH`, `T`, `Z`, `vx`, `vy`, `vz`), TEMET derived thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 3D emission surface-brightness kernels (`SB_xray`, `SB_<Ion>`).
+- **On-Demand $N^3$ TEMET Thermodynamic & Emission Voxelizer**: Dynamically splat native simulation cells into $128^3$ or $256^3$ binary `f32` / `u8` cubes for base fields (`nH`, `T`, `Z`, `vx`, `vy`, `vz`), TEMET derived thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and exact CLOUDY c17.03 volume emissivity fields (`SB_Ha_6563` .. `SB_FeXXV_1.85`).
 - **Native Simulation Support + Springel & Hernquist (2003) eEOS**: Directly loads `.cgs-snap`, `.npz`, and native `.hdf5` / `.h5` snapshots (AREPO / IllustrisTNG / TNG-Cluster, Gadget-4, GIZMO-MFM / FIRE-2, SIMBA, EAGLE, Athena++, RAMSES) via a zero-copy `CGS1` streaming bridge (`scripts/hdf5_mmap_bridge.py`) without compile-time `libhdf5-dev` dependencies, automatically reconstructing cold-phase eEOS cells ($n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ or $x_{\mathrm{HI}} \ge 10^{-2} \Rightarrow T_{\mathrm{cold}} = 10^3\,\mathrm{K}$).
 - **Unified 4-Scale Atlas Registry**: Indexes all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM**) with a local-disk-cached Hugging Face streaming proxy (`/api/hf/{scale}/{path}`) protected against path traversal.
 - **Workstation-Grade Studio UI**: Zero-framework TypeScript + Three.js WebGL2 3D raymarcher + 16-panel high-DPI Canvas spectra grid with Obsidian Dark / Daylight Light themes, `⌘K` Command Palette, keyboard shortcuts (`Space` cast ray, `1`/`2`/`3` layouts, `T` theme, `[` rail), and `prefers-reduced-motion` on-demand rendering.
@@ -125,10 +141,11 @@ cargo tauri build
 | `/api/telemetry` | `GET` | Live CPU cores, RAM, active snapshot metadata, KD-tree / ray / voxel latency |
 | `/ws/telemetry` | `WS` | 1 Hz streaming telemetry updates |
 | `/api/catalogs` | `GET` | 4-scale Atlas registry (`ISM`, `CGM`, `ICM`, `IGM`) + synthetic presets |
-| `/api/ions` | `GET` | Atomic constants for all 16 UV / EUV / X-ray ions |
+| `/api/ions` | `GET` | Atomic constants for all 16 UV / EUV / X-ray absorption ions |
+| `/api/emission-lines` | `GET` | CLOUDY c17.03 metadata & SB ranges for all 12 emission lines (`Ha_6563` .. `FeXXV_1.85`) |
 | `/api/snapshot/open` | `POST` | Load a preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local `.hdf5`/`.npz`/`.cgs-snap` |
 | `/api/ray/cast` | `POST` | KD-tree 3D sightline ray-cast + 16-ion FP64 Voigt absorption synthesis |
-| `/api/volume/voxelize` | `POST` | On-demand $N^3$ binary `f32`/`u8` cube for base, TEMET, or emission SB fields |
+| `/api/volume/voxelize` | `POST` | On-demand $N^3$ binary `f32`/`u8` cube for base, TEMET, or CLOUDY c17.03 `SB_<line_id>` fields |
 | `/api/hf/{scale}/{path}` | `GET` | Disk-cached Hugging Face streaming proxy for ISM/CGM/ICM/IGM atlases |
 
 ---

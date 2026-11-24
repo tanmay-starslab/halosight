@@ -7,11 +7,14 @@
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
+//! - [`emissivity`]: Scientifically exact CLOUDY c17.03 12-line volume emissivity & surface
+//!   brightness engine (`Ha_6563` through `FeXXV_1.85`).
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
-//!   (`Pth`, `K`, `EM`, `tcool`, `Mach`) and 3D emission surface-brightness kernels.
+//!   (`Pth`, `K`, `EM`, `tcool`, `Mach`) and exact CLOUDY c17.03 line emission cubes.
 //! - [`atlas`]: Unified 4-scale Hugging Face Atlas registry (ISM, CGM, ICM, IGM) + disk cache.
 
 pub mod atlas;
+pub mod emissivity;
 pub mod ionization;
 pub mod raycast;
 pub mod snapshot;
@@ -19,6 +22,11 @@ pub mod voigt;
 pub mod volume;
 
 pub use atlas::{AtlasEntry, AtlasRegistry, AtlasScale, DiskCache};
+pub use emissivity::{
+    emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
+    surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
+    LOG10_4PI_ARCSEC2_PER_SR,
+};
 pub use ionization::{all_16_ion_densities, ion_fraction, ion_number_density, IonId, IonSpec, ALL_IONS};
 pub use raycast::{RayCastResult, RayCellSample, RaySpec, SpatialIndex};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};

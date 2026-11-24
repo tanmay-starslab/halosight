@@ -1,5 +1,6 @@
 import {
   CATALOG_OBJECTS,
+  EMISSION_LINES_12,
   FIELDS,
   NATIVE_BENCHMARK_CLUSTER,
   NATIVE_BENCHMARK_GALAXY,
@@ -165,6 +166,16 @@ export class CommandPalette {
         subtitle: `${field.shortLabel} (${field.unit})`,
         keywords: `${field.id} ${field.label} ${field.group} temet ion`,
         run: () => store.patch({ activeField: field.id }),
+      });
+    }
+
+    for (const line of EMISSION_LINES_12) {
+      items.push({
+        group: `CLOUDY c17.03 Emission · ${line.band}`,
+        title: `${line.label} Surface Brightness`,
+        subtitle: `SB_${line.id} · [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
+        keywords: `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
+        run: () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
       });
     }
 

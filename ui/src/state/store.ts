@@ -30,6 +30,7 @@ export class StudioStore {
       activeObject: NATIVE_BENCHMARK_GALAXY,
       renderMode: 'volume',
       activeField: 'OVI',
+      activeEmissionLine: 'Ha_6563',
       ray: {
         impactB: 0.28,
         azimuthDeg: 38,

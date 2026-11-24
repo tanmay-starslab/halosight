@@ -1,9 +1,17 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { fetchVolumeCube } from '../api/client';
-import { FIELD_MAP, FIELDS } from '../data/catalog';
+import { EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, FIELDS } from '../data/catalog';
 import { store } from '../state/store';
-import type { FieldGroup, FieldId, RenderMode, StudioState, VolumeCube } from '../types';
+import type {
+  EmissionBand,
+  EmissionLineId,
+  FieldGroup,
+  FieldId,
+  RenderMode,
+  StudioState,
+  VolumeCube,
+} from '../types';
 
 const VERTEX_SHADER = /* glsl */ `
 out vec3 vLocalPos;
@@ -26,6 +34,11 @@ uniform int uRenderMode;   // 0 = Absorption (N), 1 = Emission (SB), 2 = 3D Volu
 uniform int uColormap;     // 0 = inferno, 1 = viridis, 2 = plasma, 3 = cyan-gold, 4 = magma
 uniform float uDensityGain;
 uniform float uLightTheme;
+uniform float uPhysicalEmission; // 1.0 when uVolume holds CLOUDY epsilon * 1e25 [erg s^-1 cm^-3]
+uniform float uBoxWidthCm;       // physical cube width in cm (2 * half_width_kpc * 3.08567758e21)
+uniform float uRedshift;         // cosmological redshift z for (1+z)^-4 dimming
+uniform float uSbMin;            // log10 SB min [erg s^-1 cm^-2 arcsec^-2]
+uniform float uSbMax;            // log10 SB max [erg s^-1 cm^-2 arcsec^-2]
 
 in vec3 vLocalPos;
 in vec3 vRayOrigin;
@@ -108,8 +121,13 @@ void main() {
       // Absorption (Column Density N projection)
       columnIntegral += val * dt * 2.2;
     } else if (uRenderMode == 1) {
-      // Emission (Surface Brightness ~ n^2)
-      emissionIntegral += (val * val) * dt * 4.4;
+      // Emission (Surface Brightness)
+      if (uPhysicalEmission > 0.5) {
+        // Exact CLOUDY c17.03 line integral: sum((epsilon * 1e25) * ds_cm)
+        emissionIntegral += val * (dt * uBoxWidthCm);
+      } else {
+        emissionIntegral += (val * val) * dt * 4.4;
+      }
     } else {
       // 3D Volumetric Front-to-Back Compositing
       float density = pow(val, 1.35) * uDensityGain;
@@ -128,7 +146,17 @@ void main() {
     float a = smoothstep(0.03, 0.25, normN) * 0.94;
     fragColor = vec4(col, a);
   } else if (uRenderMode == 1) {
-    float normSB = clamp(pow(emissionIntegral, 0.58), 0.0, 1.0);
+    float normSB = 0.0;
+    if (uPhysicalEmission > 0.5) {
+      // log10(SB [erg s^-1 cm^-2 arcsec^-2]) = log10(integral(eps*ds_cm)) - 11.7280614585 - 4*log10(1+z)
+      float log10_sb = log(max(emissionIntegral, 1e-35)) / 2.302585093
+        - 25.0
+        - 11.7280614585
+        - 4.0 * log(1.0 + max(uRedshift, 0.0)) / 2.302585093;
+      normSB = clamp((log10_sb - uSbMin) / max(0.5, uSbMax - uSbMin), 0.0, 1.0);
+    } else {
+      normSB = clamp(pow(emissionIntegral, 0.58), 0.0, 1.0);
+    }
     vec3 col = sampleColormap(normSB, uColormap) * (1.0 + 0.35 * normSB);
     float a = smoothstep(0.02, 0.22, normSB) * 0.96;
     fragColor = vec4(col, a);
@@ -174,15 +202,21 @@ export class Viewport3D {
   private entryDot!: THREE.Mesh;
   private exitDot!: THREE.Mesh;
 
+  private fieldSelectorWrap!: HTMLElement;
   private fieldPopover!: HTMLElement;
   private fieldTriggerLabel!: HTMLElement;
   private fieldGroupTag!: HTMLElement;
+  private emissionSelectorWrap!: HTMLElement;
+  private emissionPopover!: HTMLElement;
+  private emissionTriggerLabel!: HTMLElement;
+  private emissionBandTag!: HTMLElement;
   private scaleBarText!: HTMLElement;
   private lodChipEl!: HTMLElement;
   private colorbarGrad!: HTMLElement;
   private colorbarMin!: HTMLElement;
   private colorbarMax!: HTMLElement;
   private colorbarUnit!: HTMLElement;
+  private colorbarProvenance!: HTMLElement;
 
   private abortCtrl: AbortController | null = null;
   private animId = 0;
@@ -209,9 +243,14 @@ export class Viewport3D {
         this.volumeMat.uniforms.uRenderMode.value =
           state.renderMode === 'absorption' ? 0 : state.renderMode === 'emission' ? 1 : 2;
       }
-      if (changed.has('activeField')) {
-        const meta = FIELD_MAP[state.activeField];
-        this.volumeMat.uniforms.uColormap.value = COLORMAP_INDEX[meta?.colormap ?? 'inferno'] ?? 0;
+      if (changed.has('activeField') || changed.has('activeEmissionLine') || changed.has('renderMode')) {
+        if (state.renderMode === 'emission') {
+          const line = EMISSION_LINE_MAP[state.activeEmissionLine];
+          this.volumeMat.uniforms.uColormap.value = COLORMAP_INDEX[line?.colormap ?? 'inferno'] ?? 0;
+        } else {
+          const meta = FIELD_MAP[state.activeField];
+          this.volumeMat.uniforms.uColormap.value = COLORMAP_INDEX[meta?.colormap ?? 'inferno'] ?? 0;
+        }
       }
       if (changed.has('ray') || changed.has('activeObject') || changed.has('zoomHalfExtent')) {
         this.updateSightlineGeometry(state);
@@ -219,6 +258,8 @@ export class Viewport3D {
       if (
         changed.has('activeObject') ||
         changed.has('activeField') ||
+        changed.has('activeEmissionLine') ||
+        changed.has('renderMode') ||
         changed.has('engineMode') ||
         changed.has('zoomCenter') ||
         changed.has('zoomHalfExtent') ||
@@ -243,6 +284,19 @@ export class Viewport3D {
       })
       .join('');
 
+    const emissionBands: EmissionBand[] = ['Optical', 'NUV', 'FUV', 'X-ray'];
+    const emissionPopoverHtml = emissionBands
+      .map((band) => {
+        const chips = EMISSION_LINES_12.filter((l) => l.band === band)
+          .map(
+            (l) =>
+              `<button class="field-chip" data-emission-line="${l.id}" title="${l.label} (${l.band}, SB [${l.sb_min}, ${l.sb_max}])">${l.label}</button>`,
+          )
+          .join('');
+        return `<div><div class="field-group-label">${band}</div><div class="field-chip-grid">${chips}</div></div>`;
+      })
+      .join('');
+
     this.el.innerHTML = `
       <div class="viewport-canvas-host" data-slot="canvas-host"></div>
 
@@ -254,7 +308,7 @@ export class Viewport3D {
             <button class="pill-seg-btn" data-render="volume">3D Volume</button>
           </div>
 
-          <div class="field-selector-wrap">
+          <div class="field-selector-wrap" data-slot="field-selector-wrap">
             <button class="glass-pill field-trigger" data-action="toggle-fields">
               <span class="field-group-tag" data-slot="field-group">Ions</span>
               <span data-slot="field-label">OVI</span>
@@ -263,6 +317,20 @@ export class Viewport3D {
               </svg>
             </button>
             <div class="field-popover" data-slot="field-popover">${popoverHtml}</div>
+          </div>
+
+          <div class="field-selector-wrap emission-selector-wrap" data-slot="emission-selector-wrap" style="display:none;">
+            <button class="glass-pill field-trigger emission-trigger" data-action="toggle-emission-lines" title="Select CLOUDY c17.03 Emission Line">
+              <span class="field-group-tag emission-band-tag" data-slot="emission-band">Optical</span>
+              <span data-slot="emission-label">Hα 6563 Å</span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <path d="M6 9l6 6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <div class="field-popover emission-popover" data-slot="emission-popover">
+              <div class="emission-popover-header">CLOUDY c17.03 (FG11) · 12 Lines</div>
+              ${emissionPopoverHtml}
+            </div>
           </div>
         </div>
 
@@ -287,20 +355,27 @@ export class Viewport3D {
             <span data-slot="cb-unit">log cm⁻³</span>
             <span data-slot="cb-max">-6.2</span>
           </div>
+          <div class="colorbar-provenance mono" data-slot="cb-provenance" style="display:none;">CLOUDY c17.03 (FG11)</div>
         </div>
       </div>
     `;
 
     this.canvasHost = this.el.querySelector('[data-slot="canvas-host"]')!;
+    this.fieldSelectorWrap = this.el.querySelector('[data-slot="field-selector-wrap"]')!;
     this.fieldPopover = this.el.querySelector('[data-slot="field-popover"]')!;
     this.fieldTriggerLabel = this.el.querySelector('[data-slot="field-label"]')!;
     this.fieldGroupTag = this.el.querySelector('[data-slot="field-group"]')!;
+    this.emissionSelectorWrap = this.el.querySelector('[data-slot="emission-selector-wrap"]')!;
+    this.emissionPopover = this.el.querySelector('[data-slot="emission-popover"]')!;
+    this.emissionTriggerLabel = this.el.querySelector('[data-slot="emission-label"]')!;
+    this.emissionBandTag = this.el.querySelector('[data-slot="emission-band"]')!;
     this.scaleBarText = this.el.querySelector('[data-slot="scale-bar-text"]')!;
     this.lodChipEl = this.el.querySelector('[data-slot="lod-chip"]')!;
     this.colorbarGrad = this.el.querySelector('[data-slot="colorbar-grad"]')!;
     this.colorbarMin = this.el.querySelector('[data-slot="cb-min"]')!;
     this.colorbarMax = this.el.querySelector('[data-slot="cb-max"]')!;
     this.colorbarUnit = this.el.querySelector('[data-slot="cb-unit"]')!;
+    this.colorbarProvenance = this.el.querySelector('[data-slot="cb-provenance"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-render]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -310,7 +385,14 @@ export class Viewport3D {
 
     this.el.querySelector('[data-action="toggle-fields"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
+      this.emissionPopover.classList.remove('open');
       this.fieldPopover.classList.toggle('open');
+    });
+
+    this.el.querySelector('[data-action="toggle-emission-lines"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.fieldPopover.classList.remove('open');
+      this.emissionPopover.classList.toggle('open');
     });
 
     this.fieldPopover.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((btn) => {
@@ -320,9 +402,19 @@ export class Viewport3D {
       });
     });
 
+    this.emissionPopover.querySelectorAll<HTMLButtonElement>('[data-emission-line]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        store.patch({ activeEmissionLine: btn.dataset.emissionLine as EmissionLineId });
+        this.emissionPopover.classList.remove('open');
+      });
+    });
+
     window.addEventListener('click', (e) => {
-      if (!this.el.querySelector('.field-selector-wrap')?.contains(e.target as Node)) {
+      if (!this.fieldSelectorWrap.contains(e.target as Node)) {
         this.fieldPopover.classList.remove('open');
+      }
+      if (!this.emissionSelectorWrap.contains(e.target as Node)) {
+        this.emissionPopover.classList.remove('open');
       }
     });
   }
@@ -381,6 +473,11 @@ export class Viewport3D {
         uColormap: { value: 0 },
         uDensityGain: { value: 1.55 },
         uLightTheme: { value: 0.0 },
+        uPhysicalEmission: { value: 0.0 },
+        uBoxWidthCm: { value: 320.0 * 3.08567758e21 },
+        uRedshift: { value: 0.0 },
+        uSbMin: { value: -21.5 },
+        uSbMax: { value: -14.5 },
       },
     });
     this.volumeMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), this.volumeMat);
@@ -537,6 +634,8 @@ export class Viewport3D {
         engineMode: st.engineMode,
         object: st.activeObject,
         field: st.activeField,
+        renderMode: st.renderMode,
+        emissionLine: st.activeEmissionLine,
         center: st.zoomCenter,
         halfExtent: st.zoomHalfExtent,
         lodLevel: st.lodLevel,
@@ -564,6 +663,21 @@ export class Viewport3D {
     this.volumeTex = tex;
     this.volumeMat.uniforms.uVolume.value = tex;
 
+    const st = store.get();
+    const cmPerUnit =
+      cube.unit === 'Mpc'
+        ? 3.08567758e24
+        : cube.unit === 'pc'
+          ? 3.08567758e18
+          : cube.unit === 'AU'
+            ? 1.495978707e13
+            : 3.08567758e21; // kpc
+    this.volumeMat.uniforms.uPhysicalEmission.value = cube.isPhysicalEmission ? 1.0 : 0.0;
+    this.volumeMat.uniforms.uBoxWidthCm.value = cube.halfExtent * 2.0 * cmPerUnit;
+    this.volumeMat.uniforms.uRedshift.value = st.activeObject.redshift ?? 0.0;
+    this.volumeMat.uniforms.uSbMin.value = cube.sbMin ?? -21.5;
+    this.volumeMat.uniforms.uSbMax.value = cube.sbMax ?? -14.5;
+
     const isZoomed = cube.halfExtent < store.get().activeObject.boxSize * 0.49;
     this.lodChipEl.innerHTML = `
       <span>L${cube.lodLevel} · ${cube.dim}³</span>
@@ -590,14 +704,34 @@ export class Viewport3D {
       btn.classList.toggle('active', btn.dataset.render === state.renderMode);
     });
 
-    const meta = FIELD_MAP[state.activeField];
-    if (meta) {
-      this.fieldTriggerLabel.textContent = meta.shortLabel;
-      this.fieldGroupTag.textContent = meta.group === 'TEMET Thermodynamics' ? 'TEMET' : meta.group;
-      this.colorbarGrad.style.background = COLORMAP_GRADIENTS[meta.colormap] ?? COLORMAP_GRADIENTS.inferno;
-      this.colorbarMin.textContent = meta.logMin.toFixed(1);
-      this.colorbarMax.textContent = meta.logMax.toFixed(1);
-      this.colorbarUnit.textContent = `log ${meta.unit}`;
+    const isEmission = state.renderMode === 'emission';
+    this.fieldSelectorWrap.style.display = isEmission ? 'none' : '';
+    this.emissionSelectorWrap.style.display = isEmission ? '' : 'none';
+    this.colorbarProvenance.style.display = isEmission ? '' : 'none';
+
+    if (isEmission) {
+      const line = EMISSION_LINE_MAP[state.activeEmissionLine];
+      if (line) {
+        this.emissionTriggerLabel.textContent = line.label;
+        this.emissionBandTag.textContent = line.band;
+        this.colorbarGrad.style.background = COLORMAP_GRADIENTS[line.colormap] ?? COLORMAP_GRADIENTS.inferno;
+        this.colorbarMin.textContent = line.sb_min.toFixed(1);
+        this.colorbarMax.textContent = line.sb_max.toFixed(1);
+        this.colorbarUnit.textContent = 'log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²]';
+      }
+      this.emissionPopover.querySelectorAll<HTMLButtonElement>('[data-emission-line]').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.emissionLine === state.activeEmissionLine);
+      });
+    } else {
+      const meta = FIELD_MAP[state.activeField];
+      if (meta) {
+        this.fieldTriggerLabel.textContent = meta.shortLabel;
+        this.fieldGroupTag.textContent = meta.group === 'TEMET Thermodynamics' ? 'TEMET' : meta.group;
+        this.colorbarGrad.style.background = COLORMAP_GRADIENTS[meta.colormap] ?? COLORMAP_GRADIENTS.inferno;
+        this.colorbarMin.textContent = meta.logMin.toFixed(1);
+        this.colorbarMax.textContent = meta.logMax.toFixed(1);
+        this.colorbarUnit.textContent = `log ${meta.unit}`;
+      }
     }
 
     this.fieldPopover.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((btn) => {

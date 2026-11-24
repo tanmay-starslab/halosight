@@ -12,6 +12,7 @@ use axum::{
 };
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
+    emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     ionization::ION_SPECS,
     raycast::{RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
@@ -107,6 +108,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
+        .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
@@ -127,7 +129,8 @@ pub fn build_router(state: AppState) -> Router {
             CorsLayer::new()
                 .allow_origin(Any)
                 .allow_methods(Any)
-                .allow_headers(Any),
+                .allow_headers(Any)
+                .expose_headers(Any),
         )
 }
 
@@ -288,6 +291,14 @@ async fn catalogs_handler(State(state): State<AppState>) -> Json<CatalogsRespons
 
 async fn ions_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ions": ION_SPECS }))
+}
+
+async fn emission_lines_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "source": CLOUDY_PROVENANCE,
+        "units": "erg s^-1 cm^-2 arcsec^-2",
+        "lines": EMISSION_LINES,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -463,7 +474,7 @@ async fn volume_voxelize_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown volume field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, SB_xray, SB_<Ion>", req.field)
+                "error": format!("Unknown volume field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, SB_<line_id> (e.g. SB_Ha_6563, SB_OVII_21.6, SB_FeXXV_1.85)", req.field)
             })),
         )
             .into_response();
@@ -521,6 +532,14 @@ async fn volume_voxelize_handler(
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&cube.active_cells_used.to_string())
         .map(|v| headers.insert("x-cgs-active-cells", v));
+    if let Some(spec) = cube.field.emission_line_spec() {
+        let _ = HeaderValue::from_str(spec.id)
+            .map(|v| headers.insert("x-cgs-line-id", v));
+        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+            .map(|v| headers.insert("x-cgs-sb-min", v));
+        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+            .map(|v| headers.insert("x-cgs-sb-max", v));
+    }
 
     let body = if encoding == "u8" {
         headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
@@ -740,7 +759,48 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(bytes.len(), 32 * 32 * 32 * 4);
 
-        // 6. GET /api/telemetry (verify perf counters updated)
+        // 6. GET /api/emission-lines (12 CLOUDY c17.03 lines)
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/emission-lines").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let el: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(el["lines"].as_array().unwrap().len(), 12);
+        assert_eq!(el["lines"][0]["id"], "Ha_6563");
+        assert_eq!(el["lines"][11]["id"], "FeXXV_1.85");
+
+        // 7. POST /api/volume/voxelize (CLOUDY c17.03 SB_OVII_21.6)
+        let sb_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 150.0,
+            "resolution": 16,
+            "field": "SB_OVII_21.6",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header("content-type", "application/json")
+                    .body(Body::from(sb_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-line-id").unwrap().to_str().unwrap(),
+            "OVII_21.6"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 16 * 16 * 16 * 4);
+
+        // 8. GET /api/telemetry (verify perf counters updated)
         let resp = app
             .oneshot(Request::builder().uri("/api/telemetry").body(Body::empty()).unwrap())
             .await
@@ -749,6 +809,6 @@ mod tests {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(tel["total_raycasts"].as_u64().unwrap(), 1);
-        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 1);
+        assert_eq!(tel["total_voxelizations"].as_u64().unwrap(), 2);
     }
 }

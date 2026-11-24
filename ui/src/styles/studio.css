@@ -854,7 +854,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  min-width: 170px;
+  min-width: 210px;
 }
 
 .colorbar-grad {
@@ -866,8 +866,34 @@ button {
 .colorbar-ticks {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   font-size: 10px;
   color: var(--text-muted);
+}
+
+.colorbar-provenance {
+  font-size: 9.5px;
+  color: var(--accent-text);
+  text-align: center;
+  letter-spacing: 0.02em;
+  opacity: 0.9;
+}
+
+.emission-popover {
+  width: 340px;
+}
+
+.emission-popover-header {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent-text);
+  padding: 2px 4px 4px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.emission-band-tag {
+  background: var(--accent-soft);
+  color: var(--accent-text);
 }
 
 .zoom-chip {

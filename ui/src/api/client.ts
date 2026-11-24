@@ -1,14 +1,67 @@
-import { FIELD_MAP, IONS_16 } from '../data/catalog';
+import { EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import type {
   CosmicObject,
+  EmissionLineId,
+  EmissionLineSpec,
   EngineMode,
   FieldId,
   IonSpectrum,
   RayGeometry,
+  RenderMode,
   SpectraControls,
   VoigtComponent,
   VolumeCube,
 } from '../types';
+
+/**
+ * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
+ * (`tauri://localhost` or `http://tauri.localhost` where `window.__TAURI_INTERNALS__` is present).
+ */
+export function getApiBase(): string {
+  if (typeof window === 'undefined') return '';
+  const win = window as unknown as Record<string, unknown>;
+  const isTauri =
+    '__TAURI_INTERNALS__' in win ||
+    '__TAURI__' in win ||
+    window.location.protocol === 'tauri:' ||
+    window.location.hostname === 'tauri.localhost' ||
+    (window.location.protocol !== 'http:' && window.location.protocol !== 'https:');
+  return isTauri ? 'http://127.0.0.1:8790' : '';
+}
+
+export const API_BASE = getApiBase();
+
+/**
+ * Fetch the 12 CLOUDY c17.03 emission line specs from cgs-server (GET /api/emission-lines),
+ * falling back cleanly to the embedded client catalog if offline.
+ */
+export async function fetchEmissionLines(): Promise<EmissionLineSpec[]> {
+  try {
+    const res = await fetch(`${API_BASE}/api/emission-lines`);
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json.lines) && json.lines.length > 0) {
+        return json.lines.map((l: Record<string, unknown>) => {
+          const id = String(l.id) as EmissionLineId;
+          const fallback = EMISSION_LINE_MAP[id];
+          return {
+            id,
+            label: String(l.label ?? fallback?.label ?? id),
+            short: String(l.short ?? fallback?.short ?? id),
+            wave_a: Number(l.wave_a ?? fallback?.wave_a ?? 0),
+            band: String(l.band ?? fallback?.band ?? 'Optical') as EmissionLineSpec['band'],
+            sb_min: Number(l.sb_min ?? fallback?.sb_min ?? -23),
+            sb_max: Number(l.sb_max ?? fallback?.sb_max ?? -16),
+            colormap: fallback?.colormap ?? 'inferno',
+          };
+        });
+      }
+    }
+  } catch {
+    // fallback below
+  }
+  return EMISSION_LINES_12;
+}
 
 export interface HealthResponse {
   status: string;
@@ -52,7 +105,7 @@ export async function checkBackendHealth(): Promise<HealthResponse | null> {
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 1400);
   try {
-    const res = await fetch('/api/telemetry', { signal: controller.signal });
+    const res = await fetch(`${API_BASE}/api/telemetry`, { signal: controller.signal });
     if (!res.ok) return null;
     const tel = await res.json();
     return {
@@ -78,7 +131,7 @@ export async function openNativeSnapshot(
 ): Promise<SnapshotOpenResponse> {
   const t0 = performance.now();
   try {
-    const res = await fetch('/api/snapshot/open', {
+    const res = await fetch(`${API_BASE}/api/snapshot/open`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -145,22 +198,31 @@ export async function fetchVolumeCube(params: {
   engineMode: EngineMode;
   object: CosmicObject;
   field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
   center: [number, number, number];
   halfExtent: number;
   lodLevel: number;
   signal?: AbortSignal;
 }): Promise<VolumeCube> {
-  const { engineMode, object, field, center, halfExtent, lodLevel, signal } = params;
+  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, signal } = params;
   const dim = lodLevel >= 4 ? 72 : 64;
   const t0 = performance.now();
+  const isEmission = renderMode === 'emission';
+  const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
+  const lineSpec = EMISSION_LINE_MAP[lineId];
+
+  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
+  const rustField = isEmission
+    ? `SB_${lineId}`
+    : ION_FIELDS.has(field)
+      ? `SB_${field}`
+      : field;
 
   const endpoint =
     engineMode === 'rust-local'
-      ? '/api/volume/voxelize'
-      : `/api/hf/volume/${encodeURIComponent(object.id)}/${encodeURIComponent(field)}`;
-
-  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
-  const rustField = ION_FIELDS.has(field) ? `SB_${field}` : field;
+      ? `${API_BASE}/api/volume/voxelize`
+      : `${API_BASE}/api/hf/volume/${encodeURIComponent(object.id)}/${encodeURIComponent(rustField)}`;
 
   try {
     const res = await fetch(endpoint, {
@@ -173,6 +235,7 @@ export async function fetchVolumeCube(params: {
               half_width_kpc: halfExtent,
               resolution: dim,
               field: rustField,
+              redshift: object.redshift,
               encoding: 'f32',
             })
           : undefined,
@@ -191,6 +254,32 @@ export async function fetchVolumeCube(params: {
               res.headers.get('x-cgs-latency-ms') ??
               (performance.now() - t0),
           );
+          if (isEmission) {
+            // Scale epsilon [erg s^-1 cm^-3] by 1e25 for safe GPU R32F linear filtering
+            const scaled = new Float32Array(raw.length);
+            for (let i = 0; i < raw.length; i++) {
+              const v = raw[i];
+              scaled[i] = Number.isFinite(v) && v > 0 ? v * 1e25 : 0;
+            }
+            const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+            const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+            return {
+              dim: cubeDim,
+              data: scaled,
+              field: rustField,
+              center,
+              halfExtent,
+              unit: object.unit,
+              lodLevel,
+              minVal: sbMin,
+              maxVal: sbMax,
+              latencyMs,
+              source: engineMode,
+              isPhysicalEmission: true,
+              sbMin,
+              sbMax,
+            };
+          }
           const meta = FIELD_MAP[field];
           return {
             dim: cubeDim,
@@ -204,6 +293,7 @@ export async function fetchVolumeCube(params: {
             maxVal: meta?.logMax ?? 0,
             latencyMs,
             source: engineMode,
+            isPhysicalEmission: false,
           };
         }
       }
@@ -213,21 +303,31 @@ export async function fetchVolumeCube(params: {
   }
 
   // Physics-inspired procedural multi-scale 3D gas volume fallback (runs in ~8-14ms)
-  const data = synthesizePhysicalVolume(object, field, center, halfExtent, dim);
+  const fallbackField: FieldId = isEmission
+    ? lineSpec.band === 'X-ray'
+      ? 'OVII'
+      : lineSpec.band === 'Optical' || lineSpec.band === 'NUV'
+        ? 'HI'
+        : 'OVI'
+    : field;
+  const data = synthesizePhysicalVolume(object, fallbackField, center, halfExtent, dim);
   const latencyMs = Math.max(4.5, performance.now() - t0);
   const meta = FIELD_MAP[field];
   return {
     dim,
     data,
-    field,
+    field: isEmission ? rustField : field,
     center,
     halfExtent,
     unit: object.unit,
     lodLevel,
-    minVal: meta?.logMin ?? -6,
-    maxVal: meta?.logMax ?? 0,
+    minVal: isEmission ? lineSpec.sb_min : (meta?.logMin ?? -6),
+    maxVal: isEmission ? lineSpec.sb_max : (meta?.logMax ?? 0),
     latencyMs,
     source: 'synthetic',
+    isPhysicalEmission: false,
+    sbMin: isEmission ? lineSpec.sb_min : undefined,
+    sbMax: isEmission ? lineSpec.sb_max : undefined,
   };
 }
 
@@ -347,8 +447,8 @@ export async function castSightlineRay(params: {
 
   const endpoint =
     engineMode === 'rust-local'
-      ? '/api/ray/cast'
-      : `/api/hf/ray/${encodeURIComponent(object.id)}`;
+      ? `${API_BASE}/api/ray/cast`
+      : `${API_BASE}/api/hf/ray/${encodeURIComponent(object.id)}`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
   const theta = (ray.inclinationDeg * Math.PI) / 180;

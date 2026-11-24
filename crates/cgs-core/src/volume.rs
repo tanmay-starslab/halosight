@@ -11,11 +11,11 @@
 //!   - `EM`: X-ray / cooling emission measure $\log_{10}(n_{\rm H}^2 T^{1/2})$
 //!   - `tcool`: Radiative cooling time $\log_{10} t_{\rm cool}$ [Gyr]
 //!   - `Mach`: Thermal Mach number $\mathcal{M} = |\vec{v}| / c_s(T)$
-//! - 3D Emission surface brightness kernels:
-//!   - `SbXray`: Soft X-ray emissivity $\log_{10}(n_{\rm H} n_e \Lambda_X(T, Z))$
-//!   - `SbIon(IonId)`: Ion line emission kernel $\log_{10}(n_{\rm H} n_{\rm ion} \epsilon_{\rm ion}(T))$
+//! - Scientifically exact CLOUDY c17.03 3D emission cubes:
+//!   - `SbLine(usize)`: True volume emissivity $\epsilon(n_{\rm H}, Z, T)$ in `erg s^-1 cm^-3`
+//!     for any of the 12 CLOUDY c17.03 lines (`SB_Ha_6563` .. `SB_FeXXV_1.85`).
 
-use crate::ionization::{ion_number_density, IonId};
+use crate::emissivity::{emissivity_cgs, line_index_by_id, EMISSION_LINES};
 use crate::raycast::SpatialIndex;
 use crate::snapshot::GasSnapshot;
 use rayon::prelude::*;
@@ -52,15 +52,14 @@ pub enum VolumeField {
     Tcool,
     /// TEMET Thermal Mach number: |v| / c_s(T)
     Mach,
-    /// Soft X-ray surface-brightness emission kernel: log10(n_H * n_e * Lambda_X)
-    SbXray,
-    /// Ion line emission surface-brightness kernel: log10(n_H * n_ion * eps_ion(T))
-    SbIon(IonId),
+    /// Exact CLOUDY c17.03 line volume emissivity $\epsilon$ [erg s^-1 cm^-3] for line index `0..12`.
+    SbLine(usize),
 }
 
 impl VolumeField {
     pub fn from_name(name: &str) -> Option<Self> {
-        let lower = name.trim().to_ascii_lowercase();
+        let trimmed = name.trim();
+        let lower = trimmed.to_ascii_lowercase();
         match lower.as_str() {
             "nh" | "log_nh" | "density" => Some(Self::NH),
             "t" | "temp" | "temperature" | "log_t" => Some(Self::T),
@@ -73,10 +72,13 @@ impl VolumeField {
             "em" | "emission_measure" => Some(Self::EM),
             "tcool" | "t_cool" | "cooling_time" => Some(Self::Tcool),
             "mach" => Some(Self::Mach),
-            "sb_xray" | "sbxray" | "xray" => Some(Self::SbXray),
-            other => {
-                if let Some(ion_str) = other.strip_prefix("sb_") {
-                    IonId::from_name(ion_str).map(Self::SbIon)
+            _ => {
+                if let Some(line_str) = trimmed
+                    .strip_prefix("SB_")
+                    .or_else(|| trimmed.strip_prefix("sb_"))
+                    .or_else(|| trimmed.strip_prefix("Sb_"))
+                {
+                    line_index_by_id(line_str).map(Self::SbLine)
                 } else {
                     None
                 }
@@ -95,8 +97,14 @@ impl VolumeField {
             Self::EM => "log10(cm^-6 K^1/2)",
             Self::Tcool => "log10(Gyr)",
             Self::Mach => "dimensionless",
-            Self::SbXray => "log10(erg cm^-3 s^-1)",
-            Self::SbIon(_) => "log10(phot cm^-3 s^-1)",
+            Self::SbLine(_) => "erg s^-1 cm^-3",
+        }
+    }
+
+    pub fn emission_line_spec(&self) -> Option<&'static crate::emissivity::EmissionLineSpec> {
+        match self {
+            Self::SbLine(idx) => EMISSION_LINES.get(*idx),
+            _ => None,
         }
     }
 }
@@ -217,21 +225,10 @@ pub fn evaluate_cell_field(
             let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
             v_mag / c_s_kms.max(0.1)
         }
-        VolumeField::SbXray => {
-            // Soft X-ray (0.5 - 2 keV) emissivity kernel: n_H * n_e * Lambda(T, Z) * exp(-0.5 keV / kT)
-            let ne = 1.16 * nh;
-            let kt_kev = K_B_KEV * t;
-            let band_factor = (-0.35 / kt_kev.max(1e-4)).exp();
-            let eps = nh * ne * cooling_lambda_cgs(t, z) * band_factor;
-            eps.max(1e-45).log10()
-        }
-        VolumeField::SbIon(ion) => {
-            // Collisional excitation line emission kernel: proportional to n_H * n_ion * eps_ion(T)
-            let n_ion = ion_number_density(ion, nh, t, z, redshift);
-            let t_exc = ion.spec().t_exc_k;
-            let eps_t = (8.629e-6 / t.sqrt()) * (-t_exc / t).exp();
-            let sb = nh * n_ion * eps_t;
-            sb.max(1e-45).log10()
+        VolumeField::SbLine(line_idx) => {
+            // Exact CLOUDY c17.03 volume emissivity epsilon [erg s^-1 cm^-3]
+            let _ = redshift;
+            emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10())
         }
     }
 }
@@ -275,8 +272,8 @@ pub fn voxelize_cube(
         gy: f32,
         gz: f32,
         rad_vox: f32,
-        val: f32,
-        weight_scale: f32,
+        val: f64,
+        weight_scale: f64,
         ix0: usize,
         ix1: usize,
         iy0: usize,
@@ -285,6 +282,7 @@ pub fn voxelize_cube(
         iz1: usize,
     }
 
+    let is_emission = matches!(req.field, VolumeField::SbLine(_));
     let max_splat_rad = (n as f32 * 0.08).clamp(2.0, 6.0);
     let active: Vec<ActiveCell> = candidate_ids
         .par_iter()
@@ -313,7 +311,7 @@ pub fn voxelize_cube(
                 snapshot.vy_kms[cid] as f64,
                 snapshot.vz_kms[cid] as f64,
                 z_red,
-            ) as f32;
+            );
 
             let n_max = (n - 1) as isize;
             let ix0 = (gx - rad_vox).floor().max(0.0) as usize;
@@ -323,13 +321,14 @@ pub fn voxelize_cube(
             let iz0 = (gz - rad_vox).floor().max(0.0) as usize;
             let iz1 = ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
 
+            let r_f64 = rad_vox as f64;
             Some(ActiveCell {
                 gx,
                 gy,
                 gz,
                 rad_vox,
                 val,
-                weight_scale: 1.0 / (rad_vox * rad_vox * rad_vox).max(1.0),
+                weight_scale: 1.0 / (r_f64 * r_f64 * r_f64).max(1.0),
                 ix0,
                 ix1,
                 iy0,
@@ -354,7 +353,8 @@ pub fn voxelize_cube(
     data.par_chunks_mut(n2)
         .enumerate()
         .for_each(|(ix, slab)| {
-            let mut w_slab = vec![0.0_f32; n2];
+            let mut val_slab = vec![0.0_f64; n2];
+            let mut w_slab = vec![0.0_f64; n2];
             let fx = ix as f32 + 0.5;
             for &a_idx in &slice_buckets[ix] {
                 let c = &active[a_idx];
@@ -376,11 +376,11 @@ pub fn voxelize_cube(
                         let dz = (iz as f32 + 0.5) - c.gz;
                         let dist2 = dxy2 + dz * dz;
                         if dist2 < r2 {
-                            let q = dist2.sqrt() * inv_r;
+                            let q = (dist2.sqrt() * inv_r) as f64;
                             // Cubic spline kernel (1 - q)^2 * (1 + 2q)
                             let one_m_q = 1.0 - q;
                             let w = one_m_q * one_m_q * (1.0 + 2.0 * q) * c.weight_scale;
-                            slab[row_off + iz] += c.val * w;
+                            val_slab[row_off + iz] += c.val * w;
                             w_slab[row_off + iz] += w;
                         }
                     }
@@ -388,7 +388,9 @@ pub fn voxelize_cube(
             }
             for j in 0..n2 {
                 if w_slab[j] > 0.0 {
-                    slab[j] /= w_slab[j];
+                    slab[j] = (val_slab[j] / w_slab[j]) as f32;
+                } else if is_emission {
+                    slab[j] = 0.0;
                 } else {
                     slab[j] = f32::NAN;
                 }
@@ -477,5 +479,20 @@ mod tests {
         assert!(cube.active_cells_used > 1000);
         assert!(cube.max_val > cube.min_val);
         assert_eq!(cube.to_f32_le_bytes().len(), 64 * 64 * 64 * 4);
+
+        // Exact CLOUDY c17.03 line emission voxelization
+        let sb_field = VolumeField::from_name("SB_Ha_6563").expect("SB_Ha_6563 should parse");
+        assert_eq!(sb_field.units(), "erg s^-1 cm^-3");
+        let sb_req = VolumeRequest {
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: 120.0,
+            resolution: 32,
+            field: sb_field,
+            redshift: Some(0.0),
+        };
+        let sb_cube = voxelize_cube(&snap, &idx, &sb_req);
+        assert_eq!(sb_cube.data.len(), 32 * 32 * 32);
+        assert!(sb_cube.min_val >= 0.0);
+        assert!(sb_cube.max_val > 0.0);
     }
 }
