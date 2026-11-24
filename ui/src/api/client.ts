@@ -6,6 +6,7 @@ import type {
   EngineMode,
   FieldId,
   IonSpectrum,
+  MultiLevelVolume,
   RayGeometry,
   RenderMode,
   SpectraControls,
@@ -370,6 +371,144 @@ export async function fetchVolumeCube(params: {
     isPhysicalEmission: false,
     sbMin: isEmission ? lineSpec.sb_min : undefined,
     sbMax: isEmission ? lineSpec.sb_max : undefined,
+  };
+}
+
+/**
+ * Fetch 3 nested concentric volume levels (L0: 1.0x, L1: 0.25x, L2: 0.0625x halfExtent)
+ * from /api/volume/multilevel with graceful fallback to /api/volume/voxelize (or /api/volume)
+ * and high-resolution multi-scale synthesis when offline.
+ */
+export async function fetchMultiLevelVolume(params: {
+  engineMode: EngineMode;
+  object: CosmicObject;
+  field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
+  center: [number, number, number];
+  halfExtent: number;
+  lodLevel: number;
+  signal?: AbortSignal;
+}): Promise<MultiLevelVolume> {
+  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, signal } = params;
+  const t0 = performance.now();
+  const isEmission = renderMode === 'emission';
+  const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
+  const lineSpec = EMISSION_LINE_MAP[lineId];
+  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
+  const rustField = isEmission ? `SB_${lineId}` : ION_FIELDS.has(field) ? `SB_${field}` : field;
+  const dim = lodLevel >= 4 ? 72 : 64;
+
+  // 1. Try dedicated /api/volume/multilevel endpoint if exposed by cgs-server
+  if (engineMode === 'rust-local') {
+    try {
+      const res = await fetch(`${API_BASE}/api/volume/multilevel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          center_kpc: center,
+          half_widths_kpc: [halfExtent, halfExtent * 0.25, halfExtent * 0.0625],
+          resolution: dim,
+          field: rustField,
+          redshift: object.redshift,
+          encoding: 'f32',
+        }),
+        signal,
+      });
+      if (res.ok && (res.headers.get('content-type') || '').includes('application/octet-stream')) {
+        const buf = await res.arrayBuffer();
+        const rawAll = new Float32Array(buf);
+        const perLevel = rawAll.length / 3;
+        const cubeDim = Math.round(Math.cbrt(perLevel));
+        if (cubeDim >= 16 && cubeDim * cubeDim * cubeDim * 3 === rawAll.length) {
+          const latencyMs = Number(res.headers.get('x-cgs-elapsed-ms') ?? performance.now() - t0);
+          const meta = FIELD_MAP[field];
+          const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+          const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+          const buildCube = (levelIdx: number, scale: number): VolumeCube => {
+            const slice = rawAll.slice(levelIdx * perLevel, (levelIdx + 1) * perLevel);
+            let data: Float32Array<ArrayBuffer>;
+            if (isEmission) {
+              data = new Float32Array(slice.length);
+              for (let i = 0; i < slice.length; i++) {
+                const v = slice[i];
+                data[i] = Number.isFinite(v) && v > 0 ? v * 1e25 : 0;
+              }
+            } else {
+              data = normalizeCube(slice);
+            }
+            return {
+              dim: cubeDim,
+              data,
+              field: isEmission ? rustField : field,
+              center,
+              halfExtent: halfExtent * scale,
+              unit: object.unit,
+              lodLevel: levelIdx,
+              minVal: isEmission ? sbMin : (meta?.logMin ?? -6),
+              maxVal: isEmission ? sbMax : (meta?.logMax ?? 0),
+              latencyMs,
+              source: 'rust-local',
+              isPhysicalEmission: isEmission,
+              sbMin: isEmission ? sbMin : undefined,
+              sbMax: isEmission ? sbMax : undefined,
+            };
+          };
+          return {
+            l0: buildCube(0, 1.0),
+            l1: buildCube(1, 0.25),
+            l2: buildCube(2, 0.0625),
+            totalLatencyMs: latencyMs,
+          };
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+
+  // 2. Fetch L0 (coarse full box) via /api/volume/voxelize or fallback
+  const l0 = await fetchVolumeCube(params);
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+  // 3. Populate nested L1 (±0.25) and L2 (±0.0625) in parallel (or locally if synthetic)
+  let l1: VolumeCube | null = null;
+  let l2: VolumeCube | null = null;
+  if (l0.source !== 'synthetic') {
+    const [r1, r2] = await Promise.all([
+      fetchVolumeCube({ ...params, halfExtent: halfExtent * 0.25, lodLevel: Math.min(4, lodLevel) }),
+      fetchVolumeCube({ ...params, halfExtent: halfExtent * 0.0625, lodLevel: Math.min(4, lodLevel) }),
+    ]);
+    l1 = r1;
+    l2 = r2;
+  } else {
+    const fallbackField: FieldId = isEmission
+      ? lineSpec.band === 'X-ray'
+        ? 'OVII'
+        : lineSpec.band === 'Optical' || lineSpec.band === 'NUV'
+          ? 'HI'
+          : 'OVI'
+      : field;
+    const fineDim = 64;
+    l1 = {
+      ...l0,
+      dim: fineDim,
+      halfExtent: halfExtent * 0.25,
+      data: synthesizePhysicalVolume(object, fallbackField, center, halfExtent * 0.25, fineDim),
+    };
+    l2 = {
+      ...l0,
+      dim: fineDim,
+      halfExtent: halfExtent * 0.0625,
+      data: synthesizePhysicalVolume(object, fallbackField, center, halfExtent * 0.0625, fineDim),
+    };
+  }
+
+  return {
+    l0,
+    l1,
+    l2,
+    totalLatencyMs: Math.max(l0.latencyMs, performance.now() - t0),
   };
 }
 

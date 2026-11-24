@@ -1,4 +1,4 @@
-# Cosmic Gas Studio — User Guide & Technical Documentation (v0.4.0)
+# Cosmic Gas Studio — User Guide & Technical Documentation (v0.5.0)
 
 **Cosmic Gas Studio** is a multi-scale astrophysical gas visualization and synthetic spectroscopy workstation spanning 10 orders of magnitude in physical scale — from **31 AU** molecular filaments to **303 Mpc** cosmological volumes.
 
@@ -6,7 +6,7 @@
 
 ## 1. 5-Tab Unified Workspace & 100% Web Parity
 
-Cosmic Gas Studio v0.4.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the native Rust HDF5 workbench:
+Cosmic Gas Studio v0.5.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the upgraded native Rust HDF5 3D workbench (multi-level `L0/L1/L2` WebGL2 raymarching, all 5 `tf.js` 2D transfer functions, all `colormaps.js` colormaps, 5 Dust Radiative Transfer Laws, Lupton `asinh` stars, and `Hands-Free` head & hand tracking):
 
 | Tab | Objects | Engine & Features |
 | --- | --- | --- |
@@ -61,23 +61,26 @@ All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are
 
 ## 3. 3D Layers (Web-Parity Scene)
 
-- **Gas Volume:** WebGL2 GLSL3 ray-marched 3D scalar volume cube.
-- **Stars / Stellar Light:** 3D procedural and catalog-scaled stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered via Gaussian circular point-sprite shaders with K/G/B stellar colors and adjustable brightness (`0.1–2.5`).
-- **Dust Lanes / Dust Extinction:** 3D dark filamentary dust clouds aligned with the galactic midplane disk / cold ISM filaments with adjustable opacity (`0.1–1.5`).
+- **Gas Volume:** Multi-level nested (`L0/L1/L2`) WebGL2 GLSL3 ray-marched 3D scalar volume with seamless fine-into-coarse blending.
+- **Stars / Lupton `asinh` Stretch:** 3D stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with real Lupton `asinh` stretch ($\mu_0 \in [17, 26]\,\mathrm{mag/arcsec}^2$, `starMix` `0–1`) and wavelength-dependent dust reddening.
+- **Dust Extinction & Scattering (5 Dust Laws):** Choose between `SKIRT (THEMIS + HG)`, `Temet MW (Cardelli+89)`, `Calzetti+00 starburst`, `Milky Way (CCM89)`, and `FIRE Studio (Pei+92)` with adjustable opacity (`0.0–1.5`).
 - **Virial $R_{200c}$ Reference Shell:** Subtle geodesic wireframe sphere marking the virial radius $R_{200c}$.
 - **3D Sightline Ray & Bounding Box:** Interactive background quasar sightline beam showing entry/exit nodes and impact parameter vector $b$.
 
 ---
 
-## 4. Transfer Functions & Camera Controls
+## 4. Transfer Functions (`tf.js`), Colormaps & Hands-Free Controls
 
-- **Presets:** `Standard`, `Filaments`, `Core`, `Shells`, and `High-Contrast`.
-- **Opacity / Density Gain (`0.2–4.0`):** Controls volumetric integration strength (`uDensityGain`).
-- **Threshold / Floor Cut (`0.0–0.6`):** Suppresses low-density background floor (`uFloor`).
-- **Gamma / Contrast (`0.4–2.5`):** Adjusts non-linear dynamic range (`uGamma`).
-- **Colormaps:** `Inferno`, `Viridis`, `Plasma`, `Magma`, `Cividis`, and `Grayscale`.
+- **5 Exact Web Transfer Function Modes (`256 × 64` RGBA8 2D `uTF`):**
+  1. `Default ramp` (`ramp`)
+  2. `Gas phases (THOR)` (`thor` — Byrohl & Nelson 2025: 3 Gaussian peaks at $2\times 10^4\,\mathrm{K}$ blue, $10^5\,\mathrm{K}$ orange, $3\times 10^5\,\mathrm{K}$ red)
+  3. `Temperature shells (Nelson+16)` (`nelson16` — 4 narrow shells at $\log T = 4.5, 5.0, 5.5, 6.0$)
+  4. `Iso bands` (`iso` — 3 shaded iso-surfaces)
+  5. `Clouds (2D)` (`clouds` — true 2D `value × |∇v|` gradient-magnitude transfer function)
+- **Shading & Controls:** Opacity/Gain (`0.2–4.0`), Floor Cut (`0.0–0.6`), Gamma (`0.4–2.5`), Blinn-Phong Headlight Shading (`uShade`, `0–1`), and 2D Gradient Scale (`uGradMax`).
+- **Colormaps (`colormaps.js`):** `Inferno`, `Viridis`, `Plasma`, `Magma`, `Cividis`, `TNG Dusk`, `Ice`, `Coolwarm`, and `Grayscale`.
 - **Z-Slice / Clipping Plane:** Toggle interactive Z-clipping (`uSliceEnabled`, `uSlicePos`) or switch to `2D Slice` render mode.
-- **Hands-Free Orbit & Re-center:** Press `O` for continuous smooth orbit (auto-pauses on pointer drag) and `R` to reset camera target and zoom.
+- **Hands-Free (Head & Hand Tracking) & Orbit:** Press `H` or click **Hands-Free** (dock or `View → Hands-Free (Head & Hand)`) for local on-device webcam head-parallax & hand-gesture orbit/zoom; press `O` for continuous auto-orbit and `R` to re-center.
 
 ---
 

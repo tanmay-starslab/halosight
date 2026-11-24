@@ -1,7 +1,10 @@
+import { cssGradient } from '../engine/colormaps';
+import { PRESET_LABELS } from '../engine/tf';
 import catalog901Raw from './catalog_901.json';
 import type {
   ColormapId,
   CosmicObject,
+  DustLawId,
   EmissionLineId,
   EmissionLineSpec,
   FieldMeta,
@@ -11,7 +14,7 @@ import type {
   TransferPresetId,
 } from '../types';
 
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.5.0';
 
 export const EMISSION_LINES_12: EmissionLineSpec[] = [
   { id: 'Ha_6563', label: 'Hα 6563 Å', short: 'Hα', wave_a: 6562.81, band: 'Optical', sb_min: -21.5, sb_max: -14.5, colormap: 'inferno' },
@@ -34,22 +37,45 @@ export const EMISSION_LINE_MAP: Record<EmissionLineId, EmissionLineSpec> = Objec
 
 export const TRANSFER_PRESETS: Record<
   TransferPresetId,
-  { label: string; densityGain: number; floor: number; gamma: number }
+  { label: string; densityGain: number; floor: number; gamma: number; shade: number; gmax: number; forceField?: 'T' }
 > = {
-  standard: { label: 'Standard', densityGain: 1.55, floor: 0.04, gamma: 1.0 },
-  filaments: { label: 'Filaments', densityGain: 2.35, floor: 0.12, gamma: 0.78 },
-  core: { label: 'Core', densityGain: 1.15, floor: 0.28, gamma: 1.45 },
-  shells: { label: 'Shells', densityGain: 1.95, floor: 0.16, gamma: 0.92 },
-  'high-contrast': { label: 'High-Contrast', densityGain: 2.9, floor: 0.22, gamma: 1.65 },
+  ramp: { label: PRESET_LABELS.ramp, densityGain: 1.55, floor: 0.04, gamma: 1.0, shade: 0.0, gmax: 0.5 },
+  thor: { label: PRESET_LABELS.thor, densityGain: 2.1, floor: 0.0, gamma: 1.0, shade: 0.25, gmax: 0.5, forceField: 'T' },
+  nelson16: { label: PRESET_LABELS.nelson16, densityGain: 2.3, floor: 0.0, gamma: 1.0, shade: 0.35, gmax: 0.5, forceField: 'T' },
+  iso: { label: PRESET_LABELS.iso, densityGain: 2.15, floor: 0.02, gamma: 1.0, shade: 0.6, gmax: 0.5 },
+  clouds: { label: PRESET_LABELS.clouds, densityGain: 2.4, floor: 0.02, gamma: 1.0, shade: 0.6, gmax: 0.45 },
 };
 
+export interface DustLawSpec {
+  id: DustLawId;
+  label: string;
+  shortLabel: string;
+  vec: [number, number, number]; // Wavelength-dependent extinction A_i, A_r, A_g
+  scat: number;                  // Henyey-Greenstein forward scattering weight
+}
+
+export const DUST_LAWS: DustLawSpec[] = [
+  { id: 'skirt', label: 'SKIRT (THEMIS + HG)', shortLabel: 'SKIRT THEMIS', vec: [0.58, 0.78, 1.15], scat: 0.45 },
+  { id: 'temet', label: 'Temet MW (Cardelli+89)', shortLabel: 'Temet MW', vec: [0.68, 0.89, 1.17], scat: 0.25 },
+  { id: 'calzetti', label: 'Calzetti+00 starburst', shortLabel: 'Calzetti+00', vec: [0.73, 0.89, 1.16], scat: 0.15 },
+  { id: 'cardelli', label: 'Milky Way (CCM89)', shortLabel: 'CCM89 MW', vec: [0.66, 0.88, 1.22], scat: 0.0 },
+  { id: 'pei', label: 'FIRE Studio (Pei+92)', shortLabel: 'Pei+92', vec: [0.65, 0.84, 1.19], scat: 0.0 },
+];
+
+export const DUST_LAW_MAP: Record<DustLawId, DustLawSpec> = Object.fromEntries(
+  DUST_LAWS.map((d) => [d.id, d]),
+) as Record<DustLawId, DustLawSpec>;
+
 export const COLORMAP_OPTIONS: Array<{ id: ColormapId; label: string; gradient: string }> = [
-  { id: 'inferno', label: 'Inferno', gradient: 'linear-gradient(90deg, #0b0714, #6a1b5b, #d84b26, #f7d348)' },
-  { id: 'viridis', label: 'Viridis', gradient: 'linear-gradient(90deg, #1b0d3a, #245e87, #22a884, #f0e442)' },
-  { id: 'plasma', label: 'Plasma', gradient: 'linear-gradient(90deg, #0d0856, #841e98, #e66141, #f7e644)' },
-  { id: 'magma', label: 'Magma', gradient: 'linear-gradient(90deg, #070516, #641a6d, #db4d5b, #fae6b8)' },
-  { id: 'cividis', label: 'Cividis', gradient: 'linear-gradient(90deg, #00204d, #424d6c, #8c8978, #fdea45)' },
-  { id: 'grayscale', label: 'Grayscale', gradient: 'linear-gradient(90deg, #0c0c0d, #52525b, #a1a1aa, #f4f4f5)' },
+  { id: 'inferno', label: 'Inferno', gradient: cssGradient('inferno') },
+  { id: 'viridis', label: 'Viridis', gradient: cssGradient('viridis') },
+  { id: 'plasma', label: 'Plasma', gradient: cssGradient('plasma') },
+  { id: 'magma', label: 'Magma', gradient: cssGradient('magma') },
+  { id: 'cividis', label: 'Cividis', gradient: cssGradient('cividis') },
+  { id: 'tng_dusk', label: 'TNG Dusk', gradient: cssGradient('tng_dusk') },
+  { id: 'ice', label: 'Ice', gradient: cssGradient('ice') },
+  { id: 'coolwarm', label: 'Coolwarm', gradient: cssGradient('coolwarm') },
+  { id: 'grayscale', label: 'Grayscale', gradient: cssGradient('grayscale') },
 ];
 
 export const COLORMAP_GRADIENTS: Record<ColormapId, string> = Object.fromEntries(
@@ -62,7 +88,10 @@ export const COLORMAP_INDEX: Record<ColormapId, number> = {
   plasma: 2,
   magma: 3,
   cividis: 4,
-  grayscale: 5,
+  tng_dusk: 5,
+  ice: 6,
+  coolwarm: 7,
+  grayscale: 8,
 };
 
 export const SCALES: Record<ScaleId, ScaleMeta> = {

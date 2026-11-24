@@ -10,7 +10,7 @@ Built with **100% first-party MIT-licensed code** (`Copyright (c) 2026 Tanmay Si
 
 ---
 
-## Download Standalone Desktop App (v0.4.0)
+## Download Standalone Desktop App (v0.5.0)
 
 One-click native desktop installers (bundled with the bespoke Cosmic Gas Studio icon, all 4 exact production web portals `ISM / CGM / ICM / IGM`, pure-Rust `cgs-core` SALSA + CLOUDY c17.03 engine, embedded `cgs-server` with local SSD Hugging Face caching, and all 901 catalog objects — no Python or Rust toolchain required) are published automatically via GitHub Releases:
 
@@ -33,7 +33,16 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
 
 ---
 
-## What's New in v0.4.0
+## What's New in v0.5.0
+
+- **100% Native 3D Web-Parity Engine (`Local HDF5 (Rust)` + Native Viewport)**:
+  - **All 5 Exact `tf.js` Transfer Functions + `256 × 64` 2D Gradient TF (`uTF`)**: `Default ramp`, `Gas phases (THOR — Byrohl & Nelson 2025)`, `Temperature shells (Nelson+16)`, `Iso bands`, and `Clouds (2D)` with 3D central-difference `|∇v|` gradient lookup and Blinn-Phong headlight shading (`uShade`).
+  - **All `colormaps.js` Colormaps**: 256-entry sRGB LUT textures for `Inferno`, `Viridis`, `Plasma`, `Magma`, `Cividis`, `TNG Dusk`, `Ice`, `Coolwarm`, and `Grayscale`.
+  - **Multi-Level Nested (`L0/L1/L2`) WebGL2 Ray-Marching**: Loads 3 nested concentric cubes (`uVol0`, `uVol1`, `uVol2`) from `/api/volume/multilevel` (with graceful fallback to `/api/volume/voxelize`) and blends fine-into-coarse along every ray for razor-sharp central disks and filaments.
+  - **All 5 Dust Radiative Transfer Laws + Lupton `asinh` Starlight Stretch**: `SKIRT (THEMIS + HG)`, `Temet MW (Cardelli+89)`, `Calzetti+00 starburst`, `Milky Way (CCM89)`, and `FIRE Studio (Pei+92)` alongside Lupton `asinh` $\mu_0$ (`17–26 mag/arcsec²`) and `starMix` (`0–1`) in the **Layers** popover.
+  - **First-Class `Hands-Free` (Head & Hand Tracking) Button**: Dedicated toggle in the 3D bottom dock, `View → Hands-Free (Head & Hand)` menu, and `H` shortcut driving `OrbitControls` via on-device webcam head-parallax & hand-gesture tracking with One Euro smoothing.
+
+### Previous Highlights (v0.4.0)
 
 - **100% Dot-for-Dot 4-Portal Web Parity Inside the Native Studio Shell**: Bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside a crisp 5-tab top workspace switcher:
   - **`ISM (6)`** (`multiphase-ism`) — real 5-level $256^3$ ISM cubes, all 5 `tf.js` transfer functions + `tfeditor.js`, all `colormaps.js` colormaps, `hands.js` / `headctl.js` head & hand tracking, CLOUDY c17.03 12-line SB.

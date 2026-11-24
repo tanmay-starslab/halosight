@@ -17,7 +17,7 @@ use cgs_core::{
     raycast::{RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
-    volume::{voxelize_cube, VolumeField, VolumeRequest},
+    volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,10 @@ pub fn build_router(state: AppState) -> Router {
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route(
+            "/api/volume/multilevel",
+            get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
+        )
         .route("/api/hf-cache", get(hf_cache_query_handler))
         .route("/api/hf/{*path}", get(hf_proxy_handler))
         .route("/portals/{*path}", get(portals_asset_handler))
@@ -1293,6 +1297,251 @@ async fn volume_get_handler(
     execute_volume_request(state, req).await
 }
 
+#[derive(Debug, Deserialize)]
+pub struct MultilevelVolumeApiRequest {
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_resolution")]
+    pub resolution: usize,
+    /// Field name: `nH`, `T`, `Z`, `Pth`, `K`, `EM`, `tcool`, `Mach`, `HI`..`OVIII`, `SB_<line_id>`, or `stars_gri`.
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Output encoding: `"u8"` / `"raymarch"` (default binary `[L0|L1|L2]`) or `"json"` (metadata only).
+    #[serde(default = "default_multilevel_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MultilevelVolumeQueryRequest {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default = "default_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub cx: f64,
+    #[serde(default)]
+    pub cy: f64,
+    #[serde(default)]
+    pub cz: f64,
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default = "default_multilevel_encoding")]
+    pub encoding: String,
+}
+
+fn default_multilevel_encoding() -> String {
+    "u8".into()
+}
+
+async fn execute_multilevel_volume_request(
+    state: AppState,
+    req: MultilevelVolumeApiRequest,
+) -> Response {
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown multilevel volume field '{}'. Supported: nH, T, Z, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>, stars_gri", req.field)
+            })),
+        )
+            .into_response();
+    };
+
+    let object_id_tag = req.object_id.clone();
+    let scale_tag = req.scale.clone();
+
+    let (loaded, source) = match resolve_snapshot_for_request(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let box_size_kpc = loaded.snapshot.meta.box_size_kpc;
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (box_size_kpc * 0.5).max(1e-3));
+
+    let ml_req = MultilevelVolumeRequest {
+        center_kpc: req.center_kpc,
+        half_width_kpc,
+        resolution: req.resolution.clamp(16, 256),
+        field,
+        redshift: req.redshift,
+    };
+    let encoding = req.encoding.to_ascii_lowercase();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let mv = voxelize_multilevel(&loaded.snapshot, &loaded.index, &ml_req);
+        if let Ok(mut c) = counters.write() {
+            c.last_voxelize_ms = Some(mv.elapsed_ms);
+            c.total_voxelizations += 1;
+        }
+        mv
+    })
+    .await;
+
+    let mv = match res {
+        Ok(m) => m,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Multilevel voxelizer worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    if encoding == "json" {
+        return (StatusCode::OK, Json(mv)).into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    let (format_tag, dtype_tag) = if mv.channels == 4 {
+        ("raymarch-multilevel-rgba8", "rgba8")
+    } else {
+        ("raymarch-multilevel-u8", "u8")
+    };
+    headers.insert("x-cgs-format", HeaderValue::from_static(format_tag));
+    headers.insert("x-cgs-dtype", HeaderValue::from_static(dtype_tag));
+    headers.insert(
+        "x-cgs-quantization",
+        HeaderValue::from_static("0=empty,1..255=log10[lo,hi]"),
+    );
+    let _ = HeaderValue::from_str(&mv.channels.to_string())
+        .map(|v| headers.insert("x-cgs-channels", v));
+    let _ = HeaderValue::from_str(&mv.levels.len().to_string())
+        .map(|v| headers.insert("x-cgs-levels", v));
+    let _ = HeaderValue::from_str(&mv.resolution.to_string())
+        .map(|v| headers.insert("x-cgs-resolution", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo))
+        .map(|v| headers.insert("x-cgs-lo", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi))
+        .map(|v| headers.insert("x-cgs-hi", v));
+    let _ = HeaderValue::from_str(&mv.field_name).map(|v| headers.insert("x-cgs-field", v));
+    let _ = HeaderValue::from_str(&mv.units).map(|v| headers.insert("x-cgs-units", v));
+    let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
+        .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+    let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
+    let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
+        .map(|v| headers.insert("x-cgs-box-size-kpc", v));
+
+    let half_widths_str = mv
+        .levels
+        .iter()
+        .map(|l| format!("{:.6}", l.half_width_kpc))
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = HeaderValue::from_str(&half_widths_str)
+        .map(|v| headers.insert("x-cgs-half-widths-kpc", v));
+
+    let level_ranges_str = mv
+        .levels
+        .iter()
+        .map(|l| format!("{:.6},{:.6}", l.lo, l.hi))
+        .collect::<Vec<_>>()
+        .join(";");
+    let _ = HeaderValue::from_str(&level_ranges_str)
+        .map(|v| headers.insert("x-cgs-level-ranges", v));
+
+    let active_cells_str = mv
+        .levels
+        .iter()
+        .map(|l| l.active_cells_used.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let _ = HeaderValue::from_str(&active_cells_str)
+        .map(|v| headers.insert("x-cgs-active-cells", v));
+
+    if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(oid).map(|v| headers.insert("x-cgs-object-id", v));
+    }
+    if let Some(sc) = scale_tag.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = HeaderValue::from_str(sc).map(|v| headers.insert("x-cgs-scale", v));
+    }
+    if let Some(spec) = mv.field.emission_line_spec() {
+        let _ = HeaderValue::from_str(spec.id).map(|v| headers.insert("x-cgs-line-id", v));
+        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+            .map(|v| headers.insert("x-cgs-sb-min", v));
+        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+            .map(|v| headers.insert("x-cgs-sb-max", v));
+    }
+
+    let body = mv.to_concatenated_bytes();
+    (StatusCode::OK, headers, body).into_response()
+}
+
+async fn volume_multilevel_post_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MultilevelVolumeApiRequest>,
+) -> Response {
+    execute_multilevel_volume_request(state, req).await
+}
+
+async fn volume_multilevel_get_handler(
+    State(state): State<AppState>,
+    Query(q): Query<MultilevelVolumeQueryRequest>,
+) -> Response {
+    let has_loaded = state.loaded.read().ok().and_then(|g| g.as_ref().map(|_| ())).is_some();
+    let oid = q
+        .object_id
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            if has_loaded {
+                None
+            } else {
+                Some("cgm-488530".to_string())
+            }
+        });
+    let req = MultilevelVolumeApiRequest {
+        center_kpc: [q.cx, q.cy, q.cz],
+        half_width_kpc: q.half_width_kpc,
+        resolution: q.resolution,
+        field: q.field,
+        redshift: q.redshift,
+        encoding: q.encoding,
+        object_id: oid,
+        scale: q.scale,
+        suite: q.suite,
+        box_size: q.box_size,
+    };
+    execute_multilevel_volume_request(state, req).await
+}
+
 /// Local-disk-cached Hugging Face streaming proxy for all 4 public atlases:
 /// `GET /api/hf/{scale}/{rel_path}` (e.g. `/api/hf/cgm/catalog.json`).
 async fn hf_proxy_handler(
@@ -1844,7 +2093,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let upd: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(upd["current_version"], "0.4.0");
+        assert_eq!(upd["current_version"], "0.5.0");
         assert!(upd["latest_version"].is_string());
         assert!(upd["update_available"].is_boolean());
         assert!(upd["release_url"]
@@ -2076,5 +2325,130 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_multilevel_volume_endpoints() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-ml");
+        let app = build_router(state);
+
+        // Open synthetic CGM snapshot
+        let open_body = serde_json::json!({
+            "path_or_preset": "demo-cgm",
+            "num_cells": 25000
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(open_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 1. POST /api/volume/multilevel (gas field nH -> 3 * N^3 uint8)
+        let n = 16usize;
+        let ml_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 200.0,
+            "resolution": n,
+            "field": "nH"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/multilevel")
+                    .header("content-type", "application/json")
+                    .body(Body::from(ml_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-dtype").unwrap().to_str().unwrap(),
+            "u8"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-levels").unwrap().to_str().unwrap(),
+            "3"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-channels").unwrap().to_str().unwrap(),
+            "1"
+        );
+        let hw_hdr = resp
+            .headers()
+            .get("x-cgs-half-widths-kpc")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let hws: Vec<f64> = hw_hdr.split(',').map(|s| s.parse().unwrap()).collect();
+        assert_eq!(hws.len(), 3);
+        assert!((hws[0] - 200.0).abs() < 1e-4);
+        assert!((hws[1] - 80.0).abs() < 1e-4);
+        assert!((hws[2] - 30.0).abs() < 1e-4);
+        let lo: f32 = resp.headers().get("x-cgs-lo").unwrap().to_str().unwrap().parse().unwrap();
+        let hi: f32 = resp.headers().get("x-cgs-hi").unwrap().to_str().unwrap().parse().unwrap();
+        assert!(hi > lo);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 3 * n * n * n);
+
+        // 2. POST /api/volume/multilevel (stars_gri -> 3 * 4 * N^3 RGBA8)
+        let stars_body = serde_json::json!({
+            "center_kpc": [0.0, 0.0, 0.0],
+            "half_width_kpc": 200.0,
+            "resolution": n,
+            "field": "stars_gri"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/multilevel")
+                    .header("content-type", "application/json")
+                    .body(Body::from(stars_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("x-cgs-dtype").unwrap().to_str().unwrap(),
+            "rgba8"
+        );
+        assert_eq!(
+            resp.headers().get("x-cgs-channels").unwrap().to_str().unwrap(),
+            "4"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 3 * 4 * n * n * n);
+
+        // 3. GET /api/volume/multilevel (ion OVI + JSON metadata mode)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?field=OVI&resolution=16&encoding=json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["field_name"], "OVI");
+        assert_eq!(meta["levels"].as_array().unwrap().len(), 3);
+        assert!(meta["levels"][2]["non_empty_voxels"].as_u64().unwrap() > 0);
     }
 }

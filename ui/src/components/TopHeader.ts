@@ -18,6 +18,7 @@ export interface TopHeaderActions {
   onRecenter: () => void;
   onExportCsv: () => void;
   onSavePng: () => void;
+  onToggleHandsFree: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -85,8 +86,12 @@ export class TopHeader {
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">R</span>
               </button>
+              <button class="menu-option" data-cmd="toggle-handsfree">
+                <span>Hands-Free (Head &amp; Hand)</span>
+                <span class="menu-check" data-check="handsFree"></span>
+              </button>
               <button class="menu-option" data-cmd="toggle-orbit">
-                <span data-label="orbit-check">Hands-Free Auto-Orbit</span>
+                <span data-label="orbit-check">Auto-Orbit</span>
                 <span class="menu-kbd">O</span>
               </button>
               <div class="menu-divider"></div>
@@ -296,6 +301,12 @@ export class TopHeader {
       case 'recenter':
         this.actions.onRecenter();
         break;
+      case 'toggle-handsfree':
+        if (st.activeWorkspace !== 'local-hdf5') {
+          store.patch({ activeWorkspace: 'local-hdf5' });
+        }
+        this.actions.onToggleHandsFree();
+        break;
       case 'toggle-orbit':
         store.patch({ autoOrbit: !st.autoOrbit });
         break;
@@ -376,5 +387,7 @@ export class TopHeader {
     setCheck('dust');
     setCheck('virialShell');
     setCheck('sightline');
+    const hfNode = this.el.querySelector('[data-check="handsFree"]');
+    if (hfNode) hfNode.textContent = state.handsFree ? '✓' : 'H';
   }
 }

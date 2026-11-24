@@ -28,6 +28,7 @@ function bootstrap(): void {
     onRecenter: () => viewport.recenterCamera(),
     onExportCsv: () => spectra.exportCsv(),
     onSavePng: () => viewport.exportSnapshotPng(),
+    onToggleHandsFree: () => viewport.toggleHandsFree(),
   });
 
   const handleResize = () => {
@@ -120,6 +121,8 @@ function bootstrap(): void {
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
     } else if (e.key.toLowerCase() === 'o') {
       store.patch({ autoOrbit: !st.autoOrbit });
+    } else if (e.key.toLowerCase() === 'h') {
+      viewport.toggleHandsFree();
     } else if (e.key.toLowerCase() === 'r') {
       viewport.recenterCamera();
     }

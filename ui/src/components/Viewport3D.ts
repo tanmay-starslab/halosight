@@ -1,25 +1,31 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { fetchVolumeCube } from '../api/client';
+import { fetchMultiLevelVolume } from '../api/client';
 import {
   COLORMAP_GRADIENTS,
-  COLORMAP_INDEX,
   COLORMAP_OPTIONS,
+  DUST_LAW_MAP,
+  DUST_LAWS,
   EMISSION_LINE_MAP,
   EMISSION_LINES_12,
   FIELD_MAP,
   FIELDS,
   TRANSFER_PRESETS,
 } from '../data/catalog';
+import { lut as buildColormapLut } from '../engine/colormaps';
+import { HandsFreeController } from '../engine/handsFree';
+import { buildTF, preset as buildTFPreset, TF_H, TF_W, tfPresetNote } from '../engine/tf';
 import { store } from '../state/store';
 import type {
   CameraPresetId,
   ColormapId,
   CosmicObject,
+  DustLawId,
   EmissionBand,
   EmissionLineId,
   FieldGroup,
   FieldId,
+  MultiLevelVolume,
   RenderMode,
   StudioState,
   TransferPresetId,
@@ -38,13 +44,33 @@ void main() {
 }
 `;
 
+// Multi-Level Nested (L0/L1/L2) WebGL2 Ray-Marching Shader with:
+// - 3 nested concentric 3D textures (uVol0 ±0.5, uVol1 ±0.125, uVol2 ±0.03125)
+// - Seamless fine-into-coarse blending along ray segments (matching portals/cgm/js/raymarch.js)
+// - Real 256×1 RGBA8 colormap LUT (uLut) from colormaps.ts
+// - Real 256×64 RGBA8 2D Transfer Function texture (uTF) from tf.ts (Default ramp, THOR, Nelson+16, Iso, Clouds 2D)
+// - 3D central-difference gradient magnitude |∇v| + Blinn-Phong headlight shading (uShade)
 const FRAGMENT_SHADER = /* glsl */ `
 precision highp float;
+precision highp int;
 precision highp sampler3D;
 
-uniform sampler3D uVolume;
-uniform int uRenderMode;       // 0 = Column Density (N), 1 = Emission (SB), 2 = 3D Volume, 3 = 2D Slice
-uniform int uColormap;         // 0=inferno, 1=viridis, 2=plasma, 3=magma, 4=cividis, 5=grayscale
+uniform sampler3D uVol0;
+uniform sampler3D uVol1;
+uniform sampler3D uVol2;
+uniform vec3 uVolHave;         // (1/0, 1/0, 1/0) resident flags for L0, L1, L2
+uniform vec3 uHalf;            // (0.5, 0.125, 0.03125) half-extents in local box space
+uniform float uN;              // cube voxel resolution (e.g. 64.0)
+
+uniform sampler2D uLut;        // 256 x 1 RGBA8 colormap from colormaps.ts
+uniform sampler2D uTF;         // 256 x 64 RGBA8 2D Transfer Function from tf.ts
+uniform int uTF2D;             // 1 when 2D gradient-magnitude TF (Clouds 2D) is active
+uniform vec2 uTFWin;           // [lo, hi] TF window in physical log units
+uniform vec2 uFieldRange;      // [logMin, logMax] physical log range of normalized volume
+uniform float uShade;          // 0..1 Blinn-Phong headlight shading mix
+uniform float uGradMax;        // dex per L1 voxel gradient normalizer
+
+uniform int uRenderMode;       // 0 = Column Density (N), 1 = Emission (SB), 2 = 3D Volume (TF), 3 = 2D Slice
 uniform float uDensityGain;    // 0.2..4.0
 uniform float uFloor;          // 0.0..0.6
 uniform float uGamma;          // 0.4..2.5
@@ -61,131 +87,209 @@ in vec3 vLocalPos;
 in vec3 vRayOrigin;
 out vec4 fragColor;
 
-vec2 intersectBox(vec3 ro, vec3 rd) {
-  vec3 boxMin = vec3(-0.5);
-  vec3 boxMax = vec3(0.5);
-  vec3 invRd = 1.0 / rd;
-  vec3 t0 = (boxMin - ro) * invRd;
-  vec3 t1 = (boxMax - ro) * invRd;
-  vec3 tmin = min(t0, t1);
-  vec3 tmax = max(t0, t1);
-  float tNear = max(max(tmin.x, tmin.y), tmin.z);
-  float tFar = min(min(tmax.x, tmax.y), tmax.z);
-  return vec2(max(tNear, 0.0), tFar);
+float hl(int l) { return l == 0 ? uHalf.x : (l == 1 ? uHalf.y : uHalf.z); }
+float hv(vec3 v, int l) { return l == 0 ? v.x : (l == 1 ? v.y : v.z); }
+float linf(vec3 p) { vec3 a = abs(p); return max(a.x, max(a.y, a.z)); }
+
+vec2 slab(vec3 o, vec3 d, float h) {
+  vec3 inv = 1.0 / d;
+  vec3 a = (vec3(-h) - o) * inv;
+  vec3 b = (vec3(h) - o) * inv;
+  vec3 lo = min(a, b);
+  vec3 hi = max(a, b);
+  return vec2(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z));
 }
 
-vec3 sampleColormap(float t, int cmap) {
-  t = clamp(t, 0.0, 1.0);
-  if (cmap == 1) {
-    // Viridis
-    vec3 c0 = vec3(0.11, 0.05, 0.24);
-    vec3 c1 = vec3(0.15, 0.38, 0.56);
-    vec3 c2 = vec3(0.14, 0.68, 0.52);
-    vec3 c3 = vec3(0.95, 0.90, 0.22);
-    return t < 0.33 ? mix(c0, c1, t / 0.33) : t < 0.66 ? mix(c1, c2, (t - 0.33) / 0.33) : mix(c2, c3, (t - 0.66) / 0.34);
-  } else if (cmap == 2) {
-    // Plasma
-    vec3 c0 = vec3(0.06, 0.03, 0.36);
-    vec3 c1 = vec3(0.55, 0.12, 0.62);
-    vec3 c2 = vec3(0.92, 0.42, 0.28);
-    vec3 c3 = vec3(0.98, 0.92, 0.28);
-    return t < 0.33 ? mix(c0, c1, t / 0.33) : t < 0.66 ? mix(c1, c2, (t - 0.33) / 0.33) : mix(c2, c3, (t - 0.66) / 0.34);
-  } else if (cmap == 3) {
-    // Magma
-    vec3 c0 = vec3(0.03, 0.02, 0.10);
-    vec3 c1 = vec3(0.42, 0.10, 0.45);
-    vec3 c2 = vec3(0.88, 0.33, 0.38);
-    vec3 c3 = vec3(0.99, 0.91, 0.72);
-    return t < 0.33 ? mix(c0, c1, t / 0.33) : t < 0.66 ? mix(c1, c2, (t - 0.33) / 0.33) : mix(c2, c3, (t - 0.66) / 0.34);
-  } else if (cmap == 4) {
-    // Cividis
-    vec3 c0 = vec3(0.00, 0.13, 0.30);
-    vec3 c1 = vec3(0.26, 0.30, 0.42);
-    vec3 c2 = vec3(0.55, 0.54, 0.47);
-    vec3 c3 = vec3(0.99, 0.92, 0.27);
-    return t < 0.33 ? mix(c0, c1, t / 0.33) : t < 0.66 ? mix(c1, c2, (t - 0.33) / 0.33) : mix(c2, c3, (t - 0.66) / 0.34);
-  } else if (cmap == 5) {
-    // Grayscale
-    float g = mix(0.06, 0.96, t);
-    return vec3(g);
+float sampleLevel(vec3 p, int l) {
+  float h = hl(l);
+  vec3 uvw = p / (2.0 * h) + 0.5;
+  if (l == 0) return texture(uVol0, uvw).r;
+  if (l == 1) return texture(uVol1, uvw).r;
+  return texture(uVol2, uvw).r;
+}
+
+int pickLevel(vec3 p) {
+  float m = linf(p);
+  if (uVolHave.z > 0.5 && m < uHalf.z) return 2;
+  if (uVolHave.y > 0.5 && m < uHalf.y) return 1;
+  if (uVolHave.x > 0.5 && m < uHalf.x) return 0;
+  return -1;
+}
+
+// Seamless fine-into-coarse sample blending near inner box boundaries (eliminates L0/L1/L2 seams)
+float sampleNested(vec3 p, out int activeLevel) {
+  int l = pickLevel(p);
+  activeLevel = l;
+  if (l < 0) return 0.0;
+  float v = sampleLevel(p, l);
+  if (l > 0) {
+    float h = hl(l);
+    float edge = linf(p) / h;
+    float blend = smoothstep(0.84, 0.99, edge);
+    if (blend > 0.001) {
+      int coarse = (l == 2 && uVolHave.y > 0.5) ? 1 : 0;
+      if (hv(uVolHave, coarse) > 0.5) {
+        v = mix(v, sampleLevel(p, coarse), blend);
+      }
+    }
   }
-  // Inferno (default)
-  vec3 c0 = vec3(0.05, 0.03, 0.14);
-  vec3 c1 = vec3(0.45, 0.11, 0.44);
-  vec3 c2 = vec3(0.89, 0.35, 0.18);
-  vec3 c3 = vec3(0.99, 0.87, 0.26);
-  return t < 0.33 ? mix(c0, c1, t / 0.33) : t < 0.66 ? mix(c1, c2, (t - 0.33) / 0.33) : mix(c2, c3, (t - 0.66) / 0.34);
+  return v;
+}
+
+// 3D central-difference gradient in dex per L1 voxel (matching raymarch.js gradAt)
+vec3 gradAt(vec3 p, int l) {
+  float h = hl(l);
+  vec3 t = p / (2.0 * h) + 0.5;
+  float e = 1.0 / max(uN, 16.0);
+  float fieldSpan = max(uFieldRange.y - uFieldRange.x, 1e-4);
+  float scale = 0.5 * fieldSpan * (uHalf.y / h);
+  float gx, gy, gz;
+  if (l == 2) {
+    gx = texture(uVol2, t + vec3(e, 0.0, 0.0)).r - texture(uVol2, t - vec3(e, 0.0, 0.0)).r;
+    gy = texture(uVol2, t + vec3(0.0, e, 0.0)).r - texture(uVol2, t - vec3(0.0, e, 0.0)).r;
+    gz = texture(uVol2, t + vec3(0.0, 0.0, e)).r - texture(uVol2, t - vec3(0.0, 0.0, e)).r;
+  } else if (l == 1) {
+    gx = texture(uVol1, t + vec3(e, 0.0, 0.0)).r - texture(uVol1, t - vec3(e, 0.0, 0.0)).r;
+    gy = texture(uVol1, t + vec3(0.0, e, 0.0)).r - texture(uVol1, t - vec3(0.0, e, 0.0)).r;
+    gz = texture(uVol1, t + vec3(0.0, 0.0, e)).r - texture(uVol1, t - vec3(0.0, 0.0, e)).r;
+  } else {
+    gx = texture(uVol0, t + vec3(e, 0.0, 0.0)).r - texture(uVol0, t - vec3(e, 0.0, 0.0)).r;
+    gy = texture(uVol0, t + vec3(0.0, e, 0.0)).r - texture(uVol0, t - vec3(0.0, e, 0.0)).r;
+    gz = texture(uVol0, t + vec3(0.0, 0.0, e)).r - texture(uVol0, t - vec3(0.0, 0.0, e)).r;
+  }
+  return scale * vec3(gx, gy, gz);
+}
+
+vec3 sampleLut(float x) {
+  return texture(uLut, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).rgb;
+}
+
+vec4 sampleTF(float x, float gn) {
+  return texture(uTF, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, (clamp(gn, 0.0, 1.0) * 63.0 + 0.5) / 64.0));
+}
+
+// Two-sided Lambert + Blinn-Phong headlight shading (ported from portals/cgm/js/raymarch.js)
+vec3 shadeTF(vec3 c, vec3 g, float gn, vec3 rd) {
+  float gl = length(g);
+  if (gl <= 1e-6 || uShade <= 0.0) return c;
+  float nd = abs(dot(g / gl, rd));
+  vec3 lit = c * (0.35 + 0.65 * nd) + vec3(0.25 * pow(nd, 24.0));
+  return mix(c, lit, uShade * smoothstep(0.02, 0.12, gn));
 }
 
 void main() {
   vec3 rd = normalize(vLocalPos - vRayOrigin);
-  vec2 hit = intersectBox(vRayOrigin, rd);
-  if (hit.x >= hit.y) discard;
+  rd = mix(rd, vec3(1e-7), vec3(lessThan(abs(rd), vec3(1e-7))));
+  vec2 hit = slab(vRayOrigin, rd, uHalf.x);
+  float t0 = max(hit.x, 0.0);
+  float t1 = hit.y;
+  if (t1 <= t0) discard;
 
-  // Mode 3: 2D Slice Plane at z = uSlicePos
+  // Mode 3: 2D Slice Plane at z = uSlicePos (uses finest nested level L0/L1/L2)
   if (uRenderMode == 3) {
     if (abs(rd.z) < 1e-4) discard;
     float tSlice = (uSlicePos - vRayOrigin.z) / rd.z;
-    if (tSlice < hit.x || tSlice > hit.y) discard;
+    if (tSlice < t0 || tSlice > t1) discard;
     vec3 pos = vRayOrigin + rd * tSlice;
-    vec3 uvw = pos + 0.5;
-    float raw = texture(uVolume, uvw).r;
+    int lvl = 0;
+    float raw = sampleNested(pos, lvl);
     float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
     shaped = pow(shaped, uGamma);
-    vec3 col = sampleColormap(shaped, uColormap);
+    vec3 col = sampleLut(shaped);
     float a = smoothstep(0.01, 0.14, shaped) * clamp(0.85 * uDensityGain, 0.35, 0.98);
     if (a < 0.02) discard;
     fragColor = vec4(col, a);
     return;
   }
 
-  const int STEPS = 96;
-  float dt = (hit.y - hit.x) / float(STEPS);
-  float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-  float t = hit.x + dt * jitter;
+  // Segment breakpoints at L1 (±0.125) and L2 (±0.03125) nested boxes
+  vec2 s1 = slab(vRayOrigin, rd, uHalf.y);
+  vec2 s2 = slab(vRayOrigin, rd, uHalf.z);
+  if (s1.x >= s1.y) s1 = vec2(t1);
+  if (s2.x >= s2.y) s2 = vec2(clamp(s1.x, t0, t1));
+
+  float bp[6];
+  bp[0] = t0;
+  bp[1] = clamp(s1.x, t0, t1);
+  bp[2] = clamp(s2.x, bp[1], t1);
+  bp[3] = clamp(s2.y, bp[2], t1);
+  bp[4] = clamp(s1.y, bp[3], t1);
+  bp[5] = t1;
+
+  float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float tfSpan = max(uTFWin.y - uTFWin.x, 1e-5);
+  float gdiv = 1.0 / max(uGradMax, 1e-4);
 
   vec3 accumColor = vec3(0.0);
   float accumAlpha = 0.0;
   float columnIntegral = 0.0;
   float emissionIntegral = 0.0;
 
-  for (int i = 0; i < STEPS; i++) {
-    vec3 pos = vRayOrigin + rd * t;
-    if (uSliceEnabled > 0.5 && pos.z > uSlicePos) {
-      t += dt;
-      continue;
-    }
-    vec3 uvw = pos + 0.5;
-    float raw = texture(uVolume, uvw).r;
+  for (int seg = 0; seg < 5; seg++) {
+    float ta = bp[seg];
+    float tl = bp[seg + 1] - ta;
+    if (tl <= 1e-5) continue;
+    if (uRenderMode == 2 && accumAlpha > 0.98) break;
 
-    if (uRenderMode == 0) {
-      float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
-      columnIntegral += shaped * dt * 2.2 * uDensityGain;
-    } else if (uRenderMode == 1) {
-      if (uPhysicalEmission > 0.5) {
-        emissionIntegral += raw * (dt * uBoxWidthCm);
-      } else {
+    vec3 pm = vRayOrigin + rd * (ta + 0.5 * tl);
+    int segLvl = pickLevel(pm);
+    if (segLvl < 0) continue;
+
+    // Finer stepping inside L1 and L2 so central galaxy disk & filaments are razor-sharp
+    float stepSize = (2.0 * hl(segLvl)) / max(uN, 32.0) * (segLvl == 0 ? 1.15 : 0.85);
+    int steps = clamp(int(ceil(tl / stepSize)), 1, 96);
+    float dt = tl / float(steps);
+
+    for (int i = 0; i < 96; i++) {
+      if (i >= steps) break;
+      float tk = ta + (float(i) + jitter) * dt;
+      vec3 pos = vRayOrigin + rd * tk;
+      if (uSliceEnabled > 0.5 && pos.z > uSlicePos) continue;
+
+      int lvl = segLvl;
+      float raw = sampleNested(pos, lvl);
+
+      if (uRenderMode == 0) {
         float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
-        emissionIntegral += (shaped * shaped) * dt * 4.4 * uDensityGain;
-      }
-    } else {
-      float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
-      if (shaped > 0.002) {
-        float val = pow(shaped, uGamma);
-        float density = pow(val, 1.3) * uDensityGain;
-        float alpha = 1.0 - exp(-density * dt * 4.6);
-        vec3 col = sampleColormap(pow(val, 0.85), uColormap);
-        accumColor += (1.0 - accumAlpha) * col * alpha * 1.32;
-        accumAlpha += (1.0 - accumAlpha) * alpha;
-        if (accumAlpha > 0.97) break;
+        columnIntegral += shaped * dt * 2.35 * uDensityGain;
+      } else if (uRenderMode == 1) {
+        if (uPhysicalEmission > 0.5) {
+          emissionIntegral += raw * (dt * uBoxWidthCm);
+        } else {
+          float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
+          emissionIntegral += (shaped * shaped) * dt * 4.4 * uDensityGain;
+        }
+      } else {
+        // 3D Volume mode: exact 256x64 2D Transfer Function (uTF) + gradient shading
+        float shaped = clamp((raw - uFloor) / max(0.05, 1.0 - uFloor), 0.0, 1.0);
+        if (shaped > 0.002) {
+          float vNorm = pow(shaped, uGamma);
+          float vLog = mix(uFieldRange.x, uFieldRange.y, vNorm);
+          float x = (vLog - uTFWin.x) / tfSpan;
+          if (x >= 0.0) {
+            vec3 g = vec3(0.0);
+            float gn = 0.0;
+            if (uTF2D == 1 || uShade > 0.001) {
+              g = gradAt(pos, lvl);
+              gn = clamp(length(g) * gdiv, 0.0, 1.0);
+            }
+            vec4 tf = sampleTF(x, uTF2D == 1 ? gn : 0.0);
+            if (tf.a > 0.002) {
+              float alpha = 1.0 - exp(-tf.a * uDensityGain * dt * 5.2);
+              vec3 col = shadeTF(tf.rgb, g, gn, rd);
+              accumColor += (1.0 - accumAlpha) * col * alpha * 1.38;
+              accumAlpha += (1.0 - accumAlpha) * alpha;
+              if (accumAlpha > 0.98) break;
+            }
+          }
+        }
       }
     }
-    t += dt;
   }
 
   if (uRenderMode == 0) {
     float normN = clamp(pow(columnIntegral, 0.72 * uGamma), 0.0, 1.0);
-    vec3 col = sampleColormap(normN, uColormap);
+    vec3 col = sampleLut(normN);
     float a = smoothstep(0.03, 0.25, normN) * 0.94;
     fragColor = vec4(col, a);
   } else if (uRenderMode == 1) {
@@ -200,49 +304,98 @@ void main() {
     } else {
       normSB = clamp(pow(emissionIntegral, 0.58 * uGamma), 0.0, 1.0);
     }
-    vec3 col = sampleColormap(normSB, uColormap) * (1.0 + 0.32 * normSB);
+    vec3 col = sampleLut(normSB) * (1.0 + 0.32 * normSB);
     float a = smoothstep(0.02, 0.22, normSB) * 0.96;
     fragColor = vec4(col, a);
   } else {
     float boost = mix(1.0, 0.92, uLightTheme);
-    fragColor = vec4(accumColor * boost, clamp(accumAlpha, 0.0, 1.0));
+    // Hue-preserving soft knee so dense filaments stay colorful instead of clipping to white
+    vec3 e = accumColor * boost;
+    float m = max(e.r, max(e.g, e.b));
+    if (m > 0.75) {
+      e *= (0.75 + 0.25 * (1.0 - exp(-(m - 0.75) / 0.25))) / m;
+    }
+    fragColor = vec4(min(e, vec3(1.0)), clamp(accumAlpha, 0.0, 1.0));
   }
 
   if (fragColor.a < 0.008) discard;
 }
 `;
 
+// Real Lupton asinh Starlight Stretch + Dust Radiative Transfer Law Reddening
 const STAR_VERT_SHADER = /* glsl */ `
 attribute float aSize;
 attribute vec3 aColor;
+attribute float aFlux;
+attribute float aDustColumn;
 uniform float uPixelRatio;
-uniform float uBrightness;
 varying vec3 vColor;
-varying float vAlpha;
+varying float vFlux;
+varying float vDustColumn;
 
 void main() {
   vColor = aColor;
+  vFlux = aFlux;
+  vDustColumn = aDustColumn;
   vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
   float dist = max(0.5, -mvPos.z);
   gl_PointSize = clamp(aSize * uPixelRatio * (2.2 / dist), 1.5, 22.0);
-  vAlpha = clamp(uBrightness, 0.05, 2.5);
   gl_Position = projectionMatrix * mvPos;
 }
 `;
 
 const STAR_FRAG_SHADER = /* glsl */ `
 precision highp float;
+uniform float uStarMix;     // 0..1
+uniform float uStarMu0;     // 17..26 mag/arcsec^2
+uniform float uDustOn;      // 0 or 1
+uniform float uDustOpacity; // 0..1.5
+uniform vec3 uDustVec;      // (A_i, A_r, A_g) extinction vector of active dust law
+uniform float uDustScat;    // Henyey-Greenstein forward scattering factor
 varying vec3 vColor;
-varying float vAlpha;
+varying float vFlux;
+varying float vDustColumn;
+
+float asinhf(float x) {
+  return log(x + sqrt(x * x + 1.0));
+}
+
+vec3 luptonStretch(vec3 S, float mu0) {
+  // Higher mu0 = deeper surface brightness stretch (fainter stars & tidal streams visible)
+  float s0 = pow(10.0, 0.4 * (21.5 - mu0));
+  vec3 c = S / max(s0, 1e-5);
+  float I = (c.r + c.g + c.b) / 3.0;
+  if (!(I > 0.0)) return vec3(0.0);
+  float Q = 8.0;
+  c *= asinhf(Q * I) / (Q * I);
+  float m = max(c.r, max(c.g, c.b));
+  float knee = 0.75;
+  if (m > knee) {
+    float r = 1.0 - knee;
+    c *= (knee + r * (1.0 - exp(-(m - knee) / r))) / m;
+  }
+  return c;
+}
 
 void main() {
   vec2 d = gl_PointCoord - 0.5;
   float r2 = dot(d, d);
   if (r2 > 0.25) discard;
-  float core = exp(-r2 * 28.0);
-  float halo = exp(-r2 * 8.5) * 0.42;
-  float intensity = (core + halo) * vAlpha;
-  gl_FragColor = vec4(vColor * intensity, clamp(intensity, 0.0, 1.0));
+  float psf = exp(-r2 * 28.0) + exp(-r2 * 8.5) * 0.42;
+  vec3 flux = vColor * vFlux * psf;
+
+  // Apply active Dust Radiative Transfer Law (extinction + forward scattering)
+  if (uDustOn > 0.5 && uDustOpacity > 0.01) {
+    float tau = vDustColumn * uDustOpacity * 1.15;
+    vec3 atten = exp(-tau * uDustVec);
+    vec3 scat = vec3(uDustScat * 0.22 * (1.0 - exp(-tau))) * vec3(0.95, 0.88, 0.78);
+    flux = flux * atten + flux * scat;
+  }
+
+  vec3 col = luptonStretch(flux, uStarMu0) * uStarMix;
+  float a = clamp(max(col.r, max(col.g, col.b)), 0.0, 1.0);
+  if (a < 0.01) discard;
+  gl_FragColor = vec4(col, a);
 }
 `;
 
@@ -265,6 +418,8 @@ void main() {
 const DUST_FRAG_SHADER = /* glsl */ `
 precision highp float;
 uniform float uLightTheme;
+uniform vec3 uDustVec;
+uniform float uDustScat;
 varying float vAlpha;
 
 void main() {
@@ -272,7 +427,9 @@ void main() {
   float r2 = dot(d, d);
   if (r2 > 0.25) discard;
   float cloud = exp(-r2 * 10.0);
-  vec3 dustCol = mix(vec3(0.05, 0.035, 0.025), vec3(0.20, 0.16, 0.13), uLightTheme);
+  // Dust tint reflects reddening slope (uDustVec) and HG scattering albedo (uDustScat)
+  vec3 warmTint = vec3(0.09, 0.055, 0.032) * (1.0 + uDustScat * 0.85) * (1.15 / max(uDustVec, vec3(0.4)));
+  vec3 dustCol = mix(warmTint, vec3(0.22, 0.17, 0.13), uLightTheme);
   float a = clamp(cloud * vAlpha * 0.52, 0.0, 0.78);
   if (a < 0.01) discard;
   gl_FragColor = vec4(dustCol, a);
@@ -308,11 +465,18 @@ export class Viewport3D {
   private scene!: THREE.Scene;
   private camera!: THREE.PerspectiveCamera;
   private controls!: OrbitControls;
+  private handsFreeCtrl!: HandsFreeController;
   private resizeObserver: ResizeObserver | null = null;
 
   private volumeMesh!: THREE.Mesh;
   private volumeMat!: THREE.ShaderMaterial;
-  private volumeTex: THREE.Data3DTexture | null = null;
+  private volTex0: THREE.Data3DTexture | null = null;
+  private volTex1: THREE.Data3DTexture | null = null;
+  private volTex2: THREE.Data3DTexture | null = null;
+  private dummyVolTex!: THREE.Data3DTexture;
+  private lutTex!: THREE.DataTexture;
+  private tfTex!: THREE.DataTexture;
+
   private boxFrame!: THREE.LineSegments;
   private virialShell!: THREE.LineSegments;
   private starsPoints: THREE.Points | null = null;
@@ -331,6 +495,8 @@ export class Viewport3D {
 
   private dockFieldLabel!: HTMLElement;
   private dockOrbitBtn!: HTMLButtonElement;
+  private dockHandsFreeBtn!: HTMLButtonElement;
+  private tfPresetNoteEl!: HTMLElement;
   private scaleBarText!: HTMLElement;
   private colorbarGrad!: HTMLElement;
   private colorbarMin!: HTMLElement;
@@ -354,6 +520,7 @@ export class Viewport3D {
     this.initThree();
     this.bindInteractions();
     this.rebuildAstrophysicalLayers(store.get().activeObject);
+    this.rebuildTransferTextures(store.get());
     this.syncHud(store.get());
     this.updateSightlineGeometry(store.get());
     void this.loadVolume();
@@ -382,9 +549,11 @@ export class Viewport3D {
         if (state.transfer.colormap !== defaultCmap) {
           store.updateTransfer({ colormap: defaultCmap });
         }
+        this.rebuildTransferTextures(state);
       }
       if (changed.has('transfer')) {
         this.applyTransferUniforms(state);
+        this.rebuildTransferTextures(state);
       }
       if (changed.has('layers')) {
         this.applyLayerState(state);
@@ -392,6 +561,9 @@ export class Viewport3D {
       if (changed.has('autoOrbit')) {
         this.controls.autoRotate = state.autoOrbit && !this.isUserDragging;
         this.requestRender();
+      }
+      if (changed.has('activeWorkspace') && state.activeWorkspace !== 'local-hdf5' && this.handsFreeCtrl.isActive()) {
+        this.handsFreeCtrl.stop();
       }
       if (changed.has('activeObject')) {
         this.rebuildAstrophysicalLayers(state.activeObject);
@@ -412,6 +584,10 @@ export class Viewport3D {
         void this.loadVolume();
       }
     });
+  }
+
+  toggleHandsFree(): void {
+    void this.handsFreeCtrl.toggle();
   }
 
   private renderChrome(): void {
@@ -444,13 +620,17 @@ export class Viewport3D {
     const presetChipsHtml = (Object.keys(TRANSFER_PRESETS) as TransferPresetId[])
       .map(
         (id) =>
-          `<button class="field-chip" data-tf-preset="${id}">${TRANSFER_PRESETS[id].label}</button>`,
+          `<button class="field-chip" data-tf-preset="${id}" title="${tfPresetNote(id) ?? TRANSFER_PRESETS[id].label}">${TRANSFER_PRESETS[id].label}</button>`,
       )
       .join('');
 
     const colormapChipsHtml = COLORMAP_OPTIONS.map(
       (c) =>
         `<button class="field-chip cmap-chip" data-colormap="${c.id}"><span class="cmap-dot" style="background:${c.gradient};"></span>${c.label}</button>`,
+    ).join('');
+
+    const dustLawOptionsHtml = DUST_LAWS.map(
+      (d) => `<option value="${d.id}">${d.label}</option>`,
     ).join('');
 
     this.el.innerHTML = `
@@ -472,7 +652,7 @@ export class Viewport3D {
             <span data-slot="cb-unit">log cm⁻³</span>
             <span data-slot="cb-max">-6.2</span>
           </div>
-          <div class="colorbar-provenance mono" data-slot="cb-meta">L3 · 64³</div>
+          <div class="colorbar-provenance mono" data-slot="cb-meta">L0–L2 · 64³</div>
         </div>
       </div>
 
@@ -496,36 +676,47 @@ export class Viewport3D {
           </div>
         </div>
 
-        <!-- Popover: 3D Layers (Gas, Stars, Dust, R200c, Sightline, Box) -->
-        <div class="dock-popover" data-popover="layers">
+        <!-- Popover: 3D Layers (Gas, Lupton Stars, 5 Dust Laws, R200c, Sightline, Box) -->
+        <div class="dock-popover dock-popover-wide" data-popover="layers">
           <div class="popover-header">
-            <span>3D Layers</span>
-            <span class="mono popover-sub">Web-Parity Scene</span>
+            <span>3D Layers &amp; Radiative Transfer</span>
+            <span class="mono popover-sub">Lupton Stars · 5 Dust Laws</span>
           </div>
           <div class="layer-list">
             <label class="layer-toggle-row">
-              <span>Gas Volume</span>
+              <span>Gas Volume (Nested L0/L1/L2)</span>
               <input type="checkbox" data-layer="gas" />
             </label>
             <div class="layer-slider-group">
               <label class="layer-toggle-row">
-                <span>Stars / Stellar Light</span>
+                <span>Stars / Lupton asinh Stretch</span>
                 <input type="checkbox" data-layer="stars" />
               </label>
               <div class="dock-slider-row">
-                <span>Brightness</span>
-                <input type="range" class="studio-range" min="0.1" max="2.5" step="0.05" data-layer-slider="starsBrightness" />
-                <span class="mono" data-layer-val="starsBrightness">1.0</span>
+                <span>μ₀ (mag/″²)</span>
+                <input type="range" class="studio-range" min="17.0" max="26.0" step="0.1" data-layer-slider="starMu0" />
+                <span class="mono" data-layer-val="starMu0">21.5</span>
+              </div>
+              <div class="dock-slider-row">
+                <span>Star Mix</span>
+                <input type="range" class="studio-range" min="0.0" max="1.0" step="0.02" data-layer-slider="starMix" />
+                <span class="mono" data-layer-val="starMix">0.85</span>
               </div>
             </div>
             <div class="layer-slider-group">
               <label class="layer-toggle-row">
-                <span>Dust Lanes / Extinction</span>
+                <span>Dust Extinction &amp; Scattering</span>
                 <input type="checkbox" data-layer="dust" />
               </label>
+              <div class="layer-select-row">
+                <span>Dust Law</span>
+                <select class="layer-select" data-layer-select="dustLaw" aria-label="Dust radiative transfer law">
+                  ${dustLawOptionsHtml}
+                </select>
+              </div>
               <div class="dock-slider-row">
                 <span>Opacity</span>
-                <input type="range" class="studio-range" min="0.1" max="1.5" step="0.05" data-layer-slider="dustOpacity" />
+                <input type="range" class="studio-range" min="0.0" max="1.5" step="0.05" data-layer-slider="dustOpacity" />
                 <span class="mono" data-layer-val="dustOpacity">0.72</span>
               </div>
             </div>
@@ -544,15 +735,16 @@ export class Viewport3D {
           </div>
         </div>
 
-        <!-- Popover: Transfer Function -->
+        <!-- Popover: Exact tf.js 2D Transfer Function (256x64) + colormaps.js -->
         <div class="dock-popover dock-popover-wide" data-popover="transfer">
           <div class="popover-header">
-            <span>Transfer Function</span>
-            <span class="mono popover-sub">Ray-Marching Shader</span>
+            <span>Transfer Function (tf.js)</span>
+            <span class="mono popover-sub">256×64 2D · |∇v| + Shade</span>
           </div>
           <div class="popover-section">
-            <div class="field-group-label">Presets</div>
+            <div class="field-group-label">Web Portal Modes</div>
             <div class="field-chip-grid">${presetChipsHtml}</div>
+            <div class="tf-preset-note" data-slot="tf-preset-note" style="display:none;"></div>
           </div>
           <div class="tf-sliders">
             <div class="dock-slider-row">
@@ -566,13 +758,23 @@ export class Viewport3D {
               <span class="mono" data-tf-val="floor">0.04</span>
             </div>
             <div class="dock-slider-row">
-              <span>Gamma / Contrast</span>
+              <span>Gamma</span>
               <input type="range" class="studio-range" min="0.4" max="2.5" step="0.05" data-tf-slider="gamma" />
               <span class="mono" data-tf-val="gamma">1.00</span>
             </div>
+            <div class="dock-slider-row">
+              <span>Headlight Shade</span>
+              <input type="range" class="studio-range" min="0.0" max="1.0" step="0.05" data-tf-slider="shade" />
+              <span class="mono" data-tf-val="shade">0.00</span>
+            </div>
+            <div class="dock-slider-row">
+              <span>2D Grad |∇v|</span>
+              <input type="range" class="studio-range" min="0.1" max="1.5" step="0.05" data-tf-slider="gmax" />
+              <span class="mono" data-tf-val="gmax">0.50</span>
+            </div>
           </div>
           <div class="popover-section">
-            <div class="field-group-label">Colormap</div>
+            <div class="field-group-label">Colormaps (colormaps.js)</div>
             <div class="field-chip-grid">${colormapChipsHtml}</div>
           </div>
           <div class="layer-slider-group" style="margin-top:2px;">
@@ -608,7 +810,7 @@ export class Viewport3D {
             <span data-slot="dock-field-label">3D · OVI</span>
           </button>
           <span class="dock-sep"></span>
-          <button class="dock-btn" data-dock-toggle="layers" title="Toggle Gas, Stars, Dust, Virial R200c Shell, Sightline">
+          <button class="dock-btn" data-dock-toggle="layers" title="Gas, Lupton Stars, 5 Dust Laws, Virial R200c, Sightline">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M12 2L2 7l10 5 10-5-10-5z"/>
               <path d="M2 12l10 5 10-5"/>
@@ -616,7 +818,7 @@ export class Viewport3D {
             </svg>
             <span>Layers</span>
           </button>
-          <button class="dock-btn" data-dock-toggle="transfer" title="Transfer Function, Colormap & Z-Slice">
+          <button class="dock-btn" data-dock-toggle="transfer" title="tf.js 2D Transfer Functions (THOR, Nelson+16, Iso, Clouds 2D) & Colormaps">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M4 20L10 12l4 4 6-12"/>
             </svg>
@@ -630,7 +832,16 @@ export class Viewport3D {
             <span>View</span>
           </button>
           <span class="dock-sep"></span>
-          <button class="dock-btn" data-action="toggle-orbit" title="Hands-Free Auto-Orbit (O)">
+          <button class="dock-btn" data-action="toggle-handsfree" title="Hands-Free Head-Parallax & Hand-Gesture Tracking (H)">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 11V6a2 2 0 0 0-4 0v5"/>
+              <path d="M14 10V4a2 2 0 0 0-4 0v6"/>
+              <path d="M10 10.5V6a2 2 0 0 0-4 0v8"/>
+              <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2a8 8 0 0 1-6.5-3.4L3 14.5a2 2 0 0 1 3-2.6L8 14"/>
+            </svg>
+            <span>Hands-Free</span>
+          </button>
+          <button class="dock-btn" data-action="toggle-orbit" title="Auto-Orbit (O)">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
               <path d="M21 3v6h-6"/>
@@ -652,6 +863,8 @@ export class Viewport3D {
     this.dockEl = this.el.querySelector('[data-slot="dock-wrap"]')!;
     this.dockFieldLabel = this.el.querySelector('[data-slot="dock-field-label"]')!;
     this.dockOrbitBtn = this.el.querySelector('[data-action="toggle-orbit"]')!;
+    this.dockHandsFreeBtn = this.el.querySelector('[data-action="toggle-handsfree"]')!;
+    this.tfPresetNoteEl = this.el.querySelector('[data-slot="tf-preset-note"]')!;
     this.scaleBarText = this.el.querySelector('[data-slot="scale-bar-text"]')!;
     this.colorbarGrad = this.el.querySelector('[data-slot="colorbar-grad"]')!;
     this.colorbarMin = this.el.querySelector('[data-slot="cb-min"]')!;
@@ -676,7 +889,11 @@ export class Viewport3D {
       });
     });
 
-    this.el.querySelector('[data-action="toggle-orbit"]')?.addEventListener('click', () => {
+    this.dockHandsFreeBtn.addEventListener('click', () => {
+      this.toggleHandsFree();
+    });
+
+    this.dockOrbitBtn.addEventListener('click', () => {
       store.patch({ autoOrbit: !store.get().autoOrbit });
     });
 
@@ -716,20 +933,26 @@ export class Viewport3D {
     // Layer checkboxes
     this.el.querySelectorAll<HTMLInputElement>('[data-layer]').forEach((chk) => {
       chk.addEventListener('change', () => {
-        const key = chk.dataset.layer as keyof StudioState['layers'];
+        const key = chk.dataset.layer as 'gas' | 'stars' | 'dust' | 'virialShell' | 'sightline' | 'boundingBox';
         store.updateLayers({ [key]: chk.checked });
       });
     });
 
-    // Layer sliders
+    // Layer sliders (Lupton mu0, starMix, dustOpacity)
     this.el.querySelectorAll<HTMLInputElement>('[data-layer-slider]').forEach((rng) => {
       rng.addEventListener('input', () => {
-        const key = rng.dataset.layerSlider as 'starsBrightness' | 'dustOpacity';
+        const key = rng.dataset.layerSlider as 'starMu0' | 'starMix' | 'dustOpacity';
         store.updateLayers({ [key]: Number(rng.value) });
       });
     });
 
-    // Transfer presets
+    // Dust Law selector
+    this.el.querySelector<HTMLSelectElement>('[data-layer-select="dustLaw"]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as DustLawId;
+      store.updateLayers({ dustLaw: val });
+    });
+
+    // Transfer presets (all 5 exact tf.js presets)
     this.el.querySelectorAll<HTMLButtonElement>('[data-tf-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         store.applyTransferPreset(btn.dataset.tfPreset as TransferPresetId);
@@ -739,7 +962,7 @@ export class Viewport3D {
     // Transfer sliders
     this.el.querySelectorAll<HTMLInputElement>('[data-tf-slider]').forEach((rng) => {
       rng.addEventListener('input', () => {
-        const key = rng.dataset.tfSlider as 'densityGain' | 'floor' | 'gamma' | 'slicePos';
+        const key = rng.dataset.tfSlider as 'densityGain' | 'floor' | 'gamma' | 'shade' | 'gmax' | 'slicePos';
         store.updateTransfer({ [key]: Number(rng.value) });
       });
     });
@@ -819,7 +1042,7 @@ export class Viewport3D {
     this.controls.enablePan = true;
     this.controls.screenSpacePanning = true;
     this.controls.panSpeed = 0.85;
-    this.controls.minDistance = 0.58;
+    this.controls.minDistance = 0.42;
     this.controls.maxDistance = 6.0;
     this.controls.autoRotateSpeed = 1.15;
 
@@ -840,6 +1063,23 @@ export class Viewport3D {
       this.requestRender();
     });
 
+    // Hands-Free Head-Parallax + Hand-Gesture Tracking Controller
+    this.handsFreeCtrl = new HandsFreeController({
+      container: this.el,
+      camera: this.camera,
+      controls: this.controls,
+      onStateChange: (active) => {
+        store.patch({ handsFree: active });
+        if (active && store.get().autoOrbit) {
+          store.patch({ autoOrbit: false });
+        }
+      },
+      onRequestRender: () => {
+        this.updateScaleBar();
+        this.requestRender();
+      },
+    });
+
     // Subtle bounding wireframe cube
     const edgesGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
     const edgesMat = new THREE.LineBasicMaterial({
@@ -850,7 +1090,7 @@ export class Viewport3D {
     this.boxFrame = new THREE.LineSegments(edgesGeo, edgesMat);
     this.scene.add(this.boxFrame);
 
-    // Virial R200c Reference Shell (crisp subtle geodesic sphere at r = 0.44)
+    // Virial R200c Reference Shell
     const virialGeo = new THREE.WireframeGeometry(new THREE.IcosahedronGeometry(0.44, 2));
     const virialMat = new THREE.LineBasicMaterial({
       color: 0xd9a441,
@@ -860,7 +1100,10 @@ export class Viewport3D {
     this.virialShell = new THREE.LineSegments(virialGeo, virialMat);
     this.scene.add(this.virialShell);
 
-    // Stars shader material
+    const initLayers = store.get().layers;
+    const initDust = DUST_LAW_MAP[initLayers.dustLaw] ?? DUST_LAWS[0];
+
+    // Lupton asinh Stars shader material with Dust Law reddening
     this.starsMat = new THREE.ShaderMaterial({
       vertexShader: STAR_VERT_SHADER,
       fragmentShader: STAR_FRAG_SHADER,
@@ -869,11 +1112,16 @@ export class Viewport3D {
       blending: THREE.AdditiveBlending,
       uniforms: {
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-        uBrightness: { value: store.get().layers.starsBrightness },
+        uStarMix: { value: initLayers.starMix },
+        uStarMu0: { value: initLayers.starMu0 },
+        uDustOn: { value: initLayers.dust ? 1.0 : 0.0 },
+        uDustOpacity: { value: initLayers.dustOpacity },
+        uDustVec: { value: new THREE.Vector3(...initDust.vec) },
+        uDustScat: { value: initDust.scat },
       },
     });
 
-    // Dust shader material
+    // Dust shader material with active Dust Law extinction/scattering
     this.dustMat = new THREE.ShaderMaterial({
       vertexShader: DUST_VERT_SHADER,
       fragmentShader: DUST_FRAG_SHADER,
@@ -882,19 +1130,39 @@ export class Viewport3D {
       blending: THREE.NormalBlending,
       uniforms: {
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
-        uOpacity: { value: store.get().layers.dustOpacity },
+        uOpacity: { value: initLayers.dustOpacity },
         uLightTheme: { value: 0.0 },
+        uDustVec: { value: new THREE.Vector3(...initDust.vec) },
+        uDustScat: { value: initDust.scat },
       },
     });
 
-    // 3D Volume Cube Mesh
-    const dummyData = new Float32Array(8);
-    const dummyTex = new THREE.Data3DTexture(dummyData, 2, 2, 2);
-    dummyTex.format = THREE.RedFormat;
-    dummyTex.type = THREE.FloatType;
-    dummyTex.needsUpdate = true;
+    // Dummy 2^3 texture for unbound nested levels
+    this.dummyVolTex = new THREE.Data3DTexture(new Float32Array(8), 2, 2, 2);
+    this.dummyVolTex.format = THREE.RedFormat;
+    this.dummyVolTex.type = THREE.FloatType;
+    this.dummyVolTex.needsUpdate = true;
+
+    // 256×1 RGBA8 Colormap LUT texture (colormaps.ts)
+    this.lutTex = new THREE.DataTexture(new Uint8Array(256 * 4), 256, 1, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.lutTex.minFilter = THREE.LinearFilter;
+    this.lutTex.magFilter = THREE.LinearFilter;
+    this.lutTex.needsUpdate = true;
+
+    // 256×64 RGBA8 2D Transfer Function texture (tf.ts)
+    this.tfTex = new THREE.DataTexture(
+      new Uint8Array(TF_W * TF_H * 4),
+      TF_W,
+      TF_H,
+      THREE.RGBAFormat,
+      THREE.UnsignedByteType,
+    );
+    this.tfTex.minFilter = THREE.LinearFilter;
+    this.tfTex.magFilter = THREE.LinearFilter;
+    this.tfTex.needsUpdate = true;
 
     const tf = store.get().transfer;
+    const fieldMeta = FIELD_MAP[store.get().activeField];
     this.volumeMat = new THREE.ShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: VERTEX_SHADER,
@@ -903,9 +1171,20 @@ export class Viewport3D {
       transparent: true,
       depthWrite: false,
       uniforms: {
-        uVolume: { value: dummyTex },
+        uVol0: { value: this.dummyVolTex },
+        uVol1: { value: this.dummyVolTex },
+        uVol2: { value: this.dummyVolTex },
+        uVolHave: { value: new THREE.Vector3(0, 0, 0) },
+        uHalf: { value: new THREE.Vector3(0.5, 0.125, 0.03125) },
+        uN: { value: 64.0 },
+        uLut: { value: this.lutTex },
+        uTF: { value: this.tfTex },
+        uTF2D: { value: tf.preset === 'clouds' ? 1 : 0 },
+        uTFWin: { value: new THREE.Vector2(fieldMeta?.logMin ?? -6, fieldMeta?.logMax ?? 0) },
+        uFieldRange: { value: new THREE.Vector2(fieldMeta?.logMin ?? -6, fieldMeta?.logMax ?? 0) },
+        uShade: { value: tf.shade },
+        uGradMax: { value: tf.gmax },
         uRenderMode: { value: 2 },
-        uColormap: { value: COLORMAP_INDEX[tf.colormap] ?? 0 },
         uDensityGain: { value: tf.densityGain },
         uFloor: { value: tf.floor },
         uGamma: { value: tf.gamma },
@@ -922,7 +1201,7 @@ export class Viewport3D {
     this.volumeMesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), this.volumeMat);
     this.scene.add(this.volumeMesh);
 
-    // 3D Sightline Beam + Impact Parameter Vector (restrained warm gold / neutral)
+    // 3D Sightline Beam + Impact Parameter Vector
     this.sightlineGroup = new THREE.Group();
     const tubeGeo = new THREE.CylinderGeometry(0.0048, 0.0048, 1.38, 12);
     const tubeMat = new THREE.MeshBasicMaterial({
@@ -956,7 +1235,6 @@ export class Viewport3D {
     this.sightlineGroup.add(this.impactLine);
     this.scene.add(this.sightlineGroup);
 
-    // Dedicated ResizeObserver on canvasHost for 2x Retina M3 MacBook centering
     this.resizeObserver = new ResizeObserver(() => {
       this.resize();
     });
@@ -968,12 +1246,42 @@ export class Viewport3D {
     this.startLoop();
   }
 
+  private rebuildTransferTextures(state: StudioState): void {
+    // 1. Update 256×1 colormap LUT from exact colormaps.ts
+    const lutBytes = buildColormapLut(state.transfer.colormap, 256);
+    (this.lutTex.image.data as Uint8Array).set(lutBytes);
+    this.lutTex.needsUpdate = true;
+
+    // 2. Build exact 256×64 2D Transfer Function texture from tf.ts
+    const meta = FIELD_MAP[state.activeField];
+    const vmin = meta?.logMin ?? -6.0;
+    const vmax = meta?.logMax ?? 0.0;
+    const tfState = buildTFPreset(state.transfer.preset, {
+      field: state.activeField,
+      vmin,
+      vmax,
+      volWin: [vmin, vmax],
+    });
+    tfState.shade = state.transfer.shade;
+    tfState.gmax = state.transfer.gmax;
+
+    const tfBytes = buildTF(tfState, lutBytes, tfState.win);
+    (this.tfTex.image.data as Uint8Array).set(tfBytes);
+    this.tfTex.needsUpdate = true;
+
+    this.volumeMat.uniforms.uTF2D.value = tfState.twoD ? 1 : 0;
+    this.volumeMat.uniforms.uTFWin.value.set(tfState.win[0], tfState.win[1]);
+    this.volumeMat.uniforms.uFieldRange.value.set(vmin, vmax);
+    this.volumeMat.uniforms.uShade.value = state.transfer.shade;
+    this.volumeMat.uniforms.uGradMax.value = state.transfer.gmax;
+    this.requestRender();
+  }
+
   private rebuildAstrophysicalLayers(obj: CosmicObject): void {
     const key = `${obj.id}:${obj.scale}`;
     if (key === this.lastObjectKey) return;
     this.lastObjectKey = key;
 
-    // Dispose previous star & dust geometries
     if (this.starsPoints) {
       this.scene.remove(this.starsPoints);
       this.starsPoints.geometry.dispose();
@@ -990,37 +1298,42 @@ export class Viewport3D {
     const isIgm = obj.scale === 'IGM';
     const isIsm = obj.scale === 'ISM';
 
-    // 1. Procedural / catalog-scaled 3D Stars field
-    const starCount = isIgm ? 900 : isCluster ? 1600 : 2000;
+    // 1. Catalog-scaled 3D Stars field with physical flux & dust column attributes for Lupton asinh stretch
+    const starCount = isIgm ? 1000 : isCluster ? 1800 : 2400;
     const starPos = new Float32Array(starCount * 3);
     const starCol = new Float32Array(starCount * 3);
     const starSize = new Float32Array(starCount);
+    const starFlux = new Float32Array(starCount);
+    const starDust = new Float32Array(starCount);
 
     for (let i = 0; i < starCount; i++) {
       let x = 0;
       let y = 0;
       let z = 0;
-      let tempClass = rng(); // 0=K warm, 0.5=G solar, 1=B blue-white
+      let tempClass = rng();
+      let flux = 0.4 + Math.pow(rng(), 2.0) * 2.4;
+      let dustCol = 0.05;
 
       if (isCluster) {
-        // Elliptical BCG core + intracluster light + satellite galaxies
         const u = Math.pow(rng(), 1.8) * 0.34;
         const theta = rng() * Math.PI * 2;
         const phi = Math.acos(2 * rng() - 1);
         x = u * Math.sin(phi) * Math.cos(theta);
         y = u * Math.cos(phi) * 0.78;
         z = u * Math.sin(phi) * Math.sin(theta);
-        tempClass *= 0.45; // older K/G BCG population
+        tempClass *= 0.45;
+        flux = (1.6 / (0.2 + u * 8.0)) * (0.5 + rng());
+        dustCol = Math.exp(-u * 12.0) * 0.35;
       } else if (isIgm) {
-        // Galaxy nodes distributed along cosmic web filaments
         const t = rng() * Math.PI * 4;
         const arm = i % 3;
         const spread = 0.08 + rng() * 0.14;
         x = Math.cos(t + arm * 2.1) * 0.34 + (rng() - 0.5) * spread;
         y = Math.sin(t * 0.7 + arm) * 0.32 + (rng() - 0.5) * spread;
         z = Math.sin(t * 1.1 - arm * 1.5) * 0.34 + (rng() - 0.5) * spread;
+        flux = 0.5 + rng() * 1.5;
+        dustCol = 0.12;
       } else {
-        // CGM / ISM: Stellar bulge (28%) + logarithmic spiral disk (58%) + halo stars (14%)
         const pop = rng();
         if (pop < 0.28) {
           const r = Math.pow(rng(), 1.9) * (isIsm ? 0.18 : 0.075);
@@ -1029,7 +1342,9 @@ export class Viewport3D {
           x = r * Math.sin(phi) * Math.cos(theta);
           y = r * Math.cos(phi) * 0.65;
           z = r * Math.sin(phi) * Math.sin(theta);
-          tempClass *= 0.42; // warm K/G bulge
+          tempClass *= 0.42;
+          flux = 1.8 + rng() * 2.5;
+          dustCol = 0.45 * Math.exp(-Math.abs(y) * 28.0);
         } else if (pop < 0.86) {
           const r = 0.02 + Math.pow(rng(), 1.35) * (isIsm ? 0.42 : 0.21);
           const arm = (i % 2) * Math.PI;
@@ -1038,7 +1353,9 @@ export class Viewport3D {
           x = Math.cos(spiralAngle) * r;
           y = thickness;
           z = Math.sin(spiralAngle) * r;
-          tempClass = 0.35 + rng() * 0.65; // younger disk stars
+          tempClass = 0.35 + rng() * 0.65;
+          flux = (0.65 + rng() * 1.6) * Math.exp(-r * 3.2);
+          dustCol = (0.55 + 0.45 * rng()) * Math.exp(-Math.abs(y) * 45.0) * Math.exp(-r * 4.0);
         } else {
           const r = 0.08 + Math.pow(rng(), 1.2) * 0.36;
           const theta = rng() * Math.PI * 2;
@@ -1047,6 +1364,8 @@ export class Viewport3D {
           y = r * Math.cos(phi);
           z = r * Math.sin(phi) * Math.sin(theta);
           tempClass *= 0.55;
+          flux = 0.15 + rng() * 0.45;
+          dustCol = 0.04;
         }
       }
 
@@ -1054,7 +1373,6 @@ export class Viewport3D {
       starPos[i * 3 + 1] = y;
       starPos[i * 3 + 2] = z;
 
-      // Realistic K (warm amber), G (soft ivory), B (cool white) star colors
       if (tempClass < 0.38) {
         starCol[i * 3] = 1.0;
         starCol[i * 3 + 1] = 0.82;
@@ -1064,24 +1382,28 @@ export class Viewport3D {
         starCol[i * 3 + 1] = 0.95;
         starCol[i * 3 + 2] = 0.88;
       } else {
-        starCol[i * 3] = 0.84;
-        starCol[i * 3 + 1] = 0.91;
+        starCol[i * 3] = 0.78;
+        starCol[i * 3 + 1] = 0.89;
         starCol[i * 3 + 2] = 1.0;
       }
 
       starSize[i] = 1.8 + Math.pow(rng(), 2.2) * 5.2;
+      starFlux[i] = flux;
+      starDust[i] = dustCol;
     }
 
     const starGeo = new THREE.BufferGeometry();
     starGeo.setAttribute('position', new THREE.BufferAttribute(starPos, 3));
     starGeo.setAttribute('aColor', new THREE.BufferAttribute(starCol, 3));
     starGeo.setAttribute('aSize', new THREE.BufferAttribute(starSize, 1));
+    starGeo.setAttribute('aFlux', new THREE.BufferAttribute(starFlux, 1));
+    starGeo.setAttribute('aDustColumn', new THREE.BufferAttribute(starDust, 1));
     this.starsPoints = new THREE.Points(starGeo, this.starsMat);
     this.starsPoints.visible = store.get().layers.stars;
     this.scene.add(this.starsPoints);
 
     // 2. 3D Filamentary Dust Lanes / Cold Disk Dust Extinction
-    const dustCount = isIgm ? 180 : isCluster ? 260 : 650;
+    const dustCount = isIgm ? 180 : isCluster ? 260 : 720;
     const dustPos = new Float32Array(dustCount * 3);
     const dustSize = new Float32Array(dustCount);
     const dustDensity = new Float32Array(dustCount);
@@ -1091,7 +1413,6 @@ export class Viewport3D {
       let y = 0;
       let z = 0;
       if (isCluster || isIgm) {
-        // Cold filamentary dust knots near core / filaments
         const r = 0.03 + Math.pow(rng(), 1.5) * 0.24;
         const theta = rng() * Math.PI * 2;
         const phi = Math.acos(2 * rng() - 1);
@@ -1099,7 +1420,6 @@ export class Viewport3D {
         y = r * Math.cos(phi) * 0.6;
         z = r * Math.sin(phi) * Math.sin(theta);
       } else {
-        // Midplane dark spiral dust lanes
         const r = 0.025 + Math.pow(rng(), 1.2) * (isIsm ? 0.38 : 0.19);
         const arm = (i % 2) * Math.PI + 0.24;
         const spiralAngle = arm + r * 14.5 + (rng() - 0.5) * 0.42;
@@ -1122,7 +1442,6 @@ export class Viewport3D {
     this.dustPoints.visible = store.get().layers.dust;
     this.scene.add(this.dustPoints);
 
-    // Scale Virial R200c shell slightly by object properties
     const rScale = isIgm ? 0.46 : isIsm ? 0.42 : 0.44;
     this.virialShell.scale.setScalar(rScale / 0.44);
     this.requestRender();
@@ -1130,14 +1449,25 @@ export class Viewport3D {
 
   private applyLayerState(state: StudioState): void {
     const l = state.layers;
+    const dustSpec = DUST_LAW_MAP[l.dustLaw] ?? DUST_LAWS[0];
+
     this.volumeMesh.visible = l.gas;
     if (this.starsPoints) this.starsPoints.visible = l.stars;
     if (this.dustPoints) this.dustPoints.visible = l.dust;
     this.virialShell.visible = l.virialShell;
     this.sightlineGroup.visible = l.sightline;
     this.boxFrame.visible = l.boundingBox;
-    this.starsMat.uniforms.uBrightness.value = l.starsBrightness;
+
+    this.starsMat.uniforms.uStarMix.value = l.starMix;
+    this.starsMat.uniforms.uStarMu0.value = l.starMu0;
+    this.starsMat.uniforms.uDustOn.value = l.dust ? 1.0 : 0.0;
+    this.starsMat.uniforms.uDustOpacity.value = l.dustOpacity;
+    this.starsMat.uniforms.uDustVec.value.set(...dustSpec.vec);
+    this.starsMat.uniforms.uDustScat.value = dustSpec.scat;
+
     this.dustMat.uniforms.uOpacity.value = l.dustOpacity;
+    this.dustMat.uniforms.uDustVec.value.set(...dustSpec.vec);
+    this.dustMat.uniforms.uDustScat.value = dustSpec.scat;
     this.requestRender();
   }
 
@@ -1146,7 +1476,8 @@ export class Viewport3D {
     this.volumeMat.uniforms.uDensityGain.value = tf.densityGain;
     this.volumeMat.uniforms.uFloor.value = tf.floor;
     this.volumeMat.uniforms.uGamma.value = tf.gamma;
-    this.volumeMat.uniforms.uColormap.value = COLORMAP_INDEX[tf.colormap] ?? 0;
+    this.volumeMat.uniforms.uShade.value = tf.shade;
+    this.volumeMat.uniforms.uGradMax.value = tf.gmax;
     this.volumeMat.uniforms.uSliceEnabled.value = tf.sliceEnabled ? 1.0 : 0.0;
     this.volumeMat.uniforms.uSlicePos.value = tf.slicePos;
     this.requestRender();
@@ -1296,6 +1627,17 @@ export class Viewport3D {
     this.impactLine.computeLineDistances();
   }
 
+  private makeData3DTexture(cube: VolumeCube): THREE.Data3DTexture {
+    const tex = new THREE.Data3DTexture(cube.data, cube.dim, cube.dim, cube.dim);
+    tex.format = THREE.RedFormat;
+    tex.type = THREE.FloatType;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.unpackAlignment = 1;
+    tex.needsUpdate = true;
+    return tex;
+  }
+
   private async loadVolume(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -1303,7 +1645,7 @@ export class Viewport3D {
 
     const st = store.get();
     try {
-      const cube = await fetchVolumeCube({
+      const ml = await fetchMultiLevelVolume({
         engineMode: st.engineMode,
         object: st.activeObject,
         field: st.activeField,
@@ -1315,28 +1657,32 @@ export class Viewport3D {
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
-      this.applyVolumeCube(cube);
+      this.applyMultiLevelVolume(ml);
       store.updateTelemetry({
-        voxelizeLatencyMs: cube.latencyMs,
+        voxelizeLatencyMs: ml.totalLatencyMs,
       });
     } catch {
       // aborted
     }
   }
 
-  private applyVolumeCube(cube: VolumeCube): void {
-    this.volumeTex?.dispose();
-    const tex = new THREE.Data3DTexture(cube.data, cube.dim, cube.dim, cube.dim);
-    tex.format = THREE.RedFormat;
-    tex.type = THREE.FloatType;
-    tex.minFilter = THREE.LinearFilter;
-    tex.magFilter = THREE.LinearFilter;
-    tex.unpackAlignment = 1;
-    tex.needsUpdate = true;
-    this.volumeTex = tex;
-    this.volumeMat.uniforms.uVolume.value = tex;
+  private applyMultiLevelVolume(ml: MultiLevelVolume): void {
+    this.volTex0?.dispose();
+    this.volTex1?.dispose();
+    this.volTex2?.dispose();
+
+    this.volTex0 = this.makeData3DTexture(ml.l0);
+    this.volTex1 = ml.l1 ? this.makeData3DTexture(ml.l1) : null;
+    this.volTex2 = ml.l2 ? this.makeData3DTexture(ml.l2) : null;
+
+    this.volumeMat.uniforms.uVol0.value = this.volTex0;
+    this.volumeMat.uniforms.uVol1.value = this.volTex1 ?? this.dummyVolTex;
+    this.volumeMat.uniforms.uVol2.value = this.volTex2 ?? this.dummyVolTex;
+    this.volumeMat.uniforms.uVolHave.value.set(1, this.volTex1 ? 1 : 0, this.volTex2 ? 1 : 0);
+    this.volumeMat.uniforms.uN.value = ml.l0.dim;
 
     const st = store.get();
+    const cube = ml.l0;
     const cmPerUnit =
       cube.unit === 'Mpc'
         ? 3.08567758e24
@@ -1351,8 +1697,9 @@ export class Viewport3D {
     this.volumeMat.uniforms.uSbMin.value = cube.sbMin ?? -21.5;
     this.volumeMat.uniforms.uSbMax.value = cube.sbMax ?? -14.5;
 
+    const levelsLabel = this.volTex2 ? 'L0–L2' : this.volTex1 ? 'L0–L1' : 'L0';
     const provenance = st.renderMode === 'emission' ? 'CLOUDY c17.03 · ' : '';
-    this.colorbarMeta.textContent = `${provenance}L${cube.lodLevel} · ${cube.dim}³ · ${cube.latencyMs.toFixed(1)} ms`;
+    this.colorbarMeta.textContent = `${provenance}${levelsLabel} · ${cube.dim}³ · ${ml.totalLatencyMs.toFixed(1)} ms`;
 
     this.updateScaleBar();
     this.requestRender();
@@ -1408,16 +1755,33 @@ export class Viewport3D {
       btn.classList.toggle('active', btn.dataset.colormap === state.transfer.colormap);
     });
 
-    // Layers checkboxes & sliders
+    // TF preset note (THOR, Nelson+16, Clouds 2D, Iso)
+    const note = tfPresetNote(state.transfer.preset);
+    if (note) {
+      this.tfPresetNoteEl.textContent = note;
+      this.tfPresetNoteEl.style.display = '';
+    } else {
+      this.tfPresetNoteEl.style.display = 'none';
+    }
+
+    // Layers checkboxes, sliders & dust law select
     const l = state.layers;
     (['gas', 'stars', 'dust', 'virialShell', 'sightline', 'boundingBox'] as const).forEach((k) => {
       const chk = this.el.querySelector<HTMLInputElement>(`[data-layer="${k}"]`);
       if (chk) chk.checked = l[k];
     });
-    const sbInput = this.el.querySelector<HTMLInputElement>('[data-layer-slider="starsBrightness"]');
-    if (sbInput) sbInput.value = String(l.starsBrightness);
-    const sbVal = this.el.querySelector('[data-layer-val="starsBrightness"]');
-    if (sbVal) sbVal.textContent = l.starsBrightness.toFixed(2);
+    const muInput = this.el.querySelector<HTMLInputElement>('[data-layer-slider="starMu0"]');
+    if (muInput) muInput.value = String(l.starMu0);
+    const muVal = this.el.querySelector('[data-layer-val="starMu0"]');
+    if (muVal) muVal.textContent = l.starMu0.toFixed(1);
+
+    const smInput = this.el.querySelector<HTMLInputElement>('[data-layer-slider="starMix"]');
+    if (smInput) smInput.value = String(l.starMix);
+    const smVal = this.el.querySelector('[data-layer-val="starMix"]');
+    if (smVal) smVal.textContent = l.starMix.toFixed(2);
+
+    const dlSelect = this.el.querySelector<HTMLSelectElement>('[data-layer-select="dustLaw"]');
+    if (dlSelect) dlSelect.value = l.dustLaw;
 
     const doInput = this.el.querySelector<HTMLInputElement>('[data-layer-slider="dustOpacity"]');
     if (doInput) doInput.value = String(l.dustOpacity);
@@ -1426,7 +1790,7 @@ export class Viewport3D {
 
     // Transfer sliders
     const tf = state.transfer;
-    const setTf = (k: 'densityGain' | 'floor' | 'gamma' | 'slicePos') => {
+    const setTf = (k: 'densityGain' | 'floor' | 'gamma' | 'shade' | 'gmax' | 'slicePos') => {
       const inp = this.el.querySelector<HTMLInputElement>(`[data-tf-slider="${k}"]`);
       if (inp) inp.value = String(tf[k]);
       const val = this.el.querySelector(`[data-tf-val="${k}"]`);
@@ -1435,12 +1799,16 @@ export class Viewport3D {
     setTf('densityGain');
     setTf('floor');
     setTf('gamma');
+    setTf('shade');
+    setTf('gmax');
     setTf('slicePos');
     const sliceChk = this.el.querySelector<HTMLInputElement>('[data-tf-check="sliceEnabled"]');
     if (sliceChk) sliceChk.checked = tf.sliceEnabled;
 
-    // Orbit button state
+    // Dock action buttons
     this.dockOrbitBtn.classList.toggle('active', state.autoOrbit);
+    this.dockHandsFreeBtn.classList.toggle('active', state.handsFree);
+    this.dockHandsFreeBtn.setAttribute('aria-pressed', String(state.handsFree));
 
     this.updateScaleBar();
     this.requestRender();
@@ -1521,9 +1889,15 @@ export class Viewport3D {
 
   dispose(): void {
     cancelAnimationFrame(this.animId);
+    this.handsFreeCtrl.dispose();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    this.volumeTex?.dispose();
+    this.volTex0?.dispose();
+    this.volTex1?.dispose();
+    this.volTex2?.dispose();
+    this.dummyVolTex.dispose();
+    this.lutTex.dispose();
+    this.tfTex.dispose();
     if (this.starsPoints) this.starsPoints.geometry.dispose();
     if (this.dustPoints) this.dustPoints.geometry.dispose();
     this.renderer.dispose();

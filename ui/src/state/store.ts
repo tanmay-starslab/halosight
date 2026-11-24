@@ -43,23 +43,28 @@ export class StudioStore {
       layers: {
         gas: true,
         stars: true,
-        starsBrightness: 1.0,
+        starMix: 0.85,
+        starMu0: 21.5,
         dust: true,
+        dustLaw: 'skirt',
         dustOpacity: 0.72,
         virialShell: true,
         sightline: true,
         boundingBox: true,
       },
       transfer: {
-        preset: 'standard',
+        preset: 'ramp',
         densityGain: 1.55,
         floor: 0.04,
         gamma: 1.0,
+        shade: 0.0,
+        gmax: 0.5,
         colormap: 'inferno',
         sliceEnabled: false,
         slicePos: 0.0,
       },
       autoOrbit: false,
+      handsFree: false,
       ray: {
         impactB: 0.28,
         azimuthDeg: 38,
@@ -166,12 +171,24 @@ export class StudioStore {
 
   applyTransferPreset(preset: TransferPresetId): void {
     const cfg = TRANSFER_PRESETS[preset];
-    this.updateTransfer({
+    const nextTransfer: TransferState = {
+      ...this.state.transfer,
       preset,
       densityGain: cfg.densityGain,
       floor: cfg.floor,
       gamma: cfg.gamma,
-    });
+      shade: cfg.shade,
+      gmax: cfg.gmax,
+    };
+    if (cfg.forceField && this.state.activeField !== cfg.forceField && this.state.renderMode !== 'emission') {
+      this.patch({
+        activeField: cfg.forceField,
+        renderMode: 'volume',
+        transfer: nextTransfer,
+      });
+    } else {
+      this.patch({ transfer: nextTransfer });
+    }
   }
 
   openHelp(tab: HelpTabId = 'quickstart'): void {

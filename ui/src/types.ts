@@ -16,14 +16,24 @@ export type ColormapId =
   | 'plasma'
   | 'magma'
   | 'cividis'
+  | 'tng_dusk'
+  | 'ice'
+  | 'coolwarm'
   | 'grayscale';
 
 export type TransferPresetId =
-  | 'standard'
-  | 'filaments'
-  | 'core'
-  | 'shells'
-  | 'high-contrast';
+  | 'ramp'
+  | 'thor'
+  | 'nelson16'
+  | 'iso'
+  | 'clouds';
+
+export type DustLawId =
+  | 'skirt'
+  | 'temet'
+  | 'calzetti'
+  | 'cardelli'
+  | 'pei';
 
 export type CameraPresetId = 'iso' | 'face' | 'edge' | 'top';
 
@@ -186,9 +196,11 @@ export interface EmissionLineSpec {
 export interface LayerState {
   gas: boolean;
   stars: boolean;
-  starsBrightness: number; // 0.1..2.5
+  starMix: number;       // 0.0..1.0 Lupton starlight mix
+  starMu0: number;       // 17.0..26.0 mag/arcsec^2 Lupton asinh base
   dust: boolean;
-  dustOpacity: number;     // 0.1..1.5
+  dustLaw: DustLawId;    // SKIRT, Temet MW, Calzetti+00, CCM89, Pei+92
+  dustOpacity: number;   // 0.0..1.5
   virialShell: boolean;
   sightline: boolean;
   boundingBox: boolean;
@@ -199,6 +211,8 @@ export interface TransferState {
   densityGain: number;   // 0.2..4.0
   floor: number;         // 0.0..0.6
   gamma: number;         // 0.4..2.5
+  shade: number;         // 0.0..1.0 Blinn-Phong headlight shading
+  gmax: number;          // 0.1..2.0 2D gradient normalizer (dex/voxel)
   colormap: ColormapId;
   sliceEnabled: boolean;
   slicePos: number;      // -0.5..0.5
@@ -238,6 +252,13 @@ export interface VolumeCube {
   sbMax?: number;
 }
 
+export interface MultiLevelVolume {
+  l0: VolumeCube;
+  l1: VolumeCube | null;
+  l2: VolumeCube | null;
+  totalLatencyMs: number;
+}
+
 export interface TelemetryState {
   connected: boolean;
   cores: number;
@@ -263,6 +284,7 @@ export interface StudioState {
   layers: LayerState;
   transfer: TransferState;
   autoOrbit: boolean;
+  handsFree: boolean;
   ray: RayGeometry;
   spectraControls: SpectraControls;
   zoomCenter: [number, number, number];
