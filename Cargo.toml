@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cgs-core",
+    "crates/cgs-server",
+    "crates/cgs-cli",
+]
+exclude = [
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Tanmay Singh <starslab@cosmic-gas-studio>"]
+repository = "https://github.com/tanmay-starslab/cosmic-gas-studio"
+
+[workspace.dependencies]
+cgs-core = { path = "crates/cgs-core" }
+cgs-server = { path = "crates/cgs-server" }
+rayon = "1.10"
+kiddo = "5.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+byteorder = "1.5"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1.44", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "compression-gzip", "trace"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sysinfo = "0.33"
+clap = { version = "4.5", features = ["derive"] }
+bytes = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

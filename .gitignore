@@ -1,0 +1,28 @@
+# Rust / Cargo
+/target
+**/target
+Cargo.lock
+
+# Frontend / Node
+node_modules/
+ui/dist/
+.vite/
+
+# Local caches & simulation data
+.cgs-cache/
+*.hdf5
+*.h5
+*.npz
+*.cgs-snap
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/

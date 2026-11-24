@@ -1,0 +1,17 @@
+[package]
+name = "cosmic-gas-studio-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Cosmic Gas Studio — Tauri v2 Native Desktop Application Shell"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+cgs-core = { path = "../crates/cgs-core" }
+cgs-server = { path = "../crates/cgs-server" }
+tokio = { version = "1.44", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

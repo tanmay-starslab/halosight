@@ -1,0 +1,140 @@
+# Cosmic Gas Studio
+
+**Real-Time Multiphase Astrophysics Engine & Native Workstation**
+
+Cosmic Gas Studio is a pure-Rust astrophysical compute engine (`cgs-core`), HTTP/WebSocket workstation server (`cgs-server`), CLI (`cgs-cli`), and WebGL2 + Tauri 2.0 desktop studio (`ui/`, `src-tauri/`) for interactive 3D volumetric exploration and exact 16-ion FP64 Voigt absorption-line spectroscopy across **4 cosmic scales**: **ISM**, **CGM**, **ICM**, and **IGM**.
+
+Built with **100% first-party MIT-licensed code** (`Copyright (c) 2026 Tanmay Singh (StarsLab)`).
+
+![Cosmic Gas Studio — Obsidian Dark Workstation](docs/readme/studio-dark.png)
+
+---
+
+## Key Capabilities
+
+- **Multi-Core KD-Tree Ray Casting & Exact FP64 Voigt Synthesis**: Cast arbitrary 3D sightlines through millions of Voronoi/SPH gas cells (`kiddo` + `rayon`) and synthesize all **16 UV / EUV / X-ray ions** (HI 1216 through FeXVII 15.01) using a 40-term Weideman (1994) rational Faddeeva expansion ($< 10^{-12}$ accuracy), Gaussian LSF convolution, deterministic photon noise, and multi-component Voigt fitting.
+- **On-Demand $N^3$ TEMET Thermodynamic & Emission Voxelizer**: Dynamically splat native simulation cells into $128^3$ or $256^3$ binary `f32` / `u8` cubes for base fields (`nH`, `T`, `Z`, `vx`, `vy`, `vz`), TEMET derived thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 3D emission surface-brightness kernels (`SB_xray`, `SB_<Ion>`).
+- **Native Simulation Support + Springel & Hernquist (2003) eEOS**: Directly loads `.cgs-snap`, `.npz`, and native `.hdf5` / `.h5` snapshots (AREPO / IllustrisTNG / TNG-Cluster, Gadget-4, GIZMO-MFM / FIRE-2, SIMBA, EAGLE, Athena++, RAMSES) via a zero-copy `CGS1` streaming bridge (`scripts/hdf5_mmap_bridge.py`) without compile-time `libhdf5-dev` dependencies, automatically reconstructing cold-phase eEOS cells ($n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ or $x_{\mathrm{HI}} \ge 10^{-2} \Rightarrow T_{\mathrm{cold}} = 10^3\,\mathrm{K}$).
+- **Unified 4-Scale Atlas Registry**: Indexes all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM**) with a local-disk-cached Hugging Face streaming proxy (`/api/hf/{scale}/{path}`) protected against path traversal.
+- **Workstation-Grade Studio UI**: Zero-framework TypeScript + Three.js WebGL2 3D raymarcher + 16-panel high-DPI Canvas spectra grid with Obsidian Dark / Daylight Light themes, `⌘K` Command Palette, keyboard shortcuts (`Space` cast ray, `1`/`2`/`3` layouts, `T` theme, `[` rail), and `prefers-reduced-motion` on-demand rendering.
+
+| Daylight Light Theme | `⌘K` Command Palette |
+| :---: | :---: |
+| ![Cosmic Gas Studio — Daylight Light](docs/readme/studio-light.png) | ![Cosmic Gas Studio — Command Palette](docs/readme/studio-command-palette.png) |
+
+---
+
+## Architecture
+
+```text
+cosmic-gas-studio/
+├── crates/
+│   ├── cgs-core/        # Pure-Rust physics engine: KD-tree raycaster, 16-ion CIE+PIE,
+│   │                    # FP64 Faddeeva/Voigt synthesizer, N^3 TEMET/SB voxelizer,
+│   │                    # CGS1/NPZ/HDF5 snapshot loader + eEOS, 4-scale Atlas registry
+│   ├── cgs-server/      # Axum 0.8 + Tokio HTTP/WebSocket workstation server + static UI
+│   └── cgs-cli/         # Native CLI (`cgs`) for headless ray-casting, voxelizing & serving
+├── scripts/
+│   └── hdf5_mmap_bridge.py  # Zero-copy CGS1 binary HDF5 bridge (AREPO/GIZMO/SIMBA/EAGLE)
+├── ui/                  # Vite 6 + TypeScript + Three.js WebGL2 3D Volume & Spectra Studio
+└── src-tauri/           # Tauri 2.0 native desktop shell (embeds cgs-server + ui/dist)
+```
+
+---
+
+## Real-World Benchmarks
+
+Measured on a release build (`cargo build --release --workspace`, LTO `thin`, 8 CPU cores) against live `cgs-server` HTTP endpoints, testing both the built-in 100k-cell `demo-cgm` halo and a real **2,028,706-cell TNG50-1 Voronoi HDF5 cutout** (`cutout_slim_R400_sub488530.hdf5`, 203 MB, `ArepoTng`, 426,550 eEOS cold-phase cells reconstructed).
+
+### Snapshot Ingest & 16-Ion FP64 Voigt Ray Casting (`512` ray samples, `501` velocity pixels)
+
+| Snapshot | Cells | KD-Tree Build | Ray Cast (Median) | 16-Ion FP64 Voigt (Median) | Total Ray+Spectra |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Built-in `demo-cgm` | 100,000 | **32.50 ms** | **0.71 ms** | **43.19 ms** | **43.91 ms** |
+| Real TNG50 HDF5 Cutout | 2,028,706 | **637.21 ms** | **1.01 ms** | **58.06 ms** | **59.07 ms** |
+
+### On-Demand $N^3$ Voxelization (`POST /api/volume/voxelize`, raw `f32` stream)
+
+| Field | Units | `demo-cgm` $128^3$ (8.4 MB) | `demo-cgm` $256^3$ (67.1 MB) | TNG50 2.03M $128^3$ (1.15M active) | TNG50 2.03M $256^3$ (1.14M active) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| `Pth` | $\log_{10}(\mathrm{K\,cm^{-3}})$ | **110.7 ms** | **421.5 ms** | **603.7 ms** | **938.3 ms** |
+| `K` | $\log_{10}(\mathrm{keV\,cm^{2}})$ | **102.8 ms** | **337.7 ms** | **573.4 ms** | **828.2 ms** |
+| `EM` | $\log_{10}(\mathrm{cm^{-6}\,K^{1/2}})$ | **104.8 ms** | **364.2 ms** | **571.3 ms** | **705.7 ms** |
+| `tcool` | $\log_{10}(\mathrm{Gyr})$ | **113.9 ms** | **447.7 ms** | **533.2 ms** | **793.6 ms** |
+| `Mach` | dimensionless | **105.0 ms** | **427.8 ms** | **476.9 ms** | **691.9 ms** |
+| `SB_xray` | $\log_{10}(\mathrm{erg\,cm^{-3}\,s^{-1}})$ | **126.9 ms** | **382.2 ms** | **604.0 ms** | **790.5 ms** |
+| `SB_OVI` | $\log_{10}(\mathrm{phot\,cm^{-3}\,s^{-1}})$ | **120.8 ms** | **631.6 ms** | **679.2 ms** | **866.8 ms** |
+
+---
+
+## Quick Start
+
+### Prerequisites
+- **Rust** 1.85+ (`cargo`, `rustc`, `clippy`)
+- **Node.js** 20+ (`npm`)
+- **Python 3** with `numpy` and `h5py` *(optional — required only for reading native `.hdf5`/`.h5` files via the zero-copy bridge)*
+
+### 1. Build the Studio Frontend
+
+```bash
+cd ui
+npm ci
+npm run build
+cd ..
+```
+
+### 2. Build & Test the Rust Workspace
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo build --release --workspace
+```
+
+### 3. Launch the Workstation Server
+
+```bash
+# Serve the Studio UI with the built-in 100k-cell CGM benchmark halo preloaded
+CGS_BIND=127.0.0.1:8790 \
+CGS_UI_DIR=ui/dist \
+CGS_SNAPSHOT=demo-cgm \
+./target/release/cgs-server
+```
+
+Open `http://127.0.0.1:8790/` in your browser. To preload a local HDF5 snapshot instead:
+
+```bash
+CGS_SNAPSHOT=/path/to/cutout_sub488530.hdf5 ./target/release/cgs-server
+```
+
+### 4. Build the Native Desktop App (Tauri 2.0)
+
+```bash
+# Ensure ui/dist is built first, then build the Tauri desktop bundle
+cd src-tauri
+cargo tauri build
+```
+
+---
+
+## HTTP & WebSocket API
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/health` | `GET` | Engine health & version (`cgs-core-rust`) |
+| `/api/telemetry` | `GET` | Live CPU cores, RAM, active snapshot metadata, KD-tree / ray / voxel latency |
+| `/ws/telemetry` | `WS` | 1 Hz streaming telemetry updates |
+| `/api/catalogs` | `GET` | 4-scale Atlas registry (`ISM`, `CGM`, `ICM`, `IGM`) + synthetic presets |
+| `/api/ions` | `GET` | Atomic constants for all 16 UV / EUV / X-ray ions |
+| `/api/snapshot/open` | `POST` | Load a preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local `.hdf5`/`.npz`/`.cgs-snap` |
+| `/api/ray/cast` | `POST` | KD-tree 3D sightline ray-cast + 16-ion FP64 Voigt absorption synthesis |
+| `/api/volume/voxelize` | `POST` | On-demand $N^3$ binary `f32`/`u8` cube for base, TEMET, or emission SB fields |
+| `/api/hf/{scale}/{path}` | `GET` | Disk-cached Hugging Face streaming proxy for ISM/CGM/ICM/IGM atlases |
+
+---
+
+## License & Ownership
+
+**100% first-party MIT-licensed software.**
+
+Copyright (c) 2026 **Tanmay Singh (StarsLab)**. See [LICENSE](LICENSE) for full terms.

@@ -1,0 +1,16 @@
+[package]
+name = "cgs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Pure-Rust, zero-GC, rayon-parallelized astrophysical ray-casting, Voigt synthesis, and TEMET voxelization engine"
+
+[dependencies]
+rayon.workspace = true
+kiddo.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+byteorder.workspace = true
+zip.workspace = true

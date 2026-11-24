@@ -1,0 +1,507 @@
+import { castSightlineRay } from '../api/client';
+import { store } from '../state/store';
+import type { IonSpectrum, SpectralBand, StudioState } from '../types';
+
+function logSliderToR(val: number): number {
+  // val in [0..1000] -> R in [300..150000]
+  const minLog = Math.log10(300);
+  const maxLog = Math.log10(150000);
+  const r = Math.pow(10, minLog + (val / 1000) * (maxLog - minLog));
+  if (r < 1000) return Math.round(r / 50) * 50;
+  if (r < 10000) return Math.round(r / 250) * 250;
+  return Math.round(r / 1000) * 1000;
+}
+
+function rToLogSlider(r: number): number {
+  const minLog = Math.log10(300);
+  const maxLog = Math.log10(150000);
+  const clamped = Math.max(300, Math.min(150000, r));
+  return Math.round(((Math.log10(clamped) - minLog) / (maxLog - minLog)) * 1000);
+}
+
+export class SpectraPane {
+  readonly el: HTMLElement;
+  private canvas!: HTMLCanvasElement;
+  private ctx!: CanvasRenderingContext2D;
+  private canvasWrap!: HTMLElement;
+  private hoverReadout!: HTMLElement;
+
+  private spectra: IonSpectrum[] = [];
+  private abortCtrl: AbortController | null = null;
+  private hoverVel: number | null = null;
+  private hoverIonIdx: number | null = null;
+  private pendingFrame = 0;
+
+  // Slider refs
+  private rUvInput!: HTMLInputElement;
+  private rEuvInput!: HTMLInputElement;
+  private rXrayInput!: HTMLInputElement;
+  private snrInput!: HTMLInputElement;
+  private velInput!: HTMLInputElement;
+  private impactInput!: HTMLInputElement;
+  private azInput!: HTMLInputElement;
+  private incInput!: HTMLInputElement;
+
+  constructor() {
+    this.el = document.createElement('div');
+    this.el.className = 'spectra-root';
+    this.render();
+    this.syncControls(store.get());
+    void this.castRay();
+
+    store.subscribe((state, changed) => {
+      this.syncControls(state);
+      if (
+        changed.has('activeObject') ||
+        changed.has('engineMode') ||
+        changed.has('ray') ||
+        changed.has('spectraControls')
+      ) {
+        if (
+          changed.has('spectraControls') &&
+          !changed.has('ray') &&
+          !changed.has('activeObject') &&
+          !changed.has('engineMode')
+        ) {
+          // Always re-cast so R / S/N / velWindow update from Rust or synthesizer
+          this.scheduleCast();
+        } else {
+          this.scheduleCast();
+        }
+      }
+      if (changed.has('theme')) {
+        this.draw();
+      }
+    });
+  }
+
+  private render(): void {
+    this.el.innerHTML = `
+      <div class="spectra-toolbar">
+        <div class="spectra-toolbar-row">
+          <div class="spectra-title-group">
+            <span class="spectra-title">16-Ion Voigt Absorption Spectra</span>
+            <div class="segmented" role="group" aria-label="Spectral band filter">
+              <button class="segmented-btn" data-band="ALL">All 16</button>
+              <button class="segmented-btn" data-band="UV">UV</button>
+              <button class="segmented-btn" data-band="EUV">EUV</button>
+              <button class="segmented-btn" data-band="X-ray">X-ray</button>
+            </div>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
+            <button class="toggle-chip" data-toggle="intrinsic">
+              <span class="swatch" style="background:#38bdf8;"></span>Intrinsic
+            </button>
+            <button class="toggle-chip" data-toggle="noise">
+              <span class="swatch" style="background:#94a3b8;"></span>Noise
+            </button>
+            <button class="toggle-chip" data-toggle="voigt">
+              <span class="swatch" style="background:#f59e0b;"></span>Voigt Fit
+            </button>
+            <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
+          </div>
+        </div>
+
+        <div class="spectra-sliders-grid">
+          <label class="slider-control">
+            <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
+            <input type="range" class="studio-range" min="0" max="1000" data-slider="rUV" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>R (EUV)</span><span class="slider-val mono" data-val="rEUV">6,000</span></span>
+            <input type="range" class="studio-range" min="0" max="1000" data-slider="rEUV" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>R (X-ray)</span><span class="slider-val mono" data-val="rXray">2,500</span></span>
+            <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
+            <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
+            <input type="range" class="studio-range" min="200" max="1500" step="50" data-slider="velWindow" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>Impact b</span><span class="slider-val mono" data-val="impactB">44.8 kpc</span></span>
+            <input type="range" class="studio-range" min="0" max="92" step="1" data-slider="impactB" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
+            <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
+          </label>
+          <label class="slider-control">
+            <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
+            <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
+          </label>
+        </div>
+      </div>
+
+      <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
+        <canvas class="spectra-canvas" data-slot="canvas"></canvas>
+        <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
+      </div>
+    `;
+
+    this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
+    this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
+    this.ctx = this.canvas.getContext('2d')!;
+    this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
+
+    this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
+    this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
+    this.rXrayInput = this.el.querySelector('[data-slider="rXray"]')!;
+    this.snrInput = this.el.querySelector('[data-slider="snr"]')!;
+    this.velInput = this.el.querySelector('[data-slider="velWindow"]')!;
+    this.impactInput = this.el.querySelector('[data-slider="impactB"]')!;
+    this.azInput = this.el.querySelector('[data-slider="azimuth"]')!;
+    this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
+
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    this.rUvInput.addEventListener('input', () => {
+      store.updateSpectraControls({ rUV: logSliderToR(Number(this.rUvInput.value)) });
+    });
+    this.rEuvInput.addEventListener('input', () => {
+      store.updateSpectraControls({ rEUV: logSliderToR(Number(this.rEuvInput.value)) });
+    });
+    this.rXrayInput.addEventListener('input', () => {
+      store.updateSpectraControls({ rXray: logSliderToR(Number(this.rXrayInput.value)) });
+    });
+    this.snrInput.addEventListener('input', () => {
+      store.updateSpectraControls({ snr: Number(this.snrInput.value) });
+    });
+    this.velInput.addEventListener('input', () => {
+      store.updateSpectraControls({ velWindow: Number(this.velInput.value) });
+    });
+    this.impactInput.addEventListener('input', () => {
+      store.updateRay({ impactB: Number(this.impactInput.value) / 100 });
+    });
+    this.azInput.addEventListener('input', () => {
+      store.updateRay({ azimuthDeg: Number(this.azInput.value) });
+    });
+    this.incInput.addEventListener('input', () => {
+      store.updateRay({ inclinationDeg: Number(this.incInput.value) });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        store.updateSpectraControls({ bandFilter: btn.dataset.band as 'ALL' | SpectralBand });
+      });
+    });
+
+    this.el.querySelector('[data-toggle="intrinsic"]')?.addEventListener('click', () => {
+      store.updateSpectraControls({ showIntrinsic: !store.get().spectraControls.showIntrinsic });
+    });
+    this.el.querySelector('[data-toggle="noise"]')?.addEventListener('click', () => {
+      store.updateSpectraControls({ showNoise: !store.get().spectraControls.showNoise });
+    });
+    this.el.querySelector('[data-toggle="voigt"]')?.addEventListener('click', () => {
+      store.updateSpectraControls({ showVoigtFit: !store.get().spectraControls.showVoigtFit });
+    });
+    this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
+      void this.castRay();
+    });
+
+    // Crosshair hover interaction
+    this.canvas.addEventListener('pointermove', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const visible = this.getVisibleSpectra();
+      if (visible.length === 0) return;
+
+      const cols = visible.length <= 4 ? 1 : visible.length <= 8 ? 2 : 4;
+      const rows = Math.ceil(visible.length / cols);
+      const pad = { top: 10, right: 10, bottom: 24, left: 32 };
+      const cellW = (rect.width - pad.left - pad.right) / cols;
+      const cellH = (rect.height - pad.top - pad.bottom) / rows;
+
+      const c = Math.floor((x - pad.left) / cellW);
+      const r = Math.floor((y - pad.top) / cellH);
+      const idx = r * cols + c;
+
+      if (c >= 0 && c < cols && r >= 0 && r < rows && idx < visible.length) {
+        const localX = (x - pad.left - c * cellW - 8) / Math.max(1, cellW - 16);
+        const vWin = store.get().spectraControls.velWindow;
+        this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
+        this.hoverIonIdx = idx;
+
+        const spec = visible[idx];
+        const pix = Math.max(
+          0,
+          Math.min(spec.velocity.length - 1, Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1))),
+        );
+        const flux = spec.voigtFit[pix] ?? 1;
+        this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        this.hoverReadout.classList.add('visible');
+        this.draw();
+      }
+    });
+
+    this.canvas.addEventListener('pointerleave', () => {
+      this.hoverVel = null;
+      this.hoverIonIdx = null;
+      this.hoverReadout.classList.remove('visible');
+      this.draw();
+    });
+  }
+
+  private syncControls(state: StudioState): void {
+    const c = state.spectraControls;
+    const r = state.ray;
+    const physB = r.impactB * (state.activeObject.boxSize * 0.5);
+
+    this.rUvInput.value = String(rToLogSlider(c.rUV));
+    this.rEuvInput.value = String(rToLogSlider(c.rEUV));
+    this.rXrayInput.value = String(rToLogSlider(c.rXray));
+    this.snrInput.value = String(c.snr);
+    this.velInput.value = String(c.velWindow);
+    this.impactInput.value = String(Math.round(r.impactB * 100));
+    this.azInput.value = String(Math.round(r.azimuthDeg));
+    this.incInput.value = String(Math.round(r.inclinationDeg));
+
+    const setVal = (key: string, txt: string) => {
+      const node = this.el.querySelector(`[data-val="${key}"]`);
+      if (node) node.textContent = txt;
+    };
+
+    setVal('rUV', c.rUV.toLocaleString());
+    setVal('rEUV', c.rEUV.toLocaleString());
+    setVal('rXray', c.rXray.toLocaleString());
+    setVal('snr', String(c.snr));
+    setVal('velWindow', `±${c.velWindow} km/s`);
+    setVal('impactB', `${physB >= 10 ? physB.toFixed(1) : physB.toFixed(2)} ${state.activeObject.unit}`);
+    setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
+    setVal('inclination', `${Math.round(r.inclinationDeg)}°`);
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
+    });
+
+    this.el.querySelector('[data-toggle="intrinsic"]')?.classList.toggle('active', c.showIntrinsic);
+    this.el.querySelector('[data-toggle="noise"]')?.classList.toggle('active', c.showNoise);
+    this.el.querySelector('[data-toggle="voigt"]')?.classList.toggle('active', c.showVoigtFit);
+  }
+
+  private scheduleCast(): void {
+    if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
+    this.pendingFrame = requestAnimationFrame(() => {
+      this.pendingFrame = 0;
+      void this.castRay();
+    });
+  }
+
+  async castRay(): Promise<void> {
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+
+    const st = store.get();
+    try {
+      const res = await castSightlineRay({
+        engineMode: st.engineMode,
+        object: st.activeObject,
+        ray: st.ray,
+        controls: st.spectraControls,
+        signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted) return;
+      this.spectra = res.spectra;
+      store.updateTelemetry({ rayLatencyMs: res.latencyMs });
+      this.draw();
+    } catch {
+      // aborted
+    }
+  }
+
+  private getVisibleSpectra(): IonSpectrum[] {
+    const filter = store.get().spectraControls.bandFilter;
+    if (filter === 'ALL') return this.spectra;
+    return this.spectra.filter((s) => s.band === filter);
+  }
+
+  resize(): void {
+    const w = this.canvasWrap.clientWidth;
+    const h = this.canvasWrap.clientHeight;
+    if (w <= 0 || h <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.draw();
+  }
+
+  draw(): void {
+    const w = this.canvasWrap.clientWidth;
+    const h = this.canvasWrap.clientHeight;
+    if (w <= 0 || h <= 0) return;
+
+    const ctx = this.ctx;
+    const st = store.get();
+    const isLight = st.theme === 'light';
+    const c = st.spectraControls;
+
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = isLight ? '#f0f3f8' : '#07090e';
+    ctx.fillRect(0, 0, w, h);
+
+    const visible = this.getVisibleSpectra();
+    if (visible.length === 0) return;
+
+    const cols = visible.length <= 4 ? 1 : visible.length <= 8 ? 2 : w < 520 ? 2 : 4;
+    const rows = Math.ceil(visible.length / cols);
+
+    const pad = { top: 10, right: 10, bottom: 24, left: 32 };
+    const cellW = (w - pad.left - pad.right) / cols;
+    const cellH = (h - pad.top - pad.bottom) / rows;
+    const vWin = c.velWindow;
+
+    const bgPanel = isLight ? '#ffffff' : '#0d1017';
+    const borderCol = isLight ? 'rgba(15,23,42,0.09)' : 'rgba(255,255,255,0.07)';
+    const gridCol = isLight ? 'rgba(15,23,42,0.06)' : 'rgba(255,255,255,0.055)';
+    const textPrimary = isLight ? '#0f172a' : '#e6edf7';
+    const textMuted = isLight ? '#64748b' : '#6b7280';
+
+    const bandColor = (band: SpectralBand): string =>
+      band === 'UV' ? '#38bdf8' : band === 'EUV' ? '#a78bfa' : '#f59e0b';
+
+    for (let idx = 0; idx < visible.length; idx++) {
+      const spec = visible[idx];
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+
+      const x0 = pad.left + col * cellW + 4;
+      const y0 = pad.top + row * cellH + 4;
+      const pw = cellW - 8;
+      const ph = cellH - 8;
+      if (pw < 20 || ph < 20) continue;
+
+      // Panel card background
+      ctx.fillStyle = bgPanel;
+      ctx.strokeStyle = this.hoverIonIdx === idx ? 'rgba(99,102,241,0.55)' : borderCol;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(x0, y0, pw, ph, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      const plotX = x0 + 6;
+      const plotY = y0 + 18;
+      const plotW = pw - 12;
+      const plotH = ph - 24;
+      if (plotW <= 4 || plotH <= 4) continue;
+
+      const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
+      const mapY = (f: number) => plotY + (1 - Math.max(-0.08, Math.min(1.18, f)) / 1.18) * plotH;
+
+      // Continuum (F=1.0) & Zero-velocity (v=0) reference lines
+      ctx.strokeStyle = gridCol;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const y1 = mapY(1.0);
+      const y0Line = mapY(0.0);
+      const xZero = mapX(0);
+      ctx.moveTo(plotX, y1);
+      ctx.lineTo(plotX + plotW, y1);
+      ctx.moveTo(plotX, y0Line);
+      ctx.lineTo(plotX + plotW, y0Line);
+      ctx.moveTo(xZero, plotY);
+      ctx.lineTo(xZero, plotY + plotH);
+      ctx.stroke();
+
+      // 1) Noisy spectrum (stepped histogram)
+      if (c.showNoise && spec.noisy.length > 1) {
+        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.noisy[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // 2) Intrinsic unconvolved profile
+      if (c.showIntrinsic && spec.intrinsic.length > 1) {
+        ctx.strokeStyle = isLight ? 'rgba(2, 132, 199, 0.72)' : 'rgba(56, 189, 248, 0.62)';
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.intrinsic[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // 3) Voigt Fit (LSF-convolved)
+      if (c.showVoigtFit && spec.voigtFit.length > 1) {
+        ctx.strokeStyle = isLight ? '#d97706' : '#f59e0b';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.voigtFit[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // Synchronized velocity crosshair across all panels
+      if (this.hoverVel !== null) {
+        const hx = mapX(this.hoverVel);
+        ctx.strokeStyle = 'rgba(99, 102, 241, 0.55)';
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(hx, plotY);
+        ctx.lineTo(hx, plotY + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Ion label + band dot + log N readout
+      ctx.fillStyle = bandColor(spec.band);
+      ctx.beginPath();
+      ctx.arc(x0 + 10, y0 + 11, 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.fillStyle = textPrimary;
+      ctx.textAlign = 'left';
+      ctx.fillText(spec.label, x0 + 16, y0 + 14);
+
+      ctx.font = '500 9.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = textMuted;
+      ctx.textAlign = 'right';
+      ctx.fillText(`logN ${spec.logNTotal.toFixed(1)}`, x0 + pw - 6, y0 + 14);
+
+      // Leftmost column flux ticks
+      if (col === 0) {
+        ctx.font = '500 9px "JetBrains Mono", monospace';
+        ctx.fillStyle = textMuted;
+        ctx.textAlign = 'right';
+        ctx.fillText('1.0', x0 - 4, y1 + 3);
+        ctx.fillText('0.0', x0 - 4, y0Line + 3);
+      }
+
+      // Bottom row velocity ticks
+      if (row === rows - 1) {
+        ctx.font = '500 9px "JetBrains Mono", monospace';
+        ctx.fillStyle = textMuted;
+        ctx.textAlign = 'center';
+        ctx.fillText(`-${vWin}`, plotX + 12, y0 + ph + 13);
+        ctx.fillText('0 km/s', xZero, y0 + ph + 13);
+        ctx.fillText(`+${vWin}`, plotX + plotW - 12, y0 + ph + 13);
+      }
+    }
+  }
+}
