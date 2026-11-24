@@ -91,13 +91,13 @@ export class SpectraPane {
 
           <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
             <button class="toggle-chip" data-toggle="intrinsic">
-              <span class="swatch" style="background:#38bdf8;"></span>Intrinsic
+              <span class="swatch" style="background:#a1a1aa;"></span>Intrinsic
             </button>
             <button class="toggle-chip" data-toggle="noise">
-              <span class="swatch" style="background:#94a3b8;"></span>Noise
+              <span class="swatch" style="background:#71717a;"></span>Noise
             </button>
             <button class="toggle-chip" data-toggle="voigt">
-              <span class="swatch" style="background:#f59e0b;"></span>Voigt Fit
+              <span class="swatch" style="background:#d9a441;"></span>Voigt Fit
             </button>
             <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
           </div>
@@ -319,6 +319,27 @@ export class SpectraPane {
     }
   }
 
+  exportCsv(): void {
+    const visible = this.getVisibleSpectra();
+    if (visible.length === 0) return;
+    const rows: string[] = ['ion_id,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA'];
+    for (const s of visible) {
+      for (let i = 0; i < s.velocity.length; i++) {
+        rows.push(
+          `${s.ionId},${s.band},${s.wavelengthA.toFixed(3)},${s.velocity[i].toFixed(2)},${(s.intrinsic[i] ?? 1).toFixed(5)},${(s.noisy[i] ?? 1).toFixed(5)},${(s.voigtFit[i] ?? 1).toFixed(5)},${s.logNTotal.toFixed(3)},${s.ewMilliA.toFixed(2)}`,
+        );
+      }
+    }
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const safeId = store.get().activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+    a.href = url;
+    a.download = `cosmic-gas-studio_spectra_${safeId}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
   private getVisibleSpectra(): IonSpectrum[] {
     const filter = store.get().spectraControls.bandFilter;
     if (filter === 'ALL') return this.spectra;
@@ -347,7 +368,7 @@ export class SpectraPane {
     const c = st.spectraControls;
 
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? '#f0f3f8' : '#07090e';
+    ctx.fillStyle = isLight ? '#efefec' : '#080809';
     ctx.fillRect(0, 0, w, h);
 
     const visible = this.getVisibleSpectra();
@@ -361,14 +382,14 @@ export class SpectraPane {
     const cellH = (h - pad.top - pad.bottom) / rows;
     const vWin = c.velWindow;
 
-    const bgPanel = isLight ? '#ffffff' : '#0d1017';
-    const borderCol = isLight ? 'rgba(15,23,42,0.09)' : 'rgba(255,255,255,0.07)';
-    const gridCol = isLight ? 'rgba(15,23,42,0.06)' : 'rgba(255,255,255,0.055)';
-    const textPrimary = isLight ? '#0f172a' : '#e6edf7';
-    const textMuted = isLight ? '#64748b' : '#6b7280';
+    const bgPanel = isLight ? '#ffffff' : '#131315';
+    const borderCol = isLight ? 'rgba(24,24,27,0.09)' : 'rgba(255,255,255,0.075)';
+    const gridCol = isLight ? 'rgba(24,24,27,0.06)' : 'rgba(255,255,255,0.055)';
+    const textPrimary = isLight ? '#18181b' : '#f2f2f3';
+    const textMuted = isLight ? '#71717a' : '#71717a';
 
     const bandColor = (band: SpectralBand): string =>
-      band === 'UV' ? '#38bdf8' : band === 'EUV' ? '#a78bfa' : '#f59e0b';
+      band === 'UV' ? '#a1a1aa' : band === 'EUV' ? '#d4d4d8' : '#d9a441';
 
     for (let idx = 0; idx < visible.length; idx++) {
       const spec = visible[idx];
@@ -383,7 +404,7 @@ export class SpectraPane {
 
       // Panel card background
       ctx.fillStyle = bgPanel;
-      ctx.strokeStyle = this.hoverIonIdx === idx ? 'rgba(99,102,241,0.55)' : borderCol;
+      ctx.strokeStyle = this.hoverIonIdx === idx ? 'rgba(217,164,65,0.55)' : borderCol;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.roundRect(x0, y0, pw, ph, 6);
@@ -416,7 +437,7 @@ export class SpectraPane {
 
       // 1) Noisy spectrum (stepped histogram)
       if (c.showNoise && spec.noisy.length > 1) {
-        ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.45)';
+        ctx.strokeStyle = isLight ? 'rgba(82, 82, 91, 0.50)' : 'rgba(161, 161, 170, 0.38)';
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
@@ -430,7 +451,7 @@ export class SpectraPane {
 
       // 2) Intrinsic unconvolved profile
       if (c.showIntrinsic && spec.intrinsic.length > 1) {
-        ctx.strokeStyle = isLight ? 'rgba(2, 132, 199, 0.72)' : 'rgba(56, 189, 248, 0.62)';
+        ctx.strokeStyle = isLight ? 'rgba(39, 39, 42, 0.65)' : 'rgba(228, 228, 231, 0.68)';
         ctx.lineWidth = 1.1;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
@@ -444,7 +465,7 @@ export class SpectraPane {
 
       // 3) Voigt Fit (LSF-convolved)
       if (c.showVoigtFit && spec.voigtFit.length > 1) {
-        ctx.strokeStyle = isLight ? '#d97706' : '#f59e0b';
+        ctx.strokeStyle = isLight ? '#b88420' : '#d9a441';
         ctx.lineWidth = 1.5;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
@@ -459,7 +480,7 @@ export class SpectraPane {
       // Synchronized velocity crosshair across all panels
       if (this.hoverVel !== null) {
         const hx = mapX(this.hoverVel);
-        ctx.strokeStyle = 'rgba(99, 102, 241, 0.55)';
+        ctx.strokeStyle = 'rgba(217, 164, 65, 0.60)';
         ctx.setLineDash([2, 2]);
         ctx.beginPath();
         ctx.moveTo(hx, plotY);

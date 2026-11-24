@@ -6,7 +6,24 @@ export type LayoutMode = 'split' | '3d' | 'spectra';
 
 export type ThemeMode = 'dark' | 'light';
 
-export type RenderMode = 'absorption' | 'emission' | 'volume';
+export type RenderMode = 'absorption' | 'emission' | 'volume' | 'slice';
+
+export type ColormapId =
+  | 'inferno'
+  | 'viridis'
+  | 'plasma'
+  | 'magma'
+  | 'cividis'
+  | 'grayscale';
+
+export type TransferPresetId =
+  | 'standard'
+  | 'filaments'
+  | 'core'
+  | 'shells'
+  | 'high-contrast';
+
+export type CameraPresetId = 'iso' | 'face' | 'edge' | 'top';
 
 export type FieldGroup = 'Base' | 'TEMET Thermodynamics' | 'Ions';
 
@@ -27,11 +44,25 @@ export type FieldId =
   | 'OVII'
   | 'OVIII';
 
+export type HelpTabId =
+  | 'quickstart'
+  | 'catalog'
+  | 'layers'
+  | 'transfer'
+  | 'cloudy'
+  | 'spectra'
+  | 'hdf5'
+  | 'shortcuts'
+  | 'credits';
+
+export type CatalogSortId = 'default' | 'mass-desc' | 'name-asc';
+
 export interface ScaleMeta {
   id: ScaleId;
   name: string;
   rangeLabel: string;
   statsLabel: string;
+  pluralNoun: string;
   objectCount: number;
   unit: 'AU' | 'pc' | 'kpc' | 'Mpc';
   defaultBoxSize: number;
@@ -47,16 +78,23 @@ export interface FieldMeta {
   unit: string;
   logMin: number;
   logMax: number;
-  colormap: 'inferno' | 'viridis' | 'plasma' | 'cyan-gold' | 'magma';
+  colormap: ColormapId;
 }
 
 export interface CosmicObject {
   id: string;
+  rawId?: string;
   name: string;
   scale: ScaleId;
   suite: string;
   redshift: number;
   massLabel: string;
+  m200c?: number;
+  mstar?: number;
+  r200c?: number;
+  sfr?: number;
+  central?: boolean;
+  nRays?: number;
   boxSize: number;
   unit: 'AU' | 'pc' | 'kpc' | 'Mpc';
   cells: number;
@@ -99,8 +137,8 @@ export interface IonSpectrum {
 }
 
 export interface RayGeometry {
-  impactB: number;     // normalized fraction of half-box [0..0.95] or physical units
-  azimuthDeg: number;  // 0..360
+  impactB: number;        // normalized fraction of half-box [0..0.95]
+  azimuthDeg: number;     // 0..360
   inclinationDeg: number; // 0..180
 }
 
@@ -140,7 +178,45 @@ export interface EmissionLineSpec {
   band: EmissionBand;
   sb_min: number;
   sb_max: number;
-  colormap: 'inferno' | 'viridis' | 'plasma' | 'cyan-gold' | 'magma';
+  colormap: ColormapId;
+}
+
+export interface LayerState {
+  gas: boolean;
+  stars: boolean;
+  starsBrightness: number; // 0.1..2.5
+  dust: boolean;
+  dustOpacity: number;     // 0.1..1.5
+  virialShell: boolean;
+  sightline: boolean;
+  boundingBox: boolean;
+}
+
+export interface TransferState {
+  preset: TransferPresetId;
+  densityGain: number;   // 0.2..4.0
+  floor: number;         // 0.0..0.6
+  gamma: number;         // 0.4..2.5
+  colormap: ColormapId;
+  sliceEnabled: boolean;
+  slicePos: number;      // -0.5..0.5
+}
+
+export interface UpdateAsset {
+  name: string;
+  browser_download_url: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  notes: string;
+  assets: UpdateAsset[];
+  platform: string;
+  arch: string;
+  status: string;
 }
 
 export interface VolumeCube {
@@ -181,6 +257,9 @@ export interface StudioState {
   renderMode: RenderMode;
   activeField: FieldId;
   activeEmissionLine: EmissionLineId;
+  layers: LayerState;
+  transfer: TransferState;
+  autoOrbit: boolean;
   ray: RayGeometry;
   spectraControls: SpectraControls;
   zoomCenter: [number, number, number];
@@ -189,6 +268,11 @@ export interface StudioState {
   telemetry: TelemetryState;
   paletteOpen: boolean;
   hdf5ModalOpen: boolean;
+  helpModalOpen: boolean;
+  helpTab: HelpTabId;
+  updateModalOpen: boolean;
   searchQuery: string;
+  suiteFilter: string;
+  sortBy: CatalogSortId;
   nativeSnapshots: CosmicObject[];
 }

@@ -179,6 +179,108 @@ impl GasSnapshot {
         Some(snap)
     }
 
+    /// Deterministic FNV-1a 64-bit seed from `(object_id, scale, suite)`.
+    pub fn hash_object_seed(object_id: &str, scale: &str, suite: &str) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [object_id, ":", scale, ":", suite] {
+            for &b in part.as_bytes() {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        h
+    }
+
+    /// Generate a distinct, deterministic, physically scaled 3D gas snapshot for any catalog object
+    /// (supporting all 901 objects across ISM, CGM, ICM, and IGM scales).
+    pub fn generate_for_object(
+        object_id: &str,
+        scale: Option<&str>,
+        suite: Option<&str>,
+        box_size_kpc: Option<f64>,
+        num_cells: usize,
+    ) -> Self {
+        let inferred_scale = scale
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let lower = object_id.to_ascii_lowercase();
+                if lower.starts_with("ism") {
+                    "ISM".to_string()
+                } else if lower.starts_with("icm") || lower.contains("cluster") {
+                    "ICM".to_string()
+                } else if lower.starts_with("igm") || lower.contains("web") {
+                    "IGM".to_string()
+                } else {
+                    "CGM".to_string()
+                }
+            });
+        let suite_str = suite.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Atlas");
+        let seed = Self::hash_object_seed(object_id, &inferred_scale, suite_str);
+
+        let mut snap = match inferred_scale.as_str() {
+            "ISM" => Self::generate_synthetic_ism(num_cells, seed),
+            "ICM" => Self::generate_synthetic_icm(num_cells, seed),
+            "IGM" => Self::generate_synthetic_igm(num_cells, seed),
+            _ => Self::generate_synthetic_cgm(num_cells, seed),
+        };
+
+        // Deterministic object-specific physical modulations & 3D orientation
+        let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_F00D_CAFE);
+        let inc = rng.next_f64() * std::f64::consts::PI; // inclination [0, pi]
+        let pa = rng.next_f64() * std::f64::consts::TAU; // position angle [0, 2pi]
+        let (ci, si) = (inc.cos() as f32, inc.sin() as f32);
+        let (cp, sp) = (pa.cos() as f32, pa.sin() as f32);
+
+        let nh_scale = (0.55 + 1.30 * rng.next_f64()) as f32;
+        let temp_scale = (0.70 + 0.75 * rng.next_f64()) as f32;
+        let z_scale = (0.45 + 1.55 * rng.next_f64()) as f32;
+        let vel_scale = (0.75 + 0.60 * rng.next_f64()) as f32;
+
+        let spatial_scale = match box_size_kpc {
+            Some(b) if b.is_finite() && b > 0.0 && snap.meta.box_size_kpc > 0.0 => {
+                b / snap.meta.box_size_kpc
+            }
+            _ => 1.0,
+        };
+        let s_f32 = spatial_scale as f32;
+
+        for i in 0..snap.len() {
+            // Rotate position (Rx(inc) then Rz(pa)) and apply physical box scaling
+            let x0 = snap.x_kpc[i];
+            let y0 = snap.y_kpc[i];
+            let z0 = snap.z_kpc[i];
+            let y1 = y0 * ci - z0 * si;
+            let z1 = y0 * si + z0 * ci;
+            snap.x_kpc[i] = (x0 * cp - y1 * sp) * s_f32;
+            snap.y_kpc[i] = (x0 * sp + y1 * cp) * s_f32;
+            snap.z_kpc[i] = z1 * s_f32;
+
+            // Co-rotate velocity vector and modulate kinematics
+            let vx0 = snap.vx_kms[i];
+            let vy0 = snap.vy_kms[i];
+            let vz0 = snap.vz_kms[i];
+            let vy1 = vy0 * ci - vz0 * si;
+            let vz1 = vy0 * si + vz0 * ci;
+            snap.vx_kms[i] = (vx0 * cp - vy1 * sp) * vel_scale;
+            snap.vy_kms[i] = (vx0 * sp + vy1 * cp) * vel_scale;
+            snap.vz_kms[i] = vz1 * vel_scale;
+
+            snap.nh_cm3[i] = (snap.nh_cm3[i] * nh_scale).max(1e-10);
+            snap.temp_k[i] = (snap.temp_k[i] * temp_scale).clamp(50.0, 1e9);
+            snap.metallicity_zsun[i] = (snap.metallicity_zsun[i] * z_scale).clamp(1e-4, 10.0);
+            snap.hsml_kpc[i] = (snap.hsml_kpc[i] * s_f32).max(1e-5);
+        }
+
+        if let Some(b) = box_size_kpc.filter(|b| b.is_finite() && *b > 0.0) {
+            snap.meta.box_size_kpc = b;
+            snap.meta.rvir_kpc *= spatial_scale;
+        }
+        snap.meta.name = format!("{object_id} ({inferred_scale} / {suite_str})");
+        snap.apply_eeos_cold_phase();
+        snap
+    }
+
     /// Write snapshot in compact pure-Rust `CGS1` binary format.
     pub fn write_cgs1<W: Write>(&self, mut w: W) -> Result<(), SnapshotError> {
         w.write_all(CGS1_MAGIC)?;

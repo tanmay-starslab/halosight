@@ -40,7 +40,7 @@ export class Hdf5Modal {
 
         <div class="hdf5-dropzone" data-slot="dropzone">
           <div style="font-weight:500;color:var(--text-primary);margin-bottom:4px;">Drop an .hdf5 / .h5 snapshot file here</div>
-          <div style="font-size:11px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, EAGLE, SIMBA, Enzo/FOGGIE, Athena++</div>
+          <div style="font-size:11px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, EAGLE, SIMBA, Auriga, Enzo/FOGGIE, Athena++</div>
         </div>
 
         <div style="display:flex;gap:6px;">
@@ -55,8 +55,8 @@ export class Hdf5Modal {
         </div>
 
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">⚡ Benchmark: TNG50-1 Galaxy Halo</button>
-          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">⚡ Benchmark: TNG-Cluster ICM Core</button>
+          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
+          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
 
         <div class="mono" data-slot="feedback" style="font-size:11px;color:var(--text-secondary);min-height:16px;"></div>
@@ -89,11 +89,11 @@ export class Hdf5Modal {
     });
 
     this.el.querySelector('[data-action="preset-galaxy"]')?.addEventListener('click', () => {
-      void this.openPath('benchmark://tng50-1/halo_472.hdf5', NATIVE_BENCHMARK_GALAXY);
+      void this.openPath('benchmark://tng50-1/halo_488530.hdf5', NATIVE_BENCHMARK_GALAXY);
     });
 
     this.el.querySelector('[data-action="preset-cluster"]')?.addEventListener('click', () => {
-      void this.openPath('benchmark://tng-cluster/halo_001.hdf5', NATIVE_BENCHMARK_CLUSTER);
+      void this.openPath('benchmark://tng-cluster/h14258311.hdf5', NATIVE_BENCHMARK_CLUSTER);
     });
 
     this.dropzone.addEventListener('dragover', (e) => {

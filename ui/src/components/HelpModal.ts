@@ -1,0 +1,399 @@
+import { checkForUpdates } from '../api/client';
+import { APP_VERSION } from '../data/catalog';
+import { store } from '../state/store';
+import type { HelpTabId, UpdateCheckResult } from '../types';
+import { COSMIC_LOGO_SVG } from './TopHeader';
+
+const BIBTEX_ALL = `@article{Nelson2019TNG,
+  author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
+  title   = "{The IllustrisTNG simulations: public data release}",
+  journal = {Computational Astrophysics and Cosmology},
+  year    = 2019,
+  volume  = 6,
+  pages   = {2}
+}
+
+@article{Nelson2024TNGCluster,
+  author  = {{Nelson}, D. and {Pillepich}, A. and {Ayromlou}, M. and {Lee}, W. and {Lehle}, K. and {Rohr}, E. and {Truong}, N.},
+  title   = "{Introducing the TNG-Cluster simulation: overview and the physical properties of the gaseous intracluster medium}",
+  journal = {\\aap},
+  year    = 2024,
+  volume  = 686,
+  pages   = {A157}
+}
+
+@article{Wetzel2023FIRE2,
+  author  = {{Wetzel}, A. and {Hayward}, C. C. and {Sanderson}, R. E. and {Ma}, X. and {Angl{\\'e}s-Alc{\\'a}zar}, D. and {Feldmann}, R. and {Chan}, T. K. and {El-Badry}, K. and {Wheeler}, C. and {Garrison-Kimmel}, S. and {Nikakhtar}, F. and {Panithanpaisal}, N. and {Arora}, A. and {Gurvich}, A. B. and {Samuel}, J. and {Sameie}, O. and {Pandya}, V. and {Hafen}, Z. and {Hummels}, C. and {Loebman}, S. and {Boylan-Kolchin}, M. and {Bullock}, J. S. and {Faucher-Gigu{\\\`e}re}, C.-A. and {Kere{\\v{s}}}, D. and {Quataert}, E. and {Hopkins}, P. F.},
+  title   = "{Public Data Release of the FIRE-2 Cosmological Zoom-in Simulations of Galaxy Formation}",
+  journal = {\\apjs},
+  year    = 2023,
+  volume  = 265,
+  pages   = {44}
+}
+
+@article{Dave2019SIMBA,
+  author  = {{Dav{\\'e}}, R. and {Angl{\\'e}s-Alc{\\'a}zar}, D. and {Narayanan}, D. and {Li}, Q. and {Rafieferantsoa}, M. H. and {Appleby}, S.},
+  title   = "{SIMBA: Cosmological simulations with black hole growth and feedback}",
+  journal = {\\mnras},
+  year    = 2019,
+  volume  = 486,
+  pages   = {2827}
+}
+
+@article{Schaye2015EAGLE,
+  author  = {{Schaye}, J. and {Crain}, R. A. and {Bower}, R. G. and {Furlong}, M. and {Schaller}, M. and {Theuns}, T. and {Dalla Vecchia}, C. and {Frenk}, C. S. and {McCarthy}, I. G. and {Helly}, J. C. and {Jenkins}, A. and {Rosas-Guevara}, Y. M. and {White}, S. D. M. and {Baes}, M. and {Booth}, C. M. and {Camps}, P. and {Navarro}, J. F. and {Qu}, Y. and {Rahmati}, A. and {Sawala}, T. and {Thomas}, P. A. and {Trayford}, J.},
+  title   = "{The EAGLE project: simulating the evolution and assembly of galaxies and their environments}",
+  journal = {\\mnras},
+  year    = 2015,
+  volume  = 446,
+  pages   = {521}
+}
+
+@article{Grand2024Auriga,
+  author  = {{Grand}, R. J. J. and {Fragkoudi}, F. and {G{\\'o}mez}, F. A. and {Jenkins}, A. and {Marinacci}, F. and {Pakmor}, R. and {Springel}, V.},
+  title   = "{The Auriga project: public data release of cosmological magneto-hydrodynamical zoom-in simulations of Milky Way-mass galaxies}",
+  journal = {\\mnras},
+  year    = 2024,
+  volume  = 532,
+  pages   = {1814}
+}
+
+@article{VillaescusaNavarro2021CAMELS,
+  author  = {{Villaescusa-Navarro}, F. and {Angl{\\'e}s-Alc{\\'a}zar}, D. and {Genel}, S. and {Spergel}, D. N. and {Somerville}, R. S. and {Dave}, R. and {Pillepich}, A. and {Hernquist}, L. and {Nelson}, D. and {Torrey}, P. and {Narayanan}, D. and {Li}, Y. and {Philcox}, O. and {La Torre}, V. and {Delgado}, A. M. and {Ho}, S. and {Hassan}, S. and {Burkhart}, B. and {Wadekar}, D. and {Battaglia}, N. and {Contardo}, G. and {Bryan}, G. L.},
+  title   = "{The CAMELS Project: Cosmology and Astrophysics with Machine-learning Simulations}",
+  journal = {\\apj},
+  year    = 2021,
+  volume  = 915,
+  pages   = {71}
+}
+
+@article{Kim2014AGORA,
+  author  = {{Kim}, J.-h. and {Abel}, T. and {Agertz}, O. and {Bryan}, G. L. and {Ceverino}, D. and {Christensen}, C. and {Conroy}, C. and {Dekel}, A. and {Gnedin}, N. Y. and {Goldbaum}, N. J. and {Guedes}, J. and {Hahn}, O. and {Hobbs}, A. and {Hopkins}, P. F. and {Hummels}, C. B. and {Iannuzzi}, F. and {Keres}, D. and {Klypin}, A. and {Kravtsov}, A. V. and {Krumholz}, M. R. and {Kuhlen}, M. and {Leitner}, S. N. and {Madau}, P. and {Mayer}, L. and {Moody}, C. E. and {Nagamine}, K. and {Norman}, M. L. and {Onorbe}, J. and {O'Shea}, B. W. and {Pillepich}, A. and {Primack}, J. R. and {Quinn}, T. and {Read}, J. I. and {Robertson}, B. E. and {Rocha}, M. and {Rudd}, D. H. and {Shen}, S. and {Smith}, B. D. and {Szalay}, A. S. and {Teyssier}, R. and {Thompson}, R. and {Todoroki}, K. and {Turk}, M. J. and {Wadsley}, J. W. and {Wise}, J. H. and {Zolotov}, A.},
+  title   = "{The AGORA High-resolution Galaxy Simulations Comparison Project}",
+  journal = {\\apjs},
+  year    = 2014,
+  volume  = 210,
+  pages   = {14}
+}
+
+@article{KimOstriker2017TIGRESS,
+  author  = {{Kim}, C.-G. and {Ostriker}, E. C.},
+  title   = "{Three-phase Interstellar Medium in Galaxies Resolving Evolution with Star Formation and Supernova Feedback (TIGRESS)}",
+  journal = {\\apj},
+  year    = 2017,
+  volume  = 846,
+  pages   = {133}
+}
+
+@article{Grudic2021STARFORGE,
+  author  = {{Grudi{\\'c}}, M. Y. and {Guszejnov}, D. and {Hopkins}, P. F. and {Offner}, S. S. R. and {Faucher-Gigu{\\\`e}re}, C.-A.},
+  title   = "{STARFORGE: Toward a comprehensive numerical model of star cluster formation and feedback}",
+  journal = {\\mnras},
+  year    = 2021,
+  volume  = 506,
+  pages   = {2199}
+}
+
+@article{Ferland2017CLOUDY,
+  author  = {{Ferland}, G. J. and {Chatzikos}, M. and {Guzm{\\'a}n}, F. and {Lykins}, M. L. and {van Hoof}, P. A. M. and {Williams}, R. J. R. and {Abel}, N. P. and {Badnell}, N. R. and {Keenan}, F. P. and {Porter}, R. L. and {Stancil}, P. C.},
+  title   = "{The 2017 Release Cloudy}",
+  journal = {\\rmxaa},
+  year    = 2017,
+  volume  = 53,
+  pages   = {385}
+}`;
+
+interface HelpTabDef {
+  id: HelpTabId;
+  label: string;
+}
+
+const HELP_TABS: HelpTabDef[] = [
+  { id: 'quickstart', label: 'Quick Start' },
+  { id: 'catalog', label: '901-Object Catalog' },
+  { id: 'layers', label: '3D Layers' },
+  { id: 'transfer', label: 'Transfer & Orbit' },
+  { id: 'cloudy', label: 'CLOUDY Emission' },
+  { id: 'spectra', label: 'TEMET & Spectra' },
+  { id: 'hdf5', label: 'Local HDF5' },
+  { id: 'shortcuts', label: 'Shortcuts' },
+  { id: 'credits', label: 'Data Credits' },
+];
+
+export class HelpModal {
+  readonly el: HTMLElement;
+  readonly updateEl: HTMLElement;
+  private tabListEl!: HTMLElement;
+  private contentEl!: HTMLElement;
+  private updateBodyEl!: HTMLElement;
+
+  constructor() {
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop';
+    this.updateEl = document.createElement('div');
+    this.updateEl.className = 'modal-backdrop';
+
+    this.renderHelp();
+    this.renderUpdate();
+
+    store.subscribe((state, changed) => {
+      if (changed.has('helpModalOpen') || changed.has('helpTab')) {
+        this.el.classList.toggle('open', state.helpModalOpen);
+        if (state.helpModalOpen) {
+          this.renderActiveTab(state.helpTab);
+        }
+      }
+      if (changed.has('updateModalOpen')) {
+        this.updateEl.classList.toggle('open', state.updateModalOpen);
+        if (state.updateModalOpen) {
+          void this.runUpdateCheck();
+        }
+      }
+    });
+  }
+
+  private renderHelp(): void {
+    this.el.innerHTML = `
+      <div class="help-card" role="dialog" aria-modal="true" aria-label="Documentation and Data Credits">
+        <div class="help-header">
+          <div class="help-brand">
+            <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
+            <div>
+              <div class="help-title">Cosmic Gas Studio <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
+              <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
+            </div>
+          </div>
+          <button class="icon-btn" data-action="close-help" aria-label="Close">✕</button>
+        </div>
+        <div class="help-body">
+          <aside class="help-sidebar" data-slot="tab-list"></aside>
+          <div class="help-content" data-slot="tab-content"></div>
+        </div>
+      </div>
+    `;
+
+    this.tabListEl = this.el.querySelector('[data-slot="tab-list"]')!;
+    this.contentEl = this.el.querySelector('[data-slot="tab-content"]')!;
+
+    for (const tab of HELP_TABS) {
+      const btn = document.createElement('button');
+      btn.className = 'help-tab-btn';
+      btn.dataset.helpTab = tab.id;
+      btn.textContent = tab.label;
+      btn.addEventListener('click', () => store.patch({ helpTab: tab.id }));
+      this.tabListEl.appendChild(btn);
+    }
+
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) store.patch({ helpModalOpen: false });
+    });
+    this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
+      store.patch({ helpModalOpen: false });
+    });
+  }
+
+  private renderActiveTab(tab: HelpTabId): void {
+    this.tabListEl.querySelectorAll<HTMLButtonElement>('[data-help-tab]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.helpTab === tab);
+    });
+
+    this.contentEl.innerHTML = this.getTabHtml(tab);
+    this.contentEl.scrollTop = 0;
+
+    const copyBtn = this.contentEl.querySelector<HTMLButtonElement>('[data-action="copy-bibtex"]');
+    if (copyBtn) {
+      copyBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText(BIBTEX_ALL).then(() => {
+          copyBtn.textContent = 'Copied BibTeX ✓';
+          window.setTimeout(() => {
+            copyBtn.textContent = 'Copy All BibTeX';
+          }, 2200);
+        });
+      });
+    }
+  }
+
+  private getTabHtml(tab: HelpTabId): string {
+    switch (tab) {
+      case 'quickstart':
+        return `
+          <h3>Quick Start</h3>
+          <p><strong>Cosmic Gas Studio</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
+          <ul>
+            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to jump across all <strong>901 catalog objects</strong> immediately.</li>
+            <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
+            <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
+            <li><strong>Synthesize 16-Ion Spectra:</strong> Press <kbd>Space</kbd> or drag the impact parameter <em>b</em>, azimuth φ, inclination θ, resolving power <em>R</em>, and <em>S/N</em> sliders in the Spectra pane.</li>
+          </ul>
+        `;
+      case 'catalog':
+        return `
+          <h3>901-Object Multi-Scale Catalog</h3>
+          <p>All <strong>901 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, and sorting (Default, Mass ↓, Name):</p>
+          <table class="help-table">
+            <thead><tr><th>Scale</th><th>Count</th><th>Physical Range</th><th>Included Suites</th></tr></thead>
+            <tbody>
+              <tr><td><strong>ISM</strong></td><td class="mono">6 regimes</td><td class="mono">31 AU – 1 kpc</td><td>TIGRESS-ISM, RTML-Athena++, STARFORGE / SILCC, Gronke-Oh Cloud Crushing, McCourt-Gronke Mist</td></tr>
+              <tr><td><strong>CGM</strong></td><td class="mono">507 galaxies</td><td class="mono">12 pc – 400 kpc</td><td>TNG50-1 (198), SIMBA-25 (85), Auriga (67), CAMELS (48), TNG100-1 (30), FIRE-2 (23), TNG300-1 (20), Illustris-1 (20), SIMBA-100 (15), AGORA-AREPO (1)</td></tr>
+              <tr><td><strong>ICM</strong></td><td class="mono">382 clusters</td><td class="mono">15 kpc – 4 Mpc</td><td>TNG-Cluster (352), TNG300-1 (20), SIMBA-100 (10)</td></tr>
+              <tr><td><strong>IGM</strong></td><td class="mono">6 volumes</td><td class="mono">25 kpc – 303 Mpc</td><td>TNG300-1, TNG100-1, TNG50-1, Illustris-1, SIMBA-100, CAMELS-TNG</td></tr>
+            </tbody>
+          </table>
+        `;
+      case 'layers':
+        return `
+          <h3>3D Layers (Gas, Stars, Dust, Virial R₂₀₀c Shell)</h3>
+          <p>Open the <strong>Layers</strong> popover in the 3D bottom dock (or the <strong>View</strong> menu) to toggle multi-component astrophysical overlays:</p>
+          <ul>
+            <li><strong>Gas Volume:</strong> GPU WebGL2 3D ray-marched gas cube (Column Density, CLOUDY Surface Brightness, 3D Volume, or 2D Slice).</li>
+            <li><strong>Stars / Stellar Light:</strong> 3D procedural &amp; catalog-scaled stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with Gaussian point-sprite shaders and K/G/B stellar colors. Includes a live <em>Brightness</em> slider.</li>
+            <li><strong>Dust Lanes / Extinction:</strong> 3D filamentary dark dust lanes aligned with the midplane disk / cold ISM filaments. Includes a live <em>Opacity</em> slider.</li>
+            <li><strong>Virial R₂₀₀c Reference Shell:</strong> Crisp geodesic wireframe sphere marking the virial radius R₂₀₀c.</li>
+            <li><strong>3D Sightline Ray &amp; Bounding Box:</strong> Interactive quasar/background sightline beam showing entry/exit nodes and impact parameter vector <em>b</em>.</li>
+          </ul>
+        `;
+      case 'transfer':
+        return `
+          <h3>Transfer Functions, Colormaps &amp; Camera Orbit</h3>
+          <p>Open the <strong>Transfer</strong> popover in the bottom dock to sculpt volume visibility in real time:</p>
+          <ul>
+            <li><strong>Presets:</strong> <code>Standard</code>, <code>Filaments</code>, <code>Core</code>, <code>Shells</code>, and <code>High-Contrast</code> tune opacity gain, floor threshold, and gamma simultaneously.</li>
+            <li><strong>Opacity / Density Gain (0.2–4.0):</strong> Controls optical depth and volumetric integration strength.</li>
+            <li><strong>Floor Cut (0.0–0.6):</strong> Clips low-density background noise directly in the GLSL3 shader (<code>uFloor</code>).</li>
+            <li><strong>Gamma / Contrast (0.4–2.5):</strong> Non-linear dynamic range curve (<code>uGamma</code>).</li>
+            <li><strong>Colormaps:</strong> Perceptually uniform <code>Inferno</code>, <code>Viridis</code>, <code>Plasma</code>, <code>Magma</code>, <code>Cividis</code>, and <code>Grayscale</code>.</li>
+            <li><strong>Z-Slice / Clipping Plane:</strong> Slice through the 3D volume interactively along Z, or switch to <strong>2D Slice</strong> render mode for a crisp cross-section.</li>
+            <li><strong>Hands-Free Auto-Orbit (<kbd>O</kbd>) &amp; Re-center (<kbd>R</kbd>):</strong> Continuous smooth turntable orbit that automatically pauses while you drag; view presets (<code>Iso</code>, <code>Face</code>, <code>Edge</code>, <code>Top</code>) snap instantly.</li>
+          </ul>
+        `;
+      case 'cloudy':
+        return `
+          <h3>CLOUDY c17.03 12-Line Emission (SB)</h3>
+          <p>Switch Render Mode to <strong>Emission (SB)</strong> in the bottom dock's Field popover to integrate physical line surface brightness in <span class="mono">log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²]</span> with cosmological <span class="mono">(1+z)⁻⁴</span> dimming:</p>
+          <ul>
+            <li><strong>Optical:</strong> Hα 6563 Å, [O II] 3727/29 Å, [O III] 5007 Å, [N II] 6583 Å</li>
+            <li><strong>NUV:</strong> Mg II 2796/03 Å</li>
+            <li><strong>FUV:</strong> Lyα 1216 Å, C III 977 Å, C IV 1548/51 Å, O VI 1032/38 Å</li>
+            <li><strong>X-ray:</strong> O VII 21.6 Å, O VIII 18.97 Å, Fe XXV 1.85 Å</li>
+          </ul>
+          <p>Emissivity tables are computed with <strong>CLOUDY c17.03</strong> under a Faucher-Giguère (2011) UV background (FG11) including collisional + photoionization equilibrium.</p>
+        `;
+      case 'spectra':
+        return `
+          <h3>TEMET Thermodynamics &amp; 16-Ion Voigt Spectra</h3>
+          <p>Inspect 15 physical fields across <strong>Base</strong> (nH, T, Z), <strong>TEMET Thermodynamics</strong> (Thermal Pressure Pth, Entropy K, X-ray Emission Measure EM, Cooling Time tcool, Shock Mach Number), and <strong>7 Ion Densities</strong> (HI, MgII, CIV, OVI, NeVIII, OVII, OVIII).</p>
+          <p>The Spectra pane casts rays through the 3D gas distribution and synthesizes <strong>16 UV / EUV / X-ray absorption lines</strong> with multi-component Voigt profiles, adjustable resolving power <em>R</em> (300–150,000), photon noise (<em>S/N</em> 2–100), velocity window (±200–1500 km/s), and synchronized velocity crosshairs. Export the active 16-ion spectrum to CSV via <strong>File → Export Spectrum (CSV)</strong>.</p>
+        `;
+      case 'hdf5':
+        return `
+          <h3>Local HDF5 Snapshot Loading</h3>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong> or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <ul>
+            <li>Supported formats: <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
+            <li>The Rust server (<code>POST /api/snapshot/open</code>) streams PartType0 gas coordinates, density, temperature, and metallicity directly into an in-memory spatial KD-tree for &lt;30 ms ray-casting and 3D voxelization.</li>
+          </ul>
+        `;
+      case 'shortcuts':
+        return `
+          <h3>Keyboard Shortcuts</h3>
+          <table class="help-table">
+            <thead><tr><th>Key</th><th>Action</th></tr></thead>
+            <tbody>
+              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (search 901 objects, fields, lines)</td></tr>
+              <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
+              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
+              <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
+              <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
+              <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
+              <tr><td><kbd>T</kbd></td><td>Toggle Obsidian Dark / Warm Alabaster Light Theme</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Close open modal or popover</td></tr>
+            </tbody>
+          </table>
+        `;
+      case 'credits':
+        return `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;">
+            <h3 style="margin:0;">Data Credits &amp; Citations</h3>
+            <button class="primary-btn" data-action="copy-bibtex">Copy All BibTeX</button>
+          </div>
+          <p>Cosmic Gas Studio integrates public simulation data releases, photoionization tables, and analysis pipelines from the astrophysical community:</p>
+          <ul>
+            <li><strong>IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) &amp; TNG-Cluster:</strong> Nelson et al. (2019), Pillepich et al. (2019), Nelson et al. (2024); <code>temet</code> thermodynamic analysis framework.</li>
+            <li><strong>FIRE-2:</strong> Wetzel et al. (2023), Hopkins et al. (2018) Latte &amp; FIRE-2 public data release.</li>
+            <li><strong>SIMBA (m25n512, m100n1024):</strong> Davé et al. (2019) cosmological hydrodynamic simulations.</li>
+            <li><strong>EAGLE &amp; Swift-EAGLE:</strong> Schaye et al. (2015), Crain et al. (2015).</li>
+            <li><strong>Auriga:</strong> Grand et al. (2017, 2024) magnetized Milky Way zoom-in suite.</li>
+            <li><strong>CAMELS:</strong> Villaescusa-Navarro et al. (2021) multi-physics simulation suite (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28).</li>
+            <li><strong>AGORA:</strong> Kim et al. (2014, 2016) High-Resolution Galaxy Simulations Comparison Project.</li>
+            <li><strong>ISM / Sub-ISM Suites:</strong> TIGRESS (Kim &amp; Ostriker 2017), STARFORGE (Grudić et al. 2021), RTML-Athena++, Gronke &amp; Oh cloud-crushing, McCourt et al. thermal instability mist.</li>
+            <li><strong>CLOUDY c17.03 &amp; ATLAS Portals:</strong> Ferland et al. (2017) with FG11 UVB; ISM-ATLAS, CGM-ATLAS, ICM-ATLAS, and IGM-ATLAS web portals.</li>
+          </ul>
+          <pre class="bibtex-box mono">${BIBTEX_ALL.replace(/</g, '&lt;')}</pre>
+        `;
+    }
+  }
+
+  private renderUpdate(): void {
+    this.updateEl.innerHTML = `
+      <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates">
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <div style="display:flex;align-items:center;gap:9px;">
+            <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
+            <div>
+              <div style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
+              <div class="mono" style="font-size:11px;color:var(--text-muted);">Cosmic Gas Studio v${APP_VERSION}</div>
+            </div>
+          </div>
+          <button class="icon-btn" data-action="close-update" aria-label="Close">✕</button>
+        </div>
+        <div data-slot="update-body" class="update-body">
+          <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking GitHub Releases via GET /api/check-update…</div>
+        </div>
+      </div>
+    `;
+
+    this.updateBodyEl = this.updateEl.querySelector('[data-slot="update-body"]')!;
+    this.updateEl.addEventListener('click', (e) => {
+      if (e.target === this.updateEl) store.patch({ updateModalOpen: false });
+    });
+    this.updateEl.querySelector('[data-action="close-update"]')?.addEventListener('click', () => {
+      store.patch({ updateModalOpen: false });
+    });
+  }
+
+  private async runUpdateCheck(): Promise<void> {
+    this.updateBodyEl.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking release status…</div>`;
+    const res: UpdateCheckResult = await checkForUpdates();
+    const statusLine = res.update_available
+      ? `Update available: v${res.latest_version} (current: v${res.current_version})`
+      : res.status === 'offline'
+        ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
+        : `You are up to date on v${res.current_version}`;
+
+    const bestAsset = res.assets?.[0];
+    const primaryHref = bestAsset?.browser_download_url || res.release_url;
+    const primaryLabel = res.update_available
+      ? bestAsset
+        ? `Download ${bestAsset.name}`
+        : `Download v${res.latest_version}`
+      : 'Open Releases Page';
+
+    this.updateBodyEl.innerHTML = `
+      <div class="update-status-box">
+        <div style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${statusLine}</div>
+        <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:4px;">
+          Current: v${res.current_version} · Latest: v${res.latest_version} · ${res.platform}/${res.arch}
+        </div>
+        ${res.notes ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;max-height:110px;overflow-y:auto;white-space:pre-wrap;">${res.notes.slice(0, 500)}</div>` : ''}
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
+        <button class="mini-pill-btn" style="height:30px;padding:0 12px;" data-action="dismiss-update">Close</button>
+        <a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${primaryHref}" target="_blank" rel="noopener noreferrer">${primaryLabel}</a>
+      </div>
+    `;
+
+    this.updateBodyEl.querySelector('[data-action="dismiss-update"]')?.addEventListener('click', () => {
+      store.patch({ updateModalOpen: false });
+    });
+  }
+}

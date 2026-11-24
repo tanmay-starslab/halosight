@@ -1,5 +1,13 @@
-import { NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
-import type { CosmicObject, StudioState, ThemeMode } from '../types';
+import { NATIVE_BENCHMARK_GALAXY, TRANSFER_PRESETS } from '../data/catalog';
+import type {
+  CosmicObject,
+  HelpTabId,
+  LayerState,
+  StudioState,
+  ThemeMode,
+  TransferPresetId,
+  TransferState,
+} from '../types';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
@@ -31,6 +39,26 @@ export class StudioStore {
       renderMode: 'volume',
       activeField: 'OVI',
       activeEmissionLine: 'Ha_6563',
+      layers: {
+        gas: true,
+        stars: true,
+        starsBrightness: 1.0,
+        dust: true,
+        dustOpacity: 0.72,
+        virialShell: true,
+        sightline: true,
+        boundingBox: true,
+      },
+      transfer: {
+        preset: 'standard',
+        densityGain: 1.55,
+        floor: 0.04,
+        gamma: 1.0,
+        colormap: 'inferno',
+        sliceEnabled: false,
+        slicePos: 0.0,
+      },
+      autoOrbit: false,
       ray: {
         impactB: 0.28,
         azimuthDeg: 38,
@@ -62,7 +90,12 @@ export class StudioStore {
       },
       paletteOpen: false,
       hdf5ModalOpen: false,
+      helpModalOpen: false,
+      helpTab: 'quickstart',
+      updateModalOpen: false,
       searchQuery: '',
+      suiteFilter: 'ALL',
+      sortBy: 'default',
       nativeSnapshots: [],
     };
   }
@@ -102,9 +135,11 @@ export class StudioStore {
   }
 
   selectObject(obj: CosmicObject): void {
+    const scaleChanged = obj.scale !== this.state.activeScale;
     this.patch({
       activeScale: obj.scale,
       activeObject: obj,
+      suiteFilter: scaleChanged ? 'ALL' : this.state.suiteFilter,
       zoomCenter: [0, 0, 0],
       zoomHalfExtent: obj.boxSize / 2,
       lodLevel: 3,
@@ -113,6 +148,56 @@ export class StudioStore {
         activeCells: obj.cells,
         snapshotLabel: obj.name,
       },
+    });
+  }
+
+  updateLayers(partial: Partial<LayerState>): void {
+    this.patch({
+      layers: { ...this.state.layers, ...partial },
+    });
+  }
+
+  updateTransfer(partial: Partial<TransferState>): void {
+    this.patch({
+      transfer: { ...this.state.transfer, ...partial },
+    });
+  }
+
+  applyTransferPreset(preset: TransferPresetId): void {
+    const cfg = TRANSFER_PRESETS[preset];
+    this.updateTransfer({
+      preset,
+      densityGain: cfg.densityGain,
+      floor: cfg.floor,
+      gamma: cfg.gamma,
+    });
+  }
+
+  openHelp(tab: HelpTabId = 'quickstart'): void {
+    this.patch({
+      helpModalOpen: true,
+      helpTab: tab,
+      paletteOpen: false,
+      hdf5ModalOpen: false,
+      updateModalOpen: false,
+    });
+  }
+
+  openUpdateModal(): void {
+    this.patch({
+      updateModalOpen: true,
+      helpModalOpen: false,
+      paletteOpen: false,
+      hdf5ModalOpen: false,
+    });
+  }
+
+  closeAllModals(): void {
+    this.patch({
+      paletteOpen: false,
+      hdf5ModalOpen: false,
+      helpModalOpen: false,
+      updateModalOpen: false,
     });
   }
 

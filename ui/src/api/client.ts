@@ -1,4 +1,4 @@
-import { EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
+import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import type {
   CosmicObject,
   EmissionLineId,
@@ -9,6 +9,7 @@ import type {
   RayGeometry,
   RenderMode,
   SpectraControls,
+  UpdateCheckResult,
   VoigtComponent,
   VolumeCube,
 } from '../types';
@@ -95,6 +96,47 @@ function mulberry32(seed: number): () => number {
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Check for new releases via GET /api/check-update, with graceful fallback.
+ */
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
+  try {
+    const res = await fetch(`${API_BASE}/api/check-update`, { signal: controller.signal });
+    if (res.ok) {
+      const json = (await res.json()) as Partial<UpdateCheckResult>;
+      return {
+        current_version: json.current_version || APP_VERSION,
+        latest_version: json.latest_version || APP_VERSION,
+        update_available: Boolean(json.update_available),
+        release_url:
+          json.release_url || 'https://github.com/tanmay-starslab/cosmic-gas-studio/releases',
+        notes: json.notes || '',
+        assets: Array.isArray(json.assets) ? json.assets : [],
+        platform: json.platform || 'desktop',
+        arch: json.arch || 'universal',
+        status: json.status || 'up_to_date',
+      };
+    }
+  } catch {
+    // fallback below
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return {
+    current_version: APP_VERSION,
+    latest_version: APP_VERSION,
+    update_available: false,
+    release_url: 'https://github.com/tanmay-starslab/cosmic-gas-studio/releases',
+    notes: '',
+    assets: [],
+    platform: 'desktop',
+    arch: 'universal',
+    status: 'offline',
   };
 }
 

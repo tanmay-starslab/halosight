@@ -8,6 +8,7 @@ export class StatusBar {
   private rayLatEl!: HTMLElement;
   private voxLatEl!: HTMLElement;
   private memEl!: HTMLElement;
+  private engineEl!: HTMLElement;
 
   constructor() {
     this.el = document.createElement('footer');
@@ -21,6 +22,7 @@ export class StatusBar {
     this.el.innerHTML = `
       <div class="status-group">
         <span class="status-item">
+          <span class="status-dot" data-slot="engine-dot"></span>
           <span class="status-val" data-slot="snapshot"></span>
         </span>
         <span class="status-sep"></span>
@@ -35,7 +37,7 @@ export class StatusBar {
         </span>
         <span class="status-sep"></span>
         <span class="status-item mono">
-          <span>Voxelize:</span>
+          <span>Vox:</span>
           <span class="status-val" data-slot="vox-lat"></span>
         </span>
         <span class="status-sep"></span>
@@ -46,9 +48,11 @@ export class StatusBar {
       </div>
 
       <div class="status-group">
-        <span class="status-item mono" style="font-size:10.5px;">
-          ⌘K Palette · Space Cast Ray · 1/2/3 Layout · Dbl-Click Zoom
-        </span>
+        <span class="status-item mono" data-slot="engine-label" style="font-size:10.5px;"></span>
+        <span class="status-sep"></span>
+        <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
+          Data Credits
+        </button>
       </div>
     `;
 
@@ -57,6 +61,11 @@ export class StatusBar {
     this.rayLatEl = this.el.querySelector('[data-slot="ray-lat"]')!;
     this.voxLatEl = this.el.querySelector('[data-slot="vox-lat"]')!;
     this.memEl = this.el.querySelector('[data-slot="mem"]')!;
+    this.engineEl = this.el.querySelector('[data-slot="engine-label"]')!;
+
+    this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
+      store.openHelp('credits');
+    });
   }
 
   private sync(state: StudioState): void {
@@ -66,5 +75,8 @@ export class StatusBar {
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
     this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
+    this.engineEl.textContent = t.connected
+      ? `Rust Native · ${t.cores} cores`
+      : `Local Preview · 901 objects`;
   }
 }

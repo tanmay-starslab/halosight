@@ -2,6 +2,7 @@ import './styles/studio.css';
 import { checkBackendHealth } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { Hdf5Modal } from './components/Hdf5Modal';
+import { HelpModal } from './components/HelpModal';
 import { ScaleRail } from './components/ScaleRail';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
@@ -17,10 +18,15 @@ function bootstrap(): void {
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
 
-  const header = new TopHeader();
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
   const spectra = new SpectraPane();
+
+  const header = new TopHeader({
+    onRecenter: () => viewport.recenterCamera(),
+    onExportCsv: () => spectra.exportCsv(),
+    onSavePng: () => viewport.exportSnapshotPng(),
+  });
 
   const handleResize = () => {
     viewport.resize();
@@ -33,15 +39,15 @@ function bootstrap(): void {
     void spectra.castRay();
   });
   const hdf5Modal = new Hdf5Modal();
+  const helpModal = new HelpModal();
 
   const body = document.createElement('div');
   body.className = 'studio-body';
   body.append(rail.el, split.el);
 
   shell.append(header.el, body, statusBar.el);
-  root.append(shell, palette.el, hdf5Modal.el);
+  root.append(shell, palette.el, hdf5Modal.el, helpModal.el, helpModal.updateEl);
 
-  // Keep WebGL2 + 2D Canvas crisp on resize & rail collapse
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
   window.addEventListener('resize', handleResize);
@@ -51,28 +57,34 @@ function bootstrap(): void {
     }
   });
 
-  // Keyboard-first studio shortcuts
   window.addEventListener('keydown', (e) => {
     const target = e.target as HTMLElement | null;
     const isInput =
       target?.tagName === 'INPUT' ||
       target?.tagName === 'TEXTAREA' ||
+      target?.tagName === 'SELECT' ||
       target?.isContentEditable;
 
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      store.patch({ paletteOpen: !store.get().paletteOpen, hdf5ModalOpen: false });
+      const next = !store.get().paletteOpen;
+      store.closeAllModals();
+      store.patch({ paletteOpen: next });
       return;
     }
 
     if (e.key === 'Escape') {
-      if (store.get().paletteOpen || store.get().hdf5ModalOpen) {
-        store.patch({ paletteOpen: false, hdf5ModalOpen: false });
+      const st = store.get();
+      if (st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
+        store.closeAllModals();
       }
       return;
     }
 
-    if (isInput || store.get().paletteOpen || store.get().hdf5ModalOpen) return;
+    const st = store.get();
+    if (isInput || st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
+      return;
+    }
 
     if (e.code === 'Space') {
       e.preventDefault();
@@ -84,13 +96,16 @@ function bootstrap(): void {
     } else if (e.key === '3') {
       store.patch({ layoutMode: 'spectra' });
     } else if (e.key === '[') {
-      store.patch({ railCollapsed: !store.get().railCollapsed });
+      store.patch({ railCollapsed: !st.railCollapsed });
     } else if (e.key.toLowerCase() === 't') {
-      store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' });
+      store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
+    } else if (e.key.toLowerCase() === 'o') {
+      store.patch({ autoOrbit: !st.autoOrbit });
+    } else if (e.key.toLowerCase() === 'r') {
+      viewport.recenterCamera();
     }
   });
 
-  // Global drag-and-drop HDF5 detection
   window.addEventListener('dragover', (e) => {
     if (e.dataTransfer?.types.includes('Files')) {
       e.preventDefault();
@@ -104,7 +119,6 @@ function bootstrap(): void {
     }
   });
 
-  // Initial resize pass + Rust cgs-server health check
   requestAnimationFrame(handleResize);
   void checkBackendHealth().then((health) => {
     if (health) {

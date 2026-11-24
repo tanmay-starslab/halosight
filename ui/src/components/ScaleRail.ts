@@ -1,22 +1,22 @@
-import { openNativeSnapshot } from '../api/client';
-import {
-  CATALOG_OBJECTS,
-  NATIVE_BENCHMARK_CLUSTER,
-  NATIVE_BENCHMARK_GALAXY,
-  SCALE_ORDER,
-  SCALES,
-} from '../data/catalog';
+import { CATALOG_OBJECTS, SCALE_ORDER, SCALES } from '../data/catalog';
 import { store } from '../state/store';
-import type { CosmicObject, ScaleId, StudioState } from '../types';
+import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
+
+function objectMassMetric(obj: CosmicObject): number {
+  if (obj.scale === 'ICM') return obj.m200c ?? obj.mstar ?? 0;
+  return obj.mstar ?? obj.m200c ?? obj.boxSize ?? 0;
+}
 
 export class ScaleRail {
   readonly el: HTMLElement;
   private scalesWrap!: HTMLElement;
+  private suitesWrap!: HTMLElement;
   private objectListEl!: HTMLElement;
   private objectCountEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
-  private pathInput!: HTMLInputElement;
-  private statusNoteEl!: HTMLElement;
+  private sortSelect!: HTMLSelectElement;
+
+  private lastListKey = '';
 
   constructor() {
     this.el = document.createElement('aside');
@@ -29,62 +29,52 @@ export class ScaleRail {
   private render(): void {
     this.el.innerHTML = `
       <div class="rail-top">
-        <span class="rail-section-title rail-hide-collapsed">Cosmic Scales</span>
-        <button class="icon-btn" style="width:24px;height:24px;border:none;background:transparent;" data-action="collapse" title="Toggle Rail ([)">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="3" y="4" width="18" height="16" rx="2"/>
-            <path d="M9 4v16"/>
+        <span class="rail-section-title rail-hide-collapsed">Cosmic Scales · 901</span>
+        <button class="icon-btn-flat" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Collapse sidebar">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+            <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
       </div>
 
       <div class="rail-scales" data-slot="scales"></div>
 
-      <div class="native-box rail-hide-collapsed">
-        <div class="rail-section-title">Local Native Engine</div>
-        <div class="native-input-row">
-          <input
-            type="text"
-            class="studio-input mono"
-            data-slot="hdf5-path"
-            placeholder="/path/to/snap_099.hdf5"
-            aria-label="Local HDF5 path"
-          />
-          <button class="mini-pill-btn" data-action="open-path" title="Open HDF5 via Rust POST /api/snapshot/open">Load</button>
-        </div>
-        <button class="benchmark-btn" data-action="load-benchmark-galaxy">
-          <span>⚡</span>
-          <span>Load Native Benchmark Galaxy</span>
-        </button>
-        <div class="benchmark-subrow">
-          <button class="mini-pill-btn" data-action="load-benchmark-cluster">Benchmark Cluster</button>
-          <button class="mini-pill-btn" data-action="open-hdf5-modal">Drop HDF5…</button>
-        </div>
-        <div class="mono" data-slot="native-note" style="font-size:10px;color:var(--text-muted);min-height:14px;"></div>
-      </div>
-
       <div class="rail-objects-wrap rail-hide-collapsed">
-        <div style="display:flex;align-items:center;justify-content:space-between;">
-          <span class="rail-section-title">Catalog Objects</span>
-          <span class="mono" data-slot="object-count" style="font-size:10px;color:var(--text-muted);"></span>
+        <div class="rail-objects-header">
+          <span class="mono" data-slot="object-count">507 of 507 galaxies</span>
+          <select class="rail-sort-select" data-slot="sort-select" aria-label="Sort objects">
+            <option value="default">Default</option>
+            <option value="mass-desc">Mass ↓</option>
+            <option value="name-asc">Name</option>
+          </select>
         </div>
+
         <input
           type="search"
           class="studio-input"
           data-slot="object-search"
-          placeholder="Filter suite, halo, cluster…"
+          placeholder="Search halo, suite, cluster…"
           aria-label="Filter objects"
         />
+
+        <div class="rail-suite-pills" data-slot="suite-pills"></div>
+
         <div class="rail-object-list" data-slot="object-list"></div>
+
+        <div class="rail-footer-actions">
+          <button class="mini-pill-btn" style="width:100%;" data-action="open-hdf5-modal">
+            + Open Local HDF5 Snapshot…
+          </button>
+        </div>
       </div>
     `;
 
     this.scalesWrap = this.el.querySelector('[data-slot="scales"]')!;
+    this.suitesWrap = this.el.querySelector('[data-slot="suite-pills"]')!;
     this.objectListEl = this.el.querySelector('[data-slot="object-list"]')!;
     this.objectCountEl = this.el.querySelector('[data-slot="object-count"]')!;
     this.searchInput = this.el.querySelector('[data-slot="object-search"]')!;
-    this.pathInput = this.el.querySelector('[data-slot="hdf5-path"]')!;
-    this.statusNoteEl = this.el.querySelector('[data-slot="native-note"]')!;
+    this.sortSelect = this.el.querySelector('[data-slot="sort-select"]')!;
 
     this.el.querySelector('[data-action="collapse"]')?.addEventListener('click', () => {
       store.patch({ railCollapsed: !store.get().railCollapsed });
@@ -94,23 +84,8 @@ export class ScaleRail {
       store.patch({ searchQuery: this.searchInput.value });
     });
 
-    this.el.querySelector('[data-action="open-path"]')?.addEventListener('click', () => {
-      const p = this.pathInput.value.trim();
-      if (p) void this.loadNativePath(p);
-    });
-
-    this.pathInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && this.pathInput.value.trim()) {
-        void this.loadNativePath(this.pathInput.value.trim());
-      }
-    });
-
-    this.el.querySelector('[data-action="load-benchmark-galaxy"]')?.addEventListener('click', () => {
-      void this.loadNativePath('benchmark://tng50-1/halo_472.hdf5', NATIVE_BENCHMARK_GALAXY);
-    });
-
-    this.el.querySelector('[data-action="load-benchmark-cluster"]')?.addEventListener('click', () => {
-      void this.loadNativePath('benchmark://tng-cluster/halo_001.hdf5', NATIVE_BENCHMARK_CLUSTER);
+    this.sortSelect.addEventListener('change', () => {
+      store.patch({ sortBy: this.sortSelect.value as CatalogSortId });
     });
 
     this.el.querySelector('[data-action="open-hdf5-modal"]')?.addEventListener('click', () => {
@@ -118,39 +93,25 @@ export class ScaleRail {
     });
   }
 
-  private async loadNativePath(path: string, preset?: CosmicObject): Promise<void> {
-    this.statusNoteEl.textContent = 'Opening HDF5 & building KD-tree…';
-    const res = await openNativeSnapshot(path, preset);
-    const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
-    store.patch({
-      engineMode: 'rust-local',
-      nativeSnapshots: [res.object, ...existing],
-    });
-    store.selectObject(res.object);
-    store.updateTelemetry({
-      voxelizeLatencyMs: res.latencyMs,
-      lastError: null,
-    });
-    this.statusNoteEl.textContent =
-      res.source === 'rust-local'
-        ? `Rust KD-tree ready in ${res.latencyMs.toFixed(1)} ms`
-        : `Ready (${res.latencyMs.toFixed(1)} ms · local synth)`;
-  }
-
   private sync(state: StudioState): void {
     this.el.classList.toggle('collapsed', state.railCollapsed);
+    if (this.searchInput.value !== state.searchQuery) {
+      this.searchInput.value = state.searchQuery;
+    }
+    if (this.sortSelect.value !== state.sortBy) {
+      this.sortSelect.value = state.sortBy;
+    }
 
-    // Render 4 scale switchers
+    // 4 cosmic scales
     this.scalesWrap.innerHTML = '';
     for (const scaleId of SCALE_ORDER) {
       const meta = SCALES[scaleId];
       const btn = document.createElement('button');
       btn.className = `scale-card${state.activeScale === scaleId ? ' active' : ''}`;
-      btn.style.setProperty('--scale-accent', meta.accentHex);
       btn.title = `${meta.id} — ${meta.rangeLabel} (${meta.statsLabel})`;
 
       if (state.railCollapsed) {
-        btn.innerHTML = `<span class="scale-badge" style="font-size:10.5px;">${meta.id}</span>`;
+        btn.innerHTML = `<span class="scale-badge" style="font-size:10px;">${meta.id}</span>`;
       } else {
         btn.innerHTML = `
           <div class="scale-card-row">
@@ -165,26 +126,76 @@ export class ScaleRail {
       this.scalesWrap.appendChild(btn);
     }
 
-    // Filter objects for active scale
-    const allObjects = [...state.nativeSnapshots, ...CATALOG_OBJECTS];
+    if (state.railCollapsed) return;
+
+    const allForScale = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter(
+      (obj) => obj.scale === state.activeScale,
+    );
+
+    // Build suite filter pills (group CAMELS-* under 'CAMELS' pill as well as exact suites)
+    const suiteCounts = new Map<string, number>();
+    for (const obj of allForScale) {
+      const key = obj.suite.startsWith('CAMELS') ? 'CAMELS' : obj.suite;
+      suiteCounts.set(key, (suiteCounts.get(key) ?? 0) + 1);
+    }
+    const suiteKeys = Array.from(suiteCounts.entries())
+      .sort((a, b) => b[1] - a[1])
+      .map(([k]) => k);
+
+    const listKey = `${state.activeScale}|${state.suiteFilter}|${state.searchQuery}|${state.sortBy}|${state.nativeSnapshots.length}|${state.activeObject.id}`;
+    if (listKey === this.lastListKey) return;
+    this.lastListKey = listKey;
+
+    // Render suite pills
+    const pillsFrag = document.createDocumentFragment();
+    const makePill = (label: string, value: string) => {
+      const btn = document.createElement('button');
+      btn.className = `suite-pill${state.suiteFilter === value ? ' active' : ''}`;
+      btn.textContent = label;
+      btn.addEventListener('click', () => store.patch({ suiteFilter: value }));
+      return btn;
+    };
+    pillsFrag.appendChild(makePill('All', 'ALL'));
+    for (const s of suiteKeys) {
+      const shortLabel = s.length > 16 ? `${s.slice(0, 15)}…` : s;
+      pillsFrag.appendChild(makePill(shortLabel, s));
+    }
+    this.suitesWrap.innerHTML = '';
+    this.suitesWrap.appendChild(pillsFrag);
+
+    // Filter + sort objects
     const q = state.searchQuery.trim().toLowerCase();
-    const filtered = allObjects.filter((obj) => {
-      if (obj.scale !== state.activeScale) return false;
+    let filtered = allForScale.filter((obj) => {
+      if (state.suiteFilter !== 'ALL') {
+        if (state.suiteFilter === 'CAMELS') {
+          if (!obj.suite.startsWith('CAMELS')) return false;
+        } else if (obj.suite !== state.suiteFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
       return (
         obj.name.toLowerCase().includes(q) ||
         obj.suite.toLowerCase().includes(q) ||
-        obj.massLabel.toLowerCase().includes(q)
+        obj.massLabel.toLowerCase().includes(q) ||
+        obj.id.toLowerCase().includes(q)
       );
     });
 
-    const scaleMeta = SCALES[state.activeScale];
-    this.objectCountEl.textContent = `${filtered.length} / ${scaleMeta.objectCount}`;
+    if (state.sortBy === 'mass-desc') {
+      filtered = [...filtered].sort((a, b) => objectMassMetric(b) - objectMassMetric(a));
+    } else if (state.sortBy === 'name-asc') {
+      filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name));
+    }
 
-    this.objectListEl.innerHTML = '';
+    const scaleMeta = SCALES[state.activeScale];
+    this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
+
+    const frag = document.createDocumentFragment();
     for (const obj of filtered) {
       const item = document.createElement('button');
       item.className = `object-item${state.activeObject.id === obj.id ? ' active' : ''}`;
+      item.dataset.objectId = obj.id;
       item.innerHTML = `
         <div class="object-name">${obj.name}</div>
         <div class="object-meta">
@@ -193,8 +204,10 @@ export class ScaleRail {
         </div>
       `;
       item.addEventListener('click', () => store.selectObject(obj));
-      this.objectListEl.appendChild(item);
+      frag.appendChild(item);
     }
+    this.objectListEl.innerHTML = '';
+    this.objectListEl.appendChild(frag);
   }
 
   private selectScale(scaleId: ScaleId): void {
@@ -204,7 +217,7 @@ export class ScaleRail {
     if (first) {
       store.selectObject(first);
     } else {
-      store.patch({ activeScale: scaleId });
+      store.patch({ activeScale: scaleId, suiteFilter: 'ALL' });
     }
   }
 }
