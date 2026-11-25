@@ -1,5 +1,6 @@
 import { store } from '../state/store';
 import type { StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
 
 export class SplitPane {
   readonly el: HTMLElement;
@@ -7,6 +8,7 @@ export class SplitPane {
   private divider: HTMLElement;
   private rightPane: HTMLElement;
   private ratio = 0.52;
+  private lastLayout: StudioState['layoutMode'] | null = null;
   private onResizeCb?: () => void;
 
   constructor(leftChild: HTMLElement, rightChild: HTMLElement, onResize?: () => void) {
@@ -20,7 +22,7 @@ export class SplitPane {
 
     this.divider = document.createElement('div');
     this.divider.className = 'split-divider';
-    this.divider.title = 'Drag to resize panes';
+    this.divider.title = 'Drag to resize panes (double-click to reset)';
 
     this.rightPane = document.createElement('section');
     this.rightPane.className = 'split-pane';
@@ -48,6 +50,7 @@ export class SplitPane {
     const onUp = () => {
       if (!dragging) return;
       dragging = false;
+      this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
@@ -57,18 +60,47 @@ export class SplitPane {
     this.divider.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       dragging = true;
+      this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
     });
+
+    this.divider.addEventListener('dblclick', () => {
+      uisfx.play('click');
+      this.ratio = 0.52;
+      this.applySizes(store.get().layoutMode);
+      window.setTimeout(() => this.onResizeCb?.(), 270);
+    });
   }
 
   private sync(state: StudioState): void {
+    const modeChanged = this.lastLayout !== null && this.lastLayout !== state.layoutMode;
     this.applySizes(state.layoutMode);
+    if (modeChanged) {
+      this.triggerLayoutTransition(state.layoutMode);
+      window.setTimeout(() => this.onResizeCb?.(), 270);
+    }
+    this.lastLayout = state.layoutMode;
     requestAnimationFrame(() => this.onResizeCb?.());
   }
 
+  private triggerLayoutTransition(mode: StudioState['layoutMode']): void {
+    const targets =
+      mode === '3d'
+        ? [this.leftPane]
+        : mode === 'spectra'
+          ? [this.rightPane]
+          : [this.leftPane, this.rightPane];
+    for (const pane of targets) {
+      pane.classList.remove('pane-enter');
+      void pane.offsetWidth;
+      pane.classList.add('pane-enter');
+    }
+  }
+
   private applySizes(mode: StudioState['layoutMode']): void {
+    this.el.dataset.layout = mode;
     if (mode === '3d') {
       this.leftPane.classList.remove('hidden');
       this.rightPane.classList.add('hidden');

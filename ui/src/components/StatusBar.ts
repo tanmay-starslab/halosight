@@ -1,8 +1,11 @@
 import { store } from '../state/store';
 import type { StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+import { GITHUB_REPO_URL } from './TopHeader';
 
 export class StatusBar {
   readonly el: HTMLElement;
+  private dotEl!: HTMLElement;
   private snapshotEl!: HTMLElement;
   private cellsEl!: HTMLElement;
   private rayLatEl!: HTMLElement;
@@ -20,10 +23,10 @@ export class StatusBar {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="status-group">
-        <span class="status-item">
+      <div class="status-group status-group-left">
+        <span class="status-item status-snapshot-item">
           <span class="status-dot" data-slot="engine-dot"></span>
-          <span class="status-val" data-slot="snapshot"></span>
+          <span class="status-val status-snapshot-val" data-slot="snapshot"></span>
         </span>
         <span class="status-sep"></span>
         <span class="status-item mono">
@@ -52,11 +55,12 @@ export class StatusBar {
         <span class="status-sep"></span>
         <a
           class="status-link-btn"
-          href="https://github.com/tanmay-starslab/cosmic-gas-studio"
+          href="${GITHUB_REPO_URL}"
           target="_blank"
           rel="noopener noreferrer"
           title="Cosmic Gas Studio on GitHub (Issues &amp; Releases)"
           style="text-decoration:none;"
+          data-action="open-github"
         >
           GitHub ↗
         </a>
@@ -67,6 +71,7 @@ export class StatusBar {
       </div>
     `;
 
+    this.dotEl = this.el.querySelector('[data-slot="engine-dot"]')!;
     this.snapshotEl = this.el.querySelector('[data-slot="snapshot"]')!;
     this.cellsEl = this.el.querySelector('[data-slot="cells"]')!;
     this.rayLatEl = this.el.querySelector('[data-slot="ray-lat"]')!;
@@ -75,7 +80,12 @@ export class StatusBar {
     this.engineEl = this.el.querySelector('[data-slot="engine-label"]')!;
 
     this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openHelp('credits');
+    });
+
+    this.el.querySelector('[data-action="open-github"]')?.addEventListener('click', () => {
+      uisfx.play('click');
     });
   }
 
@@ -83,8 +93,13 @@ export class StatusBar {
     const t = state.telemetry;
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+
+    this.dotEl.classList.toggle('connected', t.connected);
+
     if (!isLocal) {
-      this.snapshotEl.textContent = `[${obj.scale}] ${obj.name} · 256³ × 5 LOD · HF SSD Proxy`;
+      const snapLabel = `[${obj.scale}] ${obj.name} · 256³ × 5 LOD · HF SSD Proxy`;
+      this.snapshotEl.textContent = snapLabel;
+      this.snapshotEl.title = snapLabel;
       this.cellsEl.textContent = '256³ × 5 LOD';
       this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
       this.voxLatEl.textContent = '< 2 ms SSD';
@@ -95,7 +110,9 @@ export class StatusBar {
       return;
     }
 
-    this.snapshotEl.textContent = `[Local HDF5] ${t.snapshotLabel}`;
+    const localLabel = `[Local HDF5] ${t.snapshotLabel}`;
+    this.snapshotEl.textContent = localLabel;
+    this.snapshotEl.title = localLabel;
     this.cellsEl.textContent = t.activeCells.toLocaleString();
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;

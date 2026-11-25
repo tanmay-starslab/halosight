@@ -1,3 +1,4 @@
+import { SCALE_PHYSICS } from '../api/client';
 import { NATIVE_BENCHMARK_GALAXY, TRANSFER_PRESETS } from '../data/catalog';
 import type {
   CosmicObject,
@@ -126,7 +127,10 @@ export class StudioStore {
     this.state = { ...this.state, ...partial };
 
     if (changed.has('theme')) {
+      document.documentElement.classList.add('theme-switching');
       document.documentElement.setAttribute('data-theme', this.state.theme);
+      void document.documentElement.offsetWidth;
+      requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching'));
       try {
         localStorage.setItem('cgs-theme', this.state.theme);
       } catch {
@@ -142,11 +146,26 @@ export class StudioStore {
   selectObject(obj: CosmicObject): void {
     const scaleChanged = obj.scale !== this.state.activeScale;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const scaleCfg = SCALE_PHYSICS[obj.scale];
+    const nextRay = scaleChanged
+      ? { ...this.state.ray, impactB: scaleCfg.defaultImpactB }
+      : { ...this.state.ray, impactB: Math.max(0, Math.min(0.92, this.state.ray.impactB)) };
+    const nextSpectraControls = scaleChanged
+      ? { ...this.state.spectraControls, velWindow: scaleCfg.defaultVelWindow }
+      : {
+          ...this.state.spectraControls,
+          velWindow: Math.max(
+            scaleCfg.minVelWindow,
+            Math.min(scaleCfg.maxVelWindow, this.state.spectraControls.velWindow),
+          ),
+        };
     this.patch({
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       activeScale: obj.scale,
       activeObject: obj,
       suiteFilter: scaleChanged ? 'ALL' : this.state.suiteFilter,
+      ray: nextRay,
+      spectraControls: nextSpectraControls,
       zoomCenter: [0, 0, 0],
       zoomHalfExtent: obj.boxSize / 2,
       lodLevel: 3,
@@ -221,14 +240,28 @@ export class StudioStore {
   }
 
   updateRay(partial: Partial<StudioState['ray']>): void {
+    const merged = { ...this.state.ray, ...partial };
     this.patch({
-      ray: { ...this.state.ray, ...partial },
+      ray: {
+        impactB: Math.max(0, Math.min(0.92, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
+        azimuthDeg: ((Number.isFinite(merged.azimuthDeg) ? merged.azimuthDeg : 0) % 360 + 360) % 360,
+        inclinationDeg: Math.max(5, Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64)),
+      },
     });
   }
 
   updateSpectraControls(partial: Partial<StudioState['spectraControls']>): void {
+    const merged = { ...this.state.spectraControls, ...partial };
+    const scaleCfg = SCALE_PHYSICS[this.state.activeScale];
     this.patch({
-      spectraControls: { ...this.state.spectraControls, ...partial },
+      spectraControls: {
+        ...merged,
+        rUV: Math.max(300, Math.min(150000, merged.rUV)),
+        rEUV: Math.max(300, Math.min(150000, merged.rEUV)),
+        rXray: Math.max(300, Math.min(150000, merged.rXray)),
+        snr: Math.max(2, Math.min(100, Math.round(merged.snr))),
+        velWindow: Math.max(scaleCfg.minVelWindow, Math.min(scaleCfg.maxVelWindow, merged.velWindow)),
+      },
     });
   }
 

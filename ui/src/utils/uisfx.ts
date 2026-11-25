@@ -1,5 +1,5 @@
 /**
- * Tactile subtle UI sound effects (glass micro-clicks) via Web Audio API.
+ * Tactile subtle UI sound effects (liquid-glass micro-clicks) via Web Audio API.
  * Mirrors preference to localStorage (`cgs.sfx` and `tng.sfx`) so the embedded
  * unified3d iframe (`viewer3d.js` / `uisound.js`) stays in sync.
  */
@@ -16,7 +16,7 @@ export type UiCue =
 
 const STORAGE_KEY = 'cgs.sfx';
 const PORTAL_KEY = 'tng.sfx';
-const RATE_LIMIT_MS = 95;
+const RATE_LIMIT_MS = 85;
 
 class UiSoundEngine {
   private ctx: AudioContext | null = null;
@@ -27,19 +27,44 @@ class UiSoundEngine {
   constructor() {
     this.enabled = this.readInitialState();
     this.syncPortalKey();
+    this.bindLifecycle();
   }
 
   private readInitialState(): boolean {
     try {
       const params = new URLSearchParams(window.location.search);
       if (params.get('sfx') === 'off') return false;
-      const saved = localStorage.getItem(STORAGE_KEY);
+      if (params.get('sfx') === 'on') return true;
+      const saved = localStorage.getItem(STORAGE_KEY) ?? localStorage.getItem(PORTAL_KEY);
       if (saved === 'off') return false;
       if (saved === 'on') return true;
     } catch {
       // ignore storage errors
     }
     return true;
+  }
+
+  private bindLifecycle(): void {
+    if (typeof window === 'undefined') return;
+    const unlock = () => {
+      if (this.enabled) {
+        this.ensureContext();
+      }
+      window.removeEventListener('pointerdown', unlock, true);
+      window.removeEventListener('keydown', unlock, true);
+    };
+    window.addEventListener('pointerdown', unlock, true);
+    window.addEventListener('keydown', unlock, true);
+
+    window.addEventListener('storage', (ev) => {
+      if (ev.key !== STORAGE_KEY && ev.key !== PORTAL_KEY) return;
+      if (ev.newValue !== 'on' && ev.newValue !== 'off') return;
+      const next = ev.newValue === 'on';
+      if (next !== this.enabled) {
+        this.enabled = next;
+        for (const fn of this.listeners) fn(this.enabled);
+      }
+    });
   }
 
   private syncPortalKey(): void {
@@ -112,8 +137,27 @@ class UiSoundEngine {
     this.lastPlayedAt = nowMs;
 
     const ctx = this.ensureContext();
-    if (!ctx || ctx.state !== 'running') return;
+    if (!ctx) return;
 
+    if (ctx.state === 'suspended') {
+      void ctx
+        .resume()
+        .then(() => {
+          if (ctx.state === 'running') {
+            this.synthesize(ctx, cue);
+          }
+        })
+        .catch(() => {
+          // ignore autoplay block
+        });
+      return;
+    }
+
+    if (ctx.state !== 'running') return;
+    this.synthesize(ctx, cue);
+  }
+
+  private synthesize(ctx: AudioContext, cue: UiCue): void {
     const t = ctx.currentTime;
     const tone = (
       freqStart: number,
@@ -124,49 +168,55 @@ class UiSoundEngine {
       delay = 0,
     ) => {
       const osc = ctx.createOscillator();
+      const filter = ctx.createBiquadFilter();
       const gain = ctx.createGain();
       osc.type = type;
       osc.frequency.setValueAtTime(freqStart, t + delay);
       if (freqEnd !== freqStart) {
         osc.frequency.exponentialRampToValueAtTime(Math.max(40, freqEnd), t + delay + dur);
       }
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2800, t + delay);
+
       gain.gain.setValueAtTime(0.0001, t + delay);
-      gain.gain.linearRampToValueAtTime(gainPeak, t + delay + 0.004);
+      gain.gain.linearRampToValueAtTime(gainPeak, t + delay + 0.0035);
       gain.gain.exponentialRampToValueAtTime(0.0001, t + delay + dur);
 
-      osc.connect(gain);
+      osc.connect(filter);
+      filter.connect(gain);
       gain.connect(ctx.destination);
       osc.start(t + delay);
-      osc.stop(t + delay + dur + 0.01);
+      osc.stop(t + delay + dur + 0.012);
     };
 
     switch (cue) {
       case 'scale':
-        tone(520, 740, 0.045, 0.055, 'triangle', 0);
-        tone(1040, 980, 0.032, 0.025, 'sine', 0.014);
+        tone(540, 760, 0.048, 0.052, 'triangle', 0);
+        tone(1080, 1020, 0.034, 0.022, 'sine', 0.013);
         break;
       case 'select':
-        tone(680, 560, 0.028, 0.04, 'sine', 0);
+        tone(700, 580, 0.026, 0.038, 'sine', 0);
         break;
       case 'popover-open':
-        tone(440, 660, 0.042, 0.042, 'sine', 0);
+        tone(460, 680, 0.042, 0.04, 'sine', 0);
         break;
       case 'popover-close':
-        tone(600, 390, 0.036, 0.036, 'sine', 0);
+        tone(600, 400, 0.034, 0.034, 'sine', 0);
         break;
       case 'ray':
-        tone(820, 1280, 0.055, 0.042, 'sine', 0);
-        tone(1640, 1180, 0.04, 0.02, 'triangle', 0.018);
+        tone(840, 1300, 0.054, 0.04, 'sine', 0);
+        tone(1680, 1220, 0.038, 0.018, 'triangle', 0.016);
         break;
       case 'toggle-on':
-        tone(540, 820, 0.04, 0.048, 'sine', 0);
+        tone(560, 840, 0.04, 0.044, 'sine', 0);
         break;
       case 'toggle-off':
-        tone(720, 460, 0.038, 0.042, 'sine', 0);
+        tone(720, 460, 0.038, 0.038, 'sine', 0);
         break;
       case 'click':
       default:
-        tone(760, 620, 0.022, 0.032, 'sine', 0);
+        tone(780, 640, 0.02, 0.03, 'sine', 0);
         break;
     }
   }

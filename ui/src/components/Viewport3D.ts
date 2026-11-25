@@ -6,19 +6,27 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
   return Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
 }
 
+const RAPID_SWITCH_DEBOUNCE_MS = 55;
+
 /**
  * Unified single-workspace 3D stage backed by `/portals/unified3d/index.html`
  * (`viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` +
- * `hands.js` + `temet.js` + `cloudy_emissivity.js`).
+ * `headctl.js` + `temet.js` + `cloudy_emissivity.js`).
  *
  * - Hosted 901 catalog objects stream real 5-level 256^3 HF cubes via `/api/hf-cache` SSD proxy.
  * - Local HDF5 snapshots stream live 5-level Rust cubes via `/api/local-viz/`.
+ * - Uses monotonic `activeLoadId` + outgoing `cgs-cancel-load` disposal + 55 ms switch coalescing
+ *   for zero race conditions or WebGL context leaks during rapid scale/object switching.
  */
 export class Viewport3D {
   readonly el: HTMLElement;
   private iframe: HTMLIFrameElement | null = null;
   private mountedKey = '';
+  private activeLoadId = 0;
+  private iframeReady = false;
+  private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
+  private ignoreNextOrbitSync = false;
   private onMessageBound: (ev: MessageEvent) => void;
   private unsubscribe: () => void;
 
@@ -35,25 +43,32 @@ export class Viewport3D {
       if (!this.iframe) return;
 
       if (changed.has('theme')) {
+        this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
         this.post({ type: 'cgs-set-theme', theme: state.theme });
       }
 
       if (changed.has('layers')) {
+        this.post({ type: 'cgs-toggle-layer', layer: 'gas', value: state.layers.gas });
         this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
         this.post({ type: 'cgs-toggle-layer', layer: 'dust', value: state.layers.dust });
+        this.post({ type: 'cgs-toggle-layer', layer: 'dustLaw', value: state.layers.dustLaw });
         this.post({ type: 'cgs-toggle-layer', layer: 'virialShell', value: state.layers.virialShell });
         this.post({ type: 'cgs-toggle-layer', layer: 'sightline', value: state.layers.sightline });
       }
 
       if (changed.has('autoOrbit')) {
-        this.post({ type: 'cgs-set-orbit', value: state.autoOrbit });
+        if (this.ignoreNextOrbitSync) {
+          this.ignoreNextOrbitSync = false;
+        } else {
+          this.post({ type: 'cgs-set-orbit', value: state.autoOrbit });
+        }
       }
 
       if (changed.has('activeObject') || changed.has('nativeSnapshots')) {
         const nextKey = this.objectReloadKey(state.activeObject);
         if (nextKey !== this.mountedKey) {
           this.mountedKey = nextKey;
-          this.reloadManifest(state);
+          this.scheduleReload();
         }
       }
 
@@ -73,7 +88,16 @@ export class Viewport3D {
   }
 
   private objectReloadKey(obj: CosmicObject): string {
-    return `${obj.id}|${obj.hdf5Path ?? ''}|${obj.vizBaseUrl ?? ''}|${obj.scale}|${obj.suite}|${obj.boxSize}`;
+    return [
+      obj.id,
+      obj.hdf5Path ?? '',
+      obj.vizBaseUrl ?? '',
+      obj.vizManifestUrl ?? '',
+      obj.scale,
+      obj.suite,
+      obj.boxSize,
+      obj.cells,
+    ].join('|');
   }
 
   private buildParams(state: StudioState): Record<string, string | number | null> {
@@ -109,8 +133,9 @@ export class Viewport3D {
     };
   }
 
-  private buildIframeUrl(state: StudioState): string {
+  private buildIframeUrl(state: StudioState, loadId: number): string {
     const params = new URLSearchParams();
+    params.set('load_id', String(loadId));
     params.set('theme', state.theme);
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
@@ -129,30 +154,49 @@ export class Viewport3D {
   private ensureMounted(state: StudioState): void {
     if (this.iframe) return;
     this.mountedKey = this.objectReloadKey(state.activeObject);
+    this.activeLoadId += 1;
+    this.iframeReady = false;
     const iframe = document.createElement('iframe');
     iframe.className = 'local3d-iframe';
     iframe.style.width = '100%';
     iframe.style.height = '100%';
     iframe.style.border = '0';
     iframe.style.display = 'block';
-    iframe.style.background = '#05070b';
+    iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
     iframe.title = 'Cosmic Gas Studio Unified 3D Renderer';
     iframe.allow = 'camera; microphone; fullscreen; accelerometer; gyroscope';
-    iframe.setAttribute('allowfullscreen', 'true');
-    iframe.src = this.buildIframeUrl(state);
+    iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
     this.el.appendChild(iframe);
   }
 
-  private reloadManifest(state: StudioState): void {
-    if (this.iframe) {
-      const url = new URL(this.buildIframeUrl(state), window.location.origin);
+  private scheduleReload(): void {
+    // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
+    this.activeLoadId += 1;
+    this.iframeReady = false;
+    const targetLoadId = this.activeLoadId;
+
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
+      this.reloadTimer = null;
+    }
+
+    // Tell the outgoing stage to immediately cancel fetches and free its WebGL2 context
+    this.postRaw({ type: 'cgs-cancel-load', loadId: targetLoadId });
+
+    // Coalesce rapid scale/object switches so only the final target mounts
+    this.reloadTimer = window.setTimeout(() => {
+      this.reloadTimer = null;
+      if (targetLoadId !== this.activeLoadId || !this.iframe) return;
+      const latest = store.get();
+      this.mountedKey = this.objectReloadKey(latest.activeObject);
+      const url = new URL(this.buildIframeUrl(latest, targetLoadId), window.location.origin);
       url.searchParams.set('_v', String(Date.now()));
       this.iframe.src = url.toString();
-    }
+    }, RAPID_SWITCH_DEBOUNCE_MS);
   }
 
-  private post(payload: Record<string, unknown>): void {
+  private postRaw(payload: Record<string, unknown>): void {
     try {
       this.iframe?.contentWindow?.postMessage(payload, '*');
     } catch {
@@ -160,10 +204,34 @@ export class Viewport3D {
     }
   }
 
+  private post(payload: Record<string, unknown>): void {
+    if (!this.iframeReady) return;
+    this.postRaw(payload);
+  }
+
+  private syncLiveStateAfterReady(): void {
+    const state = store.get();
+    this.post({ type: 'cgs-set-theme', theme: state.theme });
+    this.post({
+      type: 'cgs-sync-ray',
+      impactB: state.ray.impactB,
+      azimuthDeg: state.ray.azimuthDeg,
+      inclinationDeg: state.ray.inclinationDeg,
+    });
+    if (state.autoOrbit) {
+      this.post({ type: 'cgs-set-orbit', value: true });
+    }
+  }
+
   private handleMessage(ev: MessageEvent): void {
     if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
+
+    // Drop any late message belonging to a superseded load generation
+    if (typeof msg.loadId === 'number' && msg.loadId !== 0 && msg.loadId !== this.activeLoadId) {
+      return;
+    }
 
     if (msg.type === 'cgs-ray-selected') {
       const impactB = Number(msg.impactB);
@@ -174,9 +242,17 @@ export class Viewport3D {
         store.updateRay({ impactB, azimuthDeg, inclinationDeg });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
+      this.iframeReady = true;
       store.updateTelemetry({ lastError: null });
+      this.syncLiveStateAfterReady();
     } else if (msg.type === 'cgs-handsfree-state') {
       store.patch({ handsFree: Boolean(msg.active) });
+    } else if (msg.type === 'cgs-orbit-state') {
+      const active = Boolean(msg.active);
+      if (store.get().autoOrbit !== active) {
+        this.ignoreNextOrbitSync = true;
+        store.patch({ autoOrbit: active });
+      }
     }
   }
 
@@ -197,6 +273,13 @@ export class Viewport3D {
   }
 
   dispose(): void {
+    if (this.reloadTimer !== null) {
+      window.clearTimeout(this.reloadTimer);
+      this.reloadTimer = null;
+    }
+    this.activeLoadId += 1;
+    this.iframeReady = false;
+    this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
     this.unsubscribe();
     this.iframe?.remove();

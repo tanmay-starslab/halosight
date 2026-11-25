@@ -2,6 +2,7 @@ import { checkForUpdates } from '../api/client';
 import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import type { HelpTabId, UpdateCheckResult } from '../types';
+import { uisfx } from '../utils/uisfx';
 import { COSMIC_LOGO_SVG } from './TopHeader';
 
 const BIBTEX_ALL = `@article{Nelson2019TNG,
@@ -120,6 +121,40 @@ const HELP_TABS: HelpTabDef[] = [
   { id: 'credits', label: 'Data Credits' },
 ];
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+async function copyTextReliable(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback (e.g. non-secure http://127.0.0.1 context)
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export class HelpModal {
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
@@ -180,14 +215,21 @@ export class HelpModal {
       btn.className = 'help-tab-btn';
       btn.dataset.helpTab = tab.id;
       btn.textContent = tab.label;
-      btn.addEventListener('click', () => store.patch({ helpTab: tab.id }));
+      btn.addEventListener('click', () => {
+        if (store.get().helpTab !== tab.id) uisfx.play('select');
+        store.patch({ helpTab: tab.id });
+      });
       this.tabListEl.appendChild(btn);
     }
 
     this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) store.patch({ helpModalOpen: false });
+      if (e.target === this.el) {
+        uisfx.play('popover-close');
+        store.patch({ helpModalOpen: false });
+      }
     });
     this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
+      uisfx.play('popover-close');
       store.patch({ helpModalOpen: false });
     });
   }
@@ -199,12 +241,16 @@ export class HelpModal {
 
     this.contentEl.innerHTML = this.getTabHtml(tab);
     this.contentEl.scrollTop = 0;
+    this.contentEl.classList.remove('help-tab-enter');
+    void this.contentEl.offsetWidth;
+    this.contentEl.classList.add('help-tab-enter');
 
     const copyBtn = this.contentEl.querySelector<HTMLButtonElement>('[data-action="copy-bibtex"]');
     if (copyBtn) {
       copyBtn.addEventListener('click', () => {
-        void navigator.clipboard?.writeText(BIBTEX_ALL).then(() => {
-          copyBtn.textContent = 'Copied BibTeX ✓';
+        void copyTextReliable(BIBTEX_ALL).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          copyBtn.textContent = ok ? 'Copied BibTeX ✓' : 'Select & Copy Below';
           window.setTimeout(() => {
             copyBtn.textContent = 'Copy All BibTeX';
           }, 2200);
@@ -220,7 +266,7 @@ export class HelpModal {
           <h3>Quick Start</h3>
           <p><strong>Cosmic Gas Studio</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
-            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to jump across all <strong>901 catalog objects</strong> immediately.</li>
+            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
             <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
             <li><strong>Synthesize 16-Ion Spectra:</strong> Press <kbd>Space</kbd> or drag the impact parameter <em>b</em>, azimuth φ, inclination θ, resolving power <em>R</em>, and <em>S/N</em> sliders in the Spectra pane.</li>
@@ -243,11 +289,11 @@ export class HelpModal {
       case 'layers':
         return `
           <h3>3D Layers (Gas, Stars, Dust, Virial R₂₀₀c Shell)</h3>
-          <p>Open the <strong>Layers</strong> popover in the 3D bottom dock (or the <strong>View</strong> menu) to toggle multi-component astrophysical overlays:</p>
+          <p>Open the <strong>Controls</strong> drawer in the 3D bottom dock (or the <strong>View</strong> menu) to toggle multi-component astrophysical overlays:</p>
           <ul>
             <li><strong>Gas Volume:</strong> GPU WebGL2 3D ray-marched gas cube (Column Density, CLOUDY Surface Brightness, 3D Volume, or 2D Slice).</li>
-            <li><strong>Stars / Stellar Light:</strong> 3D procedural &amp; catalog-scaled stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with Gaussian point-sprite shaders and K/G/B stellar colors. Includes a live <em>Brightness</em> slider.</li>
-            <li><strong>Dust Lanes / Extinction:</strong> 3D filamentary dark dust lanes aligned with the midplane disk / cold ISM filaments. Includes a live <em>Opacity</em> slider.</li>
+            <li><strong>Stars / Stellar Light:</strong> 3D procedural &amp; catalog-scaled stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with Lupton asinh RGB mapping. Includes live <em>Brightness</em> and <em>μ₀</em> controls.</li>
+            <li><strong>Dust Lanes / Extinction:</strong> 3D filamentary dark dust lanes aligned with the midplane disk / cold ISM filaments across 5 attenuation laws (SKIRT, Temet MW, Calzetti+00, CCM89, Pei+92).</li>
             <li><strong>Virial R₂₀₀c Reference Shell:</strong> Crisp geodesic wireframe sphere marking the virial radius R₂₀₀c.</li>
             <li><strong>3D Sightline Ray &amp; Bounding Box:</strong> Interactive quasar/background sightline beam showing entry/exit nodes and impact parameter vector <em>b</em>.</li>
           </ul>
@@ -255,13 +301,13 @@ export class HelpModal {
       case 'transfer':
         return `
           <h3>Transfer Functions, Colormaps &amp; Camera Orbit</h3>
-          <p>Open the <strong>Transfer</strong> popover in the bottom dock to sculpt volume visibility in real time:</p>
+          <p>Open the <strong>Controls</strong> drawer in the bottom dock to sculpt volume visibility in real time:</p>
           <ul>
-            <li><strong>Presets:</strong> <code>Standard</code>, <code>Filaments</code>, <code>Core</code>, <code>Shells</code>, and <code>High-Contrast</code> tune opacity gain, floor threshold, and gamma simultaneously.</li>
+            <li><strong>Presets:</strong> <code>Ramp</code>, <code>Thor</code>, <code>Nelson+16</code>, <code>Iso</code>, and <code>Clouds</code> tune opacity gain, floor threshold, 2D gradient weighting, and gamma simultaneously.</li>
             <li><strong>Opacity / Density Gain (0.2–4.0):</strong> Controls optical depth and volumetric integration strength.</li>
             <li><strong>Floor Cut (0.0–0.6):</strong> Clips low-density background noise directly in the GLSL3 shader (<code>uFloor</code>).</li>
             <li><strong>Gamma / Contrast (0.4–2.5):</strong> Non-linear dynamic range curve (<code>uGamma</code>).</li>
-            <li><strong>Colormaps:</strong> Perceptually uniform <code>Inferno</code>, <code>Viridis</code>, <code>Plasma</code>, <code>Magma</code>, <code>Cividis</code>, and <code>Grayscale</code>.</li>
+            <li><strong>Colormaps:</strong> Perceptually uniform <code>Inferno</code>, <code>Viridis</code>, <code>Plasma</code>, <code>Magma</code>, <code>Cividis</code>, <code>TNG Dusk</code>, <code>Ice</code>, <code>Coolwarm</code>, and <code>Grayscale</code>.</li>
             <li><strong>Z-Slice / Clipping Plane:</strong> Slice through the 3D volume interactively along Z, or switch to <strong>2D Slice</strong> render mode for a crisp cross-section.</li>
             <li><strong>Hands-Free Auto-Orbit (<kbd>O</kbd>) &amp; Re-center (<kbd>R</kbd>):</strong> Continuous smooth turntable orbit that automatically pauses while you drag; view presets (<code>Iso</code>, <code>Face</code>, <code>Edge</code>, <code>Top</code>) snap instantly.</li>
           </ul>
@@ -269,7 +315,7 @@ export class HelpModal {
       case 'cloudy':
         return `
           <h3>CLOUDY c17.03 12-Line Emission (SB)</h3>
-          <p>Switch Render Mode to <strong>Emission (SB)</strong> in the bottom dock's Field popover to integrate physical line surface brightness in <span class="mono">log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²]</span> with cosmological <span class="mono">(1+z)⁻⁴</span> dimming:</p>
+          <p>Switch Render Mode to <strong>Emission (SB)</strong> in the 3D Controls drawer to integrate physical line surface brightness in <span class="mono">log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²]</span> with cosmological <span class="mono">(1+z)⁻⁴</span> dimming:</p>
           <ul>
             <li><strong>Optical:</strong> Hα 6563 Å, [O II] 3727/29 Å, [O III] 5007 Å, [N II] 6583 Å</li>
             <li><strong>NUV:</strong> Mg II 2796/03 Å</li>
@@ -299,14 +345,15 @@ export class HelpModal {
           <table class="help-table">
             <thead><tr><th>Key</th><th>Action</th></tr></thead>
             <tbody>
-              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (search 901 objects, fields, lines)</td></tr>
+              <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search 901 objects, fields, lines)</td></tr>
               <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
               <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
+              <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
               <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
               <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
               <tr><td><kbd>T</kbd></td><td>Toggle Obsidian Dark / Warm Alabaster Light Theme</td></tr>
-              <tr><td><kbd>Esc</kbd></td><td>Close open modal or popover</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover</td></tr>
             </tbody>
           </table>
         `;
@@ -328,7 +375,7 @@ export class HelpModal {
             <li><strong>ISM / Sub-ISM Suites:</strong> TIGRESS (Kim &amp; Ostriker 2017), STARFORGE (Grudić et al. 2021), RTML-Athena++, Gronke &amp; Oh cloud-crushing, McCourt et al. thermal instability mist.</li>
             <li><strong>CLOUDY c17.03 &amp; ATLAS Portals:</strong> Ferland et al. (2017) with FG11 UVB; ISM-ATLAS, CGM-ATLAS, ICM-ATLAS, and IGM-ATLAS web portals.</li>
           </ul>
-          <pre class="bibtex-box mono">${BIBTEX_ALL.replace(/</g, '&lt;')}</pre>
+          <pre class="bibtex-box mono">${escapeHtml(BIBTEX_ALL)}</pre>
         `;
     }
   }
@@ -354,9 +401,13 @@ export class HelpModal {
 
     this.updateBodyEl = this.updateEl.querySelector('[data-slot="update-body"]')!;
     this.updateEl.addEventListener('click', (e) => {
-      if (e.target === this.updateEl) store.patch({ updateModalOpen: false });
+      if (e.target === this.updateEl) {
+        uisfx.play('popover-close');
+        store.patch({ updateModalOpen: false });
+      }
     });
     this.updateEl.querySelector('[data-action="close-update"]')?.addEventListener('click', () => {
+      uisfx.play('popover-close');
       store.patch({ updateModalOpen: false });
     });
   }
@@ -370,6 +421,12 @@ export class HelpModal {
         ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
         : `You are up to date on v${res.current_version}`;
 
+    const badgeClass = res.update_available
+      ? 'update-dot update-dot-available'
+      : res.status === 'offline'
+        ? 'update-dot update-dot-offline'
+        : 'update-dot update-dot-ok';
+
     const bestAsset = res.assets?.[0];
     const primaryHref = bestAsset?.browser_download_url || res.release_url;
     const primaryLabel = res.update_available
@@ -380,19 +437,31 @@ export class HelpModal {
 
     this.updateBodyEl.innerHTML = `
       <div class="update-status-box">
-        <div style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${statusLine}</div>
-        <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:4px;">
-          Current: v${res.current_version} · Latest: v${res.latest_version} · ${res.platform}/${res.arch}
+        <div class="update-status-head">
+          <span class="${badgeClass}" aria-hidden="true"></span>
+          <span style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${escapeHtml(statusLine)}</span>
         </div>
-        ${res.notes ? `<div style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;max-height:110px;overflow-y:auto;white-space:pre-wrap;">${res.notes.slice(0, 500)}</div>` : ''}
+        <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:5px;">
+          Current: v${escapeHtml(res.current_version)} · Latest: v${escapeHtml(res.latest_version)} · ${escapeHtml(res.platform)}/${escapeHtml(res.arch)}
+        </div>
+        ${res.notes ? `<div class="update-notes">${escapeHtml(res.notes.slice(0, 600))}</div>` : ''}
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:12px;">
-        <button class="mini-pill-btn" style="height:30px;padding:0 12px;" data-action="dismiss-update">Close</button>
-        <a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${primaryHref}" target="_blank" rel="noopener noreferrer">${primaryLabel}</a>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:12px;">
+        <button class="mini-pill-btn" style="height:30px;padding:0 11px;" data-action="recheck-update">Re-check</button>
+        <div style="display:flex;gap:8px;">
+          <button class="mini-pill-btn" style="height:30px;padding:0 12px;" data-action="dismiss-update">Close</button>
+          <a class="primary-btn" style="height:30px;padding:0 14px;text-decoration:none;" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>
+        </div>
       </div>
     `;
 
+    this.updateBodyEl.querySelector('[data-action="recheck-update"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.runUpdateCheck();
+    });
+
     this.updateBodyEl.querySelector('[data-action="dismiss-update"]')?.addEventListener('click', () => {
+      uisfx.play('popover-close');
       store.patch({ updateModalOpen: false });
     });
   }

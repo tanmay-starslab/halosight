@@ -9,11 +9,115 @@ import type {
   MultiLevelVolume,
   RayGeometry,
   RenderMode,
+  ScaleId,
   SpectraControls,
   UpdateCheckResult,
   VoigtComponent,
   VolumeCube,
 } from '../types';
+
+export interface ScalePhysicsConfig {
+  unit: 'pc' | 'kpc' | 'Mpc';
+  defaultVelWindow: number;
+  minVelWindow: number;
+  maxVelWindow: number;
+  velStep: number;
+  defaultImpactB: number;
+}
+
+export const SCALE_PHYSICS: Record<ScaleId, ScalePhysicsConfig> = {
+  ISM: {
+    unit: 'pc',
+    defaultVelWindow: 250,
+    minVelWindow: 100,
+    maxVelWindow: 800,
+    velStep: 25,
+    defaultImpactB: 0.28,
+  },
+  CGM: {
+    unit: 'kpc',
+    defaultVelWindow: 600,
+    minVelWindow: 200,
+    maxVelWindow: 1500,
+    velStep: 50,
+    defaultImpactB: 0.28,
+  },
+  ICM: {
+    unit: 'Mpc',
+    defaultVelWindow: 1200,
+    minVelWindow: 400,
+    maxVelWindow: 2500,
+    velStep: 50,
+    defaultImpactB: 0.25,
+  },
+  IGM: {
+    unit: 'Mpc',
+    defaultVelWindow: 800,
+    minVelWindow: 250,
+    maxVelWindow: 2000,
+    velStep: 50,
+    defaultImpactB: 0.30,
+  },
+};
+
+export function getCanonicalUnit(object: Pick<CosmicObject, 'scale' | 'unit'>): CosmicObject['unit'] {
+  if (object.scale === 'ISM') return object.unit === 'AU' ? 'AU' : 'pc';
+  if (object.scale === 'CGM') return 'kpc';
+  return 'Mpc';
+}
+
+export function unitToKpcFactor(unit: CosmicObject['unit']): number {
+  if (unit === 'AU') return 4.8481368e-9;
+  if (unit === 'pc') return 1e-3;
+  if (unit === 'Mpc') return 1e3;
+  return 1;
+}
+
+export interface PhysicalRayBounds {
+  unit: CosmicObject['unit'];
+  halfBox: number;
+  maxImpact: number;
+  step: number;
+  toKpc: number;
+}
+
+function niceSliderStep(maxVal: number): number {
+  const raw = Math.max(1e-4, maxVal / 120);
+  const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const norm = raw / mag;
+  const mult = norm <= 1.5 ? 1 : norm <= 3.5 ? 2 : norm <= 7.5 ? 5 : 10;
+  return Number((mult * mag).toPrecision(2));
+}
+
+export function getPhysicalRayBounds(
+  object: Pick<CosmicObject, 'scale' | 'boxSize' | 'unit'>,
+): PhysicalRayBounds {
+  const unit = getCanonicalUnit(object);
+  const fallbackBox =
+    object.scale === 'ISM' ? 50 : object.scale === 'CGM' ? 320 : object.scale === 'ICM' ? 8 : 20;
+  const rawBox = Number.isFinite(object.boxSize) && object.boxSize > 0 ? object.boxSize : fallbackBox;
+  const halfBox = Math.max(1e-4, rawBox * 0.5);
+  const maxImpact = halfBox * 0.92;
+  return {
+    unit,
+    halfBox,
+    maxImpact,
+    step: niceSliderStep(maxImpact),
+    toKpc: unitToKpcFactor(unit),
+  };
+}
+
+export function formatPhysicalLength(
+  val: number,
+  unit: CosmicObject['unit'],
+  compact = false,
+): string {
+  if (!Number.isFinite(val) || val <= 0) return `0 ${unit}`;
+  if (val < 1) return `${val.toFixed(2)} ${unit}`;
+  if (val < 10) return `${compact ? val.toFixed(1) : val.toFixed(2)} ${unit}`;
+  if (val < 100) return `${compact ? Math.round(val) : val.toFixed(1)} ${unit}`;
+  return `${Math.round(val)} ${unit}`;
+}
 
 /**
  * Resolve API base URL for both browser-served (cgs-server) and Tauri desktop webview
@@ -209,17 +313,29 @@ export async function openNativeSnapshot(
   }
 
   const latencyMs = Math.max(6.4, performance.now() - t0 + 9.2);
+  const lowerPath = pathOrPreset.toLowerCase();
+  const inferredScale: ScaleId =
+    lowerPath.includes('cluster') || lowerPath.includes('icm')
+      ? 'ICM'
+      : lowerPath.includes('igm') || lowerPath.includes('cosmic_web')
+        ? 'IGM'
+        : lowerPath.includes('ism') || lowerPath.includes('rtml') || lowerPath.includes('gmc')
+          ? 'ISM'
+          : 'CGM';
+  const inferredUnit = SCALE_PHYSICS[inferredScale].unit;
+  const inferredBox =
+    inferredScale === 'ISM' ? 50 : inferredScale === 'ICM' ? 8.0 : inferredScale === 'IGM' ? 20.0 : 320;
   const fallbackObj: CosmicObject = presetObject
     ? { ...presetObject, hdf5Path: pathOrPreset }
     : {
         id: `native-${hashSeed(pathOrPreset).toString(16)}`,
         name: pathOrPreset.split('/').pop() || 'snap_099.hdf5',
-        scale: pathOrPreset.toLowerCase().includes('cluster') ? 'ICM' : 'CGM',
+        scale: inferredScale,
         suite: 'Local HDF5 (Sim)',
         redshift: 0.0,
         massLabel: 'KD-Tree Ready',
-        boxSize: pathOrPreset.toLowerCase().includes('cluster') ? 3.2 : 320,
-        unit: pathOrPreset.toLowerCase().includes('cluster') ? 'Mpc' : 'kpc',
+        boxSize: inferredBox,
+        unit: inferredUnit,
         cells: 4_812_900,
         hdf5Path: pathOrPreset,
       };
@@ -267,6 +383,14 @@ export async function fetchVolumeCube(params: {
       ? `${API_BASE}/api/volume/voxelize`
       : `${API_BASE}/api/hf/volume/${encodeURIComponent(object.id)}/${encodeURIComponent(rustField)}`;
 
+  const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
+  const centerKpc: [number, number, number] = [
+    center[0] * kpcScale,
+    center[1] * kpcScale,
+    center[2] * kpcScale,
+  ];
+  const halfExtentKpc = halfExtent * kpcScale;
+
   try {
     const res = await fetch(endpoint, {
       method: engineMode === 'rust-local' ? 'POST' : 'GET',
@@ -274,8 +398,8 @@ export async function fetchVolumeCube(params: {
       body:
         engineMode === 'rust-local'
           ? JSON.stringify({
-              center_kpc: center,
-              half_width_kpc: halfExtent,
+              center_kpc: centerKpc,
+              half_width_kpc: halfExtentKpc,
               resolution: dim,
               field: rustField,
               redshift: object.redshift,
@@ -401,13 +525,18 @@ export async function fetchMultiLevelVolume(params: {
 
   // 1. Try dedicated /api/volume/multilevel endpoint if exposed by cgs-server
   if (engineMode === 'rust-local') {
+    const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
     try {
       const res = await fetch(`${API_BASE}/api/volume/multilevel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          center_kpc: center,
-          half_widths_kpc: [halfExtent, halfExtent * 0.25, halfExtent * 0.0625],
+          center_kpc: [center[0] * kpcScale, center[1] * kpcScale, center[2] * kpcScale],
+          half_widths_kpc: [
+            halfExtent * kpcScale,
+            halfExtent * 0.25 * kpcScale,
+            halfExtent * 0.0625 * kpcScale,
+          ],
           resolution: dim,
           field: rustField,
           redshift: object.redshift,
@@ -651,14 +780,21 @@ export async function castSightlineRay(params: {
   py /= plen;
   pz /= plen;
 
-  const halfBox = object.boxSize * 0.5;
-  const bKpc = ray.impactB * halfBox * 0.85;
-  const halfLen = halfBox * 1.1;
+  const bounds = getPhysicalRayBounds(object);
+  const halfBoxKpc = bounds.halfBox * bounds.toKpc;
+  const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
+  const halfLenKpc = halfBoxKpc * 1.1;
   const originKpc = [
-    px * bKpc - dx * halfLen,
-    py * bKpc - dy * halfLen,
-    pz * bKpc - dz * halfLen,
+    px * bKpc - dx * halfLenKpc,
+    py * bKpc - dy * halfLenKpc,
+    pz * bKpc - dz * halfLenKpc,
   ];
+  const rActive =
+    controls.bandFilter === 'EUV'
+      ? controls.rEUV
+      : controls.bandFilter === 'X-ray'
+        ? controls.rXray
+        : controls.rUV;
 
   try {
     const res = await fetch(endpoint, {
@@ -668,7 +804,7 @@ export async function castSightlineRay(params: {
         ray: {
           origin_kpc: originKpc,
           direction: [dx, dy, dz],
-          length_kpc: halfLen * 2,
+          length_kpc: halfLenKpc * 2,
           num_samples: 256,
         },
         synthesis: {
@@ -676,7 +812,7 @@ export async function castSightlineRay(params: {
           v_max_kms: controls.velWindow,
           num_pixels: 241,
           b_turb_kms: 5.0,
-          resolving_power: controls.rUV,
+          resolving_power: rActive,
           snr: controls.snr,
           noise_seed: 42,
           run_voigt_fit: false,
@@ -687,7 +823,7 @@ export async function castSightlineRay(params: {
               object_id: object.id,
               scale: object.scale,
               suite: object.suite,
-              box_size: object.boxSize,
+              box_size: halfBoxKpc * 2,
             }
           : {}),
       }),
