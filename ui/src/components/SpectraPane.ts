@@ -10,8 +10,16 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { store } from '../state/store';
-import type { CosmicObject, IonSpectrum, SpectralBand, StudioState } from '../types';
+import type {
+  CosmicObject,
+  IonSpectrum,
+  RadialSightlinePoint,
+  SpectralBand,
+  SpectraViewMode,
+  StudioState,
+} from '../types';
 import { uisfx } from '../utils/uisfx';
+import { AnalysisView } from './AnalysisView';
 import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
 
 const C_KMS = 299792.458;
@@ -256,7 +264,9 @@ export class SpectraPane {
   private inspectorEl!: HTMLElement;
 
   private spectra: IonSpectrum[] = [];
-  private viewMode: 'spectra' | 'detectability' = 'spectra';
+  private viewMode: SpectraViewMode = 'spectra';
+  private analysisView!: AnalysisView;
+  private bandFilterGroupEl!: HTMLElement;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
   private lastProvenance = 'THOR · CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
@@ -304,12 +314,16 @@ export class SpectraPane {
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.zoomModal = new IonZoomModal();
+    this.analysisView = new AnalysisView({
+      onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
+    });
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.render();
     this.syncControls(store.get());
     this.syncProvenance(store.get());
+    this.syncAnalysisView(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
@@ -331,10 +345,12 @@ export class SpectraPane {
 
       if (needsCast) {
         this.lastCastKey = nextKey;
+        this.syncAnalysisView(state);
         this.scheduleCast();
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
         this.syncProvenance(state);
         this.syncInspector();
+        this.syncAnalysisView(state);
         if (this.hoverVel === null) {
           this.syncSelectedHighlight();
         }
@@ -450,6 +466,61 @@ export class SpectraPane {
           },
         }),
       );
+    }
+  }
+
+  private syncAnalysisView(state: StudioState): void {
+    if (!this.analysisView) return;
+    this.analysisView.update({
+      state,
+      spectra: this.spectra,
+      activeHosted: this.activeHosted,
+      lastSource: this.lastSource,
+      lastProvenance: this.lastProvenance,
+    });
+  }
+
+  private handleAnalysisSightlineSelect(pt: RadialSightlinePoint): void {
+    const st = store.get();
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const impactB = Math.max(0, Math.min(0.95, pt.bPhys / Math.max(1e-6, bounds.halfBox)));
+    const rayPatch: Partial<StudioState['ray']> = {
+      impactB,
+      azimuthDeg: pt.azimuthDeg,
+      inclinationDeg: pt.inclinationDeg,
+    };
+
+    const isHostedObject = resolveHostedBaseUrl(st.activeObject) !== null;
+    const isHostedEntry =
+      isHostedObject &&
+      pt.orientation !== 'custom' &&
+      pt.orientation !== 'multi-ray' &&
+      pt.orientation !== 'active' &&
+      pt.id !== 'custom-ray' &&
+      pt.id !== 'active-ray' &&
+      !pt.id.startsWith('sample_');
+
+    uisfx.play('select');
+    if (isHostedEntry) {
+      store.selectSightline(pt.id, rayPatch);
+      window.dispatchEvent(
+        new CustomEvent('cgs:select-sightline', {
+          detail: {
+            sid: pt.id,
+            sightlineId: pt.id,
+            index: pt.index,
+            catalogSize: this.activeHosted?.entryIds.length ?? 0,
+            objectId: st.activeObject.id,
+            bKpc: pt.bKpc,
+            impactB,
+            azimuthDeg: pt.azimuthDeg,
+            inclinationDeg: pt.inclinationDeg,
+            source: 'spectra-scrubber',
+          },
+        }),
+      );
+    } else {
+      store.updateRay({ ...rayPatch, custom: true });
     }
   }
 
@@ -574,6 +645,7 @@ export class SpectraPane {
 
     this.syncProvenance(store.get());
     this.syncInspector();
+    this.syncAnalysisView(store.get());
     this.syncSelectedHighlight();
     this.draw();
   }
@@ -608,8 +680,9 @@ export class SpectraPane {
             <div class="segmented" role="group" aria-label="Spectra view mode">
               <button class="segmented-btn active" data-view="spectra">Spectra</button>
               <button class="segmented-btn" data-view="detectability">Detectability</button>
+              <button class="segmented-btn" data-view="analysis">Analysis</button>
             </div>
-            <div class="segmented" role="group" aria-label="Spectral band filter">
+            <div class="segmented" role="group" aria-label="Spectral band filter" data-slot="band-filter-group">
               <button class="segmented-btn" data-band="ALL" data-slot="all-band-btn">All 12</button>
               <button class="segmented-btn" data-band="UV">UV</button>
               <button class="segmented-btn" data-band="EUV">EUV</button>
@@ -785,7 +858,12 @@ export class SpectraPane {
     this.sightlineIndexEl = this.el.querySelector('[data-slot="sightline-index"]')!;
     this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
+    this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
+    this.analysisView.el.style.position = 'absolute';
+    this.analysisView.el.style.inset = '0';
+    this.analysisView.setVisible(false);
+    this.canvasWrap.appendChild(this.analysisView.el);
     this.impactLabelEl = this.el.querySelector('[data-slot="impact-label"]')!;
     this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
     this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
@@ -909,7 +987,7 @@ export class SpectraPane {
 
   private syncInspector(): void {
     const wasHidden = this.inspectorEl.hidden;
-    if (!this.selectedIonId) {
+    if (this.viewMode === 'analysis' || !this.selectedIonId) {
       this.inspectorEl.hidden = true;
       if (!wasHidden) requestAnimationFrame(() => this.resize());
       return;
@@ -1103,7 +1181,13 @@ export class SpectraPane {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const nextMode = btn.dataset.view === 'detectability' ? 'detectability' : 'spectra';
+        const rawView = btn.dataset.view;
+        const nextMode: SpectraViewMode =
+          rawView === 'detectability'
+            ? 'detectability'
+            : rawView === 'analysis'
+              ? 'analysis'
+              : 'spectra';
         if (nextMode !== this.viewMode) uisfx.play('select');
         this.viewMode = nextMode;
         this.hoverVel = null;
@@ -1113,11 +1197,21 @@ export class SpectraPane {
         this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
           b.classList.toggle('active', b.dataset.view === this.viewMode);
         });
+        const isAnalysis = this.viewMode === 'analysis';
         this.el.querySelectorAll<HTMLElement>('[data-profile-only]').forEach((chip) => {
-          chip.hidden = this.viewMode === 'detectability';
+          chip.hidden = this.viewMode !== 'spectra';
         });
+        this.bandFilterGroupEl.hidden = isAnalysis;
+        this.canvas.hidden = isAnalysis;
+        this.hoverReadout.hidden = isAnalysis;
+        this.analysisView.setVisible(isAnalysis);
         this.syncInspector();
-        this.draw();
+        if (isAnalysis) {
+          this.syncAnalysisView(store.get());
+          requestAnimationFrame(() => this.analysisView.resize());
+        } else {
+          requestAnimationFrame(() => this.resize());
+        }
       });
     });
 
@@ -1476,6 +1570,7 @@ export class SpectraPane {
       const latestState = store.get();
       this.syncControls(latestState);
       this.syncInspector();
+      this.syncAnalysisView(latestState);
       if (this.hoverVel === null) {
         this.syncSelectedHighlight();
       }
@@ -1547,6 +1642,10 @@ export class SpectraPane {
   }
 
   resize(): void {
+    if (this.viewMode === 'analysis') {
+      this.analysisView.resize();
+      return;
+    }
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
     if (w <= 0 || h <= 0) return;
@@ -1558,6 +1657,7 @@ export class SpectraPane {
   }
 
   draw(): void {
+    if (this.viewMode === 'analysis') return;
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
     if (w <= 0 || h <= 0) return;

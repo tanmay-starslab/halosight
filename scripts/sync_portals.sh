@@ -17,8 +17,15 @@ declare -A SOURCES=(
   [ism]="/scratch/tsingh65/ism-absorber-explorer/docs/ism"
 )
 
-rm -rf "${PORTALS_DIR}"
-mkdir -p "${PORTALS_DIR}"
+DEDUP_ONLY=0
+if [[ "${1:-}" == "--dedup-only" ]]; then
+  DEDUP_ONLY=1
+fi
+
+if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
+  rm -rf "${PORTALS_DIR}/cgm" "${PORTALS_DIR}/icm" "${PORTALS_DIR}/igm" "${PORTALS_DIR}/ism" "${PORTALS_DIR}/shared"
+  mkdir -p "${PORTALS_DIR}"
+fi
 
 copy_portal() {
   local name="$1"
@@ -117,9 +124,94 @@ if tag not in html:
 PY
 }
 
-for portal in cgm icm igm ism; do
-  copy_portal "${portal}"
-done
+dedup_portal_js() {
+  echo ""
+  echo "=== Deduplicating Byte-Identical Portal JS Modules (SHA-256) ==="
+  python3 - "${PORTALS_DIR}" <<'PY'
+import hashlib
+import shutil
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+portals_dir = Path(sys.argv[1])
+portals = ["cgm", "icm", "igm", "ism"]
+shared_js = portals_dir / "shared" / "js"
+shared_js.mkdir(parents=True, exist_ok=True)
+
+# Include any already-shared JS files when running idempotently (--dedup-only)
+by_name: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+existing_shared: dict[str, str] = {}
+
+for f in sorted(shared_js.glob("*.js")):
+    existing_shared[f.name] = hashlib.sha256(f.read_bytes()).hexdigest()
+
+for p in portals:
+    js_dir = portals_dir / p / "js"
+    if not js_dir.is_dir():
+        continue
+    for f in sorted(js_dir.glob("*.js")):
+        h = hashlib.sha256(f.read_bytes()).hexdigest()
+        by_name[f.name][h].append(p)
+
+shared_files = 0
+removed_copies = 0
+lines_saved = 0
+bytes_saved = 0
+
+for name in sorted(by_name):
+    groups = by_name[name]
+    # If already present in portals/shared/js/ with matching hash, prune any remaining portal copy
+    if name in existing_shared and existing_shared[name] in groups:
+        canon_hash = existing_shared[name]
+        matching = groups[canon_hash]
+        sample_data = (shared_js / name).read_bytes()
+        line_count = sample_data.count(b"\n") + (1 if sample_data and not sample_data.endswith(b"\n") else 0)
+        for p in matching:
+            (portals_dir / p / "js" / name).unlink()
+            removed_copies += 1
+            lines_saved += line_count
+            bytes_saved += len(sample_data)
+        continue
+
+    best_h, best_portals = max(
+        groups.items(),
+        key=lambda kv: (len(kv[1]), -portals.index(kv[1][0])),
+    )
+    if len(best_portals) < 2:
+        continue
+
+    src = portals_dir / best_portals[0] / "js" / name
+    dst = shared_js / name
+    data = src.read_bytes()
+    line_count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+    shutil.copy2(src, dst)
+    for p in best_portals:
+        (portals_dir / p / "js" / name).unlink()
+
+    saved_copies = len(best_portals) - 1
+    shared_files += 1
+    removed_copies += saved_copies
+    lines_saved += line_count * saved_copies
+    bytes_saved += len(data) * saved_copies
+    print(f"  shared/js/{name:<22} <- {','.join(best_portals)} (saved {saved_copies}x, {line_count * saved_copies} lines)")
+
+total_shared = len(list(shared_js.glob("*.js")))
+print(
+    f"Deduplicated {shared_files} new shared JS modules ({total_shared} total in portals/shared/js/): "
+    f"removed {removed_copies} duplicate copies, saved {lines_saved} lines ({bytes_saved / 1024:.1f} KiB)."
+)
+PY
+}
+
+if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
+  for portal in cgm icm igm ism; do
+    copy_portal "${portal}"
+  done
+fi
+
+dedup_portal_js
 
 echo ""
 echo "=== Synced Portal Bundle Sizes ==="

@@ -120,6 +120,48 @@ export interface CosmicObject {
 
 export type SpectralBand = 'UV' | 'EUV' | 'X-ray';
 
+export type SpectraViewMode = 'spectra' | 'detectability' | 'analysis';
+
+export type AnalysisIonKey =
+  | 'HI'
+  | 'MgII'
+  | 'SiII'
+  | 'SiIII'
+  | 'CIV'
+  | 'OVI'
+  | 'NeVIII'
+  | 'OVII'
+  | 'OVIII'
+  | 'FeXVII';
+
+export type PhaseColorMode = 'metallicity' | 'phase';
+
+export interface RadialSightlinePoint {
+  id: string;
+  index: number;
+  bPhys: number;
+  bKpc: number;
+  logN: number;
+  azimuthDeg: number;
+  inclinationDeg: number;
+  orientation: string;
+  isActive: boolean;
+  isStarred: boolean;
+  isEstimated: boolean;
+  nComp: number;
+}
+
+export interface PhaseParcelPoint {
+  logNh: number;
+  logT: number;
+  logZ: number;
+  dlKpc: number;
+  vLosKms: number;
+  weight: number;
+  ionTag?: string;
+  isComponent?: boolean;
+}
+
 export interface IonTransition {
   id: string;
   ion: string;

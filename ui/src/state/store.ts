@@ -1,25 +1,230 @@
 import { SCALE_PHYSICS } from '../api/client';
-import { NATIVE_BENCHMARK_GALAXY, TRANSFER_PRESETS } from '../data/catalog';
+import {
+  CATALOG_OBJECTS,
+  NATIVE_BENCHMARK_CLUSTER,
+  NATIVE_BENCHMARK_GALAXY,
+  TRANSFER_PRESETS,
+} from '../data/catalog';
 import type {
   CosmicObject,
   HelpTabId,
   LayerState,
+  LayoutMode,
+  ScaleId,
   StudioState,
   ThemeMode,
   TransferPresetId,
   TransferState,
 } from '../types';
+import { uisfx } from '../utils/uisfx';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
-function readInitialTheme(): ThemeMode {
+export const WORKSPACE_STORAGE_KEY = 'cgs_workspace_v1';
+const LEGACY_THEME_KEY = 'cgs-theme';
+
+export interface PersistedWorkspaceState {
+  scale: ScaleId;
+  objectId: string;
+  theme: ThemeMode;
+  layoutMode: LayoutMode;
+  soundMuted: boolean;
+}
+
+function isValidScale(v: unknown): v is ScaleId {
+  return v === 'ISM' || v === 'CGM' || v === 'ICM' || v === 'IGM';
+}
+
+function isValidLayout(v: unknown): v is LayoutMode {
+  return v === 'split' || v === '3d' || v === 'spectra';
+}
+
+function isValidTheme(v: unknown): v is ThemeMode {
+  return v === 'dark' || v === 'light';
+}
+
+function parseBoolFlag(raw: string | null): boolean | undefined {
+  if (!raw) return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === '1' || v === 'true' || v === 'yes' || v === 'on') return true;
+  if (v === '0' || v === 'false' || v === 'no' || v === 'off') return false;
+  return undefined;
+}
+
+export function parseWorkspaceHash(
+  hashStr: string = typeof window !== 'undefined' ? window.location.hash : '',
+): Partial<PersistedWorkspaceState> {
+  const cleaned = hashStr.replace(/^#/, '').replace(/^\?/, '').trim();
+  if (!cleaned) return {};
+
+  const params = new URLSearchParams(cleaned);
+  const out: Partial<PersistedWorkspaceState> = {};
+
+  const rawScale = (params.get('scale') ?? '').trim().toUpperCase();
+  if (isValidScale(rawScale)) {
+    out.scale = rawScale;
+  }
+
+  const rawObj = (params.get('obj') ?? params.get('object') ?? params.get('objectId') ?? '').trim();
+  if (rawObj.length > 0) {
+    out.objectId = rawObj;
+  }
+
+  const rawLayout = (params.get('layout') ?? params.get('layoutMode') ?? '').trim().toLowerCase();
+  if (isValidLayout(rawLayout)) {
+    out.layoutMode = rawLayout;
+  }
+
+  const rawTheme = (params.get('theme') ?? '').trim().toLowerCase();
+  if (isValidTheme(rawTheme)) {
+    out.theme = rawTheme;
+  }
+
+  const mutedFlag = parseBoolFlag(params.get('muted'));
+  if (mutedFlag !== undefined) {
+    out.soundMuted = mutedFlag;
+  } else {
+    const soundFlag = parseBoolFlag(params.get('sound'));
+    if (soundFlag !== undefined) {
+      out.soundMuted = !soundFlag;
+    }
+  }
+
+  return out;
+}
+
+export function buildWorkspaceHash(
+  ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'>,
+): string {
+  return `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
+}
+
+function readLegacyTheme(): ThemeMode | undefined {
   try {
-    const saved = localStorage.getItem('cgs-theme');
-    if (saved === 'light' || saved === 'dark') return saved;
+    const saved = localStorage.getItem(LEGACY_THEME_KEY);
+    if (isValidTheme(saved)) return saved;
   } catch {
     // ignore storage errors
   }
-  return 'dark';
+  return undefined;
+}
+
+function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object') return {};
+
+    const out: Partial<PersistedWorkspaceState> = {};
+    if (typeof parsed.scale === 'string') {
+      const up = parsed.scale.trim().toUpperCase();
+      if (isValidScale(up)) out.scale = up;
+    }
+    if (typeof parsed.objectId === 'string' && parsed.objectId.trim().length > 0) {
+      out.objectId = parsed.objectId.trim();
+    }
+    if (isValidTheme(parsed.theme)) {
+      out.theme = parsed.theme;
+    }
+    if (isValidLayout(parsed.layoutMode)) {
+      out.layoutMode = parsed.layoutMode;
+    }
+    if (typeof parsed.soundMuted === 'boolean') {
+      out.soundMuted = parsed.soundMuted;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function findCatalogObject(
+  objectId: string | null | undefined,
+  preferredScale?: ScaleId | null,
+  extraObjects: CosmicObject[] = [],
+): CosmicObject | null {
+  const needle = (objectId ?? '').trim();
+  if (!needle) return null;
+  const all = extraObjects.length > 0 ? [...extraObjects, ...CATALOG_OBJECTS] : CATALOG_OBJECTS;
+
+  const exact = all.find((o) => o.id === needle);
+  if (exact) return exact;
+
+  const lower = needle.toLowerCase();
+  const ciExact = all.find((o) => o.id.toLowerCase() === lower);
+  if (ciExact) return ciExact;
+
+  if (preferredScale) {
+    const rawInScale = all.find(
+      (o) => o.scale === preferredScale && o.rawId?.toLowerCase() === lower,
+    );
+    if (rawInScale) return rawInScale;
+  }
+
+  return all.find((o) => o.rawId?.toLowerCase() === lower) ?? null;
+}
+
+function getDefaultObjectForScale(scale: ScaleId): CosmicObject {
+  if (scale === 'CGM') return NATIVE_BENCHMARK_GALAXY;
+  if (scale === 'ICM') return NATIVE_BENCHMARK_CLUSTER;
+  return CATALOG_OBJECTS.find((o) => o.scale === scale) ?? NATIVE_BENCHMARK_GALAXY;
+}
+
+function resolveInitialWorkspace(): {
+  object: CosmicObject;
+  scale: ScaleId;
+  theme: ThemeMode;
+  layoutMode: LayoutMode;
+  soundMuted: boolean;
+} {
+  const hashState = parseWorkspaceHash();
+  const savedState = readPersistedWorkspace();
+
+  const theme: ThemeMode = hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
+  const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
+
+  let hasQuerySfx = false;
+  try {
+    if (typeof window !== 'undefined') {
+      const q = new URLSearchParams(window.location.search).get('sfx');
+      hasQuerySfx = q === 'on' || q === 'off';
+    }
+  } catch {
+    // ignore URL errors
+  }
+
+  const soundMuted: boolean =
+    hashState.soundMuted !== undefined
+      ? hashState.soundMuted
+      : !hasQuerySfx && savedState.soundMuted !== undefined
+        ? savedState.soundMuted
+        : !uisfx.isEnabled();
+
+  let object: CosmicObject | null = null;
+  if (hashState.objectId) {
+    object = findCatalogObject(hashState.objectId, hashState.scale);
+  }
+  if (!object && hashState.scale) {
+    object = getDefaultObjectForScale(hashState.scale);
+  }
+  if (!object && savedState.objectId) {
+    object = findCatalogObject(savedState.objectId, savedState.scale);
+  }
+  if (!object && savedState.scale) {
+    object = getDefaultObjectForScale(savedState.scale);
+  }
+  if (!object) {
+    object = NATIVE_BENCHMARK_GALAXY;
+  }
+
+  return {
+    object,
+    scale: object.scale,
+    theme,
+    layoutMode,
+    soundMuted,
+  };
 }
 
 export class StudioStore {
@@ -28,18 +233,26 @@ export class StudioStore {
   private selectedSightlineId: string | null = null;
   private customRayActive = false;
   private matchNearestSightline = false;
+  private suppressHashSync = false;
 
   constructor() {
-    const theme = readInitialTheme();
-    document.documentElement.setAttribute('data-theme', theme);
+    const initial = resolveInitialWorkspace();
+    const scaleCfg = SCALE_PHYSICS[initial.scale];
+    const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
 
+    document.documentElement.setAttribute('data-theme', initial.theme);
+    if (uisfx.isEnabled() === initial.soundMuted) {
+      uisfx.setEnabled(!initial.soundMuted);
+    }
+
+    this.customRayActive = isLocal;
     this.state = {
-      engineMode: 'hf-cloud',
-      layoutMode: 'split',
-      theme,
+      engineMode: isLocal ? 'rust-local' : 'hf-cloud',
+      layoutMode: initial.layoutMode,
+      theme: initial.theme,
       railCollapsed: false,
-      activeScale: NATIVE_BENCHMARK_GALAXY.scale,
-      activeObject: NATIVE_BENCHMARK_GALAXY,
+      activeScale: initial.scale,
+      activeObject: initial.object,
       renderMode: 'volume',
       activeField: 'OVI',
       activeEmissionLine: 'Ha_6563',
@@ -69,7 +282,7 @@ export class StudioStore {
       autoOrbit: false,
       handsFree: false,
       ray: {
-        impactB: 0.28,
+        impactB: scaleCfg.defaultImpactB,
         azimuthDeg: 38,
         inclinationDeg: 64,
       },
@@ -78,14 +291,14 @@ export class StudioStore {
         rEUV: 6000,
         rXray: 2500,
         snr: 25,
-        velWindow: 600,
+        velWindow: scaleCfg.defaultVelWindow,
         showIntrinsic: true,
         showNoise: true,
         showVoigtFit: true,
         bandFilter: 'ALL',
       },
       zoomCenter: [0, 0, 0],
-      zoomHalfExtent: NATIVE_BENCHMARK_GALAXY.boxSize / 2,
+      zoomHalfExtent: initial.object.boxSize / 2,
       lodLevel: 3,
       telemetry: {
         connected: false,
@@ -93,8 +306,8 @@ export class StudioStore {
         rayLatencyMs: 4.2,
         voxelizeLatencyMs: 14.8,
         memoryMb: 312,
-        activeCells: NATIVE_BENCHMARK_GALAXY.cells,
-        snapshotLabel: NATIVE_BENCHMARK_GALAXY.name,
+        activeCells: initial.object.cells,
+        snapshotLabel: initial.object.name,
         lastError: null,
       },
       paletteOpen: false,
@@ -107,6 +320,11 @@ export class StudioStore {
       sortBy: 'default',
       nativeSnapshots: [],
     };
+
+    this.persistWorkspace(true);
+    uisfx.subscribe(() => {
+      this.persistWorkspace(false);
+    });
   }
 
   get(): StudioState {
@@ -116,6 +334,107 @@ export class StudioStore {
   subscribe(listener: Listener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  getShareableHash(): string {
+    return buildWorkspaceHash({
+      scale: this.state.activeScale,
+      objectId: this.state.activeObject.id,
+      layoutMode: this.state.layoutMode,
+      theme: this.state.theme,
+    });
+  }
+
+  getShareableUrl(): string {
+    const hash = this.getShareableHash();
+    if (typeof window === 'undefined') return hash;
+    const base =
+      window.location.origin && window.location.origin !== 'null'
+        ? `${window.location.origin}${window.location.pathname}${window.location.search}`
+        : window.location.href.split('#')[0];
+    return `${base}${hash}`;
+  }
+
+  private persistWorkspace(syncHash: boolean): void {
+    const payload: PersistedWorkspaceState = {
+      scale: this.state.activeScale,
+      objectId: this.state.activeObject.id,
+      theme: this.state.theme,
+      layoutMode: this.state.layoutMode,
+      soundMuted: !uisfx.isEnabled(),
+    };
+
+    try {
+      localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
+    } catch {
+      // ignore storage quota / privacy mode errors
+    }
+
+    if (
+      syncHash &&
+      !this.suppressHashSync &&
+      typeof window !== 'undefined' &&
+      typeof window.history?.replaceState === 'function'
+    ) {
+      const nextHash = this.getShareableHash();
+      if (window.location.hash !== nextHash) {
+        try {
+          window.history.replaceState(
+            window.history.state,
+            '',
+            `${window.location.pathname}${window.location.search}${nextHash}`,
+          );
+        } catch {
+          // ignore restricted history environments
+        }
+      }
+    }
+  }
+
+  applyHashNavigation(
+    hashStr: string = typeof window !== 'undefined' ? window.location.hash : '',
+  ): boolean {
+    const parsed = parseWorkspaceHash(hashStr);
+    if (Object.keys(parsed).length === 0) return false;
+
+    this.suppressHashSync = true;
+    try {
+      if (parsed.soundMuted !== undefined && uisfx.isEnabled() === parsed.soundMuted) {
+        uisfx.setEnabled(!parsed.soundMuted);
+      }
+
+      const patch: Partial<StudioState> = {};
+      if (parsed.theme && parsed.theme !== this.state.theme) {
+        patch.theme = parsed.theme;
+      }
+      if (parsed.layoutMode && parsed.layoutMode !== this.state.layoutMode) {
+        patch.layoutMode = parsed.layoutMode;
+      }
+      if (Object.keys(patch).length > 0) {
+        this.patch(patch);
+      }
+
+      let targetObj: CosmicObject | null = null;
+      if (parsed.objectId) {
+        targetObj = findCatalogObject(
+          parsed.objectId,
+          parsed.scale,
+          this.state.nativeSnapshots,
+        );
+      }
+      if (!targetObj && parsed.scale && parsed.scale !== this.state.activeScale) {
+        targetObj = getDefaultObjectForScale(parsed.scale);
+      }
+      if (targetObj && targetObj.id !== this.state.activeObject.id) {
+        this.selectObject(targetObj);
+      }
+    } finally {
+      this.suppressHashSync = false;
+    }
+
+    this.persistWorkspace(true);
+    return true;
   }
 
   patch(partial: Partial<StudioState>): void {
@@ -134,11 +453,15 @@ export class StudioStore {
       document.documentElement.setAttribute('data-theme', this.state.theme);
       void document.documentElement.offsetWidth;
       requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching'));
-      try {
-        localStorage.setItem('cgs-theme', this.state.theme);
-      } catch {
-        // ignore
-      }
+    }
+
+    if (
+      changed.has('activeScale') ||
+      changed.has('activeObject') ||
+      changed.has('theme') ||
+      changed.has('layoutMode')
+    ) {
+      this.persistWorkspace(true);
     }
 
     for (const listener of this.listeners) {
