@@ -1,6 +1,7 @@
 import { CATALOG_OBJECTS, SCALE_ORDER, SCALES } from '../data/catalog';
 import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
 
 function objectMassMetric(obj: CosmicObject): number {
   if (obj.scale === 'ICM') return obj.m200c ?? obj.mstar ?? 0;
@@ -148,7 +149,10 @@ export class ScaleRail {
       const btn = document.createElement('button');
       btn.className = `suite-pill${state.suiteFilter === value ? ' active' : ''}`;
       btn.textContent = label;
-      btn.addEventListener('click', () => store.patch({ suiteFilter: value }));
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        store.patch({ suiteFilter: value });
+      });
       return btn;
     };
     pillsFrag.appendChild(makePill('All', 'ALL'));
@@ -199,7 +203,10 @@ export class ScaleRail {
           <span class="mono">${obj.massLabel}</span>
         </div>
       `;
-      item.addEventListener('click', () => store.selectObject(obj));
+      item.addEventListener('click', () => {
+        uisfx.play('select');
+        store.selectObject(obj);
+      });
       frag.appendChild(item);
     }
     this.objectListEl.innerHTML = '';
@@ -209,6 +216,7 @@ export class ScaleRail {
   private selectScale(scaleId: ScaleId): void {
     const current = store.get();
     if (current.activeScale === scaleId) return;
+    uisfx.play('scale');
     const first = [...current.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scaleId);
     if (first) {
       store.selectObject(first);

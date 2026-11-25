@@ -9,7 +9,7 @@
 
 let HALO_CACHE = null;
 
-export async function loadCosmicWebHalos(url = "data/cosmic_web_halos.json") {
+export async function loadCosmicWebHalos(url = new URL("../data/cosmic_web_halos.json", import.meta.url).href) {
   if (HALO_CACHE) return HALO_CACHE;
   try {
     const r = await fetch(url);

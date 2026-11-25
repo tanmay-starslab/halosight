@@ -1,6 +1,15 @@
 import { castSightlineRay } from '../api/client';
 import { store } from '../state/store';
 import type { IonSpectrum, SpectralBand, StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+
+function formatCompactR(r: number): string {
+  if (r >= 1000) {
+    const k = r / 1000;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+  return String(r);
+}
 
 function logSliderToR(val: number): number {
   // val in [0..1000] -> R in [300..150000]
@@ -29,6 +38,10 @@ export class SpectraPane {
   private spectra: IonSpectrum[] = [];
   private viewMode: 'spectra' | 'detectability' = 'spectra';
   private sourceBadgeEl!: HTMLElement;
+  private telemetryPillEl!: HTMLElement;
+  private controlsBtn!: HTMLButtonElement;
+  private controlsPopover!: HTMLElement;
+  private controlsOpen = false;
   private abortCtrl: AbortController | null = null;
   private hoverVel: number | null = null;
   private hoverIonIdx: number | null = null;
@@ -82,7 +95,6 @@ export class SpectraPane {
       <div class="spectra-toolbar">
         <div class="spectra-toolbar-row">
           <div class="spectra-title-group">
-            <span class="spectra-title">16-Ion Voigt Absorption</span>
             <div class="segmented" role="group" aria-label="Spectra view mode">
               <button class="segmented-btn active" data-view="spectra">Spectra</button>
               <button class="segmented-btn" data-view="detectability">Detectability</button>
@@ -93,56 +105,93 @@ export class SpectraPane {
               <button class="segmented-btn" data-band="EUV">EUV</button>
               <button class="segmented-btn" data-band="X-ray">X-ray</button>
             </div>
-            <span class="mono" data-slot="source-badge" style="font-size:10px;color:var(--text-muted);margin-left:4px;"></span>
+
+            <div class="spectra-popover-anchor">
+              <button
+                type="button"
+                class="spectra-telemetry-pill"
+                data-action="toggle-controls"
+                aria-expanded="false"
+                title="Instrument &amp; Sightline Ray Controls"
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                  <path d="M2 4h12M2 8h12M2 12h12"/>
+                  <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+                  <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+                  <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+                </svg>
+                <span class="mono" data-slot="telemetry-pill">R 18k · S/N 25 · b 69 kpc</span>
+                <span class="spectra-pill-caret" aria-hidden="true">▾</span>
+              </button>
+
+              <div class="spectra-controls-popover" data-slot="controls-popover" aria-hidden="true">
+                <div class="spectra-popover-head">
+                  <div>
+                    <div class="spectra-popover-title">Instrument &amp; Sightline Ray</div>
+                    <div class="spectra-popover-sub mono" data-slot="source-badge">Hosted Atlas · HF SSD</div>
+                  </div>
+                  <button type="button" class="icon-btn-flat" data-action="close-controls" title="Close (Esc)" aria-label="Close controls">×</button>
+                </div>
+
+                <div class="spectra-popover-section">
+                  <div class="field-group-label">Spectrograph</div>
+                  <div class="spectra-sliders-grid">
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rUV" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (EUV)</span><span class="slider-val mono" data-val="rEUV">6,000</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rEUV" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (X-ray)</span><span class="slider-val mono" data-val="rXray">2,500</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
+                      <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
+                      <input type="range" class="studio-range" min="200" max="1500" step="50" data-slider="velWindow" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="spectra-popover-section">
+                  <div class="field-group-label">Sightline Ray</div>
+                  <div class="spectra-sliders-grid">
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Impact b</span><span class="slider-val mono" data-val="impactB">44.8 kpc</span></span>
+                      <input type="range" class="studio-range" min="0" max="92" step="1" data-slider="impactB" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
+                      <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
+                      <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <button class="toggle-chip" data-toggle="intrinsic">
+          <div class="spectra-actions-group">
+            <button class="toggle-chip" data-toggle="intrinsic" title="Intrinsic unconvolved profile">
               <span class="swatch" style="background:#a1a1aa;"></span>Intrinsic
             </button>
-            <button class="toggle-chip" data-toggle="noise">
+            <button class="toggle-chip" data-toggle="noise" title="Simulated Gaussian photon noise">
               <span class="swatch" style="background:#71717a;"></span>Noise
             </button>
-            <button class="toggle-chip" data-toggle="voigt">
-              <span class="swatch" style="background:#d9a441;"></span>Voigt Fit
+            <button class="toggle-chip" data-toggle="voigt" title="LSF-convolved Voigt fit">
+              <span class="swatch" style="background:#d9a441;"></span>Voigt
             </button>
             <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
           </div>
-        </div>
-
-        <div class="spectra-sliders-grid">
-          <label class="slider-control">
-            <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rUV" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>R (EUV)</span><span class="slider-val mono" data-val="rEUV">6,000</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rEUV" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>R (X-ray)</span><span class="slider-val mono" data-val="rXray">2,500</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
-            <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
-            <input type="range" class="studio-range" min="200" max="1500" step="50" data-slider="velWindow" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Impact b</span><span class="slider-val mono" data-val="impactB">44.8 kpc</span></span>
-            <input type="range" class="studio-range" min="0" max="92" step="1" data-slider="impactB" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
-            <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
-            <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
-          </label>
         </div>
       </div>
 
@@ -157,6 +206,9 @@ export class SpectraPane {
     this.ctx = this.canvas.getContext('2d')!;
     this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
     this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
+    this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
+    this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
+    this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
 
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
@@ -168,6 +220,16 @@ export class SpectraPane {
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
 
     this.bindEvents();
+  }
+
+  private setControlsOpen(open: boolean): void {
+    if (this.controlsOpen === open) return;
+    this.controlsOpen = open;
+    this.controlsPopover.classList.toggle('open', open);
+    this.controlsPopover.setAttribute('aria-hidden', String(!open));
+    this.controlsBtn.classList.toggle('active', open);
+    this.controlsBtn.setAttribute('aria-expanded', String(open));
+    uisfx.play(open ? 'popover-open' : 'popover-close');
   }
 
   private bindEvents(): void {
@@ -196,9 +258,29 @@ export class SpectraPane {
       store.updateRay({ inclinationDeg: Number(this.incInput.value) });
     });
 
+    this.controlsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setControlsOpen(!this.controlsOpen);
+    });
+    this.el.querySelector('[data-action="close-controls"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setControlsOpen(false);
+    });
+    this.controlsPopover.addEventListener('click', (e) => e.stopPropagation());
+    window.addEventListener('click', () => {
+      if (this.controlsOpen) this.setControlsOpen(false);
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.controlsOpen) {
+        this.setControlsOpen(false);
+      }
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.viewMode = btn.dataset.view === 'detectability' ? 'detectability' : 'spectra';
+        const nextMode = btn.dataset.view === 'detectability' ? 'detectability' : 'spectra';
+        if (nextMode !== this.viewMode) uisfx.play('select');
+        this.viewMode = nextMode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
           b.classList.toggle('active', b.dataset.view === this.viewMode);
         });
@@ -208,20 +290,28 @@ export class SpectraPane {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        uisfx.play('select');
         store.updateSpectraControls({ bandFilter: btn.dataset.band as 'ALL' | SpectralBand });
       });
     });
 
     this.el.querySelector('[data-toggle="intrinsic"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showIntrinsic: !store.get().spectraControls.showIntrinsic });
+      const next = !store.get().spectraControls.showIntrinsic;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showIntrinsic: next });
     });
     this.el.querySelector('[data-toggle="noise"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showNoise: !store.get().spectraControls.showNoise });
+      const next = !store.get().spectraControls.showNoise;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showNoise: next });
     });
     this.el.querySelector('[data-toggle="voigt"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showVoigtFit: !store.get().spectraControls.showVoigtFit });
+      const next = !store.get().spectraControls.showVoigtFit;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showVoigtFit: next });
     });
     this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
+      uisfx.play('ray');
       void this.castRay();
     });
 
@@ -288,6 +378,7 @@ export class SpectraPane {
       if (node) node.textContent = txt;
     };
 
+    const bStr = `${physB >= 10 ? physB.toFixed(0) : physB.toFixed(1)} ${state.activeObject.unit}`;
     setVal('rUV', c.rUV.toLocaleString());
     setVal('rEUV', c.rEUV.toLocaleString());
     setVal('rXray', c.rXray.toLocaleString());
@@ -296,6 +387,12 @@ export class SpectraPane {
     setVal('impactB', `${physB >= 10 ? physB.toFixed(1) : physB.toFixed(2)} ${state.activeObject.unit}`);
     setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
     setVal('inclination', `${Math.round(r.inclinationDeg)}°`);
+
+    if (this.telemetryPillEl) {
+      const rActive =
+        c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
+      this.telemetryPillEl.textContent = `R ${formatCompactR(rActive)} · S/N ${c.snr} · b ${bStr}`;
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
@@ -517,21 +614,42 @@ export class SpectraPane {
         ctx.setLineDash([]);
       }
 
-      // Ion label + band dot + log N readout
+      // Ion label + band dot + non-overlapping log N readout
       ctx.fillStyle = bandColor(spec.band);
       ctx.beginPath();
-      ctx.arc(x0 + 10, y0 + 11, 2.5, 0, Math.PI * 2);
+      ctx.arc(x0 + 9, y0 + 10.5, 2.3, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.font = '600 10.5px Inter, sans-serif';
-      ctx.fillStyle = textPrimary;
-      ctx.textAlign = 'left';
-      ctx.fillText(spec.label, x0 + 16, y0 + 14);
-
       ctx.font = '500 9.5px "JetBrains Mono", monospace';
+      const fullLogN = `logN ${spec.logNTotal.toFixed(1)}`;
+      const shortLogN = spec.logNTotal.toFixed(1);
+      const useFullLogN = pw >= 158;
+      const rightLabel = useFullLogN ? fullLogN : shortLogN;
+      const rightW = ctx.measureText(rightLabel).width;
+
       ctx.fillStyle = textMuted;
       ctx.textAlign = 'right';
-      ctx.fillText(`logN ${spec.logNTotal.toFixed(1)}`, x0 + pw - 6, y0 + 14);
+      ctx.fillText(rightLabel, x0 + pw - 6, y0 + 13.5);
+
+      const leftX = x0 + 15;
+      const gap = 6;
+      const maxLeftW = Math.max(20, pw - 15 - 6 - rightW - gap);
+
+      ctx.font = '600 10px Inter, sans-serif';
+      let leftLabel = spec.label;
+      if (ctx.measureText(leftLabel).width > maxLeftW) {
+        // Trim decimal wavelength first (e.g. "FeXVII 15.01" -> "FeXVII 15")
+        const trimmed = leftLabel.replace(/\.\d+$/, '');
+        leftLabel = trimmed;
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(leftX, y0 + 1, maxLeftW, 16);
+      ctx.clip();
+      ctx.fillStyle = textPrimary;
+      ctx.textAlign = 'left';
+      ctx.fillText(leftLabel, leftX, y0 + 13.5);
+      ctx.restore();
 
       // Leftmost column flux ticks
       if (col === 0) {

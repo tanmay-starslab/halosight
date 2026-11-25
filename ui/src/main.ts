@@ -10,6 +10,7 @@ import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
 import { Viewport3D } from './components/Viewport3D';
 import { store } from './state/store';
+import { uisfx } from './utils/uisfx';
 
 function bootstrap(): void {
   const root = document.getElementById('app');
@@ -89,22 +90,31 @@ function bootstrap(): void {
 
     if (e.code === 'Space') {
       e.preventDefault();
+      uisfx.play('ray');
       void spectra.castRay();
     } else if (e.key === '1') {
+      uisfx.play('select');
       store.patch({ layoutMode: 'split' });
     } else if (e.key === '2') {
+      uisfx.play('select');
       store.patch({ layoutMode: '3d' });
     } else if (e.key === '3') {
+      uisfx.play('select');
       store.patch({ layoutMode: 'spectra' });
     } else if (e.key === '[') {
+      uisfx.play('click');
       store.patch({ railCollapsed: !st.railCollapsed });
     } else if (e.key.toLowerCase() === 't') {
+      uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
     } else if (e.key.toLowerCase() === 'o') {
+      uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
     } else if (e.key.toLowerCase() === 'h') {
+      uisfx.play('click');
       viewport.toggleHandsFree();
     } else if (e.key.toLowerCase() === 'r') {
+      uisfx.play('click');
       viewport.recenterCamera();
     }
   });

@@ -483,7 +483,7 @@ const isMobile = () => {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   if (pageTier()) return pageTier() !== "high";
   try { if (sessionStorage.getItem(LITE_KEY) === "1") return true; } catch { /* private mode */ }
-  if (matchMedia("(max-width: 720px)").matches) return true;
+  if (window.self === window.top && matchMedia("(max-width: 720px)").matches) return true;
   if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
   if (navigator.userAgentData?.mobile) return true;
   if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(navigator.userAgent || "")) return true;
@@ -714,7 +714,7 @@ async function create(app, opts = {}) {
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL || lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
+  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
@@ -929,7 +929,7 @@ vec3 starAt(vec3 p, int l) {`)
   async function ensureCloudy() {
     if (!cloudyModP) cloudyModP = import("./cloudy_emissivity.js?v=20261124c");
     const mod = await cloudyModP;
-    if (!cloudyLutP) cloudyLutP = mod.loadCloudyLut({binUrl: "data/cloudy_emissivity_z0.bin?v=20261124c", metaUrl: "data/cloudy_emissivity_meta.json?v=20261124c"});
+    if (!cloudyLutP) cloudyLutP = mod.loadCloudyLut({binUrl: new URL("../data/cloudy_emissivity_z0.bin?v=20261124c", import.meta.url).href, metaUrl: new URL("../data/cloudy_emissivity_meta.json?v=20261124c", import.meta.url).href});
     const cLut = await cloudyLutP;
     return {mod, lut: cLut};
   }
@@ -1220,7 +1220,7 @@ vec3 starAt(vec3 p, int l) {`)
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
-      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
+      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || isSoftGL || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
     const vel = isVel(species), emisL = isEmisLineMode(species), wk = wKey(species);
     for (let i = 0; i < 3; i++) {
       const gL = gWin[i], sL = sWin[i];
@@ -1688,7 +1688,7 @@ vec3 starAt(vec3 p, int l) {`)
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
     const dT = camera.position.distanceTo(controls.target), nearD = U.uMode.value === 1 ? Math.min(dT * 0.12, 12.0 * boxScale) : 0;
     U.uNear.value.set(0.35 * nearD, nearD);
-    if (exact) {
+    if (exact && !isSoftGL) {
       if (accRT.width !== accSize.x || accRT.height !== accSize.y) { accRT.setSize(accSize.x, accSize.y); accK = 0; }
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
@@ -1757,7 +1757,7 @@ vec3 starAt(vec3 p, int l) {`)
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
   function calibrate() {
-    if (docked !== "full") return;     // Phase 3: calibrated on the full stage only (dock() calls it)
+    if (docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : ""); if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");

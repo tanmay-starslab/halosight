@@ -452,6 +452,24 @@ fn sph_cubic_spline(q: f64) -> f64 {
     }
 }
 
+/// Smooth raised-cosine radial edge taper on `[0.82 * r_mask, 1.0 * r_mask]`.
+/// Returns `1.0` inside `0.82 * r_mask`, smoothly decays to `0.0` at `r_mask`,
+/// and `0.0` outside `r_mask` so there is no hard circular boundary ring artifact.
+#[inline]
+fn radial_cosine_taper(r2: f64, r_mask: f64) -> f64 {
+    let r_mask2 = r_mask * r_mask;
+    if r2 >= r_mask2 {
+        return 0.0;
+    }
+    let r_inner = 0.82 * r_mask;
+    if r2 <= r_inner * r_inner {
+        return 1.0;
+    }
+    let r = r2.sqrt();
+    let t = ((r - r_inner) / (r_mask - r_inner)).clamp(0.0, 1.0);
+    0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+}
+
 /// Exact `raymarch.js` quantization: `0 = empty`, `1..=255 = linear in [lo, hi]`
 /// matching `dec(q, [lo, hi]) = q < 0.5 ? 0 : 10^(lo + (q - 1) * (hi - lo) / 254)`.
 #[inline]
@@ -920,7 +938,6 @@ fn deposit_gas_level(
 
     let inv_v_vox = 1.0 / v_vox_kpc3;
     let half_n = 0.5 * n as f64;
-    let r_mask2 = half_n * half_n;
 
     let mut data = vec![f32::NAN; total_voxels];
     data.par_chunks_mut(n2)
@@ -970,11 +987,14 @@ fn deposit_gas_level(
                 let dyz_c2 = dz_c2 + dy_c * dy_c;
                 let row_off = iy * n;
                 for ix in 0..n {
-                    if apply_radial_mask {
+                    let taper = if apply_radial_mask {
                         let dx_c = (ix as f64 + 0.5) - half_n;
-                        if dyz_c2 + dx_c * dx_c > r_mask2 {
-                            continue;
-                        }
+                        radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n)
+                    } else {
+                        1.0
+                    };
+                    if taper <= 0.0 {
+                        continue;
                     }
                     let idx = row_off + ix;
                     if is_extensive {
@@ -989,6 +1009,7 @@ fn deposit_gas_level(
                                 coarse_scale,
                             );
                         }
+                        val *= taper;
                         if val > 1e-55 && val.is_finite() {
                             slab[idx] = val.log10() as f32;
                         }
@@ -1020,8 +1041,9 @@ fn deposit_gas_level(
                         if d_tot > 0.0 {
                             let mean = n_tot / d_tot;
                             if is_vel {
-                                if mean.is_finite() {
-                                    slab[idx] = mean as f32;
+                                let v = mean * taper;
+                                if v.is_finite() {
+                                    slab[idx] = v as f32;
                                 }
                             } else if mean > 1e-55 && mean.is_finite() {
                                 slab[idx] = mean.log10() as f32;
@@ -1220,12 +1242,14 @@ fn deposit_stars_gri_level(
                     return None;
                 }
 
-                // Calibrated L_AB0 per particle: solar L_AB0 ~ 10^(-0.4 * 4.65) = 0.0138 / Msun
+                // Calibrated L_AB0 per particle toward TNG50-1 solar-metallicity BC03 SSP colors:
+                // - Star-forming spiral arms (l_disk): balanced blue-white (g-r ~ -0.04, r-i ~ -0.09)
+                // - Disk core / bulge (l_bulge): warm golden-ivory (g-r ~ +0.75, r-i ~ +0.38)
                 let l_disk = mass * 1.4e-1 * sf_w;
                 let l_bulge = mass * 6.0e-1 * bulge_w;
-                let l_g = 1.35 * l_disk + 0.55 * l_bulge;
-                let l_r = 0.95 * l_disk + 1.00 * l_bulge;
-                let l_i = 0.72 * l_disk + 1.35 * l_bulge;
+                let l_g = 1.04 * l_disk + 0.50 * l_bulge;
+                let l_r = 1.00 * l_disk + 1.00 * l_bulge;
+                let l_i = 0.92 * l_disk + 1.42 * l_bulge;
 
                 let r_f64 = rad_vox as f64;
                 Some(ActiveStarParticle {
@@ -1327,7 +1351,7 @@ fn deposit_stars_gri_level(
     }
 
     let half_n = 0.5 * n as f64;
-    let r_mask2 = half_n * half_n;
+    let taper_dust_edge = level_index == 1;
 
     // Deposit in x-fastest order: slab[iy * n + ix] corresponds to ix + n*(iy + n*iz)
     let mut rgba_linear = vec![0.0_f32; total_voxels * 4];
@@ -1411,18 +1435,27 @@ fn deposit_stars_gri_level(
                 let dyz_c2 = dz_c2 + dy_c * dy_c;
                 let row_off = iy * n;
                 for ix in 0..n {
-                    if apply_radial_mask {
+                    let (star_taper, dust_taper) = if apply_radial_mask {
                         let dx_c = (ix as f64 + 0.5) - half_n;
-                        if dyz_c2 + dx_c * dx_c > r_mask2 {
-                            continue;
-                        }
+                        let t = radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n);
+                        (t, t)
+                    } else if taper_dust_edge {
+                        let dx_c = (ix as f64 + 0.5) - half_n;
+                        (1.0, radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n))
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    if star_taper <= 0.0 && dust_taper <= 0.0 {
+                        continue;
                     }
                     let j = row_off + ix;
                     let o = j * 4;
-                    slab[o] = (i_slab[j] * inv_v_vox) as f32;
-                    slab[o + 1] = (r_slab[j] * inv_v_vox) as f32;
-                    slab[o + 2] = (g_slab[j] * inv_v_vox) as f32;
-                    slab[o + 3] = (d_slab[j] * inv_v_vox) as f32;
+                    let st = star_taper * inv_v_vox;
+                    let dt = dust_taper * inv_v_vox;
+                    slab[o] = (i_slab[j] * st) as f32;
+                    slab[o + 1] = (r_slab[j] * st) as f32;
+                    slab[o + 2] = (g_slab[j] * st) as f32;
+                    slab[o + 3] = (d_slab[j] * dt) as f32;
                 }
             }
         });
@@ -1518,6 +1551,8 @@ pub fn voxelize_multilevel_with_bounds(
                 };
                 let mut out = vec![0u8; rl.rgba_linear.len()];
                 let mut non_empty = 0usize;
+                let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
+                let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
                 for (dst, src) in out
                     .as_chunks_mut::<4>()
                     .0
@@ -1525,22 +1560,23 @@ pub fn voxelize_multilevel_with_bounds(
                     .zip(rl.rgba_linear.as_chunks::<4>().0)
                 {
                     // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
-                    let qi = if src[0] > 1e-12 {
+                    // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
+                    let qi = if src[0] >= star_floor {
                         quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qr = if src[1] > 1e-12 {
+                    let qr = if src[1] >= star_floor {
                         quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qg = if src[2] > 1e-12 {
+                    let qg = if src[2] >= star_floor {
                         quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qa = if src[3] > 1e-10 {
+                    let qa = if src[3] >= dust_floor {
                         quantize_dust_raymarch(src[3].log10())
                     } else {
                         0
@@ -1849,5 +1885,29 @@ mod tests {
         }
         assert!(max_rgb > 10, "S2 stars_gri must have bright RGB starlight");
         assert!(max_alpha > 0, "S2 stars_gri must have non-zero SKIRT dust alpha");
+    }
+
+    #[test]
+    fn test_radial_cosine_taper_smooth_boundary() {
+        let r_mask = 64.0_f64;
+        // Flat unity inside 0.82 * r_mask
+        assert!((radial_cosine_taper(0.0, r_mask) - 1.0).abs() < 1e-12);
+        let r_in = 0.82 * r_mask;
+        assert!((radial_cosine_taper(r_in * r_in, r_mask) - 1.0).abs() < 1e-12);
+        // Smooth raised-cosine midpoint at 0.91 * r_mask -> 0.5
+        let r_mid = 0.91 * r_mask;
+        assert!((radial_cosine_taper(r_mid * r_mid, r_mask) - 0.5).abs() < 1e-12);
+        // Strictly monotonic decay across [0.82, 1.0] * r_mask
+        let mut prev = 1.0_f64;
+        for step in 1..=18 {
+            let frac = 0.82 + 0.01 * step as f64;
+            let r = frac * r_mask;
+            let val = radial_cosine_taper(r * r, r_mask);
+            assert!(val <= prev + 1e-12, "taper must be non-increasing at frac={frac}");
+            prev = val;
+        }
+        // Zero at and beyond r_mask
+        assert_eq!(radial_cosine_taper(r_mask * r_mask, r_mask), 0.0);
+        assert_eq!(radial_cosine_taper((1.05 * r_mask).powi(2), r_mask), 0.0);
     }
 }

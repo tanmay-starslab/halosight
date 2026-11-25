@@ -498,7 +498,7 @@ const isMobile = () => {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   if (pageTier()) return pageTier() !== "high";
   try { if (sessionStorage.getItem(LITE_KEY) === "1") return true; } catch { /* private mode */ }
-  if (matchMedia("(max-width: 720px)").matches) return true;
+  if (window.self === window.top && matchMedia("(max-width: 720px)").matches) return true;
   if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
   if (navigator.userAgentData?.mobile) return true;
   if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(navigator.userAgent || "")) return true;
@@ -720,11 +720,13 @@ async function create(app, opts = {}) {
   const AA = (devicePixelRatio || 1) < 1.5;
   const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
+  const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
+  const isSoftGL = /SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const calcPR = () => Math.min(devicePixelRatio || 1, lowTier ? 0.75 : mobile ? 1.0 : 1.5) * cssZoom();
-  let PR = calcPR(), exactPR = PR, accMax = 8;
+  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
+  let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
   const EXACT_MS = 100;
@@ -1243,7 +1245,7 @@ vec3 starAt(vec3 p, int l) {`)
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
-      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
+      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || isSoftGL || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
     const vel = isVel(species), wk = wKey(species), emis = mode === "emission" && !vel;
     for (let i = 0; i < 3; i++) {
       const gL = gWin[i], sL = sWin[i];
@@ -1682,7 +1684,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
-    U.uSpv.value = th ? THUMB.spv : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = exact || useMovingExact ? 1 : 0;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
@@ -1695,7 +1697,7 @@ vec3 starAt(vec3 p, int l) {`)
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
     const dT = camera.position.distanceTo(controls.target), nearD = U.uMode.value === 0 || U.uMode.value === 2 ? 0 : Math.min(dT * 0.12, 12.0 * boxScale);
     U.uNear.value.set(0.35 * nearD, nearD);
-    if (exact) {
+    if (exact && !isSoftGL) {
       if (accRT.width !== accSize.x || accRT.height !== accSize.y) { accRT.setSize(accSize.x, accSize.y); accK = 0; }
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
@@ -1780,7 +1782,7 @@ vec3 starAt(vec3 p, int l) {`)
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
   function calibrate() {
-    if (docked !== "full") return;     // Phase 3: calibrated on the full stage only (dock() calls it)
+    if (docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : ""); if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     if (lowTier || mobile) { applyCalibration(35, NaN, exactPR, 0); return; }

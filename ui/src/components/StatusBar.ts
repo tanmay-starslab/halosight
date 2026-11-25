@@ -50,6 +50,17 @@ export class StatusBar {
       <div class="status-group">
         <span class="status-item mono" data-slot="engine-label" style="font-size:10.5px;"></span>
         <span class="status-sep"></span>
+        <a
+          class="status-link-btn"
+          href="https://github.com/tanmay-starslab/cosmic-gas-studio"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Cosmic Gas Studio on GitHub (Issues &amp; Releases)"
+          style="text-decoration:none;"
+        >
+          GitHub ↗
+        </a>
+        <span class="status-sep"></span>
         <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
           Data Credits
         </button>

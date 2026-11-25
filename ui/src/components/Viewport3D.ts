@@ -111,7 +111,6 @@ export class Viewport3D {
 
   private buildIframeUrl(state: StudioState): string {
     const params = new URLSearchParams();
-    params.set('gpu', 'full');
     params.set('theme', state.theme);
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
@@ -176,6 +175,8 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       store.updateTelemetry({ lastError: null });
+    } else if (msg.type === 'cgs-handsfree-state') {
+      store.patch({ handsFree: Boolean(msg.active) });
     }
   }
 

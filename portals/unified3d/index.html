@@ -19,19 +19,21 @@
     font-family: var(--sans, system-ui, -apple-system, sans-serif);
   }
   #unified3d-shell {
-    display: flex;
+    position: relative;
     width: 100%;
     height: 100%;
     min-width: 0;
     min-height: 0;
+    overflow: hidden;
     background: #05070b;
+  }
+  [data-theme="light"] #unified3d-shell,
+  [data-theme="light"] #v3d-stage {
+    background: #ecece8;
   }
   #v3d-stage {
     position: relative;
-    flex: 1 1 auto;
-    min-width: 0;
-    min-height: 0;
-    width: auto !important;
+    width: 100% !important;
     height: 100% !important;
     aspect-ratio: auto !important;
     border-radius: 0 !important;
@@ -45,27 +47,258 @@
     width: 100%;
     height: 100%;
   }
+
+  /* ===== Liquid-Glass Floating Slide-Over Controls Drawer ===== */
+  #v3d-controls-drawer {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    bottom: 58px;
+    width: min(312px, calc(100% - 20px));
+    z-index: 45;
+    display: flex;
+    flex-direction: column;
+    border-radius: 14px;
+    background: rgba(14, 14, 17, 0.78);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid rgba(255, 255, 255, 0.11);
+    box-shadow:
+      0 20px 52px rgba(0, 0, 0, 0.56),
+      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    transform: translateX(calc(100% + 18px));
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: hidden;
+
+    /* Obsidian + Warm Gold override for viewer3d.js .v3c tokens (zero AI blue/purple) */
+    --ink: #f2f2f3;
+    --muted: #a1a1aa;
+    --faint: #71717a;
+    --accent: #d9a441;
+    --hl: rgba(217, 164, 65, 0.16);
+    --mat-regular: rgba(24, 24, 28, 0.62);
+    --mat-thin: rgba(255, 255, 255, 0.05);
+    --mat-edge-c: rgba(255, 255, 255, 0.09);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --cg-well: rgba(9, 9, 11, 0.60);
+    --cg-raised: rgba(34, 34, 39, 0.92);
+    --cg-tint: rgba(255, 255, 255, 0.045);
+    --cg-edge: rgba(255, 255, 255, 0.095);
+  }
+  [data-theme="light"] #v3d-controls-drawer {
+    background: rgba(250, 250, 248, 0.84);
+    border: 1px solid rgba(24, 24, 27, 0.12);
+    box-shadow:
+      0 18px 46px rgba(24, 24, 27, 0.16),
+      inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --ink: #18181b;
+    --muted: #52525b;
+    --faint: #71717a;
+    --accent: #b88420;
+    --hl: rgba(184, 132, 32, 0.14);
+    --mat-regular: rgba(255, 255, 255, 0.72);
+    --mat-thin: rgba(24, 24, 27, 0.04);
+    --mat-edge-c: rgba(24, 24, 27, 0.10);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+    --cg-well: rgba(24, 24, 27, 0.055);
+    --cg-raised: rgba(255, 255, 255, 0.96);
+    --cg-tint: rgba(24, 24, 27, 0.035);
+    --cg-edge: rgba(24, 24, 27, 0.10);
+  }
+  #v3d-controls-drawer.open {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--cg-edge);
+    flex-shrink: 0;
+  }
+  .drawer-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font: 600 11px/1 var(--sans, system-ui, -apple-system, sans-serif);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink);
+  }
+  .drawer-title-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent, #d9a441);
+  }
+  .drawer-close-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .drawer-close-btn:hover {
+    background: var(--cg-tint);
+    border-color: var(--cg-edge);
+    color: var(--ink);
+  }
   #v3d-controls {
-    flex: 0 0 296px;
-    width: 296px;
-    height: 100%;
+    flex: 1 1 auto;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding: 10px;
     box-sizing: border-box;
-    border-left: 1px solid var(--gline, rgba(160, 175, 220, 0.14));
-    background: var(--bg, #0a0d14);
+    background: transparent;
+    border: 0;
+    display: block !important;
   }
+  #v3d-controls > .v3c {
+    position: static !important;
+    inset: auto !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: none !important;
+    visibility: visible !important;
+    display: flex !important;
+    flex-direction: column !important;
+  }
+  #v3d-controls::-webkit-scrollbar { width: 5px; }
+  #v3d-controls::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.28); border-radius: 999px; }
   #v3d-controls .v3c-body,
   #v3d-controls .v3c-col {
     display: flex !important;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
   #v3d-controls .v3c-tabbar,
   #v3d-controls .v3c-head {
     display: none !important;
   }
+  #v3d-controls .v3c-card {
+    display: block !important;
+    border-radius: 11px !important;
+    padding: 9px 10px 10px !important;
+  }
+  #v3d-controls .v3c-btns.presets {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  /* Lift colorbar legend cleanly above the centered floating bottom pill */
+  #v3d-stage .v3d-leg {
+    bottom: 58px !important;
+    left: 12px !important;
+    max-width: calc(100% - 24px) !important;
+  }
+
+  /* ===== Liquid-Glass Floating Bottom Control Pill ===== */
+  .v3d-float-pill {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    z-index: 50;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(14, 14, 17, 0.76);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow:
+      0 12px 32px rgba(0, 0, 0, 0.52),
+      inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+  }
+  [data-theme="light"] .v3d-float-pill {
+    background: rgba(250, 250, 248, 0.84);
+    border: 1px solid rgba(24, 24, 27, 0.12);
+    box-shadow:
+      0 10px 28px rgba(24, 24, 27, 0.14),
+      inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  }
+  .v3d-pill-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #d4d4d8;
+    font: 500 11.5px/1 var(--sans, system-ui, -apple-system, sans-serif);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease,
+      border-color 160ms ease,
+      transform 120ms ease;
+  }
+  [data-theme="light"] .v3d-pill-btn {
+    color: #3f3f46;
+  }
+  .v3d-pill-btn svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+  .v3d-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f4f4f5;
+  }
+  [data-theme="light"] .v3d-pill-btn:hover {
+    background: rgba(24, 24, 27, 0.06);
+    color: #18181b;
+  }
+  .v3d-pill-btn:active {
+    transform: scale(0.97);
+  }
+  .v3d-pill-btn.active {
+    background: rgba(217, 164, 65, 0.16);
+    border-color: rgba(217, 164, 65, 0.42);
+    color: #e8c373;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  [data-theme="light"] .v3d-pill-btn.active {
+    background: rgba(184, 132, 32, 0.14);
+    border-color: rgba(184, 132, 32, 0.40);
+    color: #8c6212;
+  }
+  .v3d-pill-sep {
+    width: 1px;
+    height: 14px;
+    background: rgba(255, 255, 255, 0.11);
+    margin: 0 2px;
+  }
+  [data-theme="light"] .v3d-pill-sep {
+    background: rgba(24, 24, 27, 0.11);
+  }
+
   .local-picker {
     display: flex;
     flex-direction: column;
@@ -80,26 +313,21 @@
   }
   .local-picker-row label {
     font: 500 10.5px var(--mono, ui-monospace, monospace);
-    color: var(--muted, #98a0b8);
+    color: var(--muted, #a1a1aa);
   }
   .local-picker-row output {
     font: 500 10.5px var(--mono, ui-monospace, monospace);
     text-align: right;
-    color: var(--ink, #eef0f7);
+    color: var(--ink, #f2f2f3);
   }
   .local-picker-note {
     font: 500 10px var(--mono, ui-monospace, monospace);
-    color: var(--faint, #7a83a0);
+    color: var(--faint, #71717a);
     margin-top: 2px;
   }
-  @media (max-width: 720px) {
-    #unified3d-shell { flex-direction: column; }
-    #v3d-controls {
-      flex: 0 0 230px;
-      width: 100%;
-      border-left: 0;
-      border-top: 1px solid var(--gline, rgba(160, 175, 220, 0.14));
-    }
+  @media (max-width: 520px) {
+    .v3d-pill-btn span { font-size: 11px; }
+    .v3d-pill-btn { padding: 0 9px; gap: 4px; }
   }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
@@ -107,11 +335,48 @@
 <body>
 <div id="unified3d-shell">
   <div id="v3d-stage"><div id="v3d-root"></div></div>
-  <aside id="v3d-controls" aria-label="3D controls"></aside>
+
+  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
+  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
+    <div class="drawer-header">
+      <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
+      <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
+    </div>
+    <div id="v3d-controls"></div>
+  </aside>
+
+  <!-- Minimal Liquid-Glass Floating Control Pill -->
+  <div class="v3d-float-pill" role="toolbar" aria-label="3D viewport quick controls">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps & Camera">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+      </svg>
+      <span>Controls</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" title="Head &amp; Hand Tracking (H)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" title="Re-center 3D Camera (R)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.5"/>
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
+      </svg>
+      <span>Re-center</span>
+    </button>
+  </div>
 </div>
 
 <script type="module">
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+import { sfx } from "/portals/cgm/js/uisound.js";
 
 const qs = new URLSearchParams(location.search);
 const themeParam = qs.get("theme");
@@ -371,6 +636,60 @@ function attachRayPicker() {
 
 const root = document.getElementById("v3d-root");
 const controls = document.getElementById("v3d-controls");
+const drawer = document.getElementById("v3d-controls-drawer");
+const pillControlsBtn = document.getElementById("pill-controls");
+const pillHandsFreeBtn = document.getElementById("pill-handsfree");
+const pillRecenterBtn = document.getElementById("pill-recenter");
+const drawerCloseBtn = document.getElementById("pill-close-drawer");
+
+let drawerOpen = false;
+function setDrawerOpen(open, { silent = false } = {}) {
+  drawerOpen = !!open;
+  drawer?.classList.toggle("open", drawerOpen);
+  drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  pillControlsBtn?.classList.toggle("active", drawerOpen);
+  pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
+  if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
+}
+
+pillControlsBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setDrawerOpen(!drawerOpen);
+});
+drawerCloseBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setDrawerOpen(false);
+});
+pillRecenterBtn?.addEventListener("click", () => {
+  sfx("click");
+  viewer?.setPreset?.("reset");
+});
+pillHandsFreeBtn?.addEventListener("click", () => {
+  sfx("click");
+  document.getElementById("v3-head")?.click();
+});
+
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && drawerOpen) {
+    setDrawerOpen(false);
+  }
+});
+
+function bindHandsFreeSync() {
+  const headBtn = document.getElementById("v3-head");
+  if (!headBtn || !pillHandsFreeBtn) return;
+  const sync = () => {
+    const active = headBtn.getAttribute("aria-pressed") === "true";
+    pillHandsFreeBtn.classList.toggle("active", active);
+    pillHandsFreeBtn.setAttribute("aria-pressed", String(active));
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "cgs-handsfree-state", active }, "*");
+    }
+  };
+  sync();
+  const obs = new MutationObserver(sync);
+  obs.observe(headBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+}
 
 app.loadHostedCatalog().finally(() => {
   mount(root, app, {
@@ -387,6 +706,7 @@ app.loadHostedCatalog().finally(() => {
     }
     window.__unified3dViewer = v;
     attachRayPicker();
+    bindHandsFreeSync();
     if (window.parent && window.parent !== window) {
       window.parent.postMessage({
         type: "cgs-unified3d-ready",
@@ -407,6 +727,8 @@ window.addEventListener("message", (ev) => {
     document.documentElement.dataset.theme = msg.theme;
   } else if (msg.type === "cgs-recenter") {
     viewer?.setPreset?.("reset");
+  } else if (msg.type === "cgs-toggle-controls") {
+    setDrawerOpen(typeof msg.open === "boolean" ? msg.open : !drawerOpen);
   } else if (msg.type === "cgs-toggle-handsfree") {
     document.getElementById("v3-head")?.click();
   } else if (msg.type === "cgs-toggle-layer") {

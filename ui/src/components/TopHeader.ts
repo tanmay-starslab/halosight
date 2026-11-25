@@ -1,6 +1,30 @@
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
 import type { LayoutMode, ScaleId, StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+
+export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
+
+const GITHUB_ICON_SVG = `
+<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+  <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+</svg>
+`;
+
+const SOUND_ON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+  <path d="M11 5.5a3.5 3.5 0 0 1 0 5"/>
+  <path d="M12.9 3.6a6 6 0 0 1 0 8.8"/>
+</svg>
+`;
+
+const SOUND_OFF_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+  <path d="M11 6l3.5 4M14.5 6L11 10"/>
+</svg>
+`;
 
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -27,6 +51,7 @@ export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
   private breadcrumbEl!: HTMLElement;
+  private soundBtn!: HTMLButtonElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -36,7 +61,9 @@ export class TopHeader {
     this.el.className = 'top-header';
     this.render();
     this.sync(store.get());
+    this.syncSound(uisfx.isEnabled());
     store.subscribe((state) => this.sync(state));
+    uisfx.subscribe((enabled) => this.syncSound(enabled));
   }
 
   private render(): void {
@@ -111,6 +138,10 @@ export class TopHeader {
                 <span class="menu-check" data-check="sightline"></span>
               </button>
               <div class="menu-divider"></div>
+              <button class="menu-option" data-cmd="toggle-sound">
+                <span>UI Sound Effects (uisfx)</span>
+                <span class="menu-check" data-check="sound"></span>
+              </button>
               <button class="menu-option" data-cmd="toggle-theme">
                 <span>Toggle Dark / Light Theme</span>
                 <span class="menu-kbd">T</span>
@@ -160,6 +191,9 @@ export class TopHeader {
                 <span>Data Credits &amp; Citations</span>
               </button>
               <div class="menu-divider"></div>
+              <button class="menu-option" data-cmd="open-github">
+                <span>GitHub Repository &amp; Issues ↗</span>
+              </button>
               <button class="menu-option" data-cmd="check-updates">
                 <span>Check for Updates…</span>
               </button>
@@ -188,6 +222,21 @@ export class TopHeader {
           <span>Update</span>
         </button>
 
+        <button class="icon-btn" data-action="toggle-sound" title="Toggle Subtle UI Sounds" aria-label="Toggle Subtle UI Sounds" aria-pressed="true">
+          ${SOUND_ON_SVG}
+        </button>
+
+        <a
+          class="icon-btn"
+          href="${GITHUB_REPO_URL}"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="GitHub Repository, Issues &amp; Releases"
+          aria-label="GitHub Repository"
+        >
+          ${GITHUB_ICON_SVG}
+        </a>
+
         <button class="icon-btn" data-action="open-help" title="Documentation &amp; Help" aria-label="Documentation &amp; Help">
           <span style="font-weight:600;font-size:12px;">?</span>
         </button>
@@ -195,26 +244,38 @@ export class TopHeader {
     `;
 
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
+    this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
       const mode = btn.dataset.layout as LayoutMode;
       this.layoutBtns.set(mode, btn);
-      btn.addEventListener('click', () => store.patch({ layoutMode: mode }));
+      btn.addEventListener('click', () => {
+        if (store.get().layoutMode !== mode) uisfx.play('select');
+        store.patch({ layoutMode: mode });
+      });
+    });
+
+    this.soundBtn.addEventListener('click', () => {
+      uisfx.toggle();
     });
 
     this.el.querySelector('[data-action="toggle-rail"]')?.addEventListener('click', () => {
+      uisfx.play('click');
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
     this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
     });
 
     this.el.querySelector('[data-action="open-update"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openUpdateModal();
     });
 
     this.el.querySelector('[data-action="open-help"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openHelp('quickstart');
     });
 
@@ -246,7 +307,11 @@ export class TopHeader {
   }
 
   private setMenu(name: MenuName): void {
+    const wasOpen = this.openMenu !== null;
     this.openMenu = name;
+    if (!wasOpen && name !== null) {
+      uisfx.play('popover-open');
+    }
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       btn.classList.toggle('open', btn.dataset.menu === name);
     });
@@ -255,7 +320,19 @@ export class TopHeader {
     });
   }
 
+  private syncSound(enabled: boolean): void {
+    if (this.soundBtn) {
+      this.soundBtn.innerHTML = enabled ? SOUND_ON_SVG : SOUND_OFF_SVG;
+      this.soundBtn.setAttribute('aria-pressed', String(enabled));
+      this.soundBtn.classList.toggle('active', enabled);
+      this.soundBtn.title = enabled ? 'UI Sounds: On (click to mute)' : 'UI Sounds: Muted (click to enable)';
+    }
+    const check = this.el.querySelector('[data-check="sound"]');
+    if (check) check.textContent = enabled ? '✓' : '';
+  }
+
   private jumpScale(scale: ScaleId): void {
+    uisfx.play('scale');
     const st = store.get();
     const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
     if (first) {
@@ -304,8 +381,16 @@ export class TopHeader {
       case 'toggle-sightline':
         store.updateLayers({ sightline: !st.layers.sightline });
         break;
+      case 'toggle-sound':
+        uisfx.toggle();
+        break;
       case 'toggle-theme':
+        uisfx.play('click');
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
+        break;
+      case 'open-github':
+        uisfx.play('click');
+        window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
         break;
       case 'scale-ism':
         this.jumpScale('ISM');
