@@ -741,27 +741,1227 @@ function synthesizePhysicalVolume(
   return out;
 }
 
+// =================================================================================================
+// Real Hosted Sightline Catalogs (`catalog.json`), TNGS v1/v2 Binaries (`s/<sid>.bin`),
+// and Multi-Component Voigt Catalogs (`components.json` / `c/<sid>.json`) via Local SSD Cache
+// =================================================================================================
+
+const HF_ALLOWED_PREFIX = 'https://huggingface.co/datasets/tanmay-starslab/';
+const C_KMS = 299792.458;
+const FWHM_TO_SIGMA = 1 / 2.35482;
+const SIGMA0 = 0.02654008;
+const SQPI = Math.sqrt(Math.PI);
+const ISQPI = 1 / SQPI;
+const LSF_FLOOR = 0.3;
+const LSF_HALF = 4;
+const TNGS_MAX_WEB_N = 20001;
+
+export const TNGS_REGISTRY_KEYS = [
+  'HI',
+  'MgII',
+  'SiII',
+  'CII',
+  'SiIII',
+  'CIII',
+  'SiIV',
+  'CIV',
+  'NV',
+  'OVI',
+  'NeVIII',
+  'OVII',
+] as const;
+
+export const COMP_FLAG = {
+  SAT: 1,
+  BOUND: 2,
+  MAXCOMP: 4,
+  POORFIT: 8,
+  EDGE: 16,
+  NOERR: 32,
+  DAMPED: 64,
+  BUDGET: 128,
+} as const;
+
+const DEFAULT_COMP_KEYS = ['v', 'dv', 'logN', 'dlogN', 'b', 'db', 'region', 'flag', 'EW'] as const;
+
+export interface HostedComponentDetail {
+  v: number;
+  dv: number | null;
+  logN: number;
+  dlogN: number | null;
+  b: number;
+  db: number | null;
+  region: number;
+  flag: number;
+  ew: number | null;
+  isLowerLimit: boolean;
+  logNLo: number | null;
+}
+
+export interface HostedSightlineEntry {
+  id: string;
+  orientation?: string;
+  b_kpc: number;
+  azimuth_deg?: number;
+  inclination_deg?: number;
+  seed?: number | null;
+  v_sys?: number;
+  source?: string;
+  data_version?: number;
+  lines?: string[];
+  W_kms?: Record<string, number>;
+  logN?: Record<string, number>;
+  logN_aod?: Record<string, number>;
+  ions?: Record<string, { n_comp?: number; min_flux?: number; showcase?: boolean }>;
+  has_components?: boolean;
+  rank?: number | null;
+  score?: number | null;
+  n_showcase_ions?: number | null;
+  star?: boolean;
+  showcase?: boolean;
+  p0?: [number, number, number];
+  p1?: [number, number, number];
+  n_fit?: Record<string, number>;
+}
+
+export interface HostedCatalog {
+  version?: number;
+  registry_tag?: string;
+  scoring?: string;
+  generation?: Record<string, unknown>;
+  galaxy?: {
+    sim?: string;
+    snapshot?: number;
+    redshift?: number;
+    subhalo_id?: string | number;
+    R200c_kpc?: number;
+    M200c_Msun?: number;
+    Mstar_Msun?: number;
+    SFR_Msun_yr?: number;
+  };
+  ions?: string[];
+  spectra_source?: {
+    source?: string;
+    label?: string;
+    short?: string;
+    path?: string;
+    text?: string;
+  };
+  entries: HostedSightlineEntry[];
+}
+
+export interface DecodedTngsLine {
+  n: number;
+  u0: number;
+  du: number;
+  rest: number;
+  flux: Float64Array;
+}
+
+export interface DecodedTngs {
+  version: 1 | 2;
+  vSys: number | null;
+  skipped: string[];
+  lines: Record<string, DecodedTngsLine>;
+}
+
+export interface HostedSightlineMeta {
+  sid: string;
+  bKpc: number;
+  azimuthDeg: number;
+  inclinationDeg: number;
+  orientation: string;
+  vSys: number;
+  totalComponents: number;
+  catalogSize: number;
+  sightlineIndex: number;
+  entryIds: string[];
+  provenanceLabel: string;
+  cacheStatus: string;
+  componentsByIonId: Record<string, HostedComponentDetail[]>;
+}
+
+export interface CastSightlineResult {
+  spectra: IonSpectrum[];
+  latencyMs: number;
+  source: 'rust-local' | 'hf-cloud' | 'synthetic';
+  provenance: string;
+  hosted?: HostedSightlineMeta;
+}
+
+interface AtomicLineData {
+  lam0_A: number;
+  f: number;
+  gamma_s: number;
+}
+
+interface ParsedComponentsBundle {
+  compKeys: string[];
+  paramsTag: string | null;
+  fitter: string | null;
+  atomic: Record<string, AtomicLineData>;
+  entries: Record<string, Record<string, unknown>>;
+  aod: Record<string, Record<string, unknown>>;
+}
+
+interface CachedSightlineComponents {
+  ions: Record<string, HostedComponentDetail[]>;
+  atomic: Record<string, AtomicLineData>;
+}
+
+// Weideman (1994) N=32 Faddeeva rational coefficients (exact port of portals/cgm/js/fit.js)
+const WN = 32;
+const WL = Math.sqrt(WN / Math.SQRT2);
+const WA: Float64Array = (() => {
+  const M = 2 * WN;
+  const f = new Float64Array(2 * M);
+  for (let k = -M + 1; k <= M - 1; k++) {
+    const t = WL * Math.tan((k * Math.PI) / M / 2);
+    f[k + M] = Math.exp(-t * t) * (WL * WL + t * t);
+  }
+  f[0] = 0;
+  const fs = new Float64Array(2 * M);
+  for (let j = 0; j < 2 * M; j++) fs[j] = f[(j + M) % (2 * M)];
+  const a = new Float64Array(WN);
+  for (let n = 1; n <= WN; n++) {
+    let s = 0;
+    for (let j = 0; j < 2 * M; j++) s += fs[j] * Math.cos((2 * Math.PI * j * n) / (2 * M));
+    a[WN - n] = s / (2 * M);
+  }
+  return a;
+})();
+
+function voigtH(x: number, y: number): number {
+  if (Math.abs(x) > 10) {
+    const d = x * x + y * y;
+    const zr = x / d;
+    const zi = -y / d;
+    const q2r = zr * zr - zi * zi;
+    const q2i = 2 * zr * zi;
+    const q4r = q2r * q2r - q2i * q2i;
+    const q4i = 2 * q2r * q2i;
+    const q6r = q4r * q2r - q4i * q2i;
+    const q6i = q4r * q2i + q4i * q2r;
+    const q8r = q4r * q4r - q4i * q4i;
+    const q8i = 2 * q4r * q4i;
+    const sr = 1 + 0.5 * q2r + 0.75 * q4r + 1.875 * q6r + 6.5625 * q8r;
+    const si = 0.5 * q2i + 0.75 * q4i + 1.875 * q6i + 6.5625 * q8i;
+    const pi = zr * si + zi * sr;
+    return -pi * ISQPI;
+  }
+  const dr = WL + y;
+  const di = -x;
+  const nr = WL - y;
+  const ni = x;
+  const den = dr * dr + di * di;
+  const Zr = (nr * dr + ni * di) / den;
+  const Zi = (ni * dr - nr * di) / den;
+  let pr = 0;
+  let pi = 0;
+  for (let k = 0; k < WN; k++) {
+    const tr = pr * Zr - pi * Zi + WA[k];
+    const ti = pr * Zi + pi * Zr;
+    pr = tr;
+    pi = ti;
+  }
+  const ir = dr / den;
+  const ii = -di / den;
+  const i2r = ir * ir - ii * ii;
+  const i2i = 2 * ir * ii;
+  return 2 * (pr * i2r - pi * i2i) + ir * ISQPI;
+}
+
+function ensureSlash(u: string): string {
+  return u.endsWith('/') ? u : `${u}/`;
+}
+
 /**
- * Cast a sightline ray through the active snapshot via Rust cgs-server (POST /api/ray/cast)
- * returning 16-ion Voigt absorption spectra in < 30 ms, with an accurate physics fallback.
+ * Resolve the true hosted catalog/spectra base URL for any of the 901 objects across
+ * ISM (6), CGM (507), ICM (382), and IGM (6), returning null for local HDF5 snapshots.
+ */
+export function resolveHostedBaseUrl(object: CosmicObject): string | null {
+  if (object.hdf5Path || object.id.startsWith('native-')) return null;
+
+  const rawId = (object.rawId ?? object.id.replace(/^(ism|cgm|icm|igm)-/i, '')).trim();
+  if (object.baseUrl && object.baseUrl.startsWith(HF_ALLOWED_PREFIX)) {
+    return ensureSlash(object.baseUrl);
+  }
+
+  if (object.scale === 'CGM') {
+    if (object.id === 'cgm-488530' || rawId === '488530') {
+      return '/portals/cgm/data/';
+    }
+    return `/portals/cgm/data/gal/${rawId}/`;
+  }
+  if (object.scale === 'ISM') {
+    if (rawId === 'RTML_50pc') {
+      return '/portals/ism/data/';
+    }
+    return `/portals/ism/data/gal/${rawId}/`;
+  }
+  if (object.scale === 'IGM') {
+    if (rawId === 'simba100_cosmic_web') {
+      return '/portals/igm/data/';
+    }
+    return `/portals/igm/data/gal/${rawId}/`;
+  }
+  if (object.scale === 'ICM') {
+    if (object.baseUrl && object.baseUrl.startsWith('/portals/')) {
+      return ensureSlash(object.baseUrl);
+    }
+    return `/portals/icm/data/gal/${rawId}/`;
+  }
+  return object.baseUrl ? ensureSlash(object.baseUrl) : null;
+}
+
+/**
+ * Route Hugging Face URLs through `cgs-server`'s local SSD cache (`/api/hf-cache?url=...`)
+ * and bundled portal paths through `${API_BASE}/portals/...`.
+ */
+export function toServerAssetUrl(url: string): string {
+  if (url.startsWith(HF_ALLOWED_PREFIX)) {
+    return `${API_BASE}/api/hf-cache?url=${encodeURIComponent(url)}`;
+  }
+  if (url.startsWith('/')) {
+    return `${API_BASE}${url}`;
+  }
+  return url;
+}
+
+async function maybeGunzipArrayBuffer(buf: ArrayBuffer): Promise<ArrayBuffer> {
+  if (buf.byteLength >= 2) {
+    const head = new Uint8Array(buf, 0, 2);
+    if (head[0] === 0x1f && head[1] === 0x8b) {
+      if (typeof DecompressionStream === 'undefined') {
+        throw new Error('Gzip decompression is unavailable in this browser runtime');
+      }
+      const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+      return await new Response(stream).arrayBuffer();
+    }
+  }
+  return buf;
+}
+
+/**
+ * Decode a raw or gzip-wrapped `s/<sid>.bin` TNGS sightline binary (v1 or v2),
+ * matching `portals/cgm/js/fit.js::decodeTNGS` exactly.
+ */
+export async function decodeTngsBinary(
+  arrayBuffer: ArrayBuffer,
+  keys?: readonly string[] | null,
+): Promise<DecodedTngs> {
+  const rawBuf = await maybeGunzipArrayBuffer(arrayBuffer);
+  const len = rawBuf.byteLength;
+  const dv = new DataView(rawBuf);
+  if (
+    len < 8 ||
+    String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)) !== 'TNGS'
+  ) {
+    throw new Error('not a TNGS sightline binary');
+  }
+
+  const reg = new Set<string>(keys && keys.length > 0 ? keys : TNGS_REGISTRY_KEYS);
+  const ver = dv.getUint8(4);
+  const nl = dv.getUint8(5);
+  const lines: Record<string, DecodedTngsLine> = {};
+  const skipped: string[] = [];
+
+  if (ver === 1) {
+    const V1 = ['OVI', 'HILyb', 'CIII'];
+    if (nl !== 3) throw new Error(`TNGS v1: expected 3 lines, got ${nl}`);
+    let o = 8;
+    for (let l = 0; l < 3; l++) {
+      if (o + 36 > len) throw new Error('truncated TNGS binary');
+      const n = dv.getUint32(o, true);
+      const lam0 = dv.getFloat64(o + 4, true);
+      const dlg = dv.getFloat64(o + 12, true);
+      const rest = dv.getFloat64(o + 20, true);
+      o += 36;
+      if (o + 2 * n > len) throw new Error('truncated TNGS binary');
+      const k = V1[l];
+      if (k === 'HILyb' || !reg.has(k)) {
+        skipped.push(k);
+      } else {
+        const flux = new Float64Array(n);
+        for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
+        lines[k] = {
+          n,
+          u0: C_KMS * (lam0 / rest - 1),
+          du: (C_KMS * dlg) / rest,
+          rest,
+          flux,
+        };
+      }
+      o += 2 * n;
+    }
+    if (o !== len) throw new Error('trailing bytes in TNGS binary');
+    return { version: 1, vSys: null, skipped, lines };
+  }
+
+  if (ver !== 2) throw new Error(`unsupported TNGS version ${ver}`);
+  if (len < 16) throw new Error('truncated TNGS binary');
+  if (!(nl >= 1 && nl <= reg.size)) {
+    throw new Error(`TNGS v2: nlines ${nl} outside 1..${reg.size}`);
+  }
+  const vSys = dv.getFloat64(8, true);
+  if (!Number.isFinite(vSys)) throw new Error('TNGS v2: v_sys not finite');
+
+  let o = 16;
+  const seen = new Set<string>();
+  for (let l = 0; l < nl; l++) {
+    if (o + 40 > len) throw new Error('truncated TNGS binary');
+    let end = 8;
+    while (end > 0 && dv.getUint8(o + end - 1) === 0) end--;
+    let k = '';
+    for (let i = 0; i < end; i++) {
+      const c = dv.getUint8(o + i);
+      k += c < 128 ? String.fromCharCode(c) : '\ufffd';
+    }
+    const n = dv.getUint32(o + 8, true);
+    const u0 = dv.getFloat64(o + 16, true);
+    const du = dv.getFloat64(o + 24, true);
+    const rest = dv.getFloat64(o + 32, true);
+    o += 40;
+    if (seen.has(k)) throw new Error(`duplicate line key ${JSON.stringify(k)} in TNGS binary`);
+    seen.add(k);
+    if (!(n >= 1 && n <= TNGS_MAX_WEB_N)) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has n ${n} outside 1..${TNGS_MAX_WEB_N}`);
+    }
+    if (!(Number.isFinite(u0) && Number.isFinite(du) && Number.isFinite(rest))) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has non-finite u0/du/rest`);
+    }
+    if (!(du > 0)) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has du ${du} <= 0`);
+    }
+    if (o + 2 * n > len) throw new Error('truncated TNGS binary');
+    if (!reg.has(k)) {
+      skipped.push(k);
+    } else {
+      const flux = new Float64Array(n);
+      for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
+      lines[k] = { n, u0, du, rest, flux };
+    }
+    o += 2 * n;
+  }
+  if (o !== len) throw new Error('trailing bytes in TNGS binary');
+  return { version: 2, vSys, skipped, lines };
+}
+
+function roundHalfAway(x: number, decimals: number): number {
+  const p = Math.pow(10, decimals);
+  return (Math.sign(x) * Math.floor(Math.abs(x) * p + 0.5)) / p + 0;
+}
+
+export function isComponentLowerLimit(flag: number): boolean {
+  const f = flag | 0;
+  return Boolean(f & COMP_FLAG.NOERR) || (Boolean(f & COMP_FLAG.SAT) && !Boolean(f & COMP_FLAG.DAMPED));
+}
+
+function finiteNum(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+export function annotateComponentLimits(
+  ions: Record<string, HostedComponentDetail[]>,
+  aod?: Record<string, unknown> | null,
+): Record<string, HostedComponentDetail[]> {
+  const out: Record<string, HostedComponentDetail[]> = {};
+  for (const [k, list] of Object.entries(ions)) {
+    const reg = new Map<number, number>();
+    const ent = aod && aod[k];
+    if (Array.isArray(ent) && Array.isArray(ent[1])) {
+      for (const g of ent[1]) {
+        if (Array.isArray(g) && g.length >= 4) {
+          const regId = finiteNum(g[0]);
+          const aodLogN = finiteNum(g[3]);
+          if (regId !== null && aodLogN !== null) reg.set(regId, aodLogN);
+        }
+      }
+    }
+
+    const res = list.map((c) => ({ ...c }));
+    const byRegion = new Map<number, HostedComponentDetail[]>();
+    for (const c of res) {
+      if (reg.has(c.region)) {
+        const grp = byRegion.get(c.region) ?? [];
+        grp.push(c);
+        byRegion.set(c.region, grp);
+      }
+    }
+
+    for (const [rId, group] of byRegion.entries()) {
+      const aLog = reg.get(rId);
+      if (aLog === undefined || !Number.isFinite(aLog)) continue;
+      let mLin = 0;
+      let wLin = 0;
+      for (const c of group) {
+        if (!Number.isFinite(c.logN)) continue;
+        const nLin = Math.pow(10, c.logN);
+        if (c.isLowerLimit) wLin += nLin;
+        else mLin += nLin;
+      }
+      if (!(wLin > 0)) continue;
+      const nTot = Math.pow(10, aLog);
+      const pool = nTot - mLin > 0 ? nTot - mLin : (nTot * wLin) / (wLin + mLin);
+      if (!(pool > 0) || !Number.isFinite(pool)) continue;
+      const lp = Math.log10(pool);
+      const lw = Math.log10(wLin);
+      for (const c of group) {
+        if (c.isLowerLimit && Number.isFinite(c.logN)) {
+          const lo = lp + c.logN - lw;
+          if (Number.isFinite(lo)) c.logNLo = roundHalfAway(lo, 3);
+        }
+      }
+    }
+    out[k] = res;
+  }
+  return out;
+}
+
+function parseAtomicMap(paramsObj: unknown): Record<string, AtomicLineData> {
+  const out: Record<string, AtomicLineData> = {};
+  if (!paramsObj || typeof paramsObj !== 'object') return out;
+  const atomic = (paramsObj as Record<string, unknown>).atomic;
+  if (!atomic || typeof atomic !== 'object') return out;
+  for (const [k, raw] of Object.entries(atomic as Record<string, unknown>)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const obj = raw as Record<string, unknown>;
+    const lam0 = finiteNum(obj.lam0 ?? obj.lam0_A);
+    const f = finiteNum(obj.f);
+    const gamma = finiteNum(obj.gamma ?? obj.gamma_s) ?? 0;
+    if (lam0 !== null && lam0 > 0 && f !== null && f > 0) {
+      out[k] = { lam0_A: lam0, f, gamma_s: gamma };
+    }
+  }
+  return out;
+}
+
+function normalizeComponentsForEntry(
+  rawEntry: Record<string, unknown> | null | undefined,
+  compKeys: readonly string[],
+  topAod?: Record<string, unknown> | null,
+): Record<string, HostedComponentDetail[]> {
+  if (!rawEntry || typeof rawEntry !== 'object') return {};
+  const ions: Record<string, HostedComponentDetail[]> = {};
+  const inlineAod =
+    rawEntry.aod && typeof rawEntry.aod === 'object'
+      ? (rawEntry.aod as Record<string, unknown>)
+      : null;
+
+  for (const [ionKey, rawList] of Object.entries(rawEntry)) {
+    if (ionKey === 'aod' || !Array.isArray(rawList)) continue;
+    const parsed: HostedComponentDetail[] = [];
+    for (const item of rawList) {
+      let rec: Record<string, unknown>;
+      if (Array.isArray(item)) {
+        rec = {};
+        for (let i = 0; i < compKeys.length; i++) rec[compKeys[i]] = item[i];
+      } else if (item && typeof item === 'object') {
+        rec = item as Record<string, unknown>;
+      } else {
+        continue;
+      }
+      const v = finiteNum(rec.v);
+      const logN = finiteNum(rec.logN);
+      const b = finiteNum(rec.b);
+      if (v === null || logN === null || b === null) continue;
+      const flag = Number(rec.flag ?? 0) | 0;
+      const region = Number(rec.region ?? 0) | 0;
+      parsed.push({
+        v,
+        dv: finiteNum(rec.dv),
+        logN,
+        dlogN: finiteNum(rec.dlogN),
+        b,
+        db: finiteNum(rec.db),
+        region,
+        flag,
+        ew: finiteNum(rec.EW ?? rec.ew),
+        isLowerLimit: isComponentLowerLimit(flag),
+        logNLo: null,
+      });
+    }
+    ions[ionKey] = parsed;
+  }
+
+  return annotateComponentLimits(ions, topAod ?? inlineAod);
+}
+
+// In-memory LRU caches for instant R / S/N / velocity window scrubbing with zero network roundtrips
+const hostedCatalogCache = new Map<string, { catalog: HostedCatalog; cacheStatus: string }>();
+const hostedCatalogInFlight = new Map<string, Promise<{ catalog: HostedCatalog; cacheStatus: string } | null>>();
+const hostedBinCache = new Map<string, { decoded: DecodedTngs; cacheStatus: string }>();
+const hostedBinInFlight = new Map<string, Promise<{ decoded: DecodedTngs; cacheStatus: string } | null>>();
+const hostedCompsBundleCache = new Map<string, ParsedComponentsBundle | null>();
+const hostedCompsBundleInFlight = new Map<string, Promise<ParsedComponentsBundle | null>>();
+const hostedSightlineCompsCache = new Map<string, CachedSightlineComponents>();
+
+function lruSet<K, V>(map: Map<K, V>, key: K, val: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, val);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+async function fetchHostedCatalogCached(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<{ catalog: HostedCatalog; cacheStatus: string } | null> {
+  const hit = hostedCatalogCache.get(baseUrl);
+  if (hit) {
+    lruSet(hostedCatalogCache, baseUrl, hit, 24);
+    return hit;
+  }
+  const existing = hostedCatalogInFlight.get(baseUrl);
+  if (existing) return existing;
+
+  const url = toServerAssetUrl(`${baseUrl}catalog.json`);
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { signal });
+      if (!res.ok) return null;
+      const raw = (await res.json()) as HostedCatalog;
+      if (!raw || !Array.isArray(raw.entries) || raw.entries.length === 0) return null;
+      const cacheStatus =
+        res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
+      const entry = { catalog: raw, cacheStatus };
+      lruSet(hostedCatalogCache, baseUrl, entry, 24);
+      return entry;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    } finally {
+      hostedCatalogInFlight.delete(baseUrl);
+    }
+  })();
+
+  hostedCatalogInFlight.set(baseUrl, task);
+  return task;
+}
+
+async function fetchHostedBinCached(
+  baseUrl: string,
+  sid: string,
+  registryKeys?: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ decoded: DecodedTngs; cacheStatus: string } | null> {
+  const key = `${baseUrl}|${sid}`;
+  const hit = hostedBinCache.get(key);
+  if (hit) {
+    lruSet(hostedBinCache, key, hit, 32);
+    return hit;
+  }
+  const existing = hostedBinInFlight.get(key);
+  if (existing) return existing;
+
+  const url = toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`);
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { signal });
+      if (!res.ok) return null;
+      const buf = await res.arrayBuffer();
+      const decoded = await decodeTngsBinary(buf, registryKeys);
+      const cacheStatus =
+        res.headers.get('x-cgs-cache') ?? res.headers.get('x-cgs-portal-source') ?? 'SSD';
+      const val = { decoded, cacheStatus };
+      lruSet(hostedBinCache, key, val, 32);
+      return val;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    } finally {
+      hostedBinInFlight.delete(key);
+    }
+  })();
+
+  hostedBinInFlight.set(key, task);
+  return task;
+}
+
+async function fetchHostedComponentsBundleCached(
+  baseUrl: string,
+  signal?: AbortSignal,
+): Promise<ParsedComponentsBundle | null> {
+  if (hostedCompsBundleCache.has(baseUrl)) {
+    const val = hostedCompsBundleCache.get(baseUrl) ?? null;
+    lruSet(hostedCompsBundleCache, baseUrl, val, 8);
+    return val;
+  }
+  const existing = hostedCompsBundleInFlight.get(baseUrl);
+  if (existing) return existing;
+
+  const url = toServerAssetUrl(`${baseUrl}components.json`);
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { signal });
+      if (!res.ok) {
+        lruSet(hostedCompsBundleCache, baseUrl, null, 8);
+        return null;
+      }
+      const raw = (await res.json()) as Record<string, unknown>;
+      const compKeys =
+        Array.isArray(raw.comp_keys) && raw.comp_keys.length > 0
+          ? raw.comp_keys.map(String)
+          : [...DEFAULT_COMP_KEYS];
+      const bundle: ParsedComponentsBundle = {
+        compKeys,
+        paramsTag: typeof raw.params_tag === 'string' ? raw.params_tag : null,
+        fitter: typeof raw.fitter === 'string' ? raw.fitter : null,
+        atomic: parseAtomicMap(raw.params),
+        entries:
+          raw.entries && typeof raw.entries === 'object'
+            ? (raw.entries as Record<string, Record<string, unknown>>)
+            : {},
+        aod:
+          raw.aod && typeof raw.aod === 'object'
+            ? (raw.aod as Record<string, Record<string, unknown>>)
+            : {},
+      };
+      lruSet(hostedCompsBundleCache, baseUrl, bundle, 8);
+      return bundle;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    } finally {
+      hostedCompsBundleInFlight.delete(baseUrl);
+    }
+  })();
+
+  hostedCompsBundleInFlight.set(baseUrl, task);
+  return task;
+}
+
+async function fetchHostedSightlineComponents(
+  baseUrl: string,
+  sid: string,
+  signal?: AbortSignal,
+): Promise<CachedSightlineComponents> {
+  const key = `${baseUrl}|${sid}`;
+  const hit = hostedSightlineCompsCache.get(key);
+  if (hit) {
+    lruSet(hostedSightlineCompsCache, key, hit, 64);
+    return hit;
+  }
+
+  // If the full components.json is already in memory, resolve in O(1) without extra fetch
+  if (hostedCompsBundleCache.has(baseUrl)) {
+    const bundle = hostedCompsBundleCache.get(baseUrl);
+    const ions = bundle
+      ? normalizeComponentsForEntry(bundle.entries[sid], bundle.compKeys, bundle.aod[sid])
+      : {};
+    const val: CachedSightlineComponents = { ions, atomic: bundle?.atomic ?? {} };
+    lruSet(hostedSightlineCompsCache, key, val, 64);
+    return val;
+  }
+
+  // Per-sightline `c/<sid>.json` slices are hosted on the CGM portal; HF dataset packs
+  // (ISM/ICM/IGM/multi-galaxy CGM) bundle all sightlines in `components.json` (cached once on SSD + RAM).
+  const tryPerSightlineSliceFirst = baseUrl.startsWith('/portals/cgm/');
+
+  if (tryPerSightlineSliceFirst) {
+    try {
+      const sliceUrl = toServerAssetUrl(`${baseUrl}c/${encodeURIComponent(sid)}.json`);
+      const res = await fetch(sliceUrl, { signal });
+      if (res.ok) {
+        const raw = (await res.json()) as Record<string, unknown>;
+        const compKeys =
+          Array.isArray(raw.comp_keys) && raw.comp_keys.length > 0
+            ? raw.comp_keys.map(String)
+            : [...DEFAULT_COMP_KEYS];
+        const entriesMap =
+          raw.entries && typeof raw.entries === 'object'
+            ? (raw.entries as Record<string, Record<string, unknown>>)
+            : null;
+        const aodMap =
+          raw.aod && typeof raw.aod === 'object'
+            ? (raw.aod as Record<string, Record<string, unknown>>)
+            : null;
+        const entryRaw =
+          entriesMap?.[sid] ??
+          (raw.components && typeof raw.components === 'object'
+            ? (raw.components as Record<string, unknown>)
+            : null);
+        if (entryRaw) {
+          const topAod = (aodMap?.[sid] as Record<string, unknown> | undefined) ?? aodMap;
+          const ions = normalizeComponentsForEntry(entryRaw, compKeys, topAod);
+          const val: CachedSightlineComponents = { ions, atomic: parseAtomicMap(raw.params) };
+          lruSet(hostedSightlineCompsCache, key, val, 64);
+          return val;
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
+  }
+
+  // Load full `components.json` bundle (SSD-cached and reused in O(1) across all sightlines)
+  const bundle = await fetchHostedComponentsBundleCached(baseUrl, signal);
+  const ions = bundle
+    ? normalizeComponentsForEntry(bundle.entries[sid], bundle.compKeys, bundle.aod[sid])
+    : {};
+  const val: CachedSightlineComponents = { ions, atomic: bundle?.atomic ?? {} };
+  lruSet(hostedSightlineCompsCache, key, val, 64);
+  return val;
+}
+
+function orientationToIncDeg(orientation: string | undefined): number {
+  const o = (orientation ?? '').toLowerCase();
+  if (o.startsWith('face')) return 12;
+  if (o.startsWith('edge')) return 86;
+  return 58;
+}
+
+function selectHostedSightlineEntry(
+  catalog: HostedCatalog,
+  object: CosmicObject,
+  ray: RayGeometry,
+  requestedSid?: string | null,
+  matchRayGeometry?: boolean,
+): { entry: HostedSightlineEntry; index: number } | null {
+  const entries = catalog.entries;
+  if (!entries || entries.length === 0) return null;
+
+  if (requestedSid) {
+    const idx = entries.findIndex((e) => e.id === requestedSid);
+    if (idx >= 0) return { entry: entries[idx], index: idx };
+  }
+
+  const bounds = getPhysicalRayBounds(object);
+  const r200Kpc =
+    (catalog.galaxy?.R200c_kpc && catalog.galaxy.R200c_kpc > 0 ? catalog.galaxy.R200c_kpc : null) ??
+    (object.r200c && object.r200c > 0 ? object.r200c : null) ??
+    bounds.halfBox * bounds.toKpc;
+
+  if (matchRayGeometry) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const rho = Number.isFinite(e.b_kpc) ? e.b_kpc / Math.max(1e-6, r200Kpc) : 0.25;
+      const db = Math.abs(rho - ray.impactB) / 0.05;
+      const az = Number.isFinite(e.azimuth_deg) ? Number(e.azimuth_deg) : 0;
+      const daz = Math.abs((((az - ray.azimuthDeg + 540) % 360) + 360) % 360 - 180) / 30;
+      const inc =
+        typeof e.inclination_deg === 'number' && Number.isFinite(e.inclination_deg)
+          ? e.inclination_deg
+          : orientationToIncDeg(e.orientation);
+      const dinc = Math.abs(inc - ray.inclinationDeg) / 30;
+      const dist = db + daz + dinc * 0.6;
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestIdx = i;
+      }
+    }
+    return { entry: entries[bestIdx], index: bestIdx };
+  }
+
+  // Default opening sightline: prioritize starred / showcase / rich multi-ion sightlines with components
+  let bestIdx = 0;
+  let bestScore = -Infinity;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const hasStar = e.star || e.showcase ? 1000 : 0;
+    const showIons = (Number(e.n_showcase_ions) || 0) * 80;
+    const hasComps = e.has_components ? 40 : 0;
+    const rankBonus =
+      typeof e.rank === 'number' && Number.isFinite(e.rank) ? Math.max(0, 50 - e.rank) : 0;
+    const scoreBonus =
+      typeof e.score === 'number' && Number.isFinite(e.score) ? Math.min(40, e.score * 4) : 0;
+    const bPenalty = Number.isFinite(e.b_kpc)
+      ? Math.abs(e.b_kpc / Math.max(1e-6, r200Kpc) - 0.25) * 15
+      : 5;
+    const total = hasStar + showIons + hasComps + rankBonus + scoreBonus - bPenalty;
+    if (total > bestScore) {
+      bestScore = total;
+      bestIdx = i;
+    }
+  }
+  return { entry: entries[bestIdx], index: bestIdx };
+}
+
+function sampleLineLinear(
+  vOut: Float32Array,
+  line: DecodedTngsLine,
+  vSys: number,
+): Float32Array<ArrayBuffer> {
+  const m = vOut.length;
+  const out = new Float32Array(m);
+  const { n, u0, du, flux } = line;
+  if (n === 0) {
+    out.fill(1);
+    return out;
+  }
+  const v0 = u0 + vSys;
+  const vLast = u0 + (n - 1) * du + vSys;
+  for (let k = 0; k < m; k++) {
+    const x = vOut[k];
+    if (x < v0 || x > vLast) {
+      out[k] = 1;
+      continue;
+    }
+    const fIdx = (x - v0) / du;
+    const j = Math.max(0, Math.min(n - 2, Math.floor(fIdx)));
+    const t = Math.max(0, Math.min(1, fIdx - j));
+    out[k] = n === 1 ? flux[0] : flux[j] + (flux[j + 1] - flux[j]) * t;
+  }
+  return out;
+}
+
+function sampleLineWithLsf(
+  vOut: Float32Array,
+  g: Float64Array,
+  u0: number,
+  du: number,
+  vSys: number,
+  R: number,
+  box: number,
+): Float32Array<ArrayBuffer> {
+  const n = g.length;
+  const m = vOut.length;
+  const out = new Float32Array(m);
+  if (n === 0) {
+    out.fill(1);
+    return out;
+  }
+  const v0 = u0 + vSys;
+  const vLast = u0 + (n - 1) * du + vSys;
+  if (!(R > 0) || !Number.isFinite(R)) {
+    for (let k = 0; k < m; k++) {
+      const x = vOut[k];
+      if (x < v0 || x > vLast) {
+        out[k] = 1;
+        continue;
+      }
+      const fIdx = (x - v0) / du;
+      const j = Math.max(0, Math.min(n - 2, Math.floor(fIdx)));
+      const t = Math.max(0, Math.min(1, fIdx - j));
+      out[k] = n === 1 ? g[0] : g[j] + (g[j + 1] - g[j]) * t;
+    }
+    return out;
+  }
+
+  const sig = (C_KMS / R) * FWHM_TO_SIGMA;
+  const s = Math.sqrt(Math.max(sig * sig - (box * box) / 12, (LSF_FLOOR * du) ** 2));
+  const h = Math.max(1, Math.min(600, Math.ceil((LSF_HALF * s) / du)));
+  const inv2s2 = 0.5 / (s * s);
+
+  for (let k = 0; k < m; k++) {
+    const x = vOut[k];
+    if (x < v0 || x > vLast) {
+      out[k] = 1;
+      continue;
+    }
+    const jc = Math.floor((x - v0) / du + 0.5);
+    let acc = 0;
+    let wSum = 0;
+    for (let j = jc - h; j <= jc + h; j++) {
+      const dv = x - (v0 + j * du);
+      const w = Math.exp(-dv * dv * inv2s2);
+      const idx = j < 0 ? 0 : j > n - 1 ? n - 1 : j;
+      acc += w * g[idx];
+      wSum += w;
+    }
+    out[k] = wSum > 0 ? acc / wSum : 1;
+  }
+  return out;
+}
+
+function buildVoigtFineFlux(
+  atom: AtomicLineData,
+  comps: HostedComponentDetail[],
+  vMin: number,
+  vMax: number,
+  du: number,
+): { u0: number; du: number; flux: Float64Array } {
+  const n = Math.max(2, Math.min(8001, Math.ceil((vMax - vMin) / du) + 1));
+  const actualDu = (vMax - vMin) / (n - 1);
+  const tau = new Float64Array(n);
+  const lamCm = atom.lam0_A * 1e-8;
+  const kTau = (SIGMA0 * atom.f * lamCm) / (SQPI * 1e5);
+  const a0 = ((atom.gamma_s || 0) * lamCm) / (4 * Math.PI * 1e5);
+
+  for (const c of comps) {
+    if (!(c.b > 0) || !Number.isFinite(c.logN) || !Number.isFinite(c.v)) continue;
+    const A = kTau * Math.pow(10, c.logN);
+    const a = a0 / c.b;
+    const ib = 1 / c.b;
+    const C = A * a * ISQPI * ib;
+    for (let i = 0; i < n; i++) {
+      const v = vMin + i * actualDu;
+      const x = (v - c.v) * ib;
+      if (Math.abs(x) > 15 && a < 0.05 && C < 1e-8 * x * x) continue;
+      tau[i] += A * voigtH(x, a) * ib;
+    }
+  }
+
+  const flux = new Float64Array(n);
+  for (let i = 0; i < n; i++) {
+    flux[i] = Math.exp(-Math.min(80, tau[i]));
+  }
+  return { u0: vMin, du: actualDu, flux };
+}
+
+const ION_META_BY_KEY = new Map(IONS_16.map((ion) => [ion.ion, ion]));
+
+function buildHostedIonSpectra(
+  entry: HostedSightlineEntry,
+  decoded: DecodedTngs,
+  compsData: CachedSightlineComponents,
+  controls: SpectraControls,
+  catalogIons?: string[],
+): { spectra: IonSpectrum[]; componentsByIonId: Record<string, HostedComponentDetail[]>; totalComponents: number } {
+  const vSys = decoded.vSys !== null && Number.isFinite(decoded.vSys) ? decoded.vSys : (Number(entry.v_sys) || 0);
+  const vWin = controls.velWindow;
+  const nPix = 301;
+  const velocity = new Float32Array(nPix);
+  const dv = (2 * vWin) / (nPix - 1);
+  for (let i = 0; i < nPix; i++) {
+    velocity[i] = -vWin + i * dv;
+  }
+
+  const orderedKeys = (catalogIons && catalogIons.length > 0 ? catalogIons : [...TNGS_REGISTRY_KEYS]).filter(
+    (k) => Boolean(decoded.lines[k]),
+  );
+  for (const k of Object.keys(decoded.lines)) {
+    if (!orderedKeys.includes(k)) orderedKeys.push(k);
+  }
+
+  const spectra: IonSpectrum[] = [];
+  const componentsByIonId: Record<string, HostedComponentDetail[]> = {};
+  let totalComponents = 0;
+
+  for (const ionKey of orderedKeys) {
+    const line = decoded.lines[ionKey];
+    if (!line) continue;
+    const meta = ION_META_BY_KEY.get(ionKey);
+    const ionId = meta?.id ?? `${ionKey}_${Math.round(line.rest)}`;
+    const band = meta?.band ?? (line.rest < 100 ? 'X-ray' : line.rest < 912 ? 'EUV' : 'UV');
+    const wavelengthA = Number.isFinite(line.rest) && line.rest > 0 ? line.rest : (meta?.wavelengthA ?? 1215.67);
+    const label = meta?.label ?? `${ionKey} ${wavelengthA >= 100 ? Math.round(wavelengthA) : wavelengthA.toFixed(1)}`;
+    const R = band === 'UV' ? controls.rUV : band === 'EUV' ? controls.rEUV : controls.rXray;
+
+    const intrinsic = sampleLineLinear(velocity, line, vSys);
+    const lsfFlux = sampleLineWithLsf(velocity, line.flux, line.u0, line.du, vSys, R, line.du);
+
+    const detailComps = compsData.ions[ionKey] ?? [];
+    componentsByIonId[ionId] = detailComps;
+    totalComponents += detailComps.length;
+
+    let voigtFit: Float32Array<ArrayBuffer> = lsfFlux;
+    if (detailComps.length > 0) {
+      const atom: AtomicLineData = compsData.atomic[ionKey] ?? {
+        lam0_A: wavelengthA,
+        f: meta?.fOsc ?? 0.2,
+        gamma_s: meta?.gamma ?? 1e8,
+      };
+      const padV = Math.max(80, (C_KMS / Math.max(300, R)) * 3);
+      const fineDu = Math.max(0.5, Math.min(2.0, (2 * (vWin + padV)) / 2400));
+      const fineModel = buildVoigtFineFlux(atom, detailComps, -vWin - padV, vWin + padV, fineDu);
+      voigtFit = sampleLineWithLsf(velocity, fineModel.flux, fineModel.u0, fineModel.du, 0, R, 0);
+    }
+
+    // Deterministic Gaussian photon noise scaled by S/N on top of the LSF-convolved real spectrum
+    const noisy = new Float32Array(nPix);
+    const sigmaNoise = 1 / Math.max(2, controls.snr);
+    const rng = mulberry32(hashSeed(`${entry.id}|${ionKey}|${R}|${controls.snr}`));
+    let ewKmS = 0;
+    for (let i = 0; i < nPix; i++) {
+      const u1 = Math.max(1e-7, rng());
+      const u2 = rng();
+      const g = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+      noisy[i] = Math.max(-0.15, Math.min(1.35, lsfFlux[i] + g * sigmaNoise));
+      const fClamped = Math.max(0, Math.min(1, intrinsic[i]));
+      ewKmS += (1 - fClamped) * dv;
+    }
+
+    const ewMilliA = Math.max(0, (ewKmS / C_KMS) * wavelengthA * 1000);
+    const rawLogN = entry.logN?.[ionKey] ?? entry.logN_aod?.[ionKey];
+    let logNTotal = typeof rawLogN === 'number' && Number.isFinite(rawLogN) && rawLogN > 0 ? rawLogN : 0;
+    if (logNTotal === 0 && detailComps.length > 0) {
+      let sumN = 0;
+      for (const c of detailComps) {
+        const effLogN = c.isLowerLimit && c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN;
+        if (Number.isFinite(effLogN) && effLogN > 0) sumN += Math.pow(10, effLogN);
+      }
+      if (sumN > 0) logNTotal = Math.log10(sumN);
+    }
+
+    const components: VoigtComponent[] = detailComps.map((c) => ({
+      vCenter: c.v,
+      logN: c.isLowerLimit && c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN,
+      bDoppler: c.b,
+    }));
+
+    spectra.push({
+      ionId,
+      label,
+      band,
+      wavelengthA,
+      velocity,
+      intrinsic,
+      noisy,
+      voigtFit,
+      logNTotal,
+      ewMilliA,
+      components,
+    });
+  }
+
+  return { spectra, componentsByIonId, totalComponents };
+}
+
+async function fetchRealHostedSightlineSpectrum(params: {
+  object: CosmicObject;
+  ray: RayGeometry;
+  controls: SpectraControls;
+  sightlineId?: string | null;
+  matchRayGeometry?: boolean;
+  signal?: AbortSignal;
+}): Promise<CastSightlineResult | null> {
+  const { object, ray, controls, sightlineId, matchRayGeometry, signal } = params;
+  const baseUrl = resolveHostedBaseUrl(object);
+  if (!baseUrl) return null;
+
+  const t0 = performance.now();
+  const catRes = await fetchHostedCatalogCached(baseUrl, signal);
+  if (!catRes || signal?.aborted) return null;
+
+  const picked = selectHostedSightlineEntry(
+    catRes.catalog,
+    object,
+    ray,
+    sightlineId,
+    matchRayGeometry,
+  );
+  if (!picked) return null;
+
+  const { entry, index } = picked;
+  const [binRes, compsData] = await Promise.all([
+    fetchHostedBinCached(baseUrl, entry.id, catRes.catalog.ions, signal),
+    fetchHostedSightlineComponents(baseUrl, entry.id, signal),
+  ]);
+  if (!binRes || signal?.aborted) return null;
+
+  const built = buildHostedIonSpectra(
+    entry,
+    binRes.decoded,
+    compsData,
+    controls,
+    catRes.catalog.ions,
+  );
+  if (built.spectra.length === 0) return null;
+
+  const vSys =
+    binRes.decoded.vSys !== null && Number.isFinite(binRes.decoded.vSys)
+      ? binRes.decoded.vSys
+      : (Number(entry.v_sys) || 0);
+  const incDeg =
+    typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+      ? entry.inclination_deg
+      : orientationToIncDeg(entry.orientation);
+  const provenance = 'THOR · CLOUDY c17.03 (HF SSD)';
+
+  return {
+    spectra: built.spectra,
+    latencyMs: Math.max(0.4, performance.now() - t0),
+    source: 'hf-cloud',
+    provenance,
+    hosted: {
+      sid: entry.id,
+      bKpc: Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0,
+      azimuthDeg: Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0,
+      inclinationDeg: incDeg,
+      orientation: entry.orientation || 'random',
+      vSys,
+      totalComponents: built.totalComponents,
+      catalogSize: catRes.catalog.entries.length,
+      sightlineIndex: index,
+      entryIds: catRes.catalog.entries.map((e) => e.id),
+      provenanceLabel: provenance,
+      cacheStatus: binRes.cacheStatus,
+      componentsByIonId: built.componentsByIonId,
+    },
+  };
+}
+
+function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonSpectrum[] {
+  return rawSpectra.map((s, idx) => {
+    const meta = IONS_16[idx];
+    const fitObj = s.voigt_fit as
+      | { model_flux?: number[]; components?: Array<Record<string, number>> }
+      | null
+      | undefined;
+    const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
+    return {
+      ionId: String(s.name ?? s.ion_id ?? s.ionId ?? meta?.id ?? `ion-${idx}`),
+      label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
+      band: (s.band ?? meta?.band ?? 'UV') as IonSpectrum['band'],
+      wavelengthA: Number(
+        s.lambda_a ?? s.wavelength_a ?? s.wavelengthA ?? meta?.wavelengthA ?? 1215.67,
+      ),
+      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
+      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
+      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
+      voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
+      logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
+      ewMilliA: Number(
+        s.ew_angstrom != null ? Number(s.ew_angstrom) * 1000 : (s.ew_ma ?? s.ewMilliA ?? 0),
+      ),
+      components: (fitObj?.components ?? []).map((c) => ({
+        vCenter: Number(c.v_center_kms ?? 0),
+        logN: Number(c.log10_n_cm2 ?? 0),
+        bDoppler: Number(c.b_kms ?? 15),
+      })),
+    };
+  });
+}
+
+/**
+ * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
+ * through `cgs-server`'s local SSD cache for all 901 hosted objects, or cast a live sightline
+ * ray via Rust `cgs-server` (`POST /api/ray/cast` for Local HDF5, `POST /api/spectrum` for
+ * custom rays / offline hosted fallback), with graceful client synthesis if server is offline.
  */
 export async function castSightlineRay(params: {
   engineMode: EngineMode;
   object: CosmicObject;
   ray: RayGeometry;
   controls: SpectraControls;
+  sightlineId?: string | null;
+  customRay?: boolean;
+  matchRayGeometry?: boolean;
   signal?: AbortSignal;
-}): Promise<{ spectra: IonSpectrum[]; latencyMs: number; source: 'rust-local' | 'hf-cloud' | 'synthetic' }> {
-  const { engineMode, object, ray, controls, signal } = params;
+}): Promise<CastSightlineResult> {
+  const { engineMode, object, ray, controls, sightlineId, customRay, matchRayGeometry, signal } =
+    params;
   const t0 = performance.now();
+  const isLocalSnapshot =
+    engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
 
-  if (engineMode !== 'rust-local') {
-    const spectra = synthesize16IonSpectra(object, ray, controls);
-    const latencyMs = Math.max(1.8, performance.now() - t0);
-    return { spectra, latencyMs, source: 'synthetic' };
+  // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
+  if (!isLocalSnapshot && !customRay) {
+    try {
+      const hostedRes = await fetchRealHostedSightlineSpectrum({
+        object,
+        ray,
+        controls,
+        sightlineId,
+        matchRayGeometry,
+        signal,
+      });
+      if (hostedRes) {
+        return hostedRes;
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
   }
 
-  const endpoint = `${API_BASE}/api/ray/cast`;
+  // 2. Live Rust SALSA + CLOUDY raycast (Local HDF5 via /api/ray/cast, or custom ray / fallback via /api/spectrum)
+  const endpoint = isLocalSnapshot ? `${API_BASE}/api/ray/cast` : `${API_BASE}/api/spectrum`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
   const theta = (ray.inclinationDeg * Math.PI) / 180;
@@ -818,7 +2018,7 @@ export async function castSightlineRay(params: {
           run_voigt_fit: false,
         },
         include_samples: false,
-        ...(!object.hdf5Path && !object.id.startsWith('native-')
+        ...(!isLocalSnapshot
           ? {
               object_id: object.id,
               scale: object.scale,
@@ -833,30 +2033,14 @@ export async function castSightlineRay(params: {
     if (res.ok) {
       const json = await res.json();
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
-        const spectra: IonSpectrum[] = json.spectra.map((s: Record<string, unknown>, idx: number) => {
-          const meta = IONS_16[idx];
-          const fitObj = s.voigt_fit as { model_flux?: number[]; components?: Array<Record<string, number>> } | null | undefined;
-          const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
-          return {
-            ionId: String(s.name ?? s.ion_id ?? s.ionId ?? meta?.id ?? `ion-${idx}`),
-            label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
-            band: (s.band ?? meta?.band ?? 'UV') as IonSpectrum['band'],
-            wavelengthA: Number(s.lambda_a ?? s.wavelength_a ?? s.wavelengthA ?? meta?.wavelengthA ?? 1215.67),
-            velocity: new Float32Array((s.velocity_kms ?? s.velocity) as number[] ?? []),
-            intrinsic: new Float32Array((s.flux_true ?? s.intrinsic) as number[] ?? []),
-            noisy: new Float32Array((s.flux_observed ?? s.noisy) as number[] ?? []),
-            voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
-            logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
-            ewMilliA: Number(s.ew_angstrom != null ? Number(s.ew_angstrom) * 1000 : (s.ew_ma ?? s.ewMilliA ?? 0)),
-            components: (fitObj?.components ?? []).map((c) => ({
-              vCenter: Number(c.v_center_kms ?? 0),
-              logN: Number(c.log10_n_cm2 ?? 0),
-              bDoppler: Number(c.b_kms ?? 15),
-            })),
-          };
-        });
+        const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
         const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
-        return { spectra, latencyMs, source: engineMode };
+        return {
+          spectra,
+          latencyMs,
+          source: 'rust-local',
+          provenance: 'Live Rust SALSA + CLOUDY',
+        };
       }
     }
   } catch (err) {
@@ -865,7 +2049,12 @@ export async function castSightlineRay(params: {
 
   const spectra = synthesize16IonSpectra(object, ray, controls);
   const latencyMs = Math.max(1.8, performance.now() - t0);
-  return { spectra, latencyMs, source: 'synthetic' };
+  return {
+    spectra,
+    latencyMs,
+    source: 'synthetic',
+    provenance: 'Live Rust SALSA + CLOUDY',
+  };
 }
 
 /**

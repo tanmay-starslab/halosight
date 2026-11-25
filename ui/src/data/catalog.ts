@@ -230,7 +230,7 @@ function resolveHostedPack(raw: RawCatalogEntry): {
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
-        : `/portals/ism/data/`;
+        : vizBaseUrl.replace(/viz\/$/, '');
     return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
   }
 
@@ -266,7 +266,7 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   const baseUrl =
     raw.baseUrl && raw.baseUrl.startsWith('http')
       ? ensureTrailingSlash(raw.baseUrl)
-      : `/portals/igm/data/`;
+      : vizBaseUrl.replace(/viz\/$/, '');
   return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
 }
 

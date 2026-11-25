@@ -8,6 +8,19 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 
+export interface VelocityHighlightDetail {
+  v_kms?: number | null;
+  ion?: string | null;
+  logN?: number | null;
+  ew_mA?: number | null;
+  active?: boolean;
+  pinned?: boolean;
+  clear?: boolean;
+  band?: string | null;
+  velWindow?: number | null;
+  t?: number | null;
+}
+
 /**
  * Unified single-workspace 3D stage backed by `/portals/unified3d/index.html`
  * (`viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` +
@@ -17,6 +30,8 @@ const RAPID_SWITCH_DEBOUNCE_MS = 55;
  * - Local HDF5 snapshots stream live 5-level Rust cubes via `/api/local-viz/`.
  * - Uses monotonic `activeLoadId` + outgoing `cgs-cancel-load` disposal + 55 ms switch coalescing
  *   for zero race conditions or WebGL context leaks during rapid scale/object switching.
+ * - Bridges `window` `cgs:highlight-velocity` events to `cgs-highlight-velocity` postMessages
+ *   for linked 3D ray-parcel callout markers & sightline emphasis.
  */
 export class Viewport3D {
   readonly el: HTMLElement;
@@ -27,7 +42,9 @@ export class Viewport3D {
   private reloadTimer: number | null = null;
   private ignoreNextRaySync = false;
   private ignoreNextOrbitSync = false;
+  private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private onMessageBound: (ev: MessageEvent) => void;
+  private onHighlightVelocityBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -36,6 +53,9 @@ export class Viewport3D {
 
     this.onMessageBound = (ev: MessageEvent) => this.handleMessage(ev);
     window.addEventListener('message', this.onMessageBound);
+
+    this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
+    window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
 
     this.ensureMounted(store.get());
 
@@ -181,6 +201,11 @@ export class Viewport3D {
       this.reloadTimer = null;
     }
 
+    // Drop transient hover highlight when switching objects; pinned selections resync on ready
+    if (this.pendingVelocityHighlight && !this.pendingVelocityHighlight.pinned) {
+      this.pendingVelocityHighlight = null;
+    }
+
     // Tell the outgoing stage to immediately cancel fetches and free its WebGL2 context
     this.postRaw({ type: 'cgs-cancel-load', loadId: targetLoadId });
 
@@ -221,6 +246,71 @@ export class Viewport3D {
     if (state.autoOrbit) {
       this.post({ type: 'cgs-set-orbit', value: true });
     }
+    if (this.pendingVelocityHighlight) {
+      this.post(this.pendingVelocityHighlight);
+    }
+  }
+
+  private handleVelocityHighlightEvent(ev: Event): void {
+    const detail = (ev as CustomEvent<VelocityHighlightDetail | null>).detail ?? null;
+    this.highlightVelocity(detail);
+  }
+
+  highlightVelocity(detail: VelocityHighlightDetail | null): void {
+    const raw = detail as Record<string, unknown> | null;
+    const rawIon =
+      typeof raw?.ion === 'string'
+        ? raw.ion.trim()
+        : typeof raw?.label === 'string'
+          ? raw.label.trim()
+          : '';
+    const vRaw = raw?.v_kms ?? raw?.vKms ?? raw?.velocity;
+    const hasV = vRaw !== null && vRaw !== undefined && Number.isFinite(Number(vRaw));
+
+    const isClear =
+      !raw ||
+      raw.clear === true ||
+      raw.active === false ||
+      (!hasV && rawIon.length === 0);
+
+    if (isClear) {
+      this.pendingVelocityHighlight = null;
+      this.post({
+        type: 'cgs-highlight-velocity',
+        active: false,
+        v_kms: null,
+        ion: null,
+        logN: null,
+        ew_mA: null,
+      });
+      return;
+    }
+
+    const logNRaw = raw.logN ?? raw.logNTotal;
+    const ewRaw = raw.ew_mA ?? raw.ewMilliA;
+    const winRaw = raw.velWindow ?? raw.vMax;
+    const tRaw = raw.t ?? raw.s;
+
+    const payload: Record<string, unknown> = {
+      type: 'cgs-highlight-velocity',
+      active: true,
+      v_kms: hasV ? Number(vRaw) : 0,
+      ion: rawIon || null,
+      logN: logNRaw !== null && logNRaw !== undefined && Number.isFinite(Number(logNRaw)) ? Number(logNRaw) : null,
+      ew_mA: ewRaw !== null && ewRaw !== undefined && Number.isFinite(Number(ewRaw)) ? Number(ewRaw) : null,
+      pinned: Boolean(raw.pinned),
+      band: typeof raw.band === 'string' ? raw.band : null,
+      velWindow:
+        winRaw !== null && winRaw !== undefined && Number.isFinite(Number(winRaw)) && Number(winRaw) > 0
+          ? Number(winRaw)
+          : store.get().spectraControls.velWindow,
+    };
+    if (tRaw !== null && tRaw !== undefined && Number.isFinite(Number(tRaw))) {
+      payload.t = Number(tRaw);
+    }
+
+    this.pendingVelocityHighlight = payload;
+    this.post(payload);
   }
 
   private handleMessage(ev: MessageEvent): void {
@@ -281,6 +371,8 @@ export class Viewport3D {
     this.iframeReady = false;
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
+    window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
+    this.pendingVelocityHighlight = null;
     this.unsubscribe();
     this.iframe?.remove();
     this.iframe = null;

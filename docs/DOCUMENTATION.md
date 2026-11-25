@@ -4,24 +4,45 @@
 
 ---
 
-## 1. 5-Tab Unified Workspace & 100% Web Parity
+## 1. Unified Single-Workspace Architecture & 100% Web Parity
 
-Cosmic Gas Studio v0.6.0 bundles all 4 exact production web portals (`portals/{ism,cgm,icm,igm}`, ~11 MB total via `scripts/sync_portals.sh`) inside the clean native Studio Shell alongside the native Rust HDF5 3D workbench powered by the exact `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` + `hands.js` + `temet.js` + `cloudy_emissivity.js` engine (`/portals/local3d/index.html` backed by Rust `/api/local-viz/` `tng50-viz/2` manifest + gzipped `L0/L1/L2` gas and `S0/S1/S2` star cubes):
+Cosmic Gas Studio unifies all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM** — **901 hosted catalog objects**) and **Local HDF5 (Rust)** snapshots inside a single cohesive Studio workspace:
 
-| Tab | Objects | Engine & Features |
+- **Collapsible Left Object Rail (`[`)**: Browse all 901 real simulated objects across `ISM (6)`, `CGM (507)`, `ICM (382)`, and `IGM (6)` alongside dynamically loaded Local HDF5 snapshots, with live search, scrollable simulation-suite filter pills, and sorting (`Default`, `Mass ↓`, `Name`).
+- **Unified 3D Volumetric Stage (`/portals/unified3d/index.html`)**: Mounts the exact scale-matched `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` + `headctl.js` + `temet.js` + `cloudy_emissivity.js` WebGL2 ray-marching engine inside the Studio split-pane. Rapid scale/object switches use monotonic `load_id` tracking, outgoing `cgs-cancel-load` WebGL context disposal, and 55 ms switch coalescing for zero race conditions or context leaks.
+- **Minimal Floating Bottom Pill & Slide-Over 3D Controls Drawer**: The 3D viewport stays uncluttered by default with a centered liquid-glass pill (**Controls**, **Hands-Free**, **Re-center**). Opening **Controls** slides in the glass drawer exposing all 6 `viewer3d.js` control cards (Fields, Sightlines, Render Mode & 12 CLOUDY c17.03 Emission Lines, Transfer Function Editor, Stars & 5 Dust Laws, Camera & Guides) with zero colorbar or header collisions.
+- **Synchronized 16-Ion Spectra & Detectability Pane**: Runs alongside the 3D stage in Split (`1`), 3D Focus (`2`), or Spectra Focus (`3`) layout, offering both the 16-panel velocity absorption grid (**Spectra**) and the multi-facility $R$–$\mathrm{S/N}$ **Detectability** diagram (XRISM, Athena X-IFU, LEM, COS, MagAO-X, HWO, E-ELT) with a docked selected-ion Voigt inspector.
+- **Atomic Obsidian Dark & Warm Alabaster Light Themes (`T`)**: Synchronizes CSS tokens across the host shell, Spectra canvas, and embedded 3D stage/drawer in a single atomic paint.
+
+| Scale / Source | Objects | Engine & Features |
 | --- | --- | --- |
-| **ISM (6)** | 6 multiphase ISM regimes (`31 AU – 1 kpc`) | Exact `multiphase-ism` portal: 5-level $256^3$ cubes, 5 `tf.js` TFs + `tfeditor.js`, all `colormaps.js` colormaps, `hands.js` / `headctl.js` head & hand tracking, CLOUDY c17.03 12-line SB |
-| **CGM (507)** | 507 galaxies across 9 suites (`12 pc – 400 kpc`) | Exact `cgm-atlas` portal: 5-level $256^3$ gas + Lupton `asinh` $g,r,i$ stars + 5 dust laws, `tf.js` + `tfeditor.js`, `hands.js` head & hand tracking, CLOUDY c17.03 12-line SB |
-| **ICM (382)** | 382 clusters (`±4 Mpc`) | Exact `icm-atlas` portal: $\pm 4\,\mathrm{Mpc}$ $256^3$ cubes, `tf.js` + `tfeditor.js`, `hands.js`, CLOUDY c17.03 X-ray/optical SB |
-| **IGM (6)** | 6 whole-box volumes (`25 kpc – 303 Mpc`) | Exact `igm-atlas` portal: 313 3D cosmic-web halo nodes, `tf.js` + `tfeditor.js`, `hands.js`, CLOUDY c17.03 SB |
-| **Local HDF5 (Rust)** | Custom local AREPO / GIZMO / Gadget-4 / Athena++ snapshots | Native Rust `cgs-core` workbench with exact SALSA Voronoi ray-tracing + exact CLOUDY c17.03 `grid_ions.hdf5` & `grid_emissivities.hdf5` |
-
-### Transparent Local SSD Hugging Face Cache Proxy
-All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are transparently routed through `GET /api/hf-cache?url=...` on the embedded Rust `cgs-server`. Each $256^3$ cube or spectrum is downloaded once, persisted to `~/.cache/cosmic-gas-studio/hf/`, and served on subsequent opens directly from local SSD in `< 2 ms`.
+| **ISM (6)** | 6 multiphase ISM regimes (`31 AU – 1 kpc`) | Exact `multiphase-ism` 5-level $256^3$ cubes, 5 `tf.js` TFs + `tfeditor.js`, all `colormaps.js` colormaps, `headctl.js` head & hand tracking, CLOUDY c17.03 12-line SB |
+| **CGM (507)** | 507 galaxies across 10 suites (`12 pc – 400 kpc`) | Exact `cgm-atlas` 5-level $256^3$ gas + Lupton `asinh` $g,r,i$ stars + 5 dust laws, `tf.js` + `tfeditor.js`, `headctl.js` head & hand tracking, CLOUDY c17.03 12-line SB |
+| **ICM (382)** | 382 clusters (`±4 Mpc`) | Exact `icm-atlas` $\pm 4\,\mathrm{Mpc}$ $256^3$ cubes, `tf.js` + `tfeditor.js`, `headctl.js`, CLOUDY c17.03 X-ray/optical SB |
+| **IGM (6)** | 6 whole-box volumes (`25 kpc – 303 Mpc`) | Exact `igm-atlas` whole-box cubes + 3D cosmic-web halo nodes, `tf.js` + `tfeditor.js`, `headctl.js`, CLOUDY c17.03 SB |
+| **Local HDF5 (Rust)** | Custom local AREPO / GIZMO / Gadget-4 / Athena++ snapshots | Live Rust `/api/local-viz/` `tng50-viz/2` manifest + gzipped `L0/L1/L2` gas & `S0/S1/S2` star cubes, exact SALSA Voronoi ray-tracing + CLOUDY c17.03 `grid_ions.hdf5` & `grid_emissivities.hdf5` |
 
 ---
 
-## 1b. Exact SALSA Voronoi Ray-Tracing & CLOUDY c17.03 Parity (Local HDF5 Engine)
+## 1b. Real 901 HF Sightline Spectra Caching & Local SSD Proxy
+
+All hosted 901 catalog objects stream real 5-level $256^3$ volumetric cubes, sightline catalogs (`catalog.json`), TNGS v1/v2 sightline binaries (`s/<sid>.bin`), and Voigt component tables (`components.json`) from `https://huggingface.co/datasets/tanmay-starslab/...` transparently through the embedded Rust `cgs-server` local SSD cache proxy:
+
+- **Unified SSD Cache Proxy (`GET /api/hf-cache?url=...` & `GET /api/hf/{scale}/{path}`)**: Validates that upstream URLs match `https://huggingface.co/datasets/tanmay-starslab/`, blocks path traversal, fetches each cube or sightline spectrum once from Hugging Face, persists it atomically under `~/.cache/cosmic-gas-studio/hf/`, and serves all repeat requests directly from local SSD with header `X-CGS-Cache: HIT` in **`< 2 ms`** (continuously asserted `< 10 ms` by `scripts/qa_visual_suite.py`).
+- **Real Hosted Sightline Catalog & TNGS Binary Decoder (`GET /api/hosted/catalog` & `GET /api/hosted/spectrum`)**: Decodes raw or gzip-wrapped `s/<sid>.bin` TNGS v1/v2 sightline binaries byte-for-byte with `fit.js::decodeTNGS`, annotates Voigt component limit flags (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`), and caches every fetched object across all 901 catalog galaxies, clusters, ISM boxes, and IGM volumes on local SSD. Local HDF5 snapshots compute exact on-the-fly spectra directly from the in-memory Rust KD-tree via `POST /api/ray/cast`.
+
+---
+
+## 1c. Bidirectional 3D-to-Velocity Linking
+
+The unified 3D volumetric stage and 16-ion Spectra pane stay tightly coupled in both directions:
+
+- **3D Sightline Selection → Live 16-Ion Spectra**: Clicking any sightline in the 3D viewport or adjusting impact parameter $b$, azimuth $\phi$, or inclination $\theta$ (in either the 3D stage ray picker or the Spectra **Instrument & Sightline Ray** popover) exchanges `cgs-ray-selected` / `cgs-sync-ray` messages across the stage bridge to immediately re-aim the 3D quasar beam and update all absorption-line panels and Detectability curves.
+- **Velocity Crosshair → 3D Ray-Parcel Callout Marker**: Hovering across any velocity pixel $v_{\mathrm{LOS}}$ or pinning a Voigt component in the Spectra pane dispatches `cgs:highlight-velocity` events bridged by `Viewport3D.ts` into `cgs-highlight-velocity` postMessages to `/portals/unified3d/index.html`, placing a live linked 3D ray-parcel callout marker & sightline emphasis directly along the active ray in WebGL2 while synchronizing the velocity crosshair across all visible ions. Clicking any ion card (or any row in the Detectability ion rail) opens the docked bottom Voigt inspector reporting $\lambda$, $\log_{10} N$, $\mathrm{EW}$, $b_{\mathrm{eff}}$, $v_{\mathrm{cen}}$, and $N\sigma$ detection significance without obscuring the plots.
+
+---
+
+## 1d. Exact SALSA Voronoi Ray-Tracing & CLOUDY c17.03 Parity (Local HDF5 Engine)
 
 - **SALSA Appendix A Exact Voronoi Bisector Stepping** (Nelson et al. 2025, arXiv:2510.19904): Starting from the KD-tree nearest cell $i$ at ray position $\mathbf{p}(s)$, the ray advances analytically to the exact perpendicular bisector plane between cell $i$ and candidate neighbor cells $j$ found via local KD-tree search. This guarantees exact path-length conservation $|\sum \Delta l - L| < 10^{-12}\,\mathrm{kpc}$ and eliminates fixed-step aliasing of sub-kpc cold clumps (verified via `scripts/benchmark_salsa_accuracy.py` on the 2,026,865-cell TNG50-1 subhalo 488530 cutout against fixed-step 8192 and THOR reference sightlines).
 - **CLOUDY c17.03 `grid_ions.hdf5` 4D Quadrilinear LUT (`cloudy_ions_16.bin`)**: Pre-computed 4D ionization fraction table `(16 ions × 5 redshifts z ∈ [0, 0.5, 1, 2, 3] × 56 log nH ∈ [-7, +4] × 6 log Z/Z☉ ∈ [-3, +1] × 61 log T ∈ [3, 9])` under FG11 UVB, GASS10 solar abundances, and `temet` `hydrogen.uvbPhotoionAtten` self-shielding. Quantized uint8 storage achieves `< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$ across all 16 ions vs. full-resolution FP32 `grid_ions.hdf5`.
@@ -29,22 +50,19 @@ All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are
 
 ---
 
-## 1c. Quick Start (Local HDF5 Workbench)
+## 1e. Quick Start
 
-1. **Browse All 901 Real Simulated Objects Immediately:** Use the collapsible Left **Object Rail** (toggleable via the sidebar icon or `[`) or press `⌘K` / `Ctrl+K` to jump across all **901 bundled catalog objects** with live search, simulation-suite filter pills, and sorting (`Default`, `Mass ↓`, `Name`).
+1. **Browse All 901 Real Simulated Objects Immediately:** Use the collapsible Left **Object Rail** (`[`) or press `⌘K` / `Ctrl+K` to fuzzy-search all **901 bundled catalog objects**, cosmic scales, 15 TEMET/ion fields, and 12 CLOUDY emission lines.
 2. **Navigate the 3D Viewport:**
    - **Orbit:** Left-drag
    - **Pan:** Right-drag or `Shift` + Left-drag
    - **Zoom:** Scroll wheel / trackpad pinch
-   - **Re-aim Sightline:** Single-click inside the 3D cube
-   - **Dynamic Sub-Volume Zoom (LOD L4):** Double-click inside the 3D cube
-3. **Single Floating Bottom Control Dock:** All 3D controls live cleanly in one compact floating dock at the bottom of the 3D viewport:
-   - **Mode & Field** (`3D Volume`, `Column Density (N)`, `Emission (SB)`, `2D Slice`, 15 physical fields, 12 CLOUDY c17.03 lines)
-   - **Layers** (`Gas Volume`, `Stars / Stellar Light`, `Dust Lanes`, `Virial R200c Shell`, `3D Sightline Ray`, `Bounding Box`)
-   - **Transfer** (`Presets`, `Opacity/Gain`, `Floor Cut`, `Gamma`, `Colormap`, `Z-Slice`)
-   - **View** (`Iso`, `Face`, `Edge`, `Top`)
-   - **Orbit** (`O` — hands-free continuous orbit, auto-pauses while dragging)
-   - **Re-center** (`R` — resets camera target to `(0, 0, 0)` and zoom to full box)
+   - **Re-aim Sightline:** Single-click a 3D sightline ray or adjust `impact b`, `azimuth`, and `inclin.` in the Controls drawer / Spectra popover
+   - **Dynamic Sub-Volume Zoom:** Scroll or double-click inside the 3D volume to stream finer concentric `L1–L4` cubes
+3. **Minimal Floating Bottom Pill & Slide-Over Controls Drawer:**
+   - **Controls** opens the slide-over glass drawer for **Fields** (`nH`, `T`, `Z`, TEMET `Pth`/`K`/`EM`/`tcool`/`Mach`, ions, velocities), **Render Mode** (`integral`, `emission` with 12 CLOUDY c17.03 lines, `volume`), **Transfer Functions & Colormaps**, **Stars & 5 Dust Laws**, **Sightlines**, and **Camera Presets**.
+   - **Hands-Free (`H`)** activates on-device webcam head-parallax & hand-gesture orbit/zoom (with polite toast fallback when no webcam is attached).
+   - **Re-center (`R`)** resets camera target to `(0, 0, 0)` and zoom to the full box.
 
 ---
 
@@ -61,7 +79,7 @@ All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are
 
 ## 3. 3D Layers (Web-Parity Scene)
 
-- **Gas Volume:** Multi-level nested (`L0/L1/L2`) WebGL2 GLSL3 ray-marched 3D scalar volume with seamless fine-into-coarse blending.
+- **Gas Volume:** Multi-level nested (`L0–L4`) WebGL2 GLSL3 ray-marched 3D scalar volume with seamless fine-into-coarse blending.
 - **Stars / Lupton `asinh` Stretch:** 3D stellar bulge, logarithmic spiral disk, and halo/BCG starlight rendered with real Lupton `asinh` stretch ($\mu_0 \in [17, 26]\,\mathrm{mag/arcsec}^2$, `starMix` `0–1`) and wavelength-dependent dust reddening.
 - **Dust Extinction & Scattering (5 Dust Laws):** Choose between `SKIRT (THEMIS + HG)`, `Temet MW (Cardelli+89)`, `Calzetti+00 starburst`, `Milky Way (CCM89)`, and `FIRE Studio (Pei+92)` with adjustable opacity (`0.0–1.5`).
 - **Virial $R_{200c}$ Reference Shell:** Subtle geodesic wireframe sphere marking the virial radius $R_{200c}$.
@@ -86,7 +104,7 @@ All portal requests to `https://huggingface.co/datasets/tanmay-starslab/...` are
 
 ## 5. CLOUDY c17.03 12-Line Emission (SB)
 
-Switch render mode to **Emission (SB)** to integrate physical line surface brightness in $\log_{10}\,\mathrm{SB}\;[\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}]$ including cosmological $(1+z)^{-4}$ surface brightness dimming:
+Switch render mode to **Emission** in the 3D Controls Drawer to integrate physical line surface brightness in $\log_{10}\,\mathrm{SB}\;[\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}]$ including cosmological $(1+z)^{-4}$ surface brightness dimming:
 
 - **Optical:** Hα 6563 Å, [O II] 3727/29 Å, [O III] 5007 Å, [N II] 6583 Å
 - **NUV:** Mg II 2796/03 Å
@@ -98,17 +116,39 @@ Switch render mode to **Emission (SB)** to integrate physical line surface brigh
 ## 6. TEMET Thermodynamics & 16-Ion Voigt Spectra
 
 - **15 Physical Fields:** Base (`nH`, `T`, `Z`), TEMET Thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 7 Ion Densities (`HI`, `MgII`, `CIV`, `OVI`, `NeVIII`, `OVII`, `OVIII`).
-- **16-Ion Voigt Absorption Spectra:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), velocity window (`±200–1500 km/s`), synchronized velocity crosshair, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+- **16-Ion Voigt Absorption Spectra & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
 
 ---
 
 ## 7. Local HDF5 Snapshot Loading
 
-Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…** or drag-and-drop `.hdf5` / `.h5` files onto the window. Supported formats include **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
+Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-bar **HDF5** pill, the left-rail **+ Open Local HDF5** button, or drag-and-drop `.hdf5` / `.h5` files onto the window. Supported formats include **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
 
 ---
 
-## 8. Keyboard Shortcuts
+## 8. Automated Playwright Visual Regression & SSD Cache QA Suite
+
+Run the end-to-end visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+
+```bash
+python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
+```
+
+Optional flags:
+- `--hdf5 /path/to/cutout_slim_R400_sub488530.hdf5` — explicitly provide the TNG50-1 HDF5 cutout (auto-discovered if present; gracefully skipped if absent)
+- `--ssd-limit-ms 10.0` — repeat-hit SSD cache latency assertion threshold (default `< 10 ms`)
+- `--viewport 1440x900` — headless Chromium viewport geometry
+- `--timeout 35` / `--suite-timeout 300` — per-step and overall watchdog timeout guards
+
+**What it verifies:**
+1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
+2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`**.
+3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, and **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available).
+4. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay bounding boxes**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+
+---
+
+## 9. Keyboard Shortcuts
 
 | Shortcut | Action |
 | --- | --- |
@@ -116,14 +156,15 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…** or drag-a
 | `[` | Toggle Left Object Rail |
 | `1` / `2` / `3` | Split / 3D Focus / Spectra Focus |
 | `O` | Toggle Hands-Free Auto-Orbit |
+| `H` | Toggle Hands-Free Webcam Head & Hand Tracking |
 | `R` | Re-center 3D Camera & Zoom |
 | `Space` | Re-cast 16-Ion Sightline Ray |
 | `T` | Toggle Dark / Light Theme |
-| `Esc` | Close Open Modal |
+| `Esc` | Close Open Modal / Drawer |
 
 ---
 
-## 9. Data Credits & BibTeX Citations
+## 10. Data Credits & BibTeX Citations
 
 Cosmic Gas Studio acknowledges and credits:
 

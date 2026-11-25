@@ -5,7 +5,7 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    branches: [main]
+    branches: [main, "fix/**"]
 
 env:
   CARGO_TERM_COLOR: always
