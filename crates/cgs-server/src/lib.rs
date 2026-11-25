@@ -1,5 +1,6 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod live_rpc;
 pub mod local_viz;
 
 use axum::{
@@ -16,10 +17,15 @@ use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     ionization::{
-        compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, ION_SPECS,
+        compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, IonId,
+        ALL_IONS, ION_SPECS,
     },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
+    roi::{
+        cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
+        RoiBox, RoiHistogramResult,
+    },
     snapshot::{GasSnapshot, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
@@ -123,6 +129,7 @@ pub struct AppState {
     pub registry: Arc<AtlasRegistry>,
     pub cache: Arc<DiskCache>,
     pub http_client: reqwest::Client,
+    pub live_rpc: live_rpc::LiveRpcHub,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -147,9 +154,16 @@ impl AppState {
             registry: Arc::new(AtlasRegistry::new()),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             http_client,
+            live_rpc: live_rpc::LiveRpcHub::new(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
+    }
+
+    /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
+    pub fn with_live_token(mut self, token: impl Into<String>) -> Self {
+        self.live_rpc = self.live_rpc.with_token(token);
+        self
     }
 
     /// Invalidate the cached `/api/stats` response so the next poll re-scans the cache directory.
@@ -277,6 +291,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
+        .route("/api/roi/histogram", post(roi_histogram_handler))
+        .route("/api/ray/bundle", post(ray_bundle_handler))
         .route(
             "/api/spectrum",
             get(spectrum_get_handler).post(spectrum_post_handler),
@@ -320,6 +336,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hosted/spectrum", get(hosted_spectrum_handler))
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
+        .route("/ws/live", get(live_rpc::ws_live_handler))
         .with_state(state);
 
     let router = if ui_dir.exists() {
@@ -1389,6 +1406,242 @@ async fn ray_cast_handler(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Raycast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn default_roi_bins() -> usize {
+    28
+}
+
+fn default_bundle_grid_n() -> usize {
+    3
+}
+
+fn default_bundle_ion() -> String {
+    "OVI".to_string()
+}
+
+fn default_bundle_log_n_thresh() -> f64 {
+    13.5
+}
+
+fn parse_ion_id(raw: &str) -> Option<IonId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let compact: String = first_tok
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let full_compact: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    for &ion in &ALL_IONS {
+        let spec = ion.spec();
+        let name_low = spec.name.to_ascii_lowercase();
+        let label_compact: String = spec
+            .label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact == name_low || full_compact == name_low || full_compact == label_compact {
+            return Some(ion);
+        }
+    }
+    None
+}
+
+async fn resolve_snapshot_or_default(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    if object_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await;
+    }
+    if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        return Ok((loaded, "rust-loaded".to_string()));
+    }
+    resolve_snapshot_for_request(
+        state,
+        Some("cgm-488530".to_string()),
+        scale.or_else(|| Some("CGM".to_string())),
+        suite,
+        box_size,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoiHistogramApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_roi_bins")]
+    pub n_bins: usize,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+async fn roi_histogram_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RoiHistogramApiRequest>,
+) -> Response {
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let n_bins = req.n_bins.clamp(4, 128);
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+
+    let res = tokio::task::spawn_blocking(move || -> RoiHistogramResult {
+        extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins)
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("ROI histogram worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RayBundleApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_bundle_grid_n", alias = "nlin")]
+    pub grid_n: usize,
+    #[serde(default = "default_bundle_ion")]
+    pub ion: String,
+    #[serde(default = "default_bundle_log_n_thresh")]
+    pub log_n_thresh: f64,
+    #[serde(default)]
+    pub synthesis: Option<SynthesisConfig>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+async fn ray_bundle_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RayBundleApiRequest>,
+) -> Response {
+    let Some(ion_id) = parse_ion_id(&req.ion) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'. Supported: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII", req.ion),
+            })),
+        )
+            .into_response();
+    };
+
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let grid_n = req.grid_n.clamp(1, 12);
+    let log_n_thresh = if req.log_n_thresh.is_finite() {
+        req.log_n_thresh
+    } else {
+        default_bundle_log_n_thresh()
+    };
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+    let cfg = req.synthesis.unwrap_or_default();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
+        let bundle = cast_ion_bundle_from_snapshot(
+            &loaded.snapshot,
+            &loaded.index,
+            &roi,
+            grid_n,
+            ion_id,
+            log_n_thresh,
+            &cfg,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts += (grid_n * grid_n) as u64;
+        }
+        bundle
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
         )
             .into_response(),
     }
@@ -5653,6 +5906,254 @@ mod tests {
         let body_d = resp_bad_den.into_body().collect().await.unwrap().to_bytes();
         let err_d: serde_json::Value = serde_json::from_slice(&body_d).unwrap();
         assert!(err_d["error"].as_str().unwrap_or("").contains("Unknown ion"));
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_get_state_capabilities() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-state-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+
+        let reply_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"get_state","params":{}}"#,
+        )
+        .await
+        .expect("get_state should return a JSON-RPC response");
+        let reply: serde_json::Value = serde_json::from_str(&reply_raw).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], 1);
+        assert!(reply.get("error").is_none());
+        let res = &reply["result"];
+        assert_eq!(res["capabilities"]["projection_bounds_supported"], true);
+        assert_eq!(res["capabilities"]["roi_bundle_supported"], true);
+        assert_eq!(res["capabilities"]["ions_supported"], 16);
+        assert_eq!(res["depth_bounds"]["start_dist"], 0.0);
+        assert_eq!(res["depth_bounds"]["dist_max"], 1.0);
+        assert_eq!(res["projection"], "perspective");
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_set_projection_bounds_and_superseded_guard() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-bounds-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let mut rx = state.live_rpc.subscribe();
+
+        // Advance sequence to 5 with valid bounds
+        let ok_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"set_projection_bounds","params":{"start_dist":0.15,"dist_max":0.85,"sequence":5}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_resp: serde_json::Value = serde_json::from_str(&ok_raw).unwrap();
+        assert!(ok_resp.get("error").is_none(), "unexpected error: {ok_resp}");
+        assert_eq!(ok_resp["result"]["sequence"], 5);
+        assert!((ok_resp["result"]["depth_bounds"]["start_dist"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+        assert!((ok_resp["result"]["depth_bounds"]["dist_max"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+
+        // Verify connected UI subscriber received the broadcast notification
+        let bcast_str = rx.try_recv().expect("expected state_updated broadcast");
+        let bcast: serde_json::Value = serde_json::from_str(&bcast_str).unwrap();
+        assert_eq!(bcast["method"], "state_updated");
+        assert_eq!(bcast["params"]["change"], "projection_bounds");
+        assert_eq!(bcast["params"]["state"]["sequence"], 5);
+
+        // Stale sequence (3 <= 5) MUST be rejected with Superseded (-32001)
+        let stale_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"set_projection_bounds","params":{"start_dist":0.25,"dist_max":0.75,"sequence":3}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_resp: serde_json::Value = serde_json::from_str(&stale_raw).unwrap();
+        assert_eq!(stale_resp["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_resp["error"]["message"], "Superseded");
+        assert_eq!(stale_resp["error"]["data"]["current_sequence"], 5);
+
+        // Bounds remain unchanged after rejected stale request
+        let cur = state.live_rpc.snapshot_state();
+        assert!((cur.depth_bounds.start_dist - 0.15).abs() < 1e-9);
+        assert!((cur.depth_bounds.dist_max - 0.85).abs() < 1e-9);
+
+        // Stale get_frame (sequence 4 < 5) is also Superseded; current sequence 5 succeeds with float32 payload
+        let stale_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":4,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":4}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_frame: serde_json::Value = serde_json::from_str(&stale_frame_raw).unwrap();
+        assert_eq!(stale_frame["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_frame["error"]["message"], "Superseded");
+
+        let ok_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":5,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":5,"components":["value","weight"]}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_frame: serde_json::Value = serde_json::from_str(&ok_frame_raw).unwrap();
+        assert!(ok_frame.get("error").is_none(), "unexpected get_frame error: {ok_frame}");
+        assert_eq!(ok_frame["result"]["nx"], 4);
+        assert_eq!(ok_frame["result"]["ny"], 4);
+        assert!(ok_frame["result"]["value_f32_b64"].as_str().unwrap().len() > 8);
+        assert!(ok_frame["result"]["weight_f32_b64"].as_str().unwrap().len() > 8);
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_token_auth_enforcement() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-auth-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_live_token("secret-thor-token");
+        let app = build_router(state);
+
+        // 1. Direct helper check for query param & Authorization Bearer header
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-thor-token"),
+        );
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("secret-thor-token"),
+            &HeaderMap::new()
+        ));
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &good_headers
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("wrong-token"),
+            &HeaderMap::new()
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &HeaderMap::new()
+        ));
+
+        // 2. HTTP route /ws/live rejects unauthorized upgrade attempts with 401 UNAUTHORIZED
+        let resp_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. HTTP route /ws/live with wrong query token also returns 401 UNAUTHORIZED
+        let resp_wrong = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=nope")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_api_roi_histogram_and_ray_bundle_http_200() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-bundle-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. POST /api/roi/histogram returns HTTP 200 with log_nh/log_t/log_z distributions
+        let hist_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -60.0,
+                "y0_kpc": -60.0,
+                "x1_kpc": 60.0,
+                "y1_kpc": 60.0,
+                "depth_start_frac": 0.0,
+                "depth_end_frac": 1.0
+            },
+            "n_bins": 24,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_hist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/roi/histogram")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(hist_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hist.status(), StatusCode::OK);
+        let bytes_h = resp_hist.into_body().collect().await.unwrap().to_bytes();
+        let hist: RoiHistogramResult = serde_json::from_slice(&bytes_h).unwrap();
+        assert!(hist.sample_count > 0, "expected non-empty ROI cells");
+        assert_eq!(hist.n_bins, 24);
+        assert_eq!(hist.log_nh.counts.len(), 24);
+        assert_eq!(hist.log_t.counts.len(), 24);
+        assert_eq!(hist.log_z.counts.len(), 24);
+
+        // 2. POST /api/ray/bundle returns HTTP 200 with n x n ion absorption summary
+        let bundle_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -40.0,
+                "y0_kpc": -40.0,
+                "x1_kpc": 40.0,
+                "y1_kpc": 40.0,
+                "depth_start_frac": 0.1,
+                "depth_end_frac": 0.9
+            },
+            "grid_n": 2,
+            "ion": "OVI",
+            "log_n_thresh": 13.5,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_bundle = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bundle_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bundle.status(), StatusCode::OK);
+        let bytes_b = resp_bundle.into_body().collect().await.unwrap().to_bytes();
+        let bundle: RayBundleResult = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle.grid_n, 2);
+        assert_eq!(bundle.summary.n_rays, 4);
+        assert_eq!(bundle.summary.ion_name, "OVI");
+        assert!(!bundle.summary.v_kms.is_empty());
+        assert_eq!(bundle.ray_fluxes.len(), 4);
     }
 
     #[tokio::test]

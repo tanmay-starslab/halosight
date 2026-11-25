@@ -580,6 +580,36 @@
   #v3d-controls .v3c-btns.presets {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
+  #v3d-controls .v3c-range-row {
+    grid-template-columns: 62px minmax(0, 1fr) !important;
+  }
+  #v3d-controls .v3c-range-btns {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+  #v3d-controls .v3c-range-btns .v3c-btn {
+    height: 27px;
+    font-size: 12px !important;
+    padding: 0 3px;
+  }
+  #v3d-controls .v3c-proj-row {
+    margin-top: 7px;
+  }
+  #v3d-controls .v3c-proj-row > .v3c-proj-btns {
+    grid-column: 2 / 4;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  #v3d-controls .v3c-proj-btns .v3c-btn {
+    height: 27px;
+  }
+  #v3d-controls .v3c-btn[aria-pressed="true"] {
+    background: var(--cgs-gold-bg) !important;
+    border-color: var(--cgs-gold-border) !important;
+    color: var(--cgs-gold-ink) !important;
+  }
   #v3d-controls .ldrop {
     background:
       radial-gradient(120% 70% at 50% 0%, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 62%),
@@ -1106,8 +1136,50 @@
     }
   }
 
+  /* ===== 3D Interactive ROI Probe Selection Marquee (Gold Dashed) ===== */
+  #v3d-stage.roi-active canvas {
+    cursor: crosshair !important;
+  }
+  #v3d-roi-marquee {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    z-index: 40;
+    pointer-events: none;
+    border: 1.5px dashed var(--cgs-gold);
+    border-radius: 4px;
+    background: var(--cgs-gold-bg);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.32), 0 0 18px var(--cgs-gold-glow);
+    box-sizing: border-box;
+    transition: opacity 220ms ease;
+  }
+  #v3d-roi-marquee[hidden] {
+    display: none;
+  }
+  #v3d-roi-marquee.fading {
+    opacity: 0;
+  }
+  .roi-marquee-badge {
+    position: absolute;
+    left: 0;
+    top: -28px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(18px) saturate(165%);
+    -webkit-backdrop-filter: blur(18px) saturate(165%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.42);
+    color: var(--cgs-gold-ink);
+    font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
   /* ===== Liquid-Glass Vertical Left-Edge Tool Rail (Jakob's Law) ===== */
-  .v3d-float-pill {
+  .v3d-left-rail {
     position: absolute;
     top: 56px;
     left: 12px;
@@ -1133,7 +1205,7 @@
       var(--cgs-glass-hi);
     transition: box-shadow 220ms ease;
   }
-  [data-theme="light"] .v3d-float-pill {
+  [data-theme="light"] .v3d-left-rail {
     box-shadow:
       inset 0 0 0 1px var(--cgs-glass-border),
       0 10px 28px rgba(24, 24, 27, 0.15),
@@ -1296,6 +1368,10 @@
       <span class="aim-reticle-v"></span>
       <span class="aim-reticle-dot"></span>
     </div>
+    <!-- 3D ROI Probe Drag Selection Box -->
+    <div id="v3d-roi-marquee" aria-hidden="true" hidden>
+      <span class="roi-marquee-badge"></span>
+    </div>
   </div>
 
   <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
@@ -1311,7 +1387,7 @@
   <div id="v3d-toast" role="status" aria-live="polite"></div>
 
   <!-- Minimal Liquid-Glass Vertical Left Tool Rail -->
-  <div class="v3d-float-pill" role="toolbar" aria-label="3D viewport quick controls">
+  <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
     <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" title="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <path d="M2 4h12M2 8h12M2 12h12"/>
@@ -1335,6 +1411,14 @@
         <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
       </svg>
       <span>Re-center</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" title="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
+        <path d="M8 5.5v5M5.5 8h5"/>
+      </svg>
+      <span>ROI Probe</span>
     </button>
   </div>
 </div>
@@ -1568,6 +1652,9 @@ const toastEl = document.getElementById("v3d-toast");
 const pillControlsBtn = document.getElementById("pill-controls");
 const pillHandsFreeBtn = document.getElementById("pill-handsfree");
 const pillRecenterBtn = document.getElementById("pill-recenter");
+const pillRoiModeBtn = document.getElementById("pill-roi-mode");
+const roiMarqueeEl = document.getElementById("v3d-roi-marquee");
+const roiBadgeEl = roiMarqueeEl?.querySelector(".roi-marquee-badge");
 const drawerCloseBtn = document.getElementById("pill-close-drawer");
 
 /* ===== Linked 3D Ray-Parcel <-> Velocity-Space Highlighting Engine ===== */
@@ -2612,6 +2699,367 @@ function detachCanvasAimPicker() {
   aimReticleEl?.classList.remove("pulsing");
 }
 
+/* ===== Wave 16: THOR-Inspired 3D ROI Probe Box Selection (B / Alt+Drag) ===== */
+let roiMode = false;
+let roiCleanup = null;
+let roiDragState = null;
+let roiFadeTimer = 0;
+
+function formatPhysicalSpan(kpc) {
+  if (!Number.isFinite(kpc) || kpc <= 0) return "0 kpc";
+  if (kpc >= 1000) return `${(kpc / 1000).toFixed(2)} Mpc`;
+  if (kpc >= 1) return `${kpc >= 100 ? Math.round(kpc) : kpc.toFixed(1)} kpc`;
+  return `${Math.round(kpc * 1000)} pc`;
+}
+
+function setRoiMode(active, { silent = false } = {}) {
+  const next = Boolean(active);
+  if (next === roiMode && silent) return;
+  roiMode = next;
+  pillRoiModeBtn?.classList.toggle("active", roiMode);
+  pillRoiModeBtn?.setAttribute("aria-pressed", String(roiMode));
+  stageEl?.classList.toggle("roi-active", roiMode);
+  if (!roiMode && roiDragState) {
+    cancelActiveRoiDrag();
+  }
+  postToParent({ type: "cgs:roi-mode-state", active: roiMode });
+  if (!silent) {
+    sfx(roiMode ? "toggle-on" : "toggle-off");
+    if (roiMode) {
+      showToast("ROI Probe active: drag on the 3D stage (or Alt+Drag anytime) to sample 2D/3D histograms and bundles.", { durationMs: 2800 });
+    }
+  }
+}
+
+function positionRoiMarquee(x0, y0, x1, y1, rect, stageRect) {
+  if (!roiMarqueeEl) return;
+  const left = rect.left - stageRect.left + x0;
+  const top = rect.top - stageRect.top + y0;
+  const w = Math.max(1, x1 - x0);
+  const h = Math.max(1, y1 - y0);
+  roiMarqueeEl.hidden = false;
+  roiMarqueeEl.classList.remove("fading");
+  roiMarqueeEl.style.left = `${left.toFixed(1)}px`;
+  roiMarqueeEl.style.top = `${top.toFixed(1)}px`;
+  roiMarqueeEl.style.width = `${w.toFixed(1)}px`;
+  roiMarqueeEl.style.height = `${h.toFixed(1)}px`;
+  if (roiBadgeEl) {
+    const hv = typeof viewer?.hVis === "function" ? viewer.hVis() : app.halfKpc * 0.5;
+    const wKpc = (w / Math.max(rect.height, 1)) * 2 * hv;
+    const hKpc = (h / Math.max(rect.height, 1)) * 2 * hv;
+    roiBadgeEl.textContent = `${formatPhysicalSpan(wKpc)} × ${formatPhysicalSpan(hKpc)} (${Math.round(w)}×${Math.round(h)} px)`;
+    roiBadgeEl.style.top = top < 34 ? `${Math.round(h + 6)}px` : "-28px";
+  }
+}
+
+function sampleCanvasRoiStats(x0, y0, x1, y1, rect) {
+  const win = viewer?.uniforms?.uWin?.value;
+  const fieldLo = Number.isFinite(win?.x) ? Number(win.x) : 0;
+  const fieldHi = Number.isFinite(win?.y) ? Number(win.y) : 1;
+  const empty = {
+    sampleCount: 0,
+    nonBgCount: 0,
+    min: 0,
+    max: 0,
+    mean: 0,
+    std: 0,
+    p16: 0,
+    p50: 0,
+    p84: 0,
+    sigmaClipMean: 0,
+    sigmaClipStd: 0,
+    bins: new Array(32).fill(0),
+    fieldLo,
+    fieldHi,
+    fieldMean: fieldLo,
+    fieldP50: fieldLo,
+    fieldP16: fieldLo,
+    fieldP84: fieldHi,
+  };
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  const gl = viewer?.renderer?.getContext?.();
+  if (!canvas || !gl || rect.width <= 0 || rect.height <= 0 || canvas.width <= 0 || canvas.height <= 0) {
+    return empty;
+  }
+  try {
+    viewer?.drawNow?.();
+    const sx = canvas.width / rect.width;
+    const sy = canvas.height / rect.height;
+    const px0 = clampNum(Math.floor(x0 * sx), 0, Math.max(0, canvas.width - 1));
+    const px1 = clampNum(Math.ceil(x1 * sx), px0 + 1, canvas.width);
+    const pyTop = clampNum(Math.floor(y0 * sy), 0, Math.max(0, canvas.height - 1));
+    const pyBot = clampNum(Math.ceil(y1 * sy), pyTop + 1, canvas.height);
+    const pw = Math.max(1, px1 - px0);
+    const ph = Math.max(1, pyBot - pyTop);
+    const glY = Math.max(0, canvas.height - pyBot);
+    const buf = new Uint8Array(pw * ph * 4);
+    gl.readPixels(px0, glY, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+
+    const totalPx = pw * ph;
+    const stride = totalPx > 65536 ? Math.ceil(totalPx / 65536) : 1;
+    const vals = [];
+    const bins = new Array(32).fill(0);
+    let sum = 0;
+    let minV = 1;
+    let maxV = 0;
+    let nonBgCount = 0;
+    for (let i = 0; i < totalPx; i += stride) {
+      const o = i * 4;
+      const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      vals.push(lum);
+      sum += lum;
+      if (lum < minV) minV = lum;
+      if (lum > maxV) maxV = lum;
+      if (r > 12 || g > 14 || b > 18) nonBgCount++;
+      const bi = Math.min(31, Math.max(0, Math.floor(lum * 32)));
+      bins[bi]++;
+    }
+    const n = vals.length;
+    if (!n) return empty;
+    const mean = sum / n;
+    let s2 = 0;
+    for (let i = 0; i < n; i++) {
+      const d = vals[i] - mean;
+      s2 += d * d;
+    }
+    const std = Math.sqrt(s2 / n);
+    vals.sort((a, b) => a - b);
+    const qAt = (p) => vals[Math.min(n - 1, Math.max(0, Math.floor(p * (n - 1))))];
+    const p16 = qAt(0.16);
+    const p50 = qAt(0.50);
+    const p84 = qAt(0.84);
+
+    // 3-sigma iterative clip on luminance samples
+    let cMean = mean;
+    let cStd = std;
+    let activeIdx = vals;
+    for (let iter = 0; iter < 4 && activeIdx.length > 4 && cStd > 1e-5; iter++) {
+      const next = activeIdx.filter((v) => Math.abs(v - cMean) <= 3.0 * cStd);
+      if (next.length === activeIdx.length || next.length < 2) break;
+      activeIdx = next;
+      let s1 = 0;
+      for (let i = 0; i < activeIdx.length; i++) s1 += activeIdx[i];
+      cMean = s1 / activeIdx.length;
+      let ss = 0;
+      for (let i = 0; i < activeIdx.length; i++) {
+        const d = activeIdx[i] - cMean;
+        ss += d * d;
+      }
+      cStd = Math.sqrt(ss / activeIdx.length);
+    }
+
+    const span = fieldHi - fieldLo;
+    const r4 = (v) => Math.round(v * 10000) / 10000;
+    return {
+      sampleCount: n,
+      nonBgCount,
+      min: r4(minV),
+      max: r4(maxV),
+      mean: r4(mean),
+      std: r4(std),
+      p16: r4(p16),
+      p50: r4(p50),
+      p84: r4(p84),
+      sigmaClipMean: r4(cMean),
+      sigmaClipStd: r4(cStd),
+      bins,
+      fieldLo: r4(fieldLo),
+      fieldHi: r4(fieldHi),
+      fieldMean: r4(fieldLo + mean * span),
+      fieldP50: r4(fieldLo + p50 * span),
+      fieldP16: r4(fieldLo + p16 * span),
+      fieldP84: r4(fieldLo + p84 * span),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function emitRoiSelection(x0Raw, y0Raw, x1Raw, y1Raw, rect) {
+  const x0 = clampNum(Math.min(x0Raw, x1Raw), 0, rect.width);
+  const x1 = clampNum(Math.max(x0Raw, x1Raw), 0, rect.width);
+  const y0 = clampNum(Math.min(y0Raw, y1Raw), 0, rect.height);
+  const y1 = clampNum(Math.max(y0Raw, y1Raw), 0, rect.height);
+  if (x1 - x0 < 6 || y1 - y0 < 6) return null;
+
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  const nx0 = r4(clampNum((x0 / rect.width) * 2 - 1, -1, 1));
+  const nx1 = r4(clampNum((x1 / rect.width) * 2 - 1, -1, 1));
+  const ny0 = r4(clampNum(1 - (y1 / rect.height) * 2, -1, 1));
+  const ny1 = r4(clampNum(1 - (y0 / rect.height) * 2, -1, 1));
+  const hv = typeof viewer?.hVis === "function" ? viewer.hVis() : app.halfKpc * 0.5;
+  const widthKpc = r4(((x1 - x0) / Math.max(rect.height, 1)) * 2 * hv);
+  const heightKpc = r4(((y1 - y0) / Math.max(rect.height, 1)) * 2 * hv);
+  const stats = sampleCanvasRoiStats(x0, y0, x1, y1, rect);
+
+  const payload = {
+    type: "cgs:roi-selected",
+    x0: Math.round(x0),
+    y0: Math.round(y0),
+    x1: Math.round(x1),
+    y1: Math.round(y1),
+    nx0,
+    ny0,
+    nx1,
+    ny1,
+    widthKpc,
+    heightKpc,
+    depthBounds: viewer?.depthBounds ?? [0, 1],
+    projection: viewer?.projectionMode ?? "persp",
+    fov: viewer?.fov ?? 22,
+    field: viewer?.species ?? "nH",
+    mode: viewer?.mode ?? "integral",
+    stats,
+  };
+
+  sfx("snap");
+  postToParent(payload);
+
+  clearTimeout(roiFadeTimer);
+  roiFadeTimer = window.setTimeout(() => {
+    if (!roiMarqueeEl || roiDragState) return;
+    roiMarqueeEl.classList.add("fading");
+    window.setTimeout(() => {
+      if (roiMarqueeEl && !roiDragState) {
+        roiMarqueeEl.hidden = true;
+        roiMarqueeEl.classList.remove("fading");
+      }
+    }, 240);
+  }, 1600);
+  return payload;
+}
+
+function handleProgrammaticRoiSelect(msg) {
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas || !stageEl) return;
+  const rect = canvas.getBoundingClientRect();
+  const stageRect = stageEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const nx0 = clampNum(Number(msg.nx0 ?? -0.25), -1, 1);
+  const ny0 = clampNum(Number(msg.ny0 ?? -0.25), -1, 1);
+  const nx1 = clampNum(Number(msg.nx1 ?? 0.25), -1, 1);
+  const ny1 = clampNum(Number(msg.ny1 ?? 0.25), -1, 1);
+  const x0 = ((Math.min(nx0, nx1) + 1) * 0.5) * rect.width;
+  const x1 = ((Math.max(nx0, nx1) + 1) * 0.5) * rect.width;
+  const y0 = ((1 - Math.max(ny0, ny1)) * 0.5) * rect.height;
+  const y1 = ((1 - Math.min(ny0, ny1)) * 0.5) * rect.height;
+  positionRoiMarquee(x0, y0, x1, y1, rect, stageRect);
+  emitRoiSelection(x0, y0, x1, y1, rect);
+}
+
+function cancelActiveRoiDrag() {
+  if (!roiDragState) return;
+  const st = roiDragState;
+  roiDragState = null;
+  if (viewer?.controls) viewer.controls.enabled = st.prevControlsEnabled;
+  if (roiMarqueeEl) {
+    roiMarqueeEl.hidden = true;
+    roiMarqueeEl.classList.remove("fading");
+  }
+}
+
+function attachCanvasRoiSelector(v) {
+  detachCanvasRoiSelector();
+  const canvas = v?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas || !stageEl) return;
+
+  const onPointerDown = (e) => {
+    if (e.button !== 0) return;
+    const triggerRoi = roiMode || Boolean(e.altKey);
+    if (!triggerRoi) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    clearTimeout(roiFadeTimer);
+    const rect = canvas.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    const startX = clampNum(e.clientX - rect.left, 0, rect.width);
+    const startY = clampNum(e.clientY - rect.top, 0, rect.height);
+    const prevControlsEnabled = v.controls ? Boolean(v.controls.enabled) : true;
+    if (v.controls) v.controls.enabled = false;
+    roiDragState = {
+      pointerId: e.pointerId,
+      startX,
+      startY,
+      curX: startX,
+      curY: startY,
+      rect,
+      stageRect,
+      prevControlsEnabled,
+    };
+    positionRoiMarquee(startX, startY, startX + 1, startY + 1, rect, stageRect);
+  };
+
+  const onPointerMove = (e) => {
+    if (!roiDragState || e.pointerId !== roiDragState.pointerId) return;
+    e.preventDefault();
+    const { rect, stageRect, startX, startY } = roiDragState;
+    const curX = clampNum(e.clientX - rect.left, 0, rect.width);
+    const curY = clampNum(e.clientY - rect.top, 0, rect.height);
+    roiDragState.curX = curX;
+    roiDragState.curY = curY;
+    positionRoiMarquee(
+      Math.min(startX, curX),
+      Math.min(startY, curY),
+      Math.max(startX, curX),
+      Math.max(startY, curY),
+      rect,
+      stageRect,
+    );
+  };
+
+  const onPointerUp = (e) => {
+    if (!roiDragState || e.pointerId !== roiDragState.pointerId) return;
+    e.preventDefault();
+    const st = roiDragState;
+    roiDragState = null;
+    if (v.controls) v.controls.enabled = st.prevControlsEnabled;
+    const x0 = Math.min(st.startX, st.curX);
+    const y0 = Math.min(st.startY, st.curY);
+    const x1 = Math.max(st.startX, st.curX);
+    const y1 = Math.max(st.startY, st.curY);
+    if (x1 - x0 >= 6 && y1 - y0 >= 6) {
+      positionRoiMarquee(x0, y0, x1, y1, st.rect, st.stageRect);
+      emitRoiSelection(x0, y0, x1, y1, st.rect);
+    } else if (roiMarqueeEl) {
+      roiMarqueeEl.hidden = true;
+    }
+  };
+
+  const onPointerCancel = (e) => {
+    if (roiDragState && e.pointerId === roiDragState.pointerId) {
+      cancelActiveRoiDrag();
+    }
+  };
+
+  canvas.addEventListener("pointerdown", onPointerDown, true);
+  window.addEventListener("pointermove", onPointerMove, true);
+  window.addEventListener("pointerup", onPointerUp, true);
+  window.addEventListener("pointercancel", onPointerCancel, true);
+
+  roiCleanup = () => {
+    cancelActiveRoiDrag();
+    canvas.removeEventListener("pointerdown", onPointerDown, true);
+    window.removeEventListener("pointermove", onPointerMove, true);
+    window.removeEventListener("pointerup", onPointerUp, true);
+    window.removeEventListener("pointercancel", onPointerCancel, true);
+  };
+}
+
+function detachCanvasRoiSelector() {
+  if (roiCleanup) {
+    roiCleanup();
+    roiCleanup = null;
+  }
+  clearTimeout(roiFadeTimer);
+  roiFadeTimer = 0;
+  if (roiMarqueeEl) {
+    roiMarqueeEl.hidden = true;
+    roiMarqueeEl.classList.remove("fading");
+  }
+}
+
 function triggerRecenter() {
   if (!applyCameraPreset("reset")) {
     sfx("snap");
@@ -2635,6 +3083,10 @@ pillRecenterBtn?.addEventListener("click", () => {
 pillHandsFreeBtn?.addEventListener("click", () => {
   sfx("press");
   void triggerHandsFree();
+});
+pillRoiModeBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setRoiMode(!roiMode);
 });
 
 function forwardKeyToParent(e) {
@@ -2668,6 +3120,18 @@ window.addEventListener("keydown", (e) => {
 
   if (e.key === "Escape") {
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    if (roiDragState) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelActiveRoiDrag();
+      return;
+    }
+    if (roiMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      setRoiMode(false);
+      return;
+    }
     if (drawerOpen) {
       e.preventDefault();
       e.stopPropagation();
@@ -2749,6 +3213,9 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     sfx("press");
     void triggerHandsFree();
+  } else if (!e.shiftKey && lower === "b") {
+    e.preventDefault();
+    setRoiMode(!roiMode);
   }
 }, true);
 
@@ -2988,6 +3455,8 @@ function disposeStage() {
   cancelled = true;
   cancelCameraPresetAnimation({ clearActive: false });
   detachCanvasAimPicker();
+  detachCanvasRoiSelector();
+  roiMode = false;
   homeCameraPose = null;
   pendingCameraPreset = null;
   currentCameraPreset = null;
@@ -3033,6 +3502,18 @@ app.loadHostedCatalog().finally(() => {
     bindViewerObservers();
     attachParcel3DLayer(v);
     attachCanvasAimPicker(v);
+    attachCanvasRoiSelector(v);
+    if (v.hooks) {
+      v.hooks.onDepthBoundsChanged = (bounds) => {
+        postToParent({ type: "cgs:depth-bounds-changed", startFrac: bounds[0], endFrac: bounds[1] });
+      };
+      v.hooks.onProjectionChanged = (info) => {
+        postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
+      };
+      v.hooks.onColorbarAutoRangeChanged = (info) => {
+        postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
+      };
+    }
     if (pendingCameraPreset) {
       const queued = pendingCameraPreset;
       pendingCameraPreset = null;
@@ -3081,6 +3562,30 @@ window.addEventListener("message", (ev) => {
     });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:set-depth-bounds") {
+    const s = Number.isFinite(Number(msg.startFrac)) ? Number(msg.startFrac)
+      : Number.isFinite(Number(msg.near)) ? Number(msg.near)
+      : Array.isArray(msg.bounds) ? Number(msg.bounds[0]) : 0;
+    const e = Number.isFinite(Number(msg.endFrac)) ? Number(msg.endFrac)
+      : Number.isFinite(Number(msg.far)) ? Number(msg.far)
+      : Array.isArray(msg.bounds) ? Number(msg.bounds[1]) : 1;
+    viewer?.setDepthBounds?.(s, e);
+  } else if (msg.type === "cgs:set-projection") {
+    if (typeof msg.mode === "string") viewer?.setProjectionMode?.(msg.mode);
+    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+  } else if (msg.type === "cgs:set-fov") {
+    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+  } else if (msg.type === "cgs:colorbar-autorange") {
+    viewer?.setColorbarAutoRange?.({
+      auto: msg.auto,
+      sigmaClip: msg.sigmaClip,
+      smooth: msg.smooth,
+      snap: msg.snap,
+    });
+  } else if (msg.type === "cgs:set-roi-mode") {
+    setRoiMode(Boolean(msg.active), { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:select-roi") {
+    handleProgrammaticRoiSelect(msg);
   } else if (msg.type === "cgs:aim-ray-pick") {
     handleProgrammaticAimPick(msg);
   } else if (msg.type === "cgs-highlight-velocity") {

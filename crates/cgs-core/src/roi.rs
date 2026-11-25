@@ -1,0 +1,958 @@
+//! Interactive 3D Region-of-Interest (ROI) Probe & `n×n` 16-Ion Sightline Bundle Engine.
+//!
+//! Computes:
+//! - Log-binned 2D/3D gas distributions (`log n_H`, `log T`, `log Z/Z_sun`) with exact
+//!   `sample_count`, `median`, `p16`, `p84`, IQR, and iterative `3σ` sigma-clipped statistics.
+//! - Multi-sightline `n×n` absorption bundle ensembles across all 16 UV/EUV/X-ray ions
+//!   (`HI` through `FeXVII`), yielding per-velocity-bin `median_flux`, `p16_flux`, `p84_flux`,
+//!   `median_tau`, `covering_fraction`, and `median_log_n`.
+//! - Optional snapshot-level `rayon`-parallel ROI cell extraction and `n×n` SALSA Voronoi
+//!   ray-bundle synthesis helpers for `cgs-server`.
+
+use crate::ionization::IonId;
+use crate::raycast::{RaySpec, SpatialIndex};
+use crate::snapshot::GasSnapshot;
+use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// Axis-aligned sky ROI rectangle (`[x0_kpc, x1_kpc] × [y0_kpc, y1_kpc]`) combined with
+/// a normalized line-of-sight depth slab `[depth_start_frac, depth_end_frac]` in `[0, 1]`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RoiBox {
+    pub x0_kpc: f64,
+    pub y0_kpc: f64,
+    pub x1_kpc: f64,
+    pub y1_kpc: f64,
+    pub depth_start_frac: f64,
+    pub depth_end_frac: f64,
+}
+
+impl RoiBox {
+    /// Return a canonicalized ROI box with `x0 <= x1`, `y0 <= y1`, and depth fractions
+    /// clamped into `[0.0, 1.0]` with `depth_start_frac <= depth_end_frac`.
+    pub fn normalized(&self) -> Self {
+        let (x0, x1) = if self.x0_kpc <= self.x1_kpc {
+            (self.x0_kpc, self.x1_kpc)
+        } else {
+            (self.x1_kpc, self.x0_kpc)
+        };
+        let (y0, y1) = if self.y0_kpc <= self.y1_kpc {
+            (self.y0_kpc, self.y1_kpc)
+        } else {
+            (self.y1_kpc, self.y0_kpc)
+        };
+        let ds = self.depth_start_frac.clamp(0.0, 1.0);
+        let de = self.depth_end_frac.clamp(0.0, 1.0);
+        let (depth_start_frac, depth_end_frac) = if ds <= de { (ds, de) } else { (de, ds) };
+        Self {
+            x0_kpc: x0,
+            y0_kpc: y0,
+            x1_kpc: x1,
+            y1_kpc: y1,
+            depth_start_frac,
+            depth_end_frac,
+        }
+    }
+
+    #[inline]
+    pub fn width_kpc(&self) -> f64 {
+        (self.x1_kpc - self.x0_kpc).abs()
+    }
+
+    #[inline]
+    pub fn height_kpc(&self) -> f64 {
+        (self.y1_kpc - self.y0_kpc).abs()
+    }
+
+    /// Generate `n_grid × n_grid` cell-centered sky coordinates `(x_kpc, y_kpc)` spanning the ROI.
+    pub fn grid_points(&self, n_grid: usize) -> Vec<[f64; 2]> {
+        let n = n_grid.clamp(1, 32);
+        let b = self.normalized();
+        let dx = (b.x1_kpc - b.x0_kpc) / (n as f64);
+        let dy = (b.y1_kpc - b.y0_kpc) / (n as f64);
+        let mut pts = Vec::with_capacity(n * n);
+        for iy in 0..n {
+            let y = b.y0_kpc + ((iy as f64) + 0.5) * dy;
+            for ix in 0..n {
+                let x = b.x0_kpc + ((ix as f64) + 0.5) * dx;
+                pts.push([x, y]);
+            }
+        }
+        pts
+    }
+}
+
+/// Summary statistics and uniform histogram bins for a single log10-transformed gas field.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HistogramDist {
+    pub field: String,
+    pub unit: String,
+    pub bin_edges: Vec<f64>,
+    pub bin_centers: Vec<f64>,
+    pub counts: Vec<u64>,
+    pub sample_count: usize,
+    pub min: f64,
+    pub max: f64,
+    pub median: f64,
+    pub p16: f64,
+    pub p84: f64,
+    pub iqr: f64,
+    pub sigma_clipped_mean: f64,
+    pub sigma_clipped_std: f64,
+}
+
+/// Combined 3D gas cell log-histogram distributions for `log n_H`, `log T`, and `log Z/Z_sun`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoiHistogramResult {
+    pub sample_count: usize,
+    pub n_bins: usize,
+    pub log_nh: HistogramDist,
+    pub log_t: HistogramDist,
+    pub log_z: HistogramDist,
+    /// Primary summary quantities mirrored from `log_nh` for direct access.
+    pub median: f64,
+    pub p16: f64,
+    pub p84: f64,
+    pub sigma_clipped_mean: f64,
+}
+
+/// Ensemble statistics across an `n×n` bundle of absorption spectra for any of the 16 ions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BundleSummary {
+    pub ion_name: String,
+    pub ion_label: String,
+    pub wavelength_a: f64,
+    pub v_kms: Vec<f64>,
+    pub median_flux: Vec<f64>,
+    pub p16_flux: Vec<f64>,
+    pub p84_flux: Vec<f64>,
+    pub median_tau: Vec<f64>,
+    pub p16_tau: Vec<f64>,
+    pub p84_tau: Vec<f64>,
+    pub n_rays: usize,
+    pub covering_fraction: f64,
+    pub log_n_thresh: f64,
+    pub median_log_n: f64,
+    pub p16_log_n: f64,
+    pub p84_log_n: f64,
+    pub mean_log_n: f64,
+}
+
+/// Full result of casting an `n×n` parallel sightline bundle through a `GasSnapshot`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RayBundleResult {
+    pub summary: BundleSummary,
+    pub grid_n: usize,
+    pub ray_coords_kpc: Vec<[f64; 2]>,
+    pub ray_fluxes: Vec<Vec<f64>>,
+    pub ray_taus: Vec<Vec<f64>>,
+    pub ray_log_ns: Vec<f64>,
+    pub elapsed_ms: f64,
+}
+
+/// Compute exact linear-interpolated quantile `q in [0, 1]` on a non-empty sorted slice.
+#[inline]
+pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let q_clamped = q.clamp(0.0, 1.0);
+    let pos = q_clamped * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    if lo == hi {
+        sorted[lo]
+    } else {
+        let frac = pos - (lo as f64);
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
+}
+
+/// Compute robust iterative `sigma`-clipped `(mean, std)` on a sorted finite slice.
+///
+/// Pass 0 anchors on the median and MAD-scaled dispersion (`1.4826 * MAD`) when the MAD
+/// is strictly positive so severe extreme outliers cannot inflate the initial standard
+/// deviation and mask themselves. Subsequent passes refine iteratively around the mean
+/// until convergence (up to `max_iters`).
+pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize) -> (f64, f64) {
+    let n = sorted.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if n == 1 {
+        return (sorted[0], 0.0);
+    }
+
+    let sigma_k = sigma_clip.max(0.5);
+    let mut active: Vec<f64> = sorted.to_vec();
+
+    // Pass 0: robust median + MAD rejection to guard against extreme leverage outliers
+    let med = sorted_quantile(&active, 0.5);
+    let mut abs_devs: Vec<f64> = active.iter().map(|&v| (v - med).abs()).collect();
+    abs_devs.sort_by(|a, b| a.total_cmp(b));
+    let mad = sorted_quantile(&abs_devs, 0.5);
+    let robust_sigma = 1.4826 * mad;
+    if robust_sigma > 0.0 {
+        let bound = sigma_k * robust_sigma;
+        let filtered: Vec<f64> = active
+            .iter()
+            .copied()
+            .filter(|&v| (v - med).abs() <= bound)
+            .collect();
+        if filtered.len() * 2 >= active.len() && !filtered.is_empty() {
+            active = filtered;
+        }
+    }
+
+    // Iterative mean + standard deviation clipping
+    for _ in 0..max_iters.max(1) {
+        let m = active.len();
+        if m <= 2 {
+            break;
+        }
+        let mean = active.iter().sum::<f64>() / (m as f64);
+        let var = active
+            .iter()
+            .map(|&v| {
+                let d = v - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / (m as f64);
+        let std = var.sqrt();
+        if std <= 0.0 {
+            return (mean, 0.0);
+        }
+        let bound = sigma_k * std;
+        let next: Vec<f64> = active
+            .iter()
+            .copied()
+            .filter(|&v| (v - mean).abs() <= bound)
+            .collect();
+        if next.is_empty() || next.len() == m {
+            return (mean, std);
+        }
+        active = next;
+    }
+
+    let m = active.len() as f64;
+    let mean = active.iter().sum::<f64>() / m;
+    let var = active
+        .iter()
+        .map(|&v| {
+            let d = v - mean;
+            d * d
+        })
+        .sum::<f64>()
+        / m;
+    (mean, var.sqrt())
+}
+
+/// Build a uniform-width histogram and summary statistics from already-transformed finite values
+/// (e.g. `log10` values or projected 2D pixel intensities).
+pub fn compute_histogram_from_values(
+    field: &str,
+    unit: &str,
+    values: &[f64],
+    n_bins: usize,
+) -> HistogramDist {
+    let bins = n_bins.max(1);
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        let bin_edges: Vec<f64> = (0..=bins).map(|i| i as f64 / bins as f64).collect();
+        let bin_centers: Vec<f64> = (0..bins)
+            .map(|i| 0.5 * (bin_edges[i] + bin_edges[i + 1]))
+            .collect();
+        return HistogramDist {
+            field: field.to_string(),
+            unit: unit.to_string(),
+            bin_edges,
+            bin_centers,
+            counts: vec![0; bins],
+            sample_count: 0,
+            min: 0.0,
+            max: 0.0,
+            median: 0.0,
+            p16: 0.0,
+            p84: 0.0,
+            iqr: 0.0,
+            sigma_clipped_mean: 0.0,
+            sigma_clipped_std: 0.0,
+        };
+    }
+
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let sample_count = sorted.len();
+    let min_val = sorted[0];
+    let max_val = sorted[sample_count - 1];
+
+    let (lo, hi) = if (max_val - min_val).abs() < 1e-12 {
+        (min_val - 0.5, max_val + 0.5)
+    } else {
+        (min_val, max_val)
+    };
+    let width = (hi - lo) / (bins as f64);
+
+    let mut bin_edges = Vec::with_capacity(bins + 1);
+    for i in 0..=bins {
+        bin_edges.push(lo + (i as f64) * width);
+    }
+    let mut bin_centers = Vec::with_capacity(bins);
+    for i in 0..bins {
+        bin_centers.push(lo + ((i as f64) + 0.5) * width);
+    }
+
+    let mut counts = vec![0u64; bins];
+    for &v in &sorted {
+        let raw_idx = ((v - lo) / width).floor();
+        let idx = if raw_idx <= 0.0 {
+            0
+        } else {
+            (raw_idx as usize).min(bins - 1)
+        };
+        counts[idx] += 1;
+    }
+
+    let median = sorted_quantile(&sorted, 0.5);
+    let p16 = sorted_quantile(&sorted, 0.16);
+    let p84 = sorted_quantile(&sorted, 0.84);
+    let iqr = p84 - p16;
+    let (sigma_clipped_mean, sigma_clipped_std) = sigma_clipped_mean_std(&sorted, 3.0, 5);
+
+    HistogramDist {
+        field: field.to_string(),
+        unit: unit.to_string(),
+        bin_edges,
+        bin_centers,
+        counts,
+        sample_count,
+        min: min_val,
+        max: max_val,
+        median,
+        p16,
+        p84,
+        iqr,
+        sigma_clipped_mean,
+        sigma_clipped_std,
+    }
+}
+
+/// Compute log10-binned distributions for 3D intersected gas cells (`n_H [cm^-3]`, `T [K]`,
+/// `Z [Z_sun]`) along with exact `sample_count`, `median`, `p16`, `p84`, and `3σ` sigma-clipped
+/// mean/std.
+///
+/// Non-finite and non-positive `n_H` / `T` entries are ignored; primordial zero-metallicity cells
+/// (`Z == 0.0`) are floored at `1e-6 Z_sun` (`log10 Z = -6.0`) while negative/non-finite entries
+/// are ignored.
+pub fn compute_roi_3d_histogram(
+    cells_nh: &[f64],
+    cells_t: &[f64],
+    cells_z: &[f64],
+    n_bins: usize,
+) -> RoiHistogramResult {
+    let bins = n_bins.max(1);
+
+    let log_nh_vals: Vec<f64> = cells_nh
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(f64::log10)
+        .collect();
+
+    let log_t_vals: Vec<f64> = cells_t
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v > 0.0)
+        .map(f64::log10)
+        .collect();
+
+    let log_z_vals: Vec<f64> = cells_z
+        .iter()
+        .copied()
+        .filter(|&v| v.is_finite() && v >= 0.0)
+        .map(|v| v.max(1e-6).log10())
+        .collect();
+
+    let log_nh = compute_histogram_from_values("log_nh", "log10(cm^-3)", &log_nh_vals, bins);
+    let log_t = compute_histogram_from_values("log_t", "log10(K)", &log_t_vals, bins);
+    let log_z = compute_histogram_from_values("log_z", "log10(Z/Zsun)", &log_z_vals, bins);
+
+    let sample_count = log_nh
+        .sample_count
+        .max(log_t.sample_count)
+        .max(log_z.sample_count);
+
+    RoiHistogramResult {
+        sample_count,
+        n_bins: bins,
+        median: log_nh.median,
+        p16: log_nh.p16,
+        p84: log_nh.p84,
+        sigma_clipped_mean: log_nh.sigma_clipped_mean,
+        log_nh,
+        log_t,
+        log_z,
+    }
+}
+
+/// Compute per-velocity-bin ensemble statistics (`median_flux`, `p16_flux`, `p84_flux`,
+/// `median_tau`, `p16_tau`, `p84_tau`) plus `n_rays`, `covering_fraction`, and `median_log_n`
+/// across any `n×n` bundle of spectra for any of the 16 UV/EUV/X-ray ions.
+pub fn compute_bundle_summary(
+    ion_name: &str,
+    v_kms: &[f64],
+    fluxes: &[Vec<f64>],
+    log_ns: &[f64],
+    log_n_thresh: f64,
+) -> BundleSummary {
+    let (resolved_name, ion_label, wavelength_a) = match IonId::from_name(ion_name) {
+        Some(id) => {
+            let spec = id.spec();
+            (
+                spec.name.to_string(),
+                spec.label.to_string(),
+                spec.lambda_a,
+            )
+        }
+        None => (ion_name.trim().to_string(), ion_name.trim().to_string(), 0.0),
+    };
+
+    let n_vel = v_kms.len();
+    let n_rays = if !fluxes.is_empty() {
+        fluxes.len()
+    } else {
+        log_ns.len()
+    };
+
+    let mut median_flux = Vec::with_capacity(n_vel);
+    let mut p16_flux = Vec::with_capacity(n_vel);
+    let mut p84_flux = Vec::with_capacity(n_vel);
+    let mut median_tau = Vec::with_capacity(n_vel);
+    let mut p16_tau = Vec::with_capacity(n_vel);
+    let mut p84_tau = Vec::with_capacity(n_vel);
+
+    let mut col_flux = Vec::with_capacity(fluxes.len());
+    let mut col_tau = Vec::with_capacity(fluxes.len());
+
+    for vi in 0..n_vel {
+        col_flux.clear();
+        col_tau.clear();
+        for ray in fluxes {
+            if let Some(&f_raw) = ray.get(vi) {
+                if f_raw.is_finite() {
+                    let f = f_raw.clamp(0.0, 1.5);
+                    let tau = -f.clamp(1e-6, 1.0).ln();
+                    col_flux.push(f);
+                    col_tau.push(tau);
+                }
+            }
+        }
+        if col_flux.is_empty() {
+            median_flux.push(1.0);
+            p16_flux.push(1.0);
+            p84_flux.push(1.0);
+            median_tau.push(0.0);
+            p16_tau.push(0.0);
+            p84_tau.push(0.0);
+        } else {
+            col_flux.sort_by(|a, b| a.total_cmp(b));
+            col_tau.sort_by(|a, b| a.total_cmp(b));
+            median_flux.push(sorted_quantile(&col_flux, 0.5));
+            p16_flux.push(sorted_quantile(&col_flux, 0.16));
+            p84_flux.push(sorted_quantile(&col_flux, 0.84));
+            median_tau.push(sorted_quantile(&col_tau, 0.5));
+            p16_tau.push(sorted_quantile(&col_tau, 0.16));
+            p84_tau.push(sorted_quantile(&col_tau, 0.84));
+        }
+    }
+
+    let mut valid_log_ns: Vec<f64> = log_ns.iter().copied().filter(|v| v.is_finite()).collect();
+    valid_log_ns.sort_by(|a, b| a.total_cmp(b));
+
+    let (covering_fraction, median_log_n, p16_log_n, p84_log_n, mean_log_n) =
+        if valid_log_ns.is_empty() {
+            (0.0, 0.0, 0.0, 0.0, 0.0)
+        } else {
+            let covered = valid_log_ns
+                .iter()
+                .filter(|&&v| v >= log_n_thresh)
+                .count();
+            let fc = (covered as f64) / (valid_log_ns.len() as f64);
+            let mean = valid_log_ns.iter().sum::<f64>() / (valid_log_ns.len() as f64);
+            (
+                fc,
+                sorted_quantile(&valid_log_ns, 0.5),
+                sorted_quantile(&valid_log_ns, 0.16),
+                sorted_quantile(&valid_log_ns, 0.84),
+                mean,
+            )
+        };
+
+    BundleSummary {
+        ion_name: resolved_name,
+        ion_label,
+        wavelength_a,
+        v_kms: v_kms.to_vec(),
+        median_flux,
+        p16_flux,
+        p84_flux,
+        median_tau,
+        p16_tau,
+        p84_tau,
+        n_rays,
+        covering_fraction,
+        log_n_thresh,
+        median_log_n,
+        p16_log_n,
+        p84_log_n,
+        mean_log_n,
+    }
+}
+
+/// Extract all 3D gas cells inside `roi` from a [`GasSnapshot`] (relative to `meta.center_kpc`)
+/// and compute log-binned distributions for `log n_H`, `log T`, and `log Z/Z_sun`.
+pub fn extract_roi_3d_histogram_from_snapshot(
+    snapshot: &GasSnapshot,
+    roi: &RoiBox,
+    n_bins: usize,
+) -> RoiHistogramResult {
+    let b = roi.normalized();
+    let half = 0.5 * snapshot.meta.box_size_kpc.max(1e-3);
+    let cx = snapshot.meta.center_kpc[0];
+    let cy = snapshot.meta.center_kpc[1];
+    let cz = snapshot.meta.center_kpc[2];
+
+    let z_lo = cz - half + b.depth_start_frac * (2.0 * half);
+    let z_hi = cz - half + b.depth_end_frac * (2.0 * half);
+    let x_lo = cx + b.x0_kpc;
+    let x_hi = cx + b.x1_kpc;
+    let y_lo = cy + b.y0_kpc;
+    let y_hi = cy + b.y1_kpc;
+
+    let n = snapshot.len();
+    let selected: Vec<(f64, f64, f64)> = (0..n)
+        .into_par_iter()
+        .filter_map(|i| {
+            let x = snapshot.x_kpc[i] as f64;
+            let y = snapshot.y_kpc[i] as f64;
+            let z = snapshot.z_kpc[i] as f64;
+            if x >= x_lo && x <= x_hi && y >= y_lo && y <= y_hi && z >= z_lo && z <= z_hi {
+                Some((
+                    snapshot.nh_cm3[i] as f64,
+                    snapshot.temp_k[i] as f64,
+                    snapshot.metallicity_zsun[i] as f64,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut cells_nh = Vec::with_capacity(selected.len());
+    let mut cells_t = Vec::with_capacity(selected.len());
+    let mut cells_z = Vec::with_capacity(selected.len());
+    for (nh, t, z) in selected {
+        cells_nh.push(nh);
+        cells_t.push(t);
+        cells_z.push(z);
+    }
+
+    compute_roi_3d_histogram(&cells_nh, &cells_t, &cells_z, n_bins)
+}
+
+/// Cast a `rayon`-parallel `grid_n × grid_n` sightline bundle through `roi` along the `+z`
+/// source-to-observer axis and synthesize absorption profiles for any of the 16 ions.
+pub fn cast_ion_bundle_from_snapshot(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    roi: &RoiBox,
+    grid_n: usize,
+    ion: IonId,
+    log_n_thresh: f64,
+    cfg: &SynthesisConfig,
+) -> RayBundleResult {
+    let t0 = Instant::now();
+    let clamped_n = grid_n.clamp(1, 12);
+    let b = roi.normalized();
+    let ray_coords_kpc = b.grid_points(clamped_n);
+
+    let box_size = snapshot.meta.box_size_kpc.max(1e-3);
+    let half = 0.5 * box_size;
+    let cx = snapshot.meta.center_kpc[0];
+    let cy = snapshot.meta.center_kpc[1];
+    let cz = snapshot.meta.center_kpc[2];
+
+    let z_start = cz - half + b.depth_start_frac * box_size;
+    let z_len = ((b.depth_end_frac - b.depth_start_frac) * box_size).max(1e-3);
+
+    struct BundleRayData {
+        v_kms: Vec<f64>,
+        flux: Vec<f64>,
+        tau: Vec<f64>,
+        log_n: f64,
+    }
+
+    let per_ray: Vec<BundleRayData> = ray_coords_kpc
+        .par_iter()
+        .enumerate()
+        .map(|(ray_idx, &[x_rel, y_rel])| {
+            let ray_spec = RaySpec {
+                origin_kpc: [cx + x_rel, cy + y_rel, z_start],
+                direction: [0.0, 0.0, 1.0],
+                length_kpc: z_len,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(snapshot.meta.redshift),
+            };
+            let cast = index.cast_ray(snapshot, &ray_spec);
+            let mut ray_cfg = cfg.clone();
+            ray_cfg.noise_seed = cfg
+                .noise_seed
+                .wrapping_add((ray_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            ray_cfg.run_voigt_fit = false;
+            let spec = synthesize_ion_spectrum(ion, &cast.samples, &ray_cfg);
+            BundleRayData {
+                v_kms: spec.velocity_kms,
+                flux: spec.flux_true,
+                tau: spec.tau,
+                log_n: spec.log10_n_cm2,
+            }
+        })
+        .collect();
+
+    let v_kms = per_ray
+        .first()
+        .map(|r| r.v_kms.clone())
+        .unwrap_or_default();
+    let mut ray_fluxes = Vec::with_capacity(per_ray.len());
+    let mut ray_taus = Vec::with_capacity(per_ray.len());
+    let mut ray_log_ns = Vec::with_capacity(per_ray.len());
+    for r in per_ray {
+        ray_fluxes.push(r.flux);
+        ray_taus.push(r.tau);
+        ray_log_ns.push(r.log_n);
+    }
+
+    let summary = compute_bundle_summary(
+        ion.spec().name,
+        &v_kms,
+        &ray_fluxes,
+        &ray_log_ns,
+        log_n_thresh,
+    );
+
+    RayBundleResult {
+        summary,
+        grid_n: clamped_n,
+        ray_coords_kpc,
+        ray_fluxes,
+        ray_taus,
+        ray_log_ns,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ionization::ALL_IONS;
+    use crate::snapshot::{SimFormat, SnapshotMeta};
+
+    #[test]
+    fn test_roi_histogram_conservation_and_bins() {
+        let cells_nh: Vec<f64> = (0..200)
+            .map(|i| 10f64.powf(-5.0 + 4.0 * (i as f64) / 199.0))
+            .collect();
+        let cells_t: Vec<f64> = (0..200)
+            .map(|i| 10f64.powf(4.0 + 3.0 * (i as f64) / 199.0))
+            .collect();
+        let cells_z: Vec<f64> = (0..200)
+            .map(|i| 10f64.powf(-2.5 + 2.5 * (i as f64) / 199.0))
+            .collect();
+
+        let res = compute_roi_3d_histogram(&cells_nh, &cells_t, &cells_z, 32);
+
+        assert_eq!(res.sample_count, 200);
+        assert_eq!(res.n_bins, 32);
+
+        for dist in [&res.log_nh, &res.log_t, &res.log_z] {
+            assert_eq!(dist.sample_count, 200);
+            assert_eq!(dist.bin_edges.len(), 33);
+            assert_eq!(dist.bin_centers.len(), 32);
+            assert_eq!(dist.counts.len(), 32);
+            let total: u64 = dist.counts.iter().sum();
+            assert_eq!(total as usize, dist.sample_count);
+            for w in dist.bin_edges.windows(2) {
+                assert!(w[1] > w[0], "bin edges must be strictly increasing");
+            }
+        }
+    }
+
+    #[test]
+    fn test_roi_histogram_exact_median_and_iqr() {
+        // 101 linearly spaced log10 values: log10(nH) in [-5.0, 0.0] with step 0.05
+        let cells_nh: Vec<f64> = (0..=100)
+            .map(|i| 10f64.powf(-5.0 + 0.05 * (i as f64)))
+            .collect();
+        let cells_t: Vec<f64> = (0..=100)
+            .map(|i| 10f64.powf(4.0 + 0.02 * (i as f64)))
+            .collect();
+        let cells_z: Vec<f64> = (0..=100)
+            .map(|i| 10f64.powf(-2.0 + 0.02 * (i as f64)))
+            .collect();
+
+        let res = compute_roi_3d_histogram(&cells_nh, &cells_t, &cells_z, 20);
+
+        // Exact quantiles on 0..=100: p50 = idx 50 (-2.5), p16 = idx 16 (-4.2), p84 = idx 84 (-0.8)
+        assert!((res.log_nh.median - (-2.5)).abs() < 1e-9);
+        assert!((res.log_nh.p16 - (-4.2)).abs() < 1e-9);
+        assert!((res.log_nh.p84 - (-0.8)).abs() < 1e-9);
+        assert!((res.log_nh.iqr - 3.4).abs() < 1e-9);
+        assert!((res.median - res.log_nh.median).abs() < 1e-12);
+        assert!((res.p16 - res.log_nh.p16).abs() < 1e-12);
+        assert!((res.p84 - res.log_nh.p84).abs() < 1e-12);
+
+        // T: [4.0, 6.0] -> median = 5.0, p16 = 4.32, p84 = 5.68
+        assert!((res.log_t.median - 5.0).abs() < 1e-9);
+        assert!((res.log_t.p16 - 4.32).abs() < 1e-9);
+        assert!((res.log_t.p84 - 5.68).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_roi_histogram_sigma_clipping_outlier_robustness() {
+        // 100 core cells tightly centered at log10(nH) = -3.0 (spread +-0.10 dex)
+        // plus 4 extreme outliers 8 orders of magnitude higher (+5.0 dex)
+        let mut cells_nh: Vec<f64> = (0..100)
+            .map(|i| {
+                let offset = -0.10 + 0.20 * (i as f64) / 99.0;
+                10f64.powf(-3.0 + offset)
+            })
+            .collect();
+        cells_nh.extend([1e5, 1e6, 1e7, 1e8]);
+
+        let cells_t = vec![1e5; cells_nh.len()];
+        let cells_z = vec![0.3; cells_nh.len()];
+
+        let res = compute_roi_3d_histogram(&cells_nh, &cells_t, &cells_z, 24);
+
+        let raw_mean: f64 = cells_nh.iter().map(|v| v.log10()).sum::<f64>() / (cells_nh.len() as f64);
+        assert!(
+            (raw_mean - (-3.0)).abs() > 0.30,
+            "unclipped mean should be noticeably pulled by outliers: raw_mean={raw_mean}"
+        );
+        assert!(
+            (res.sigma_clipped_mean - (-3.0)).abs() < 0.02,
+            "3-sigma clipped mean should recover core mean -3.0, got {}",
+            res.sigma_clipped_mean
+        );
+        assert_eq!(res.log_nh.counts.iter().sum::<u64>() as usize, cells_nh.len());
+    }
+
+    #[test]
+    fn test_roi_histogram_empty_and_degenerate_inputs() {
+        let empty = compute_roi_3d_histogram(&[], &[], &[], 16);
+        assert_eq!(empty.sample_count, 0);
+        assert_eq!(empty.log_nh.counts.len(), 16);
+        assert_eq!(empty.log_nh.counts.iter().sum::<u64>(), 0);
+
+        // Constant values + NaN + non-positive filtering + primordial zero Z
+        let nh = vec![1e-3, 1e-3, f64::NAN, -1.0, 0.0, 1e-3];
+        let t = vec![1e5, 1e5, 1e5, 1e5];
+        let z = vec![0.0, 0.0, f64::INFINITY, -0.5];
+        let res = compute_roi_3d_histogram(&nh, &t, &z, 10);
+
+        assert_eq!(res.log_nh.sample_count, 3);
+        assert_eq!(res.log_nh.counts.iter().sum::<u64>(), 3);
+        assert!((res.log_nh.median - (-3.0)).abs() < 1e-12);
+        assert!((res.log_nh.sigma_clipped_mean - (-3.0)).abs() < 1e-12);
+        assert_eq!(res.log_z.sample_count, 2);
+        assert!((res.log_z.median - (-6.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_bundle_summary_covering_fraction_and_median_flux() {
+        let v_kms = vec![-100.0, 0.0, 100.0];
+        // 9 rays (3x3 bundle) with deterministic fluxes at v=0 ranging 0.1..=0.9
+        let fluxes: Vec<Vec<f64>> = (1..=9)
+            .map(|k| {
+                let f0 = (k as f64) * 0.1;
+                vec![0.95, f0, 0.98]
+            })
+            .collect();
+        // 6 of 9 rays exceed log_n_thresh = 13.5 => covering_fraction = 6/9 = 2/3
+        let log_ns = vec![12.8, 13.1, 13.4, 13.5, 13.8, 14.0, 14.2, 14.5, 14.9];
+
+        let summary = compute_bundle_summary("OVI", &v_kms, &fluxes, &log_ns, 13.5);
+
+        assert_eq!(summary.ion_name, "OVI");
+        assert_eq!(summary.ion_label, "OVI 1032");
+        assert!((summary.wavelength_a - 1031.9261).abs() < 0.01);
+        assert_eq!(summary.n_rays, 9);
+        assert!((summary.covering_fraction - (6.0 / 9.0)).abs() < 1e-12);
+        assert!((summary.median_log_n - 13.8).abs() < 1e-12);
+
+        // At v = 0 (index 1), sorted fluxes are [0.1, 0.2, ..., 0.9] -> median = 0.5
+        assert!((summary.median_flux[1] - 0.5).abs() < 1e-12);
+        assert!((summary.median_tau[1] - (-(0.5_f64).ln())).abs() < 1e-12);
+        assert!(summary.p16_flux[1] < summary.median_flux[1]);
+        assert!(summary.p84_flux[1] > summary.median_flux[1]);
+    }
+
+    #[test]
+    fn test_bundle_summary_all_16_ions_supported() {
+        let v_kms = vec![-200.0, -50.0, 0.0, 50.0, 200.0];
+        let fluxes = vec![
+            vec![1.0, 0.85, 0.40, 0.90, 1.0],
+            vec![1.0, 0.70, 0.20, 0.80, 1.0],
+            vec![1.0, 0.95, 0.60, 0.95, 1.0],
+            vec![1.0, 0.80, 0.30, 0.85, 1.0],
+        ];
+        let log_ns = vec![13.2, 14.1, 13.8, 14.5];
+
+        assert_eq!(ALL_IONS.len(), 16);
+        for ion in ALL_IONS {
+            let s = compute_bundle_summary(ion.spec().name, &v_kms, &fluxes, &log_ns, 13.5);
+            assert_eq!(s.ion_name, ion.spec().name);
+            assert_eq!(s.ion_label, ion.spec().label);
+            assert!(s.wavelength_a > 1.0);
+            assert_eq!(s.n_rays, 4);
+            assert!((s.covering_fraction - 0.75).abs() < 1e-12);
+            assert_eq!(s.median_flux.len(), 5);
+            assert_eq!(s.median_tau.len(), 5);
+            for (mf, mt) in s.median_flux.iter().zip(s.median_tau.iter()) {
+                assert!(*mf > 0.0 && *mf <= 1.0);
+                assert!(*mt >= 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_snapshot_roi_histogram_and_bundle_end_to_end() {
+        // Build a compact 3D grid snapshot (6x6x6 = 216 cells) covering [-60, +60]^3 kpc
+        // with a warm CIV-bearing cloud near the center moving toward the observer (v_z = -80 km/s).
+        let mut x_kpc = Vec::new();
+        let mut y_kpc = Vec::new();
+        let mut z_kpc = Vec::new();
+        let mut vx_kms = Vec::new();
+        let mut vy_kms = Vec::new();
+        let mut vz_kms = Vec::new();
+        let mut nh_cm3 = Vec::new();
+        let mut temp_k = Vec::new();
+        let mut metallicity_zsun = Vec::new();
+        let mut hsml_kpc = Vec::new();
+        let mut mass_msun = Vec::new();
+        let mut x_hi = Vec::new();
+
+        for ix in 0..6 {
+            for iy in 0..6 {
+                for iz in 0..6 {
+                    let x = -50.0 + 20.0 * (ix as f32);
+                    let y = -50.0 + 20.0 * (iy as f32);
+                    let z = -50.0 + 20.0 * (iz as f32);
+                    let in_core = x.abs() <= 30.0 && y.abs() <= 30.0 && z.abs() <= 30.0;
+                    x_kpc.push(x);
+                    y_kpc.push(y);
+                    z_kpc.push(z);
+                    vx_kms.push(0.0);
+                    vy_kms.push(0.0);
+                    vz_kms.push(if in_core { -80.0 } else { 20.0 });
+                    nh_cm3.push(if in_core { 1e-3 } else { 1e-5 });
+                    temp_k.push(if in_core { 1.1e5 } else { 2e6 });
+                    metallicity_zsun.push(if in_core { 0.5 } else { 0.05 });
+                    hsml_kpc.push(12.0);
+                    mass_msun.push(1e6);
+                    x_hi.push(1e-4);
+                }
+            }
+        }
+
+        let snapshot = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "roi-unit-test".into(),
+                format: SimFormat::Synthetic,
+                num_cells: x_kpc.len(),
+                redshift: 0.0,
+                box_size_kpc: 120.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms,
+            vy_kms,
+            vz_kms,
+            nh_cm3,
+            temp_k,
+            metallicity_zsun,
+            hsml_kpc,
+            mass_msun,
+            x_hi,
+            stars: None,
+        };
+        let index = SpatialIndex::build(&snapshot);
+
+        // Core ROI covering [-35, +35]^2 kpc and middle depth slab [0.2, 0.8] -> z in [-36, +36]
+        let roi = RoiBox {
+            x0_kpc: -35.0,
+            y0_kpc: -35.0,
+            x1_kpc: 35.0,
+            y1_kpc: 35.0,
+            depth_start_frac: 0.2,
+            depth_end_frac: 0.8,
+        };
+
+        let hist = extract_roi_3d_histogram_from_snapshot(&snapshot, &roi, 16);
+        assert_eq!(hist.sample_count, 64); // 4 x 4 x 4 cells inside [-30, +30]^3
+        assert!((hist.log_nh.median - (-3.0)).abs() < 1e-4);
+
+        let cfg = SynthesisConfig {
+            v_min_kms: -300.0,
+            v_max_kms: 300.0,
+            num_pixels: 121,
+            b_turb_kms: 8.0,
+            resolving_power: None,
+            snr: None,
+            noise_seed: 42,
+            run_voigt_fit: false,
+        };
+        let bundle = cast_ion_bundle_from_snapshot(
+            &snapshot,
+            &index,
+            &roi,
+            3,
+            IonId::CIV,
+            13.0,
+            &cfg,
+        );
+        assert_eq!(bundle.grid_n, 3);
+        assert_eq!(bundle.summary.n_rays, 9);
+        assert_eq!(bundle.summary.ion_name, "CIV");
+        assert!(bundle.summary.covering_fraction > 0.5);
+
+        // Verify source -> observer velocity sign parity: absorption trough must sit at v < 0
+        // (around -80 km/s, toward observer) rather than mirrored at +80 km/s!
+        let (min_idx, _) = bundle
+            .summary
+            .median_flux
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap();
+        let v_trough = bundle.summary.v_kms[min_idx];
+        assert!(
+            v_trough < -40.0 && v_trough > -120.0,
+            "expected CIV trough near -80 km/s (toward observer), got {v_trough} km/s"
+        );
+    }
+}

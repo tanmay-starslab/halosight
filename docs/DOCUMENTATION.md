@@ -101,7 +101,9 @@ The unified 3D volumetric stage, 16-ion Spectra pane, and Analysis diagnostics s
   5. `Clouds (2D)` (`clouds` — true 2D `value × |∇v|` gradient-magnitude transfer function)
 - **Shading & Controls:** Opacity/Gain (`0.2–4.0`), Floor Cut (`0.0–0.6`), Gamma (`0.4–2.5`), Blinn-Phong Headlight Shading (`uShade`, `0–1`), and 2D Gradient Scale (`uGradMax`).
 - **Colormaps (`colormaps.js`):** `Inferno`, `Viridis`, `Plasma`, `Magma`, `Cividis`, `TNG Dusk`, `Ice`, `Coolwarm`, and `Grayscale`.
-- **Z-Slice / Clipping Plane:** Toggle interactive Z-clipping (`uSliceEnabled`, `uSlicePos`) or switch to `2D Slice` render mode.
+- **Z-Slice / Depth-Slab Clipping & Orthographic Camera:** Toggle interactive Z-clipping (`uSliceEnabled`, `uSlicePos`), clip raymarch integration along the line of sight in real time with **Near / Far Depth Slab** sliders (`uDepthBounds`, `[0.00, 1.00]`, zero reload), switch seamlessly between **Perspective (`FOV 15°–90°`)** and zero-parallax **Orthographic** projection (`uOrtho`, `uCamDir`, scale-matched via `hVis`), and auto-range colorbars via **Auto**, iterative **`3σ Clip`**, and **Smooth EMA** (with instant field-change snapping to prevent yellow-flash artifacts).
+- **Interactive 3D ROI Probe (`B` / `Alt+Drag`, `#roi-bundle-panel`) & 16-Ion `n×n` Sightline Bundles:** Activate **ROI Probe** (`[data-v3d-roi-mode]`, hotkey `B`, or `Alt+Drag` anytime) to draw a gold dashed ROI marquee over the 3D stage and inspect live **2D Pixels** framebuffer statistics, **3D Cells** ($\log n_{\mathrm{H}}$, $\log T$, $\log Z/Z_\odot$ via `POST /api/roi/histogram`), and `rayon`-parallel **$3\times 3 / 5\times 5 / 8\times 8$ 16-Ion Sightline Bundles** (`POST /api/ray/bundle`) with Flux $F(v)$ / Optical Depth $\tau(v)$ toggle, covering fraction $f_c(> N_{\mathrm{th}})$, `← Toward Observer` / `Away →` directional velocity markers, and 1-click CSV export.
+- **Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live` & `scripts/cgs_live_client.py`):** Script or inspect a live Cosmic Gas Studio window from Python/Jupyter/MCP via `CosmicGasLiveClient` (`get_state`, `set_projection_bounds`, `set_camera`, `get_frame` float32 `(value, weight)` projection planes, monotonic `sequence` `Superseded` `-32001` rejection, optional `CGS_LIVE_TOKEN` auth).
 - **Hands-Free (Head & Hand Tracking) & Orbit:** Press `H` or click **Hands-Free** (dock or `View → Hands-Free (Head & Hand)`) for local on-device webcam head-parallax & hand-gesture orbit/zoom; press `O` for continuous auto-orbit and `R` to re-center.
 
 ---
@@ -152,9 +154,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 53-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 56-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 53-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 56-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -212,7 +214,11 @@ Optional flags:
     - `canvas_focus_shortcut_forward`: Clicks the 3D WebGL `<canvas>` inside the iframe, verifies `v` toggles Stack/Grid and `?` opens `[data-shortcuts-modal]` (`canvas_shortcut_forward.png`), then closes cleanly via `Escape`.
     - `velocity_caliper_latex_ratios`: In Stack mode with an active velocity caliper drag, verifies `[data-caliper-latex]` and `[data-caliper-ratios]` are visible with `0` overlaps & `0` middle dots, clicks `[data-caliper-latex]` and confirms `Copied` feedback (`velocity_caliper_ratios_dark.png`).
     - `milestone_50_full_regression_audit`: Verifies Light Alabaster Stack caliper ratios (`velocity_caliper_ratios_light.png`), verifies all 6 core Rust API endpoints (`/api/health`, `/api/stats`, `/api/telemetry`, `/api/cloudy/ion-locus?ion=OVI&z=0`, `/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0`, `/api/kinematics/cog?ion=HI&b=10,25,50`) return HTTP 200 JSON, confirms `0` middle dots across host + 3D iframe and `0` console/page/HTTP errors, and restores Dark Obsidian Grid cleanly.
-14. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **53 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+14. Exercises **Wave 16 THOR Live Display Trilogy (Steps 54–56)**:
+    - `thor_depth_ortho_autorange`: Opens `#v3d-controls-drawer`, switches to `[data-v3d-proj='ortho']`, adjusts `[data-v3d-depth-near]`, clicks `[data-v3d-range-sigmaclip]`, asserts `0` middle dots & `0` overlaps (`thor_depth_ortho_controls.png`), and restores perspective & full depth slab.
+    - `thor_roi_16ion_bundle`: Activates `[data-v3d-roi-mode]`, drags a 3D ROI marquee on the WebGL2 canvas, verifies `[data-roi-panel]` opens with non-blank canvases across `2D Pixels`, `3D Cells`, and `n×n Bundle (16 Ions)`, toggles `τ(v)`, asserts `← Toward Observer` / `Away →` labels, `0` middle dots & `0` overlaps (`thor_roi_bundle_panel.png`), and closes cleanly.
+    - `live_rpc_ws_bridge`: Drives `/ws/live` via `scripts/cgs_live_client.py` verifying `get_state` capabilities, `set_projection_bounds`, stale-sequence `Superseded` rejection, `set_camera`, `get_frame` (`value` + `weight` float32 decode), `POST /api/roi/histogram`, and `POST /api/ray/bundle`.
+15. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **56 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
@@ -229,6 +235,7 @@ Press **`?`** anywhere (outside text inputs — including while focused inside t
 | `1` / `2` / `3` | Split / 3D Focus / Spectra Focus |
 | `F` / `E` / `R` | 3D Camera Face-On / Edge-On / Re-center |
 | `Shift+Click` (3D) | Aim Live Quasar Sightline at Impact Parameter |
+| `B` / `Alt+Drag` (3D) | Toggle 3D ROI Probe & Drag Box for Histograms & `n×n` 16-Ion Bundle |
 | `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ & $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` | Toggle Hands-Free Auto-Orbit |
 | `H` | Toggle Hands-Free Webcam Head & Hand Tracking |
