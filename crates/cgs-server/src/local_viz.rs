@@ -306,7 +306,47 @@ fn clamp_n(n: Option<usize>) -> usize {
     n.unwrap_or(DEFAULT_LOCAL_VIZ_N).clamp(16, 256)
 }
 
-/// Ensure there is an active snapshot in `state.loaded` (or switch to requested `object_id` if provided).
+/// Deterministic cache version key for catalog-synthesized objects (high bit set so it never
+/// collides with `AppState::snapshot_version` sequential IDs 1, 2, 3, ...).
+fn object_cache_version(
+    object_id: &str,
+    scale: Option<&str>,
+    suite: Option<&str>,
+    box_size: Option<f64>,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let feed = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        *h ^= 0xff;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    feed(&mut h, object_id.trim().as_bytes());
+    feed(&mut h, scale.map(str::trim).unwrap_or("").as_bytes());
+    feed(&mut h, suite.map(str::trim).unwrap_or("").as_bytes());
+    let bk = box_size
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .unwrap_or(0.0);
+    feed(&mut h, format!("{bk:.6}").as_bytes());
+    h | (1u64 << 63)
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Resolve the requested catalog object (without clobbering any open local HDF5 snapshot or
+/// wiping `local_viz_cache`), or fall back to the active loaded local snapshot.
 async fn ensure_active_snapshot(
     state: &AppState,
     q: &LocalVizQuery,
@@ -316,6 +356,7 @@ async fn ensure_active_snapshot(
         let scale = q.scale.clone();
         let suite = q.suite.clone();
         let box_size = q.box_size;
+        let ver = object_cache_version(&oid_owned, scale.as_deref(), suite.as_deref(), box_size);
         let state_clone = state.clone();
         let res = tokio::task::spawn_blocking(move || {
             let entry = state_clone.get_or_build_object_snapshot(
@@ -324,7 +365,6 @@ async fn ensure_active_snapshot(
                 suite.as_deref(),
                 box_size,
             );
-            let ver = state_clone.set_loaded_snapshot_arc(Arc::clone(&entry));
             (entry, ver)
         })
         .await;
@@ -393,11 +433,24 @@ pub async fn manifest_v2_handler(
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
-    let query_suffix = if n != DEFAULT_LOCAL_VIZ_N {
-        format!("?n={n}&v={ver}")
-    } else {
-        format!("?v={ver}")
-    };
+    let mut qparts: Vec<String> = Vec::with_capacity(6);
+    if n != DEFAULT_LOCAL_VIZ_N {
+        qparts.push(format!("n={n}"));
+    }
+    qparts.push(format!("v={ver}"));
+    if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        qparts.push(format!("object_id={}", encode_query_component(oid)));
+        if let Some(sc) = q.scale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qparts.push(format!("scale={}", encode_query_component(sc)));
+        }
+        if let Some(su) = q.suite.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            qparts.push(format!("suite={}", encode_query_component(su)));
+        }
+        if let Some(bs) = q.box_size.filter(|b| b.is_finite() && *b > 0.0) {
+            qparts.push(format!("box_size={bs}"));
+        }
+    }
+    let query_suffix = format!("?{}", qparts.join("&"));
 
     let level_obj = |half: f64, r_mask: Option<f64>| {
         serde_json::json!({

@@ -818,7 +818,7 @@ vec3 starAt(vec3 p, int l) {`)
       `vec3 star0 = starOn ? uStarMix * lupton(sumS0) : vec3(0.0);
   vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
-      "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), dustT = (starOn && uDust > 0.0 && sumS0 != vec3(0.0)) ? clamp((sumS.r + sumS.g + sumS.b) / max(sumS0.r + sumS0.g + sumS0.b, 1e-5), 0.0, 1.0) : 1.0;")
+      "float sm = max(star.r, max(star.g, star.b)), sm0raw = max(star0.r, max(star0.g, star0.b)), sm0 = uStarFloor > 0.0 ? sm0raw * smoothstep(uStarFloor, 3.0 * uStarFloor, sm0raw) : sm0raw, occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.03, 0.14, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
       "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? {L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv];
@@ -1239,18 +1239,19 @@ vec3 starAt(vec3 p, int l) {`)
   let lastLod = "";
   function lodStatus() {
     const lv = levels(), mark = s => (s === "bound" ? "✓" : s === "loading" ? "…" : "–");
+    const activeLabel = mode === "emission" ? (cloudyLineMeta(emisLine)?.label || emisLine) : lab(species);
     /* Phase 3 (C12): one fact per line, no dot separators */
-    let t = species ? `gas ${lab(species)}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
+    let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
       `\nGPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
-    if (species && (!wanted || wanted === species)) {
+    if ((species || mode === "emission") && (!wanted || wanted === species)) {
       const rest = plan.filter(x => !TEX.has(x) && !failed.has(x));
       if (rest.length && (!msgEl.textContent || msgEl.dataset.prog)) {
         const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
         const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
-        say(`${lab(species)} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true); }
+        say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true); }
       else if (!rest.length) clearProg(); }
   }
   const cubeOf = key => { const [kind, kk, L] = key.split("|"); return kind === "stars" ? manifest?.stars?.cubes?.[L] : manifest?.gas?.fields?.[kk]?.cubes?.[L]; };

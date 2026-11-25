@@ -36,7 +36,7 @@ export function createUISound({win = globalThis.window, load = () => import("../
   function play(cue) {
     if (!on || disabled || (win.document && win.document.hidden)) return false;
     const t = now(); if (t - last < GAP_MS) return false; last = t;
-    const go = p => { if (!p || !on) return; p.setVolume(level()); p.play(cue); };
+    const go = p => { if (!p || !on) return; p.setVolume(level()); try { p.play(cue); } catch { /* ignore unknown cue */ } };
     if (player) go(player); else ensure().then(go);
     return true;
   }

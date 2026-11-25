@@ -464,6 +464,13 @@ pub struct TelemetryResponse {
 fn collect_telemetry(state: &AppState) -> TelemetryResponse {
     let mut sys = System::new();
     sys.refresh_memory();
+    let proc_mem_mb = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|pid| {
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+            sys.process(pid).map(|p| p.memory() / (1024 * 1024))
+        })
+        .unwrap_or_else(|| sys.used_memory() / (1024 * 1024));
     let cpu_cores = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1);
@@ -490,7 +497,7 @@ fn collect_telemetry(state: &AppState) -> TelemetryResponse {
         engine_mode,
         version: ENGINE_VERSION,
         cpu_cores,
-        ram_used_mb: sys.used_memory() / (1024 * 1024),
+        ram_used_mb: proc_mem_mb,
         ram_total_mb: sys.total_memory() / (1024 * 1024),
         active_snapshot,
         kdtree_build_ms,
@@ -1669,6 +1676,28 @@ struct HfCacheQuery {
     url: String,
 }
 
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+async fn atomic_write_file(dest: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = dest.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cache");
+    let tmp_name = format!(".{file_name}.{}.{seq}.cgs-tmp", std::process::id());
+    let tmp_path = dest.with_file_name(tmp_name);
+    if tokio::fs::write(&tmp_path, bytes).await.is_ok() {
+        if tokio::fs::rename(&tmp_path, dest).await.is_err() {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+    }
+}
+
 /// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
 fn safe_join_relative(base: &std::path::Path, rel: &str) -> Option<PathBuf> {
     let trimmed = rel.trim_start_matches('/');
@@ -1779,13 +1808,7 @@ async fn hf_cache_query_handler(
         }
     };
 
-    if let Some(parent) = cache_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let tmp_path = cache_path.with_extension("cgs-tmp");
-    if tokio::fs::write(&tmp_path, &bytes).await.is_ok() {
-        let _ = tokio::fs::rename(&tmp_path, &cache_path).await;
-    }
+    atomic_write_file(&cache_path, &bytes).await;
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -1895,10 +1918,7 @@ async fn portals_asset_handler(
             if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
-                        if let Some(parent) = cache_path.parent() {
-                            let _ = tokio::fs::create_dir_all(parent).await;
-                        }
-                        let _ = tokio::fs::write(&cache_path, &bytes).await;
+                        atomic_write_file(&cache_path, &bytes).await;
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                         headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
@@ -2630,6 +2650,7 @@ mod tests {
         // 4. GET /api/local-viz/luts/luts.json -> 200 JSON (if portals/cgm/data/luts exists)
         if portals_root.join("cgm/data/luts/luts.json").exists() {
             let resp = app
+                .clone()
                 .oneshot(
                     Request::builder()
                         .uri("/api/local-viz/luts/luts.json")
@@ -2640,5 +2661,75 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
         }
+
+        // 5. Rapid multi-scale switching via object_id preserves query params in cube URLs
+        //    and does NOT clobber the active local HDF5 / demo snapshot.
+        let resp_ism = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=ism-RTML_50pc&scale=ISM&suite=RTML&box_size=0.05")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ism.status(), StatusCode::OK);
+        let ism_manifest: serde_json::Value =
+            serde_json::from_slice(&resp_ism.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let ism_cube_path = ism_manifest["gas"]["fields"]["nH"]["cubes"]["L0"]["gz"]["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            ism_cube_path.contains("object_id=ism-RTML_50pc") && ism_cube_path.contains("scale=ISM"),
+            "cube URL must stay self-contained for rapid scale switching: {ism_cube_path}"
+        );
+
+        // Fetch ISM cube directly via the returned manifest path while switching to ICM
+        let resp_icm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=icm-cluster-0&scale=ICM&suite=TNG-Cluster&box_size=3200")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+
+        let resp_ism_cube = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/local-viz/{ism_cube_path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ism_cube.status(), StatusCode::OK);
+
+        // Active local snapshot (demo-cgm) must still be intact after catalog object_id queries
+        let resp_local = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let local_manifest: serde_json::Value =
+            serde_json::from_slice(&resp_local.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(
+            local_manifest["galaxy"]["subhalo_id"],
+            manifest["galaxy"]["subhalo_id"],
+            "catalog object_id requests must not clobber the active local snapshot"
+        );
     }
 }

@@ -434,10 +434,11 @@ export function createHaloOverlay({
   }
 
   async function syncSimulation(simId) {
-    const id = simId || (typeof app.galaxy === "function" ? app.galaxy() : null) || app.config?.galaxy?.subhalo_id || "simba100_cosmic_web";
-    const normSim = String(id) === "tng50_1_igm_z0" ? "tng50_cosmic_web"
-      : String(id) === "illustris_1_igm_z0" ? "illustris1_cosmic_web"
-      : String(id);
+    const rawId = simId || (typeof app.galaxy === "function" ? app.galaxy() : null) || app.config?.galaxy?.subhalo_id || "simba100_cosmic_web";
+    const id = String(rawId).replace(/^igm-/i, "");
+    const normSim = id === "tng50_1_igm_z0" ? "tng50_cosmic_web"
+      : id === "illustris_1_igm_z0" ? "illustris1_cosmic_web"
+      : id;
     activeSimId = normSim;
     const cat = await loadCosmicWebHalos();
     halos = Array.isArray(cat[normSim]) ? cat[normSim] : [];

@@ -1211,8 +1211,8 @@ fn deposit_stars_gri_level(
                     snapshot.mass_msun[cid],
                     snapshot.nh_cm3[cid],
                     snapshot.hsml_kpc[cid],
-                ) * 0.5;
-                let rad_vox = ((h_kpc * inv_dx) as f32).clamp(STAR_H_MIN_VOX, K_MAX_VOX);
+                );
+                let rad_vox = ((h_kpc * inv_dx) as f32).clamp(2.2, K_MAX_VOX);
                 if gx + rad_vox < 0.0
                     || gx - rad_vox >= n as f32
                     || gy + rad_vox < 0.0
@@ -1231,14 +1231,16 @@ fn deposit_stars_gri_level(
                 let dz_c = z_pos - center_kpc[2];
                 let r_kpc = (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c).sqrt();
 
-                // Star-forming blue disk (only dense cool ISM) + warm golden exponential bulge
-                let sf_w = if nh > 0.05 && temp < 3.0e4 {
-                    (nh / 0.1).powf(0.8).min(25.0)
-                } else {
-                    0.0
-                };
+                // Smooth C1 ramp for star-forming disk + warm golden exponential bulge
+                // with soft radial envelope so sparse outer filaments fade cleanly without stippled dots
+                let sf_n = ((nh.log10() - (-1.6_f64)) / 1.1_f64).clamp(0.0, 1.0);
+                let sf_n_smooth = sf_n * sf_n * (3.0 - 2.0 * sf_n);
+                let sf_t = ((4.5_f64 - temp.log10()) / 0.5_f64).clamp(0.0, 1.0);
+                let sf_t_smooth = sf_t * sf_t * (3.0 - 2.0 * sf_t);
+                let disk_env = (-(r_kpc / (2.0 * r_scale)).powi(2)).exp();
+                let sf_w = sf_n_smooth * sf_t_smooth * disk_env * (nh / 0.1).powf(0.75).min(20.0);
                 let bulge_w = (-r_kpc / r_scale).exp().powi(2) * (1.0 / (1.0 + (r_kpc / 3.0).powi(2)));
-                if sf_w <= 1e-6 && bulge_w <= 1e-4 {
+                if sf_w <= 1e-5 && bulge_w <= 1e-4 {
                     return None;
                 }
 
@@ -1284,11 +1286,15 @@ fn deposit_stars_gri_level(
         .filter_map(|&cid| {
             let nh = snapshot.nh_cm3[cid] as f64;
             let temp = snapshot.temp_k[cid] as f64;
-            if temp >= 8000.0 && nh <= 0.13 {
+            if temp >= 2.0e4 && nh <= 0.05 {
                 return None;
             }
+            let cold_t = ((4.3_f64 - temp.max(10.0).log10()) / 0.45_f64).clamp(0.0, 1.0);
+            let dense_n = ((nh.max(1e-12).log10() - (-1.3_f64)) / 0.5_f64).clamp(0.0, 1.0);
+            let dust_gate = cold_t.max(dense_n);
+            let dust_smooth = dust_gate * dust_gate * (3.0 - 2.0 * dust_gate);
             let z_mass = (snapshot.metallicity_zsun[cid] as f64).max(1e-5) * Z_SOLAR_MASS_FRAC;
-            let kappa_v = 2.41 * nh * (z_mass / 0.02);
+            let kappa_v = 2.41 * nh * (z_mass / 0.02) * dust_smooth;
             if kappa_v <= 1e-10 || !kappa_v.is_finite() {
                 return None;
             }
