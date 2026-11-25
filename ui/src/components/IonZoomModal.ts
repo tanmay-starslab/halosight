@@ -6,6 +6,15 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import {
+  computeKinematics,
+  copyTextToClipboard,
+  formatLatexTable,
+  getIonAtomicLine,
+  restWavelengthToVelocity,
+  velocityToRestWavelength,
+  type KinematicsResult,
+} from '../lib/kinematics';
 import { store } from '../state/store';
 import type { IonSpectrum, SpectralBand, StudioState, VoigtComponent } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -129,6 +138,9 @@ interface ZoomPalette {
   outlierDot: string;
   zoomBrushFill: string;
   zoomBrushStroke: string;
+  dv90Fill: string;
+  dv90Stroke: string;
+  dv90Text: string;
   bandColor: Record<SpectralBand, string>;
   compColors: string[];
 }
@@ -288,8 +300,56 @@ function ensureZoomStyles(): void {
     .ion-zoom-toggles {
       display: flex;
       align-items: center;
-      gap: 4px;
+      gap: 5px;
       flex-wrap: wrap;
+    }
+    .ion-zoom-toggles .segmented {
+      height: 22px;
+      padding: 1px;
+    }
+    .ion-zoom-toggles .segmented-btn {
+      height: 18px;
+      padding: 0 7px;
+      font-size: 10px;
+      line-height: 1;
+    }
+    .ion-zoom-kinematics-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 14px;
+      padding: 5px 15px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-glass);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+    .ion-zoom-kin-items {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      white-space: nowrap;
+    }
+    .ion-zoom-kin-items strong {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .ion-zoom-kin-sep {
+      display: inline-block;
+      width: 1px;
+      height: 11px;
+      background: var(--border-strong);
+      opacity: 0.65;
+      flex-shrink: 0;
+    }
+    .ion-zoom-kin-range {
+      font-size: 10px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .ion-zoom-status-pill {
       padding: 1.5px 7px;
@@ -505,6 +565,9 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     outlierDot: isLight ? '#dc2626' : '#fb7185',
     zoomBrushFill: isLight ? 'rgba(154, 101, 8, 0.14)' : 'rgba(220, 168, 67, 0.15)',
     zoomBrushStroke: isLight ? 'rgba(154, 101, 8, 0.65)' : 'rgba(220, 168, 67, 0.65)',
+    dv90Fill: isLight ? 'rgba(3, 105, 161, 0.085)' : 'rgba(56, 189, 248, 0.095)',
+    dv90Stroke: isLight ? 'rgba(3, 105, 161, 0.60)' : 'rgba(56, 189, 248, 0.62)',
+    dv90Text: isLight ? '#0369a1' : '#38bdf8',
     bandColor: isLight
       ? { UV: '#0369a1', EUV: '#6d28d9', 'X-ray': '#b45309' }
       : { UV: '#38bdf8', EUV: '#c084fc', 'X-ray': '#f59e0b' },
@@ -910,6 +973,22 @@ function chooseNiceStep(span: number, targetTicks: number): number {
   return Math.ceil(raw / 500) * 500;
 }
 
+function chooseNiceWaveStep(span: number, targetTicks: number): { step: number; decimals: number } {
+  const safeSpan = Math.max(1e-6, span);
+  const raw = safeSpan / Math.max(2, targetTicks);
+  const exp = Math.floor(Math.log10(raw));
+  const mag = Math.pow(10, exp);
+  const norm = raw / mag;
+  const mult = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+  const step = mult * mag;
+  const baseDec =
+    step >= 10
+      ? 0
+      : Math.max(0, Math.min(4, Math.ceil(-Math.log10(step) - 1e-9) + (mult === 2.5 ? 1 : 0)));
+  const decimals = Math.max(step < 5 ? 1 : 0, baseDec);
+  return { step, decimals };
+}
+
 function drawStepsMid(
   ctx: CanvasRenderingContext2D,
   xs: Float64Array,
@@ -953,8 +1032,10 @@ export class IonZoomModal {
   private bandPillEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
   private metricsEl!: HTMLElement;
+  private kinematicsEl!: HTMLElement;
   private statusPillEl!: HTMLElement;
   private refitBtn!: HTMLButtonElement;
+  private copyLatexBtn!: HTMLButtonElement;
   private canvasWrap!: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
@@ -969,12 +1050,16 @@ export class IonZoomModal {
   private activeModelFlux: Float32Array = new Float32Array(0);
   private residualsNorm: Float32Array = new Float32Array(0);
   private decomposed: DecomposedComponent[] = [];
+  private activeKinematics: KinematicsResult | null = null;
   private globalChi2Red = 0;
   private activeLogNTotal = 0;
   private activeEwMilliA = 0;
   private activeR = 18000;
   private activeSigma = 0.04;
   private fitSourceBadge = 'Catalog Fit';
+
+  private xAxisMode: 'vel' | 'wave' = 'vel';
+  private copyResetTimer: number | null = null;
 
   private showObs = true;
   private showIntrinsic = true;
@@ -1005,6 +1090,7 @@ export class IonZoomModal {
       if (!this.openState) return;
       if (changed.has('theme') && this.context) {
         this.context = { ...this.context, state };
+        this.recomputeActiveKinematics();
         this.syncHeaderAndTable();
         this.draw();
       }
@@ -1050,6 +1136,13 @@ export class IonZoomModal {
             <button
               type="button"
               class="mini-pill-btn"
+              data-zoom-copy-latex
+              title="Copy publication-ready LaTeX kinematics table row for this ion"
+              style="height:26px;padding:0 9px;font-size:11px;"
+            >Copy LaTeX</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
               data-action="export-png"
               title="Export 2x Retina publication-grade PNG"
               style="height:26px;padding:0 9px;font-size:11px;"
@@ -1075,12 +1168,18 @@ export class IonZoomModal {
           <div class="mono ion-zoom-metrics" data-slot="metrics"></div>
           <div class="ion-zoom-toggles">
             <span class="mono ion-zoom-status-pill" data-slot="status-pill">Catalog Fit</span>
+            <div class="segmented" role="group" aria-label="X-axis coordinate">
+              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">v [km/s]</button>
+              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">λ<sub>rest</sub> [Å]</button>
+            </div>
             <button type="button" class="toggle-chip active" data-layer="obs" title="Toggle observed steps-mid histogram">Obs</button>
             <button type="button" class="toggle-chip active" data-layer="intrinsic" title="Toggle unconvolved intrinsic profile">Intrinsic</button>
             <button type="button" class="toggle-chip active" data-layer="model" title="Toggle composite Voigt model">Voigt</button>
             <button type="button" class="toggle-chip active" data-layer="components" title="Toggle dashed individual components">Comps</button>
           </div>
         </div>
+
+        <div class="ion-zoom-kinematics-strip mono" data-zoom-kinematics></div>
 
         <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
           <canvas class="ion-zoom-canvas" data-slot="canvas"></canvas>
@@ -1119,8 +1218,10 @@ export class IonZoomModal {
     this.bandPillEl = this.el.querySelector('[data-slot="band-pill"]')!;
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.metricsEl = this.el.querySelector('[data-slot="metrics"]')!;
+    this.kinematicsEl = this.el.querySelector('[data-zoom-kinematics]')!;
     this.statusPillEl = this.el.querySelector('[data-slot="status-pill"]')!;
     this.refitBtn = this.el.querySelector('[data-action="refit-voigt"]')!;
+    this.copyLatexBtn = this.el.querySelector('[data-zoom-copy-latex]')!;
     this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
     this.ctx = this.canvas.getContext('2d')!;
@@ -1147,6 +1248,28 @@ export class IonZoomModal {
 
     this.refitBtn.addEventListener('click', () => {
       this.triggerVoigtRefit();
+    });
+
+    this.copyLatexBtn.addEventListener('click', () => {
+      void this.copyLatexRow();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-xaxis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.zoomXaxis === 'wave' ? 'wave' : 'vel';
+        if (this.xAxisMode === mode) return;
+        this.xAxisMode = mode;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-xaxis]').forEach((b) => {
+          const active = b.dataset.zoomXaxis === mode;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+        uisfx.play('select');
+        if (this.hoverVel !== null) {
+          this.updateHoverHud(this.hoverVel);
+        }
+        this.draw();
+      });
     });
 
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
@@ -1354,9 +1477,11 @@ export class IonZoomModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
 
+    // Synchronously redraw immediately so switching theme or ion never flashes stale canvas pixels
+    this.resizeCanvas();
     requestAnimationFrame(() => {
+      if (!this.openState) return;
       this.resizeCanvas();
-      this.draw();
     });
   }
 
@@ -1393,6 +1518,10 @@ export class IonZoomModal {
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
+    if (this.copyResetTimer !== null) {
+      window.clearTimeout(this.copyResetTimer);
+      this.copyResetTimer = null;
+    }
     this.ro?.disconnect();
     this.ro = null;
     this.el.remove();
@@ -1434,6 +1563,81 @@ export class IonZoomModal {
     this.computeResidualsAndTable(comps, detailComponents, evaluated.perCompFlux, evaluated.perCompEwMa);
     this.activeLogNTotal = spec.logNTotal;
     this.activeEwMilliA = spec.ewMilliA;
+    this.recomputeActiveKinematics();
+  }
+
+  private recomputeActiveKinematics(): void {
+    if (!this.context) {
+      this.activeKinematics = null;
+      return;
+    }
+    const { spec, state } = this.context;
+    const atom = getAtomicParams(spec);
+    const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
+    const n = spec.velocity.length;
+    const fluxSource =
+      spec.intrinsic.length === n
+        ? spec.intrinsic
+        : this.activeModelFlux.length === n
+          ? this.activeModelFlux
+          : spec.voigtFit.length === n
+            ? spec.voigtFit
+            : spec.noisy;
+    this.activeKinematics = computeKinematics(
+      spec.velocity,
+      fluxSource,
+      atomLine.lambda0A,
+      atomLine.fOsc,
+      state.spectraControls.snr,
+    );
+  }
+
+  private async copyLatexRow(): Promise<void> {
+    if (!this.context) return;
+    const { spec, state, hostedMeta } = this.context;
+    const atom = getAtomicParams(spec);
+    const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
+    if (!this.activeKinematics) this.recomputeActiveKinematics();
+    const kin = this.activeKinematics;
+    if (!kin) return;
+
+    const bounds = getPhysicalRayBounds(state.activeObject);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const bKpc =
+      hostedMeta && Number.isFinite(hostedMeta.bKpc) ? hostedMeta.bKpc : physB * bounds.toKpc;
+
+    const latex = formatLatexTable(
+      {
+        haloLabel: state.activeObject.name,
+        suite: state.activeObject.suite,
+        bKpc,
+      },
+      [
+        {
+          ion: spec.label,
+          lambda0A: atomLine.lambda0A,
+          logN: this.activeLogNTotal,
+          ewMa: kin.ewMa,
+          ewErrMa: kin.ewErrMa,
+          dv90Kms: kin.dv90Kms,
+          vCentroidKms: kin.vCentroidKms,
+          logNAod: kin.logNAod,
+          saturated: kin.saturated,
+        },
+      ],
+    );
+
+    uisfx.play('click');
+    await copyTextToClipboard(latex);
+
+    this.copyLatexBtn.textContent = 'Copied ✓';
+    this.copyLatexBtn.classList.add('active');
+    if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
+    this.copyResetTimer = window.setTimeout(() => {
+      this.copyResetTimer = null;
+      this.copyLatexBtn.textContent = 'Copy LaTeX';
+      this.copyLatexBtn.classList.remove('active');
+    }, 1800);
   }
 
   private computeResidualsAndTable(
@@ -1556,6 +1760,7 @@ export class IonZoomModal {
           state,
         };
 
+        this.recomputeActiveKinematics();
         this.syncHeaderAndTable();
         this.draw();
       } finally {
@@ -1581,7 +1786,7 @@ export class IonZoomModal {
   private syncHeaderAndTable(): void {
     if (!this.context) return;
     const { spec, state, sourceLabel } = this.context;
-    const pal = readZoomPalette(state.theme === 'light');
+    const pal = readZoomPalette(store.get().theme === 'light');
     const bandCol = pal.bandColor[spec.band];
     const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
     const ewStr = this.activeEwMilliA >= 10 ? this.activeEwMilliA.toFixed(1) : this.activeEwMilliA.toFixed(2);
@@ -1602,6 +1807,36 @@ export class IonZoomModal {
       <span>χ²<sub>red</sub> <strong style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</strong></span>
       <span>Comps <strong>${this.decomposed.length}</strong></span>
     `;
+
+    const kin = this.activeKinematics;
+    if (kin) {
+      const ewDec = kin.ewMa >= 10 || kin.ewErrMa >= 1 ? 1 : 2;
+      const ewFmt = `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}`;
+      const dv90Fmt = kin.dv90Kms > 0 ? kin.dv90Kms.toFixed(1) : '0.0';
+      const vcFmt = `${kin.vCentroidKms >= 0 ? '+' : ''}${kin.vCentroidKms.toFixed(1)}`;
+      const aodOp = kin.saturated ? '&gt; ' : '= ';
+      const aodVal = kin.logNAod > 0 ? kin.logNAod.toFixed(2) : '—';
+      const satTag = kin.saturated ? '<span class="ion-sat-tag">SAT</span>' : '';
+      const rangeTxt =
+        kin.dv90Kms > 0
+          ? `[v₀₅, v₉₅] = [${kin.v05Kms >= 0 ? '+' : ''}${kin.v05Kms.toFixed(0)}, ${kin.v95Kms >= 0 ? '+' : ''}${kin.v95Kms.toFixed(0)}] km/s`
+          : 'Continuum only';
+
+      this.kinematicsEl.innerHTML = `
+        <span class="ion-zoom-kin-items">
+          <span>W<sub>r</sub> = <strong>${ewFmt}</strong> mÅ</span>
+          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+          <span>Δv<sub>90</sub> = <strong style="color:${pal.dv90Text};">${dv90Fmt}</strong> km/s</span>
+          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+          <span>v̄ = <strong>${vcFmt}</strong> km/s</span>
+          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+          <span>log N<sub>AOD</sub> ${aodOp}<strong>${aodVal}</strong>${satTag}</span>
+        </span>
+        <span class="ion-zoom-kin-range">${rangeTxt}</span>
+      `;
+    } else {
+      this.kinematicsEl.textContent = '';
+    }
 
     this.tableMetaEl.textContent =
       this.decomposed.length > 0
@@ -1714,7 +1949,14 @@ export class IonZoomModal {
     const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
     const res = this.residualsNorm[idx] ?? 0;
 
-    this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s  ·  F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})  ·  τ = ${tau.toFixed(3)}  ·  O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+    if (this.xAxisMode === 'wave') {
+      const atom = getAtomicParams(spec);
+      const lam = velocityToRestWavelength(vKms, atom.lam0A);
+      const lamDec = atom.lam0A >= 100 ? 3 : 4;
+      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)  ·  F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})  ·  τ = ${tau.toFixed(3)}  ·  O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+    } else {
+      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s  ·  F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})  ·  τ = ${tau.toFixed(3)}  ·  O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+    }
     this.hudEl.classList.add('visible');
   }
 
@@ -1764,15 +2006,18 @@ export class IonZoomModal {
   ): CanvasLayout {
     const context = this.context!;
     const { spec, state } = context;
-    const pal = readZoomPalette(state.theme === 'light');
+    const pal = readZoomPalette(store.get().theme === 'light');
     const [fullMin, fullMax] = this.getFullVelocityBounds();
     const vMin = this.zoomRange ? this.zoomRange[0] : fullMin;
     const vMax = this.zoomRange ? this.zoomRange[1] : fullMax;
 
+    const isWaveAxis = this.xAxisMode === 'wave';
+    const atom = getAtomicParams(spec);
+    const lam0A = atom.lam0A;
     const topHeaderH = opts.forExport ? 38 : 0;
     const footerH = opts.forExport ? 22 : 0;
     const pad = { top: 14 + topHeaderH, right: 20, bottom: 38 + footerH, left: 56 };
-    const panelGap = 10;
+    const panelGap = isWaveAxis ? 20 : 10;
     const usableH = Math.max(120, h - pad.top - pad.bottom - panelGap);
     const topH = Math.round(usableH * 0.7);
     const botH = usableH - topH;
@@ -1831,8 +2076,11 @@ export class IonZoomModal {
       ctx.font = '500 9.5px "JetBrains Mono", monospace';
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
+      const kinSummary = this.activeKinematics
+        ? `  ·  dv90 = ${this.activeKinematics.dv90Kms.toFixed(1)} km/s  ·  log N_AOD ${this.activeKinematics.saturated ? '>' : '='} ${this.activeKinematics.logNAod.toFixed(2)}`
+        : '';
       ctx.fillText(
-        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2  ·  EW = ${this.activeEwMilliA.toFixed(1)} mA  ·  ${this.decomposed.length} Voigt comps  ·  chi2_red = ${this.globalChi2Red.toFixed(2)}`,
+        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2  ·  EW = ${this.activeEwMilliA.toFixed(1)} mA${kinSummary}  ·  chi2_red = ${this.globalChi2Red.toFixed(2)}`,
         plotX,
         h - 10,
       );
@@ -1840,12 +2088,28 @@ export class IonZoomModal {
       ctx.fillText(`Cosmic Gas Studio · ${context.sourceLabel}`, plotX + plotW, h - 10);
     }
 
-    // Velocity tick positions (shared by both panels)
-    const tickStep = chooseNiceStep(vMax - vMin, Math.max(4, Math.floor(plotW / 95)));
-    const firstTick = Math.ceil(vMin / tickStep) * tickStep;
-    const vTicks: number[] = [];
-    for (let tv = firstTick; tv <= vMax + 1e-6; tv += tickStep) {
-      vTicks.push(Math.round(tv * 100) / 100);
+    // X-axis tick positions (shared by both flux and residual panels)
+    const xTicks: Array<{ vel: number; label: string }> = [];
+    if (isWaveAxis) {
+      const lamMin = velocityToRestWavelength(vMin, lam0A);
+      const lamMax = velocityToRestWavelength(vMax, lam0A);
+      const { step, decimals } = chooseNiceWaveStep(
+        lamMax - lamMin,
+        Math.max(4, Math.floor(plotW / 118)),
+      );
+      const firstLam = Math.ceil(lamMin / step) * step;
+      for (let lam = firstLam; lam <= lamMax + step * 1e-6; lam += step) {
+        const rounded = Math.round(lam / step) * step;
+        const vel = restWavelengthToVelocity(rounded, lam0A);
+        xTicks.push({ vel, label: `${rounded.toFixed(decimals)} Å` });
+      }
+    } else {
+      const tickStep = chooseNiceStep(vMax - vMin, Math.max(4, Math.floor(plotW / 95)));
+      const firstTick = Math.ceil(vMin / tickStep) * tickStep;
+      for (let tv = firstTick; tv <= vMax + 1e-6; tv += tickStep) {
+        const rounded = Math.round(tv * 100) / 100;
+        xTicks.push({ vel: rounded, label: rounded > 0 ? `+${rounded}` : String(rounded) });
+      }
     }
 
     // ==================== TOP PANEL (70%): NORMALIZED FLUX ====================
@@ -1862,7 +2126,7 @@ export class IonZoomModal {
     ctx.roundRect(plotX + 1, topY + 1, plotW - 2, topH - 2, 7);
     ctx.clip();
 
-    // Grid lines (flux & velocity)
+    // Grid lines (flux & velocity/wavelength)
     const fTicks = [0.0, 0.25, 0.5, 0.75, 1.0];
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
@@ -1872,12 +2136,43 @@ export class IonZoomModal {
       ctx.moveTo(plotX, gy);
       ctx.lineTo(plotX + plotW, gy);
     }
-    for (const tv of vTicks) {
-      const gx = Math.round(mapX(tv)) + 0.5;
+    for (const tk of xTicks) {
+      const gx = Math.round(mapX(tk.vel)) + 0.5;
       ctx.moveTo(gx, topY);
       ctx.lineTo(gx, topY + topH);
     }
     ctx.stroke();
+
+    // Prochaska & Wolfe (1997) Δv_90 [v05, v95] shaded interval + vertical dashed markers
+    if (this.activeKinematics && this.activeKinematics.dv90Kms > 0.5) {
+      const x05 = mapX(this.activeKinematics.v05Kms);
+      const x95 = mapX(this.activeKinematics.v95Kms);
+      const rx0 = Math.max(plotX, Math.min(x05, x95));
+      const rx1 = Math.min(plotX + plotW, Math.max(x05, x95));
+      if (rx1 > rx0) {
+        ctx.save();
+        ctx.fillStyle = pal.dv90Fill;
+        ctx.fillRect(rx0, topY, rx1 - rx0, topH);
+
+        ctx.strokeStyle = pal.dv90Stroke;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        if (x05 >= plotX && x05 <= plotX + plotW) {
+          const mx = Math.round(x05) + 0.5;
+          ctx.moveTo(mx, topY);
+          ctx.lineTo(mx, topY + topH);
+        }
+        if (x95 >= plotX && x95 <= plotX + plotW) {
+          const mx = Math.round(x95) + 0.5;
+          ctx.moveTo(mx, topY);
+          ctx.lineTo(mx, topY + topH);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
+    }
 
     // Emphasized Continuum (F=1.0), Zero flux (F=0.0), and Systemic v=0 reference lines
     ctx.strokeStyle = pal.zeroLine;
@@ -2101,6 +2396,9 @@ export class IonZoomModal {
       });
     }
     if (this.showIntrinsic) legItems.push({ label: 'Intrinsic', color: pal.intrinsicStroke });
+    if (this.activeKinematics && this.activeKinematics.dv90Kms > 0.5) {
+      legItems.push({ label: 'Δv₉₀', color: pal.dv90Stroke, dashed: true });
+    }
 
     if (legItems.length > 0) {
       ctx.font = '500 9.5px Inter, sans-serif';
@@ -2122,6 +2420,29 @@ export class IonZoomModal {
       ctx.roundRect(lx, ly, boxW, 17, 5);
       ctx.fill();
       ctx.stroke();
+
+      // Companion Δv_90 badge on bottom-right, aligned with legend so it never collides with top component ticks
+      if (this.activeKinematics && this.activeKinematics.dv90Kms > 0.5) {
+        const dvTag = `Δv₉₀ = ${this.activeKinematics.dv90Kms.toFixed(0)} km/s`;
+        ctx.font = '600 9.5px "JetBrains Mono", monospace';
+        const dvW = Math.ceil(ctx.measureText(dvTag).width) + 14;
+        const dvX = plotX + plotW - dvW - 8;
+        if (dvX > lx + boxW + 8) {
+          ctx.fillStyle = pal.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(12,14,20,0.88)';
+          ctx.strokeStyle = pal.dv90Stroke;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(dvX, ly, dvW, 17, 5);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.fillStyle = pal.dv90Text;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(dvTag, dvX + dvW * 0.5, ly + 8.5);
+        }
+        ctx.font = '500 9.5px Inter, sans-serif';
+      }
 
       let cx = lx + padX;
       const cy = ly + 8.5;
@@ -2173,12 +2494,12 @@ export class IonZoomModal {
     ctx.fillStyle = pal.band1Fill;
     ctx.fillRect(plotX, yP1, plotW, yM1 - yP1);
 
-    // Vertical velocity grid lines
+    // Vertical velocity/wavelength grid lines
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (const tv of vTicks) {
-      const gx = Math.round(mapX(tv)) + 0.5;
+    for (const tk of xTicks) {
+      const gx = Math.round(mapX(tk.vel)) + 0.5;
       ctx.moveTo(gx, botY);
       ctx.lineTo(gx, botY + botH);
     }
@@ -2330,22 +2651,30 @@ export class IonZoomModal {
     ctx.fillText('(O − C) / σ', 0, 0);
     ctx.restore();
 
-    // Shared X-axis velocity ticks & title
+    // X-axis ticks & title (velocity or rest-frame wavelength on both flux and residual panels)
     ctx.font = '500 9.5px "JetBrains Mono", monospace';
     ctx.fillStyle = pal.textMuted;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    for (const tv of vTicks) {
-      const tx = mapX(tv);
-      if (tx < plotX + 8 || tx > plotX + plotW - 8) continue;
-      ctx.fillText(tv > 0 ? `+${tv}` : String(tv), tx, botY + botH + 6);
+    const edgeMargin = isWaveAxis ? 28 : 8;
+    for (const tk of xTicks) {
+      const tx = mapX(tk.vel);
+      if (tx < plotX + edgeMargin || tx > plotX + plotW - edgeMargin) continue;
+      if (isWaveAxis) {
+        ctx.fillText(tk.label, tx, topY + topH + 4);
+      }
+      ctx.fillText(tk.label, tx, botY + botH + 6);
     }
 
     ctx.font = '600 10.5px Inter, sans-serif';
     ctx.fillStyle = pal.textSecondary;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    ctx.fillText('Velocity [km/s]', plotX + plotW / 2, botY + botH + 20);
+    ctx.fillText(
+      isWaveAxis ? 'Rest Wavelength λ_rest [Å]' : 'Velocity [km/s]',
+      plotX + plotW / 2,
+      botY + botH + 20,
+    );
 
     ctx.restore();
 

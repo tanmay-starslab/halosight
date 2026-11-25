@@ -1,0 +1,398 @@
+/**
+ * Observational Absorption-Line Spectroscopy Kinematics & LaTeX Table Exporter
+ *
+ * Implements exact observational CGM/IGM/ICM/ISM absorption kinematics:
+ *   - Rest-frame equivalent width W_r [mÅ] with photon-noise error propagation
+ *   - Prochaska & Wolfe (1997) Δv_90 (5%–95% cumulative apparent optical depth)
+ *   - Optical-depth-weighted velocity centroid v̄ [km/s]
+ *   - Savage & Sembach (1991) Apparent Optical Depth column density log10 N_AOD
+ *   - Publication-ready LaTeX tabular formatting
+ */
+
+/** Exact SI speed of light in km/s. */
+export const C_KMS = 299792.458;
+
+/**
+ * Savage & Sembach (1991, ApJ 379, 245) Apparent Optical Depth constant:
+ *   m_e c / (pi e^2) in cm^-2 / ((km/s) * Angstrom)
+ * so that:
+ *   N_a(v) [cm^-2 / (km/s)] = (AOD_CONST / (f_osc * lambda0_A)) * tau_a(v)
+ *   N_AOD  [cm^-2]          = integral N_a(v) dv
+ */
+export const AOD_CONST = 3.768e14;
+
+export interface IonAtomicLine {
+  id: string;
+  ion: string;
+  label: string;
+  lambda0A: number;
+  fOsc: number;
+  gammaS: number;
+}
+
+/**
+ * Exact rest wavelengths (vacuum, Å) and oscillator strengths f_osc for all
+ * 16 studio ions plus standard EUV/X-ray doublet/resonance transitions
+ * (Morton 2003; Verner et al. 1996; AtomDB).
+ */
+export const ION_ATOMIC_TABLE: ReadonlyArray<IonAtomicLine> = [
+  { id: 'HI_1216', ion: 'HI', label: 'HI 1216', lambda0A: 1215.67, fOsc: 0.4164, gammaS: 6.265e8 },
+  { id: 'MgII_2796', ion: 'MgII', label: 'MgII 2796', lambda0A: 2796.35, fOsc: 0.6155, gammaS: 2.625e8 },
+  { id: 'SiII_1260', ion: 'SiII', label: 'SiII 1260', lambda0A: 1260.42, fOsc: 1.18, gammaS: 2.57e9 },
+  { id: 'CII_1335', ion: 'CII', label: 'CII 1335', lambda0A: 1334.53, fOsc: 0.1278, gammaS: 2.88e8 },
+  { id: 'SiIII_1206', ion: 'SiIII', label: 'SiIII 1206', lambda0A: 1206.50, fOsc: 1.63, gammaS: 2.55e9 },
+  { id: 'CIII_977', ion: 'CIII', label: 'CIII 977', lambda0A: 977.02, fOsc: 0.757, gammaS: 1.77e9 },
+  { id: 'SiIV_1394', ion: 'SiIV', label: 'SiIV 1394', lambda0A: 1393.76, fOsc: 0.513, gammaS: 8.80e8 },
+  { id: 'CIV_1548', ion: 'CIV', label: 'CIV 1548', lambda0A: 1548.20, fOsc: 0.1899, gammaS: 2.64e8 },
+  { id: 'NV_1239', ion: 'NV', label: 'NV 1239', lambda0A: 1238.82, fOsc: 0.156, gammaS: 3.40e8 },
+  { id: 'OVI_1032', ion: 'OVI', label: 'OVI 1032', lambda0A: 1031.93, fOsc: 0.1325, gammaS: 4.15e8 },
+  { id: 'NeVIII_770', ion: 'NeVIII', label: 'NeVIII 770', lambda0A: 770.41, fOsc: 0.103, gammaS: 5.79e8 },
+  { id: 'MgX_610', ion: 'MgX', label: 'MgX 610', lambda0A: 609.79, fOsc: 0.084, gammaS: 7.56e8 },
+  { id: 'MgX_625', ion: 'MgX', label: 'MgX 625', lambda0A: 624.94, fOsc: 0.041, gammaS: 7.03e8 },
+  { id: 'OVII_21.6', ion: 'OVII', label: 'OVII 21.6', lambda0A: 21.602, fOsc: 0.696, gammaS: 3.31e12 },
+  { id: 'OVIII_18.97', ion: 'OVIII', label: 'OVIII 18.97', lambda0A: 18.969, fOsc: 0.416, gammaS: 2.57e12 },
+  { id: 'NeIX_13.45', ion: 'NeIX', label: 'NeIX 13.45', lambda0A: 13.447, fOsc: 0.724, gammaS: 8.87e12 },
+  { id: 'FeXVII_15.01', ion: 'FeXVII', label: 'FeXVII 15.01', lambda0A: 15.014, fOsc: 2.49, gammaS: 2.70e13 },
+  { id: 'FeXXV_1.85', ion: 'FeXXV', label: 'FeXXV 1.85', lambda0A: 1.8504, fOsc: 0.798, gammaS: 4.57e14 },
+];
+
+export const ION_ATOMIC_MAP: Readonly<Record<string, IonAtomicLine>> = Object.fromEntries(
+  ION_ATOMIC_TABLE.map((entry) => [entry.id, entry]),
+);
+
+const ION_ATOMIC_BY_NORM = new Map<string, IonAtomicLine>();
+const ION_ATOMIC_BY_SPECIES = new Map<string, IonAtomicLine>();
+
+for (const entry of ION_ATOMIC_TABLE) {
+  ION_ATOMIC_BY_NORM.set(entry.id.toLowerCase().replace(/[\s_-]+/g, ''), entry);
+  ION_ATOMIC_BY_NORM.set(entry.label.toLowerCase().replace(/[\s_-]+/g, ''), entry);
+  const spKey = entry.ion.toLowerCase();
+  if (!ION_ATOMIC_BY_SPECIES.has(spKey)) {
+    ION_ATOMIC_BY_SPECIES.set(spKey, entry);
+  }
+}
+
+/**
+ * Look up atomic rest wavelength and oscillator strength by ion ID, display label,
+ * or species prefix (e.g. `"OVI_1032"`, `"OVI 1032"`, `"OVI"`).
+ */
+export function getIonAtomicLine(
+  ionIdOrLabel: string,
+  overrideLambda0A?: number,
+): IonAtomicLine {
+  const raw = ionIdOrLabel.trim();
+  const exact = ION_ATOMIC_MAP[raw];
+  const norm = raw.toLowerCase().replace(/[\s_-]+/g, '');
+  const byNorm = exact ?? ION_ATOMIC_BY_NORM.get(norm);
+  const species = (raw.split(/[\s_]+/)[0] ?? '').toLowerCase();
+  const found = byNorm ?? ION_ATOMIC_BY_SPECIES.get(species);
+
+  const hasOverride =
+    typeof overrideLambda0A === 'number' &&
+    Number.isFinite(overrideLambda0A) &&
+    overrideLambda0A > 0;
+
+  if (found) {
+    return {
+      ...found,
+      lambda0A: hasOverride ? overrideLambda0A : found.lambda0A,
+    };
+  }
+
+  return {
+    id: raw || 'UNKNOWN',
+    ion: raw.split(/[\s_]+/)[0] || 'UNKNOWN',
+    label: raw || 'Unknown',
+    lambda0A: hasOverride ? overrideLambda0A : 1215.67,
+    fOsc: 0.25,
+    gammaS: 3e8,
+  };
+}
+
+export interface KinematicsResult {
+  /** Rest-frame equivalent width W_r [mÅ]. */
+  ewMa: number;
+  /** 1σ photon-noise uncertainty on W_r [mÅ]. */
+  ewErrMa: number;
+  /** Prochaska & Wolfe (1997) 5%–95% apparent optical depth velocity width Δv_90 [km/s]. */
+  dv90Kms: number;
+  /** 5th percentile cumulative apparent optical depth velocity [km/s]. */
+  v05Kms: number;
+  /** 95th percentile cumulative apparent optical depth velocity [km/s]. */
+  v95Kms: number;
+  /** Optical-depth-weighted velocity centroid v̄ [km/s]. */
+  vCentroidKms: number;
+  /** Apparent Optical Depth column density log10(N_AOD / cm^-2). */
+  logNAod: number;
+  /** True when minimum normalized flux dips below 0.05 (saturated lower limit). */
+  saturated: boolean;
+}
+
+export interface LatexTableMeta {
+  haloLabel: string;
+  suite: string;
+  bKpc: number;
+}
+
+export interface LatexKinematicsRow {
+  ion: string;
+  lambda0A: number;
+  logN: number;
+  ewMa: number;
+  ewErrMa: number;
+  dv90Kms: number;
+  vCentroidKms: number;
+  logNAod: number;
+  saturated: boolean;
+}
+
+/** Convert velocity offset v [km/s] to rest-frame wavelength λ_rest [Å]. */
+export function velocityToRestWavelength(vKms: number, lambda0A: number): number {
+  return lambda0A * (1 + vKms / C_KMS);
+}
+
+/** Convert rest-frame wavelength λ_rest [Å] to velocity offset v [km/s]. */
+export function restWavelengthToVelocity(lambdaA: number, lambda0A: number): number {
+  if (!(lambda0A > 0)) return 0;
+  return ((lambdaA / lambda0A) - 1) * C_KMS;
+}
+
+/**
+ * Compute non-parametric observational absorption-line kinematics from a
+ * normalized spectrum F(v).
+ */
+export function computeKinematics(
+  vKms: ArrayLike<number>,
+  flux: ArrayLike<number>,
+  lambda0A: number,
+  fOsc: number,
+  snr = 25,
+): KinematicsResult {
+  const n = Math.min(vKms.length, flux.length);
+  if (n < 2 || !Number.isFinite(lambda0A) || lambda0A <= 0 || !Number.isFinite(fOsc) || fOsc <= 0) {
+    return {
+      ewMa: 0,
+      ewErrMa: 0,
+      dv90Kms: 0,
+      v05Kms: 0,
+      v95Kms: 0,
+      vCentroidKms: 0,
+      logNAod: 0,
+      saturated: false,
+    };
+  }
+
+  const safeSnr = Number.isFinite(snr) && snr > 0 ? snr : 25;
+  const sigmaF = 1 / safeSnr;
+  const mAPerKms = (lambda0A / C_KMS) * 1000;
+
+  // Ensure ascending velocity order for cumulative optical depth quantiles
+  const isDescending = vKms[n - 1] < vKms[0];
+  const vArr = new Float64Array(n);
+  const fArr = new Float64Array(n);
+  const tauArr = new Float64Array(n);
+  let minFlux = Infinity;
+
+  for (let i = 0; i < n; i++) {
+    const srcIdx = isDescending ? n - 1 - i : i;
+    const vi = Number(vKms[srcIdx]);
+    const fiRaw = Number(flux[srcIdx]);
+    const fi = Number.isFinite(fiRaw) ? fiRaw : 1.0;
+    vArr[i] = Number.isFinite(vi) ? vi : 0;
+    fArr[i] = fi;
+    if (fi < minFlux) minFlux = fi;
+    // Apparent optical depth tau(v) = -ln(max(F, 0.01)), floored at 0 for F > 1 continuum excursions
+    const fTau = Math.max(0.01, Math.min(1.0, fi));
+    tauArr[i] = Math.max(0, -Math.log(fTau));
+  }
+
+  const saturated = minFlux < 0.05;
+
+  let ewMaRaw = 0;
+  let ewVarSum = 0;
+  let tauVIntegral = 0;
+  const cumTau = new Float64Array(n);
+  cumTau[0] = 0;
+
+  for (let i = 0; i < n - 1; i++) {
+    const dv = Math.abs(vArr[i + 1] - vArr[i]);
+    if (!(dv > 0)) {
+      cumTau[i + 1] = cumTau[i];
+      continue;
+    }
+
+    // Rest-frame equivalent width W_r [mÅ] via trapezoidal rule on (1 - clamp(F, 0, 1.2))
+    const a0 = 1 - Math.max(0, Math.min(1.2, fArr[i]));
+    const a1 = 1 - Math.max(0, Math.min(1.2, fArr[i + 1]));
+    ewMaRaw += 0.5 * (a0 + a1) * mAPerKms * dv;
+
+    // Photon-noise error propagation: sqrt(sum((sigma_F * lambda0 / c * dv * 1000)^2))
+    const dEwErr = sigmaF * mAPerKms * dv;
+    ewVarSum += dEwErr * dEwErr;
+
+    // Cumulative apparent optical depth integral & optical-depth-weighted velocity moment
+    const segTau = 0.5 * (tauArr[i] + tauArr[i + 1]) * dv;
+    cumTau[i + 1] = cumTau[i] + segTau;
+    tauVIntegral += 0.5 * (tauArr[i] * vArr[i] + tauArr[i + 1] * vArr[i + 1]) * dv;
+  }
+
+  const ewMa = Math.max(0, ewMaRaw);
+  const ewErrMa = Math.sqrt(Math.max(0, ewVarSum));
+  const totalTauDv = cumTau[n - 1];
+
+  if (!(totalTauDv > 1e-12)) {
+    return {
+      ewMa,
+      ewErrMa,
+      dv90Kms: 0,
+      v05Kms: 0,
+      v95Kms: 0,
+      vCentroidKms: 0,
+      logNAod: 0,
+      saturated,
+    };
+  }
+
+  const findQuantileVel = (q: number): number => {
+    const target = q * totalTauDv;
+    for (let i = 0; i < n - 1; i++) {
+      if (cumTau[i + 1] >= target) {
+        const span = cumTau[i + 1] - cumTau[i];
+        const frac = span > 0 ? Math.max(0, Math.min(1, (target - cumTau[i]) / span)) : 0;
+        return vArr[i] + frac * (vArr[i + 1] - vArr[i]);
+      }
+    }
+    return vArr[n - 1];
+  };
+
+  const v05Kms = findQuantileVel(0.05);
+  const v95Kms = findQuantileVel(0.95);
+  const dv90Kms = Math.max(0, v95Kms - v05Kms);
+  const vCentroidKms = tauVIntegral / totalTauDv;
+
+  // Savage & Sembach (1991) AOD column density
+  const nAod = (AOD_CONST / (fOsc * lambda0A)) * totalTauDv;
+  const logNAod = nAod > 0 && Number.isFinite(nAod) ? Math.log10(nAod) : 0;
+
+  return {
+    ewMa,
+    ewErrMa,
+    dv90Kms,
+    v05Kms,
+    v95Kms,
+    vCentroidKms,
+    logNAod,
+    saturated,
+  };
+}
+
+function escapeLatex(text: string): string {
+  return text
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/([#$%&_{}])/g, '\\$1')
+    .replace(/\^/g, '\\textasciicircum{}')
+    .replace(/~/g, '\\textasciitilde{}');
+}
+
+function fmtWaveLatex(lambda0A: number): string {
+  if (!Number.isFinite(lambda0A) || lambda0A <= 0) return '---';
+  if (lambda0A >= 100) return lambda0A.toFixed(2);
+  if (lambda0A >= 10) return lambda0A.toFixed(3);
+  return lambda0A.toFixed(4);
+}
+
+function fmtEwLatex(ewMa: number, ewErrMa: number): string {
+  if (!Number.isFinite(ewMa)) return '---';
+  const dec = ewMa >= 10 || ewErrMa >= 1 ? 1 : 2;
+  const errStr = Number.isFinite(ewErrMa) ? ewErrMa.toFixed(dec) : '0.0';
+  return `$${ewMa.toFixed(dec)} \\pm ${errStr}$`;
+}
+
+/**
+ * Format a publication-ready LaTeX table (`table` + `tabular`) summarizing
+ * absorption-line kinematics for one or multiple ions along a sightline.
+ */
+export function formatLatexTable(
+  meta: LatexTableMeta,
+  rows: ReadonlyArray<LatexKinematicsRow>,
+): string {
+  const haloEsc = escapeLatex(meta.haloLabel || 'Sightline');
+  const suiteEsc = escapeLatex(meta.suite || 'Simulation');
+  const bStr = Number.isFinite(meta.bKpc)
+    ? meta.bKpc < 1
+      ? meta.bKpc.toFixed(2)
+      : meta.bKpc < 100
+        ? meta.bKpc.toFixed(1)
+        : Math.round(meta.bKpc).toString()
+    : '0.0';
+
+  const bodyLines = rows.map((row) => {
+    const ionEsc = escapeLatex(row.ion);
+    const lamStr = fmtWaveLatex(row.lambda0A);
+    const logNStr = Number.isFinite(row.logN) && row.logN > 0 ? `$${row.logN.toFixed(2)}$` : '---';
+    const ewStr = fmtEwLatex(row.ewMa, row.ewErrMa);
+    const dv90Str = Number.isFinite(row.dv90Kms) && row.dv90Kms > 0 ? `$${row.dv90Kms.toFixed(1)}$` : '---';
+    const vCenStr =
+      Number.isFinite(row.vCentroidKms) && (row.dv90Kms > 0 || row.ewMa > 0)
+        ? `$${row.vCentroidKms >= 0 ? '+' : ''}${row.vCentroidKms.toFixed(1)}$`
+        : '---';
+    const logNAodStr =
+      Number.isFinite(row.logNAod) && row.logNAod > 0
+        ? row.saturated
+          ? `$>${row.logNAod.toFixed(2)}$`
+          : `$${row.logNAod.toFixed(2)}$`
+        : '---';
+
+    return `    ${ionEsc} & ${lamStr} & ${logNStr} & ${ewStr} & ${dv90Str} & ${vCenStr} & ${logNAodStr} \\\\`;
+  });
+
+  const lines = [
+    '% Generated by Cosmic Gas Studio — Observational Spectroscopy Kinematics',
+    '\\begin{table}[htbp]',
+    '  \\centering',
+    `  \\caption{Absorption-line kinematics for ${haloEsc} (${suiteEsc}) at impact parameter $b = ${bStr}\\,\\mathrm{kpc}$.}`,
+    '  \\begin{tabular}{lrrrrrr}',
+    '    \\hline\\hline',
+    '    Ion & $\\lambda_0$ [\\AA] & $\\log N$ [cm$^{-2}$] & $W_r$ [m\\AA] & $\\Delta v_{90}$ [km\\,s$^{-1}$] & $\\bar{v}$ [km\\,s$^{-1}$] & $\\log N_{\\mathrm{AOD}}$ [cm$^{-2}$] \\\\',
+    '    \\hline',
+    ...bodyLines,
+    '    \\hline',
+    '  \\end{tabular}',
+    '\\end{table}',
+  ];
+
+  return lines.join('\n');
+}
+
+/**
+ * Copy text to the system clipboard with a safe DOM textarea fallback for
+ * non-secure or headless browser contexts where `navigator.clipboard` is unavailable.
+ */
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}

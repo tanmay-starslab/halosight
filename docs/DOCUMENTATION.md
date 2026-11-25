@@ -55,9 +55,10 @@ The unified 3D volumetric stage and 16-ion Spectra pane stay tightly coupled in 
 1. **Browse All 901 Real Simulated Objects Immediately:** Use the collapsible Left **Object Rail** (`[`) or press `⌘K` / `Ctrl+K` to fuzzy-search all **901 bundled catalog objects**, cosmic scales, 15 TEMET/ion fields, and 12 CLOUDY emission lines.
 2. **Navigate the 3D Viewport:**
    - **Orbit:** Left-drag
-   - **Pan:** Right-drag or `Shift` + Left-drag
+   - **Pan:** Right-drag
    - **Zoom:** Scroll wheel / trackpad pinch
-   - **Re-aim Sightline:** Single-click a 3D sightline ray or adjust `impact b`, `azimuth`, and `inclin.` in the Controls drawer / Spectra popover
+   - **3D Camera Presets:** Click **`Face`** (`F`), **`Edge`** (`E`), **`Iso`**, or **`Reset`** (`R`) on the floating 3D camera preset pill (`[data-camera-preset]`) for smooth, reproducible viewing orientations
+   - **Re-aim Sightline (`Shift+Click`):** Hold **`Shift` + Click** directly on the 3D volume to aim a live quasar sightline through that impact parameter and azimuth, single-click an existing sightline ray, or adjust `impact b`, `azimuth`, and `inclin.` in the Controls drawer / Spectra popover
    - **Dynamic Sub-Volume Zoom:** Scroll or double-click inside the 3D volume to stream finer concentric `L1–L4` cubes
 3. **Minimal Floating Bottom Pill & Slide-Over Controls Drawer:**
    - **Controls** opens the slide-over glass drawer for **Fields** (`nH`, `T`, `Z`, TEMET `Pth`/`K`/`EM`/`tcool`/`Mach`, ions, velocities), **Render Mode** (`integral`, `emission` with 12 CLOUDY c17.03 lines, `volume`), **Transfer Functions & Colormaps**, **Stars & 5 Dust Laws**, **Sightlines**, and **Camera Presets**.
@@ -116,7 +117,8 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 ## 6. TEMET Thermodynamics, 16-Ion Voigt Spectra & Analysis Diagnostics
 
 - **15 Physical Fields:** Base (`nH`, `T`, `Z`), TEMET Thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 7 Ion Densities (`HI`, `MgII`, `CIV`, `OVI`, `NeVIII`, `OVII`, `OVIII`).
-- **16-Ion Voigt Absorption Spectra & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+- **16-Ion Voigt Absorption Spectra, Observational Kinematics & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+  - **Observational Kinematics (`cgs-core::kinematics` & Ion Zoom Modal):** Both the native Rust engine (`compute_kinematics` returned on every ion in `POST /api/ray/cast` and `POST /api/spectrum` under `kinematics`) and the Ion Zoom Modal compute rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (`AOD_CONST = 3.76846e14`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $v_{\mathrm{cen}}$, and saturation status (`min F < 0.05`). Inside the Ion Zoom Modal, toggle the x-axis between $v\,[\mathrm{km\,s^{-1}}]$ and $\lambda_{\mathrm{rest}}\,[\text{\AA}]$ (`[data-zoom-xaxis='wave']`) and click **Copy LaTeX** (`[data-zoom-copy-latex]`) to copy a publication-ready LaTeX summary table.
 - **Analysis Tab — Radial + Phase & Covering Fraction $f_c(b)$ + Ion-Ion Diagnostics:**
   - **Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram (`Radial + Phase`):** Plots catalog sightline column densities vs. impact parameter $b$ with running median + 16th–84th percentile envelopes alongside the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10}(Z/Z_\odot)$ or Cold/Warm/Hot phase, sourced from live Rust Voronoi ray samples on Local HDF5 or multiphase Voigt loci on hosted objects). Clicking any sightline dot immediately jumps the active 3D ray and 16-ion spectra to that sightline.
   - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Switches the Analysis grid into covering-fraction and multi-ion column-density diagnostic mode:
@@ -144,9 +146,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 27-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 30-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
-Run the end-to-end 27-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 30-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -158,7 +160,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 27-step suite verifies:**
+**What the 30-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -171,7 +173,11 @@ Optional flags:
    - `compare_overlay`: Pins the current CGM galaxy as Reference (`[data-compare-pin]`), switches to a second CGM galaxy in the sidebar, verifies `[data-compare-clear]` pill and Radial reference overlay (`compare_overlay.png`), switches to Spectra to verify `0` overlap with reference flux overlay, and clears Reference cleanly.
    - `export_session_modal`: Opens Publication Figure Export & Session modal (`[data-open-export]`), verifies `[data-export-preview]` canvas renders non-blank pixels, toggles **Light Journal Paper** (`[data-export-theme='light']`), verifies `[data-session-save]` & `[data-session-load-input]` (`export_session_modal.png`), and closes via `Esc`.
    - `perf_hud_toggle`: Toggles `[data-toggle-perf-hud]` in the status bar, verifies `#perf-hud` is visible with live FPS/renderer telemetry and `0` bounding-box overlaps (`perf_hud_toggle.png`), then toggles off cleanly.
-7. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 27 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+7. Exercises **Observational Kinematics, 3D Camera Presets & Light Ion Zoom**:
+   - `ion_zoom_kinematics`: Opens Ion Zoom modal in CGM Spectra, verifies `[data-zoom-kinematics]` displays non-empty `W_r` and `Δv` values, switches x-axis to `λ_rest [Å]` via `[data-zoom-xaxis='wave']`, clicks `[data-zoom-copy-latex]` and verifies `Copied` feedback (`ion_zoom_kinematics.png`), then closes cleanly.
+   - `camera_presets_3d`: Clicks `[data-camera-preset='edge-on']` and `[data-camera-preset='face-on']` on the 3D stage, verifies the WebGL2 3D canvas remains non-blank with `0` errors and `0` overlaps (`camera_presets_3d.png`), then clicks `[data-camera-preset='reset']`.
+   - `light_theme_ion_zoom`: Switches to Light Alabaster theme, opens Ion Zoom modal, verifies WCAG card contrast ($\ge 4.5:1$), light-canvas ink contrast, and `0` overlaps (`light_theme_ion_zoom.png`), then closes modal and restores Dark Obsidian theme.
+8. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 30 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 

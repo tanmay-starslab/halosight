@@ -42,9 +42,13 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
 - **Real 901 HF Sightline Spectra Caching & Local SSD Proxy (`GET /api/hf-cache`, `/api/hosted/catalog`, `/api/hosted/spectrum`)**:
   - Streams real precomputed 5-level $256^3$ cubes, sightline catalogs (`catalog.json`), TNGS v1/v2 sightline binaries (`s/<sid>.bin`), and Voigt component tables (`components.json`) for all 901 objects from `https://huggingface.co/datasets/tanmay-starslab/` through the embedded Rust SSD cache proxy (`~/.cache/cosmic-gas-studio/hf/`).
   - Assets are fetched once and served on every subsequent load directly from local SSD with `X-CGS-Cache: HIT` in **`< 2 ms`** (verified `< 10 ms` end-to-end by `scripts/qa_visual_suite.py`).
-- **Bidirectional 3D-to-Velocity Linking & Docked Ion Inspector**:
-  - Selecting or dragging a 3D sightline ray (`impactB`, `azimuthDeg`, `inclinationDeg`) immediately syncs (`cgs-ray-selected` / `cgs-sync-ray`) to update the absorption spectra and multi-facility **Detectability** diagram (`XRISM`, `Athena X-IFU`, `LEM`, `COS`, `MagAO-X`, `HWO`, `E-ELT`).
+- **Bidirectional 3D-to-Velocity Linking, 3D Camera Presets & Shift+Click Sightline Aiming**:
+  - Selecting or dragging a 3D sightline ray (`impactB`, `azimuthDeg`, `inclinationDeg`) — or **`Shift+Click`** directly on the 3D stage to aim a live quasar sightline through any gas structure — immediately syncs (`cgs-ray-selected` / `cgs-sync-ray`) to update the absorption spectra and multi-facility **Detectability** diagram (`XRISM`, `Athena X-IFU`, `LEM`, `COS`, `MagAO-X`, `HWO`, `E-ELT`).
+  - Smooth **3D Camera Presets** (`Face`, `Edge`, `Iso`, `Reset` — shortcuts `F`, `E`, `R`) provide instant reproducible viewing geometries with animated spherical interpolation.
   - Hovering across any velocity pixel $v_{\mathrm{LOS}}$ or pinning a Voigt component dispatches `cgs:highlight-velocity` → `cgs-highlight-velocity` to render a linked 3D ray-parcel callout marker & sightline emphasis directly in WebGL2; clicking any ion card opens the docked bottom Voigt inspector ($\log_{10} N$, $\mathrm{EW}$, $b_{\mathrm{eff}}$, $v_{\mathrm{cen}}$, $N\sigma$) with zero plot occlusion.
+- **Observational Kinematics Engine (`cgs-core::kinematics` & Ion Zoom Modal)**:
+  - Pure-Rust `cgs-core::kinematics::compute_kinematics` (wired into `POST /api/ray/cast` and `POST /api/spectrum` as per-ion `kinematics`) and the **Ion Zoom Modal** compute exact rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (Savage & Sembach 1991), $\Delta v_{90} = v_{95} - v_{05}$, centroid $v_{\mathrm{cen}}$, and saturation flagging (`min F < 0.05`).
+  - Toggle the Ion Zoom x-axis between velocity $v\,[\mathrm{km\,s^{-1}}]$ and rest-frame wavelength $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, and copy publication-ready **LaTeX** absorption summary tables in one click (in both Dark Obsidian and Light Alabaster themes).
 - **Quantitative Analysis Suite (Radial $N_{\mathrm{ion}}(b)$, $T$–$n_{\mathrm{H}}$ Phase, Covering Fraction $f_c(b)$, Ion-Ion Diagnostics & Multi-Galaxy Comparison)**:
   - **Radial + Phase:** Interactive radial column-density profiles $N_{\mathrm{ion}}(b)$ (with running median & 16th–84th percentile bands) paired with the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10} Z/Z_\odot$ or thermal phase) and click-to-jump sightline navigation.
   - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{thresh}})$ with exact 68% ($1\sigma$) Wilson score binomial confidence intervals and a live $\log_{10} N_{\mathrm{th}}$ threshold slider, paired with an interactive multi-ion `Ion X` vs. `Ion Y` column-density scatter diagnostic (click any dot to jump directly to that sightline in 3D & Spectra) plus 2× Retina PNG export in both Dark Obsidian and Light Alabaster themes.
@@ -58,8 +62,8 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
   - Draggable 3D/Spectra split divider (`30%–72%`, double-click or `Home`/`0`/`Enter` to reset to `50/50`, `←`/`→` keyboard stepping) persists automatically across sessions in `localStorage` (`cgs_split_ratio_v1`).
   - Full-window `.hdf5` / `.h5` drag-and-drop overlay accepts local AREPO, GIZMO/FIRE-2, EAGLE, SIMBA, Enzo/FOGGIE, and Athena++ snapshots anywhere on the workspace (with native Rust direct-load in desktop builds and browser-safe prefilled file-browser fallback on the web).
   - Compact responsive header, colorbar, and floating-pill layout verified overlap-free with zero horizontal overflow at **`1024 × 700`** MacBook viewports.
-- **27-Step Automated Playwright Visual Regression & SSD Cache Suite (`scripts/qa_visual_suite.py`)**:
-  - Timeout-guarded, zero-leak 27-step Playwright suite verifying SSD repeat-hit latency (`< 10 ms`), all 4 scales (`CGM`, `ISM`, `ICM`, `IGM`), Local HDF5 (`cutout_slim_R400_sub488530.hdf5`), Dark & Light themes, 3D Controls Drawer, CLOUDY Emission SB, Detectability, Ion Zoom modal, Sightline Scrubber, Favorites Bookmark, HDF5 File Browser, Radial + Phase & click-to-jump, **`f_c + Ion-Ion` Covering Fraction & Ion-Ion Diagnostics + click-to-jump**, **Light Alabaster Analysis contrast**, URL hash deep-link restore (`#scale=ICM&layout=split`), **`1024 × 700` compact MacBook overlap & overflow check** (with automatic `1440 × 900` restore), **Multi-Galaxy Comparison overlay (`compare_overlay`)**, **Publication Figure Export & `.cgs-session.json` modal (`export_session_modal`)**, **GPU/FPS Perf HUD toggle (`perf_hud_toggle`)**, `⌘K` Command Palette, HelpModal + Data Credits, Updater, `0` console/page/HTTP `>= 400` errors, and `0` overlapping header/colorbar/pill/HUD bounding boxes.
+- **30-Step Automated Playwright Visual Regression & SSD Cache Suite (`scripts/qa_visual_suite.py`)**:
+  - Timeout-guarded, zero-leak 30-step Playwright suite verifying SSD repeat-hit latency (`< 10 ms`), all 4 scales (`CGM`, `ISM`, `ICM`, `IGM`), Local HDF5 (`cutout_slim_R400_sub488530.hdf5`), Dark & Light themes, 3D Controls Drawer, CLOUDY Emission SB, Detectability, Ion Zoom modal, Sightline Scrubber, Favorites Bookmark, HDF5 File Browser, Radial + Phase & click-to-jump, **`f_c + Ion-Ion` Covering Fraction & Ion-Ion Diagnostics + click-to-jump**, **Light Alabaster Analysis contrast**, URL hash deep-link restore (`#scale=ICM&layout=split`), **`1024 × 700` compact MacBook overlap & overflow check** (with automatic `1440 × 900` restore), **Multi-Galaxy Comparison overlay (`compare_overlay`)**, **Publication Figure Export & `.cgs-session.json` modal (`export_session_modal`)**, **GPU/FPS Perf HUD toggle (`perf_hud_toggle`)**, **Ion Zoom Kinematics (`ion_zoom_kinematics`: $W_r$, $\Delta v_{90}$, $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, Copy LaTeX)**, **3D Camera Presets (`camera_presets_3d`: `edge-on`, `face-on`, `reset`)**, **Light Alabaster Ion Zoom contrast (`light_theme_ion_zoom`)**, `⌘K` Command Palette, HelpModal + Data Credits, Updater, `0` console/page/HTTP `>= 400` errors, and `0` overlapping header/colorbar/pill/HUD bounding boxes.
 - **Repository Language Hygiene (`.gitattributes`)**:
   - Marks synced web-portal assets (`portals/** linguist-vendored`) so GitHub's language statistics accurately reflect Cosmic Gas Studio's first-party **Rust (~9.8k lines) + TypeScript (~7.3k lines)** codebase.
 
@@ -94,15 +98,15 @@ cosmic-gas-studio/
 ├── .gitattributes                # Linguist hygiene: marks portals/** as linguist-vendored
 ├── crates/
 │   ├── cgs-core/                 # Pure-Rust physics engine: SALSA Voronoi raycaster, 16-ion CIE+PIE,
-│   │                             # FP64 Faddeeva/Voigt synthesizer, N^3 TEMET/SB voxelizer,
-│   │                             # CGS1/NPZ/HDF5 snapshot loader + eEOS, 4-scale Atlas registry
+│   │                             # FP64 Faddeeva/Voigt synthesizer, observational kinematics (W_r/dv90/AOD),
+│   │                             # N^3 TEMET/SB voxelizer, CGS1/NPZ/HDF5 loader + eEOS, 4-scale Atlas registry
 │   ├── cgs-server/               # Axum 0.8 + Tokio HTTP/WebSocket server, /api/local-viz/,
 │   │                             # local SSD /api/hf-cache proxy, and static UI serving
 │   └── cgs-cli/                  # Native CLI (`cgs`) for headless ray-casting, voxelizing & serving
 ├── portals/                      # Synced scale-matched WebGL2 engines + unified3d/ stage (vendored)
 ├── scripts/
 │   ├── hdf5_mmap_bridge.py       # Zero-copy CGS1 binary HDF5 bridge (AREPO/GIZMO/SIMBA/EAGLE)
-│   ├── qa_visual_suite.py        # 27-step Automated Playwright visual regression + SSD cache benchmark
+│   ├── qa_visual_suite.py        # 30-step Automated Playwright visual regression + SSD cache benchmark
 │   ├── benchmark_salsa_accuracy.py
 │   └── sync_portals.sh
 ├── ui/                           # Vite 6 + TypeScript unified single-workspace Studio UI
@@ -176,13 +180,13 @@ Open `http://127.0.0.1:8790/` in your browser. To preload a local HDF5 snapshot 
 CGS_SNAPSHOT=/path/to/cutout_sub488530.hdf5 ./target/release/cgs-server
 ```
 
-### 4. Run the 27-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+### 4. Run the 30-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
 ```
 
-This boots `cgs-server` on `--port` (with guaranteed `try/finally` process-group teardown), verifies SSD cache repeat-hit latency `< 10 ms`, exercises all **27 steps** — all 4 cosmic scales (`CGM`, `ISM`, `ICM`, `IGM`), `Local HDF5` (`cutout_slim_R400_sub488530.hdf5` when present), Dark & Light themes, `3D Controls Drawer`, `CLOUDY Emission SB`, `Detectability`, `Ion Zoom Modal`, `Sightline Scrubber`, `Favorites Bookmark`, `HDF5 File Browser`, `Analysis Radial + Phase` + click-to-jump, **`Analysis f_c + Ion-Ion` (Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics + click-to-jump)**, **`Analysis Light Alabaster` contrast**, `URL Hash Deep-Link Restore`, **`1024 × 700` compact MacBook layout & zero-overflow check** (restoring `1440 × 900`), **`Multi-Galaxy Comparison Overlay` (`compare_overlay`)**, **`Publication Figure Export & .cgs-session.json Modal` (`export_session_modal`)**, **`GPU/FPS Performance HUD Toggle` (`perf_hud_toggle`)**, `⌘K Command Palette`, `HelpModal + Data Credits`, and `Updater` — asserts `0` console/page/HTTP `>= 400` errors and `0` overlapping header/colorbar/pill/HUD bounding boxes, and writes a visual gallery (`qa-gallery/index.html`) + `qa-gallery/report.json`.
+This boots `cgs-server` on `--port` (with guaranteed `try/finally` process-group teardown), verifies SSD cache repeat-hit latency `< 10 ms`, exercises all **30 steps** — all 4 cosmic scales (`CGM`, `ISM`, `ICM`, `IGM`), `Local HDF5` (`cutout_slim_R400_sub488530.hdf5` when present), Dark & Light themes, `3D Controls Drawer`, `CLOUDY Emission SB`, `Detectability`, `Ion Zoom Modal`, `Sightline Scrubber`, `Favorites Bookmark`, `HDF5 File Browser`, `Analysis Radial + Phase` + click-to-jump, **`Analysis f_c + Ion-Ion` (Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics + click-to-jump)**, **`Analysis Light Alabaster` contrast**, `URL Hash Deep-Link Restore`, **`1024 × 700` compact MacBook layout & zero-overflow check** (restoring `1440 × 900`), **`Multi-Galaxy Comparison Overlay` (`compare_overlay`)**, **`Publication Figure Export & .cgs-session.json Modal` (`export_session_modal`)**, **`GPU/FPS Performance HUD Toggle` (`perf_hud_toggle`)**, **`Ion Zoom Kinematics` (`ion_zoom_kinematics`)**, **`3D Camera Presets` (`camera_presets_3d`)**, **`Light Alabaster Ion Zoom` (`light_theme_ion_zoom`)**, `⌘K Command Palette`, `HelpModal + Data Credits`, and `Updater` — asserts `0` console/page/HTTP `>= 400` errors and `0` overlapping header/colorbar/pill/HUD bounding boxes, and writes a visual gallery (`qa-gallery/index.html`) + `qa-gallery/report.json`.
 
 ### 5. Build the Native Desktop App (Tauri 2.0)
 
@@ -205,7 +209,7 @@ cargo tauri build
 | `/api/ions` | `GET` | Atomic constants for all 16 UV / EUV / X-ray absorption ions |
 | `/api/emission-lines` | `GET` | CLOUDY c17.03 metadata & SB ranges for all 12 emission lines (`Ha_6563` .. `FeXXV_1.85`) |
 | `/api/snapshot/open` | `POST` | Load a preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local `.hdf5`/`.npz`/`.cgs-snap` |
-| `/api/ray/cast` | `POST` | SALSA Voronoi 3D sightline ray-cast + 16-ion FP64 Voigt absorption synthesis |
+| `/api/ray/cast` | `POST` | SALSA Voronoi 3D sightline ray-cast + 16-ion FP64 Voigt synthesis + observational `kinematics` (`ew_ma`, `dv90_kms`, `log_n_aod`) |
 | `/api/volume/voxelize` | `POST` | On-demand $N^3$ binary `f32`/`u8` cube for base, TEMET, or CLOUDY c17.03 `SB_<line_id>` fields |
 | `/api/local-viz/*` | `GET` | Live `tng50-viz/2` manifest + gzipped `L0/L1/L2` gas & `S0/S1/S2` star cubes for Local HDF5 |
 | `/api/hf-cache?url=...` | `GET` | Transparent local SSD cache proxy (`X-CGS-Cache: HIT`, `< 2 ms` repeat hits) for `tanmay-starslab` HF cubes & sightline spectra |
