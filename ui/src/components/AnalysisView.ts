@@ -218,26 +218,45 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 660px) {
       .analysis-root .analysis-toolbar {
-        padding: 6px 8px;
+        padding: 5px 8px;
         gap: 5px;
       }
       .analysis-root .analysis-toolbar-row {
         gap: 4px 5px;
+        overflow: hidden;
       }
       .analysis-root .analysis-toolbar-group {
         gap: 4px;
       }
+      .analysis-root .analysis-field {
+        gap: 3px;
+        font-size: 11px;
+      }
       .analysis-root .analysis-select {
-        max-width: 86px;
+        height: 24px;
+        max-width: 82px;
         padding: 0 4px;
         font-size: 11px;
       }
       .analysis-root .analysis-chip {
+        height: 24px;
         padding: 0 6px;
         font-size: 11px;
       }
       .analysis-root [data-slot="fc-thresh-slider"] {
-        width: 54px !important;
+        width: 48px !important;
+      }
+      .analysis-root [data-slot="fc-thresh-val"] {
+        min-width: 24px !important;
+        font-size: 11px;
+      }
+      .analysis-root [data-slot="ray-count"] {
+        font-size: 11px;
+      }
+    }
+    @container (max-width: 530px) {
+      .analysis-root [data-slot="ray-count"] {
+        display: none;
       }
     }
     @media (max-width: 1180px) {
