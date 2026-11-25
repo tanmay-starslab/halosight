@@ -8,15 +8,62 @@
 <link rel="stylesheet" href="/portals/cgm/css/page.css">
 <script src="/portals/cgm/js/cgs-hf-cache.js"></script>
 <style>
+  :root {
+    --uiz: 1 !important;
+    --vh: 1vh !important;
+    --vw: 1vw !important;
+    color-scheme: dark;
+    --cgs-glass-bg: rgba(14, 14, 17, 0.78);
+    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.88);
+    --cgs-glass-border: rgba(255, 255, 255, 0.12);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --cgs-glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.54);
+    --cgs-ink: #f2f2f3;
+    --cgs-muted: #a1a1aa;
+    --cgs-faint: #71717a;
+    --cgs-gold: #d9a441;
+    --cgs-gold-ink: #e8c373;
+    --cgs-gold-bg: rgba(217, 164, 65, 0.16);
+    --cgs-gold-border: rgba(217, 164, 65, 0.42);
+    --cgs-gold-glow: rgba(217, 164, 65, 0.24);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --cgs-glass-bg: rgba(250, 250, 248, 0.86);
+    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.94);
+    --cgs-glass-border: rgba(24, 24, 27, 0.13);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --cgs-glass-shadow: 0 14px 36px rgba(24, 24, 27, 0.16);
+    --cgs-ink: #18181b;
+    --cgs-muted: #52525b;
+    --cgs-faint: #71717a;
+    --cgs-gold: #b88420;
+    --cgs-gold-ink: #8c6212;
+    --cgs-gold-bg: rgba(184, 132, 32, 0.14);
+    --cgs-gold-border: rgba(184, 132, 32, 0.42);
+    --cgs-gold-glow: rgba(184, 132, 32, 0.18);
+  }
+  html.theme-switching *,
+  html.theme-switching *::before,
+  html.theme-switching *::after {
+    transition: none !important;
+  }
+  html {
+    zoom: 1 !important;
+  }
   html, body {
     margin: 0;
     padding: 0;
     width: 100%;
     height: 100%;
-    overflow: hidden;
-    background: var(--bg, #05070b);
-    color: var(--ink, #eef0f7);
+    overflow: hidden !important;
+    background: #05070b;
+    background-image: none !important;
+    color: var(--cgs-ink);
     font-family: var(--sans, system-ui, -apple-system, sans-serif);
+  }
+  [data-theme="light"] body {
+    background: #ecece8;
   }
   #unified3d-shell {
     position: relative;
@@ -41,6 +88,9 @@
     box-shadow: none !important;
     background: #05070b;
   }
+  #v3d-stage .v3d:not(.v3d-fs):not(:fullscreen) .v3d-stage canvas {
+    border-radius: 0 !important;
+  }
   #v3d-root {
     position: absolute;
     inset: 0;
@@ -48,66 +98,284 @@
     height: 100%;
   }
 
+  /* ===== Unified Stage Overlay Positioning & Theme Sync (Zero Overlap) ===== */
+  #v3d-stage .v3d {
+    --s-panel: #101014;
+    --s-ink: var(--cgs-ink);
+    --s-ink2: var(--cgs-muted);
+    --s-rule: var(--cgs-glass-border);
+    --s-accent: var(--cgs-gold);
+    --s-mat: var(--cgs-glass-bg);
+    --s-blur: blur(20px) saturate(165%);
+    --s-edge: var(--cgs-glass-border);
+    --s-hi: var(--cgs-glass-hi);
+  }
+  [data-theme="light"] #v3d-stage .v3d {
+    --s-panel: #fafaf8;
+    --lib-line: #52525b;
+  }
+  /* Always keep scale bar at top-left so it never collides with bottom centered pill */
+  #v3d-stage .v3d-scale {
+    left: 12px !important;
+    top: 12px !important;
+    bottom: auto !important;
+    right: auto !important;
+    transform: none !important;
+    z-index: 8;
+  }
+  /* Status / LOD progress pill sits cleanly below top-left scale bar, clearing top-right buttons */
+  #v3d-stage .v3d-msg {
+    left: 12px !important;
+    top: 50px !important;
+    right: auto !important;
+    max-width: min(440px, calc(100% - 196px)) !important;
+    z-index: 8;
+  }
+  /* Colorbar legend: sits cleanly above bottom floating pill with room for single-line star note */
+  #v3d-stage .v3d-leg {
+    bottom: 60px !important;
+    left: 12px !important;
+    width: min(312px, calc(100% - 24px)) !important;
+    max-width: calc(100% - 24px) !important;
+    z-index: 10;
+    transition: opacity 180ms ease;
+  }
+  #v3d-stage .v3d-leg .st {
+    font-size: 10.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #v3d-stage .v3d-leg .v3d-tag {
+    background: var(--cgs-gold-bg);
+    color: var(--cgs-gold-ink);
+    border-color: var(--cgs-gold-border);
+  }
+  /* Sightline legend: lifted cleanly above bottom pill plane; fades when right drawer is open */
+  #v3d-stage .v3d-lines {
+    right: 12px !important;
+    bottom: 60px !important;
+    top: auto !important;
+    z-index: 9;
+    gap: 3px;
+    padding: 6px 10px;
+    font-size: 11px;
+    transition: opacity 180ms ease;
+  }
+  #v3d-stage .v3d-lines > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  #v3d-stage .v3d-lines i {
+    margin-right: 0;
+    border-radius: 1px;
+  }
+  #v3d-stage .v3d-lines i.sel {
+    border-top-width: 3px !important;
+    outline: none !important;
+    box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
+  }
+  #unified3d-shell.drawer-open #v3d-stage .v3d-lines {
+    opacity: 0;
+    pointer-events: none;
+  }
+  /* Keep colorbar visible alongside the 316px right drawer in default Split panes (>= 540px); hide only below 540px */
+  @media (min-width: 540px) and (max-width: 680px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      width: min(272px, calc(100% - 344px)) !important;
+    }
+  }
+  @media (max-width: 539px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+  /* Top-right stage controls (orbit, save, fullscreen) styled consistently in Dark & Light themes */
+  #v3d-stage .v3d-orb,
+  #v3d-stage .v3d-fsb,
+  #v3d-stage .v3d-pv {
+    z-index: 12;
+    color: var(--cgs-ink);
+    border-color: var(--cgs-glass-border);
+    background: var(--cgs-glass-bg);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.28);
+  }
+  #v3d-stage .v3d-orb[aria-pressed="true"],
+  #v3d-stage .v3d-fsb[aria-pressed="true"] {
+    border-color: var(--cgs-gold-border);
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cgs-glass-bg);
+    color: var(--cgs-gold-ink);
+  }
+  #v3d-stage .v3d-orb[aria-pressed="true"] svg {
+    color: var(--cgs-gold);
+  }
+  /* Save view popover clears top-right buttons and sits above drawer */
+  #v3d-stage .v3d-save-pop {
+    z-index: 55;
+    top: 48px !important;
+    right: 10px !important;
+    background: var(--cgs-glass-bg-strong);
+    border-color: var(--cgs-glass-border);
+    color: var(--cgs-ink);
+    color-scheme: inherit;
+    box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
+  }
+  [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
+    color: #18181b;
+    border-color: rgba(24, 24, 27, 0.14);
+    background: rgba(24, 24, 27, 0.04);
+  }
+  [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn.pri {
+    background: var(--cgs-gold);
+    border-color: var(--cgs-gold);
+    color: #fff;
+  }
+
+  /* Hands-Free native stage pill & guide/options overlays: zero collision & Light/Dark frosted glass */
+  #v3d-stage .v3d-hc,
+  #v3d-stage .v3d-hp {
+    z-index: 44 !important;
+    background: var(--cgs-glass-bg-strong) !important;
+    color: var(--cgs-ink) !important;
+    box-shadow: inset 0 0 0 1px var(--cgs-glass-border), var(--cgs-glass-hi), var(--cgs-glass-shadow) !important;
+    backdrop-filter: blur(22px) saturate(165%) !important;
+    -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
+  }
+  #v3d-stage .v3d-hc {
+    top: 10px !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+  }
+  #v3d-stage .v3d-hp {
+    top: 66px !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+  }
+  @media (max-width: 640px) {
+    #v3d-stage .v3d-hc {
+      top: 50px !important;
+      left: 12px !important;
+      transform: none !important;
+    }
+    #v3d-stage .v3d-hp {
+      top: 106px !important;
+      left: 12px !important;
+      transform: none !important;
+    }
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc button {
+    background: rgba(24, 24, 27, 0.08);
+    color: #18181b;
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc .hc-st {
+    color: #52525b;
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc .hc-st.bad {
+    color: #b91c1c;
+  }
+
   /* ===== Liquid-Glass Floating Slide-Over Controls Drawer ===== */
   #v3d-controls-drawer {
     position: absolute;
-    top: 10px;
+    top: 48px;
     right: 10px;
-    bottom: 58px;
-    width: min(312px, calc(100% - 20px));
+    bottom: 60px;
+    width: min(316px, calc(100% - 20px));
     z-index: 45;
     display: flex;
     flex-direction: column;
     border-radius: 14px;
-    background: rgba(14, 14, 17, 0.78);
-    backdrop-filter: blur(20px) saturate(165%);
-    -webkit-backdrop-filter: blur(20px) saturate(165%);
-    border: 1px solid rgba(255, 255, 255, 0.11);
+    background: var(--cgs-glass-bg);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
     box-shadow:
       0 20px 52px rgba(0, 0, 0, 0.56),
-      inset 0 1px 0 rgba(255, 255, 255, 0.09);
+      var(--cgs-glass-hi);
     transform: translateX(calc(100% + 18px));
     opacity: 0;
     pointer-events: none;
     transition:
       transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
       opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
-    overflow: hidden;
+    overflow: clip;
 
-    /* Obsidian + Warm Gold override for viewer3d.js .v3c tokens (zero AI blue/purple) */
+    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards (zero AI blue/purple) */
     --ink: #f2f2f3;
     --muted: #a1a1aa;
     --faint: #71717a;
     --accent: #d9a441;
+    --accent-ink: #111114;
+    --accent-ring: rgba(217, 164, 65, 0.55);
+    --accent-glow: rgba(217, 164, 65, 0.28);
     --hl: rgba(217, 164, 65, 0.16);
-    --mat-regular: rgba(24, 24, 28, 0.62);
-    --mat-thin: rgba(255, 255, 255, 0.05);
-    --mat-edge-c: rgba(255, 255, 255, 0.09);
-    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --bline: rgba(255, 255, 255, 0.13);
+    --gline: rgba(255, 255, 255, 0.11);
+    --mat-regular: rgba(24, 24, 28, 0.52);
+    --mat-thin: rgba(255, 255, 255, 0.055);
+    --mat-edge-c: rgba(255, 255, 255, 0.10);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --mat-shadow-s: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02));
+    --mat-fill-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
+    --mat-press: linear-gradient(180deg, rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.14));
+    --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0));
+    --mat-well: rgba(9, 9, 11, 0.60);
+    --mat-raised: rgba(34, 34, 39, 0.94);
+    --mat-tint: rgba(255, 255, 255, 0.045);
     --cg-well: rgba(9, 9, 11, 0.60);
-    --cg-raised: rgba(34, 34, 39, 0.92);
+    --cg-raised: rgba(34, 34, 39, 0.94);
     --cg-tint: rgba(255, 255, 255, 0.045);
-    --cg-edge: rgba(255, 255, 255, 0.095);
+    --cg-edge: rgba(255, 255, 255, 0.10);
+    --cg-thin: rgba(255, 255, 255, 0.055);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --cg-sheen: var(--mat-fill);
+    --cg-sheen-h: var(--mat-fill-hover);
+    --cg-press: var(--mat-press);
+    --cg-gloss: var(--mat-gloss);
   }
   [data-theme="light"] #v3d-controls-drawer {
-    background: rgba(250, 250, 248, 0.84);
-    border: 1px solid rgba(24, 24, 27, 0.12);
+    background: var(--cgs-glass-bg);
+    border: 1px solid var(--cgs-glass-border);
     box-shadow:
-      0 18px 46px rgba(24, 24, 27, 0.16),
-      inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      0 18px 46px rgba(24, 24, 27, 0.18),
+      var(--cgs-glass-hi);
     --ink: #18181b;
     --muted: #52525b;
     --faint: #71717a;
     --accent: #b88420;
+    --accent-ink: #ffffff;
+    --accent-ring: rgba(184, 132, 32, 0.48);
+    --accent-glow: rgba(184, 132, 32, 0.22);
     --hl: rgba(184, 132, 32, 0.14);
-    --mat-regular: rgba(255, 255, 255, 0.72);
+    --bline: rgba(24, 24, 27, 0.15);
+    --gline: rgba(24, 24, 27, 0.12);
+    --mat-regular: rgba(255, 255, 255, 0.66);
     --mat-thin: rgba(24, 24, 27, 0.04);
-    --mat-edge-c: rgba(24, 24, 27, 0.10);
-    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-    --cg-well: rgba(24, 24, 27, 0.055);
-    --cg-raised: rgba(255, 255, 255, 0.96);
+    --mat-edge-c: rgba(24, 24, 27, 0.11);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --mat-shadow-s: 0 1px 2px rgba(24, 24, 27, 0.08);
+    --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.64));
+    --mat-fill-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
+    --mat-press: linear-gradient(180deg, rgba(24, 24, 27, 0.09), rgba(24, 24, 27, 0.04));
+    --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 55%, rgba(255, 255, 255, 0));
+    --mat-well: rgba(24, 24, 27, 0.06);
+    --mat-raised: rgba(255, 255, 255, 0.98);
+    --mat-tint: rgba(24, 24, 27, 0.035);
+    --cg-well: rgba(24, 24, 27, 0.06);
+    --cg-raised: rgba(255, 255, 255, 0.98);
     --cg-tint: rgba(24, 24, 27, 0.035);
-    --cg-edge: rgba(24, 24, 27, 0.10);
+    --cg-edge: rgba(24, 24, 27, 0.11);
+    --cg-thin: rgba(24, 24, 27, 0.04);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --cg-sheen: var(--mat-fill);
+    --cg-sheen-h: var(--mat-fill-hover);
+    --cg-press: var(--mat-press);
+    --cg-gloss: var(--mat-gloss);
   }
   #v3d-controls-drawer.open {
     transform: translateX(0);
@@ -161,11 +429,13 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 10px;
+    overscroll-behavior: contain;
+    padding: 10px 10px 14px;
     box-sizing: border-box;
     background: transparent;
     border: 0;
     display: block !important;
+    scrollbar-width: thin;
   }
   #v3d-controls > .v3c {
     position: static !important;
@@ -186,12 +456,13 @@
     flex-direction: column !important;
   }
   #v3d-controls::-webkit-scrollbar { width: 5px; }
-  #v3d-controls::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.28); border-radius: 999px; }
+  #v3d-controls::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.30); border-radius: 999px; }
   #v3d-controls .v3c-body,
   #v3d-controls .v3c-col {
     display: flex !important;
     flex-direction: column;
     gap: 9px;
+    overflow: visible !important;
   }
   #v3d-controls .v3c-tabbar,
   #v3d-controls .v3c-head {
@@ -201,15 +472,57 @@
     display: block !important;
     border-radius: 11px !important;
     padding: 9px 10px 10px !important;
+    background: var(--mat-regular) !important;
+    border: 1px solid var(--cg-edge) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
   #v3d-controls .v3c-btns.presets {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
   }
-  /* Lift colorbar legend cleanly above the centered floating bottom pill */
-  #v3d-stage .v3d-leg {
-    bottom: 58px !important;
-    left: 12px !important;
-    max-width: calc(100% - 24px) !important;
+  #v3d-controls .ldrop {
+    background:
+      radial-gradient(120% 70% at 50% 0%, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 62%),
+      radial-gradient(90% 60% at 50% 115%, var(--cgs-gold-glow), transparent 70%),
+      var(--mat-raised) !important;
+  }
+  #v3d-controls .v3c-seg.liquid.ready > .ldrop,
+  #v3d-controls .v3c-seg.liquid.ready[data-dir="l"] > .ldrop {
+    transition:
+      left 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      right 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 150ms ease !important;
+  }
+  #v3d-controls .v3c-seg .ldrop.moving {
+    animation: none !important;
+  }
+  [data-theme="light"] #v3d-controls .ldrop {
+    background:
+      radial-gradient(120% 70% at 50% 0%, #ffffff, rgba(255, 255, 255, 0) 62%),
+      radial-gradient(90% 60% at 50% 115%, var(--cgs-gold-glow), transparent 70%),
+      var(--mat-raised) !important;
+  }
+  #v3d-controls input[type="range"]::-webkit-slider-thumb {
+    box-shadow: 0 0 0 2px var(--cgs-gold-glow), 0 1px 3px rgba(0, 0, 0, 0.34);
+  }
+  #v3d-controls select option,
+  #v3d-controls select optgroup {
+    background: #141418;
+    color: #f2f2f3;
+  }
+  [data-theme="light"] #v3d-controls select option,
+  [data-theme="light"] #v3d-controls select optgroup {
+    background: #fafaf8;
+    color: #18181b;
+  }
+  #v3d-controls input[type="checkbox"] {
+    accent-color: var(--accent);
+  }
+  /* In fullscreen mode inside iframe, keep controls readable with obsidian tokens */
+  .v3d:fullscreen .v3c,
+  .v3d.v3d-fs .v3c {
+    --accent: #d9a441;
+    --hl: rgba(217, 164, 65, 0.16);
   }
 
   /* ===== Liquid-Glass Floating Bottom Control Pill ===== */
@@ -224,21 +537,19 @@
     gap: 2px;
     padding: 4px;
     border-radius: 999px;
-    background: rgba(14, 14, 17, 0.76);
-    backdrop-filter: blur(20px) saturate(165%);
-    -webkit-backdrop-filter: blur(20px) saturate(165%);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--cgs-glass-bg);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
     box-shadow:
       0 12px 32px rgba(0, 0, 0, 0.52),
-      inset 0 1px 0 rgba(255, 255, 255, 0.10);
+      var(--cgs-glass-hi);
     transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
   }
   [data-theme="light"] .v3d-float-pill {
-    background: rgba(250, 250, 248, 0.84);
-    border: 1px solid rgba(24, 24, 27, 0.12);
     box-shadow:
-      0 10px 28px rgba(24, 24, 27, 0.14),
-      inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      0 10px 28px rgba(24, 24, 27, 0.15),
+      var(--cgs-glass-hi);
   }
   .v3d-pill-btn {
     height: 28px;
@@ -279,24 +590,46 @@
     transform: scale(0.97);
   }
   .v3d-pill-btn.active {
-    background: rgba(217, 164, 65, 0.16);
-    border-color: rgba(217, 164, 65, 0.42);
-    color: #e8c373;
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  }
-  [data-theme="light"] .v3d-pill-btn.active {
-    background: rgba(184, 132, 32, 0.14);
-    border-color: rgba(184, 132, 32, 0.40);
-    color: #8c6212;
   }
   .v3d-pill-sep {
     width: 1px;
     height: 14px;
-    background: rgba(255, 255, 255, 0.11);
+    background: var(--cgs-glass-border);
     margin: 0 2px;
   }
-  [data-theme="light"] .v3d-pill-sep {
-    background: rgba(24, 24, 27, 0.11);
+
+  /* ===== Polite Frosted-Glass Status Toast (Hands-Free / Actions) ===== */
+  #v3d-toast {
+    position: absolute;
+    left: 50%;
+    top: 12px;
+    transform: translate(-50%, -6px);
+    z-index: 52;
+    max-width: min(340px, calc(100% - 210px));
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
+    color: var(--cgs-ink);
+    font: 500 11.5px/1.3 var(--sans, system-ui, -apple-system, sans-serif);
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #v3d-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  #v3d-toast.warn {
+    border-color: var(--cgs-gold-border);
   }
 
   .local-picker {
@@ -332,7 +665,7 @@
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 </head>
-<body>
+<body data-tab="3d">
 <div id="unified3d-shell">
   <div id="v3d-stage"><div id="v3d-root"></div></div>
 
@@ -345,9 +678,12 @@
     <div id="v3d-controls"></div>
   </aside>
 
+  <!-- Polite Frosted-Glass Toast -->
+  <div id="v3d-toast" role="status" aria-live="polite"></div>
+
   <!-- Minimal Liquid-Glass Floating Control Pill -->
   <div class="v3d-float-pill" role="toolbar" aria-label="3D viewport quick controls">
-    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps & Camera">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <path d="M2 4h12M2 8h12M2 12h12"/>
         <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
@@ -379,6 +715,7 @@ import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 
 const qs = new URLSearchParams(location.search);
+const loadId = Number(qs.get("load_id") || 0) || 0;
 const themeParam = qs.get("theme");
 if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
@@ -391,6 +728,17 @@ const viewerModulePath =
   : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
   : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
   : "/portals/cgm/js/viewer3d.js";
+
+let cancelled = false;
+const catalogAbort = new AbortController();
+
+function postToParent(payload) {
+  if (cancelled) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ ...payload, loadId }, "*");
+  }
+}
+
 const { mount } = await import(viewerModulePath);
 const vizBaseParam = qs.get("viz_base") || "";
 const manifestUrlParam = qs.get("manifest_url") || "";
@@ -457,12 +805,13 @@ class UnifiedStudioApp extends EventTarget {
       azimuthDeg: Number(qs.get("azimuthDeg") ?? 38),
       inclinationDeg: Number(qs.get("inclinationDeg") ?? 64),
     };
+    const rawObjId = (qs.get("object_id") || "").replace(/^(ism|cgm|icm|igm)-/i, "");
     this.config = {
       viz: vizCfg,
       galaxy: {
         sim: qs.get("suite") || (mode === "local" ? "Local HDF5 (Rust)" : "TNG50-1"),
         redshift: Number(qs.get("redshift") ?? 0.0) || 0.0,
-        subhalo_id: qs.get("galaxy_name") || qs.get("object_id") || "488530",
+        subhalo_id: rawObjId || qs.get("galaxy_name") || "488530",
         R200c_kpc: this.halfKpc,
         Lhat: [0, 0, 1],
         xhat: [1, 0, 0],
@@ -486,16 +835,21 @@ class UnifiedStudioApp extends EventTarget {
     ];
   }
 
+  galaxy() {
+    return this.config.galaxy.subhalo_id;
+  }
+
   setHalfKpc(h) {
     if (Number.isFinite(h) && h > 0) this.halfKpc = h;
   }
 
   async loadHostedCatalog() {
-    if (mode !== "hosted" || !catalogUrlParam) return;
+    if (cancelled || mode !== "hosted" || !catalogUrlParam) return;
     try {
-      const resp = await fetch(catalogUrlParam);
-      if (!resp.ok) return;
+      const resp = await fetch(catalogUrlParam, { signal: catalogAbort.signal });
+      if (!resp.ok || cancelled) return;
       const raw = await resp.json();
+      if (cancelled) return;
       const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.sightlines) ? raw.sightlines : [];
       if (!rows.length) return;
       const r200 = this.halfKpc || 246.4;
@@ -519,7 +873,7 @@ class UnifiedStudioApp extends EventTarget {
         };
       });
     } catch {
-      // keep fallback rays
+      // keep fallback rays (or cancelled)
     }
   }
 
@@ -560,20 +914,43 @@ class UnifiedStudioApp extends EventTarget {
     };
     this.dispatchEvent(new CustomEvent("select", { detail: { id: e.id } }));
     syncPickerInputs(this.customRay);
-    if (opts.source !== "parent" && window.parent && window.parent !== window) {
-      window.parent.postMessage({
+    if (opts.source !== "parent") {
+      postToParent({
         type: "cgs-ray-selected",
         rayId: e.id,
         impactB: e.impactB,
         azimuthDeg: e.azimuthDeg,
         inclinationDeg: e.inclinationDeg,
-      }, "*");
+      });
     }
   }
 }
 
 const app = new UnifiedStudioApp();
 let viewer = null;
+let lastNonNoneLines = "selected";
+
+const shell = document.getElementById("unified3d-shell");
+const root = document.getElementById("v3d-root");
+const controls = document.getElementById("v3d-controls");
+const drawer = document.getElementById("v3d-controls-drawer");
+const toastEl = document.getElementById("v3d-toast");
+const pillControlsBtn = document.getElementById("pill-controls");
+const pillHandsFreeBtn = document.getElementById("pill-handsfree");
+const pillRecenterBtn = document.getElementById("pill-recenter");
+const drawerCloseBtn = document.getElementById("pill-close-drawer");
+
+let toastTimer = 0;
+function showToast(text, { warn = false, durationMs = 3400 } = {}) {
+  if (!toastEl) return;
+  toastEl.textContent = text;
+  toastEl.classList.toggle("warn", warn);
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.remove("show");
+  }, durationMs);
+}
 
 function syncPickerInputs(r) {
   const bEl = document.getElementById("lp-b");
@@ -621,35 +998,82 @@ function attachRayPicker() {
     syncPickerInputs(app.customRay);
     viewer?.refreshLines?.();
     viewer?.select?.("custom-ray");
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({
-        type: "cgs-ray-selected",
-        rayId: "custom-ray",
-        ...app.customRay,
-      }, "*");
-    }
+    postToParent({
+      type: "cgs-ray-selected",
+      rayId: "custom-ray",
+      ...app.customRay,
+    });
   };
   for (const id of ["lp-b", "lp-az", "lp-inc"]) {
     document.getElementById(id)?.addEventListener("input", onInput);
   }
 }
 
-const root = document.getElementById("v3d-root");
-const controls = document.getElementById("v3d-controls");
-const drawer = document.getElementById("v3d-controls-drawer");
-const pillControlsBtn = document.getElementById("pill-controls");
-const pillHandsFreeBtn = document.getElementById("pill-handsfree");
-const pillRecenterBtn = document.getElementById("pill-recenter");
-const drawerCloseBtn = document.getElementById("pill-close-drawer");
-
 let drawerOpen = false;
 function setDrawerOpen(open, { silent = false } = {}) {
   drawerOpen = !!open;
   drawer?.classList.toggle("open", drawerOpen);
   drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  shell?.classList.toggle("drawer-open", drawerOpen);
   pillControlsBtn?.classList.toggle("active", drawerOpen);
   pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
+  if (drawerOpen) {
+    // Ensure TF editor canvas repaints cleanly once visible inside the slide-over drawer
+    requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
+  }
   if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
+}
+
+async function triggerHandsFree() {
+  const headBtn = document.getElementById("v3-head");
+  if (!viewer || !headBtn) {
+    showToast("3D stage is still initializing — try Hands-Free in a moment.", { warn: true });
+    return;
+  }
+  const wasActive = headBtn.getAttribute("aria-pressed") === "true";
+  if (wasActive) {
+    headBtn.click();
+    showToast("Hands-Free tracking stopped.");
+    return;
+  }
+  // Check camera availability gracefully so headless / camera-less desktops get a polite toast
+  const isTouchOnly =
+    window.matchMedia("(pointer: coarse)").matches &&
+    !window.matchMedia("(any-pointer: fine)").matches;
+  if (!isTouchOnly) {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
+      showToast("Hands-Free requires webcam access (unavailable in this browser context).", { warn: true });
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
+      if (!hasCam) {
+        showToast("No webcam detected — connect a camera to use Hands-Free head & hand tracking.", { warn: true });
+        return;
+      }
+    } catch {
+      showToast("Camera access unavailable — allow webcam permissions for Hands-Free tracking.", { warn: true });
+      return;
+    }
+  }
+  headBtn.click();
+  // Guard against silent module load failure in headctl.js
+  window.setTimeout(() => {
+    if (cancelled) return;
+    const nowActive = headBtn.getAttribute("aria-pressed") === "true";
+    const nativePill = document.querySelector(".v3d-hc");
+    if (!nowActive && !nativePill) {
+      showToast("Hands-Free could not start — verify camera availability and permissions.", { warn: true });
+    }
+  }, 600);
+}
+
+function triggerRecenter() {
+  sfx("snap");
+  if (viewer?.setPreset) {
+    viewer.setPreset("reset");
+  }
 }
 
 pillControlsBtn?.addEventListener("click", (e) => {
@@ -661,42 +1085,100 @@ drawerCloseBtn?.addEventListener("click", (e) => {
   setDrawerOpen(false);
 });
 pillRecenterBtn?.addEventListener("click", () => {
-  sfx("click");
-  viewer?.setPreset?.("reset");
+  triggerRecenter();
 });
 pillHandsFreeBtn?.addEventListener("click", () => {
-  sfx("click");
-  document.getElementById("v3-head")?.click();
+  sfx("press");
+  void triggerHandsFree();
 });
 
 window.addEventListener("keydown", (e) => {
+  const tag = e.target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
   if (e.key === "Escape" && drawerOpen) {
     setDrawerOpen(false);
+    return;
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "h" || e.key === "H") {
+    e.preventDefault();
+    sfx("press");
+    void triggerHandsFree();
   }
 });
 
-function bindHandsFreeSync() {
+let headObserver = null;
+let orbitObserver = null;
+
+function bindViewerObservers() {
   const headBtn = document.getElementById("v3-head");
-  if (!headBtn || !pillHandsFreeBtn) return;
-  const sync = () => {
-    const active = headBtn.getAttribute("aria-pressed") === "true";
-    pillHandsFreeBtn.classList.toggle("active", active);
-    pillHandsFreeBtn.setAttribute("aria-pressed", String(active));
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ type: "cgs-handsfree-state", active }, "*");
+  if (headBtn && pillHandsFreeBtn) {
+    const syncHead = () => {
+      const active = headBtn.getAttribute("aria-pressed") === "true";
+      pillHandsFreeBtn.classList.toggle("active", active);
+      pillHandsFreeBtn.setAttribute("aria-pressed", String(active));
+      postToParent({ type: "cgs-handsfree-state", active });
+    };
+    syncHead();
+    headObserver?.disconnect();
+    headObserver = new MutationObserver(syncHead);
+    headObserver.observe(headBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  }
+
+  const orbitBtn = document.getElementById("v3-orbit");
+  if (orbitBtn) {
+    const syncOrbit = () => {
+      const active = orbitBtn.getAttribute("aria-pressed") === "true";
+      postToParent({ type: "cgs-orbit-state", active });
+    };
+    syncOrbit();
+    orbitObserver?.disconnect();
+    orbitObserver = new MutationObserver(syncOrbit);
+    orbitObserver.observe(orbitBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  }
+
+  const linesSelect = document.getElementById("v3-lines");
+  linesSelect?.addEventListener("change", () => {
+    if (linesSelect.value && linesSelect.value !== "none") {
+      lastNonNoneLines = linesSelect.value;
     }
-  };
-  sync();
-  const obs = new MutationObserver(sync);
-  obs.observe(headBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  });
+
+  // Close drawer cleanly if stage save popover is opened so they never collide
+  const saveStageBtn = document.getElementById("v3-save-stage");
+  saveStageBtn?.addEventListener("click", () => {
+    if (drawerOpen) setDrawerOpen(false, { silent: true });
+  });
 }
 
+function disposeStage() {
+  if (cancelled) return;
+  cancelled = true;
+  catalogAbort.abort();
+  headObserver?.disconnect();
+  orbitObserver?.disconnect();
+  try {
+    viewer?.dispose?.();
+  } catch {
+    // ignore disposal error during navigation
+  }
+  viewer = null;
+}
+
+window.addEventListener("pagehide", disposeStage);
+window.addEventListener("beforeunload", disposeStage);
+
 app.loadHostedCatalog().finally(() => {
+  if (cancelled) return;
   mount(root, app, {
     controls,
     viz: app.config.viz,
     species: qs.get("species") || "nH",
   }).then((v) => {
+    if (cancelled) {
+      try { v?.dispose?.(); } catch { /* ignore */ }
+      return;
+    }
     viewer = v;
     const h0 = v.manifest?.levels?.L0?.half_kpc;
     if (h0) {
@@ -706,46 +1188,69 @@ app.loadHostedCatalog().finally(() => {
     }
     window.__unified3dViewer = v;
     attachRayPicker();
-    bindHandsFreeSync();
-    if (window.parent && window.parent !== window) {
-      window.parent.postMessage({
-        type: "cgs-unified3d-ready",
-        mode,
-        snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
-        halfKpc: h0 ?? app.halfKpc,
-      }, "*");
-    }
+    bindViewerObservers();
+    postToParent({
+      type: "cgs-unified3d-ready",
+      mode,
+      snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
+      halfKpc: h0 ?? app.halfKpc,
+    });
   }).catch((err) => {
-    console.error("[unified3d] mount failed:", err);
+    if (!cancelled) {
+      console.error("[unified3d] mount failed:", err);
+      showToast("3D stage failed to initialize. Check console for details.", { warn: true, durationMs: 5000 });
+    }
   });
 });
 
 window.addEventListener("message", (ev) => {
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
+  if (msg.type === "cgs-cancel-load") {
+    disposeStage();
+    return;
+  }
+  if (cancelled) return;
+
   if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+    document.documentElement.classList.add("theme-switching");
     document.documentElement.dataset.theme = msg.theme;
+    void document.documentElement.offsetWidth;
+    requestAnimationFrame(() => {
+      document.documentElement.classList.remove("theme-switching");
+      viewer?.tfEditor?.redraw?.();
+    });
   } else if (msg.type === "cgs-recenter") {
-    viewer?.setPreset?.("reset");
+    triggerRecenter();
   } else if (msg.type === "cgs-toggle-controls") {
     setDrawerOpen(typeof msg.open === "boolean" ? msg.open : !drawerOpen);
   } else if (msg.type === "cgs-toggle-handsfree") {
-    document.getElementById("v3-head")?.click();
+    void triggerHandsFree();
   } else if (msg.type === "cgs-toggle-layer") {
-    if (msg.layer === "stars" && typeof msg.value === "boolean") {
+    if (msg.layer === "gas" && typeof msg.value === "boolean") {
+      viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });
+    } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ on: msg.value });
     } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
       viewer?.setStars?.({ dust: msg.value });
+    } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
+      viewer?.setStars?.({ dustLaw: msg.value });
     } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
-      const cb = document.getElementById("v3-r200");
-      if (cb && cb.checked !== msg.value) cb.click();
+      if (viewer?.setGuides) {
+        viewer.setGuides({ ring: msg.value });
+      } else {
+        const cb = document.getElementById("v3-guides");
+        if (cb && cb.checked !== msg.value) cb.click();
+      }
     } else if (msg.layer === "sightline" && typeof msg.value === "boolean") {
-      const cb = document.getElementById("v3-lines");
-      if (cb && cb.checked !== msg.value) cb.click();
+      viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
     }
   } else if (msg.type === "cgs-set-orbit" && typeof msg.value === "boolean") {
-    const cb = document.getElementById("v3-orbit");
-    if (cb && cb.checked !== msg.value) cb.click();
+    const orbBtn = document.getElementById("v3-orbit");
+    if (orbBtn) {
+      const isOn = orbBtn.getAttribute("aria-pressed") === "true";
+      if (isOn !== msg.value) orbBtn.click();
+    }
   } else if (msg.type === "cgs-export-png") {
     const canvas = viewer?.canvas;
     if (canvas) {
@@ -790,6 +1295,7 @@ window.addEventListener("message", (ev) => {
     nextUrl.searchParams.set("azimuthDeg", String(app.customRay.azimuthDeg));
     nextUrl.searchParams.set("inclinationDeg", String(app.customRay.inclinationDeg));
     nextUrl.searchParams.set("_v", String(Date.now()));
+    disposeStage();
     location.replace(nextUrl.toString());
   }
 });
