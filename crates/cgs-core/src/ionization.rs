@@ -434,8 +434,8 @@ impl IonId {
 
     pub fn from_name(s: &str) -> Option<Self> {
         let key = s.trim().to_ascii_lowercase().replace([' ', '_', '-'], "");
-        match key.as_str() {
-            "hi" | "lya" | "hi1216" => Some(Self::HI),
+        let lookup = |k: &str| match k {
+            "hi" | "lya" | "lyalpha" | "hi1216" => Some(Self::HI),
             "oi" | "oi1302" => Some(Self::OI),
             "mgii" | "mgii2796" => Some(Self::MgII),
             "feii" | "feii2600" => Some(Self::FeII),
@@ -452,7 +452,26 @@ impl IonId {
             "oviii" | "oviii18.97" | "oviii1897" => Some(Self::OVIII),
             "fexvii" | "fexvii15.01" | "fexvii1501" => Some(Self::FeXVII),
             _ => None,
+        };
+        if let Some(ion) = lookup(&key) {
+            return Some(ion);
         }
+        // Fallback: allow flexible ion+wavelength strings such as "OVI 1038", "CIV 1551",
+        // "MgII 2796/03", or "O VI 1031.9 A" by stripping a trailing numeric wavelength suffix.
+        let alpha_end = key
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(key.len());
+        if alpha_end > 0 && alpha_end < key.len() {
+            let prefix = &key[..alpha_end];
+            let suffix = &key[alpha_end..];
+            let suffix_is_wavelength = suffix
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '/' | 'a' | 'å'));
+            if suffix_is_wavelength {
+                return lookup(prefix);
+            }
+        }
+        None
     }
 }
 
@@ -651,6 +670,118 @@ pub fn all_16_ion_densities(
     out
 }
 
+/// Exact 2D `(log10 T, log10 nH)` CLOUDY c17.03 ionization fraction slice at fixed redshift `z`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyIonSlice {
+    pub ion: String,
+    pub z: f64,
+    pub log_nh_axis: Vec<f64>,
+    pub log_t_axis: Vec<f64>,
+    pub grid: Vec<Vec<f64>>,
+    pub f_max: f64,
+    pub cie_peak_log_t: f64,
+    pub pie_peak_log_nh: f64,
+}
+
+/// Query the exact embedded CLOUDY c17.03 `cloudy_ions_16.bin` LUT across the full
+/// `(log10 T, log10 nH)` plane at solar metallicity (`log Z/Zsun = 0`) and redshift `z`.
+///
+/// Returns `grid[i_t][i_nh]` with shape `log_t_axis.len() × log_nh_axis.len()` (`61 × 56`)
+/// containing linear ionization fractions in `[0.0, 1.0]`, together with `f_max`,
+/// `cie_peak_log_t` (peak temperature at high density `log10 nH >= -1.0`), and
+/// `pie_peak_log_nh` (peak density in the cool photoionized band `log10 T in [4.0, 4.6]`).
+pub fn ion_fraction_slice(ion_name: &str, z: f64) -> Option<CloudyIonSlice> {
+    let ion = IonId::from_name(ion_name)?;
+    let ion_idx = ion.index();
+    let z_eff = if z.is_finite() {
+        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+    } else {
+        0.0
+    };
+
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    let log_nh_axis: Vec<f64> = (0..NH_LEN)
+        .map(|i| round6(NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64)))
+        .collect();
+    let log_t_axis: Vec<f64> = (0..T_LEN)
+        .map(|i| round6(T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64)))
+        .collect();
+
+    let mut grid = Vec::with_capacity(T_LEN);
+    let mut f_max = 0.0_f64;
+
+    // Per-temperature peak fraction in the high-density CIE regime (log10 nH >= -1.0)
+    // and per-density peak fraction in the cool photoionized band (log10 T in [4.0, 4.6]).
+    let mut cie_profile = vec![0.0_f64; T_LEN];
+    let mut pie_profile = vec![0.0_f64; NH_LEN];
+    let mut best_cie_f = 0.0_f64;
+    let mut best_pie_f = 0.0_f64;
+
+    for (i_t, &log_t) in log_t_axis.iter().enumerate() {
+        let mut row = Vec::with_capacity(NH_LEN);
+        let in_pie_t_band = (4.0 - 1e-9..=4.6 + 1e-9).contains(&log_t);
+
+        for (i_nh, &log_nh) in log_nh_axis.iter().enumerate() {
+            let coords = InterpCoords4D::from_log(log_nh, 0.0, log_t, z_eff);
+            let f_val = coords.eval_fraction(ion_idx);
+            row.push(f_val);
+
+            if f_val > f_max {
+                f_max = f_val;
+            }
+            if log_nh >= -1.0 - 1e-9 && f_val > cie_profile[i_t] {
+                cie_profile[i_t] = f_val;
+                if f_val > best_cie_f {
+                    best_cie_f = f_val;
+                }
+            }
+            if in_pie_t_band && f_val > pie_profile[i_nh] {
+                pie_profile[i_nh] = f_val;
+                if f_val > best_pie_f {
+                    best_pie_f = f_val;
+                }
+            }
+        }
+        grid.push(row);
+    }
+
+    // Compute peak centroids (handles both sharp peaks like O VI and flat f~1.0 plateaus like Mg II / O VII).
+    let weighted_peak = |axis: &[f64], profile: &[f64], max_val: f64, fallback: f64| -> f64 {
+        if max_val <= 0.0 {
+            return fallback;
+        }
+        let thresh = 0.90 * max_val;
+        let mut w_sum = 0.0_f64;
+        let mut x_sum = 0.0_f64;
+        for (&x, &f) in axis.iter().zip(profile.iter()) {
+            if f >= thresh {
+                let w = (f / max_val).powi(4);
+                w_sum += w;
+                x_sum += w * x;
+            }
+        }
+        if w_sum > 0.0 {
+            round6(x_sum / w_sum)
+        } else {
+            fallback
+        }
+    };
+
+    let cie_peak_log_t = weighted_peak(&log_t_axis, &cie_profile, best_cie_f, ion.spec().log_t_cie);
+    let pie_peak_log_nh = weighted_peak(&log_nh_axis, &pie_profile, best_pie_f, log_nh_axis[0]);
+
+    Some(CloudyIonSlice {
+        ion: ion.spec().name.to_string(),
+        z: z_eff,
+        log_nh_axis,
+        log_t_axis,
+        grid,
+        f_max,
+        cie_peak_log_t,
+        pie_peak_log_nh,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -742,5 +873,89 @@ mod tests {
         let f_hi_hot = ion_fraction(IonId::HI, 1e-4, 1.0e6, 0.0);
         assert!(f_hi_cold > 0.9, "Dense cold gas should be neutral: {f_hi_cold}");
         assert!(f_hi_hot < 1e-5, "Hot diffuse gas should be ionized: {f_hi_hot}");
+    }
+
+    #[test]
+    fn test_cloudy_ion_slice_ovi_cie_peak() {
+        let slice = ion_fraction_slice("OVI", 0.0).expect("OVI slice");
+        assert_eq!(slice.ion, "OVI");
+        assert_eq!(slice.z, 0.0);
+        assert!(
+            (5.2..=5.7).contains(&slice.cie_peak_log_t),
+            "OVI CIE peak log T = {:.3}, expected [5.2, 5.7]",
+            slice.cie_peak_log_t
+        );
+        assert!(
+            slice.f_max > 0.1,
+            "OVI f_max = {:.4}, expected > 0.1",
+            slice.f_max
+        );
+
+        // Flexible ion name normalization should yield identical OVI slice
+        let alt1 = ion_fraction_slice("OVI 1032", 0.0).expect("OVI 1032 slice");
+        let alt2 = ion_fraction_slice("O VI", 0.0).expect("O VI slice");
+        assert_eq!(alt1.ion, "OVI");
+        assert_eq!(alt2.ion, "OVI");
+        assert!((alt1.cie_peak_log_t - slice.cie_peak_log_t).abs() < 1e-12);
+        assert!((alt2.f_max - slice.f_max).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_cloudy_ion_slice_mgii_cool_peak() {
+        let slice = ion_fraction_slice("MgII 2796", 0.0).expect("MgII slice");
+        assert_eq!(slice.ion, "MgII");
+        assert!(
+            (3.5..=4.5).contains(&slice.cie_peak_log_t),
+            "MgII cool CIE peak log T = {:.3}, expected [3.5, 4.5]",
+            slice.cie_peak_log_t
+        );
+        assert!(
+            slice.f_max > 0.3,
+            "MgII f_max = {:.4}, expected > 0.3",
+            slice.f_max
+        );
+    }
+
+    #[test]
+    fn test_cloudy_ion_slice_ovii_hot_peak() {
+        let slice = ion_fraction_slice("OVII 21.6", 0.0).expect("OVII slice");
+        assert_eq!(slice.ion, "OVII");
+        assert!(
+            (5.7..=6.5).contains(&slice.cie_peak_log_t),
+            "OVII hot CIE peak log T = {:.3}, expected [5.7, 6.5]",
+            slice.cie_peak_log_t
+        );
+        assert!(
+            slice.f_max > 0.5,
+            "OVII f_max = {:.4}, expected > 0.5",
+            slice.f_max
+        );
+    }
+
+    #[test]
+    fn test_cloudy_ion_slice_grid_shape_and_bounds() {
+        for name in ["HI 1216", "C IV", "OVI", "NeVIII 770", "FeXVII 15.01"] {
+            let slice = ion_fraction_slice(name, 1.0)
+                .unwrap_or_else(|| panic!("expected valid slice for {name}"));
+            assert_eq!(slice.log_t_axis.len(), T_LEN);
+            assert_eq!(slice.log_nh_axis.len(), NH_LEN);
+            assert_eq!(slice.grid.len(), slice.log_t_axis.len());
+            assert!(slice.f_max.is_finite() && (0.0..=1.0).contains(&slice.f_max));
+            assert!(
+                slice.pie_peak_log_nh.is_finite()
+                    && (NH_MIN..=NH_MAX).contains(&slice.pie_peak_log_nh)
+            );
+            for row in &slice.grid {
+                assert_eq!(row.len(), slice.log_nh_axis.len());
+                for &val in row {
+                    assert!(
+                        val.is_finite() && (0.0..=1.0).contains(&val),
+                        "Invalid grid fraction {val} for {name}"
+                    );
+                }
+            }
+        }
+        assert!(ion_fraction_slice("UNKNOWN_ION", 0.0).is_none());
+        assert!(ion_fraction_slice("", 0.0).is_none());
     }
 }

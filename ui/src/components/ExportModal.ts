@@ -16,6 +16,7 @@ export interface ExportContext {
   capture3dDataUrl: () => Promise<string | null>;
   captureRightCanvases: () => HTMLCanvasElement[];
   serializeSession: () => Record<string, unknown>;
+  getCatalogRows?: () => Array<Record<string, string | number>>;
 }
 
 export interface ExportModalOptions {
@@ -125,6 +126,68 @@ function loadImageFromDataUrl(dataUrl: string | null): Promise<HTMLImageElement 
     img.onerror = () => resolve(null);
     img.src = dataUrl;
   });
+}
+
+const CATALOG_PRIORITY_COLUMNS = [
+  'ray_id',
+  'sightline_id',
+  'object',
+  'scale',
+  'suite',
+  'redshift',
+  'b_kpc',
+  'b_over_r200c',
+  'b_over_r200',
+  'angle_deg',
+  'azimuth_deg',
+  'inclination_deg',
+] as const;
+
+function escapeCsvCell(value: string | number | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? String(value) : '';
+  }
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+export function buildCatalogCsv(
+  rows: Array<Record<string, string | number>>,
+): { csv: string; columns: string[] } {
+  const priorityPresent = new Set<string>();
+  const extraCols: string[] = [];
+  const extraSeen = new Set<string>();
+
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    for (const key of Object.keys(row)) {
+      if ((CATALOG_PRIORITY_COLUMNS as readonly string[]).includes(key)) {
+        priorityPresent.add(key);
+      } else if (!extraSeen.has(key)) {
+        extraSeen.add(key);
+        extraCols.push(key);
+      }
+    }
+  }
+
+  const columns: string[] = [
+    ...CATALOG_PRIORITY_COLUMNS.filter((col) => priorityPresent.has(col)),
+    ...extraCols,
+  ];
+
+  const lines: string[] = [columns.map((col) => escapeCsvCell(col)).join(',')];
+  for (const row of rows) {
+    lines.push(columns.map((col) => escapeCsvCell(row?.[col])).join(','));
+  }
+
+  return {
+    csv: `${lines.join('\r\n')}\r\n`,
+    columns,
+  };
 }
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
@@ -439,6 +502,37 @@ function ensureExportModalStyles(): void {
     .export-status.is-error {
       color: #f87171;
     }
+    .export-catalog-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      background: var(--bg-canvas);
+    }
+    .export-catalog-info {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      min-width: 0;
+      flex: 1 1 260px;
+    }
+    .export-catalog-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    .export-catalog-meta {
+      font-size: 10.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -456,6 +550,9 @@ export class ExportModal {
   private figureMetaEl!: HTMLElement;
   private figureStatusEl!: HTMLElement;
   private downloadPngBtn!: HTMLButtonElement;
+  private exportCatalogBtn!: HTMLButtonElement;
+  private catalogStatusEl!: HTMLElement;
+  private catalogMetaEl!: HTMLElement;
   private sessionSummaryEl!: HTMLElement;
   private sessionStatusEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
@@ -614,6 +711,15 @@ export class ExportModal {
             </div>
 
             <div class="export-session-grid" data-session-summary></div>
+
+            <div class="export-catalog-card" data-catalog-export-panel>
+              <div class="export-catalog-info">
+                <div class="export-catalog-title">Full Halo Sightline Catalog (RFC-4180 CSV)</div>
+                <div class="export-catalog-meta mono" data-catalog-export-meta>
+                  ray_id · b_kpc · b_over_r200c · angle_deg · ion logN columns
+                </div>
+              </div>
+            </div>
           </section>
         </div>
 
@@ -639,8 +745,16 @@ export class ExportModal {
               data-session-save
               title="Download reproducible .cgs-session.json workspace snapshot"
             >Save Session (.json)</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              style="height:28px;padding:0 11px;"
+              data-export-catalog-csv
+              title="Download RFC-4180 CSV catalog of all sightlines in the active halo"
+            >Export Catalog CSV</button>
             <span class="export-status mono" data-export-status role="status" aria-live="polite"></span>
             <span class="export-status mono" data-session-status role="status" aria-live="polite" hidden></span>
+            <span class="export-status mono" data-export-catalog-status role="status" aria-live="polite" hidden></span>
           </div>
           <div class="export-actions">
             <button
@@ -662,6 +776,9 @@ export class ExportModal {
     this.figureMetaEl = this.el.querySelector('[data-slot="figure-meta"]')!;
     this.figureStatusEl = this.el.querySelector('[data-export-status]')!;
     this.downloadPngBtn = this.el.querySelector('[data-export-download-png]')!;
+    this.exportCatalogBtn = this.el.querySelector('[data-export-catalog-csv]')!;
+    this.catalogStatusEl = this.el.querySelector('[data-export-catalog-status]')!;
+    this.catalogMetaEl = this.el.querySelector('[data-catalog-export-meta]')!;
     this.sessionSummaryEl = this.el.querySelector('[data-session-summary]')!;
     this.sessionStatusEl = this.el.querySelector('[data-session-status]')!;
     this.fileInputEl = this.el.querySelector('[data-session-load-input]')!;
@@ -727,6 +844,11 @@ export class ExportModal {
       this.saveSessionJson();
     });
 
+    this.exportCatalogBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.exportCatalogCsv();
+    });
+
     this.el.querySelector('[data-session-load-btn]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.fileInputEl.click();
@@ -766,6 +888,7 @@ export class ExportModal {
     this.renderSessionSummary(ctx);
     this.setFigureStatus('');
     this.setSessionStatus('');
+    this.setCatalogStatus('');
 
     this.openState = true;
     this.el.classList.add('open');
@@ -928,15 +1051,80 @@ export class ExportModal {
   }
 
   private setFigureStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    if (text) this.setCatalogStatus('');
     this.figureStatusEl.textContent = text;
     this.figureStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.figureStatusEl.classList.toggle('is-error', tone === 'error');
   }
 
   private setSessionStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    if (text) this.setCatalogStatus('');
     this.sessionStatusEl.textContent = text;
     this.sessionStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.sessionStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private setCatalogStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    this.catalogStatusEl.textContent = text;
+    this.catalogStatusEl.hidden = text.length === 0;
+    this.catalogStatusEl.classList.toggle('is-ok', tone === 'ok');
+    this.catalogStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private updateCatalogMeta(ctx: ExportContext): void {
+    if (!ctx.getCatalogRows) {
+      this.catalogMetaEl.textContent = 'No sightline catalog provider attached for this view';
+      return;
+    }
+    try {
+      const rows = ctx.getCatalogRows() ?? [];
+      if (!Array.isArray(rows) || rows.length === 0) {
+        this.catalogMetaEl.textContent = `0 sightlines loaded for ${ctx.galaxyLabel}`;
+        return;
+      }
+      const keySet = new Set<string>();
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        for (const key of Object.keys(row)) keySet.add(key);
+      }
+      const logNCols = Array.from(keySet).filter((k) => k.startsWith('logN_'));
+      const colSummary =
+        logNCols.length > 0
+          ? `${keySet.size} columns (${logNCols.length} ion logN columns)`
+          : `${keySet.size} columns (${Array.from(keySet).slice(0, 6).join(', ')})`;
+      this.catalogMetaEl.textContent = `${rows.length} sightlines ready · ${colSummary}`;
+    } catch {
+      this.catalogMetaEl.textContent = 'ray_id · b_kpc · b_over_r200c · angle_deg · ion logN columns';
+    }
+  }
+
+  private exportCatalogCsv(): void {
+    const ctx = this.opts.getContext();
+    this.figureStatusEl.textContent = '';
+    this.sessionStatusEl.textContent = '';
+
+    if (typeof ctx.getCatalogRows !== 'function') {
+      this.setCatalogStatus('Sightline catalog unavailable', 'error');
+      return;
+    }
+
+    try {
+      const rows = ctx.getCatalogRows();
+      if (!Array.isArray(rows) || rows.length === 0) {
+        this.setCatalogStatus(`No sightlines available for ${ctx.galaxyLabel}`, 'error');
+        return;
+      }
+
+      const { csv } = buildCatalogCsv(rows);
+      const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
+      const filename = `cosmic-gas-catalog-${slug}.csv`;
+      triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
+      this.updateCatalogMeta(ctx);
+      this.setCatalogStatus(`Exported ${rows.length} sightlines ✓`, 'ok');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setCatalogStatus(`CSV export failed: ${msg}`, 'error');
+    }
   }
 
   async refreshPreview(): Promise<void> {
@@ -1489,6 +1677,7 @@ export class ExportModal {
       frag.appendChild(el);
     }
     this.sessionSummaryEl.appendChild(frag);
+    this.updateCatalogMeta(ctx);
   }
 
   private saveSessionJson(): void {

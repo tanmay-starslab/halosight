@@ -427,7 +427,6 @@ function ensureObservatoryStyles(): void {
       font-size: 9px;
       font-weight: 600;
       letter-spacing: 0.05em;
-      text-transform: uppercase;
       color: var(--text-secondary);
       flex-shrink: 0;
     }
@@ -1480,11 +1479,7 @@ export class SpectraPane {
         const sigCol = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
         const sigStr = m.nSigma >= 20 ? `${Math.round(m.nSigma)}σ` : `${m.nSigma.toFixed(1)}σ`;
         const lamObsStr = formatObservedWavelengthA(lamObsA);
-        const lamRestStr = formatObservedWavelengthA(spec.wavelengthA);
-        const lamDetail =
-          obsState.zObs > 0.001
-            ? `λ_obs <span data-obs-lambda>${lamObsStr} Å</span> · λ₀ ${lamRestStr}`
-            : `λ_obs <span data-obs-lambda>${lamObsStr} Å</span>`;
+        const lamDetail = `λ_obs <span data-obs-lambda>${lamObsStr} Å</span>`;
         const badgeClass = inBand ? 'is-in' : 'is-out';
         const badgeText = inBand ? 'IN BAND' : 'OUT OF BAND';
 

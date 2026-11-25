@@ -1,4 +1,4 @@
-import { checkForUpdates } from '../api/client';
+import { API_BASE, checkForUpdates } from '../api/client';
 import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import type { HelpTabId, UpdateCheckResult } from '../types';
@@ -155,14 +155,196 @@ async function copyTextReliable(text: string): Promise<boolean> {
   }
 }
 
+const HELP_CACHE_STYLE_ID = 'cgs-help-cache-styles';
+const SCALE_ORDER = ['ISM', 'CGM', 'ICM', 'IGM'] as const;
+
+interface CacheStatsPayload {
+  cache_dir?: string;
+  cache_files: number;
+  cache_mb: number;
+  scales?: Record<string, number | { files?: number; mb?: number }>;
+  core_version: string;
+  process_rss_mb?: number | null;
+}
+
+interface CacheClearPayload {
+  ok?: boolean;
+  cleared_files?: number;
+  removed_files?: number;
+  deleted_files?: number;
+  files_removed?: number;
+  files_cleared?: number;
+  files?: number;
+  count?: number;
+  cleared_mb?: number;
+  freed_mb?: number;
+  removed_mb?: number;
+  mb_freed?: number;
+  mb_cleared?: number;
+  mb?: number;
+  cleared_bytes?: number;
+  freed_bytes?: number;
+  removed_bytes?: number;
+  bytes_freed?: number;
+  bytes?: number;
+}
+
+function formatCacheMb(mb: number): string {
+  const safe = Number.isFinite(mb) ? Math.max(0, mb) : 0;
+  if (safe > 0 && safe < 0.1) return safe.toFixed(2);
+  return safe.toFixed(1);
+}
+
+function firstFiniteNumber(...candidates: unknown[]): number | null {
+  for (const c of candidates) {
+    if (typeof c === 'number' && Number.isFinite(c)) return c;
+  }
+  return null;
+}
+
+function extractScaleBreakdown(
+  scales: CacheStatsPayload['scales'],
+): Array<{ key: string; files: number }> {
+  if (!scales || typeof scales !== 'object') return [];
+  const entries: Array<{ key: string; files: number }> = [];
+  for (const [rawKey, val] of Object.entries(scales)) {
+    const count =
+      typeof val === 'number'
+        ? val
+        : val && typeof val === 'object' && typeof val.files === 'number'
+          ? val.files
+          : NaN;
+    if (Number.isFinite(count) && count > 0) {
+      entries.push({ key: rawKey, files: Math.round(count) });
+    }
+  }
+  entries.sort((a, b) => {
+    const ai = SCALE_ORDER.indexOf(a.key.toUpperCase() as (typeof SCALE_ORDER)[number]);
+    const bi = SCALE_ORDER.indexOf(b.key.toUpperCase() as (typeof SCALE_ORDER)[number]);
+    if (ai !== -1 && bi !== -1) return ai - bi;
+    if (ai !== -1) return -1;
+    if (bi !== -1) return 1;
+    return a.key.localeCompare(b.key);
+  });
+  return entries;
+}
+
+function ensureHelpModalCacheStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(HELP_CACHE_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = HELP_CACHE_STYLE_ID;
+  style.textContent = `
+    .help-cache-section {
+      flex-shrink: 0;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .help-cache-info {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+      flex: 1 1 320px;
+    }
+    .help-cache-header-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .help-cache-title {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+    }
+    .help-cache-summary {
+      font-size: 11.5px;
+      color: var(--text-primary);
+      line-height: 1.35;
+      word-break: break-word;
+    }
+    .help-cache-summary.is-muted {
+      color: var(--text-muted);
+    }
+    .help-cache-scales {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+    }
+    .help-cache-scale-pill {
+      font-size: 10px;
+      line-height: 1;
+      padding: 3px 6px;
+      border-radius: 4px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+    }
+    .help-cache-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    .help-cache-feedback {
+      font-size: 11px;
+      color: var(--text-secondary);
+    }
+    .help-cache-feedback.is-ok {
+      color: var(--emerald);
+    }
+    .help-cache-feedback.is-error {
+      color: #f87171;
+    }
+    .help-cache-clear-btn {
+      height: 27px;
+      padding: 0 11px;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+    .help-cache-clear-btn.is-confirm {
+      border-color: rgba(248, 113, 113, 0.55);
+      background: rgba(248, 113, 113, 0.16);
+      color: #fca5a5;
+    }
+    [data-theme='light'] .help-cache-clear-btn.is-confirm {
+      border-color: rgba(220, 38, 38, 0.45);
+      background: rgba(220, 38, 38, 0.1);
+      color: #b91c1c;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 export class HelpModal {
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
   private tabListEl!: HTMLElement;
   private contentEl!: HTMLElement;
   private updateBodyEl!: HTMLElement;
+  private cacheSummaryEl!: HTMLElement;
+  private cacheScalesEl!: HTMLElement;
+  private cacheFeedbackEl!: HTMLElement;
+  private cacheClearBtn!: HTMLButtonElement;
+
+  private statsReqId = 0;
+  private lastStats: CacheStatsPayload | null = null;
+  private clearState: 'idle' | 'confirm' | 'clearing' = 'idle';
+  private clearConfirmTimer: number | null = null;
+  private openingFromMethod = false;
 
   constructor() {
+    ensureHelpModalCacheStyles();
+
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
@@ -179,6 +361,12 @@ export class HelpModal {
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
+          if (changed.has('helpModalOpen') && !this.openingFromMethod) {
+            this.resetClearConfirm();
+            void this.refreshCacheStats();
+          }
+        } else if (changed.has('helpModalOpen')) {
+          this.resetClearConfirm();
         }
       }
       if (changed.has('updateModalOpen')) {
@@ -189,6 +377,22 @@ export class HelpModal {
         }
       }
     });
+  }
+
+  open(tab?: HelpTabId): void {
+    this.openingFromMethod = true;
+    try {
+      store.openHelp(tab ?? store.get().helpTab);
+    } finally {
+      this.openingFromMethod = false;
+    }
+    this.resetClearConfirm();
+    void this.refreshCacheStats();
+  }
+
+  close(): void {
+    this.resetClearConfirm();
+    store.patch({ helpModalOpen: false });
   }
 
   private renderHelp(): void {
@@ -211,11 +415,39 @@ export class HelpModal {
           <aside class="help-sidebar" data-slot="tab-list" role="tablist" aria-label="Documentation sections" aria-orientation="vertical"></aside>
           <div class="help-content" data-slot="tab-content" id="cgs-help-panel" role="tabpanel" tabindex="0"></div>
         </div>
+        <section class="help-cache-section" data-cache-stats aria-label="Local SSD Cache and Engine">
+          <div class="help-cache-info">
+            <div class="help-cache-header-row">
+              <span class="help-cache-title">Local SSD Cache &amp; Engine</span>
+              <span class="help-cache-scales mono" data-cache-scales hidden></span>
+            </div>
+            <div class="help-cache-summary mono is-muted" data-cache-summary>
+              Checking local SSD cache…
+            </div>
+          </div>
+          <div class="help-cache-actions">
+            <span class="help-cache-feedback mono" data-cache-feedback role="status" aria-live="polite" hidden></span>
+            <button
+              type="button"
+              class="mini-pill-btn help-cache-clear-btn"
+              data-cache-clear
+              title="Clear cached simulation and spectrum assets from local SSD"
+            >Clear SSD Cache</button>
+          </div>
+        </section>
       </div>
     `;
 
     this.tabListEl = this.el.querySelector('[data-slot="tab-list"]')!;
     this.contentEl = this.el.querySelector('[data-slot="tab-content"]')!;
+    this.cacheSummaryEl = this.el.querySelector('[data-cache-summary]')!;
+    this.cacheScalesEl = this.el.querySelector('[data-cache-scales]')!;
+    this.cacheFeedbackEl = this.el.querySelector('[data-cache-feedback]')!;
+    this.cacheClearBtn = this.el.querySelector('[data-cache-clear]')!;
+
+    this.cacheClearBtn.addEventListener('click', () => {
+      this.handleCacheClearClick();
+    });
 
     HELP_TABS.forEach((tab, idx) => {
       const btn = document.createElement('button');
@@ -276,6 +508,209 @@ export class HelpModal {
       uisfx.play('popover-close');
       store.patch({ helpModalOpen: false });
     });
+  }
+
+  private setCacheFeedback(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    this.cacheFeedbackEl.textContent = text;
+    this.cacheFeedbackEl.hidden = text.length === 0;
+    this.cacheFeedbackEl.classList.toggle('is-ok', tone === 'ok');
+    this.cacheFeedbackEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private resetClearConfirm(): void {
+    if (this.clearConfirmTimer !== null) {
+      window.clearTimeout(this.clearConfirmTimer);
+      this.clearConfirmTimer = null;
+    }
+    if (this.clearState !== 'clearing') {
+      this.clearState = 'idle';
+      this.cacheClearBtn.disabled = false;
+      this.cacheClearBtn.classList.remove('is-confirm');
+      this.cacheClearBtn.textContent = 'Clear SSD Cache';
+      this.cacheClearBtn.setAttribute(
+        'aria-label',
+        'Clear cached simulation and spectrum assets from local SSD',
+      );
+    }
+  }
+
+  async refreshCacheStats(): Promise<CacheStatsPayload | null> {
+    const reqId = ++this.statsReqId;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/stats`, { signal: controller.signal });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const raw = (await res.json()) as Partial<CacheStatsPayload>;
+      if (reqId !== this.statsReqId) return null;
+
+      const cacheFiles = Math.max(0, Math.round(Number(raw.cache_files ?? 0)));
+      const cacheMb = Math.max(0, Number(raw.cache_mb ?? 0));
+      const coreVersion = String(raw.core_version || APP_VERSION).replace(/^v/i, '');
+      const stats: CacheStatsPayload = {
+        cache_dir: typeof raw.cache_dir === 'string' ? raw.cache_dir : undefined,
+        cache_files: Number.isFinite(cacheFiles) ? cacheFiles : 0,
+        cache_mb: Number.isFinite(cacheMb) ? cacheMb : 0,
+        scales: raw.scales && typeof raw.scales === 'object' ? raw.scales : undefined,
+        core_version: coreVersion,
+        process_rss_mb: typeof raw.process_rss_mb === 'number' ? raw.process_rss_mb : null,
+      };
+      this.lastStats = stats;
+
+      this.cacheSummaryEl.classList.remove('is-muted');
+      this.cacheSummaryEl.textContent = `${stats.cache_files} cached assets · ${formatCacheMb(stats.cache_mb)} MB on SSD · cgs-core v${stats.core_version}`;
+      this.cacheSummaryEl.title = stats.cache_dir ?? '';
+
+      const breakdown = extractScaleBreakdown(stats.scales);
+      if (breakdown.length > 0) {
+        this.cacheScalesEl.innerHTML = breakdown
+          .map(
+            (item) =>
+              `<span class="help-cache-scale-pill">${escapeHtml(item.key)}: ${item.files}</span>`,
+          )
+          .join('');
+        this.cacheScalesEl.hidden = false;
+      } else {
+        this.cacheScalesEl.innerHTML = '';
+        this.cacheScalesEl.hidden = true;
+      }
+
+      return stats;
+    } catch {
+      if (reqId !== this.statsReqId) return null;
+      this.lastStats = null;
+      this.cacheScalesEl.innerHTML = '';
+      this.cacheScalesEl.hidden = true;
+      this.cacheSummaryEl.classList.add('is-muted');
+      this.cacheSummaryEl.textContent = `Local engine offline · SSD cache stats unavailable · cgs-core v${APP_VERSION}`;
+      this.cacheSummaryEl.title = '';
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  private handleCacheClearClick(): void {
+    if (this.clearState === 'clearing') return;
+
+    if (this.clearState === 'idle') {
+      uisfx.play('click');
+      this.clearState = 'confirm';
+      this.cacheClearBtn.textContent = 'Confirm Clear?';
+      this.cacheClearBtn.classList.add('is-confirm');
+      this.cacheClearBtn.setAttribute('aria-label', 'Confirm clearing local SSD cache');
+      this.setCacheFeedback('');
+      if (this.clearConfirmTimer !== null) {
+        window.clearTimeout(this.clearConfirmTimer);
+      }
+      this.clearConfirmTimer = window.setTimeout(() => {
+        this.clearConfirmTimer = null;
+        if (this.clearState === 'confirm') {
+          this.resetClearConfirm();
+        }
+      }, 4000);
+      return;
+    }
+
+    // Second click confirmed: POST /api/cache/clear
+    if (this.clearConfirmTimer !== null) {
+      window.clearTimeout(this.clearConfirmTimer);
+      this.clearConfirmTimer = null;
+    }
+    void this.executeCacheClear();
+  }
+
+  private async executeCacheClear(): Promise<void> {
+    this.clearState = 'clearing';
+    this.cacheClearBtn.disabled = true;
+    this.cacheClearBtn.classList.remove('is-confirm');
+    this.cacheClearBtn.textContent = 'Clearing…';
+    this.setCacheFeedback('');
+
+    const prevStats = this.lastStats;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 10000);
+
+    try {
+      const res = await fetch(`${API_BASE}/api/cache/clear`, {
+        method: 'POST',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      let payload: CacheClearPayload = {};
+      try {
+        payload = (await res.json()) as CacheClearPayload;
+      } catch {
+        // Empty or non-JSON 2xx response
+      }
+
+      uisfx.play('select');
+      const refreshed = await this.refreshCacheStats();
+
+      const explicitFiles = firstFiniteNumber(
+        payload.cleared_files,
+        payload.removed_files,
+        payload.deleted_files,
+        payload.files_removed,
+        payload.files_cleared,
+        payload.files,
+        payload.count,
+      );
+      const explicitMb = firstFiniteNumber(
+        payload.cleared_mb,
+        payload.freed_mb,
+        payload.removed_mb,
+        payload.mb_freed,
+        payload.mb_cleared,
+        payload.mb,
+      );
+      const explicitBytes = firstFiniteNumber(
+        payload.cleared_bytes,
+        payload.freed_bytes,
+        payload.removed_bytes,
+        payload.bytes_freed,
+        payload.bytes,
+      );
+
+      const clearedFiles = Math.max(
+        0,
+        Math.round(
+          explicitFiles ??
+            Math.max(0, (prevStats?.cache_files ?? 0) - (refreshed?.cache_files ?? 0)),
+        ),
+      );
+      const clearedMb = Math.max(
+        0,
+        explicitMb ??
+          (explicitBytes !== null
+            ? explicitBytes / (1024 * 1024)
+            : Math.max(0, (prevStats?.cache_mb ?? 0) - (refreshed?.cache_mb ?? 0))),
+      );
+
+      this.setCacheFeedback(`Cleared ${clearedFiles} files (${clearedMb.toFixed(1)} MB)`, 'ok');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message.startsWith('HTTP ')
+          ? `Cache clear failed (${err.message})`
+          : 'Unable to reach local server';
+      this.setCacheFeedback(msg, 'error');
+    } finally {
+      window.clearTimeout(timer);
+      this.clearState = 'idle';
+      this.cacheClearBtn.disabled = false;
+      this.cacheClearBtn.classList.remove('is-confirm');
+      this.cacheClearBtn.textContent = 'Clear SSD Cache';
+      this.cacheClearBtn.setAttribute(
+        'aria-label',
+        'Clear cached simulation and spectrum assets from local SSD',
+      );
+    }
   }
 
   private renderActiveTab(tab: HelpTabId): void {
