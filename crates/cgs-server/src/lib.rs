@@ -229,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
+        .route("/api/fs/list", get(fs_list_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
         .route(
@@ -2797,6 +2798,228 @@ async fn hosted_spectrum_handler(
     (StatusCode::OK, headers, Json(payload)).into_response()
 }
 
+#[derive(Debug, Deserialize)]
+struct FsListQuery {
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub is_hdf5: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsShortcut {
+    pub label: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsListResponse {
+    pub current_dir: String,
+    pub parent_dir: Option<String>,
+    pub entries: Vec<FsEntry>,
+    pub home_dir: Option<String>,
+    pub shortcuts: Vec<FsShortcut>,
+}
+
+fn is_hdf5_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5"))
+        .unwrap_or(false)
+}
+
+fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
+    let mut shortcuts = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(home) = home_dir {
+        if home.is_dir() && std::fs::read_dir(home).is_ok() {
+            let p = home.to_string_lossy().into_owned();
+            if seen.insert(p.clone()) {
+                shortcuts.push(FsShortcut {
+                    label: "Home".to_string(),
+                    path: p,
+                });
+            }
+        }
+    }
+
+    let scratch_root = std::path::Path::new("/scratch");
+    if scratch_root.is_dir() {
+        let user_scratch = std::env::var("USER")
+            .ok()
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .map(|u| scratch_root.join(u))
+            .filter(|p| p.is_dir() && std::fs::read_dir(p).is_ok());
+
+        let target = if let Some(us) = user_scratch {
+            std::fs::canonicalize(&us).ok()
+        } else if std::fs::read_dir(scratch_root).is_ok() {
+            std::fs::canonicalize(scratch_root).ok()
+        } else {
+            None
+        };
+
+        if let Some(canon) = target {
+            let p = canon.to_string_lossy().into_owned();
+            if seen.insert(p.clone()) {
+                shortcuts.push(FsShortcut {
+                    label: "/scratch".to_string(),
+                    path: p,
+                });
+            }
+        }
+    }
+
+    shortcuts
+}
+
+fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, String> {
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .filter(|p| p.is_dir());
+
+    let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let expanded = if raw == "~" {
+                home_dir
+                    .clone()
+                    .ok_or_else(|| "HOME directory is not set".to_string())?
+            } else if let Some(rest) = raw.strip_prefix("~/") {
+                home_dir
+                    .as_ref()
+                    .ok_or_else(|| "HOME directory is not set".to_string())?
+                    .join(rest)
+            } else {
+                PathBuf::from(raw)
+            };
+            std::fs::canonicalize(&expanded)
+                .map_err(|e| format!("Cannot resolve directory '{}': {e}", expanded.display()))?
+        }
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
+            .or_else(|| home_dir.clone())
+            .unwrap_or_else(|| PathBuf::from("/")),
+    };
+
+    if !canonical.is_dir() {
+        return Err(format!("Path is not a directory: {}", canonical.display()));
+    }
+
+    let read_dir = std::fs::read_dir(&canonical)
+        .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?;
+
+    let mut entries = Vec::new();
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+
+        let entry_path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(_) => continue,
+        };
+
+        let (is_dir, is_file, size_bytes, is_symlink) = if file_type.is_symlink() {
+            match std::fs::metadata(&entry_path) {
+                Ok(meta) => (meta.is_dir(), meta.is_file(), if meta.is_dir() { 0 } else { meta.len() }, true),
+                Err(_) => continue,
+            }
+        } else if file_type.is_dir() {
+            (true, false, 0, false)
+        } else if file_type.is_file() {
+            if !is_hdf5_path(&entry_path) {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(meta) => (false, true, meta.len(), false),
+                Err(_) => continue,
+            }
+        } else {
+            continue;
+        };
+
+        let is_hdf5 = !is_dir && is_file && is_hdf5_path(&entry_path);
+        if !is_dir && !is_hdf5 {
+            continue;
+        }
+
+        let resolved_path = if is_symlink {
+            match std::fs::canonicalize(&entry_path) {
+                Ok(p) => p,
+                Err(_) => continue,
+            }
+        } else {
+            canonical.join(&name)
+        };
+
+        entries.push(FsEntry {
+            name,
+            path: resolved_path.to_string_lossy().into_owned(),
+            is_dir,
+            size_bytes,
+            is_hdf5,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let parent_dir = canonical
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned());
+    let shortcuts = collect_fs_shortcuts(home_dir.as_deref());
+
+    Ok(FsListResponse {
+        current_dir: canonical.to_string_lossy().into_owned(),
+        parent_dir,
+        entries,
+        home_dir: home_dir.map(|p| p.to_string_lossy().into_owned()),
+        shortcuts,
+    })
+}
+
+async fn fs_list_handler(Query(query): Query<FsListQuery>) -> Response {
+    let dir = query.dir;
+    let res = tokio::task::spawn_blocking(move || list_local_fs_dir(dir)).await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Filesystem list worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 fn guess_content_type(path: &str) -> &'static str {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".html") || lower.ends_with(".htm") {
@@ -3859,5 +4082,84 @@ mod tests {
         assert_eq!(spec["components"]["ions"]["OVI"][0]["logN"], 14.55);
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_endpoint() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-list-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(tmp_root.join("z_folder")).unwrap();
+        std::fs::create_dir_all(tmp_root.join("a_folder")).unwrap();
+        std::fs::create_dir_all(tmp_root.join(".hidden_dir")).unwrap();
+        std::fs::write(tmp_root.join("snap_099.hdf5"), vec![0u8; 2048]).unwrap();
+        std::fs::write(tmp_root.join("cutout.H5"), vec![1u8; 512]).unwrap();
+        std::fs::write(tmp_root.join(".secret.hdf5"), vec![2u8; 64]).unwrap();
+        std::fs::write(tmp_root.join("readme.txt"), b"ignore me").unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs");
+        let app = build_router(state);
+
+        // 1. Explicit directory listing: sorted dirs first, then .hdf5/.h5 files, skipping dotfiles & non-HDF5
+        let uri = format!("/api/fs/list?dir={}", canon_root.to_string_lossy());
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.current_dir, canon_root.to_string_lossy());
+        assert_eq!(
+            parsed.parent_dir.as_deref(),
+            canon_root.parent().and_then(|p| p.to_str())
+        );
+
+        let names: Vec<&str> = parsed.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["a_folder", "z_folder", "cutout.H5", "snap_099.hdf5"]
+        );
+
+        assert!(parsed.entries[0].is_dir && !parsed.entries[0].is_hdf5);
+        assert!(parsed.entries[1].is_dir && !parsed.entries[1].is_hdf5);
+        assert!(!parsed.entries[2].is_dir && parsed.entries[2].is_hdf5);
+        assert_eq!(parsed.entries[2].size_bytes, 512);
+        assert!(!parsed.entries[3].is_dir && parsed.entries[3].is_hdf5);
+        assert_eq!(parsed.entries[3].size_bytes, 2048);
+        assert_eq!(
+            parsed.entries[3].path,
+            canon_root.join("snap_099.hdf5").to_string_lossy()
+        );
+
+        // 2. Default GET /api/fs/list (no dir query) returns valid current working dir / $HOME
+        let resp_default = app
+            .clone()
+            .oneshot(Request::builder().uri("/api/fs/list").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_default.status(), StatusCode::OK);
+        let default_body = resp_default.into_body().collect().await.unwrap().to_bytes();
+        let default_parsed: FsListResponse = serde_json::from_slice(&default_body).unwrap();
+        assert!(!default_parsed.current_dir.is_empty());
+
+        // 3. Nonexistent directory returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fs/list?dir=/nonexistent_cgs_dir_xyz_999999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
     }
 }

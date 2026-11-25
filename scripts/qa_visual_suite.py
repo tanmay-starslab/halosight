@@ -35,6 +35,7 @@ import html
 import http.client
 import json
 import os
+import re
 import signal
 import statistics
 import subprocess
@@ -757,6 +758,7 @@ def run_suite(args: argparse.Namespace) -> int:
         screenshot_name: str | None = None,
         page_ref: Page | None = None,
         check_overlaps: bool = False,
+        after_screenshot: Any = None,
     ) -> None:
         t0 = time.perf_counter()
         try:
@@ -770,6 +772,10 @@ def run_suite(args: argparse.Namespace) -> int:
                 shot_path = out_dir / screenshot_name
                 page_ref.screenshot(path=str(shot_path), full_page=False, animations="disabled")
                 shot_file = screenshot_name
+            if after_screenshot is not None:
+                extra = after_screenshot()
+                if isinstance(extra, dict):
+                    details.update(extra)
             steps.append(
                 StepResult(
                     name=name,
@@ -1177,6 +1183,256 @@ def run_suite(args: argparse.Namespace) -> int:
                         screenshot_name="09b_linked_3d_parcel.png",
                         page_ref=page,
                         check_overlaps=True,
+                    )
+
+                    # Step 10c: Ion Zoom Modal (Expand / double-click ion subplot -> Flux + O-C canvas & component table -> Esc)
+                    zoom_modal_selector = (
+                        ".ion-zoom-backdrop.open .ion-zoom-card, "
+                        ".ion-zoom-backdrop.open, "
+                        ".ion-zoom-modal.open, "
+                        "[data-modal='ion-zoom'].open"
+                    )
+
+                    def _step_ion_zoom_modal() -> dict[str, Any]:
+                        # Prefer Expand button in the docked ion inspector if available, else double-click first ion subplot
+                        expand_btn = page.locator(
+                            "[data-slot='ion-inspector'] button[data-action*='expand' i], "
+                            "[data-slot='ion-inspector'] button[data-action*='zoom' i], "
+                            "[data-slot='ion-inspector'] button:has-text('Expand'), "
+                            "[data-slot='ion-inspector'] button:has-text('Zoom')"
+                        ).first
+                        trigger = "dblclick"
+                        if expand_btn.count() > 0 and expand_btn.is_visible():
+                            expand_btn.click()
+                            trigger = "expand_button"
+                        else:
+                            canvas = page.locator("canvas.spectra-canvas").first
+                            box = canvas.bounding_box()
+                            if not box or box["width"] < 80 or box["height"] < 80:
+                                raise AssertionError("Spectra canvas bounding box unavailable for ion zoom")
+                            canvas.dblclick(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+
+                        modal = page.locator(zoom_modal_selector).first
+                        modal.wait_for(state="visible", timeout=10000)
+                        page.wait_for_timeout(300)
+
+                        info = modal.evaluate(
+                            r"""(el) => {
+                                const canvases = Array.from(el.querySelectorAll('canvas')).map((c) => {
+                                    const r = c.getBoundingClientRect();
+                                    return { width: Math.round(r.width), height: Math.round(r.height), cw: c.width, ch: c.height };
+                                }).filter((c) => c.width > 80 && c.height > 40 && c.cw > 0);
+                                const table = el.querySelector('table');
+                                const tableRows = table ? table.querySelectorAll('tbody tr').length : 0;
+                                const text = (el.innerText || '').trim();
+                                return {
+                                    canvases,
+                                    has_table: Boolean(table),
+                                    table_rows: tableRows,
+                                    has_residual_label: /O\s*[-−–]\s*C|residual/i.test(text),
+                                    title: text.split('\n')[0] || '',
+                                };
+                            }"""
+                        )
+                        if not info["canvases"]:
+                            raise AssertionError("IonZoomModal opened without a painted flux/O-C canvas")
+                        if not info["has_table"]:
+                            raise AssertionError("IonZoomModal opened without a Voigt component table")
+                        info["trigger"] = trigger
+                        return info
+
+                    def _after_ion_zoom_modal() -> dict[str, Any]:
+                        page.keyboard.press("Escape")
+                        page.locator(zoom_modal_selector).first.wait_for(state="hidden", timeout=5000)
+                        page.wait_for_timeout(200)
+                        # Also dismiss docked ion inspector so subsequent screenshots are unobstructed
+                        close_insp = page.locator("[data-action='close-inspector']")
+                        if close_insp.count() > 0 and close_insp.first.is_visible():
+                            close_insp.first.click()
+                            page.wait_for_timeout(150)
+                        return {"closed_with_esc": True}
+
+                    record_step(
+                        "ion_zoom_modal",
+                        _step_ion_zoom_modal,
+                        screenshot_name="ion_zoom_modal.png",
+                        page_ref=page,
+                        after_screenshot=_after_ion_zoom_modal,
+                    )
+
+                    # Step 10d: Sightline Scrubber (click Next sightline -> index increments cleanly, 0 errors)
+                    def _step_sightline_scrubber() -> dict[str, Any]:
+                        nav = page.locator("[data-slot='sightline-nav']")
+                        nav.wait_for(state="visible", timeout=15000)
+                        idx_el = page.locator("[data-slot='sightline-index']")
+                        before_txt = idx_el.inner_text().strip()
+                        m_before = re.search(r"(\d+)\s*/\s*(\d+)", before_txt)
+                        if not m_before:
+                            raise AssertionError(f"Could not parse sightline index from {before_txt!r}")
+                        before_idx = int(m_before.group(1))
+                        total = int(m_before.group(2))
+                        if total <= 1:
+                            raise AssertionError(f"Expected multiple hosted sightlines, got {before_txt!r}")
+
+                        expected_idx = (before_idx % total) + 1
+                        err_counts_before = (len(console_errors), len(http_errors))
+
+                        next_btn = page.locator("[data-action='next-sightline']").first
+                        next_btn.click()
+
+                        page.wait_for_function(
+                            """([expected]) => {
+                                const el = document.querySelector("[data-slot='sightline-index']");
+                                if (!el) return false;
+                                const m = (el.textContent || '').match(/(\\d+)\\s*\\/\\s*(\\d+)/);
+                                return Boolean(m && Number(m[1]) === expected);
+                            }""",
+                            arg=[expected_idx],
+                            timeout=15000,
+                        )
+                        wait_for_spectra_canvas(page, timeout_ms=15000)
+                        page.wait_for_timeout(250)
+                        after_txt = idx_el.inner_text().strip()
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_http = len(http_errors) - err_counts_before[1]
+                        if new_console > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Sightline scrub triggered errors: console={new_console}, http={new_http}"
+                            )
+                        return {
+                            "before": before_txt,
+                            "after": after_txt,
+                            "total": total,
+                        }
+
+                    record_step(
+                        "sightline_scrubber",
+                        _step_sightline_scrubber,
+                        screenshot_name="sightline_scrubber.png",
+                        page_ref=page,
+                    )
+
+                    # Step 10e: Favorites Bookmark in ScaleRail (bookmark -> Saved filter -> count == 1 -> unfilter)
+                    fav_state: dict[str, Any] = {}
+
+                    def _step_favorites_bookmark() -> dict[str, Any]:
+                        first_item = page.locator(".scale-rail .rail-object-list .object-item").first
+                        first_item.wait_for(state="visible", timeout=10000)
+                        obj_id = first_item.get_attribute("data-object-id") or ""
+                        fav_state["object_id"] = obj_id
+                        first_item.hover()
+                        fav_btn = first_item.locator(
+                            "[data-action='toggle-fav'], button.rail-fav-btn, button[aria-label*='Save' i], button[aria-label*='Bookmark' i]"
+                        ).first
+                        fav_btn.wait_for(state="visible", timeout=5000)
+                        if fav_btn.get_attribute("aria-pressed") != "true":
+                            fav_btn.click()
+                            page.wait_for_timeout(200)
+
+                        saved_pill = page.locator(
+                            ".scale-rail .suite-pill-saved, .scale-rail .suite-pill:has-text('Saved')"
+                        ).first
+                        saved_pill.wait_for(state="visible", timeout=5000)
+                        saved_pill.click()
+                        page.wait_for_timeout(250)
+
+                        saved_count = page.locator(".scale-rail .rail-object-list .object-item").count()
+                        count_label = page.locator(".scale-rail [data-slot='object-count']").inner_text().strip()
+                        if saved_count != 1:
+                            raise AssertionError(
+                                f"Expected exactly 1 object in Saved filter, found {saved_count} ({count_label!r})"
+                            )
+                        return {
+                            "bookmarked_object_id": obj_id,
+                            "saved_filtered_count": saved_count,
+                            "count_label": count_label,
+                        }
+
+                    def _after_favorites_bookmark() -> dict[str, Any]:
+                        # Unbookmark the item and restore All filter
+                        saved_item = page.locator(".scale-rail .rail-object-list .object-item").first
+                        if saved_item.count() > 0:
+                            saved_item.hover()
+                            fav_btn = saved_item.locator(
+                                "[data-action='toggle-fav'], button.rail-fav-btn"
+                            ).first
+                            if fav_btn.count() > 0 and fav_btn.get_attribute("aria-pressed") == "true":
+                                fav_btn.click()
+                                page.wait_for_timeout(150)
+                        all_pill = page.locator(".scale-rail .suite-pill:text-is('All')").first
+                        all_pill.click()
+                        page.wait_for_timeout(200)
+                        restored_count = page.locator(".scale-rail .rail-object-list .object-item").count()
+                        if restored_count <= 1:
+                            raise AssertionError(
+                                f"Expected > 1 objects after unfiltering Saved, got {restored_count}"
+                            )
+                        return {"unfiltered_count": restored_count}
+
+                    record_step(
+                        "favorites_bookmark",
+                        _step_favorites_bookmark,
+                        screenshot_name="favorites_bookmark.png",
+                        page_ref=page,
+                        after_screenshot=_after_favorites_bookmark,
+                    )
+
+                    # Step 10f: Local HDF5 File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
+                    def _step_hdf5_file_browser() -> dict[str, Any]:
+                        page.locator("[data-action='open-hdf5']").click()
+                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog.wait_for(state="visible", timeout=10000)
+                        browser_panel = dialog.locator("[data-slot='fs-browser']")
+                        browser_panel.wait_for(state="visible", timeout=10000)
+
+                        # Wait for GET /api/fs/list to populate clickable entries
+                        page.wait_for_function(
+                            """() => {
+                                const rows = document.querySelectorAll("[data-slot='fs-entries'] button[data-fs-path]");
+                                const cur = document.querySelector("[data-slot='fs-current-dir']");
+                                return rows.length > 0 && Boolean(cur && cur.textContent && cur.textContent.trim().length > 1);
+                            }""",
+                            timeout=10000,
+                        )
+                        page.wait_for_timeout(200)
+                        fs_info = dialog.evaluate(
+                            """(dlg) => {
+                                const rows = Array.from(dlg.querySelectorAll("[data-slot='fs-entries'] button[data-fs-path]"));
+                                const dirs = rows.filter((r) => r.dataset.fsKind === 'dir').length;
+                                const hdf5 = rows.filter((r) => r.dataset.fsKind === 'hdf5').length;
+                                const shortcuts = Array.from(dlg.querySelectorAll("[data-slot='fs-shortcuts'] button"))
+                                    .map((b) => (b.textContent || '').trim());
+                                const currentDir = (dlg.querySelector("[data-slot='fs-current-dir']")?.textContent || '').trim();
+                                const hasUp = Boolean(dlg.querySelector("[data-action='fs-up']"));
+                                return {
+                                    current_dir: currentDir,
+                                    entry_count: rows.length,
+                                    dir_count: dirs,
+                                    hdf5_count: hdf5,
+                                    shortcuts,
+                                    has_up_button: hasUp,
+                                };
+                            }"""
+                        )
+                        if fs_info["entry_count"] < 1:
+                            raise AssertionError("HDF5 file browser populated 0 entries from GET /api/fs/list")
+                        if not fs_info["has_up_button"]:
+                            raise AssertionError("HDF5 file browser missing ↑ Up button")
+                        return fs_info
+
+                    def _after_hdf5_file_browser() -> dict[str, Any]:
+                        page.keyboard.press("Escape")
+                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog.wait_for(state="hidden", timeout=5000)
+                        page.wait_for_timeout(200)
+                        return {"closed_with_esc": True}
+
+                    record_step(
+                        "hdf5_file_browser",
+                        _step_hdf5_file_browser,
+                        screenshot_name="hdf5_file_browser.png",
+                        page_ref=page,
+                        after_screenshot=_after_hdf5_file_browser,
                     )
 
                     # Step 11: ISM Scale
