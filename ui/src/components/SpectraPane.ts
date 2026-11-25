@@ -3,6 +3,9 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   SCALE_PHYSICS,
+  unitToKpcFactor,
+  type HostedComponentDetail,
+  type HostedSightlineMeta,
 } from '../api/client';
 import { store } from '../state/store';
 import type { IonSpectrum, SpectralBand, StudioState } from '../types';
@@ -251,7 +254,16 @@ export class SpectraPane {
 
   private spectra: IonSpectrum[] = [];
   private viewMode: 'spectra' | 'detectability' = 'spectra';
+  private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
+  private lastProvenance = 'THOR · CLOUDY c17.03 (HF SSD)';
+  private activeHosted: HostedSightlineMeta | null = null;
   private sourceBadgeEl!: HTMLElement;
+  private provenanceBadgeEl!: HTMLElement;
+  private provenanceDetailEl!: HTMLElement;
+  private sightlineNavEl!: HTMLElement;
+  private sightlineIndexEl!: HTMLElement;
+  private snapHostedBtn!: HTMLButtonElement;
+  private allBandBtn!: HTMLButtonElement;
   private telemetryPillEl!: HTMLElement;
   private impactLabelEl!: HTMLElement;
   private controlsBtn!: HTMLButtonElement;
@@ -262,9 +274,12 @@ export class SpectraPane {
   private hoverIonIdx: number | null = null;
   private hoverDetectPt: { x: number; y: number } | null = null;
   private selectedIonId: string | null = null;
+  private lastHighlightSig = '';
+  private hoverHighlightTimer: number | null = null;
   private lastCastKey = '';
   private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
+  private onWindowMessageBound: (ev: MessageEvent) => void;
 
   // Slider refs
   private rUvInput!: HTMLInputElement;
@@ -279,9 +294,12 @@ export class SpectraPane {
   constructor() {
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
+    this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.render();
     this.syncControls(store.get());
+    this.syncProvenance(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
+    window.addEventListener('message', this.onWindowMessageBound);
     void this.castRay();
 
     store.subscribe((state, changed) => {
@@ -292,14 +310,51 @@ export class SpectraPane {
         changed.has('engineMode') ||
         nextKey !== this.lastCastKey;
 
+      if (changed.has('activeObject')) {
+        this.activeHosted = null;
+        this.syncProvenance(state);
+      }
+
       if (needsCast) {
         this.lastCastKey = nextKey;
         this.scheduleCast();
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
+        this.syncProvenance(state);
         this.syncInspector();
+        if (this.hoverVel === null) {
+          this.syncSelectedHighlight();
+        }
         this.draw();
       }
     });
+  }
+
+  private handleWindowMessage(ev: MessageEvent): void {
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object' || msg.type !== 'cgs-ray-selected') return;
+
+    const rawSid =
+      typeof msg.sid === 'string' && msg.sid.trim().length > 0
+        ? msg.sid.trim()
+        : typeof msg.rayId === 'string' && msg.rayId.trim().length > 0
+          ? msg.rayId.trim()
+          : null;
+
+    const rayPatch: Partial<StudioState['ray']> = {};
+    const impactB = Number(msg.impactB);
+    const azimuthDeg = Number(msg.azimuthDeg);
+    const inclinationDeg = Number(msg.inclinationDeg);
+    if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
+    if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
+    if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
+
+    if (rawSid === 'custom-ray') {
+      store.updateRay({ ...rayPatch, custom: true });
+    } else if (rawSid && !rawSid.startsWith('ray-')) {
+      store.selectSightline(rawSid, rayPatch);
+    } else {
+      store.selectSightline(null, rayPatch, { matchNearest: true });
+    }
   }
 
   private buildCastKey(st: StudioState): string {
@@ -310,6 +365,9 @@ export class SpectraPane {
       st.activeObject.id,
       st.activeObject.scale,
       st.activeObject.boxSize,
+      store.getSelectedSightlineId() ?? '',
+      store.isCustomRayActive() ? 'custom' : 'hosted',
+      store.shouldMatchNearestSightline() ? 'nearest' : 'default',
       r.impactB.toFixed(4),
       Math.round(r.azimuthDeg),
       Math.round(r.inclinationDeg),
@@ -331,7 +389,7 @@ export class SpectraPane {
               <button class="segmented-btn" data-view="detectability">Detectability</button>
             </div>
             <div class="segmented" role="group" aria-label="Spectral band filter">
-              <button class="segmented-btn" data-band="ALL">All 16</button>
+              <button class="segmented-btn" data-band="ALL" data-slot="all-band-btn">All 12</button>
               <button class="segmented-btn" data-band="UV">UV</button>
               <button class="segmented-btn" data-band="EUV">EUV</button>
               <button class="segmented-btn" data-band="X-ray">X-ray</button>
@@ -424,6 +482,45 @@ export class SpectraPane {
             <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
           </div>
         </div>
+
+        <div
+          class="spectra-toolbar-row"
+          data-slot="provenance-bar"
+          style="flex-wrap:nowrap;justify-content:space-between;gap:6px 8px;padding-top:3px;border-top:1px solid var(--border-hairline);font-size:10px;"
+        >
+          <div style="display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;overflow:hidden;">
+            <span
+              class="mono"
+              data-slot="provenance-badge"
+              style="display:inline-flex;align-items:center;gap:5px;padding:1.5px 7px;border-radius:999px;border:1px solid var(--accent-border);background:var(--accent-soft);color:var(--accent-text);font-weight:600;letter-spacing:0.01em;white-space:nowrap;flex-shrink:0;"
+            >THOR · CLOUDY c17.03 (HF SSD)</span>
+            <span
+              class="mono"
+              data-slot="provenance-detail"
+              style="color:var(--text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;"
+            >Loading hosted sightline…</span>
+          </div>
+          <div style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;">
+            <span
+              data-slot="sightline-nav"
+              hidden
+              style="display:inline-flex;align-items:center;gap:3px;"
+            >
+              <button type="button" class="mini-pill-btn" data-action="prev-sightline" title="Previous hosted sightline" style="padding:0 6px;height:20px;">‹</button>
+              <span class="mono" data-slot="sightline-index" style="color:var(--text-muted);font-size:9.5px;min-width:42px;text-align:center;">1/1</span>
+              <button type="button" class="mini-pill-btn" data-action="next-sightline" title="Next hosted sightline" style="padding:0 6px;height:20px;">›</button>
+            </span>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-action="snap-hosted"
+              data-slot="snap-hosted-btn"
+              hidden
+              title="Return to real hosted THOR sightline spectrum"
+              style="height:20px;font-size:10px;"
+            >↩ Hosted</button>
+          </div>
+        </div>
       </div>
 
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
@@ -446,6 +543,12 @@ export class SpectraPane {
     this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
     this.inspectorEl = this.el.querySelector('[data-slot="ion-inspector"]')!;
     this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
+    this.provenanceBadgeEl = this.el.querySelector('[data-slot="provenance-badge"]')!;
+    this.provenanceDetailEl = this.el.querySelector('[data-slot="provenance-detail"]')!;
+    this.sightlineNavEl = this.el.querySelector('[data-slot="sightline-nav"]')!;
+    this.sightlineIndexEl = this.el.querySelector('[data-slot="sightline-index"]')!;
+    this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
+    this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
     this.impactLabelEl = this.el.querySelector('[data-slot="impact-label"]')!;
     this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
@@ -501,6 +604,73 @@ export class SpectraPane {
     return null;
   }
 
+  private dispatchVelocityHighlight(
+    spec: IonSpectrum | null,
+    opts?: { vKms?: number; pinned?: boolean },
+  ): void {
+    if (!spec) {
+      if (this.lastHighlightSig === 'clear') return;
+      this.lastHighlightSig = 'clear';
+      window.dispatchEvent(
+        new CustomEvent('cgs:highlight-velocity', {
+          detail: { active: false, clear: true },
+        }),
+      );
+      return;
+    }
+
+    const st = store.get();
+    const m = computeIonMetrics(spec, st);
+    const vKms =
+      opts?.vKms !== undefined && Number.isFinite(opts.vKms) ? opts.vKms : m.vCen;
+    const pinned = Boolean(opts?.pinned);
+    const velWindow = st.spectraControls.velWindow;
+    const sig = `${spec.ionId}|${vKms.toFixed(1)}|${spec.logNTotal.toFixed(2)}|${spec.ewMilliA.toFixed(1)}|${pinned ? 1 : 0}|${velWindow}`;
+    if (sig === this.lastHighlightSig) return;
+    this.lastHighlightSig = sig;
+
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          active: true,
+          pinned,
+          v_kms: Number(vKms.toFixed(2)),
+          ion: spec.label,
+          logN: spec.logNTotal,
+          ew_mA: spec.ewMilliA,
+          band: spec.band,
+          velWindow,
+        },
+      }),
+    );
+  }
+
+  private cancelHoverHighlight(): void {
+    if (this.hoverHighlightTimer !== null) {
+      window.clearTimeout(this.hoverHighlightTimer);
+      this.hoverHighlightTimer = null;
+    }
+  }
+
+  private scheduleHoverHighlight(spec: IonSpectrum, vKms: number): void {
+    this.cancelHoverHighlight();
+    this.hoverHighlightTimer = window.setTimeout(() => {
+      this.hoverHighlightTimer = null;
+      if (this.hoverVel === null) return;
+      this.dispatchVelocityHighlight(spec, { vKms, pinned: false });
+    }, 90);
+  }
+
+  private syncSelectedHighlight(): void {
+    this.cancelHoverHighlight();
+    if (!this.selectedIonId) {
+      this.dispatchVelocityHighlight(null);
+      return;
+    }
+    const spec = this.getVisibleSpectra().find((s) => s.ionId === this.selectedIonId) ?? null;
+    this.dispatchVelocityHighlight(spec, { pinned: true });
+  }
+
   private syncInspector(): void {
     const wasHidden = this.inspectorEl.hidden;
     if (!this.selectedIonId) {
@@ -526,6 +696,49 @@ export class SpectraPane {
     const vCenStr = `${m.vCen >= 0 ? '+' : ''}${m.vCen.toFixed(1)}`;
     const sigColor = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
 
+    const detailComps: HostedComponentDetail[] | undefined =
+      this.activeHosted?.componentsByIonId[spec.ionId];
+    const compList = detailComps && detailComps.length > 0
+      ? detailComps
+      : spec.components.map((c) => ({
+          v: c.vCenter,
+          dv: null,
+          logN: c.logN,
+          dlogN: null,
+          b: c.bDoppler,
+          db: null,
+          region: 0,
+          flag: 0,
+          ew: null,
+          isLowerLimit: false,
+          logNLo: null,
+        }));
+
+    let compsHtml = '';
+    if (compList.length > 0) {
+      const shown = compList.slice(0, 6);
+      const chips = shown
+        .map((c) => {
+          const vStr = `${c.v >= 0 ? '+' : ''}${c.v.toFixed(1)}`;
+          const nStr = c.isLowerLimit
+            ? `>${(c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN).toFixed(2)}`
+            : c.logN.toFixed(2);
+          const tag = c.isLowerLimit ? ' <span style="opacity:0.75;">[SAT]</span>' : '';
+          return `<span style="padding:1px 6px;border-radius:4px;background:var(--bg-surface-2);border:1px solid var(--border-hairline);white-space:nowrap;">v=${vStr} · logN ${nStr} · b=${c.b.toFixed(1)}${tag}</span>`;
+        })
+        .join('');
+      const extra =
+        compList.length > shown.length
+          ? `<span style="color:var(--text-muted);">+${compList.length - shown.length} more</span>`
+          : '';
+      compsHtml = `
+        <div class="mono" style="display:flex;align-items:center;flex-wrap:wrap;gap:4px 6px;width:100%;font-size:9.5px;color:var(--text-secondary);padding-top:3px;border-top:1px solid var(--border-hairline);">
+          <span style="color:var(--accent-text);font-weight:600;">${compList.length} Voigt ${compList.length === 1 ? 'comp' : 'comps'}:</span>
+          ${chips}${extra}
+        </div>
+      `;
+    }
+
     this.inspectorEl.hidden = false;
     this.inspectorEl.innerHTML = `
       <div class="inspector-main">
@@ -543,6 +756,7 @@ export class SpectraPane {
           <span>v<sub>cen</sub> <strong>${vCenStr}</strong> km/s</span>
           <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
         </span>
+        ${compsHtml}
       </div>
       <button
         type="button"
@@ -557,6 +771,7 @@ export class SpectraPane {
       e.stopPropagation();
       this.selectedIonId = null;
       this.syncInspector();
+      this.syncSelectedHighlight();
       this.draw();
     });
 
@@ -585,13 +800,32 @@ export class SpectraPane {
       const bounds = getPhysicalRayBounds(store.get().activeObject);
       const physB = Number(this.impactInput.value);
       const frac = Math.max(0, Math.min(0.92, physB / bounds.halfBox));
-      store.updateRay({ impactB: frac });
+      store.updateRay({ impactB: frac, custom: true });
     });
     this.azInput.addEventListener('input', () => {
-      store.updateRay({ azimuthDeg: Number(this.azInput.value) });
+      store.updateRay({ azimuthDeg: Number(this.azInput.value), custom: true });
     });
     this.incInput.addEventListener('input', () => {
-      store.updateRay({ inclinationDeg: Number(this.incInput.value) });
+      store.updateRay({ inclinationDeg: Number(this.incInput.value), custom: true });
+    });
+
+    this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', () => {
+      if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
+      const n = this.activeHosted.entryIds.length;
+      const prevIdx = (this.activeHosted.sightlineIndex - 1 + n) % n;
+      uisfx.play('select');
+      store.selectSightline(this.activeHosted.entryIds[prevIdx]);
+    });
+    this.el.querySelector('[data-action="next-sightline"]')?.addEventListener('click', () => {
+      if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
+      const n = this.activeHosted.entryIds.length;
+      const nextIdx = (this.activeHosted.sightlineIndex + 1) % n;
+      uisfx.play('select');
+      store.selectSightline(this.activeHosted.entryIds[nextIdx]);
+    });
+    this.snapHostedBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      store.setCustomRayMode(false);
     });
 
     this.controlsBtn.addEventListener('click', (e) => {
@@ -613,6 +847,7 @@ export class SpectraPane {
         } else if (this.selectedIonId) {
           this.selectedIonId = null;
           this.syncInspector();
+          this.syncSelectedHighlight();
           this.draw();
         }
       }
@@ -681,6 +916,7 @@ export class SpectraPane {
             uisfx.play('select');
             this.selectedIonId = this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId;
             this.syncInspector();
+            this.syncSelectedHighlight();
             this.draw();
             return;
           }
@@ -694,6 +930,7 @@ export class SpectraPane {
       uisfx.play('select');
       this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
       this.syncInspector();
+      this.syncSelectedHighlight();
       this.draw();
     });
 
@@ -766,9 +1003,11 @@ export class SpectraPane {
         const flux = spec.voigtFit[pix] ?? 1;
         this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
+        this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw();
       } else {
         this.canvas.style.cursor = 'default';
+        this.syncSelectedHighlight();
       }
     });
 
@@ -778,8 +1017,86 @@ export class SpectraPane {
       this.hoverDetectPt = null;
       this.canvas.style.cursor = 'default';
       this.hoverReadout.classList.remove('visible');
+      this.syncSelectedHighlight();
       this.draw();
     });
+  }
+
+  private formatHostedImpact(bKpc: number, state: StudioState, compact = false): string {
+    const bounds = getPhysicalRayBounds(state.activeObject);
+    const toKpc = unitToKpcFactor(bounds.unit);
+    const bInUnit = toKpc > 0 ? bKpc / toKpc : bKpc;
+    return formatPhysicalLength(bInUnit, bounds.unit, compact);
+  }
+
+  private syncProvenance(state: StudioState): void {
+    const isLocal =
+      state.engineMode === 'rust-local' ||
+      Boolean(state.activeObject.hdf5Path) ||
+      state.activeObject.id.startsWith('native-');
+    const bounds = getPhysicalRayBounds(state.activeObject);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const isHostedActive = !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+
+    const badgeText = isHostedActive
+      ? this.lastProvenance || 'THOR · CLOUDY c17.03 (HF SSD)'
+      : 'Live Rust SALSA + CLOUDY';
+
+    if (this.provenanceBadgeEl) {
+      this.provenanceBadgeEl.textContent = badgeText;
+      if (isHostedActive) {
+        this.provenanceBadgeEl.style.borderColor = 'var(--accent-border)';
+        this.provenanceBadgeEl.style.background = 'var(--accent-soft)';
+        this.provenanceBadgeEl.style.color = 'var(--accent-text)';
+      } else {
+        this.provenanceBadgeEl.style.borderColor = 'rgba(74, 222, 128, 0.42)';
+        this.provenanceBadgeEl.style.background = 'rgba(74, 222, 128, 0.10)';
+        this.provenanceBadgeEl.style.color = 'var(--emerald)';
+      }
+    }
+
+    if (this.provenanceDetailEl) {
+      if (isHostedActive && this.activeHosted) {
+        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
+        const compTxt =
+          this.activeHosted.totalComponents > 0
+            ? ` · ${this.activeHosted.totalComponents} Voigt comps`
+            : ` · ${this.spectra.length} ions`;
+        this.provenanceDetailEl.textContent = `${this.activeHosted.sid} · b = ${bTxt}${compTxt}`;
+        this.provenanceDetailEl.title = `Sightline ${this.activeHosted.sid} (${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus})`;
+      } else if (isLocal) {
+        this.provenanceDetailEl.textContent = `Local HDF5 · b = ${formatPhysicalLength(physB, bounds.unit, false)}`;
+        this.provenanceDetailEl.title = 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis';
+      } else {
+        const modeLabel = store.isCustomRayActive() ? 'Custom ray' : 'Rust fallback';
+        this.provenanceDetailEl.textContent = `${modeLabel} · b = ${formatPhysicalLength(physB, bounds.unit, false)}`;
+        this.provenanceDetailEl.title = 'Live Rust SALSA + CLOUDY synthesis';
+      }
+    }
+
+    if (this.sightlineNavEl && this.sightlineIndexEl) {
+      if (isHostedActive && this.activeHosted && this.activeHosted.catalogSize > 1) {
+        this.sightlineNavEl.hidden = false;
+        this.sightlineIndexEl.textContent = `${this.activeHosted.sightlineIndex + 1}/${this.activeHosted.catalogSize}`;
+      } else {
+        this.sightlineNavEl.hidden = true;
+      }
+    }
+
+    if (this.snapHostedBtn) {
+      this.snapHostedBtn.hidden = isLocal || !store.isCustomRayActive();
+    }
+
+    if (this.allBandBtn) {
+      const count = this.spectra.length > 0 ? this.spectra.length : isLocal ? 16 : 12;
+      this.allBandBtn.textContent = `All ${count}`;
+    }
+
+    if (this.sourceBadgeEl) {
+      this.sourceBadgeEl.textContent = isHostedActive && this.activeHosted
+        ? `${badgeText} · ${this.activeHosted.sid}`
+        : `${badgeText} · ${state.activeObject.scale} (${bounds.unit})`;
+    }
   }
 
   private syncControls(state: StudioState): void {
@@ -819,7 +1136,10 @@ export class SpectraPane {
       if (node) node.textContent = txt;
     };
 
-    const bCompact = formatPhysicalLength(physB, bounds.unit, true);
+    const isHostedActive = this.lastSource === 'hf-cloud' && this.activeHosted !== null;
+    const bCompact = isHostedActive && this.activeHosted
+      ? this.formatHostedImpact(this.activeHosted.bKpc, state, true)
+      : formatPhysicalLength(physB, bounds.unit, true);
     const bDetailed = formatPhysicalLength(physB, bounds.unit, false);
     setVal('rUV', c.rUV.toLocaleString());
     setVal('rEUV', c.rEUV.toLocaleString());
@@ -840,12 +1160,7 @@ export class SpectraPane {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
     });
 
-    const isLocal = Boolean(state.activeObject.hdf5Path) || state.activeObject.id.startsWith('native-');
-    if (this.sourceBadgeEl) {
-      this.sourceBadgeEl.textContent = isLocal
-        ? `Live Rust SALSA + CLOUDY · ${state.activeObject.scale} (${bounds.unit})`
-        : `Hosted Atlas · ${state.activeObject.scale} (${bounds.unit})`;
-    }
+    this.syncProvenance(state);
 
     this.el.querySelector('[data-toggle="intrinsic"]')?.classList.toggle('active', c.showIntrinsic);
     this.el.querySelector('[data-toggle="noise"]')?.classList.toggle('active', c.showNoise);
@@ -872,12 +1187,22 @@ export class SpectraPane {
         object: st.activeObject,
         ray: st.ray,
         controls: st.spectraControls,
+        sightlineId: store.getSelectedSightlineId(),
+        customRay: store.isCustomRayActive(),
+        matchRayGeometry: store.shouldMatchNearestSightline(),
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
       this.spectra = res.spectra;
+      this.lastSource = res.source;
+      this.lastProvenance = res.provenance;
+      this.activeHosted = res.hosted ?? null;
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
+      this.syncControls(store.get());
       this.syncInspector();
+      if (this.hoverVel === null) {
+        this.syncSelectedHighlight();
+      }
       this.draw();
     } catch {
       // aborted
@@ -1076,20 +1401,29 @@ export class SpectraPane {
         ctx.stroke();
       }
 
-      // Voigt component velocity ticks on inspected subplot
-      if (isSelected && spec.components.length > 0) {
+      // Voigt component velocity ticks (subtle on all real-component panels, bold on inspected subplot)
+      if (spec.components.length > 0 && (isSelected || this.activeHosted !== null)) {
         const yTickTop = mapY(1.13);
         const yTickBot = mapY(1.03);
+        const detailComps = this.activeHosted?.componentsByIonId[spec.ionId];
+        ctx.save();
         ctx.strokeStyle = pal.gold;
-        ctx.lineWidth = 1.3;
-        ctx.beginPath();
-        for (const comp of spec.components) {
+        ctx.globalAlpha = isSelected ? 1.0 : 0.58;
+        ctx.lineWidth = isSelected ? 1.35 : 1.0;
+        for (let ci = 0; ci < spec.components.length; ci++) {
+          const comp = spec.components[ci];
           if (comp.vCenter < -vWin || comp.vCenter > vWin) continue;
           const cx = mapX(comp.vCenter);
+          const isLim = Boolean(detailComps?.[ci]?.isLowerLimit);
+          ctx.beginPath();
+          if (isLim) ctx.setLineDash([2, 1.5]);
+          else ctx.setLineDash([]);
           ctx.moveTo(cx, yTickTop);
           ctx.lineTo(cx, yTickBot);
+          ctx.stroke();
         }
-        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
       }
 
       // Synchronized velocity crosshair across all panels
@@ -1207,11 +1541,15 @@ export class SpectraPane {
     // Header title
     const bounds = getPhysicalRayBounds(st.activeObject);
     const physB = st.ray.impactB * bounds.halfBox;
+    const bHeader =
+      this.activeHosted !== null
+        ? `${this.activeHosted.sid} · b = ${this.formatHostedImpact(this.activeHosted.bKpc, st, true)}`
+        : `b = ${formatPhysicalLength(physB, bounds.unit, true)}`;
     ctx.font = '600 11px Inter, sans-serif';
     ctx.fillStyle = pal.textPrimary;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `5σ Detectability Curves (S/N vs. R) · ${st.activeObject.name} · b = ${formatPhysicalLength(physB, bounds.unit, true)}`,
+      `5σ Detectability Curves (S/N vs. R) · ${st.activeObject.name} · ${bHeader}`,
       plotX,
       20,
     );

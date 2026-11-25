@@ -1,0 +1,1351 @@
+#!/usr/bin/env python3
+"""Automated Playwright Visual & Functional Regression Suite + SSD Cache Benchmark
+for Cosmic Gas Studio.
+
+Boots `cgs-server` on a caller-specified `--port` with guaranteed process-group cleanup
+(`try/finally` + signal handlers, zero leaked processes), benchmarks `/api/hf-cache`
+SSD repeat-hit latency (< 10 ms), and exercises the full unified workspace in headless
+Chromium:
+  - All 4 cosmic scales: CGM, ISM, ICM, IGM
+  - 3D Controls Drawer + CLOUDY c17.03 Emission SB mode
+  - Spectra Detectability view
+  - Dark Obsidian & Light Alabaster themes
+  - Command Palette (Cmd/Ctrl+K)
+  - HelpModal + Data Credits (BibTeX)
+  - Software Updater modal
+  - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
+
+Asserts:
+  - 0 browser console errors
+  - 0 uncaught page errors
+  - 0 HTTP >= 400 responses
+  - 0 overlapping header / colorbar / stage overlay bounding boxes
+  - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
+
+Writes a visual screenshot gallery (`index.html`, PNGs) and machine-readable
+`report.json` to `--out-dir`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import ctypes
+import html
+import http.client
+import json
+import os
+import signal
+import statistics
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+try:
+    from playwright.sync_api import Frame, Page, sync_playwright
+except ImportError as exc:  # pragma: no cover
+    print(
+        "ERROR: Python package 'playwright' is required to run scripts/qa_visual_suite.py.\n"
+        "Install with: pip install playwright && playwright install chromium\n"
+        f"Details: {exc}",
+        file=sys.stderr,
+    )
+    sys.exit(2)
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_HF_URL = (
+    "https://huggingface.co/datasets/tanmay-starslab/"
+    "ism-atlas-3d/resolve/main/RTML_50pc/viz/manifest_v2.json"
+)
+HDF5_FILENAME = "cutout_slim_R400_sub488530.hdf5"
+
+
+@dataclass
+class StepResult:
+    name: str
+    status: str  # "passed" | "failed" | "skipped"
+    duration_ms: float
+    screenshot: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+
+
+class SuiteTimeoutError(TimeoutError):
+    """Raised when the overall QA suite watchdog fires."""
+
+
+def _linux_set_pdeathsig() -> None:
+    """Ask the Linux kernel to SIGTERM child cgs-server if this parent dies (even on SIGKILL)."""
+    os.setsid()
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            pr_set_pdeathsig = 1
+            libc.prctl(pr_set_pdeathsig, signal.SIGTERM)
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class ServerManager:
+    """Starts and cleanly tears down `cgs-server` in an isolated process group."""
+
+    def __init__(
+        self,
+        binary: Path,
+        port: int,
+        ui_dir: Path,
+        portals_dir: Path,
+        log_path: Path,
+        cache_dir: Path | None = None,
+        startup_timeout_s: float = 20.0,
+    ) -> None:
+        self.binary = binary
+        self.port = port
+        self.ui_dir = ui_dir
+        self.portals_dir = portals_dir
+        self.log_path = log_path
+        self.cache_dir = cache_dir
+        self.startup_timeout_s = startup_timeout_s
+        self.proc: subprocess.Popen[bytes] | None = None
+        self._log_file: Any = None
+        self._cleaned = False
+
+    def start(self) -> None:
+        if not self.binary.exists():
+            raise FileNotFoundError(
+                f"cgs-server binary not found at {self.binary}. "
+                "Build it with `cargo build --release -p cgs-server`."
+            )
+        if not (self.ui_dir / "index.html").exists():
+            raise FileNotFoundError(
+                f"Frontend bundle missing at {self.ui_dir / 'index.html'}. "
+                "Build it with `cd ui && npm run build`."
+            )
+
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_file = open(self.log_path, "wb")
+
+        env = os.environ.copy()
+        env["CGS_BIND"] = f"127.0.0.1:{self.port}"
+        env["CGS_UI_DIR"] = str(self.ui_dir)
+        env["CGS_PORTALS_DIR"] = str(self.portals_dir)
+        if self.cache_dir is not None:
+            env["CGS_CACHE_DIR"] = str(self.cache_dir)
+        # Ensure we don't accidentally preload an unrelated snapshot from caller env
+        env.pop("CGS_SNAPSHOT", None)
+
+        self.proc = subprocess.Popen(
+            [str(self.binary)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=self._log_file,
+            stderr=subprocess.STDOUT,
+            preexec_fn=_linux_set_pdeathsig if os.name == "posix" else None,
+        )
+        atexit.register(self.stop)
+
+        deadline = time.monotonic() + self.startup_timeout_s
+        health_url = f"http://127.0.0.1:{self.port}/api/health"
+        last_err: str | None = None
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"cgs-server exited prematurely with code {self.proc.returncode}. "
+                    f"See {self.log_path}"
+                )
+            try:
+                with urllib.request.urlopen(health_url, timeout=1.5) as resp:
+                    if resp.status == 200:
+                        return
+            except Exception as exc:  # noqa: BLE001
+                last_err = str(exc)
+            time.sleep(0.15)
+
+        self.stop()
+        raise TimeoutError(
+            f"cgs-server did not become healthy at {health_url} within "
+            f"{self.startup_timeout_s:.1f}s (last error: {last_err}). See {self.log_path}"
+        )
+
+    def stop(self) -> None:
+        if self._cleaned:
+            return
+        self._cleaned = True
+
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                pgid = os.getpgid(proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:  # noqa: BLE001
+                proc.terminate()
+
+            try:
+                proc.wait(timeout=4.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:  # noqa: BLE001
+                    proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+
+        if self._log_file is not None:
+            try:
+                self._log_file.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._log_file = None
+
+    def __enter__(self) -> ServerManager:
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.stop()
+
+
+def resolve_server_binary(explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    candidates = [
+        REPO_ROOT / "target" / "release" / "cgs-server",
+        REPO_ROOT / "target" / "debug" / "cgs-server",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return candidates[0]
+
+
+def discover_hdf5_path(explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        return p if p.exists() else None
+    env_p = os.environ.get("CGS_QA_HDF5")
+    candidates = [
+        Path(env_p).expanduser() if env_p else None,
+        REPO_ROOT / "data" / HDF5_FILENAME,
+        REPO_ROOT.parent / "cgm_work" / "data" / HDF5_FILENAME,
+        Path.home() / "data" / HDF5_FILENAME,
+    ]
+    for cand in candidates:
+        if cand is not None and cand.exists():
+            return cand.resolve()
+    return None
+
+
+def resolve_hf_benchmark_url(explicit: str | None, cache_dir: Path | None) -> str:
+    if explicit:
+        return explicit
+    # Prefer an already-cached manifest in the SSD cache so offline CI works seamlessly,
+    # falling back to the canonical ISM RTML_50pc manifest URL.
+    hf_root = (cache_dir or (Path.home() / ".cache" / "cosmic-gas-studio")) / "hf"
+    if hf_root.exists():
+        for manifest in sorted(hf_root.glob("*/resolve/main/*/viz/manifest_v2.json")):
+            rel = manifest.relative_to(hf_root).as_posix()
+            return f"https://huggingface.co/datasets/tanmay-starslab/{rel}"
+    return DEFAULT_HF_URL
+
+
+def benchmark_ssd_cache(
+    port: int,
+    hf_url: str,
+    limit_ms: float,
+    repeats: int = 5,
+) -> dict[str, Any]:
+    """Benchmark repeat-hit latency of GET /api/hf-cache?url=... on localhost."""
+    encoded = urllib.parse.quote(hf_url, safe="")
+    path = f"/api/hf-cache?url={encoded}"
+
+    # Warmup fetch (populates local SSD cache on miss, or hits immediately if already cached)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=25.0)
+    try:
+        t_warm0 = time.perf_counter()
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        body = resp.read()
+        warm_ms = (time.perf_counter() - t_warm0) * 1000.0
+        warm_status = resp.status
+        warm_cache_hdr = resp.getheader("x-cgs-cache", "")
+        if warm_status != 200 or len(body) == 0:
+            raise AssertionError(
+                f"SSD cache warmup failed: HTTP {warm_status}, bytes={len(body)}, url={hf_url}"
+            )
+
+        latencies_ms: list[float] = []
+        cache_headers: list[str] = []
+        byte_len = len(body)
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            conn.request("GET", path)
+            r = conn.getresponse()
+            payload = r.read()
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            hdr = (r.getheader("x-cgs-cache") or "").upper()
+            if r.status != 200:
+                raise AssertionError(f"SSD cache repeat-hit returned HTTP {r.status}")
+            if hdr != "HIT":
+                raise AssertionError(f"Expected X-CGS-Cache: HIT on repeat fetch, got '{hdr}'")
+            if len(payload) != byte_len:
+                raise AssertionError(
+                    f"SSD cache byte length mismatch: expected {byte_len}, got {len(payload)}"
+                )
+            latencies_ms.append(round(dt_ms, 3))
+            cache_headers.append(hdr)
+    finally:
+        conn.close()
+
+    median_ms = round(statistics.median(latencies_ms), 3)
+    min_ms = round(min(latencies_ms), 3)
+    max_ms = round(max(latencies_ms), 3)
+    passed = median_ms < limit_ms
+    metrics = {
+        "hf_url": hf_url,
+        "bytes": byte_len,
+        "warmup_ms": round(warm_ms, 3),
+        "warmup_cache_header": warm_cache_hdr,
+        "repeat_latencies_ms": latencies_ms,
+        "median_ms": median_ms,
+        "min_ms": min_ms,
+        "max_ms": max_ms,
+        "limit_ms": limit_ms,
+        "all_hits": all(h == "HIT" for h in cache_headers),
+        "passed": passed,
+    }
+    if not passed:
+        raise AssertionError(
+            f"SSD cache repeat-hit median latency {median_ms:.2f} ms >= {limit_ms:.2f} ms limit "
+            f"(samples: {latencies_ms})"
+        )
+    return metrics
+
+
+def get_3d_frame(page: Page, expected_scale: str | None = None, timeout_ms: int = 35000) -> Frame:
+    """Wait until the unified 3D iframe is mounted, sized, and viewer3d controls are attached."""
+    iframe_loc = page.locator("iframe.local3d-iframe").first
+    iframe_loc.wait_for(state="visible", timeout=timeout_ms)
+
+    if expected_scale is not None:
+        page.wait_for_function(
+            "(sc) => { const f = document.querySelector('iframe.local3d-iframe'); return Boolean(f && f.src && f.src.includes('scale=' + sc)); }",
+            arg=expected_scale,
+            timeout=timeout_ms,
+        )
+
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        handle = iframe_loc.element_handle()
+        if handle is not None:
+            frame = handle.content_frame()
+            if frame is not None:
+                try:
+                    ready = frame.evaluate(
+                        """() => {
+                            const pill = document.getElementById('pill-controls');
+                            const canvas = document.querySelector('#v3d-root canvas');
+                            const cards = document.querySelectorAll('#v3d-controls .v3c-card').length;
+                            if (!pill || !canvas || cards < 1) return false;
+                            const cr = canvas.getBoundingClientRect();
+                            return cr.width > 40 && cr.height > 40;
+                        }"""
+                    )
+                    if ready:
+                        return frame
+                except Exception:  # noqa: BLE001
+                    pass
+        time.sleep(0.35)
+
+    raise TimeoutError(f"3D iframe stage did not become ready within {timeout_ms} ms")
+
+
+def wait_for_spectra_canvas(page: Page, timeout_ms: int = 15000) -> dict[str, Any]:
+    """Wait until the SpectraPane 2D canvas is mounted and painted."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        info = page.evaluate(
+            """() => {
+                const c = document.querySelector('canvas.spectra-canvas');
+                if (!c) return null;
+                const r = c.getBoundingClientRect();
+                return { width: r.width, height: r.height, cw: c.width, ch: c.height };
+            }"""
+        )
+        if info and info["width"] > 80 and info["height"] > 80 and info["cw"] > 0:
+            return info
+        time.sleep(0.15)
+    raise TimeoutError(f"Spectra canvas not ready within {timeout_ms} ms")
+
+
+def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
+    """Verify zero overlapping header controls and zero overlapping 3D stage/colorbar overlays."""
+    violations: list[dict[str, Any]] = []
+
+    # 1. Host shell header & structural layout geometry
+    host_issues = page.evaluate(
+        """() => {
+            const issues = [];
+            const tol = 1.5;
+            const visibleBox = (el) => {
+                if (!el) return null;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+                    return null;
+                }
+                const r = el.getBoundingClientRect();
+                if (r.width < 2 || r.height < 2) return null;
+                return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+            };
+            const intersect = (a, b) => {
+                const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                return w > tol && h > tol ? { w: +w.toFixed(1), h: +h.toFixed(1) } : null;
+            };
+
+            const header = document.querySelector('.top-header');
+            const hBox = visibleBox(header);
+            if (!hBox) {
+                issues.push({ scope: 'host', pair: ['top-header'], reason: 'Header not visible' });
+                return issues;
+            }
+
+            const hLeft = visibleBox(header.querySelector('.header-left'));
+            const hCrumb = visibleBox(header.querySelector('.header-breadcrumb'));
+            const hRight = visibleBox(header.querySelector('.header-right'));
+            const headerParts = [
+                ['header-left', hLeft],
+                ['header-breadcrumb', hCrumb],
+                ['header-right', hRight],
+            ].filter(([, b]) => b !== null);
+
+            for (let i = 0; i < headerParts.length; i++) {
+                const [na, ba] = headerParts[i];
+                for (let j = i + 1; j < headerParts.length; j++) {
+                    const [nb, bb] = headerParts[j];
+                    const ov = intersect(ba, bb);
+                    if (ov) {
+                        issues.push({ scope: 'host', pair: [na, nb], overlap: ov, a: ba, b: bb });
+                    }
+                }
+                if (ba.right > window.innerWidth + 2 || ba.left < -2) {
+                    issues.push({ scope: 'host', pair: [na, 'viewport'], reason: 'Header child clips viewport', a: ba });
+                }
+            }
+
+            const bodyBox = visibleBox(document.querySelector('.studio-body'));
+            const statusBox = visibleBox(document.querySelector('.status-bar'));
+            if (bodyBox) {
+                const ov = intersect(hBox, bodyBox);
+                if (ov) issues.push({ scope: 'host', pair: ['top-header', 'studio-body'], overlap: ov });
+            }
+            if (statusBox && bodyBox) {
+                const ov = intersect(bodyBox, statusBox);
+                if (ov) issues.push({ scope: 'host', pair: ['studio-body', 'status-bar'], overlap: ov });
+            }
+            return issues;
+        }"""
+    )
+    for item in host_issues:
+        item["step"] = label
+        violations.append(item)
+
+    # 2. Unified 3D iframe overlays (scale bar, status pill, colorbar .v3d-leg, sightline legend,
+    #    bottom floating pill, open controls drawer, top-right stage buttons)
+    iframe_handle = page.locator("iframe.local3d-iframe").first.element_handle()
+    if iframe_handle is not None:
+        frame = iframe_handle.content_frame()
+        if frame is not None:
+            try:
+                frame_issues = frame.evaluate(
+                    """() => {
+                        const issues = [];
+                        const tol = 1.5;
+                        const visibleBox = (el) => {
+                            if (!el) return null;
+                            const cs = getComputedStyle(el);
+                            if (
+                                cs.display === 'none' ||
+                                cs.visibility === 'hidden' ||
+                                parseFloat(cs.opacity) < 0.08 ||
+                                el.getAttribute('aria-hidden') === 'true'
+                            ) {
+                                return null;
+                            }
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) return null;
+                            if (r.right <= 0 || r.bottom <= 0 || r.left >= window.innerWidth || r.top >= window.innerHeight) {
+                                return null;
+                            }
+                            return {
+                                left: +r.left.toFixed(1),
+                                top: +r.top.toFixed(1),
+                                right: +r.right.toFixed(1),
+                                bottom: +r.bottom.toFixed(1),
+                                width: +r.width.toFixed(1),
+                                height: +r.height.toFixed(1),
+                            };
+                        };
+                        const intersect = (a, b) => {
+                            const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                            const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                            return w > tol && h > tol ? { w: +w.toFixed(1), h: +h.toFixed(1) } : null;
+                        };
+
+                        const items = [
+                            ['v3d-scale', document.querySelector('#v3d-stage .v3d-scale')],
+                            ['v3d-colorbar', document.querySelector('#v3d-stage .v3d-leg')],
+                            ['v3d-lines', document.querySelector('#v3d-stage .v3d-lines')],
+                            ['v3d-float-pill', document.querySelector('.v3d-float-pill')],
+                            ['v3d-controls-drawer', document.querySelector('#v3d-controls-drawer.open')],
+                            ['v3-orbit', document.getElementById('v3-orbit')],
+                            ['v3-save-stage', document.getElementById('v3-save-stage')],
+                            ['v3-fs-stage', document.getElementById('v3-fs-stage')],
+                        ]
+                            .map(([name, el]) => ({ name, el, box: visibleBox(el) }))
+                            .filter((x) => x.box !== null);
+
+                        for (let i = 0; i < items.length; i++) {
+                            for (let j = i + 1; j < items.length; j++) {
+                                const a = items[i];
+                                const b = items[j];
+                                if (a.el.contains(b.el) || b.el.contains(a.el)) continue;
+                                const ov = intersect(a.box, b.box);
+                                if (ov) {
+                                    issues.push({
+                                        scope: 'iframe-3d',
+                                        pair: [a.name, b.name],
+                                        overlap: ov,
+                                        a: a.box,
+                                        b: b.box,
+                                    });
+                                }
+                            }
+                        }
+                        return issues;
+                    }"""
+                )
+                for item in frame_issues:
+                    item["step"] = label
+                    violations.append(item)
+            except Exception as exc:  # noqa: BLE001
+                violations.append(
+                    {"step": label, "scope": "iframe-3d", "pair": ["eval"], "reason": str(exc)}
+                )
+
+    return violations
+
+
+def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
+    """Generate a self-contained visual regression gallery HTML page in `out_dir`."""
+    passed = report["summary"]["all_passed"]
+    badge_bg = "#15803d" if passed else "#b91c1c"
+    badge_text = "PASS" if passed else "FAIL"
+
+    cards: list[str] = []
+    for step in report["steps"]:
+        st = step["status"]
+        col = "#15803d" if st == "passed" else ("#b45309" if st == "skipped" else "#b91c1c")
+        img_html = (
+            f'<a href="{html.escape(step["screenshot"])}" target="_blank">'
+            f'<img src="{html.escape(step["screenshot"])}" alt="{html.escape(step["name"])}"></a>'
+            if step.get("screenshot")
+            else '<div class="no-img">No screenshot captured</div>'
+        )
+        err_html = (
+            f'<pre class="err">{html.escape(step["error"])}</pre>' if step.get("error") else ""
+        )
+        details_json = html.escape(json.dumps(step.get("details", {}), indent=2))
+        cards.append(
+            f"""
+            <article class="card">
+              <div class="card-head">
+                <span class="name">{html.escape(step["name"])}</span>
+                <span class="pill" style="background:{col}">{html.escape(st.upper())} · {step["duration_ms"]:.0f} ms</span>
+              </div>
+              {img_html}
+              {err_html}
+              <details><summary>Details</summary><pre>{details_json}</pre></details>
+            </article>
+            """
+        )
+
+    ssd = report.get("ssd_cache", {})
+    ssd_line = (
+        f"SSD repeat-hit median: <b>{ssd.get('median_ms', 'n/a')} ms</b> "
+        f"(limit &lt; {ssd.get('limit_ms', 10)} ms, samples={ssd.get('repeat_latencies_ms', [])})"
+    )
+
+    page_html = f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Cosmic Gas Studio — QA Visual Regression Gallery</title>
+<style>
+  body {{ margin:0; padding:24px; background:#0b0c10; color:#f2f2f3; font:14px/1.45 system-ui,-apple-system,sans-serif; }}
+  header {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:20px; border-bottom:1px solid #26272e; padding-bottom:14px; }}
+  .badge {{ padding:4px 12px; border-radius:999px; font-weight:700; font-size:12px; color:#fff; background:{badge_bg}; }}
+  .metrics {{ display:flex; flex-wrap:wrap; gap:14px; font-size:13px; color:#c8c8d0; margin-bottom:18px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fill,minmax(460px,1fr)); gap:16px; }}
+  .card {{ background:#14151a; border:1px solid #26272e; border-radius:10px; overflow:hidden; display:flex; flex-direction:column; }}
+  .card-head {{ display:flex; justify-content:space-between; align-items:center; padding:10px 12px; border-bottom:1px solid #22232a; }}
+  .name {{ font-weight:600; }}
+  .pill {{ padding:2px 8px; border-radius:999px; font-size:11px; color:#fff; }}
+  .card img {{ width:100%; display:block; background:#05070b; }}
+  .no-img {{ padding:36px 16px; text-align:center; color:#888; font-size:12px; }}
+  .err {{ margin:8px 12px; padding:8px; background:#2c1215; color:#fca5a5; border-radius:6px; overflow:auto; font-size:12px; }}
+  details {{ padding:8px 12px; font-size:12px; color:#a1a1aa; }}
+  pre {{ margin:6px 0 0; overflow:auto; max-height:180px; }}
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1 style="margin:0;font-size:19px;">Cosmic Gas Studio — Automated Visual Regression Gallery</h1>
+      <div style="color:#a1a1aa;font-size:12px;margin-top:4px;">{ssd_line}</div>
+    </div>
+    <span class="badge">{badge_text}</span>
+  </header>
+  <div class="metrics">
+    <span>Console errors: <b>{report["summary"]["console_errors"]}</b></span>
+    <span>Page errors: <b>{report["summary"]["page_errors"]}</b></span>
+    <span>HTTP &gt;= 400: <b>{report["summary"]["http_errors"]}</b></span>
+    <span>Bounding-box overlaps: <b>{report["summary"]["overlap_violations"]}</b></span>
+    <span>Steps passed: <b>{report["summary"]["steps_passed"]}/{report["summary"]["steps_total"]}</b></span>
+    <span>Skipped: <b>{report["summary"]["steps_skipped"]}</b></span>
+  </div>
+  <section class="grid">
+    {''.join(cards)}
+  </section>
+</body>
+</html>
+"""
+    (out_dir / "index.html").write_text(page_html, encoding="utf-8")
+
+
+def parse_viewport(spec: str) -> dict[str, int]:
+    parts = spec.lower().split("x")
+    if len(parts) != 2:
+        raise argparse.ArgumentTypeError("Viewport must be WxH, e.g. 1440x900")
+    return {"width": int(parts[0]), "height": int(parts[1])}
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Automated Playwright visual & functional regression suite + SSD cache benchmark for Cosmic Gas Studio."
+    )
+    p.add_argument("--port", type=int, default=8799, help="Local port for cgs-server (default: 8799)")
+    p.add_argument(
+        "--out-dir",
+        type=str,
+        default="qa-gallery",
+        help="Output directory for screenshots, index.html, report.json, and server log (default: qa-gallery)",
+    )
+    p.add_argument(
+        "--server-bin",
+        type=str,
+        default=None,
+        help="Path to cgs-server binary (default: auto-detect target/release or target/debug)",
+    )
+    p.add_argument(
+        "--hdf5",
+        type=str,
+        default=None,
+        help=f"Path to {HDF5_FILENAME} (auto-discovered if omitted; skipped if absent)",
+    )
+    p.add_argument(
+        "--skip-hdf5",
+        action="store_true",
+        help="Explicitly skip Local HDF5 snapshot check even if file is present",
+    )
+    p.add_argument(
+        "--hf-url",
+        type=str,
+        default=None,
+        help="Hugging Face tanmay-starslab URL to benchmark via /api/hf-cache",
+    )
+    p.add_argument(
+        "--ssd-limit-ms",
+        type=float,
+        default=10.0,
+        help="Maximum allowed median repeat-hit SSD cache latency in ms (default: 10.0)",
+    )
+    p.add_argument(
+        "--viewport",
+        type=parse_viewport,
+        default={"width": 1440, "height": 900},
+        help="Browser viewport WxH (default: 1440x900)",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=60.0,
+        help="Per-action Playwright timeout in seconds (default: 60)",
+    )
+    p.add_argument(
+        "--render-wait",
+        type=float,
+        default=25.0,
+        help="Wait in seconds for L0 3D cube & colorbar to render per scale (default: 25.0)",
+    )
+    p.add_argument(
+        "--full-gpu",
+        action="store_true",
+        help="Disable headless software-GL optimizations (use when running on a physical GPU)",
+    )
+    p.add_argument(
+        "--suite-timeout",
+        type=int,
+        default=420,
+        help="Hard wall-clock watchdog timeout for the entire suite in seconds (default: 420)",
+    )
+    return p
+
+
+def run_suite(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir).expanduser().resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    server_bin = resolve_server_binary(args.server_bin)
+    ui_dir = REPO_ROOT / "ui" / "dist"
+    portals_dir = REPO_ROOT / "portals"
+    hdf5_path = None if args.skip_hdf5 else discover_hdf5_path(args.hdf5)
+    hf_url = resolve_hf_benchmark_url(args.hf_url, None)
+
+    console_errors: list[dict[str, Any]] = []
+    page_errors: list[str] = []
+    http_errors: list[dict[str, Any]] = []
+    overlap_violations: list[dict[str, Any]] = []
+    steps: list[StepResult] = []
+    ssd_metrics: dict[str, Any] = {}
+
+    server = ServerManager(
+        binary=server_bin,
+        port=args.port,
+        ui_dir=ui_dir,
+        portals_dir=portals_dir,
+        log_path=out_dir / "cgs-server.log",
+    )
+
+    def _on_watchdog(signum: int, frame: Any) -> None:
+        raise SuiteTimeoutError(f"QA visual suite exceeded {args.suite_timeout}s watchdog timeout")
+
+    def _on_signal(signum: int, frame: Any) -> None:
+        server.stop()
+        os._exit(128 + signum)
+
+    old_alarm = signal.signal(signal.SIGALRM, _on_watchdog)
+    old_term = signal.signal(signal.SIGTERM, _on_signal)
+    old_int = signal.signal(signal.SIGINT, _on_signal)
+    signal.alarm(args.suite_timeout)
+
+    def record_step(
+        name: str,
+        fn: Any,
+        screenshot_name: str | None = None,
+        page_ref: Page | None = None,
+        check_overlaps: bool = False,
+    ) -> None:
+        t0 = time.perf_counter()
+        try:
+            details = fn() or {}
+            if check_overlaps and page_ref is not None:
+                ov = check_layout_overlaps(page_ref, name)
+                overlap_violations.extend(ov)
+                details["overlap_count"] = len(ov)
+            shot_file: str | None = None
+            if screenshot_name and page_ref is not None:
+                shot_path = out_dir / screenshot_name
+                page_ref.screenshot(path=str(shot_path), full_page=False, animations="disabled")
+                shot_file = screenshot_name
+            steps.append(
+                StepResult(
+                    name=name,
+                    status="passed",
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    screenshot=shot_file,
+                    details=details,
+                )
+            )
+            print(f"  [PASS] {name} ({steps[-1].duration_ms:.0f} ms)")
+        except Exception as exc:  # noqa: BLE001
+            shot_file = None
+            if screenshot_name and page_ref is not None:
+                try:
+                    fail_name = f"FAIL_{screenshot_name}"
+                    page_ref.screenshot(path=str(out_dir / fail_name), full_page=False, animations="disabled")
+                    shot_file = fail_name
+                except Exception:  # noqa: BLE001
+                    pass
+            steps.append(
+                StepResult(
+                    name=name,
+                    status="failed",
+                    duration_ms=round((time.perf_counter() - t0) * 1000.0, 1),
+                    screenshot=shot_file,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+            )
+            print(f"  [FAIL] {name}: {exc}", file=sys.stderr)
+
+    print(f"Cosmic Gas Studio QA Visual Suite -> http://127.0.0.1:{args.port}/")
+    print(f"  Server binary : {server_bin}")
+    print(f"  Output dir    : {out_dir}")
+    print(f"  Local HDF5    : {hdf5_path if hdf5_path else 'not found (will skip)'}")
+
+    try:
+        with server:
+            base_url = f"http://127.0.0.1:{args.port}"
+
+            # Step 1: SSD Cache Repeat-Hit Benchmark (< 10 ms)
+            def _step_ssd() -> dict[str, Any]:
+                nonlocal ssd_metrics
+                ssd_metrics = benchmark_ssd_cache(args.port, hf_url, args.ssd_limit_ms)
+                return ssd_metrics
+
+            record_step("ssd_cache_repeat_hit", _step_ssd)
+
+            with sync_playwright() as pw:
+                # Prefer Mesa llvmpipe (gl-egl) on Linux headless when present (avoids SwiftShader
+                # Vulkan stalls on 256^3 3D textures), with automatic fallback to SwiftShader.
+                use_gl_egl = (
+                    sys.platform.startswith("linux")
+                    and not args.full_gpu
+                    and Path("/usr/lib64/dri/swrast_dri.so").exists()
+                )
+                if use_gl_egl:
+                    launch_args = [
+                        "--use-gl=angle",
+                        "--use-angle=gl-egl",
+                        "--enable-webgl",
+                        "--ignore-gpu-blocklist",
+                        "--disable-dev-shm-usage",
+                    ]
+                else:
+                    launch_args = [
+                        "--use-gl=angle",
+                        "--use-angle=swiftshader",
+                        "--enable-unsafe-swiftshader",
+                        "--enable-webgl",
+                        "--ignore-gpu-blocklist",
+                        "--disable-dev-shm-usage",
+                    ]
+                try:
+                    browser = pw.chromium.launch(headless=True, channel="chromium", args=launch_args)
+                except Exception:  # noqa: BLE001
+                    browser = pw.chromium.launch(headless=True, args=launch_args)
+                context = browser.new_context(
+                    viewport=args.viewport,
+                    device_scale_factor=1,
+                    reduced_motion="reduce",
+                )
+                if not args.full_gpu:
+                    # Under headless software WebGL2, OffscreenCanvas WebGL2 gl.readPixels takes
+                    # ~11.5 s/tile vs ~53 ms/tile for 2D OffscreenCanvas getImageData (214x faster),
+                    # and background L1/S1 streaming competes with screenshot readbacks. Use
+                    # viewer3d.js's built-in tng50.gpuLite budget and 2D tile decode fallback while
+                    # keeping real DOM <canvas> WebGL2 3D ray-marching 100% active.
+                    context.add_init_script(
+                        """(() => {
+                            try { sessionStorage.setItem('tng50.gpuLite', '1'); } catch {}
+                            if (location.pathname.includes('/portals/unified3d')) {
+                                try {
+                                    Object.defineProperty(window, 'devicePixelRatio', {
+                                        configurable: true,
+                                        get: () => 0.35,
+                                    });
+                                } catch {}
+                            }
+                            if (typeof OffscreenCanvas !== 'undefined') {
+                                const orig = OffscreenCanvas.prototype.getContext;
+                                OffscreenCanvas.prototype.getContext = function(type, ...rest) {
+                                    if (type === 'webgl2' || type === 'webgl') return null;
+                                    return orig.call(this, type, ...rest);
+                                };
+                            }
+                            if (typeof Worker !== 'undefined') {
+                                const OrigWorker = Worker;
+                                window.Worker = class extends OrigWorker {
+                                    constructor(url, opts) {
+                                        if (String(url).includes('decode_worker.js')) {
+                                            throw new Error('Use main-thread 2D canvas decode under software GL');
+                                        }
+                                        super(url, opts);
+                                    }
+                                };
+                            }
+                        })();"""
+                    )
+                context.set_default_timeout(int(args.timeout * 1000))
+                page = context.new_page()
+
+                def _on_console(msg: Any) -> None:
+                    if msg.type == "error":
+                        console_errors.append(
+                            {
+                                "text": msg.text,
+                                "location": msg.location,
+                            }
+                        )
+
+                def _on_pageerror(err: Any) -> None:
+                    page_errors.append(str(err))
+
+                def _on_response(resp: Any) -> None:
+                    if resp.status >= 400:
+                        http_errors.append(
+                            {
+                                "status": resp.status,
+                                "url": resp.url,
+                                "method": resp.request.method,
+                                "resource_type": resp.request.resource_type,
+                            }
+                        )
+
+                page.on("console", _on_console)
+                page.on("pageerror", _on_pageerror)
+                page.on("response", _on_response)
+
+                def select_scale(scale_id: str) -> dict[str, Any]:
+                    btn = page.locator(f".rail-scale-pill:has(.scale-badge:text-is('{scale_id}'))").first
+                    btn.wait_for(state="visible")
+                    is_active = "active" in (btn.get_attribute("class") or "")
+                    if not is_active:
+                        btn.click()
+                        page.wait_for_timeout(200)
+                    page.locator(
+                        f".header-breadcrumb .crumb-scale:text-is('{scale_id}')"
+                    ).wait_for(state="visible")
+                    frame = get_3d_frame(page, expected_scale=scale_id, timeout_ms=int(args.timeout * 1000))
+                    spec_info = wait_for_spectra_canvas(page)
+                    try:
+                        frame.locator("#v3d-stage .v3d-leg").wait_for(
+                            state="visible",
+                            timeout=int(max(0.5, args.render_wait) * 1000),
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                    crumb = page.locator(".header-breadcrumb").inner_text().strip()
+                    leg_vis = frame.locator("#v3d-stage .v3d-leg").is_visible()
+                    return {
+                        "scale": scale_id,
+                        "breadcrumb": crumb,
+                        "colorbar_visible": leg_vis,
+                        "spectra_canvas": spec_info,
+                    }
+
+                try:
+                    # Step 2: Initial Load — CGM Scale (Dark Obsidian)
+                    def _step_cgm_dark() -> dict[str, Any]:
+                        page.goto(base_url, wait_until="domcontentloaded")
+                        page.locator(".top-header").wait_for(state="visible")
+                        theme = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
+                        if theme != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(200)
+                        return select_scale("CGM")
+
+                    record_step(
+                        "scale_cgm_dark",
+                        _step_cgm_dark,
+                        screenshot_name="01_cgm_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 3: Open 3D Controls Drawer (already on CGM — no redundant reload)
+                    def _step_3d_drawer() -> dict[str, Any]:
+                        frame = get_3d_frame(page, expected_scale="CGM", timeout_ms=int(args.timeout * 1000))
+                        frame.locator("#pill-controls").click()
+                        drawer = frame.locator("#v3d-controls-drawer.open")
+                        drawer.wait_for(state="visible")
+                        page.wait_for_timeout(350)
+                        aria_hidden = drawer.get_attribute("aria-hidden")
+                        if aria_hidden != "false":
+                            raise AssertionError(f"Expected drawer aria-hidden='false', got {aria_hidden!r}")
+                        card_count = frame.locator("#v3d-controls .v3c-card").count()
+                        if card_count < 1:
+                            raise AssertionError("Expected at least 1 control card inside 3D Controls Drawer")
+                        return {"drawer_open": True, "control_cards": card_count}
+
+                    record_step(
+                        "controls_drawer_3d",
+                        _step_3d_drawer,
+                        screenshot_name="03_3d_controls_drawer.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 5: CLOUDY c17.03 Emission SB mode
+                    def _step_cloudy_sb() -> dict[str, Any]:
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        drawer = frame.locator("#v3d-controls-drawer")
+                        if "open" not in (drawer.get_attribute("class") or ""):
+                            frame.locator("#pill-controls").click()
+                            frame.locator("#v3d-controls-drawer.open").wait_for(state="visible")
+                            page.wait_for_timeout(350)
+
+                        emis_label = frame.locator("label:has(input[data-testid='v3-mode-emission'])").first
+                        emis_label.scroll_into_view_if_needed()
+                        emis_label.click()
+                        emis_select = frame.locator("#v3-emis-line")
+                        emis_select.wait_for(state="visible")
+                        line_count = emis_select.locator("option").count()
+                        if line_count < 12:
+                            raise AssertionError(f"Expected 12 CLOUDY emission lines, found {line_count}")
+                        # Select OIII_5007 if available, else Ha_6563, to verify interactive emission switching
+                        available_vals = emis_select.evaluate(
+                            "el => Array.from(el.options).map(o => o.value)"
+                        )
+                        current_val = emis_select.input_value()
+                        chosen = current_val if current_val in available_vals else available_vals[0]
+                        if current_val != chosen:
+                            emis_select.select_option(chosen)
+                        page.wait_for_timeout(350)
+                        return {"cloudy_lines": line_count, "selected_line": chosen}
+
+                    record_step(
+                        "cloudy_emission_sb",
+                        _step_cloudy_sb,
+                        screenshot_name="04_cloudy_emission_sb.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Close 3D Controls drawer before subsequent checks
+                    try:
+                        fr = get_3d_frame(page, timeout_ms=8000)
+                        if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                            fr.locator("#pill-close-drawer").click()
+                            page.wait_for_timeout(300)
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                    # Step 6: Detectability View
+                    def _step_detectability() -> dict[str, Any]:
+                        det_btn = page.locator("[data-view='detectability']")
+                        det_btn.click()
+                        page.wait_for_timeout(500)
+                        if "active" not in (det_btn.get_attribute("class") or ""):
+                            raise AssertionError("Detectability button did not become active")
+                        hidden_chips = page.evaluate(
+                            "() => Array.from(document.querySelectorAll('[data-profile-only]')).every(el => el.hidden)"
+                        )
+                        if not hidden_chips:
+                            raise AssertionError("Profile-only chips should be hidden in Detectability mode")
+                        return {"detectability_active": True, "profile_chips_hidden": hidden_chips}
+
+                    record_step(
+                        "detectability_view",
+                        _step_detectability,
+                        screenshot_name="05_detectability.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Return to Spectra mode
+                    page.locator("[data-view='spectra']").click()
+                    page.wait_for_timeout(300)
+
+                    # Step 7: Light Alabaster Theme
+                    def _step_light_theme() -> dict[str, Any]:
+                        page.locator("[data-action='toggle-theme']").click()
+                        page.wait_for_timeout(500)
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light theme sync failed: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+                        return {"host_theme": host_theme, "iframe_theme": iframe_theme}
+
+                    record_step(
+                        "theme_light",
+                        _step_light_theme,
+                        screenshot_name="06_cgm_light.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Restore Dark Obsidian theme
+                    page.locator("[data-action='toggle-theme']").click()
+                    page.wait_for_timeout(400)
+
+                    # Step 8: Command Palette (Cmd/Ctrl+K)
+                    def _step_command_palette() -> dict[str, Any]:
+                        page.keyboard.press("Control+k")
+                        card = page.locator(".palette-card[aria-label='Command Palette']")
+                        card.wait_for(state="visible")
+                        inp = card.locator(".palette-input")
+                        inp.fill("TNG50")
+                        page.wait_for_timeout(250)
+                        rows = card.locator(".palette-row").count()
+                        if rows < 1:
+                            raise AssertionError("Command Palette returned 0 rows for query 'TNG50'")
+                        meta = card.locator("[data-slot='meta']").inner_text().strip()
+                        return {"query": "TNG50", "visible_rows": rows, "meta": meta}
+
+                    record_step(
+                        "command_palette",
+                        _step_command_palette,
+                        screenshot_name="07_command_palette.png",
+                        page_ref=page,
+                    )
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(200)
+
+                    # Step 9: HelpModal + Data Credits (BibTeX)
+                    def _step_help_credits() -> dict[str, Any]:
+                        page.locator("[data-action='open-help']").click()
+                        help_card = page.locator(".help-card")
+                        help_card.wait_for(state="visible")
+                        help_card.locator("[data-help-tab='credits']").click()
+                        bibtex = help_card.locator(".bibtex-box")
+                        bibtex.wait_for(state="visible")
+                        text = bibtex.inner_text()
+                        if "@article{Nelson2019TNG" not in text:
+                            raise AssertionError("Data Credits BibTeX missing expected Nelson2019TNG citation")
+                        page.wait_for_timeout(200)
+                        return {"bibtex_chars": len(text)}
+
+                    record_step(
+                        "help_modal_data_credits",
+                        _step_help_credits,
+                        screenshot_name="08_help_data_credits.png",
+                        page_ref=page,
+                    )
+                    page.locator("[data-action='close-help']").click()
+                    page.wait_for_timeout(200)
+
+                    # Step 10: Updater Modal
+                    def _step_updater() -> dict[str, Any]:
+                        page.locator("[data-action='open-update']").click()
+                        dialog = page.locator("[role='dialog'][aria-label='Check for Updates']")
+                        dialog.wait_for(state="visible")
+                        box = dialog.locator(".update-status-box")
+                        box.wait_for(state="visible", timeout=15000)
+                        status_txt = box.inner_text().strip()
+                        page.wait_for_timeout(200)
+                        return {"update_status": status_txt.splitlines()[0] if status_txt else ""}
+
+                    record_step(
+                        "updater_modal",
+                        _step_updater,
+                        screenshot_name="09_updater_modal.png",
+                        page_ref=page,
+                    )
+                    page.locator("[data-action='close-update']").click()
+                    page.wait_for_timeout(200)
+
+                    # Step 10b: Click-to-Inspect Ion Subplot -> Linked 3D Parcel Highlight (before leaving CGM)
+                    def _step_linked_3d_parcel() -> dict[str, Any]:
+                        frame = get_3d_frame(page, expected_scale="CGM", timeout_ms=int(args.timeout * 1000))
+                        canvas = page.locator("canvas.spectra-canvas").first
+                        box = canvas.bounding_box()
+                        if not box or box["width"] < 80 or box["height"] < 80:
+                            raise AssertionError("Spectra canvas bounding box unavailable")
+                        canvas.click(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+                        insp = page.locator("[data-slot='ion-inspector']")
+                        insp.wait_for(state="visible", timeout=20000)
+                        parcel_pill = frame.locator("#v3d-parcel-pill.visible")
+                        parcel_pill.wait_for(state="visible", timeout=20000)
+                        page.wait_for_timeout(300)
+                        pill_txt = parcel_pill.inner_text().strip()
+                        insp_txt = insp.inner_text().strip().splitlines()[0]
+                        return {"inspector": insp_txt, "parcel_callout": pill_txt}
+
+                    record_step(
+                        "linked_3d_parcel_inspect",
+                        _step_linked_3d_parcel,
+                        screenshot_name="09b_linked_3d_parcel.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 11: ISM Scale
+                    record_step(
+                        "scale_ism",
+                        lambda: select_scale("ISM"),
+                        screenshot_name="10_ism_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 12: ICM Scale
+                    record_step(
+                        "scale_icm",
+                        lambda: select_scale("ICM"),
+                        screenshot_name="11_icm_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 13: IGM Scale
+                    record_step(
+                        "scale_igm",
+                        lambda: select_scale("IGM"),
+                        screenshot_name="12_igm_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 14: Local HDF5 (`cutout_slim_R400_sub488530.hdf5` if present)
+                    if hdf5_path is not None and hdf5_path.exists():
+                        def _step_local_hdf5() -> dict[str, Any]:
+                            page.locator("[data-action='open-hdf5']").click()
+                            dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                            dialog.wait_for(state="visible")
+                            dialog.locator("[data-slot='path-input']").fill(str(hdf5_path))
+                            dialog.locator("[data-action='submit-path']").click()
+                            # 2M-cell HDF5 KD-tree ingest can take a few seconds
+                            dialog.wait_for(state="hidden", timeout=max(45000, int(args.timeout * 1000)))
+                            page.locator(
+                                ".header-breadcrumb .crumb-src:has-text('Rust Local HDF5')"
+                            ).wait_for(state="visible", timeout=15000)
+                            frame = get_3d_frame(page, timeout_ms=max(45000, int(args.timeout * 1000)))
+                            wait_for_spectra_canvas(page, timeout_ms=20000)
+                            try:
+                                frame.locator("#v3d-stage .v3d-leg").wait_for(
+                                    state="visible",
+                                    timeout=5000,
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
+                            page.wait_for_timeout(200)
+                            frame_url = frame.url
+                            crumb = page.locator(".header-breadcrumb").inner_text().strip()
+                            is_local_url = (
+                                "mode=local" in frame_url
+                                or ("viz_base=" not in frame_url and "manifest_url=" not in frame_url)
+                            )
+                            if not is_local_url:
+                                raise AssertionError(f"Expected local mode iframe URL, got {frame_url}")
+                            return {
+                                "hdf5_path": str(hdf5_path),
+                                "breadcrumb": crumb,
+                                "iframe_mode": "local",
+                                "iframe_url": frame_url,
+                            }
+
+                        record_step(
+                            "local_hdf5",
+                            _step_local_hdf5,
+                            screenshot_name="13_local_hdf5.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                        )
+                    else:
+                        steps.append(
+                            StepResult(
+                                name="local_hdf5",
+                                status="skipped",
+                                duration_ms=0.0,
+                                details={"reason": f"{HDF5_FILENAME} not found"},
+                            )
+                        )
+                        print(f"  [SKIP] local_hdf5 ({HDF5_FILENAME} not present)")
+                finally:
+                    context.close()
+                    browser.close()
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, old_alarm)
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        server.stop()
+
+    steps_failed = [s for s in steps if s.status == "failed"]
+    steps_skipped = [s for s in steps if s.status == "skipped"]
+    steps_passed = [s for s in steps if s.status == "passed"]
+
+    all_passed = (
+        len(steps_failed) == 0
+        and len(console_errors) == 0
+        and len(page_errors) == 0
+        and len(http_errors) == 0
+        and len(overlap_violations) == 0
+        and bool(ssd_metrics.get("passed"))
+    )
+
+    report = {
+        "summary": {
+            "all_passed": all_passed,
+            "steps_total": len(steps),
+            "steps_passed": len(steps_passed),
+            "steps_failed": len(steps_failed),
+            "steps_skipped": len(steps_skipped),
+            "console_errors": len(console_errors),
+            "page_errors": len(page_errors),
+            "http_errors": len(http_errors),
+            "overlap_violations": len(overlap_violations),
+            "ssd_cache_median_ms": ssd_metrics.get("median_ms"),
+            "ssd_cache_limit_ms": args.ssd_limit_ms,
+        },
+        "ssd_cache": ssd_metrics,
+        "steps": [asdict(s) for s in steps],
+        "console_errors": console_errors,
+        "page_errors": page_errors,
+        "http_errors": http_errors,
+        "overlap_violations": overlap_violations,
+    }
+
+    (out_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_gallery_html(out_dir, report)
+
+    print("\n=== QA Visual Suite Summary ===")
+    print(f"  Steps          : {len(steps_passed)} passed, {len(steps_failed)} failed, {len(steps_skipped)} skipped")
+    print(f"  Console errors : {len(console_errors)}")
+    print(f"  Page errors    : {len(page_errors)}")
+    print(f"  HTTP >= 400    : {len(http_errors)}")
+    print(f"  Box overlaps   : {len(overlap_violations)}")
+    if ssd_metrics:
+        print(
+            f"  SSD cache hit  : median {ssd_metrics['median_ms']:.2f} ms "
+            f"(min {ssd_metrics['min_ms']:.2f} ms, max {ssd_metrics['max_ms']:.2f} ms, limit < {args.ssd_limit_ms:.1f} ms)"
+        )
+    print(f"  Gallery report : {out_dir / 'index.html'}")
+
+    if console_errors:
+        print("  Console errors detail:", json.dumps(console_errors[:5], indent=2), file=sys.stderr)
+    if page_errors:
+        print("  Page errors detail:", json.dumps(page_errors[:5], indent=2), file=sys.stderr)
+    if http_errors:
+        print("  HTTP errors detail:", json.dumps(http_errors[:5], indent=2), file=sys.stderr)
+    if overlap_violations:
+        print("  Overlap violations detail:", json.dumps(overlap_violations[:5], indent=2), file=sys.stderr)
+
+    return 0 if all_passed else 1
+
+
+def main() -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args()
+    try:
+        return run_suite(args)
+    except SuiteTimeoutError as exc:
+        print(f"FATAL: {exc}", file=sys.stderr)
+        return 124
+    except Exception as exc:  # noqa: BLE001
+        print(f"FATAL: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

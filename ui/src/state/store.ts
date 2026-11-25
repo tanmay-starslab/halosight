@@ -25,6 +25,9 @@ function readInitialTheme(): ThemeMode {
 export class StudioStore {
   private state: StudioState;
   private listeners = new Set<Listener>();
+  private selectedSightlineId: string | null = null;
+  private customRayActive = false;
+  private matchNearestSightline = false;
 
   constructor() {
     const theme = readInitialTheme();
@@ -146,6 +149,9 @@ export class StudioStore {
   selectObject(obj: CosmicObject): void {
     const scaleChanged = obj.scale !== this.state.activeScale;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    this.selectedSightlineId = null;
+    this.customRayActive = isLocal;
+    this.matchNearestSightline = false;
     const scaleCfg = SCALE_PHYSICS[obj.scale];
     const nextRay = scaleChanged
       ? { ...this.state.ray, impactB: scaleCfg.defaultImpactB }
@@ -239,13 +245,103 @@ export class StudioStore {
     });
   }
 
-  updateRay(partial: Partial<StudioState['ray']>): void {
+  getSelectedSightlineId(): string | null {
+    return this.selectedSightlineId;
+  }
+
+  isCustomRayActive(): boolean {
+    return this.customRayActive;
+  }
+
+  shouldMatchNearestSightline(): boolean {
+    return this.matchNearestSightline;
+  }
+
+  setCustomRayMode(active: boolean): void {
+    const isLocal =
+      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    const nextCustom = isLocal ? true : active;
+    if (this.customRayActive === nextCustom && (!nextCustom || this.selectedSightlineId === null)) {
+      return;
+    }
+    this.customRayActive = nextCustom;
+    if (nextCustom) {
+      this.selectedSightlineId = null;
+      this.matchNearestSightline = false;
+    }
+    this.patch({
+      ray: { ...this.state.ray },
+    });
+  }
+
+  selectSightline(
+    sid: string | null,
+    ray?: Partial<StudioState['ray']>,
+    opts?: { matchNearest?: boolean },
+  ): void {
+    const cleanSid = typeof sid === 'string' && sid.trim().length > 0 ? sid.trim() : null;
+    if (cleanSid === 'custom-ray') {
+      this.updateRay({ ...(ray ?? {}), custom: true });
+      return;
+    }
+    const isLocal =
+      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    this.selectedSightlineId = isLocal ? null : cleanSid;
+    this.customRayActive = isLocal;
+    this.matchNearestSightline = !isLocal && cleanSid === null && Boolean(opts?.matchNearest);
+
+    const merged = { ...this.state.ray, ...(ray ?? {}) };
+    this.patch({
+      ray: {
+        impactB: Math.max(0, Math.min(0.95, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
+        azimuthDeg: ((Number.isFinite(merged.azimuthDeg) ? merged.azimuthDeg : 0) % 360 + 360) % 360,
+        inclinationDeg: Math.max(
+          5,
+          Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64),
+        ),
+      },
+    });
+  }
+
+  updateRay(
+    partial: Partial<StudioState['ray']> & {
+      sid?: string | null;
+      rayId?: string | null;
+      custom?: boolean;
+    },
+  ): void {
+    const isLocal =
+      Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
+    const rawSid =
+      typeof partial.sid === 'string'
+        ? partial.sid.trim()
+        : typeof partial.rayId === 'string'
+          ? partial.rayId.trim()
+          : undefined;
+
+    if (isLocal || partial.custom === true || rawSid === 'custom-ray') {
+      this.selectedSightlineId = null;
+      this.customRayActive = true;
+      this.matchNearestSightline = false;
+    } else if (rawSid && !rawSid.startsWith('ray-')) {
+      this.selectedSightlineId = rawSid;
+      this.customRayActive = false;
+      this.matchNearestSightline = false;
+    } else if (partial.custom === false || partial.sid === null || (rawSid && rawSid.startsWith('ray-'))) {
+      this.selectedSightlineId = null;
+      this.customRayActive = false;
+      this.matchNearestSightline = true;
+    }
+
     const merged = { ...this.state.ray, ...partial };
     this.patch({
       ray: {
-        impactB: Math.max(0, Math.min(0.92, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
+        impactB: Math.max(0, Math.min(0.95, Number.isFinite(merged.impactB) ? merged.impactB : 0.28)),
         azimuthDeg: ((Number.isFinite(merged.azimuthDeg) ? merged.azimuthDeg : 0) % 360 + 360) % 360,
-        inclinationDeg: Math.max(5, Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64)),
+        inclinationDeg: Math.max(
+          5,
+          Math.min(175, Number.isFinite(merged.inclinationDeg) ? merged.inclinationDeg : 64),
+        ),
       },
     });
   }

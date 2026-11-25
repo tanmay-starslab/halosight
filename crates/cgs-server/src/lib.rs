@@ -23,7 +23,8 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -269,6 +270,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/hf-cache", get(hf_cache_query_handler))
         .route("/api/hf/{*path}", get(hf_proxy_handler))
+        .route("/api/hosted/catalog", get(hosted_catalog_handler))
+        .route("/api/hosted/spectrum", get(hosted_spectrum_handler))
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
         .with_state(state);
@@ -1827,14 +1830,22 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
         return Some(format!("https://galaxies.tanmaysingh.uk/vendor/mediapipe/{mp}"));
     }
     if rel_inside_portal.starts_with("data/s/")
+        || rel_inside_portal.starts_with("data/c/")
         || rel_inside_portal.starts_with("data/gal/")
         || rel_inside_portal == "data/components.json"
+        || rel_inside_portal == "data/catalog.json"
     {
+        if portal == "ism" {
+            if let Some(after_data) = rel_inside_portal.strip_prefix("data/") {
+                return Some(format!(
+                    "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc/{after_data}"
+                ));
+            }
+        }
         let base = match portal {
             "cgm" => "https://galaxies.tanmaysingh.uk",
             "icm" => "https://tanmay-starslab.github.io/icm-atlas/tng50",
             "igm" => "https://tanmay-starslab.github.io/igm-atlas/igm",
-            "ism" => "https://tanmay-starslab.github.io/ism-absorber-explorer/ism",
             _ => return None,
         };
         return Some(format!("{base}/{rel_inside_portal}"));
@@ -1930,6 +1941,860 @@ async fn portals_asset_handler(
     }
 
     (StatusCode::NOT_FOUND, "Portal asset not found").into_response()
+}
+
+// =================================================================================================
+// Real Hosted Sightline Catalogs, TNGS v1/v2 Binary Decoder & Voigt Component Limit Annotator
+// =================================================================================================
+
+pub const TNGS_REGISTRY_KEYS: [&str; 12] = [
+    "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII",
+];
+const TNGS_MAX_WEB_N: usize = 20_001;
+const C_KMS: f64 = 299_792.458;
+
+pub const COMP_FLAG_SAT: u32 = 1;
+pub const COMP_FLAG_BOUND: u32 = 2;
+pub const COMP_FLAG_MAXCOMP: u32 = 4;
+pub const COMP_FLAG_POORFIT: u32 = 8;
+pub const COMP_FLAG_EDGE: u32 = 16;
+pub const COMP_FLAG_NOERR: u32 = 32;
+pub const COMP_FLAG_DAMPED: u32 = 64;
+pub const COMP_FLAG_BUDGET: u32 = 128;
+
+const DEFAULT_COMP_KEYS: [&str; 9] = [
+    "v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngsLine {
+    pub n: usize,
+    pub u0: f64,
+    pub du: f64,
+    pub rest: f64,
+    pub flux: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecodedTngs {
+    pub version: u8,
+    pub v_sys: Option<f64>,
+    pub skipped: Vec<String>,
+    pub lines: HashMap<String, TngsLine>,
+}
+
+/// Decode a raw or gzip-wrapped `s/<sid>.bin` TNGS sightline binary (versions 1 and 2).
+/// Matches `portals/cgm/js/fit.js::decodeTNGS` byte-for-byte, including header validation,
+/// trailing-NUL key stripping, UTF-8 non-ASCII -> U+FFFD mapping, duplicate key rejection,
+/// unknown key skipping, and exact EOF check.
+pub fn decode_tngs_bytes(bytes: &[u8], registry_keys: Option<&[&str]>) -> Result<DecodedTngs, String> {
+    let owned_raw: Vec<u8>;
+    let raw: &[u8] = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        let mut decoder = flate2::read::GzDecoder::new(bytes);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|e| format!("failed to gzip-decompress TNGS binary: {e}"))?;
+        owned_raw = decompressed;
+        &owned_raw
+    } else {
+        bytes
+    };
+
+    let len = raw.len();
+    if len < 8 || &raw[0..4] != b"TNGS" {
+        return Err("not a TNGS sightline binary".to_string());
+    }
+
+    let reg: HashSet<&str> = match registry_keys {
+        Some(keys) => keys.iter().copied().collect(),
+        None => TNGS_REGISTRY_KEYS.iter().copied().collect(),
+    };
+    let ver = raw[4];
+    let nl = raw[5] as usize;
+    let mut lines: HashMap<String, TngsLine> = HashMap::new();
+    let mut skipped: Vec<String> = Vec::new();
+
+    if ver == 1 {
+        const V1_KEYS: [&str; 3] = ["OVI", "HILyb", "CIII"];
+        if nl != 3 {
+            return Err(format!("TNGS v1: expected 3 lines, got {nl}"));
+        }
+        let mut o = 8usize;
+        for &k in &V1_KEYS {
+            if o + 36 > len {
+                return Err("truncated TNGS binary".to_string());
+            }
+            let n = u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) as usize;
+            let lam0 = f64::from_le_bytes(raw[o + 4..o + 12].try_into().unwrap());
+            let dlg = f64::from_le_bytes(raw[o + 12..o + 20].try_into().unwrap());
+            let rest = f64::from_le_bytes(raw[o + 20..o + 28].try_into().unwrap());
+            o += 36;
+            let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v1 size overflow".to_string())?;
+            if o + payload_bytes > len {
+                return Err("truncated TNGS binary".to_string());
+            }
+            if k == "HILyb" || !reg.contains(k) {
+                skipped.push(k.to_string());
+            } else {
+                let mut flux = Vec::with_capacity(n);
+                for i in 0..n {
+                    let q = u16::from_le_bytes(raw[o + 2 * i..o + 2 * i + 2].try_into().unwrap());
+                    flux.push(f64::from(q) / 65535.0);
+                }
+                let u0 = C_KMS * (lam0 / rest - 1.0);
+                let du = C_KMS * dlg / rest;
+                lines.insert(k.to_string(), TngsLine { n, u0, du, rest, flux });
+            }
+            o += payload_bytes;
+        }
+        if o != len {
+            return Err("trailing bytes in TNGS binary".to_string());
+        }
+        return Ok(DecodedTngs {
+            version: 1,
+            v_sys: None,
+            skipped,
+            lines,
+        });
+    }
+
+    if ver != 2 {
+        return Err(format!("unsupported TNGS version {ver}"));
+    }
+    if len < 16 {
+        return Err("truncated TNGS binary".to_string());
+    }
+    if nl < 1 || nl > reg.len() {
+        return Err(format!("TNGS v2: nlines {nl} outside 1..{}", reg.len()));
+    }
+    let v_sys = f64::from_le_bytes(raw[8..16].try_into().unwrap());
+    if !v_sys.is_finite() {
+        return Err("TNGS v2: v_sys not finite".to_string());
+    }
+
+    let mut o = 16usize;
+    let mut seen: HashSet<String> = HashSet::with_capacity(nl);
+    for _ in 0..nl {
+        if o + 40 > len {
+            return Err("truncated TNGS binary".to_string());
+        }
+        let key_bytes = &raw[o..o + 8];
+        let mut end = 8usize;
+        while end > 0 && key_bytes[end - 1] == 0 {
+            end -= 1;
+        }
+        let mut key = String::with_capacity(end);
+        for &b in &key_bytes[..end] {
+            if b < 128 {
+                key.push(b as char);
+            } else {
+                key.push('\u{FFFD}');
+            }
+        }
+
+        let n = u32::from_le_bytes(raw[o + 8..o + 12].try_into().unwrap()) as usize;
+        let u0 = f64::from_le_bytes(raw[o + 16..o + 24].try_into().unwrap());
+        let du = f64::from_le_bytes(raw[o + 24..o + 32].try_into().unwrap());
+        let rest = f64::from_le_bytes(raw[o + 32..o + 40].try_into().unwrap());
+        o += 40;
+
+        if !seen.insert(key.clone()) {
+            return Err(format!("duplicate line key {key:?} in TNGS binary"));
+        }
+        if !(1..=TNGS_MAX_WEB_N).contains(&n) {
+            return Err(format!(
+                "TNGS v2: line {key:?} has n {n} outside 1..{TNGS_MAX_WEB_N}"
+            ));
+        }
+        if !(u0.is_finite() && du.is_finite() && rest.is_finite()) {
+            return Err(format!(
+                "TNGS v2: line {key:?} has a non-finite u0, du or rest"
+            ));
+        }
+        if du <= 0.0 {
+            return Err(format!("TNGS v2: line {key:?} has du {du} <= 0"));
+        }
+
+        let payload_bytes = n.checked_mul(2).ok_or_else(|| "TNGS v2 size overflow".to_string())?;
+        if o + payload_bytes > len {
+            return Err("truncated TNGS binary".to_string());
+        }
+        if !reg.contains(key.as_str()) {
+            skipped.push(key);
+        } else {
+            let mut flux = Vec::with_capacity(n);
+            for i in 0..n {
+                let q = u16::from_le_bytes(raw[o + 2 * i..o + 2 * i + 2].try_into().unwrap());
+                flux.push(f64::from(q) / 65535.0);
+            }
+            lines.insert(key, TngsLine { n, u0, du, rest, flux });
+        }
+        o += payload_bytes;
+    }
+
+    if o != len {
+        return Err("trailing bytes in TNGS binary".to_string());
+    }
+
+    Ok(DecodedTngs {
+        version: 2,
+        v_sys: Some(v_sys),
+        skipped,
+        lines,
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostedIonSummary {
+    #[serde(default)]
+    pub n_comp: Option<i32>,
+    #[serde(default)]
+    pub min_flux: Option<f64>,
+    #[serde(default)]
+    pub showcase: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostedSightlineEntry {
+    pub id: String,
+    #[serde(default)]
+    pub orientation: String,
+    #[serde(default)]
+    pub b_kpc: f64,
+    #[serde(default)]
+    pub azimuth_deg: f64,
+    #[serde(default)]
+    pub inclination_deg: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<serde_json::Value>,
+    #[serde(default)]
+    pub v_sys: f64,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub data_version: Option<i32>,
+    #[serde(default)]
+    pub lines: Vec<String>,
+    #[serde(default, rename = "W_kms")]
+    pub w_kms: HashMap<String, Option<f64>>,
+    #[serde(default, rename = "logN")]
+    pub log_n: HashMap<String, Option<f64>>,
+    #[serde(default, rename = "logN_aod")]
+    pub log_n_aod: HashMap<String, Option<f64>>,
+    #[serde(default)]
+    pub ions: HashMap<String, HostedIonSummary>,
+    #[serde(default)]
+    pub has_components: bool,
+    #[serde(default)]
+    pub rank: Option<i32>,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub n_showcase_ions: Option<i32>,
+    #[serde(default)]
+    pub star: Option<bool>,
+    #[serde(default)]
+    pub p0: Option<[f64; 3]>,
+    #[serde(default)]
+    pub p1: Option<[f64; 3]>,
+    #[serde(default)]
+    pub n_fit: HashMap<String, Option<i32>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostedCatalog {
+    #[serde(default)]
+    pub version: Option<i32>,
+    #[serde(default)]
+    pub registry_tag: Option<String>,
+    #[serde(default)]
+    pub scoring: Option<String>,
+    #[serde(default)]
+    pub generation: Option<serde_json::Value>,
+    #[serde(default)]
+    pub galaxy: Option<serde_json::Value>,
+    #[serde(default)]
+    pub ions: Vec<String>,
+    #[serde(default)]
+    pub spectra_source: Option<serde_json::Value>,
+    #[serde(default)]
+    pub entries: Vec<HostedSightlineEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostedVoigtComponent {
+    pub v: f64,
+    pub dv: Option<f64>,
+    #[serde(rename = "logN")]
+    pub log_n: f64,
+    #[serde(rename = "dlogN")]
+    pub dlog_n: Option<f64>,
+    pub b: f64,
+    pub db: Option<f64>,
+    pub region: i32,
+    pub flag: u32,
+    #[serde(rename = "EW")]
+    pub ew: Option<f64>,
+    #[serde(rename = "logN_lo", skip_serializing_if = "Option::is_none")]
+    pub log_n_lo: Option<f64>,
+    pub is_lower_limit: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostedComponentsParsed {
+    pub params_tag: Option<String>,
+    pub fitter: Option<String>,
+    pub params: Option<serde_json::Value>,
+    pub ions: HashMap<String, Vec<HostedVoigtComponent>>,
+}
+
+fn round_half_away_from_zero(x: f64, decimals: i32) -> f64 {
+    let p = 10_f64.powi(decimals);
+    let r = x.signum() * (x.abs() * p + 0.5).floor() / p;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+pub fn is_component_lower_limit(flag: u32) -> bool {
+    (flag & COMP_FLAG_NOERR) != 0 || ((flag & COMP_FLAG_SAT) != 0 && (flag & COMP_FLAG_DAMPED) == 0)
+}
+
+fn json_as_finite_f64(v: Option<&serde_json::Value>) -> Option<f64> {
+    v.and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+}
+
+fn parse_single_component(
+    val: &serde_json::Value,
+    comp_keys: &[String],
+) -> Option<HostedVoigtComponent> {
+    let mut map: HashMap<&str, &serde_json::Value> = HashMap::new();
+    if let Some(arr) = val.as_array() {
+        for (i, k) in comp_keys.iter().enumerate() {
+            if let Some(cell) = arr.get(i) {
+                map.insert(k.as_str(), cell);
+            }
+        }
+    } else {
+        let obj = val.as_object()?;
+        for (k, cell) in obj {
+            map.insert(k.as_str(), cell);
+        }
+    }
+
+    let v = json_as_finite_f64(map.get("v").copied())?;
+    let log_n = json_as_finite_f64(map.get("logN").copied())?;
+    let b = json_as_finite_f64(map.get("b").copied())?;
+    let dv = json_as_finite_f64(map.get("dv").copied());
+    let dlog_n = json_as_finite_f64(map.get("dlogN").copied());
+    let db = json_as_finite_f64(map.get("db").copied());
+    let ew = json_as_finite_f64(map.get("EW").copied());
+    let region = map
+        .get("region")
+        .and_then(|x| x.as_i64())
+        .unwrap_or(0) as i32;
+    let flag = map
+        .get("flag")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0) as u32;
+
+    Some(HostedVoigtComponent {
+        v,
+        dv,
+        log_n,
+        dlog_n,
+        b,
+        db,
+        region,
+        flag,
+        ew,
+        log_n_lo: None,
+        is_lower_limit: is_component_lower_limit(flag),
+    })
+}
+
+/// Mirror of `portals/cgm/js/state.js::annotateLimits` + `shareLimits`.
+/// Computes `logN_lo` (rounded half-away-from-zero to 3 decimals) for lower-limit components
+/// by distributing each region's `logN_aod` minus measured components' linear `N` in proportion
+/// to `10^logN`.
+pub fn annotate_component_limits(
+    ions: &mut HashMap<String, Vec<HostedVoigtComponent>>,
+    aod_map: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
+    let Some(aod_obj) = aod_map else {
+        return;
+    };
+
+    for (ion_key, comps) in ions.iter_mut() {
+        let mut reg_aod: HashMap<i32, f64> = HashMap::new();
+        if let Some(ent) = aod_obj.get(ion_key).and_then(|v| v.as_array()) {
+            if let Some(regions) = ent.get(1).and_then(|v| v.as_array()) {
+                for g in regions {
+                    if let Some(g_arr) = g.as_array() {
+                        if g_arr.len() >= 4 {
+                            if let (Some(reg_id), Some(aod_val)) = (
+                                g_arr[0].as_i64(),
+                                g_arr[3].as_f64().filter(|x| x.is_finite()),
+                            ) {
+                                reg_aod.insert(reg_id as i32, aod_val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if reg_aod.is_empty() {
+            continue;
+        }
+
+        let mut by_region: HashMap<i32, Vec<usize>> = HashMap::new();
+        for (idx, c) in comps.iter().enumerate() {
+            if reg_aod.contains_key(&c.region) {
+                by_region.entry(c.region).or_default().push(idx);
+            }
+        }
+
+        for (region_id, idxs) in by_region {
+            let Some(&a_log) = reg_aod.get(&region_id) else {
+                continue;
+            };
+            let mut m_lin = 0.0_f64;
+            let mut w_lin = 0.0_f64;
+            for &idx in &idxs {
+                let c = &comps[idx];
+                if !c.log_n.is_finite() {
+                    continue;
+                }
+                let n_lin = 10_f64.powf(c.log_n);
+                if c.is_lower_limit {
+                    w_lin += n_lin;
+                } else {
+                    m_lin += n_lin;
+                }
+            }
+            if w_lin <= 0.0 || !w_lin.is_finite() {
+                continue;
+            }
+            let n_tot = 10_f64.powf(a_log);
+            let pool = if n_tot - m_lin > 0.0 {
+                n_tot - m_lin
+            } else {
+                n_tot * w_lin / (w_lin + m_lin)
+            };
+            if pool <= 0.0 || !pool.is_finite() {
+                continue;
+            }
+            let lp = pool.log10();
+            let lw = w_lin.log10();
+            for &idx in &idxs {
+                let c = &mut comps[idx];
+                if c.is_lower_limit && c.log_n.is_finite() {
+                    let lo = lp + c.log_n - lw;
+                    if lo.is_finite() {
+                        c.log_n_lo = Some(round_half_away_from_zero(lo, 3));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract & annotate a single sightline's components from either a full `components.json`
+/// or a per-sightline slice `c/<sid>.json`.
+pub fn parse_components_for_sightline(
+    raw_json: &serde_json::Value,
+    sid: &str,
+) -> Option<HostedComponentsParsed> {
+    let root = raw_json.as_object()?;
+    let comp_keys: Vec<String> = root
+        .get("comp_keys")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_COMP_KEYS.iter().map(|s| s.to_string()).collect());
+
+    let entry_val = root
+        .get("entries")
+        .and_then(|e| e.as_object())
+        .and_then(|m| m.get(sid))
+        .or_else(|| root.get("components"))?;
+    let entry_obj = entry_val.as_object()?;
+
+    let mut ions: HashMap<String, Vec<HostedVoigtComponent>> = HashMap::new();
+    for (k, val) in entry_obj {
+        if k == "aod" {
+            continue;
+        }
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        let parsed: Vec<HostedVoigtComponent> = arr
+            .iter()
+            .filter_map(|item| parse_single_component(item, &comp_keys))
+            .collect();
+        ions.insert(k.clone(), parsed);
+    }
+
+    let aod_for_sid = root
+        .get("aod")
+        .and_then(|a| a.as_object())
+        .and_then(|m| m.get(sid).and_then(|v| v.as_object()).or(Some(m)))
+        .or_else(|| entry_obj.get("aod").and_then(|v| v.as_object()));
+    annotate_component_limits(&mut ions, aod_for_sid);
+
+    Some(HostedComponentsParsed {
+        params_tag: root
+            .get("params_tag")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        fitter: root.get("fitter").and_then(|v| v.as_str()).map(String::from),
+        params: root.get("params").cloned(),
+        ions,
+    })
+}
+
+fn is_valid_sightline_id(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 128
+        && !sid.contains("..")
+        && !sid.contains('/')
+        && !sid.contains('\\')
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn normalize_hosted_base_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return None;
+    }
+    let with_slash = if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/")
+    };
+    if let Some(suffix) = with_slash.strip_prefix(HF_ALLOWED_PREFIX) {
+        let path_part = suffix.split(['?', '#']).next().unwrap_or("");
+        safe_join_relative(std::path::Path::new("/"), path_part)?;
+        return Some(with_slash);
+    }
+    if let Some(rest) = with_slash.strip_prefix("/portals/") {
+        let portal = rest.split('/').next().unwrap_or("");
+        if matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+            safe_join_relative(std::path::Path::new("/"), rest)?;
+            return Some(with_slash);
+        }
+    }
+    None
+}
+
+async fn fetch_hosted_asset_bytes(
+    state: &AppState,
+    base_url: &str,
+    rel_path: &str,
+) -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+    let rel_clean = rel_path.trim_start_matches('/');
+    if base_url.starts_with(HF_ALLOWED_PREFIX) {
+        let full_url = format!("{base_url}{rel_clean}");
+        let suffix = &full_url[HF_ALLOWED_PREFIX.len()..];
+        let path_part = suffix.split(['?', '#']).next().unwrap_or("");
+        let hf_cache_root = state.cache.root().join("hf");
+        let cache_path = safe_join_relative(&hf_cache_root, path_part)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
+
+        if let Ok(cached) = tokio::fs::read(&cache_path).await {
+            return Ok((cached, "HIT"));
+        }
+
+        let resp = state
+            .http_client
+            .get(&full_url)
+            .send()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")))?;
+        if !resp.status().is_success() {
+            let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            return Err((st, format!("Upstream HF returned HTTP {}", resp.status())));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")))?;
+        atomic_write_file(&cache_path, &bytes).await;
+        return Ok((bytes.to_vec(), "MISS"));
+    }
+
+    if let Some(portal_rel_base) = base_url.strip_prefix("/portals/") {
+        let effective_rel = format!("{portal_rel_base}{rel_clean}");
+        let mut parts = effective_rel.splitn(2, '/');
+        let portal = parts.next().unwrap_or("");
+        let inside = parts.next().unwrap_or("");
+        if !matches!(portal, "cgm" | "icm" | "igm" | "ism") {
+            return Err((StatusCode::BAD_REQUEST, "Invalid portal".to_string()));
+        }
+        let local_path = safe_join_relative(&state.portals_dir, &effective_rel)
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid portal asset path".to_string()))?;
+
+        if let Ok(bytes) = tokio::fs::read(&local_path).await {
+            return Ok((bytes, "BUNDLED"));
+        }
+
+        if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
+            let fallback_root = state.cache.root().join("portals-fallback");
+            let cache_path = safe_join_relative(&fallback_root, &effective_rel)
+                .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
+            if let Ok(cached) = tokio::fs::read(&cache_path).await {
+                return Ok((cached, "HIT"));
+            }
+            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        atomic_write_file(&cache_path, &bytes).await;
+                        return Ok((bytes.to_vec(), "MISS"));
+                    }
+                }
+            }
+        }
+        return Err((StatusCode::NOT_FOUND, format!("Portal asset not found: {effective_rel}")));
+    }
+
+    Err((StatusCode::BAD_REQUEST, "Unsupported base_url".to_string()))
+}
+
+#[derive(Debug, Deserialize)]
+struct HostedCatalogQuery {
+    base_url: String,
+}
+
+async fn hosted_catalog_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HostedCatalogQuery>,
+) -> Response {
+    let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid hosted base_url" })),
+        )
+            .into_response();
+    };
+    match fetch_hosted_asset_bytes(&state, &base_url, "catalog.json").await {
+        Ok((bytes, cache_status)) => match serde_json::from_slice::<HostedCatalog>(&bytes) {
+            Ok(catalog) => {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+                (StatusCode::OK, headers, Json(catalog)).into_response()
+            }
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Invalid catalog.json: {e}") })),
+            )
+                .into_response(),
+        },
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct HostedSpectrumQuery {
+    base_url: String,
+    #[serde(default)]
+    sid: Option<String>,
+    #[serde(default)]
+    impact_b: Option<f64>,
+    #[serde(default)]
+    azimuth_deg: Option<f64>,
+    #[serde(default)]
+    inclination_deg: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct HostedSpectrumResponse {
+    provenance: &'static str,
+    cache_status: &'static str,
+    sid: String,
+    entry: HostedSightlineEntry,
+    v_sys: f64,
+    tngs_version: u8,
+    skipped_lines: Vec<String>,
+    lines: HashMap<String, TngsLine>,
+    components: Option<HostedComponentsParsed>,
+}
+
+fn select_hosted_entry<'a>(
+    catalog: &'a HostedCatalog,
+    requested_sid: Option<&str>,
+    impact_b: Option<f64>,
+    azimuth_deg: Option<f64>,
+    inclination_deg: Option<f64>,
+) -> Option<&'a HostedSightlineEntry> {
+    if catalog.entries.is_empty() {
+        return None;
+    }
+    if let Some(sid) = requested_sid.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(hit) = catalog.entries.iter().find(|e| e.id == sid) {
+            return Some(hit);
+        }
+    }
+
+    let r200_kpc = catalog
+        .galaxy
+        .as_ref()
+        .and_then(|g| g.get("R200c_kpc"))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(246.4);
+
+    if let Some(target_b) = impact_b.filter(|x| x.is_finite()) {
+        let target_az = azimuth_deg.filter(|x| x.is_finite()).unwrap_or(0.0);
+        let target_inc = inclination_deg.filter(|x| x.is_finite());
+        return catalog.entries.iter().min_by(|a, b| {
+            let score_of = |e: &HostedSightlineEntry| -> f64 {
+                let rho = e.b_kpc / r200_kpc;
+                let db = (rho - target_b).abs() / 0.05;
+                let daz = (((e.azimuth_deg - target_az + 540.0).rem_euclid(360.0)) - 180.0).abs() / 30.0;
+                let dinc = match (target_inc, e.inclination_deg) {
+                    (Some(ti), Some(ei)) => (ti - ei).abs() / 25.0,
+                    _ => 0.0,
+                };
+                db + daz + dinc
+            };
+            score_of(a)
+                .partial_cmp(&score_of(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    // Default showcase selection: prioritize starred / showcase / low-rank entries with components
+    catalog.entries.iter().max_by(|a, b| {
+        let key = |e: &HostedSightlineEntry| {
+            (
+                i32::from(e.star.unwrap_or(false)),
+                e.n_showcase_ions.unwrap_or(0),
+                i32::from(e.has_components),
+                -(e.rank.unwrap_or(1_000_000)),
+            )
+        };
+        key(a).cmp(&key(b)).then_with(|| b.id.cmp(&a.id))
+    })
+}
+
+async fn hosted_spectrum_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HostedSpectrumQuery>,
+) -> Response {
+    let Some(base_url) = normalize_hosted_base_url(&q.base_url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid hosted base_url" })),
+        )
+            .into_response();
+    };
+
+    let (cat_bytes, cat_cache) = match fetch_hosted_asset_bytes(&state, &base_url, "catalog.json").await {
+        Ok(v) => v,
+        Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
+    };
+    let catalog: HostedCatalog = match serde_json::from_slice(&cat_bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Invalid catalog.json: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let Some(entry) = select_hosted_entry(
+        &catalog,
+        q.sid.as_deref(),
+        q.impact_b,
+        q.azimuth_deg,
+        q.inclination_deg,
+    )
+    .cloned()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Catalog has no sightline entries" })),
+        )
+            .into_response();
+    };
+
+    if !is_valid_sightline_id(&entry.id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid sightline ID in catalog" })),
+        )
+            .into_response();
+    }
+
+    let bin_rel = format!("s/{}.bin", entry.id);
+    let (bin_bytes, bin_cache) = match fetch_hosted_asset_bytes(&state, &base_url, &bin_rel).await {
+        Ok(v) => v,
+        Err((st, msg)) => return (st, Json(serde_json::json!({ "error": msg }))).into_response(),
+    };
+
+    let key_refs: Vec<&str> = if catalog.ions.is_empty() {
+        TNGS_REGISTRY_KEYS.to_vec()
+    } else {
+        catalog.ions.iter().map(String::as_str).collect()
+    };
+    let decoded = match decode_tngs_bytes(&bin_bytes, Some(&key_refs)) {
+        Ok(d) => d,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": format!("Failed decoding {bin_rel}: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    // Try lightweight per-sightline slice `c/<sid>.json` first, then fall back to `components.json`
+    let slice_rel = format!("c/{}.json", entry.id);
+    let components = match fetch_hosted_asset_bytes(&state, &base_url, &slice_rel).await {
+        Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
+        Err(_) => match fetch_hosted_asset_bytes(&state, &base_url, "components.json").await {
+            Ok((bytes, _)) => serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| parse_components_for_sightline(&v, &entry.id)),
+            Err(_) => None,
+        },
+    };
+
+    let v_sys = decoded.v_sys.unwrap_or(entry.v_sys);
+    let cache_status = if bin_cache == "HIT" || cat_cache == "HIT" {
+        "HIT"
+    } else {
+        bin_cache
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+    let payload = HostedSpectrumResponse {
+        provenance: "THOR · CLOUDY c17.03 (HF SSD)",
+        cache_status,
+        sid: entry.id.clone(),
+        entry,
+        v_sys,
+        tngs_version: decoded.version,
+        skipped_lines: decoded.skipped,
+        lines: decoded.lines,
+        components,
+    };
+    (StatusCode::OK, headers, Json(payload)).into_response()
 }
 
 fn guess_content_type(path: &str) -> &'static str {
@@ -2731,5 +3596,268 @@ mod tests {
             manifest["galaxy"]["subhalo_id"],
             "catalog object_id requests must not clobber the active local snapshot"
         );
+    }
+
+    type TngsV2LineSpec<'a> = (&'a [u8; 8], f64, f64, f64, &'a [u16]);
+
+    fn build_tngs_v2_sample(v_sys: f64, lines: &[TngsV2LineSpec<'_>]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"TNGS");
+        buf.push(2u8); // version 2
+        buf.push(lines.len() as u8);
+        buf.extend_from_slice(&[0u8, 0u8]);
+        buf.extend_from_slice(&v_sys.to_le_bytes());
+        for (key, u0, du, rest, samples) in lines {
+            buf.extend_from_slice(*key);
+            buf.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&u0.to_le_bytes());
+            buf.extend_from_slice(&du.to_le_bytes());
+            buf.extend_from_slice(&rest.to_le_bytes());
+            for &q in *samples {
+                buf.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn test_decode_tngs_v1_v2_and_gzip() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let raw_v2 = build_tngs_v2_sample(
+            29.5,
+            &[
+                (b"HI\0\0\0\0\0\0", -1500.0, 1.0, 1215.67, &[65535, 32768, 0]),
+                (b"OVI\0\0\0\0\0", -1000.0, 1.0, 1031.926, &[65535, 16384]),
+                (b"MgX\0\0\0\0\0", -500.0, 1.0, 609.79, &[65535, 65535]), // unknown -> skipped
+            ],
+        );
+
+        // 1. Raw TNGS v2 decode
+        let dec = decode_tngs_bytes(&raw_v2, None).expect("raw v2 decode");
+        assert_eq!(dec.version, 2);
+        assert_eq!(dec.v_sys, Some(29.5));
+        assert_eq!(dec.skipped, vec!["MgX".to_string()]);
+        assert_eq!(dec.lines.len(), 2);
+        let hi = &dec.lines["HI"];
+        assert_eq!(hi.n, 3);
+        assert!((hi.flux[0] - 1.0).abs() < 1e-6);
+        assert!((hi.flux[1] - 32768.0 / 65535.0).abs() < 1e-6);
+        assert!((hi.flux[2] - 0.0).abs() < 1e-6);
+
+        // 2. Gzip-wrapped TNGS v2 decode
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_v2).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert_eq!(&gz_bytes[0..2], &[0x1f, 0x8b]);
+        let dec_gz = decode_tngs_bytes(&gz_bytes, None).expect("gzip v2 decode");
+        assert_eq!(dec_gz.lines["OVI"].n, 2);
+        assert!((dec_gz.lines["OVI"].flux[1] - 16384.0 / 65535.0).abs() < 1e-6);
+
+        // 3. Trailing bytes rejected
+        let mut trailing = raw_v2.clone();
+        trailing.push(0);
+        assert!(decode_tngs_bytes(&trailing, None).is_err());
+
+        // 4. Duplicate key rejected
+        let dup = build_tngs_v2_sample(
+            0.0,
+            &[
+                (b"HI\0\0\0\0\0\0", -100.0, 1.0, 1215.67, &[65535]),
+                (b"HI\0\0\0\0\0\0", -100.0, 1.0, 1215.67, &[65535]),
+            ],
+        );
+        assert!(decode_tngs_bytes(&dup, None).is_err());
+
+        // 5. Legacy TNGS v1 decode
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"TNGS");
+        v1.push(1u8);
+        v1.push(3u8);
+        v1.extend_from_slice(&[0u8, 0u8]);
+        for (rest, samples) in [
+            (1031.926_f64, &[65535u16, 32768u16][..]),
+            (1025.722_f64, &[65535u16][..]), // HILyb skipped
+            (977.020_f64, &[0u16, 65535u16][..]),
+        ] {
+            let lam0 = rest * (1.0 - 500.0 / C_KMS);
+            let dlg = rest * (1.0 / C_KMS);
+            v1.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+            v1.extend_from_slice(&lam0.to_le_bytes());
+            v1.extend_from_slice(&dlg.to_le_bytes());
+            v1.extend_from_slice(&rest.to_le_bytes());
+            v1.extend_from_slice(&[0u8; 8]);
+            for &q in samples {
+                v1.extend_from_slice(&q.to_le_bytes());
+            }
+        }
+        let dec_v1 = decode_tngs_bytes(&v1, None).expect("v1 decode");
+        assert_eq!(dec_v1.version, 1);
+        assert_eq!(dec_v1.v_sys, None);
+        assert_eq!(dec_v1.skipped, vec!["HILyb".to_string()]);
+        assert_eq!(dec_v1.lines.len(), 2);
+        assert!((dec_v1.lines["OVI"].u0 + 500.0).abs() < 1e-6);
+        assert!((dec_v1.lines["CIII"].du - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_components_parsing_and_annotate_limits() {
+        let raw = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "params_tag": "vpfit/2",
+            "fitter": "sbi-vpfit",
+            "entries": {
+                "rand_b031_a334_s175141482": {
+                    "OVI": [
+                        [-24.5, 1.2, 14.0, 0.05, 22.0, 1.5, 0, 0, 120.0],
+                        [15.0, null, 15.2, null, 18.0, null, 0, 1, 280.0]
+                    ],
+                    "HI": [
+                        { "v": 0.0, "dv": 0.5, "logN": 20.1, "dlogN": 0.03, "b": 30.0, "db": 1.0, "region": 0, "flag": 65, "EW": 1850.0 }
+                    ],
+                    "aod": {
+                        "OVI": [14.7, [[0, -100.0, 100.0, 14.7]]]
+                    }
+                }
+            }
+        });
+        let parsed = parse_components_for_sightline(&raw, "rand_b031_a334_s175141482")
+            .expect("components parsed");
+        assert_eq!(parsed.ions["OVI"].len(), 2);
+        assert!(!parsed.ions["OVI"][0].is_lower_limit);
+        assert!(parsed.ions["OVI"][1].is_lower_limit);
+        // N_tot = 10^14.7 = 5.01187e14, M = 10^14.0 = 1e14 -> pool = 4.01187e14 -> log10 = 14.603
+        assert_eq!(parsed.ions["OVI"][1].log_n_lo, Some(14.603));
+        // HI has SAT|DAMPED (65) -> NOT a lower limit
+        assert!(!parsed.ions["HI"][0].is_lower_limit);
+        assert_eq!(parsed.ions["HI"][0].log_n_lo, None);
+    }
+
+    #[tokio::test]
+    async fn test_hosted_catalog_and_spectrum_endpoints() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+
+        // 1. Validate all 4 bundled portal catalog.json files deserialize cleanly with unknown fields tolerated
+        for portal in ["cgm", "ism", "icm", "igm"] {
+            let p = portals_root.join(portal).join("data/catalog.json");
+            if p.exists() {
+                let bytes = std::fs::read(&p).unwrap();
+                let cat: HostedCatalog = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|e| panic!("failed parsing {portal}/data/catalog.json: {e}"));
+                assert!(
+                    !cat.entries.is_empty(),
+                    "{portal}/data/catalog.json should contain sightlines"
+                );
+            }
+        }
+
+        // 2. End-to-end SSD-cached HF hosted catalog + gzipped TNGS v2 spectrum + components.json
+        let tmp_cache = std::env::temp_dir().join("cgs-server-test-hosted-spectra");
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let hf_obj_dir = tmp_cache.join("hf/tng50-mwm31-web-3/resolve/main/342447");
+        std::fs::create_dir_all(hf_obj_dir.join("s")).unwrap();
+
+        let catalog_json = serde_json::json!({
+            "version": 2,
+            "ions": ["HI", "OVI"],
+            "galaxy": { "sim": "TNG50-1", "subhalo_id": 342447, "R200c_kpc": 403.6 },
+            "entries": [{
+                "id": "rand_b045_a120_s99",
+                "orientation": "random",
+                "b_kpc": 45.2,
+                "azimuth_deg": 120.0,
+                "v_sys": 12.5,
+                "source": "library",
+                "lines": ["HI", "OVI"],
+                "logN": { "HI": 17.4, "OVI": 14.55 },
+                "has_components": true,
+                "rank": 1,
+                "n_showcase_ions": 2,
+                "star": true
+            }]
+        });
+        std::fs::write(
+            hf_obj_dir.join("catalog.json"),
+            serde_json::to_vec(&catalog_json).unwrap(),
+        )
+        .unwrap();
+
+        let raw_bin = build_tngs_v2_sample(
+            12.5,
+            &[
+                (b"HI\0\0\0\0\0\0", -500.0, 1.0, 1215.67, &[65535, 16384, 65535]),
+                (b"OVI\0\0\0\0\0", -500.0, 1.0, 1031.926, &[65535, 32768, 65535]),
+            ],
+        );
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_bin).unwrap();
+        std::fs::write(
+            hf_obj_dir.join("s/rand_b045_a120_s99.bin"),
+            gz.finish().unwrap(),
+        )
+        .unwrap();
+
+        let comps_json = serde_json::json!({
+            "comp_keys": ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"],
+            "entries": {
+                "rand_b045_a120_s99": {
+                    "OVI": [[10.0, 0.8, 14.55, 0.04, 24.0, 1.2, 0, 0, 195.0]]
+                }
+            }
+        });
+        std::fs::write(
+            hf_obj_dir.join("components.json"),
+            serde_json::to_vec(&comps_json).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        let base_url = "https://huggingface.co/datasets/tanmay-starslab/tng50-mwm31-web-3/resolve/main/342447/";
+        let resp_cat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/hosted/catalog?base_url={base_url}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cat.status(), StatusCode::OK);
+        assert_eq!(resp_cat.headers().get("x-cgs-cache").unwrap(), "HIT");
+
+        let resp_spec = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/hosted/spectrum?base_url={base_url}&sid=rand_b045_a120_s99"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let body = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(spec["provenance"], "THOR · CLOUDY c17.03 (HF SSD)");
+        assert_eq!(spec["sid"], "rand_b045_a120_s99");
+        assert_eq!(spec["tngs_version"], 2);
+        assert_eq!(spec["lines"]["OVI"]["n"], 3);
+        assert_eq!(spec["components"]["ions"]["OVI"][0]["logN"], 14.55);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 }
