@@ -111,7 +111,6 @@
 </div>
 
 <script type="module">
-import { mount } from "/portals/cgm/js/viewer3d.js";
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 
 const qs = new URLSearchParams(location.search);
@@ -122,6 +121,12 @@ if (themeParam === "light" || themeParam === "dark") {
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
 const scale = (qs.get("scale") || "CGM").toUpperCase();
+const viewerModulePath =
+  scale === "ICM" ? "/portals/icm/js/viewer3d.js"
+  : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
+  : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
+  : "/portals/cgm/js/viewer3d.js";
+const { mount } = await import(viewerModulePath);
 const vizBaseParam = qs.get("viz_base") || "";
 const manifestUrlParam = qs.get("manifest_url") || "";
 const catalogUrlParam = qs.get("catalog_url") || "";

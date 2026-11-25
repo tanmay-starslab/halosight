@@ -111,6 +111,7 @@ export class Viewport3D {
 
   private buildIframeUrl(state: StudioState): string {
     const params = new URLSearchParams();
+    params.set('gpu', 'full');
     params.set('theme', state.theme);
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
@@ -145,7 +146,11 @@ export class Viewport3D {
   }
 
   private reloadManifest(state: StudioState): void {
-    this.post({ type: 'cgs-reload-manifest', params: this.buildParams(state) });
+    if (this.iframe) {
+      const url = new URL(this.buildIframeUrl(state), window.location.origin);
+      url.searchParams.set('_v', String(Date.now()));
+      this.iframe.src = url.toString();
+    }
   }
 
   private post(payload: Record<string, unknown>): void {

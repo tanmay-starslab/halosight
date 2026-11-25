@@ -626,10 +626,13 @@ export async function castSightlineRay(params: {
   const { engineMode, object, ray, controls, signal } = params;
   const t0 = performance.now();
 
-  const endpoint =
-    engineMode === 'rust-local'
-      ? `${API_BASE}/api/ray/cast`
-      : `${API_BASE}/api/hf/ray/${encodeURIComponent(object.id)}`;
+  if (engineMode !== 'rust-local') {
+    const spectra = synthesize16IonSpectra(object, ray, controls);
+    const latencyMs = Math.max(1.8, performance.now() - t0);
+    return { spectra, latencyMs, source: 'synthetic' };
+  }
+
+  const endpoint = `${API_BASE}/api/ray/cast`;
 
   const phi = (ray.azimuthDeg * Math.PI) / 180;
   const theta = (ray.inclinationDeg * Math.PI) / 180;
