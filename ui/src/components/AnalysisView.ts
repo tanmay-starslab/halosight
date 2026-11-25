@@ -59,7 +59,7 @@ const ION_OPTION_MAP = new Map<AnalysisIonKey, AnalysisIonOption>(
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 
-const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+const UI_SANS = '"SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Helvetica Neue", "Liberation Sans", "Noto Sans", system-ui, sans-serif';
 const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 const ANALYSIS_STYLES_ID = 'cgs-analysis-wave10-styles';
 
@@ -72,63 +72,74 @@ function ensureAnalysisStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: stretch;
-      gap: 7px;
-      padding: 8px 14px;
+      gap: 6px;
+      padding: 6px 12px;
       font-family: ${UI_SANS};
-      font-size: 13px;
+      font-size: 12.5px;
     }
     .analysis-root .analysis-toolbar-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px 12px;
+      flex-wrap: nowrap;
+      gap: 6px 8px;
       min-width: 0;
     }
     .analysis-root .analysis-toolbar-row.is-secondary {
-      padding-top: 6px;
+      padding-top: 5px;
       border-top: 1px solid var(--border-hairline);
     }
     .analysis-root .analysis-toolbar-group {
-      gap: 8px;
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 5px;
+      min-width: 0;
     }
     .analysis-root .analysis-toolbar .segmented {
-      height: 30px;
+      height: 28px;
       padding: 2px;
       border-radius: 7px;
+      flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
-      height: 24px;
-      padding: 0 11px;
-      font-size: 13px;
+      height: 22px;
+      padding: 0 8px;
+      font-size: 12px;
       font-weight: 500;
       border-radius: 5px;
+      white-space: nowrap;
     }
     .analysis-root .analysis-field {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
+      gap: 5px;
       color: var(--text-secondary);
-      font-size: 12.5px;
+      font-size: 12px;
       font-weight: 500;
       white-space: nowrap;
+      flex-shrink: 0;
     }
     .analysis-root .analysis-select {
-      height: 28px;
-      padding: 0 9px;
-      font-size: 12.5px;
+      height: 27px;
+      max-width: 114px;
+      padding: 0 6px;
+      font-size: 12px;
       border-radius: 6px;
     }
     .analysis-root .analysis-chip {
-      height: 28px;
-      padding: 0 11px;
-      font-size: 12.5px;
+      height: 27px;
+      padding: 0 8px;
+      font-size: 12px;
       border-radius: 7px;
-      gap: 6px;
+      gap: 4px;
+      flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar-meta {
       font-size: 12px;
       color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
     }
     .analysis-root .analysis-tooltip {
       font-family: ${UI_MONO};
@@ -137,14 +148,17 @@ function ensureAnalysisStyles(): void {
     }
     @media (max-width: 1180px) {
       .analysis-root .analysis-toolbar {
-        padding: 7px 10px;
-        gap: 6px;
+        padding: 6px 8px;
+        gap: 5px;
+      }
+      .analysis-root .analysis-toolbar-row {
+        gap: 5px 6px;
       }
       .analysis-root .analysis-toolbar .segmented-btn,
       .analysis-root .analysis-chip,
       .analysis-root .analysis-select {
-        font-size: 12px;
-        padding: 0 8px;
+        font-size: 11.5px;
+        padding: 0 7px;
       }
     }
   `;
@@ -1677,12 +1691,20 @@ export class AnalysisView {
 
     this.el.innerHTML = `
       <div class="analysis-toolbar" data-slot="analysis-bar">
-        <div class="analysis-toolbar-row">
+        <div class="analysis-toolbar-row is-primary">
           <div class="analysis-toolbar-group">
             <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
               <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile and T–nH Phase Diagram">Radial &amp; Phase</button>
               <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) and Multi-Ion Ratios">Covering &amp; Ratios</button>
             </div>
+            <label class="analysis-field" title="Primary analysis ion">
+              <span data-slot="ion-label" hidden>Ion</span>
+              <select
+                data-slot="ion-select"
+                aria-label="Primary analysis ion"
+                class="analysis-select mono"
+              >${optionsHtml}</select>
+            </label>
           </div>
 
           <div class="analysis-toolbar-group">
@@ -1702,7 +1724,7 @@ export class AnalysisView {
               class="analysis-chip active mono"
               data-compare-clear
               hidden
-              style="display:none;max-width:180px;"
+              style="display:none;max-width:150px;"
               title="Clear pinned comparison reference"
             >
               <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
@@ -1725,64 +1747,6 @@ export class AnalysisView {
 
         <div class="analysis-toolbar-row is-secondary">
           <div class="analysis-toolbar-group">
-            <label class="analysis-field">
-              <span data-slot="ion-label">Ion</span>
-              <select
-                data-slot="ion-select"
-                aria-label="Primary analysis ion"
-                class="analysis-select mono"
-              >${optionsHtml}</select>
-            </label>
-
-            <div
-              class="analysis-toolbar-group"
-              data-slot="fc-controls"
-              hidden
-              style="display:none;"
-            >
-              <label
-                class="analysis-field"
-                title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
-              >
-                <span>Ion X</span>
-                <select
-                  data-slot="ion-x-select"
-                  aria-label="Ion-Ion X-axis ion"
-                  class="analysis-select mono"
-                >${optionsXHtml}</select>
-              </label>
-
-              <label
-                class="analysis-field"
-                title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
-              >
-                <span class="mono" style="white-space:nowrap;">Threshold log₁₀ N</span>
-                <input
-                  type="range"
-                  class="studio-range"
-                  data-slot="fc-thresh-slider"
-                  aria-label="Covering fraction log10 N threshold"
-                  min="${initMin.toFixed(1)}"
-                  max="${initMax.toFixed(1)}"
-                  step="0.1"
-                  value="${this.fcThreshold.toFixed(1)}"
-                  style="width:104px;flex-shrink:0;"
-                />
-                <span
-                  class="mono"
-                  data-slot="fc-thresh-val"
-                  style="min-width:34px;color:var(--accent-text);font-weight:600;text-align:right;"
-                >${this.fcThreshold.toFixed(1)}</span>
-              </label>
-            </div>
-
-            <span
-              class="analysis-toolbar-meta mono"
-              data-slot="ray-count"
-            >Loading catalog…</span>
-          </div>
-
-          <div class="analysis-toolbar-group">
             <div
               class="segmented"
               role="group"
@@ -1802,7 +1766,54 @@ export class AnalysisView {
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
               <span>CLOUDY f_ion</span>
             </button>
+
+            <div
+              class="analysis-toolbar-group"
+              data-slot="fc-controls"
+              hidden
+              style="display:none;"
+            >
+              <label
+                class="analysis-field"
+                title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
+              >
+                <span class="mono" style="white-space:nowrap;">log₁₀ N<sub>th</sub></span>
+                <input
+                  type="range"
+                  class="studio-range"
+                  data-slot="fc-thresh-slider"
+                  aria-label="Covering fraction log10 N threshold"
+                  min="${initMin.toFixed(1)}"
+                  max="${initMax.toFixed(1)}"
+                  step="0.1"
+                  value="${this.fcThreshold.toFixed(1)}"
+                  style="width:98px;flex-shrink:0;"
+                />
+                <span
+                  class="mono"
+                  data-slot="fc-thresh-val"
+                  style="min-width:34px;color:var(--accent-text);font-weight:600;text-align:right;"
+                >${this.fcThreshold.toFixed(1)}</span>
+              </label>
+
+              <label
+                class="analysis-field"
+                title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
+              >
+                <span>Ion X</span>
+                <select
+                  data-slot="ion-x-select"
+                  aria-label="Ion-Ion X-axis ion"
+                  class="analysis-select mono"
+                >${optionsXHtml}</select>
+              </label>
+            </div>
           </div>
+
+          <span
+            class="analysis-toolbar-meta mono"
+            data-slot="ray-count"
+          >Loading catalog…</span>
         </div>
       </div>
 
@@ -1860,7 +1871,8 @@ export class AnalysisView {
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
     });
-    this.ionLabelEl.textContent = isFc ? 'Ion Y' : 'Ion';
+    this.ionLabelEl.textContent = isFc ? 'Y' : '';
+    this.ionLabelEl.hidden = !isFc;
     this.fcControlsGroupEl.hidden = !isFc;
     this.fcControlsGroupEl.style.display = isFc ? 'inline-flex' : 'none';
     this.phaseColorGroupEl.hidden = isFc;

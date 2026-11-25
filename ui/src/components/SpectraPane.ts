@@ -52,7 +52,7 @@ import { AnalysisView } from './AnalysisView';
 import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
 
 const C_KMS = 299792.458;
-const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+const UI_SANS = '"SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Helvetica Neue", "Liberation Sans", "Noto Sans", system-ui, sans-serif';
 const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 
 function formatProvenanceParts(raw: string): { main: string; tag: string | null } {
@@ -305,7 +305,7 @@ function ensureObservatoryStyles(): void {
   const style = document.createElement('style');
   style.id = OBS_STYLES_ID;
   style.textContent = `
-    /* Wave 10: Calm 2-Row Right Workspace & Native Readable Typography */
+    /* Wave 11: Compact 2-Row Right Workspace & Native Readable Typography */
     .spectra-toolbar {
       padding: 0 !important;
       gap: 0 !important;
@@ -314,26 +314,27 @@ function ensureObservatoryStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 4px 10px;
-      min-height: 42px;
-      padding: 0 12px;
+      flex-wrap: nowrap;
+      gap: 4px 8px;
+      min-height: 40px;
+      padding: 0 10px;
       border-bottom: 1px solid var(--border-hairline);
     }
     .spectra-tab-list {
       display: inline-flex;
       align-items: stretch;
-      gap: 2px;
+      gap: 1px;
       min-width: 0;
+      flex-shrink: 0;
     }
     .pane-tab {
       position: relative;
       display: inline-flex;
       align-items: center;
-      height: 41px;
-      padding: 0 10px;
+      height: 39px;
+      padding: 0 8px;
       font-family: ${UI_SANS};
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 500;
       letter-spacing: -0.005em;
       color: var(--text-secondary);
@@ -351,8 +352,8 @@ function ensureObservatoryStyles(): void {
     .pane-tab.active::after {
       content: '';
       position: absolute;
-      left: 6px;
-      right: 6px;
+      left: 5px;
+      right: 5px;
       bottom: -1px;
       height: 2px;
       border-radius: 2px 2px 0 0;
@@ -361,29 +362,29 @@ function ensureObservatoryStyles(): void {
     .spectra-tab-actions {
       display: inline-flex;
       align-items: center;
-      flex-wrap: wrap;
-      gap: 5px;
+      flex-wrap: nowrap;
+      gap: 4px;
       padding: 4px 0;
       flex-shrink: 0;
     }
     .spectra-tab-actions .spectra-telemetry-pill {
-      height: 29px;
-      padding: 0 9px;
+      height: 28px;
+      padding: 0 8px;
       border-radius: 7px;
       font-size: 12px;
-      gap: 6px;
+      gap: 5px;
     }
     .spectra-pill-tokens {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       font-family: ${UI_MONO};
       font-size: 11.5px;
       font-weight: 500;
     }
     .spectra-tab-actions .mini-pill-btn {
-      height: 29px;
-      padding: 0 9px;
+      height: 28px;
+      padding: 0 8px;
       border-radius: 7px;
       font-size: 12px;
       font-weight: 500;
@@ -392,12 +393,12 @@ function ensureObservatoryStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 6px 12px;
-      min-height: 38px;
-      padding: 5px 14px;
+      flex-wrap: nowrap;
+      gap: 5px 8px;
+      min-height: 36px;
+      padding: 4px 10px;
       background: var(--bg-glass);
-      font-size: 12.5px;
+      font-size: 12px;
       color: var(--text-secondary);
     }
     .spectra-context-row[hidden] {
@@ -407,43 +408,64 @@ function ensureObservatoryStyles(): void {
     .spectra-context-right {
       display: inline-flex;
       align-items: center;
-      flex-wrap: wrap;
-      gap: 8px 10px;
+      flex-wrap: nowrap;
+      gap: 5px 6px;
       min-width: 0;
     }
     .spectra-context-left .sightline-scrubber {
-      height: 28px;
-      padding: 2px 4px;
-      font-size: 12px;
+      height: 26px;
+      padding: 1px 3px;
+      font-size: 11.5px;
+      flex-shrink: 0;
     }
     .spectra-context-left .sightline-scrubber button {
-      min-width: 22px;
-      height: 22px;
-      font-size: 13px;
+      min-width: 20px;
+      height: 20px;
+      font-size: 12px;
     }
     .spectra-context-left .sightline-scrubber-index {
       display: inline-flex;
       align-items: center;
-      gap: 10px;
+      gap: 7px;
       font-family: ${UI_MONO};
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 500;
-      padding: 0 6px;
+      padding: 0 4px;
+      white-space: nowrap;
     }
     .sightline-ray-b {
       color: var(--text-secondary);
       font-weight: 500;
     }
+    .spectra-meta-secondary {
+      display: none;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-shrink: 1;
+    }
+    @media (min-width: 1680px) {
+      .spectra-meta-secondary {
+        display: inline-flex;
+      }
+    }
+    .spectra-trace-group {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 4px;
+      flex-shrink: 0;
+    }
     .provenance-badge {
       display: inline-flex;
       align-items: center;
-      padding: 3px 9px;
+      padding: 3px 8px;
       border-radius: 6px;
       border: 1px solid var(--accent-border);
       background: var(--accent-soft);
       color: var(--accent-text);
       font-family: ${UI_MONO};
-      font-size: 11.5px;
+      font-size: 11px;
       font-weight: 600;
       white-space: nowrap;
       flex-shrink: 0;
@@ -468,33 +490,35 @@ function ensureObservatoryStyles(): void {
     .provenance-detail {
       display: none;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       font-family: ${UI_MONO};
-      font-size: 11.5px;
+      font-size: 11px;
       color: var(--text-secondary);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       min-width: 0;
     }
-    @media (min-width: 1680px) {
+    @media (min-width: 1920px) {
       .provenance-detail {
         display: inline-flex;
       }
     }
     .spectra-context-right .segmented {
-      height: 28px;
+      height: 26px;
       padding: 2px;
+      flex-shrink: 0;
     }
     .spectra-context-right .segmented-btn {
-      height: 22px;
-      padding: 0 9px;
-      font-size: 12px;
+      height: 20px;
+      padding: 0 7px;
+      font-size: 11.5px;
     }
     .spectra-context-right .toggle-chip {
-      height: 26px;
-      padding: 0 9px;
-      font-size: 12px;
+      height: 25px;
+      padding: 0 7px;
+      font-size: 11.5px;
+      gap: 4px;
     }
     .spectra-popover-footer {
       display: flex;
@@ -778,24 +802,106 @@ function ensureObservatoryStyles(): void {
       border-color: var(--border-hairline);
       color: var(--text-muted);
     }
+    @media (max-width: 1580px) {
+      .spectra-context-left .sightline-ray-b {
+        display: none;
+      }
+    }
     @media (max-width: 1180px) {
       .spectra-tab-row {
-        padding: 0 10px;
-        gap: 4px 8px;
+        padding: 0 5px;
+        min-height: 36px;
+        gap: 2px 3px;
+      }
+      .spectra-tab-list {
+        gap: 0;
       }
       .pane-tab {
-        padding: 0 9px;
-        font-size: 13px;
+        height: 35px;
+        padding: 0 4px;
+        font-size: 11px;
+      }
+      .spectra-tab-actions {
+        gap: 2.5px;
+      }
+      .spectra-tab-actions .spectra-telemetry-pill {
+        height: 24px;
+        padding: 0 4.5px;
+        font-size: 10px;
+        gap: 2px;
+      }
+      .spectra-tab-actions .spectra-telemetry-pill svg,
+      .spectra-tab-actions .spectra-pill-caret,
+      .spectra-tab-actions [data-spectra-compare-pin] svg {
+        display: none;
+      }
+      .spectra-pill-tokens {
+        font-size: 10px;
+        gap: 3px;
+      }
+      .spectra-tab-actions .mini-pill-btn {
+        height: 24px;
+        padding: 0 4.5px;
+        font-size: 10.5px;
+        gap: 2px;
       }
       .spectra-context-row {
-        padding: 5px 10px;
-        gap: 5px 8px;
+        padding: 3px 5px;
+        min-height: 32px;
+        gap: 2px 3px;
       }
-      .spectra-tab-actions .spectra-telemetry-pill,
-      .spectra-tab-actions .mini-pill-btn {
-        height: 27px;
-        padding: 0 8px;
-        font-size: 12px;
+      .spectra-context-left,
+      .spectra-context-right {
+        gap: 2px 3px;
+      }
+      .spectra-context-left .sightline-scrubber {
+        height: 23px;
+        padding: 1px 2px;
+        gap: 0;
+      }
+      .spectra-context-left .sightline-scrubber button {
+        min-width: 14px;
+        height: 17px;
+        padding: 0 1px;
+        font-size: 10.5px;
+      }
+      .spectra-context-left .sightline-scrubber-index {
+        font-size: 10px;
+        letter-spacing: -0.02em;
+        padding: 0 1.5px;
+      }
+      .spectra-context-right .segmented {
+        height: 23px;
+        padding: 1.5px;
+      }
+      .spectra-context-right .segmented-btn {
+        height: 18px;
+        padding: 0 3.5px;
+        font-size: 10px;
+      }
+      .spectra-context-right .toggle-chip {
+        height: 22px;
+        padding: 0 4px;
+        font-size: 10px;
+        gap: 2px;
+      }
+      .spectra-context-right .toggle-chip .swatch {
+        display: none;
+      }
+      .spectra-context-right .toggle-chip[data-toggle="intrinsic"].active {
+        border-left: 2.5px solid #d4d4d8;
+      }
+      [data-theme='light'] .spectra-context-right .toggle-chip[data-toggle="intrinsic"].active {
+        border-left-color: #18181b;
+      }
+      .spectra-context-right .toggle-chip[data-toggle="noise"].active {
+        border-left: 2.5px solid #9ca3af;
+      }
+      .spectra-context-right .toggle-chip[data-toggle="voigt"].active {
+        border-left: 2.5px solid var(--gold);
+      }
+      .spectra-trace-group {
+        gap: 2px;
       }
     }
   `;
@@ -1538,9 +1644,11 @@ export class SpectraPane {
               hidden
               title="Return to real hosted THOR sightline spectrum"
             >↩ Hosted</button>
-            <span class="provenance-badge" data-slot="provenance-badge">THOR / CLOUDY c17.03</span>
-            <span class="provenance-tag" data-slot="provenance-tag">HF SSD</span>
-            <span class="provenance-detail" data-slot="provenance-detail">Loading hosted sightline…</span>
+            <span class="spectra-meta-secondary">
+              <span class="provenance-badge" data-slot="provenance-badge">THOR / CLOUDY c17.03</span>
+              <span class="provenance-tag" data-slot="provenance-tag">HF SSD</span>
+              <span class="provenance-detail" data-slot="provenance-detail">Loading hosted sightline…</span>
+            </span>
           </div>
 
           <div class="spectra-context-right">
@@ -1550,15 +1658,17 @@ export class SpectraPane {
               <button type="button" class="segmented-btn" data-band="EUV">EUV</button>
               <button type="button" class="segmented-btn" data-band="X-ray">X-ray</button>
             </div>
-            <button type="button" class="toggle-chip" data-toggle="intrinsic" data-profile-only="1" title="Intrinsic unconvolved profile">
-              <span class="swatch swatch-intrinsic"></span>Intrinsic
-            </button>
-            <button type="button" class="toggle-chip" data-toggle="noise" data-profile-only="1" title="Simulated Gaussian photon noise">
-              <span class="swatch swatch-noise"></span>Noise
-            </button>
-            <button type="button" class="toggle-chip" data-toggle="voigt" data-profile-only="1" title="LSF-convolved Voigt fit">
-              <span class="swatch swatch-voigt"></span>Voigt
-            </button>
+            <div class="spectra-trace-group" role="group" aria-label="Spectrum trace overlays">
+              <button type="button" class="toggle-chip" data-toggle="intrinsic" data-profile-only="1" title="Intrinsic unconvolved profile">
+                <span class="swatch swatch-intrinsic"></span>Intrinsic
+              </button>
+              <button type="button" class="toggle-chip" data-toggle="noise" data-profile-only="1" title="Simulated Gaussian photon noise">
+                <span class="swatch swatch-noise"></span>Noise
+              </button>
+              <button type="button" class="toggle-chip" data-toggle="voigt" data-profile-only="1" title="LSF-convolved Voigt fit">
+                <span class="swatch swatch-voigt"></span>Voigt
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -1824,7 +1934,7 @@ export class SpectraPane {
   private computeGridLayout(w: number, h: number, count: number): GridLayout {
     const cols = count <= 4 ? 1 : count <= 8 ? 2 : w < 520 ? 2 : 4;
     const rows = Math.max(1, Math.ceil(count / cols));
-    const pad = { top: 10, right: 12, bottom: 28, left: 38 };
+    const pad = { top: 10, right: 10, bottom: 28, left: 34 };
     const cellW = (w - pad.left - pad.right) / cols;
     const cellH = (h - pad.top - pad.bottom) / rows;
     return { cols, rows, pad, cellW, cellH };
@@ -2768,15 +2878,53 @@ export class SpectraPane {
     const bandColor = (band: SpectralBand): string =>
       band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
 
+    // Pick one consistent card-header typography tier across all visible ions so
+    // every ion displays its full rest wavelength (e.g. MgII 2796, NeVIII 770, OVII 21.6)
+    // alongside tabular log N without dropping wavelengths or clipping digits.
+    const cardW = cellW - 6;
+    const headerGap = 4;
+    const headerAvailW = Math.max(40, cardW - 13.5 - 5 - headerGap);
+    const headerTiers: Array<{ titlePx: number; logNPx: number; fullLogN: boolean }> = [
+      ...(cardW >= 205 ? [{ titlePx: 12.5, logNPx: 11.5, fullLogN: true }] : []),
+      { titlePx: 12, logNPx: 11.5, fullLogN: false },
+      { titlePx: 11.5, logNPx: 11.5, fullLogN: false },
+      { titlePx: 11, logNPx: 11, fullLogN: false },
+      { titlePx: 10.5, logNPx: 10.5, fullLogN: false },
+      { titlePx: 10, logNPx: 10, fullLogN: false },
+    ];
+    let chosenHeaderTier = headerTiers[headerTiers.length - 1];
+    for (const tier of headerTiers) {
+      ctx.font = `500 ${tier.logNPx}px ${UI_MONO}`;
+      let maxRightW = 0;
+      for (const s of visible) {
+        const rTxt = tier.fullLogN ? `logN ${s.logNTotal.toFixed(1)}` : `N ${s.logNTotal.toFixed(1)}`;
+        const rw = ctx.measureText(rTxt).width;
+        if (rw > maxRightW) maxRightW = rw;
+      }
+      ctx.font = `600 ${tier.titlePx}px ${UI_SANS}`;
+      let maxLeftW = 0;
+      for (const s of visible) {
+        const lw = ctx.measureText(s.label).width;
+        if (lw > maxLeftW) maxLeftW = lw;
+      }
+      if (maxLeftW + maxRightW <= headerAvailW) {
+        chosenHeaderTier = tier;
+        break;
+      }
+    }
+    const uniformTitleFont = `600 ${chosenHeaderTier.titlePx}px ${UI_SANS}`;
+    const uniformLogNFont = `500 ${chosenHeaderTier.logNPx}px ${UI_MONO}`;
+    const uniformUseFullLogN = chosenHeaderTier.fullLogN;
+
     for (let idx = 0; idx < visible.length; idx++) {
       const spec = visible[idx];
       const col = idx % cols;
       const row = Math.floor(idx / cols);
 
-      const x0 = pad.left + col * cellW + 4;
-      const y0 = pad.top + row * cellH + 4;
-      const pw = cellW - 8;
-      const ph = cellH - 8;
+      const x0 = pad.left + col * cellW + 3;
+      const y0 = pad.top + row * cellH + 3;
+      const pw = cellW - 6;
+      const ph = cellH - 6;
       if (pw < 20 || ph < 20) continue;
 
       const isSelected = this.selectedIonId === spec.ionId;
@@ -2806,9 +2954,9 @@ export class SpectraPane {
         ctx.restore();
       }
 
-      const plotX = x0 + 6;
+      const plotX = x0 + 5;
       const plotY = y0 + 23;
-      const plotW = pw - 12;
+      const plotW = pw - 10;
       const plotH = ph - 29;
       if (plotW <= 4 || plotH <= 4) continue;
 
@@ -2942,44 +3090,39 @@ export class SpectraPane {
         ctx.setLineDash([]);
       }
 
-      // Ion label + band dot + non-overlapping log N readout (never clips wavelengths mid-digit)
+      // Ion label + band dot + non-overlapping log N readout (consistent 12-ion headers, zero wavelength drops or clipping)
       ctx.fillStyle = bandColor(spec.band);
       ctx.beginPath();
-      ctx.arc(x0 + 9, y0 + 13, 3, 0, Math.PI * 2);
+      ctx.arc(x0 + 8, y0 + 13, 2.6, 0, Math.PI * 2);
       ctx.fill();
 
-      const logNFont = pw >= 176 ? `500 12px ${UI_MONO}` : pw >= 140 ? `500 11.5px ${UI_MONO}` : `500 10.5px ${UI_MONO}`;
-      const titleFont = pw >= 176 ? `600 13px ${UI_SANS}` : pw >= 140 ? `600 12px ${UI_SANS}` : `600 11px ${UI_SANS}`;
-      ctx.font = logNFont;
-      const fullLogN = `logN ${spec.logNTotal.toFixed(1)}`;
-      const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
-      const useFullLogN = pw >= 176;
-      const rightLabel = useFullLogN ? fullLogN : shortLogN;
+      ctx.font = uniformLogNFont;
+      const rightLabel = uniformUseFullLogN
+        ? `logN ${spec.logNTotal.toFixed(1)}`
+        : `N ${spec.logNTotal.toFixed(1)}`;
       const rightW = ctx.measureText(rightLabel).width;
-      const rightEdge = x0 + pw - 6;
+      const rightEdge = x0 + pw - 5;
 
       ctx.fillStyle = isSelected ? pal.accentText : pal.textMuted;
       ctx.textAlign = 'right';
       ctx.fillText(rightLabel, rightEdge, y0 + 16.5);
 
-      const leftX = x0 + 15;
-      const gap = 5;
+      const leftX = x0 + 13.5;
 
-      ctx.font = titleFont;
+      ctx.font = uniformTitleFont;
       let leftLabel = spec.label;
-      const compactLeftLabel = leftLabel.replace(/\.\d+$/, '');
-      const compactLeftW = ctx.measureText(compactLeftLabel).width;
+      const fullLeftW = ctx.measureText(leftLabel).width;
 
-      // Render non-overlapping ΔlogN delta when a matching reference spectrum is pinned and space permits
-      let reservedRightW = rightW + gap;
+      // Render non-overlapping ΔlogN delta only when full ion + wavelength label still fits cleanly
+      let reservedRightW = rightW + headerGap;
       if (refSpec && Number.isFinite(spec.logNTotal) && Number.isFinite(refSpec.logNTotal)) {
         const dLogN = spec.logNTotal - refSpec.logNTotal;
         const deltaLabel = `Δ${dLogN >= 0 ? '+' : ''}${dLogN.toFixed(2)}`;
-        ctx.font = `600 11px ${UI_MONO}`;
+        ctx.font = `600 10.5px ${UI_MONO}`;
         const deltaW = ctx.measureText(deltaLabel).width;
-        const deltaRightGap = 6;
-        const deltaLeftGap = 6;
-        if (leftX + compactLeftW + deltaLeftGap + deltaW + deltaRightGap + rightW <= rightEdge) {
+        const deltaRightGap = 5;
+        const deltaLeftGap = 5;
+        if (leftX + fullLeftW + deltaLeftGap + deltaW + deltaRightGap + rightW <= rightEdge) {
           ctx.fillStyle = pal.isLight ? '#0369a1' : '#38bdf8';
           ctx.textAlign = 'right';
           ctx.fillText(deltaLabel, rightEdge - rightW - deltaRightGap, y0 + 16.5);
@@ -2988,16 +3131,31 @@ export class SpectraPane {
       }
 
       const maxLeftW = Math.max(20, rightEdge - leftX - reservedRightW);
-      ctx.font = titleFont;
+      let activeTitleFont = uniformTitleFont;
+      ctx.font = activeTitleFont;
       if (ctx.measureText(leftLabel).width > maxLeftW) {
-        leftLabel = compactLeftLabel;
+        // Ultra-narrow fallback: step down slightly before ever dropping wavelength digits
+        for (const fallbackPx of [10, 9.5]) {
+          const candidateFont = `600 ${fallbackPx}px ${UI_SANS}`;
+          ctx.font = candidateFont;
+          if (ctx.measureText(leftLabel).width <= maxLeftW) {
+            activeTitleFont = candidateFont;
+            break;
+          }
+        }
       }
+      ctx.font = activeTitleFont;
       if (ctx.measureText(leftLabel).width > maxLeftW) {
-        leftLabel = spec.label.split(' ')[0] || spec.ionId.split('_')[0];
+        const compactLeftLabel = leftLabel.replace(/\.\d+$/, '');
+        if (ctx.measureText(compactLeftLabel).width <= maxLeftW) {
+          leftLabel = compactLeftLabel;
+        } else {
+          leftLabel = spec.label.split(' ')[0] || spec.ionId.split('_')[0];
+        }
       }
       ctx.save();
       ctx.beginPath();
-      ctx.rect(leftX, y0 + 1, maxLeftW, 20);
+      ctx.rect(leftX, y0 + 1, maxLeftW + 1, 20);
       ctx.clip();
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
@@ -3250,6 +3408,12 @@ export class SpectraPane {
     }
 
     // Draw all 7 observatory markers (COS, HWO, E-ELT, MagAO-X, LEM, Athena X-IFU, XRISM)
+    // and collect bounding boxes so the active observatory callout never overlaps any facility label.
+    const facilityObstacles: Array<{ x: number; y: number; w: number; h: number }> = [
+      { x: xSplit - 56, y: plotY + plotH - 22, w: 52, h: 16 },
+      { x: xSplit + 6, y: plotY + plotH - 22, w: 98, h: 16 },
+    ];
+
     for (const fac of FACILITIES) {
       const fx = mapX(fac.r);
       const fy = mapY(fac.snr);
@@ -3299,6 +3463,11 @@ export class SpectraPane {
       const pillW = tw + 12;
       const pillH = 19;
 
+      facilityObstacles.push(
+        { x: fx - 9, y: fy - 9, w: 18, h: 18 },
+        { x: lx - pillW / 2, y: ly - pillH / 2, w: pillW, h: pillH },
+      );
+
       ctx.fillStyle = pal.isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(19, 19, 21, 0.88)';
       ctx.strokeStyle = bandActive ? facCol : pal.borderHairline;
       ctx.lineWidth = 0.9;
@@ -3345,22 +3514,118 @@ export class SpectraPane {
     ctx.fill();
     ctx.stroke();
 
+    // Smart-position the active observatory callout pill in open space so it never
+    // touches or overlaps any adjacent facility label or marker (with short leader line if offset).
     ctx.font = `600 11.5px ${UI_MONO}`;
     const curTxt = `${obsState.preset.shortName} (${formatCompactR(rCurrent)}, S/N ${c.snr})`;
     const curW = ctx.measureText(curTxt).width + 12;
-    const curX = ux + 10 + curW > plotX + plotW ? ux - curW - 8 : ux + 9;
-    const curY = Math.max(plotY + 8, Math.min(plotY + plotH - 30, uy - 10));
-    ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.95)' : 'rgba(20,18,13,0.92)';
+    const curH = 21;
+    const minX = plotX + 8;
+    const maxX = Math.max(minX, plotX + plotW - curW - 8);
+    const minY = plotY + 8;
+    const maxY = Math.max(minY, plotY + plotH - curH - 26);
+
+    facilityObstacles.push({ x: ux - 8, y: uy - 8, w: 16, h: 16 });
+
+    const calcObstacleOverlap = (rx: number, ry: number, clearance: number): number => {
+      let total = 0;
+      const ax0 = rx - clearance;
+      const ay0 = ry - clearance;
+      const ax1 = rx + curW + clearance;
+      const ay1 = ry + curH + clearance;
+      for (const ob of facilityObstacles) {
+        const ox = Math.min(ax1, ob.x + ob.w) - Math.max(ax0, ob.x);
+        if (ox <= 0) continue;
+        const oy = Math.min(ay1, ob.y + ob.h) - Math.max(ay0, ob.y);
+        if (oy <= 0) continue;
+        total += ox * oy;
+      }
+      return total;
+    };
+
+    const rawCandidates: Array<[number, number]> = [
+      // Immediate quadrants around crosshair (prefer clean upper-left / lower-left first)
+      [ux - curW - 12, uy - curH - 10],
+      [ux - curW - 12, uy + 10],
+      [ux + 12, uy + 10],
+      [ux + 12, uy - curH - 10],
+      [ux - curW / 2, uy + 16],
+      [ux - curW / 2, uy - curH - 16],
+      // Stepped offsets into open space
+      [ux - curW - 18, uy - curH - 28],
+      [ux - curW - 18, uy + 24],
+      [ux - curW - 28, uy - curH - 42],
+      [ux - curW - 14, uy + 40],
+      [ux + 14, uy + 28],
+      [ux + 14, uy + 44],
+      [ux + 14, uy - curH - 28],
+      [ux - curW - 34, uy - curH / 2],
+      [ux + 28, uy - curH / 2],
+    ];
+    // Add coarse open-space sweep across plot interior as guaranteed fallback
+    const gridCols = 6;
+    const gridRows = 6;
+    for (let gy = 0; gy <= gridRows; gy++) {
+      const cy = minY + (gy / gridRows) * (maxY - minY);
+      for (let gx = 0; gx <= gridCols; gx++) {
+        const cx = minX + (gx / gridCols) * (maxX - minX);
+        rawCandidates.push([cx, cy]);
+      }
+    }
+
+    let curX = Math.max(minX, Math.min(maxX, ux - curW - 12));
+    let curY = Math.max(minY, Math.min(maxY, uy - curH - 10));
+    let bestScore = Infinity;
+
+    for (const [rxRaw, ryRaw] of rawCandidates) {
+      const rx = Math.max(minX, Math.min(maxX, rxRaw));
+      const ry = Math.max(minY, Math.min(maxY, ryRaw));
+      const hardOv = calcObstacleOverlap(rx, ry, 2);
+      const softOv = calcObstacleOverlap(rx, ry, 7);
+      const nearX = Math.max(rx, Math.min(ux, rx + curW));
+      const nearY = Math.max(ry, Math.min(uy, ry + curH));
+      const dist = Math.hypot(nearX - ux, nearY - uy);
+      const crossesHair =
+        (ux >= rx - 2 && ux <= rx + curW + 2 ? 12 : 0) +
+        (uy >= ry - 2 && uy <= ry + curH + 2 ? 12 : 0);
+      const score = hardOv * 100000 + softOv * 600 + dist + crossesHair;
+      if (score < bestScore) {
+        bestScore = score;
+        curX = rx;
+        curY = ry;
+      }
+    }
+
+    // Draw short subtle gold leader line when callout pill is offset into open space
+    const anchorX = Math.max(curX, Math.min(ux, curX + curW));
+    const anchorY = Math.max(curY, Math.min(uy, curY + curH));
+    const leaderDist = Math.hypot(anchorX - ux, anchorY - uy);
+    if (leaderDist > 9) {
+      const rStart = 6.5;
+      const sx = ux + ((anchorX - ux) / leaderDist) * rStart;
+      const sy = uy + ((anchorY - uy) / leaderDist) * rStart;
+      ctx.save();
+      ctx.strokeStyle = pal.gold;
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 1.15;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(anchorX, anchorY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.96)' : 'rgba(20,18,13,0.94)';
     ctx.strokeStyle = pal.gold;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(curX, curY, curW, 20, 4);
+    ctx.roundRect(curX, curY, curW, curH, 4);
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = pal.accentText;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(curTxt, curX + 6, curY + 10.5);
+    ctx.fillText(curTxt, curX + 6, curY + curH / 2 + 0.5);
     ctx.restore();
 
     // Hover crosshair inside S/N vs. R plot
