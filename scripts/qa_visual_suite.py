@@ -23,13 +23,16 @@ Chromium:
   - Observatory Presets & Redshift z simulation (Detectability -> Keck/HIRES -> z=2.0 -> in-band badges -> reset)
   - Keyboard Shortcuts overlay (`?` -> `[data-shortcuts-modal]` -> `Esc`)
   - Live SSD cache diagnostics (`GET /api/stats`) & Navigation History restore (`Alt+ArrowLeft`)
+  - Exact CLOUDY c17.03 f_ion phase contours (`GET /api/cloudy/ion-locus?ion=OVI&z=0.0`, `[data-cloudy-contour-toggle]`)
+  - Live SSD cache stats & clear control in HelpModal (`[data-cache-stats]`, `[data-cache-clear]`) + Full Halo Catalog CSV export (`[data-export-catalog-csv]`)
+  - Light Alabaster Detectability (`keck-hires` at `z_obs = 2.0`, crisp Light theme & 0 overlaps, clean reset)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (33 steps total):
+Asserts (36 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -4070,6 +4073,471 @@ def run_suite(args: argparse.Namespace) -> int:
                         page_ref=page,
                         check_overlaps=True,
                     )
+
+                    # Step 34: Exact CLOUDY c17.03 f_ion Phase Contours
+                    #          (GET /api/cloudy/ion-locus?ion=OVI&z=0.0 -> Analysis Radial+Phase -> [data-cloudy-contour-toggle])
+                    def _step_cloudy_phase_contour() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/cloudy/ion-locus?ion=OVI&z=0.0 returns exact CLOUDY c17.03 O VI slice
+                        locus_url = f"http://127.0.0.1:{args.port}/api/cloudy/ion-locus?ion=OVI&z=0.0"
+                        with urllib.request.urlopen(locus_url, timeout=10.0) as resp:
+                            locus_status = resp.status
+                            locus = json.loads(resp.read().decode("utf-8"))
+                        if locus_status != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/ion-locus?ion=OVI&z=0.0 returned HTTP {locus_status}"
+                            )
+                        grid = locus.get("grid")
+                        t_axis = locus.get("log_t_axis") or []
+                        nh_axis = locus.get("log_nh_axis") or []
+                        f_max = float(locus.get("f_max", 0.0))
+                        cie_peak = float(locus.get("cie_peak_log_t", -1.0))
+                        if not isinstance(grid, list) or len(grid) == 0 or len(grid) != len(t_axis):
+                            raise AssertionError(
+                                f"Invalid CLOUDY ion-locus grid shape: rows={len(grid) if isinstance(grid, list) else None}, t_axis={len(t_axis)}"
+                            )
+                        if not isinstance(grid[0], list) or len(grid[0]) != len(nh_axis):
+                            raise AssertionError(
+                                f"Invalid CLOUDY ion-locus grid cols: cols={len(grid[0]) if isinstance(grid[0], list) else None}, nh_axis={len(nh_axis)}"
+                            )
+                        if not (f_max > 0.1):
+                            raise AssertionError(f"Expected OVI f_max > 0.1, got {f_max}")
+                        if not (5.2 <= cie_peak <= 5.7):
+                            raise AssertionError(
+                                f"Expected OVI cie_peak_log_t in [5.2, 5.7], got {cie_peak}"
+                            )
+
+                        # 2. Ensure Dark theme, Split layout, and Analysis (Radial + Phase) view
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click()
+                            page.wait_for_timeout(350)
+
+                        # Ensure Radial + Phase sub-view is active
+                        radial_btn = page.locator(
+                            ".analysis-root button[data-submode*='radial' i], "
+                            ".analysis-root button[data-analysis-submode*='radial' i], "
+                            ".analysis-root button[data-subview*='radial' i], "
+                            ".analysis-root button[data-analysis-subview*='radial' i], "
+                            ".analysis-root button[data-analysis-mode*='radial' i], "
+                            ".analysis-root button[data-mode*='radial' i], "
+                            ".analysis-root button:has-text('Radial')"
+                        ).first
+                        if radial_btn.count() > 0 and radial_btn.is_visible():
+                            r_cls = radial_btn.get_attribute("class") or ""
+                            r_pressed = radial_btn.get_attribute("aria-pressed") or ""
+                            if "active" not in r_cls and r_pressed != "true":
+                                radial_btn.click()
+                                page.wait_for_timeout(350)
+
+                        # 3. Confirm [data-cloudy-contour-toggle] is visible and active
+                        contour_toggle = page.locator("[data-cloudy-contour-toggle]").first
+                        contour_toggle.wait_for(state="visible", timeout=10000)
+                        toggle_info = page.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-cloudy-contour-toggle]');
+                                if (!el) return null;
+                                const isCheckbox = el instanceof HTMLInputElement && el.type === 'checkbox';
+                                const active = isCheckbox
+                                    ? el.checked
+                                    : (el.classList.contains('active')
+                                       || el.getAttribute('aria-pressed') === 'true'
+                                       || el.getAttribute('data-active') === 'true');
+                                return {
+                                    tag: el.tagName,
+                                    active,
+                                    className: el.className || '',
+                                    ariaPressed: el.getAttribute('aria-pressed'),
+                                    text: (el.textContent || '').trim(),
+                                };
+                            }"""
+                        )
+                        if not toggle_info or not toggle_info.get("active"):
+                            raise AssertionError(
+                                f"Expected [data-cloudy-contour-toggle] to be active, got: {toggle_info}"
+                            )
+
+                        # 4. Wait for Radial + Phase canvases to finish drawing (including async CLOUDY contour fetch)
+                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(450)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"cloudy_phase_contour triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_ion_locus": {
+                                "status": locus_status,
+                                "ion": locus.get("ion"),
+                                "z": locus.get("z"),
+                                "grid_shape": [len(grid), len(grid[0])],
+                                "f_max": round(f_max, 4),
+                                "cie_peak_log_t": round(cie_peak, 3),
+                                "pie_peak_log_nh": locus.get("pie_peak_log_nh"),
+                            },
+                            "contour_toggle": toggle_info,
+                            "phase_canvas": canvas_info["phase"],
+                        }
+
+                    def _after_cloudy_phase_contour() -> dict[str, Any]:
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+                        return {"returned_to_spectra": True}
+
+                    record_step(
+                        "cloudy_phase_contour",
+                        _step_cloudy_phase_contour,
+                        screenshot_name="cloudy_phase_contour.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                        after_screenshot=_after_cloudy_phase_contour,
+                    )
+
+                    # Step 35: SSD Cache Manager Stats in HelpModal + Full Halo Catalog CSV Export in ExportModal
+                    def _close_help_and_export_modals() -> dict[str, Any]:
+                        closed_help = False
+                        closed_export = False
+                        help_card = page.locator(".help-card").first
+                        if help_card.count() > 0 and help_card.is_visible():
+                            close_help_btn = page.locator("[data-action='close-help']").first
+                            if close_help_btn.count() > 0 and close_help_btn.is_visible():
+                                close_help_btn.click()
+                            else:
+                                page.keyboard.press("Escape")
+                            page.wait_for_timeout(200)
+                            closed_help = True
+                        export_preview = page.locator("[data-export-preview], [data-export-catalog-csv]").first
+                        if export_preview.count() > 0 and export_preview.is_visible():
+                            page.keyboard.press("Escape")
+                            try:
+                                export_preview.wait_for(state="hidden", timeout=5000)
+                            except Exception:  # noqa: BLE001
+                                close_exp_btn = page.locator("[data-action='close-export'], .export-modal-close").first
+                                if close_exp_btn.count() > 0 and close_exp_btn.is_visible():
+                                    close_exp_btn.click()
+                            page.wait_for_timeout(200)
+                            closed_export = True
+                        return {"closed_help": closed_help, "closed_export": closed_export}
+
+                    def _step_catalog_cache_stats() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Open HelpModal -> Data Credits tab -> verify [data-cache-stats] & [data-cache-clear]
+                        page.locator("[data-action='open-help']").first.click()
+                        help_card = page.locator(".help-card").first
+                        help_card.wait_for(state="visible", timeout=10000)
+                        help_card.locator("[data-help-tab='credits']").first.click()
+
+                        cache_stats_loc = page.locator("[data-cache-stats]").first
+                        cache_stats_loc.wait_for(state="visible", timeout=10000)
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-cache-stats]');
+                                if (!el) return false;
+                                const txt = (el.textContent || '').trim();
+                                return /\\bMB\\b/i.test(txt) || /cached/i.test(txt);
+                            }""",
+                            timeout=10000,
+                        )
+                        cache_stats_text = (cache_stats_loc.inner_text() or "").strip()
+                        if "mb" not in cache_stats_text.lower() and "cached" not in cache_stats_text.lower():
+                            raise AssertionError(
+                                f"[data-cache-stats] missing live SSD cache info ('MB'/'cached'): {cache_stats_text!r}"
+                            )
+
+                        # Verify [data-cache-clear] button exists (DO NOT click so SSD cache stays warm!)
+                        cache_clear_btn = page.locator("[data-cache-clear]").first
+                        cache_clear_btn.wait_for(state="visible", timeout=10000)
+                        cache_clear_text = (cache_clear_btn.inner_text() or "").strip()
+
+                        # Close HelpModal cleanly
+                        page.locator("[data-action='close-help']").first.click()
+                        help_card.wait_for(state="hidden", timeout=5000)
+                        page.wait_for_timeout(200)
+
+                        # 2. Open ExportModal -> verify [data-export-catalog-csv] exists
+                        open_export_btn = page.locator("[data-open-export]").first
+                        open_export_btn.wait_for(state="visible", timeout=10000)
+                        open_export_btn.click()
+
+                        wait_for_canvas_non_blank(page, "[data-export-preview]", timeout_ms=15000)
+                        catalog_csv_btn = page.locator("[data-export-catalog-csv]").first
+                        catalog_csv_btn.wait_for(state="visible", timeout=10000)
+                        catalog_csv_text = (catalog_csv_btn.inner_text() or "").strip()
+                        page.wait_for_timeout(250)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"catalog_cache_stats triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "cache_stats_text": cache_stats_text,
+                            "cache_clear_visible": True,
+                            "cache_clear_label": cache_clear_text,
+                            "export_catalog_csv_visible": True,
+                            "export_catalog_csv_label": catalog_csv_text,
+                        }
+
+                    try:
+                        record_step(
+                            "catalog_cache_stats",
+                            _step_catalog_cache_stats,
+                            screenshot_name="catalog_cache_stats.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_close_help_and_export_modals,
+                        )
+                    finally:
+                        try:
+                            _close_help_and_export_modals()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 36: Light Alabaster Theme + Detectability (keck-hires at z_obs=2.0 -> 0 overlaps -> clean reset)
+                    def _step_light_theme_detectability() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Switch to Light Alabaster theme
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed for Detectability: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        # 2. Open Detectability tab and select keck-hires at z_obs = 2.0
+                        det_btn = page.locator("[data-view='detectability']").first
+                        det_btn.wait_for(state="visible", timeout=10000)
+                        det_btn.click()
+                        page.wait_for_timeout(450)
+
+                        preset_el = page.locator("[data-obs-preset]").first
+                        preset_el.wait_for(state="visible", timeout=10000)
+                        preset_el.select_option("keck-hires")
+                        page.wait_for_timeout(200)
+
+                        z_el = page.locator("[data-obs-redshift]").first
+                        z_el.wait_for(state="visible", timeout=10000)
+                        z_el.evaluate(
+                            """(el) => {
+                                el.value = '2.0';
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }"""
+                        )
+
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-obs-redshift-val]');
+                                return Boolean(el && /2\\.00/.test(el.textContent || ''));
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(400)
+
+                        # 3. Verify crisp Light theme rendering, contrast, and optical in-band badges
+                        det_light = page.evaluate(
+                            r"""() => {
+                                const parseRgb = (str) => {
+                                    const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                                    if (!m) return null;
+                                    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+                                };
+                                const relLum = (r, g, b) => {
+                                    const lin = (v) => {
+                                        const s = v / 255;
+                                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                                    };
+                                    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+                                };
+                                const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                                const resolveOpaqueBg = (el) => {
+                                    let cur = el;
+                                    while (cur) {
+                                        const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                                        if (rgb && rgb.a > 0.5) return rgb;
+                                        cur = cur.parentElement;
+                                    }
+                                    return { r: 245, g: 245, b: 240, a: 1 };
+                                };
+
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                const bg = resolveOpaqueBg(root);
+                                const fg = parseRgb(getComputedStyle(root).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                const bgLum = relLum(bg.r, bg.g, bg.b);
+                                const fgLum = relLum(fg.r, fg.g, fg.b);
+                                const textContrast = contrastRatio(bgLum, fgLum);
+
+                                const preset = document.querySelector('[data-obs-preset]');
+                                const zVal = document.querySelector('[data-obs-redshift-val]');
+                                const countEl = document.querySelector('[data-obs-inband-count]');
+                                const controls = document.querySelector('[data-obs-controls]');
+                                const countText = (countEl?.textContent || '').trim();
+                                const numMatch = countText.match(/(\d+)/);
+                                const parsedCount = numMatch ? Number(numMatch[1]) : 0;
+
+                                let stripOverlap = false;
+                                if (controls) {
+                                    const left = controls.querySelector('.obs-controls-left');
+                                    const right = controls.querySelector('.obs-controls-right');
+                                    if (left && right) {
+                                        const lr = left.getBoundingClientRect();
+                                        const rr = right.getBoundingClientRect();
+                                        const ow = Math.min(lr.right, rr.right) - Math.max(lr.left, rr.left);
+                                        const oh = Math.min(lr.bottom, rr.bottom) - Math.max(lr.top, rr.top);
+                                        stripOverlap = ow > 2 && oh > 2;
+                                    }
+                                }
+
+                                let canvasCheck = { present: false, ok: true };
+                                const canvas = Array.from(root.querySelectorAll('canvas')).find((c) => {
+                                    const cs = getComputedStyle(c);
+                                    const r = c.getBoundingClientRect();
+                                    return !c.hidden && !c.closest('[hidden]') && cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 80 && r.height > 60 && c.width > 0 && c.height > 0;
+                                });
+                                if (canvas) {
+                                    const ctx = canvas.getContext('2d');
+                                    if (ctx) {
+                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
+                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
+                                        const lums = [];
+                                        const colors = new Set();
+                                        for (let y = 0; y < canvas.height; y += stepY) {
+                                            for (let x = 0; x < canvas.width; x += stepX) {
+                                                const off = (y * canvas.width + x) * 4;
+                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                                if (pa < 20) continue;
+                                                lums.push(relLum(pr, pg, pb));
+                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                            }
+                                        }
+                                        lums.sort((a, b) => a - b);
+                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
+                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
+                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
+                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
+                                        canvasCheck = {
+                                            present: true,
+                                            medianLum: +medianLum.toFixed(3),
+                                            inkContrast: +inkContrast.toFixed(2),
+                                            uniqueColors: colors.size,
+                                            ok: medianLum > 0.55 && inkContrast >= 3.0 && colors.size >= 3,
+                                        };
+                                    }
+                                }
+
+                                return {
+                                    presetValue: preset ? preset.value : null,
+                                    zText: (zVal?.textContent || '').trim(),
+                                    parsedInBandCount: parsedCount,
+                                    stripOverlap,
+                                    bgLum: +bgLum.toFixed(3),
+                                    textContrast: +textContrast.toFixed(2),
+                                    canvas: canvasCheck,
+                                    ok: bgLum > 0.60 && textContrast >= 4.5 && canvasCheck.ok,
+                                };
+                            }"""
+                        )
+
+                        if det_light["presetValue"] != "keck-hires":
+                            raise AssertionError(
+                                f"Expected [data-obs-preset] 'keck-hires', got {det_light['presetValue']!r}"
+                            )
+                        if "2.00" not in det_light["zText"]:
+                            raise AssertionError(
+                                f"Expected [data-obs-redshift-val] to show '2.00', got {det_light['zText']!r}"
+                            )
+                        if det_light["stripOverlap"]:
+                            raise AssertionError(
+                                f"Light Detectability observatory controls overlapped: {det_light}"
+                            )
+                        if not det_light["ok"]:
+                            raise AssertionError(
+                                f"Light Alabaster Detectability failed crisp Light theme check: {det_light}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"light_theme_detectability triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "host_theme": host_theme,
+                            "iframe_theme": iframe_theme,
+                            **det_light,
+                        }
+
+                    def _after_light_theme_detectability() -> dict[str, Any]:
+                        obs_reset = _reset_observatory_to_default()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian theme after light_theme_detectability: {restored_theme!r}"
+                            )
+                        return {**obs_reset, "restored_theme": restored_theme}
+
+                    try:
+                        record_step(
+                            "light_theme_detectability",
+                            _step_light_theme_detectability,
+                            screenshot_name="light_theme_detectability.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_light_theme_detectability,
+                        )
+                    finally:
+                        try:
+                            _reset_observatory_to_default()
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click()
+                                page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()

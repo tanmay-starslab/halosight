@@ -231,10 +231,74 @@ interface RawRayCellSample {
   z_zsun?: number;
 }
 
+export interface CloudyIonLocusResponse {
+  ion: string;
+  z: number;
+  log_nh_axis: number[];
+  log_t_axis: number[];
+  grid: number[][];
+  f_max: number;
+  cie_peak_log_t: number;
+  pie_peak_log_nh: number;
+}
+
+type CloudyContourPolyline = Array<[number, number]>;
+
+interface CloudyIonLocusSlice {
+  ion: string;
+  z: number;
+  logNhAxis: number[];
+  logTAxis: number[];
+  /** Canonical row-major [i_t * nNh + i_nh], clamped to [0, 1]. */
+  values: Float32Array;
+  nT: number;
+  nNh: number;
+  fMax: number;
+  ciePeakLogT: number;
+  piePeakLogNh: number;
+  contours05: CloudyContourPolyline[];
+  contours25: CloudyContourPolyline[];
+  contours50: CloudyContourPolyline[];
+}
+
+const CANONICAL_CLOUDY_IONS: ReadonlyMap<string, string> = new Map(
+  [
+    'HI',
+    'OI',
+    'MgII',
+    'FeII',
+    'SiII',
+    'CII',
+    'SiIII',
+    'CIII',
+    'SiIV',
+    'CIV',
+    'NV',
+    'OVI',
+    'NeVIII',
+    'OVII',
+    'OVIII',
+    'FeXVII',
+  ].map((name) => [name.toLowerCase(), name]),
+);
+
+/** Normalize labels like 'OVI 1032', 'HI_1216', 'MgII 2796', 'OVII 21.6' -> canonical ion key ('OVI', 'HI', 'MgII', 'OVII'). */
+export function normalizeCloudyIonKey(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'OVI';
+  const token = trimmed.split(/[\s_-]+/)[0] ?? trimmed;
+  const cleaned = token.replace(/[^a-zA-Z0-9]/g, '');
+  const canonical = CANONICAL_CLOUDY_IONS.get(cleaned.toLowerCase());
+  return canonical ?? (cleaned || 'OVI');
+}
+
 // Module-level LRU caches so tab switching and sightline jumping stay instantaneous
 const catalogCache = new Map<string, HostedCatalog | null>();
 const catalogInFlight = new Map<string, Promise<HostedCatalog | null>>();
 const raySamplesCache = new Map<string, PhaseParcelPoint[]>();
+const cloudyLocusCache = new Map<string, CloudyIonLocusSlice | null>();
+const cloudyLocusInFlight = new Map<string, Promise<CloudyIonLocusSlice | null>>();
+const cloudyBandCanvasCache = new Map<string, HTMLCanvasElement>();
 
 function lruPut<K, V>(map: Map<K, V>, key: K, val: V, limit: number): void {
   map.delete(key);
@@ -244,6 +308,498 @@ function lruPut<K, V>(map: Map<K, V>, key: K, val: V, limit: number): void {
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+function findAxisBracket(axis: number[], val: number): { idx: number; frac: number } | null {
+  const n = axis.length;
+  if (n < 2) return null;
+  const ascending = axis[n - 1] >= axis[0];
+  if (ascending) {
+    if (val < axis[0] || val > axis[n - 1]) return null;
+    let lo = 0;
+    let hi = n - 2;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (axis[mid + 1] < val) lo = mid + 1;
+      else hi = mid;
+    }
+    const span = axis[lo + 1] - axis[lo];
+    const frac = span > 1e-12 ? Math.max(0, Math.min(1, (val - axis[lo]) / span)) : 0;
+    return { idx: lo, frac };
+  }
+  // Defensive descending axis support
+  if (val > axis[0] || val < axis[n - 1]) return null;
+  let lo = 0;
+  let hi = n - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (axis[mid + 1] > val) lo = mid + 1;
+    else hi = mid;
+  }
+  const span = axis[lo] - axis[lo + 1];
+  const frac = span > 1e-12 ? Math.max(0, Math.min(1, (axis[lo] - val) / span)) : 0;
+  return { idx: lo, frac };
+}
+
+function sampleCloudyGrid(slice: CloudyIonLocusSlice, logNh: number, logT: number): number {
+  const bx = findAxisBracket(slice.logNhAxis, logNh);
+  const by = findAxisBracket(slice.logTAxis, logT);
+  if (!bx || !by) return 0;
+  const { idx: iNh, frac: fx } = bx;
+  const { idx: iT, frac: fy } = by;
+  const row0 = iT * slice.nNh;
+  const row1 = (iT + 1) * slice.nNh;
+  const v00 = slice.values[row0 + iNh];
+  const v10 = slice.values[row0 + iNh + 1];
+  const v01 = slice.values[row1 + iNh];
+  const v11 = slice.values[row1 + iNh + 1];
+  return (1 - fy) * ((1 - fx) * v00 + fx * v10) + fy * ((1 - fx) * v01 + fx * v11);
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const span = edge1 - edge0;
+  if (!(span > 0)) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / span));
+  return t * t * (3 - 2 * t);
+}
+
+function extractMarchingSquaresPolylines(
+  logNhAxis: number[],
+  logTAxis: number[],
+  values: Float32Array,
+  nT: number,
+  nNh: number,
+  level: number,
+): CloudyContourPolyline[] {
+  type Pt = [number, number];
+  const segments: Array<[Pt, Pt]> = [];
+
+  const interp = (a: number, b: number, va: number, vb: number): number => {
+    const denom = vb - va;
+    if (Math.abs(denom) < 1e-12) return (a + b) * 0.5;
+    const t = Math.max(0, Math.min(1, (level - va) / denom));
+    return a + (b - a) * t;
+  };
+
+  for (let iT = 0; iT < nT - 1; iT++) {
+    const y0 = logTAxis[iT];
+    const y1 = logTAxis[iT + 1];
+    const row0 = iT * nNh;
+    const row1 = (iT + 1) * nNh;
+    for (let iNh = 0; iNh < nNh - 1; iNh++) {
+      const v0 = values[row0 + iNh];
+      const v1 = values[row0 + iNh + 1];
+      const v2 = values[row1 + iNh + 1];
+      const v3 = values[row1 + iNh];
+
+      const mask =
+        (v0 >= level ? 1 : 0) |
+        (v1 >= level ? 2 : 0) |
+        (v2 >= level ? 4 : 0) |
+        (v3 >= level ? 8 : 0);
+      if (mask === 0 || mask === 15) continue;
+
+      const x0 = logNhAxis[iNh];
+      const x1 = logNhAxis[iNh + 1];
+
+      const edgePt = (e: number): Pt => {
+        if (e === 0) return [interp(x0, x1, v0, v1), y0];
+        if (e === 1) return [x1, interp(y0, y1, v1, v2)];
+        if (e === 2) return [interp(x0, x1, v3, v2), y1];
+        return [x0, interp(y0, y1, v0, v3)];
+      };
+
+      const pushPair = (eA: number, eB: number): void => {
+        const pA = edgePt(eA);
+        const pB = edgePt(eB);
+        if (Math.hypot(pA[0] - pB[0], pA[1] - pB[1]) > 1e-7) {
+          segments.push([pA, pB]);
+        }
+      };
+
+      switch (mask) {
+        case 1:
+          pushPair(3, 0);
+          break;
+        case 2:
+          pushPair(0, 1);
+          break;
+        case 3:
+          pushPair(3, 1);
+          break;
+        case 4:
+          pushPair(1, 2);
+          break;
+        case 5: {
+          const center = 0.25 * (v0 + v1 + v2 + v3);
+          if (center >= level) {
+            pushPair(3, 2);
+            pushPair(0, 1);
+          } else {
+            pushPair(3, 0);
+            pushPair(1, 2);
+          }
+          break;
+        }
+        case 6:
+          pushPair(0, 2);
+          break;
+        case 7:
+          pushPair(3, 2);
+          break;
+        case 8:
+          pushPair(2, 3);
+          break;
+        case 9:
+          pushPair(2, 0);
+          break;
+        case 10: {
+          const center = 0.25 * (v0 + v1 + v2 + v3);
+          if (center >= level) {
+            pushPair(0, 3);
+            pushPair(2, 1);
+          } else {
+            pushPair(0, 1);
+            pushPair(2, 3);
+          }
+          break;
+        }
+        case 11:
+          pushPair(2, 1);
+          break;
+        case 12:
+          pushPair(1, 3);
+          break;
+        case 13:
+          pushPair(1, 0);
+          break;
+        case 14:
+          pushPair(0, 3);
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  if (segments.length === 0) return [];
+
+  // Chain adjacent segments into continuous polylines so dashed strokes flow smoothly
+  const keyOf = (pt: Pt): string => `${Math.round(pt[0] * 1e4)},${Math.round(pt[1] * 1e4)}`;
+  const adj = new Map<string, number[]>();
+  const addAdj = (k: string, idx: number): void => {
+    const list = adj.get(k);
+    if (list) list.push(idx);
+    else adj.set(k, [idx]);
+  };
+  for (let i = 0; i < segments.length; i++) {
+    addAdj(keyOf(segments[i][0]), i);
+    addAdj(keyOf(segments[i][1]), i);
+  }
+
+  const used = new Uint8Array(segments.length);
+  const polylines: CloudyContourPolyline[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const line: Pt[] = [segments[i][0], segments[i][1]];
+
+    // Extend forward from tail
+    let guard = 0;
+    while (guard++ < segments.length) {
+      const tailKey = keyOf(line[line.length - 1]);
+      const candidates = adj.get(tailKey);
+      if (!candidates) break;
+      let matched = -1;
+      let nextPt: Pt | null = null;
+      for (const ci of candidates) {
+        if (used[ci]) continue;
+        const [a, b] = segments[ci];
+        if (keyOf(a) === tailKey) {
+          matched = ci;
+          nextPt = b;
+          break;
+        }
+        if (keyOf(b) === tailKey) {
+          matched = ci;
+          nextPt = a;
+          break;
+        }
+      }
+      if (matched < 0 || !nextPt) break;
+      used[matched] = 1;
+      line.push(nextPt);
+    }
+
+    // Extend backward from head
+    guard = 0;
+    while (guard++ < segments.length) {
+      const headKey = keyOf(line[0]);
+      const candidates = adj.get(headKey);
+      if (!candidates) break;
+      let matched = -1;
+      let prevPt: Pt | null = null;
+      for (const ci of candidates) {
+        if (used[ci]) continue;
+        const [a, b] = segments[ci];
+        if (keyOf(a) === headKey) {
+          matched = ci;
+          prevPt = b;
+          break;
+        }
+        if (keyOf(b) === headKey) {
+          matched = ci;
+          prevPt = a;
+          break;
+        }
+      }
+      if (matched < 0 || !prevPt) break;
+      used[matched] = 1;
+      line.unshift(prevPt);
+    }
+
+    polylines.push(line);
+  }
+
+  return polylines;
+}
+
+function parseCloudyIonLocus(
+  raw: unknown,
+  fallbackIon: string,
+  fallbackZ: number,
+): CloudyIonLocusSlice | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<CloudyIonLocusResponse>;
+  if (!Array.isArray(obj.log_nh_axis) || !Array.isArray(obj.log_t_axis) || !Array.isArray(obj.grid)) {
+    return null;
+  }
+  const logNhAxis = obj.log_nh_axis.map(Number);
+  const logTAxis = obj.log_t_axis.map(Number);
+  const nNh = logNhAxis.length;
+  const nT = logTAxis.length;
+  if (nNh < 2 || nT < 2) return null;
+  if (!logNhAxis.every(Number.isFinite) || !logTAxis.every(Number.isFinite)) return null;
+
+  const rawGrid = obj.grid;
+  const firstRow = rawGrid[0];
+  if (!Array.isArray(firstRow) || firstRow.length === 0) return null;
+
+  // Standardize on grid[i_t][i_nh] (row=T, col=nH), with defensive transpose fallback for grid[i_nh][i_t]
+  let rowIsT: boolean;
+  if (rawGrid.length === nT && firstRow.length === nNh) {
+    rowIsT = true;
+  } else if (rawGrid.length === nNh && firstRow.length === nT) {
+    rowIsT = false;
+  } else {
+    return null;
+  }
+
+  const values = new Float32Array(nT * nNh);
+  let computedMax = 0;
+  let maxTIdx = 0;
+  let maxNhIdx = 0;
+
+  if (rowIsT) {
+    for (let iT = 0; iT < nT; iT++) {
+      const row = rawGrid[iT];
+      if (!Array.isArray(row) || row.length !== nNh) return null;
+      for (let iNh = 0; iNh < nNh; iNh++) {
+        const rawVal = Number(row[iNh]);
+        const v = Number.isFinite(rawVal) ? Math.max(0, Math.min(1, rawVal)) : 0;
+        values[iT * nNh + iNh] = v;
+        if (v > computedMax) {
+          computedMax = v;
+          maxTIdx = iT;
+          maxNhIdx = iNh;
+        }
+      }
+    }
+  } else {
+    for (let iNh = 0; iNh < nNh; iNh++) {
+      const row = rawGrid[iNh];
+      if (!Array.isArray(row) || row.length !== nT) return null;
+      for (let iT = 0; iT < nT; iT++) {
+        const rawVal = Number(row[iT]);
+        const v = Number.isFinite(rawVal) ? Math.max(0, Math.min(1, rawVal)) : 0;
+        values[iT * nNh + iNh] = v;
+        if (v > computedMax) {
+          computedMax = v;
+          maxTIdx = iT;
+          maxNhIdx = iNh;
+        }
+      }
+    }
+  }
+
+  const ion = normalizeCloudyIonKey(typeof obj.ion === 'string' && obj.ion.trim() ? obj.ion : fallbackIon);
+  const z = typeof obj.z === 'number' && Number.isFinite(obj.z) ? obj.z : fallbackZ;
+  const fMax =
+    typeof obj.f_max === 'number' && Number.isFinite(obj.f_max) && obj.f_max > 0
+      ? obj.f_max
+      : computedMax;
+  const ciePeakLogT =
+    typeof obj.cie_peak_log_t === 'number' && Number.isFinite(obj.cie_peak_log_t)
+      ? obj.cie_peak_log_t
+      : logTAxis[maxTIdx];
+  const piePeakLogNh =
+    typeof obj.pie_peak_log_nh === 'number' && Number.isFinite(obj.pie_peak_log_nh)
+      ? obj.pie_peak_log_nh
+      : logNhAxis[maxNhIdx];
+
+  return {
+    ion,
+    z,
+    logNhAxis,
+    logTAxis,
+    values,
+    nT,
+    nNh,
+    fMax,
+    ciePeakLogT,
+    piePeakLogNh,
+    contours05: fMax >= 0.05 ? extractMarchingSquaresPolylines(logNhAxis, logTAxis, values, nT, nNh, 0.05) : [],
+    contours25: fMax >= 0.25 ? extractMarchingSquaresPolylines(logNhAxis, logTAxis, values, nT, nNh, 0.25) : [],
+    contours50: fMax >= 0.5 ? extractMarchingSquaresPolylines(logNhAxis, logTAxis, values, nT, nNh, 0.5) : [],
+  };
+}
+
+async function fetchCloudyIonLocusCached(
+  ionRaw: string,
+  zRaw: number,
+  signal?: AbortSignal,
+): Promise<CloudyIonLocusSlice | null> {
+  const normIon = normalizeCloudyIonKey(ionRaw);
+  const zClean = Math.max(0, Number.isFinite(zRaw) ? zRaw : 0);
+  const zKey = zClean.toFixed(3);
+  const cacheKey = `${normIon}|${zKey}`;
+
+  if (cloudyLocusCache.has(cacheKey)) {
+    const hit = cloudyLocusCache.get(cacheKey) ?? null;
+    lruPut(cloudyLocusCache, cacheKey, hit, 64);
+    return hit;
+  }
+  const inflight = cloudyLocusInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const url = `${API_BASE}/api/cloudy/ion-locus?ion=${encodeURIComponent(normIon)}&z=${encodeURIComponent(zKey)}`;
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { signal });
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 404) {
+          lruPut(cloudyLocusCache, cacheKey, null, 64);
+        }
+        return null;
+      }
+      const json: unknown = await res.json();
+      const parsed = parseCloudyIonLocus(json, normIon, zClean);
+      lruPut(cloudyLocusCache, cacheKey, parsed, 64);
+      return parsed;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    } finally {
+      cloudyLocusInFlight.delete(cacheKey);
+    }
+  })();
+
+  cloudyLocusInFlight.set(cacheKey, task);
+  return task;
+}
+
+function getCloudyBandCanvas(
+  slice: CloudyIonLocusSlice,
+  sliceKey: string,
+  isLight: boolean,
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  const cacheKey = `${sliceKey}|${isLight ? 'L' : 'D'}|${xMin.toFixed(2)}:${xMax.toFixed(2)}:${yMin.toFixed(2)}:${yMax.toFixed(2)}`;
+  const cached = cloudyBandCanvasCache.get(cacheKey);
+  if (cached) {
+    lruPut(cloudyBandCanvasCache, cacheKey, cached, 16);
+    return cached;
+  }
+
+  const bufW = 280;
+  const bufH = 190;
+  const canvas = document.createElement('canvas');
+  canvas.width = bufW;
+  canvas.height = bufH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const img = ctx.createImageData(bufW, bufH);
+  const data = img.data;
+
+  // WCAG-calibrated palette for Dark Obsidian vs Light Alabaster
+  // Band 1 (>= 0.05): subtle cyan/emerald wash
+  const r1 = isLight ? 13 : 45;
+  const g1 = isLight ? 148 : 212;
+  const b1 = isLight ? 136 : 191;
+  const a1 = isLight ? 0.095 : 0.105;
+
+  // Band 2 (>= 0.25): medium sky/cyan contour wash
+  const r2 = isLight ? 2 : 56;
+  const g2 = isLight ? 132 : 189;
+  const b2 = isLight ? 199 : 248;
+  const a2 = isLight ? 0.165 : 0.185;
+
+  // Band 3 (>= 0.50): brighter peak core wash
+  const r3 = isLight ? 2 : 56;
+  const g3 = isLight ? 132 : 189;
+  const b3 = isLight ? 199 : 248;
+  const a3 = isLight ? 0.255 : 0.285;
+
+  const xSpan = xMax - xMin;
+  const ySpan = yMax - yMin;
+
+  for (let py = 0; py < bufH; py++) {
+    const logT = yMax - ((py + 0.5) / bufH) * ySpan;
+    const rowOff = py * bufW * 4;
+    for (let px = 0; px < bufW; px++) {
+      const logNh = xMin + ((px + 0.5) / bufW) * xSpan;
+      const f = sampleCloudyGrid(slice, logNh, logT);
+      if (f <= 0.042) continue;
+
+      const w1 = smoothstep(0.044, 0.056, f);
+      const w2 = smoothstep(0.24, 0.26, f);
+      const w3 = smoothstep(0.488, 0.512, f);
+
+      // Smoothly transition across nested bands without stair-stepping
+      let r = r1;
+      let g = g1;
+      let b = b1;
+      let a = a1 * w1;
+      if (w2 > 0) {
+        r = r + (r2 - r) * w2;
+        g = g + (g2 - g) * w2;
+        b = b + (b2 - b) * w2;
+        a = a + (a2 - a) * w2;
+      }
+      if (w3 > 0) {
+        r = r + (r3 - r) * w3;
+        g = g + (g3 - g) * w3;
+        b = b + (b3 - b) * w3;
+        a = a + (a3 - a) * w3;
+      }
+
+      const idx = rowOff + px * 4;
+      data[idx] = Math.round(r);
+      data[idx + 1] = Math.round(g);
+      data[idx + 2] = Math.round(b);
+      data[idx + 3] = Math.round(Math.max(0, Math.min(1, a)) * 255);
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  lruPut(cloudyBandCanvasCache, cacheKey, canvas, 16);
+  return canvas;
 }
 
 function hashSeed(str: string): number {
@@ -570,6 +1126,8 @@ export class AnalysisView {
   private ionSelect!: HTMLSelectElement;
   private ionXSelect!: HTMLSelectElement;
   private phaseColorGroupEl!: HTMLElement;
+  private cloudyContourToggleBtn!: HTMLButtonElement;
+  private cloudyContourDotEl!: HTMLElement;
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
@@ -596,6 +1154,7 @@ export class AnalysisView {
   );
   private fcThreshold: number = DEFAULT_FC_THRESH.OVI;
   private phaseColorMode: PhaseColorMode = 'metallicity';
+  private showCloudyContours = true;
   private isVisible = false;
 
   private lastUpdate: AnalysisViewUpdate | null = null;
@@ -603,6 +1162,9 @@ export class AnalysisView {
   private activeCatalogBaseUrl: string | null = null;
   private catalogAbort: AbortController | null = null;
   private samplesAbort: AbortController | null = null;
+  private cloudyAbort: AbortController | null = null;
+  private activeCloudySlice: CloudyIonLocusSlice | null = null;
+  private activeCloudySliceKey: string | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
   private radialPoints: RadialSightlinePoint[] = [];
@@ -629,6 +1191,7 @@ export class AnalysisView {
     this.render();
     this.bindEvents();
     this.syncComparisonUi();
+    this.syncCloudyToggleUi();
 
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
@@ -698,6 +1261,167 @@ export class AnalysisView {
     return this.activeCatalog ? [...this.activeCatalog.entries] : [];
   }
 
+  /**
+   * Expose the active halo's full sightline catalog as flat CSV-ready rows
+   * (used by ExportModal's Export Catalog CSV action).
+   */
+  getCatalogExportRows(): Array<Record<string, string | number>> {
+    const u = this.lastUpdate;
+    const obj = u?.state.activeObject ?? null;
+    const baseUrl = obj ? resolveHostedBaseUrl(obj) : null;
+    const catalog = this.activeCatalog ?? (baseUrl ? catalogCache.get(baseUrl) ?? null : null);
+    const activeSid = this.optimisticSid ?? u?.activeHosted?.sid ?? null;
+
+    const rawZ =
+      catalog?.galaxy?.redshift ??
+      obj?.redshift ??
+      0;
+    const zVal = Number.isFinite(rawZ) ? Number(rawZ.toFixed(4)) : 0;
+    const r200Kpc =
+      (catalog?.galaxy?.R200c_kpc && catalog.galaxy.R200c_kpc > 0 ? catalog.galaxy.R200c_kpc : null) ??
+      (obj?.r200c && obj.r200c > 0 ? obj.r200c : null);
+
+    if (catalog && catalog.entries.length > 0) {
+      const ionSet = new Set<string>();
+      const canonicalKeys = ANALYSIS_IONS.map((opt) => opt.key);
+      for (const key of canonicalKeys) {
+        if (
+          catalog.ions?.includes(key) ||
+          catalog.entries.some(
+            (e) =>
+              (typeof e.logN?.[key] === 'number' && Number.isFinite(e.logN[key])) ||
+              (typeof e.logN_aod?.[key] === 'number' && Number.isFinite(e.logN_aod[key])),
+          )
+        ) {
+          ionSet.add(key);
+        }
+      }
+      for (const e of catalog.entries) {
+        if (e.logN) {
+          for (const k of Object.keys(e.logN)) ionSet.add(k);
+        }
+        if (e.logN_aod) {
+          for (const k of Object.keys(e.logN_aod)) ionSet.add(k);
+        }
+      }
+      const ionKeys = Array.from(ionSet);
+      const hasWkms = new Set<string>();
+      const hasNcomp = new Set<string>();
+      for (const ion of ionKeys) {
+        if (catalog.entries.some((e) => typeof e.W_kms?.[ion] === 'number' && Number.isFinite(e.W_kms[ion]))) {
+          hasWkms.add(ion);
+        }
+        if (
+          catalog.entries.some(
+            (e) =>
+              (typeof e.ions?.[ion]?.n_comp === 'number' && Number.isFinite(e.ions[ion].n_comp)) ||
+              (typeof e.n_fit?.[ion] === 'number' && Number.isFinite(e.n_fit[ion])),
+          )
+        ) {
+          hasNcomp.add(ion);
+        }
+      }
+
+      return catalog.entries.map((entry): Record<string, string | number> => {
+        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
+        const az = Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0;
+        const inc =
+          typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+            ? entry.inclination_deg
+            : orientationToIncDeg(entry.orientation);
+
+        const row: Record<string, string | number> = {
+          sightline_id: entry.id,
+          object: obj?.name ?? '',
+          scale: obj?.scale ?? '',
+          suite: obj?.suite ?? catalog.galaxy?.sim ?? '',
+          redshift: zVal,
+          b_kpc: Number(bKpc.toFixed(3)),
+          b_over_r200: r200Kpc ? Number((bKpc / r200Kpc).toFixed(4)) : '',
+          azimuth_deg: Number(az.toFixed(2)),
+          inclination_deg: Number(inc.toFixed(2)),
+          orientation: entry.orientation || 'random',
+          v_sys_kms:
+            typeof entry.v_sys === 'number' && Number.isFinite(entry.v_sys)
+              ? Number(entry.v_sys.toFixed(2))
+              : '',
+          showcase: entry.showcase || entry.star ? 1 : 0,
+          is_active: activeSid !== null && entry.id === activeSid ? 1 : 0,
+        };
+
+        for (const ion of ionKeys) {
+          const direct = entry.logN?.[ion] ?? entry.logN_aod?.[ion];
+          row[`logN_${ion}`] =
+            typeof direct === 'number' && Number.isFinite(direct) && direct > 0
+              ? Number(direct.toFixed(4))
+              : '';
+          if (hasWkms.has(ion)) {
+            const wVal = entry.W_kms?.[ion];
+            row[`W_kms_${ion}`] =
+              typeof wVal === 'number' && Number.isFinite(wVal) ? Number(wVal.toFixed(2)) : '';
+          }
+          if (hasNcomp.has(ion)) {
+            const nc = entry.ions?.[ion]?.n_comp ?? entry.n_fit?.[ion];
+            row[`n_comp_${ion}`] = typeof nc === 'number' && Number.isFinite(nc) ? nc : '';
+          }
+        }
+        return row;
+      });
+    }
+
+    if (this.radialPoints.length > 0 && obj) {
+      return this.radialPoints.map((pt): Record<string, string | number> => ({
+        sightline_id: pt.id,
+        object: obj.name,
+        scale: obj.scale,
+        suite: obj.suite,
+        redshift: zVal,
+        b_kpc: Number(pt.bKpc.toFixed(3)),
+        b_over_r200: r200Kpc ? Number((pt.bKpc / r200Kpc).toFixed(4)) : '',
+        azimuth_deg: Number(pt.azimuthDeg.toFixed(2)),
+        inclination_deg: Number(pt.inclinationDeg.toFixed(2)),
+        orientation: pt.orientation,
+        showcase: pt.isStarred ? 1 : 0,
+        is_active: pt.isActive ? 1 : 0,
+        [`logN_${this.selectedIon}`]: Number(pt.logN.toFixed(4)),
+        [`n_comp_${this.selectedIon}`]: pt.nComp,
+      }));
+    }
+
+    if (u && obj) {
+      const bounds = getPhysicalRayBounds(obj);
+      const bPhys = Math.max(0, Math.min(bounds.maxImpact, u.state.ray.impactB * bounds.halfBox));
+      const bKpc =
+        u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
+          ? u.activeHosted.bKpc
+          : bPhys * bounds.toKpc;
+      const row: Record<string, string | number> = {
+        sightline_id: u.activeHosted?.sid ?? 'active-ray',
+        object: obj.name,
+        scale: obj.scale,
+        suite: obj.suite,
+        redshift: zVal,
+        b_kpc: Number(bKpc.toFixed(3)),
+        b_over_r200: r200Kpc ? Number((bKpc / r200Kpc).toFixed(4)) : '',
+        azimuth_deg: Number(u.state.ray.azimuthDeg.toFixed(2)),
+        inclination_deg: Number(u.state.ray.inclinationDeg.toFixed(2)),
+        orientation: u.activeHosted?.orientation ?? 'custom',
+        showcase: 0,
+        is_active: 1,
+      };
+      for (const spec of u.spectra) {
+        const ionKey = normalizeCloudyIonKey(spec.label || spec.ionId);
+        row[`logN_${ionKey}`] =
+          Number.isFinite(spec.logNTotal) && spec.logNTotal > 0
+            ? Number(spec.logNTotal.toFixed(4))
+            : '';
+      }
+      return [row];
+    }
+
+    return [];
+  }
+
   hydrateCatalogForRef(ref: PinnedComparisonRef, object: CosmicObject): void {
     if (ref.catalog.length > 0) return;
     const baseUrl = resolveHostedBaseUrl(object);
@@ -745,6 +1469,31 @@ export class AnalysisView {
     }
   }
 
+  private syncCloudyToggleUi(): void {
+    if (!this.cloudyContourToggleBtn || !this.cloudyContourDotEl) return;
+    const isLight = this.lastUpdate?.state.theme === 'light';
+    const on = this.showCloudyContours;
+    this.cloudyContourToggleBtn.classList.toggle('active', on);
+    this.cloudyContourToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    if (on) {
+      this.cloudyContourToggleBtn.style.borderColor = isLight
+        ? 'rgba(2, 132, 199, 0.52)'
+        : 'rgba(56, 189, 248, 0.52)';
+      this.cloudyContourToggleBtn.style.background = isLight
+        ? 'rgba(2, 132, 199, 0.11)'
+        : 'rgba(56, 189, 248, 0.14)';
+      this.cloudyContourToggleBtn.style.color = isLight ? '#075985' : '#bae6fd';
+      this.cloudyContourDotEl.style.background = isLight ? '#0284c7' : '#38bdf8';
+      this.cloudyContourDotEl.style.opacity = '1';
+    } else {
+      this.cloudyContourToggleBtn.style.borderColor = '';
+      this.cloudyContourToggleBtn.style.background = '';
+      this.cloudyContourToggleBtn.style.color = '';
+      this.cloudyContourDotEl.style.background = 'var(--text-muted)';
+      this.cloudyContourDotEl.style.opacity = '0.45';
+    }
+  }
+
   setVisible(visible: boolean): void {
     this.isVisible = visible;
     this.el.hidden = !visible;
@@ -780,6 +1529,7 @@ export class AnalysisView {
 
     const nextRayKey = this.buildRaySig(payload);
     this.syncComparisonUi();
+    this.syncCloudyToggleUi();
     if (this.isVisible) {
       this.ensureDataLoaded(nextRayKey !== prevRayKey);
       this.rebuildPlotsData();
@@ -865,6 +1615,16 @@ export class AnalysisView {
             <button type="button" class="segmented-btn active" data-phase-color="metallicity" title="Color gas parcels by log10(Z/Zsun)">log Z/Z☉</button>
             <button type="button" class="segmented-btn" data-phase-color="phase" title="Color gas parcels by Cold / Warm / Hot phase">T Phase</button>
           </div>
+          <button
+            type="button"
+            class="analysis-chip active mono"
+            data-cloudy-contour-toggle
+            aria-pressed="true"
+            title="Toggle exact CLOUDY c17.03 ionization fraction (f_ion) contours on T–nH phase diagram"
+          >
+            <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
+            <span>CLOUDY f_ion</span>
+          </button>
           <button
             type="button"
             class="analysis-chip"
@@ -975,6 +1735,8 @@ export class AnalysisView {
     this.ionSelect = this.el.querySelector('[data-slot="ion-select"]')!;
     this.ionXSelect = this.el.querySelector('[data-slot="ion-x-select"]')!;
     this.phaseColorGroupEl = this.el.querySelector('[data-slot="phase-color-group"]')!;
+    this.cloudyContourToggleBtn = this.el.querySelector('[data-cloudy-contour-toggle]')!;
+    this.cloudyContourDotEl = this.el.querySelector('[data-slot="cloudy-contour-dot"]')!;
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
@@ -1001,6 +1763,8 @@ export class AnalysisView {
     this.fcControlsGroupEl.style.display = isFc ? 'flex' : 'none';
     this.phaseColorGroupEl.hidden = isFc;
     this.phaseColorGroupEl.style.display = isFc ? 'none' : 'inline-flex';
+    this.cloudyContourToggleBtn.hidden = isFc;
+    this.cloudyContourToggleBtn.style.display = isFc ? 'none' : 'inline-flex';
 
     this.radialCanvas.dataset.chart = isFc ? 'covering-fraction' : 'radial-profile';
     this.radialCanvas.setAttribute(
@@ -1071,6 +1835,7 @@ export class AnalysisView {
         this.hoveredIonIonIdx = null;
         this.hideTooltip();
         this.rebuildRadialPoints();
+        this.ensureCloudyLocusLoaded();
         this.draw();
       }
     });
@@ -1108,6 +1873,16 @@ export class AnalysisView {
         });
         this.draw();
       });
+    });
+
+    this.cloudyContourToggleBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.showCloudyContours = !this.showCloudyContours;
+      this.syncCloudyToggleUi();
+      if (this.showCloudyContours) {
+        this.ensureCloudyLocusLoaded();
+      }
+      this.draw();
     });
 
     this.comparePinBtn.addEventListener('click', () => {
@@ -1172,6 +1947,51 @@ export class AnalysisView {
     });
   }
 
+  private getActiveRedshift(): number {
+    const catZ = this.activeCatalog?.galaxy?.redshift;
+    if (typeof catZ === 'number' && Number.isFinite(catZ) && catZ >= 0) return catZ;
+    const objZ = this.lastUpdate?.state.activeObject.redshift;
+    if (typeof objZ === 'number' && Number.isFinite(objZ) && objZ >= 0) return objZ;
+    return 0;
+  }
+
+  private ensureCloudyLocusLoaded(): void {
+    if (!this.showCloudyContours || !this.lastUpdate) return;
+    const normIon = normalizeCloudyIonKey(this.selectedIon);
+    const z = this.getActiveRedshift();
+    const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
+    const reqKey = `${normIon}|${zKey}`;
+
+    if (cloudyLocusCache.has(reqKey)) {
+      this.activeCloudySlice = cloudyLocusCache.get(reqKey) ?? null;
+      this.activeCloudySliceKey = reqKey;
+      return;
+    }
+
+    if (this.activeCloudySliceKey === reqKey && cloudyLocusInFlight.has(reqKey)) {
+      return;
+    }
+
+    this.activeCloudySlice = null;
+    this.activeCloudySliceKey = reqKey;
+    this.cloudyAbort?.abort();
+    const ctrl = new AbortController();
+    this.cloudyAbort = ctrl;
+
+    void fetchCloudyIonLocusCached(normIon, z, ctrl.signal)
+      .then((slice) => {
+        if (ctrl.signal.aborted) return;
+        if (this.activeCloudySliceKey !== reqKey) return;
+        this.activeCloudySlice = slice;
+        if (this.isVisible && this.showCloudyContours) {
+          this.draw();
+        }
+      })
+      .catch(() => {
+        // aborted or offline — fail silently without blocking phase diagram
+      });
+  }
+
   private ensureDataLoaded(rayChanged = false): void {
     const u = this.lastUpdate;
     if (!u) return;
@@ -1189,6 +2009,7 @@ export class AnalysisView {
           if (this.lastUpdate?.state.activeObject.id !== obj.id) return;
           this.activeCatalog = cat;
           this.rebuildRadialPoints();
+          this.ensureCloudyLocusLoaded();
           this.draw();
         })
         .catch(() => {
@@ -1198,6 +2019,9 @@ export class AnalysisView {
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
     }
+
+    // Fetch/cache exact CLOUDY c17.03 ionization locus for active ion & redshift
+    this.ensureCloudyLocusLoaded();
 
     // For local HDF5 snapshots with live Rust server, fetch real Voronoi cell samples (nH, T, Z)
     const isLocal =
@@ -2896,6 +3720,74 @@ export class AnalysisView {
     }
     ctx.restore();
 
+    // Exact CLOUDY c17.03 Ionization Fraction Contours (f_ion >= 0.05, 0.25, 0.50) behind gas cells
+    const cloudySlice = this.showCloudyContours ? this.activeCloudySlice : null;
+    if (cloudySlice && this.activeCloudySliceKey) {
+      const bandCanvas = getCloudyBandCanvas(
+        cloudySlice,
+        this.activeCloudySliceKey,
+        pal.isLight,
+        xMin,
+        xMax,
+        yMin,
+        yMax,
+      );
+      if (bandCanvas) {
+        ctx.save();
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(bandCanvas, plot.x, plot.y, plot.w, plot.h);
+        ctx.restore();
+      }
+
+      const strokePolylines = (
+        lines: CloudyContourPolyline[],
+        strokeStyle: string,
+        lineWidth: number,
+        dash: number[],
+      ): void => {
+        if (lines.length === 0) return;
+        ctx.save();
+        ctx.strokeStyle = strokeStyle;
+        ctx.lineWidth = lineWidth;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        for (const poly of lines) {
+          if (poly.length < 2) continue;
+          ctx.moveTo(mapX(poly[0][0]), mapY(poly[0][1]));
+          for (let k = 1; k < poly.length; k++) {
+            ctx.lineTo(mapX(poly[k][0]), mapY(poly[k][1]));
+          }
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      };
+
+      // f_ion = 0.05 outer boundary (subtle cyan/emerald hairline)
+      strokePolylines(
+        cloudySlice.contours05,
+        pal.isLight ? 'rgba(2, 132, 199, 0.44)' : 'rgba(56, 189, 248, 0.38)',
+        0.9,
+        [],
+      );
+      // f_ion = 0.25 medium contour (dashed boundary)
+      strokePolylines(
+        cloudySlice.contours25,
+        pal.isLight ? 'rgba(2, 132, 199, 0.80)' : 'rgba(56, 189, 248, 0.74)',
+        1.25,
+        [5, 3.5],
+      );
+      // f_ion = 0.50 peak core boundary (brighter solid curve)
+      strokePolylines(
+        cloudySlice.contours50,
+        pal.isLight ? 'rgba(3, 105, 161, 0.94)' : 'rgba(125, 211, 252, 0.92)',
+        1.6,
+        [],
+      );
+    }
+
     // Temperature phase divider lines when in T-phase mode (log T = 4.5, 5.5)
     if (this.phaseColorMode === 'phase') {
       ctx.save();
@@ -2984,6 +3876,59 @@ export class AnalysisView {
       for (const lbl of contourLabels) {
         ctx.strokeText(lbl.text, lbl.x, lbl.y);
         ctx.fillText(lbl.text, lbl.x, lbl.y);
+      }
+      ctx.restore();
+    }
+
+    // Non-overlapping top-left CLOUDY c17.03 micro-tag & compact contour key
+    if (cloudySlice && plot.w >= 170 && plot.h >= 70) {
+      ctx.save();
+      const fullTag = `CLOUDY c17.03 ${cloudySlice.ion} f_max=${cloudySlice.fMax.toFixed(2)} · CIE logT=${cloudySlice.ciePeakLogT.toFixed(2)}`;
+      const shortTag = `${cloudySlice.ion} f_max=${cloudySlice.fMax.toFixed(2)} · CIE logT=${cloudySlice.ciePeakLogT.toFixed(1)}`;
+      ctx.font = '600 8.2px "JetBrains Mono", monospace';
+      const maxBadgeW = plot.w - 14;
+      const tagText = ctx.measureText(fullTag).width + 18 <= maxBadgeW ? fullTag : shortTag;
+      const bw = Math.min(maxBadgeW, ctx.measureText(tagText).width + 18);
+      const bh = 16;
+      const bx = plot.x + 6;
+      const by = plot.y + 6;
+
+      ctx.fillStyle = pal.isLight ? 'rgba(248, 251, 253, 0.93)' : 'rgba(13, 18, 28, 0.88)';
+      ctx.strokeStyle = pal.isLight ? 'rgba(2, 132, 199, 0.48)' : 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      // Subtle cyan/sky indicator dot
+      ctx.fillStyle = pal.isLight ? '#0284c7' : '#38bdf8';
+      ctx.beginPath();
+      ctx.arc(bx + 7, by + bh * 0.5, 2.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = pal.isLight ? '#075985' : '#bae6fd';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tagText, bx + 13, by + bh * 0.5 + 0.5);
+
+      // Compact bottom-left contour level key (f_ion >= 0.05 / 0.25 / 0.50)
+      if (plot.w >= 260 && plot.h >= 104) {
+        const keyText = 'f_ion: ≥0.05 · ┄0.25 · ━0.50';
+        ctx.font = '500 7.8px "JetBrains Mono", monospace';
+        const kw = ctx.measureText(keyText).width + 10;
+        const kh = 14;
+        const kx = plot.x + 6;
+        const ky = plot.y + plot.h - kh - 5;
+        ctx.fillStyle = pal.isLight ? 'rgba(248, 251, 253, 0.88)' : 'rgba(13, 18, 28, 0.82)';
+        ctx.strokeStyle = pal.isLight ? 'rgba(2, 132, 199, 0.30)' : 'rgba(56, 189, 248, 0.30)';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(kx, ky, kw, kh, 3.5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = pal.isLight ? '#0369a1' : '#7dd3fc';
+        ctx.fillText(keyText, kx + 5, ky + kh * 0.5 + 0.5);
       }
       ctx.restore();
     }
@@ -4238,11 +5183,16 @@ export class AnalysisView {
         this.phaseColorMode === 'metallicity'
           ? `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`
           : phaseName(parcel.logT);
+      let cloudyDetail = '';
+      if (this.showCloudyContours && this.activeCloudySlice) {
+        const fVal = sampleCloudyGrid(this.activeCloudySlice, parcel.logNh, parcel.logT);
+        cloudyDetail = ` · f(${this.activeCloudySlice.ion}) = ${fVal >= 0.01 ? fVal.toFixed(2) : '<0.01'}`;
+      }
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${tag}log nH = ${parcel.logNh.toFixed(2)} · log T = ${parcel.logT.toFixed(2)} · ${modeDetail} · log P/k = ${logP.toFixed(1)}`,
+        `${tag}log nH = ${parcel.logNh.toFixed(2)} · log T = ${parcel.logT.toFixed(2)} · ${modeDetail} · log P/k = ${logP.toFixed(1)}${cloudyDetail}`,
       );
       if (changed) this.draw();
       return;
@@ -4352,6 +5302,7 @@ export class AnalysisView {
     this.unsubComparison();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();
+    this.cloudyAbort?.abort();
     this.resizeObserver.disconnect();
   }
 }

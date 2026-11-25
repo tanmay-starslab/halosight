@@ -3157,16 +3157,17 @@ input[type='range'].studio-range:focus-visible {
   box-shadow: 0 12px 28px rgba(15, 18, 26, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.98);
 }
 
-/* Ephemeral Frosted Liquid-Glass Toast (Copy Link feedback) */
+/* Ephemeral Frosted Liquid-Glass Toast (Copy Link, History Nav, Aim feedback) */
 .cgs-toast {
   position: fixed;
-  left: 50%;
-  bottom: 36px;
+  right: 18px;
+  bottom: 44px;
+  left: auto;
   z-index: 160;
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  max-width: min(560px, calc(100vw - 28px));
+  max-width: min(560px, calc(100vw - 36px));
   padding: 7px 12px;
   border-radius: 999px;
   background: var(--bg-glass-strong);
@@ -3178,13 +3179,13 @@ input[type='range'].studio-range:focus-visible {
   font-size: 11.5px;
   pointer-events: none;
   opacity: 0;
-  transform: translate3d(-50%, 8px, 0) scale(0.97);
+  transform: translate3d(0, 8px, 0) scale(0.97);
   transition: opacity 180ms var(--ease-flow), transform 200ms var(--ease-flow);
 }
 
 .cgs-toast.visible {
   opacity: 1;
-  transform: translate3d(-50%, 0, 0) scale(1);
+  transform: none;
 }
 
 .cgs-toast-dot {
@@ -4638,6 +4639,306 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* ===== Wave 9: CLOUDY f_ion Contour Chip, Catalog CSV Export, SSD Cache Manager & Light Detectability Polish ===== */
+
+/* CLOUDY c17.03 f_ion Contour Toggle Pill */
+.analysis-toolbar [data-cloudy-contour-toggle] {
+  white-space: nowrap;
+  flex-shrink: 0;
+  letter-spacing: 0.01em;
+  transition:
+    background-color 160ms var(--ease-flow),
+    border-color 160ms var(--ease-flow),
+    color 150ms ease,
+    box-shadow 180ms var(--ease-flow);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle].active {
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.52);
+  color: #bae6fd;
+  box-shadow: var(--glass-specular);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle]:hover {
+  border-color: rgba(56, 189, 248, 0.64);
+  color: #e0f2fe;
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle] [data-slot='cloudy-contour-dot'] {
+  transition: background-color 150ms ease, opacity 150ms ease, box-shadow 160ms ease;
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle] {
+  background: rgba(17, 19, 24, 0.04);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #2c303a;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle]:hover {
+  background: rgba(2, 132, 199, 0.08);
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #075985;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.52);
+  color: #075985;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
+  box-shadow: 0 0 5px rgba(2, 132, 199, 0.42);
+}
+
+/* Full Halo Sightline Catalog CSV Export Controls (ExportModal) */
+.export-card [data-export-catalog-csv] {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  box-shadow: var(--glass-specular);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.export-card [data-export-catalog-csv]:hover {
+  background: var(--bg-active);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.export-card [data-catalog-export-panel] {
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--glass-specular);
+}
+
+.export-card [data-export-catalog-status].is-ok {
+  color: var(--emerald);
+}
+
+.export-card [data-export-catalog-status].is-error {
+  color: #f87171;
+}
+
+[data-theme='light'] .export-card [data-export-catalog-csv] {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.22);
+  color: #111318;
+  box-shadow: 0 1px 2px rgba(15, 18, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .export-card [data-export-catalog-csv]:hover {
+  background: rgba(154, 101, 8, 0.10);
+  border-color: rgba(154, 101, 8, 0.48);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .export-card [data-catalog-export-panel] {
+  background: rgba(247, 247, 242, 0.94);
+  border-color: rgba(17, 19, 24, 0.15);
+}
+
+[data-theme='light'] .export-card [data-catalog-export-meta] {
+  color: #3f4450;
+}
+
+[data-theme='light'] .export-card [data-export-catalog-status].is-ok {
+  color: #14532d;
+}
+
+[data-theme='light'] .export-card [data-export-catalog-status].is-error {
+  color: #b91c1c;
+}
+
+/* Live Local SSD Cache & Engine Manager Footer (HelpModal) */
+.help-card [data-cache-stats] {
+  background: color-mix(in srgb, var(--bg-canvas) 86%, transparent);
+  border-top: 1px solid var(--border-hairline);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+.help-card [data-cache-summary] {
+  color: var(--text-primary);
+}
+
+.help-card [data-cache-summary].is-muted {
+  color: var(--text-secondary);
+}
+
+.help-card [data-cache-scales] .help-cache-scale-pill {
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+.help-card [data-cache-clear] {
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  box-shadow: var(--glass-specular);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.help-card [data-cache-clear]:hover:not(:disabled) {
+  background: var(--bg-active);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.help-card [data-cache-clear].is-confirm,
+.help-card [data-cache-clear].is-confirm:hover:not(:disabled) {
+  border-color: rgba(248, 113, 113, 0.62);
+  background: rgba(248, 113, 113, 0.18);
+  color: #fecaca;
+}
+
+.help-card [data-cache-clear]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+[data-theme='light'] .help-card [data-cache-stats] {
+  background: rgba(246, 246, 241, 0.95);
+  border-top-color: rgba(17, 19, 24, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+[data-theme='light'] .help-card .help-cache-title {
+  color: #3f4450;
+}
+
+[data-theme='light'] .help-card [data-cache-summary] {
+  color: #111318;
+}
+
+[data-theme='light'] .help-card [data-cache-summary].is-muted {
+  color: #3f4450;
+}
+
+[data-theme='light'] .help-card [data-cache-scales] .help-cache-scale-pill {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #2c303a;
+}
+
+[data-theme='light'] .help-card [data-cache-clear] {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.22);
+  color: #111318;
+  box-shadow: 0 1px 2px rgba(15, 18, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .help-card [data-cache-clear]:hover:not(:disabled) {
+  background: rgba(154, 101, 8, 0.10);
+  border-color: rgba(154, 101, 8, 0.48);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .help-card [data-cache-clear].is-confirm,
+[data-theme='light'] .help-card [data-cache-clear].is-confirm:hover:not(:disabled) {
+  border-color: rgba(185, 28, 28, 0.55);
+  background: rgba(220, 38, 38, 0.12);
+  color: #991b1b;
+}
+
+[data-theme='light'] .help-card [data-cache-feedback].is-ok {
+  color: #14532d;
+}
+
+[data-theme='light'] .help-card [data-cache-feedback].is-error {
+  color: #b91c1c;
+}
+
+/* Light Alabaster Detectability Contrast & Badge Polish (>= 4.5:1 WCAG) */
+[data-theme='light'] .spectra-root .obs-ion-row {
+  color: #111318;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-out {
+  opacity: 0.88;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-lam {
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-band-badge.is-out {
+  background: rgba(17, 19, 24, 0.065);
+  border-color: rgba(17, 19, 24, 0.20);
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-band-badge.is-in,
+[data-theme='light'] .spectra-root .obs-inband-count {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: rgba(21, 128, 61, 0.48);
+  color: #14532d;
+}
+
+[data-theme='light'] .spectra-root .obs-field-label {
+  color: #3b404c;
+}
+
+[data-theme='light'] .spectra-root .obs-redshift-val {
+  color: #6b4200;
+}
+
+/* Compact 1024×700 Responsiveness for Wave 9 Controls & Toast */
+@media (max-width: 1180px) {
+  .cgs-toast {
+    right: 12px;
+    bottom: 38px;
+    max-width: min(440px, calc(100vw - 24px));
+    padding: 6px 10px;
+    font-size: 11px;
+  }
+
+  .analysis-toolbar [data-cloudy-contour-toggle] {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .export-card .export-footer-bar {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .export-card .export-footer-left {
+    gap: 6px;
+  }
+
+  .export-card [data-export-catalog-csv] {
+    height: 26px !important;
+    padding: 0 9px !important;
+    font-size: 10.5px;
+  }
+
+  .help-card [data-cache-stats] {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .help-card [data-cache-summary] {
+    font-size: 11px;
+  }
+
+  .help-card [data-cache-clear] {
+    height: 25px;
+    padding: 0 9px;
+    font-size: 10.5px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
   .split-pane,
@@ -4662,7 +4963,10 @@ input[type='range'].studio-range:focus-visible {
   .perf-hud,
   .cgs-cam-preset-pill,
   .cgs-cam-preset-btn,
-  .obs-ion-row {
+  .obs-ion-row,
+  [data-cloudy-contour-toggle],
+  [data-cache-clear],
+  [data-export-catalog-csv] {
     animation: none !important;
     transition-duration: 1ms !important;
   }

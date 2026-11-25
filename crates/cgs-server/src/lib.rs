@@ -15,7 +15,7 @@ use axum::{
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
-    ionization::ION_SPECS,
+    ionization::{ion_fraction_slice, CloudyIonSlice, ION_SPECS},
     kinematics::{compute_kinematics, SpectrumKinematics},
     raycast::{RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
@@ -228,6 +228,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/stats", get(stats_handler))
+        .route("/api/cache/clear", post(cache_clear_handler))
+        .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -622,6 +624,128 @@ async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
             process_rss_mb: None,
         });
     Json(stats)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheClearResponse {
+    pub cleared_files: u64,
+    pub freed_mb: f64,
+}
+
+/// Safely remove only regular cached files (and empty subdirectories strictly inside `cache_root`),
+/// never traversing symlinks or escaping `cache_root`, and keeping `cache_root` itself intact.
+pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearResponse {
+    if !cache_root.is_dir() {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+
+    // Refuse symlinks at root or dangerously shallow paths (e.g., `/`).
+    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    };
+    if root_meta.file_type().is_symlink() {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    };
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        };
+    }
+
+    let mut cleared_files = 0_u64;
+    let mut freed_bytes = 0_u64;
+    let mut dirs_to_visit = vec![canonical_root.clone()];
+    let mut subdirs_postorder = Vec::new();
+
+    while let Some(cur) = dirs_to_visit.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            // Never follow or delete symlinks or symlink targets.
+            if ft.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if !path.starts_with(&canonical_root) {
+                continue;
+            }
+            if ft.is_dir() {
+                subdirs_postorder.push(path.clone());
+                dirs_to_visit.push(path);
+            } else if ft.is_file() {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if std::fs::remove_file(&path).is_ok() {
+                    cleared_files += 1;
+                    freed_bytes += len;
+                }
+            }
+        }
+    }
+
+    // Remove now-empty subdirectories strictly beneath `canonical_root` (deepest first).
+    for dir in subdirs_postorder.into_iter().rev() {
+        if dir != canonical_root && dir.starts_with(&canonical_root) {
+            let _ = std::fs::remove_dir(&dir);
+        }
+    }
+
+    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    CacheClearResponse {
+        cleared_files,
+        freed_mb,
+    }
+}
+
+async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
+    let cache_root = state.cache.root().to_path_buf();
+    let res = tokio::task::spawn_blocking(move || clear_cache_dir_safely(&cache_root))
+        .await
+        .unwrap_or(CacheClearResponse {
+            cleared_files: 0,
+            freed_mb: 0.0,
+        });
+    Json(res)
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudyIonLocusQuery {
+    ion: String,
+    #[serde(default)]
+    z: Option<f64>,
+}
+
+async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Response {
+    let z = q.z.unwrap_or(0.0);
+    match ion_fraction_slice(&q.ion, z) {
+        Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
 }
 
 async fn ws_telemetry_handler(
@@ -4624,5 +4748,127 @@ mod tests {
         assert!(stats.process_rss_mb.unwrap_or(0.0) > 0.0);
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_locus_endpoint() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-locus-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Valid OVI query at z=0
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let slice: CloudyIonSlice = serde_json::from_slice(&body).unwrap();
+        assert_eq!(slice.ion, "OVI");
+        assert_eq!(slice.z, 0.0);
+        assert_eq!(slice.grid.len(), slice.log_t_axis.len());
+        assert_eq!(slice.grid[0].len(), slice.log_nh_axis.len());
+        assert!(slice.f_max > 0.1, "expected OVI f_max > 0.1, got {}", slice.f_max);
+        assert!(
+            (5.2..=5.7).contains(&slice.cie_peak_log_t),
+            "expected OVI cie_peak_log_t in [5.2, 5.7], got {}",
+            slice.cie_peak_log_t
+        );
+
+        // 2. Unknown ion returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=NotAnIon&z=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_cache_clear_endpoint() {
+        let pid = std::process::id();
+        let tmp_cache = std::env::temp_dir().join(format!("cgs-server-cache-clear-{pid}"));
+        let external_dir = std::env::temp_dir().join(format!("cgs-server-cache-external-{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let _ = std::fs::remove_dir_all(&external_dir);
+
+        std::fs::create_dir_all(tmp_cache.join("hf/cgm-atlas")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("ism/nested")).unwrap();
+        std::fs::create_dir_all(&external_dir).unwrap();
+
+        std::fs::write(tmp_cache.join("hf/cgm-atlas/cube.bin"), vec![1_u8; 4096]).unwrap();
+        std::fs::write(tmp_cache.join("ism/nested/meta.json"), vec![b'a'; 2048]).unwrap();
+        std::fs::write(tmp_cache.join("top.bin"), vec![9_u8; 1024]).unwrap();
+
+        let external_file = external_dir.join("do_not_delete.txt");
+        std::fs::write(&external_file, b"precious").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                &external_file,
+                tmp_cache.join("external_link.txt"),
+            );
+        }
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let cleared: CacheClearResponse = serde_json::from_slice(&body).unwrap();
+        let expected_bytes = 4096_u64 + 2048 + 1024;
+        let expected_mb = (expected_bytes as f64) / (1024.0 * 1024.0);
+
+        assert_eq!(cleared.cleared_files, 3);
+        assert!(
+            (cleared.freed_mb - expected_mb).abs() < 1e-12,
+            "freed_mb mismatch: got {}, expected {}",
+            cleared.freed_mb,
+            expected_mb
+        );
+
+        // Verify /api/stats now reports 0 cached files and external target file is untouched
+        let resp_stats = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stats.status(), StatusCode::OK);
+        let stats_body = resp_stats.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&stats_body).unwrap();
+        assert_eq!(stats.cache_files, 0);
+        assert_eq!(stats.cache_mb, 0.0);
+        assert!(external_file.exists(), "external file outside cache_dir must never be touched");
+        assert!(tmp_cache.exists(), "cache_dir root directory should remain intact");
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let _ = std::fs::remove_dir_all(&external_dir);
     }
 }

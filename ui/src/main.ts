@@ -917,6 +917,7 @@ function bootstrap(): void {
             : null,
         };
       },
+      getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
     };
   };
 
