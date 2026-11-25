@@ -208,6 +208,8 @@ button {
   font-size: 12px;
   font-weight: 450;
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .menu-trigger:hover,
@@ -399,6 +401,8 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   box-shadow: var(--glass-specular);
   transition: background-color 160ms var(--ease-flow), border-color 160ms ease, color 140ms ease;
 }
@@ -641,6 +645,8 @@ button {
   align-items: center;
   justify-content: center;
   gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .mini-pill-btn:hover {
@@ -885,6 +891,10 @@ button {
 
 .split-workspace:not(.is-dragging) .split-pane {
   transition: flex-basis 260ms var(--ease-flow), flex-grow 260ms var(--ease-flow);
+}
+
+.split-workspace.is-dragging iframe {
+  pointer-events: none;
 }
 
 .split-pane.pane-enter {
@@ -1399,14 +1409,16 @@ button {
   gap: 11px;
   z-index: 65;
   opacity: 0;
+  visibility: hidden;
   transform: translateY(-6px) scale(0.985);
   transform-origin: top right;
   pointer-events: none;
-  transition: opacity 180ms var(--ease-flow), transform 220ms var(--ease-flow);
+  transition: opacity 180ms var(--ease-flow), transform 220ms var(--ease-flow), visibility 180ms var(--ease-flow);
 }
 
 .spectra-controls-popover.open {
   opacity: 1;
+  visibility: visible;
   transform: translateY(0) scale(1);
   pointer-events: auto;
 }
@@ -1508,6 +1520,8 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .toggle-chip[hidden] {
@@ -3267,6 +3281,493 @@ input[type='range'].studio-range:focus-visible {
   word-break: break-all;
 }
 
+/* ===== Wave 5: Window-Wide HDF5 Drag-and-Drop Overlay & Compact 1024×700 Responsive Polish ===== */
+
+.cgs-dnd-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 155;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--modal-scrim) 88%, transparent);
+  backdrop-filter: blur(14px) saturate(165%);
+  -webkit-backdrop-filter: blur(14px) saturate(165%);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    opacity 170ms var(--ease-flow),
+    visibility 170ms var(--ease-flow);
+}
+
+.cgs-dnd-overlay.visible {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+.cgs-dnd-overlay * {
+  pointer-events: none;
+}
+
+.cgs-dnd-card {
+  width: min(560px, calc(100vw - 40px));
+  padding: 32px 28px;
+  border-radius: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1.5px dashed var(--accent-border);
+  box-shadow:
+    var(--shadow-modal),
+    0 0 0 1px color-mix(in srgb, var(--gold) 18%, transparent),
+    0 0 42px color-mix(in srgb, var(--gold) 16%, transparent);
+  transform: translateY(8px) scale(0.975);
+  transition: transform 200ms var(--ease-flow);
+}
+
+.cgs-dnd-overlay.visible .cgs-dnd-card {
+  transform: translateY(0) scale(1);
+}
+
+.cgs-dnd-icon {
+  width: 54px;
+  height: 54px;
+  border-radius: 14px;
+  display: grid;
+  place-items: center;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--glass-specular);
+}
+
+.cgs-dnd-title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.cgs-dnd-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  max-width: 440px;
+  line-height: 1.5;
+}
+
+.cgs-dnd-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.cgs-dnd-badges span {
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  color: var(--text-secondary);
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+[data-theme='light'] .cgs-dnd-overlay {
+  background: rgba(242, 242, 236, 0.56);
+}
+
+[data-theme='light'] .cgs-dnd-card {
+  background: rgba(255, 255, 253, 0.94);
+  border-color: rgba(154, 101, 8, 0.55);
+  box-shadow:
+    0 24px 60px rgba(15, 18, 26, 0.18),
+    0 0 0 1px rgba(154, 101, 8, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .cgs-dnd-badges span {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.15);
+}
+
+/* Compact MacBook Air 1024×700 Minimum Desktop Window Rules */
+@media (max-width: 1180px) {
+  .top-header {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .header-left {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .brand-mark {
+    gap: 5px;
+    font-size: 11.5px;
+    padding-right: 2px;
+  }
+
+  .brand-logo svg {
+    width: 17px;
+    height: 17px;
+  }
+
+  .menu-bar {
+    gap: 0;
+    flex-shrink: 0;
+  }
+
+  .menu-trigger {
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
+  .header-breadcrumb {
+    justify-self: center;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    height: 25px;
+    padding: 0 6px 0 8px;
+    gap: 6px;
+    font-size: 10.5px;
+  }
+
+  .crumb-track {
+    gap: 4px;
+    flex: 1 1 auto;
+  }
+
+  .crumb-src {
+    font-size: 9.5px;
+    flex-shrink: 0;
+  }
+
+  .crumb-kbd {
+    height: 16px;
+    font-size: 9px;
+    padding: 0 3.5px;
+  }
+
+  .header-right {
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .top-header .segmented {
+    flex-shrink: 0;
+  }
+
+  .top-header .segmented-btn {
+    height: 20px;
+    padding: 0 6px;
+    font-size: 10.5px;
+  }
+
+  .header-pill-btn {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 10.5px;
+    gap: 4px;
+  }
+
+  .top-header .icon-btn,
+  .top-header .icon-btn-flat {
+    width: 24px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+
+  /* Compact Left ScaleRail (196px expanded, 44px collapsed) */
+  .scale-rail {
+    width: 196px;
+  }
+
+  .scale-rail.collapsed {
+    width: 44px;
+  }
+
+  .rail-top {
+    padding: 5px 7px;
+    min-height: 31px;
+  }
+
+  .rail-section-title {
+    font-size: 9.5px;
+    letter-spacing: 0.05em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .rail-top-actions {
+    padding: 5px 7px 4px;
+  }
+
+  .rail-local-hdf5-btn {
+    height: 25px;
+    padding: 0 7px;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+
+  .rail-scale-pills {
+    padding: 0 7px 6px;
+    gap: 3px;
+  }
+
+  .rail-scale-pill {
+    height: 23px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    white-space: nowrap;
+  }
+
+  .rail-objects-wrap {
+    padding: 6px 7px 6px;
+    gap: 5px;
+  }
+
+  .rail-objects-header {
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .rail-objects-header > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .rail-sort-select {
+    height: 21px;
+    padding: 0 4px;
+    font-size: 10px;
+    flex-shrink: 0;
+  }
+
+  .studio-input {
+    height: 25px;
+    font-size: 11px;
+  }
+
+  .object-item {
+    padding: 4.5px 7px;
+  }
+
+  .object-name {
+    font-size: 11px;
+  }
+
+  /* Compact 3D Viewport Chrome */
+  .viewport-dock-wrap {
+    bottom: 10px;
+    max-width: calc(100% - 16px);
+  }
+
+  .viewport-dock {
+    padding: 3px 4px;
+    gap: 1px;
+  }
+
+  .dock-btn {
+    height: 24px;
+    padding: 0 7px;
+    font-size: 10.5px;
+    gap: 4px;
+  }
+
+  .viewport-corner-left {
+    left: 10px;
+    bottom: 46px;
+  }
+
+  .viewport-corner-right {
+    right: 10px;
+    bottom: 46px;
+  }
+
+  .colorbar-minimal {
+    width: 122px;
+  }
+
+  /* Compact Right SpectraPane Toolbar & Popover */
+  .spectra-toolbar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+
+  .spectra-toolbar-row {
+    gap: 4px 6px;
+  }
+
+  .spectra-title-group {
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .spectra-actions-group {
+    gap: 3px;
+  }
+
+  .spectra-toolbar .segmented-btn {
+    height: 20px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .spectra-telemetry-pill {
+    height: 22px;
+    padding: 0 7px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .spectra-popover-anchor {
+    position: static;
+  }
+
+  .spectra-controls-popover {
+    width: min(328px, calc(100% - 16px));
+    top: calc(100% + 4px);
+    right: 8px;
+    left: auto;
+    transform-origin: top right;
+    visibility: hidden;
+  }
+
+  .spectra-controls-popover.open {
+    visibility: visible;
+  }
+
+  .spectra-toolbar .toggle-chip {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .spectra-toolbar .mini-pill-btn {
+    height: 21px;
+    padding: 0 7px;
+    font-size: 10px;
+  }
+
+  .spectra-toolbar [data-slot='provenance-bar'] {
+    gap: 4px 6px !important;
+    font-size: 9.5px !important;
+  }
+
+  .spectra-toolbar [data-slot='provenance-badge'] {
+    padding: 1px 6px !important;
+    font-size: 9.5px;
+  }
+
+  .sightline-scrubber {
+    height: 20px;
+    padding: 1px 2px;
+  }
+
+  .sightline-scrubber button {
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    font-size: 10px;
+  }
+
+  .sightline-scrubber-index,
+  .sightline-scrubber > span {
+    font-size: 9px;
+    padding: 0 4px;
+  }
+
+  .spectra-inspector-bar {
+    padding: 5px 8px;
+    font-size: 10px;
+    gap: 6px;
+  }
+
+  /* Compact Right AnalysisView Toolbar & Grid */
+  .analysis-toolbar {
+    padding: 4px 8px;
+    gap: 4px 6px;
+  }
+
+  .analysis-toolbar-group {
+    gap: 4px;
+  }
+
+  .analysis-toolbar select,
+  .analysis-select {
+    height: 21px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+
+  .analysis-toolbar button:not(.segmented-btn),
+  .analysis-chip {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 10px;
+    gap: 4px;
+  }
+
+  .analysis-toolbar .segmented-btn {
+    height: 19px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .analysis-toolbar-meta {
+    font-size: 9.5px;
+  }
+
+  .analysis-grid {
+    gap: 6px;
+    padding: 6px;
+  }
+
+  /* Compact StatusBar */
+  .status-bar {
+    padding: 0 8px;
+    gap: 6px;
+    font-size: 10px;
+  }
+
+  .status-group {
+    gap: 6px;
+  }
+
+  .status-snapshot-item {
+    max-width: 210px;
+    flex: 0 1 210px;
+  }
+
+  .status-link-btn {
+    font-size: 10px;
+    padding: 1px 5px;
+    white-space: nowrap;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
   .split-pane,
@@ -3283,7 +3784,9 @@ input[type='range'].studio-range:focus-visible {
   .ion-zoom-card,
   .rail-fav-btn,
   .analysis-tooltip,
-  .cgs-toast {
+  .cgs-toast,
+  .cgs-dnd-overlay,
+  .cgs-dnd-card {
     animation: none !important;
     transition-duration: 1ms !important;
   }
