@@ -259,32 +259,41 @@ function ensureHelpModalCacheStyles(): void {
       flex-wrap: wrap;
     }
     .help-cache-title {
-      font-size: 10.5px;
+      font-size: 12.5px;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--text-muted);
+      color: var(--text-secondary);
     }
     .help-cache-summary {
-      font-size: 11.5px;
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      font-size: 12.5px;
       color: var(--text-primary);
-      line-height: 1.35;
+      line-height: 1.4;
       word-break: break-word;
     }
     .help-cache-summary.is-muted {
       color: var(--text-muted);
     }
+    :where(.sep-rule) {
+      display: inline-block;
+      width: 1px;
+      height: 11px;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
     .help-cache-scales {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
       flex-wrap: wrap;
     }
     .help-cache-scale-pill {
-      font-size: 10px;
+      font-size: 11.5px;
       line-height: 1;
-      padding: 3px 6px;
-      border-radius: 4px;
+      padding: 3px 7px;
+      border-radius: 5px;
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
@@ -297,7 +306,7 @@ function ensureHelpModalCacheStyles(): void {
       flex-wrap: wrap;
     }
     .help-cache-feedback {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--text-secondary);
     }
     .help-cache-feedback.is-ok {
@@ -561,7 +570,7 @@ export class HelpModal {
       this.lastStats = stats;
 
       this.cacheSummaryEl.classList.remove('is-muted');
-      this.cacheSummaryEl.textContent = `${stats.cache_files} cached assets · ${formatCacheMb(stats.cache_mb)} MB on SSD · cgs-core v${stats.core_version}`;
+      this.cacheSummaryEl.innerHTML = `<span>${stats.cache_files} cached assets</span><span class="sep-rule" aria-hidden="true"></span><span>${formatCacheMb(stats.cache_mb)} MB on SSD</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(stats.core_version)}</span>`;
       this.cacheSummaryEl.title = stats.cache_dir ?? '';
 
       const breakdown = extractScaleBreakdown(stats.scales);
@@ -585,7 +594,7 @@ export class HelpModal {
       this.cacheScalesEl.innerHTML = '';
       this.cacheScalesEl.hidden = true;
       this.cacheSummaryEl.classList.add('is-muted');
-      this.cacheSummaryEl.textContent = `Local engine offline · SSD cache stats unavailable · cgs-core v${APP_VERSION}`;
+      this.cacheSummaryEl.innerHTML = `<span>Local engine offline</span><span class="sep-rule" aria-hidden="true"></span><span>SSD cache stats unavailable</span><span class="sep-rule" aria-hidden="true"></span><span>cgs-core v${escapeHtml(APP_VERSION)}</span>`;
       this.cacheSummaryEl.title = '';
       return null;
     } finally {
@@ -964,8 +973,12 @@ export class HelpModal {
           <span class="${badgeClass}" aria-hidden="true"></span>
           <span style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${escapeHtml(statusLine)}</span>
         </div>
-        <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:5px;">
-          Current: v${escapeHtml(res.current_version)} · Latest: v${escapeHtml(res.latest_version)} · ${escapeHtml(res.platform)}/${escapeHtml(res.arch)}
+        <div class="mono" style="display:flex;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--text-muted);margin-top:6px;">
+          <span>Current: v${escapeHtml(res.current_version)}</span>
+          <span class="sep-rule" aria-hidden="true"></span>
+          <span>Latest: v${escapeHtml(res.latest_version)}</span>
+          <span class="sep-rule" aria-hidden="true"></span>
+          <span>${escapeHtml(res.platform)}/${escapeHtml(res.arch)}</span>
         </div>
         ${res.notes ? `<div class="update-notes">${escapeHtml(res.notes.slice(0, 600))}</div>` : ''}
       </div>

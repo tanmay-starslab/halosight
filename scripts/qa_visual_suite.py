@@ -26,13 +26,16 @@ Chromium:
   - Exact CLOUDY c17.03 f_ion phase contours (`GET /api/cloudy/ion-locus?ion=OVI&z=0.0`, `[data-cloudy-contour-toggle]`)
   - Live SSD cache stats & clear control in HelpModal (`[data-cache-stats]`, `[data-cache-clear]`) + Full Halo Catalog CSV export (`[data-export-catalog-csv]`)
   - Light Alabaster Detectability (`keck-hires` at `z_obs = 2.0`, crisp Light theme & 0 overlaps, clean reset)
+  - Zero middle-dot (`·`) separator regression gate across host workspace & 3D iframe
+  - Jakob's Law left-docked 3D controls rail (`#v3d-left-rail`) & drawer (`#v3d-controls-drawer`) with no bottom floating bar
+  - Readable native typography scale (`>= 13px` body / `.pane-tab` / `.galaxy-item`, no `'Inter'` or `'JetBrains Mono'`)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (36 steps total):
+Asserts (39 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -1948,9 +1951,20 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 10e: Favorites Bookmark in ScaleRail (bookmark -> Saved filter -> count == 1 -> unfilter)
                     fav_state: dict[str, Any] = {}
+                    rail_item_sel = ".scale-rail .galaxy-item, .scale-rail .rail-object-list .object-item"
+                    saved_filter_sel = (
+                        ".scale-rail [data-suite='SAVED'], "
+                        ".scale-rail .suite-pill-saved, "
+                        ".scale-rail .suite-pill:has-text('Saved')"
+                    )
+                    suite_select_sel = (
+                        ".scale-rail select[data-slot='suite-select'], "
+                        ".scale-rail select[data-suite-select], "
+                        ".scale-rail .rail-suite-select"
+                    )
 
                     def _step_favorites_bookmark() -> dict[str, Any]:
-                        first_item = page.locator(".scale-rail .rail-object-list .object-item").first
+                        first_item = page.locator(rail_item_sel).first
                         first_item.wait_for(state="visible", timeout=10000)
                         obj_id = first_item.get_attribute("data-object-id") or ""
                         fav_state["object_id"] = obj_id
@@ -1963,14 +1977,12 @@ def run_suite(args: argparse.Namespace) -> int:
                             fav_btn.click()
                             page.wait_for_timeout(200)
 
-                        saved_pill = page.locator(
-                            ".scale-rail .suite-pill-saved, .scale-rail .suite-pill:has-text('Saved')"
-                        ).first
+                        saved_pill = page.locator(saved_filter_sel).first
                         saved_pill.wait_for(state="visible", timeout=5000)
                         saved_pill.click()
                         page.wait_for_timeout(250)
 
-                        saved_count = page.locator(".scale-rail .rail-object-list .object-item").count()
+                        saved_count = page.locator(rail_item_sel).count()
                         count_label = page.locator(".scale-rail [data-slot='object-count']").inner_text().strip()
                         if saved_count != 1:
                             raise AssertionError(
@@ -1983,8 +1995,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         }
 
                     def _after_favorites_bookmark() -> dict[str, Any]:
-                        # Unbookmark the item and restore All filter
-                        saved_item = page.locator(".scale-rail .rail-object-list .object-item").first
+                        # Unbookmark the item and restore All filter (supports both pill bar and <select> + [data-suite='SAVED'])
+                        saved_item = page.locator(rail_item_sel).first
                         if saved_item.count() > 0:
                             saved_item.hover()
                             fav_btn = saved_item.locator(
@@ -1993,10 +2005,25 @@ def run_suite(args: argparse.Namespace) -> int:
                             if fav_btn.count() > 0 and fav_btn.get_attribute("aria-pressed") == "true":
                                 fav_btn.click()
                                 page.wait_for_timeout(150)
-                        all_pill = page.locator(".scale-rail .suite-pill:text-is('All')").first
-                        all_pill.click()
+                        all_pill = page.locator(
+                            ".scale-rail [data-suite='ALL'], .scale-rail .suite-pill:text-is('All')"
+                        ).first
+                        suite_select = page.locator(suite_select_sel).first
+                        saved_btn = page.locator(saved_filter_sel).first
+                        if all_pill.count() > 0 and all_pill.is_visible():
+                            all_pill.click()
+                        elif saved_btn.count() > 0 and saved_btn.is_visible() and (
+                            "active" in (saved_btn.get_attribute("class") or "")
+                            or saved_btn.get_attribute("aria-pressed") == "true"
+                        ):
+                            saved_btn.click()
+                        if suite_select.count() > 0 and suite_select.is_visible():
+                            try:
+                                suite_select.select_option("ALL")
+                            except Exception:  # noqa: BLE001
+                                pass
                         page.wait_for_timeout(200)
-                        restored_count = page.locator(".scale-rail .rail-object-list .object-item").count()
+                        restored_count = page.locator(rail_item_sel).count()
                         if restored_count <= 1:
                             raise AssertionError(
                                 f"Expected > 1 objects after unfiltering Saved, got {restored_count}"
@@ -4538,6 +4565,261 @@ def run_suite(args: argparse.Namespace) -> int:
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 37: Zero Middle Dots (U+00B7) UX Regression Gate (main workspace + 3D iframe)
+                    def _step_zero_middle_dots() -> dict[str, Any]:
+                        def _scan_middle_dots(target: Any, scope_name: str) -> list[dict[str, Any]]:
+                            return target.evaluate(
+                                r"""(scope) => {
+                                    const text = (document.body && document.body.innerText) || '';
+                                    const hits = [];
+                                    for (let i = 0; i < text.length; i++) {
+                                        if (text.charCodeAt(i) === 0x00B7) {
+                                            const start = Math.max(0, i - 28);
+                                            const end = Math.min(text.length, i + 28);
+                                            hits.push({
+                                                scope,
+                                                index: i,
+                                                snippet: text.slice(start, end).replace(/\s+/g, ' ').trim(),
+                                            });
+                                            if (hits.length >= 20) break;
+                                        }
+                                    }
+                                    return hits;
+                                }""",
+                                scope_name,
+                            )
+
+                        # Ensure Spectra view & expanded rail for comprehensive visible-text scan
+                        rail_el = page.locator(".scale-rail").first
+                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
+                            rail_el.locator("[data-action='collapse']").click()
+                            page.wait_for_timeout(200)
+
+                        offenders: list[dict[str, Any]] = []
+                        scanned_scopes: list[str] = []
+
+                        for tab_view, scope_label in [
+                            ("spectra", "host-spectra"),
+                            ("detectability", "host-detectability"),
+                            ("analysis", "host-analysis"),
+                        ]:
+                            tab_btn = page.locator(f"[data-view='{tab_view}']").first
+                            if tab_btn.count() > 0 and tab_btn.is_visible():
+                                tab_btn.click()
+                                page.wait_for_timeout(280)
+                            offenders.extend(_scan_middle_dots(page, scope_label))
+                            scanned_scopes.append(scope_label)
+
+                        # Restore Spectra tab
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            spec_btn.click()
+                            page.wait_for_timeout(200)
+
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        offenders.extend(_scan_middle_dots(frame, "iframe-3d"))
+                        scanned_scopes.append("iframe-3d")
+
+                        if offenders:
+                            raise AssertionError(
+                                f"Found {len(offenders)} forbidden middle-dot (U+00B7) separator(s) in visible UI text: {offenders[:8]}"
+                            )
+                        return {
+                            "middle_dot_count": 0,
+                            "scanned_scopes": scanned_scopes,
+                        }
+
+                    record_step(
+                        "zero_middle_dots",
+                        _step_zero_middle_dots,
+                        page_ref=page,
+                    )
+
+                    # Step 38: Jakob's Law Left-Docked 3D Controls Rail & Drawer (zero bottom-center floating bar)
+                    def _step_left_3d_controls_jakobs_law() -> dict[str, Any]:
+                        frame = get_3d_frame(page, timeout_ms=15000)
+
+                        # Open 3D Controls drawer if not already open
+                        drawer = frame.locator("#v3d-controls-drawer")
+                        if "open" not in (drawer.get_attribute("class") or ""):
+                            frame.locator("#pill-controls").first.click()
+                            frame.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=8000)
+                            page.wait_for_timeout(350)
+
+                        geom = frame.evaluate(
+                            """() => {
+                                const stageEl = document.getElementById('v3d-stage') || document.body;
+                                const stage = stageEl.getBoundingClientRect();
+                                const railEl = document.getElementById('v3d-left-rail');
+                                const drawerEl = document.querySelector('#v3d-controls-drawer.open') || document.getElementById('v3d-controls-drawer');
+                                const floatBarEl = document.querySelector('.v3d-float-pill, [data-float-pill], #v3d-bottom-bar');
+
+                                const rectOf = (el) => {
+                                    if (!el) return null;
+                                    const cs = getComputedStyle(el);
+                                    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+                                        return null;
+                                    }
+                                    const r = el.getBoundingClientRect();
+                                    if (r.width < 2 || r.height < 2) return null;
+                                    return {
+                                        left: +(r.left - stage.left).toFixed(1),
+                                        top: +(r.top - stage.top).toFixed(1),
+                                        right: +(r.right - stage.left).toFixed(1),
+                                        bottom: +(r.bottom - stage.top).toFixed(1),
+                                        width: +r.width.toFixed(1),
+                                        height: +r.height.toFixed(1),
+                                    };
+                                };
+
+                                return {
+                                    stage: { width: +stage.width.toFixed(1), height: +stage.height.toFixed(1) },
+                                    rail: rectOf(railEl),
+                                    drawer: rectOf(drawerEl),
+                                    bottomFloatingBar: rectOf(floatBarEl),
+                                };
+                            }"""
+                        )
+
+                        stage_w = float(geom["stage"]["width"])
+                        rail = geom.get("rail")
+                        drawer_rect = geom.get("drawer")
+                        bottom_bar = geom.get("bottomFloatingBar")
+
+                        if rail is None:
+                            raise AssertionError(
+                                f"Expected visible #v3d-left-rail on LEFT side of 3D stage, got None (geom={geom})"
+                            )
+                        if not (rail["left"] < stage_w * 0.20):
+                            raise AssertionError(
+                                f"#v3d-left-rail not positioned on LEFT side: left={rail['left']} >= 20% of stage width {stage_w} ({geom})"
+                            )
+                        if drawer_rect is None:
+                            raise AssertionError(
+                                f"Expected open #v3d-controls-drawer to be visible, got None (geom={geom})"
+                            )
+                        if not (drawer_rect["left"] < stage_w * 0.30):
+                            raise AssertionError(
+                                f"#v3d-controls-drawer not positioned on LEFT side: left={drawer_rect['left']} >= 30% of stage width {stage_w} ({geom})"
+                            )
+                        if bottom_bar is not None:
+                            raise AssertionError(
+                                f"Bottom-center floating bar still visible in 3D iframe: {bottom_bar}"
+                            )
+                        return geom
+
+                    def _after_left_3d_controls_jakobs_law() -> dict[str, Any]:
+                        try:
+                            fr = get_3d_frame(page, timeout_ms=8000)
+                            if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                                close_btn = fr.locator("#pill-close-drawer, #pill-controls").first
+                                if close_btn.count() > 0 and close_btn.is_visible():
+                                    close_btn.click()
+                                    page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"drawer_closed": True}
+
+                    try:
+                        record_step(
+                            "left_3d_controls_jakobs_law",
+                            _step_left_3d_controls_jakobs_law,
+                            screenshot_name="left_3d_controls_jakobs_law.png",
+                            page_ref=page,
+                            after_screenshot=_after_left_3d_controls_jakobs_law,
+                        )
+                    finally:
+                        _after_left_3d_controls_jakobs_law()
+
+                    # Step 39: Readable Native Typography Scale (>= 13px body, .pane-tab, .galaxy-item; no Inter / JetBrains Mono)
+                    def _step_readable_typography_scale() -> dict[str, Any]:
+                        rail_el = page.locator(".scale-rail").first
+                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
+                            rail_el.locator("[data-action='collapse']").click()
+                            page.wait_for_timeout(200)
+
+                        typo = page.evaluate(
+                            r"""() => {
+                                const inspect = (el, fallbackLabel) => {
+                                    if (!el) return { found: false, label: fallbackLabel };
+                                    const cs = getComputedStyle(el);
+                                    return {
+                                        found: true,
+                                        label: fallbackLabel,
+                                        fontSizePx: +parseFloat(cs.fontSize).toFixed(2),
+                                        fontFamily: cs.fontFamily || '',
+                                        text: (el.textContent || '').trim().slice(0, 48),
+                                    };
+                                };
+
+                                const galaxyTitle = document.querySelector(
+                                    '.scale-rail .galaxy-item .galaxy-item-title, ' +
+                                    '.scale-rail .galaxy-item .object-name, ' +
+                                    '.scale-rail .galaxy-item, ' +
+                                    '.scale-rail .object-item .object-name'
+                                );
+                                const paneTab = document.querySelector('.spectra-root .pane-tab, .pane-tab');
+                                const monoEl = document.querySelector('.mono');
+
+                                const loadedForbiddenFonts = [];
+                                if (document.fonts && typeof document.fonts.forEach === 'function') {
+                                    document.fonts.forEach((face) => {
+                                        if (face.status === 'loaded' && /\bInter\b|JetBrains\s*Mono/i.test(face.family || '')) {
+                                            loadedForbiddenFonts.push({ family: face.family, weight: face.weight, status: face.status });
+                                        }
+                                    });
+                                }
+
+                                return {
+                                    body: inspect(document.body, 'body'),
+                                    paneTab: inspect(paneTab, '.pane-tab'),
+                                    galaxyItemTitle: inspect(galaxyTitle, '.galaxy-item title'),
+                                    mono: inspect(monoEl, '.mono'),
+                                    loadedForbiddenFonts,
+                                };
+                            }"""
+                        )
+
+                        forbidden_re = re.compile(r"\bInter\b|JetBrains\s*Mono", re.IGNORECASE)
+                        failures: list[str] = []
+
+                        for key in ("body", "paneTab", "galaxyItemTitle"):
+                            entry = typo.get(key) or {}
+                            if not entry.get("found"):
+                                failures.append(f"Element for {key} ({entry.get('label')}) not found")
+                                continue
+                            if float(entry.get("fontSizePx", 0.0)) < 13.0:
+                                failures.append(
+                                    f"{entry['label']} fontSize {entry['fontSizePx']}px < 13px"
+                                )
+                            if forbidden_re.search(str(entry.get("fontFamily", ""))):
+                                failures.append(
+                                    f"{entry['label']} fontFamily still references Inter/JetBrains Mono: {entry['fontFamily']!r}"
+                                )
+
+                        mono_entry = typo.get("mono") or {}
+                        if mono_entry.get("found") and forbidden_re.search(str(mono_entry.get("fontFamily", ""))):
+                            failures.append(
+                                f".mono fontFamily still references Inter/JetBrains Mono: {mono_entry['fontFamily']!r}"
+                            )
+
+                        if typo.get("loadedForbiddenFonts"):
+                            failures.append(
+                                f"Forbidden web fonts loaded in document.fonts: {typo['loadedForbiddenFonts']}"
+                            )
+
+                        if failures:
+                            raise AssertionError(
+                                f"Readable typography check failed: {'; '.join(failures)} (details={typo})"
+                            )
+                        return typo
+
+                    record_step(
+                        "readable_typography_scale",
+                        _step_readable_typography_scale,
+                        page_ref=page,
+                    )
                 finally:
                     context.close()
                     browser.close()

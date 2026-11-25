@@ -146,7 +146,11 @@ export class CommandPalette {
         </div>
         <div class="palette-results" data-slot="results"></div>
         <div class="palette-footer">
-          <span class="palette-footer-hint">↑↓ Navigate · ↵ Select · Esc Close</span>
+          <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:12px;">
+            <span>↑↓ Navigate</span>
+            <span>↵ Select</span>
+            <span>Esc Close</span>
+          </span>
           <span class="mono palette-footer-meta" data-slot="meta"></span>
         </div>
       </div>
@@ -216,7 +220,7 @@ export class CommandPalette {
       items,
       'Actions',
       '+ Open Local HDF5 Simulation…',
-      'POST /api/snapshot/open · Rust KD-Tree',
+      'POST /api/snapshot/open (Rust KD-Tree)',
       'hdf5 open local native snapshot file load',
       30,
       () => store.patch({ hdf5ModalOpen: true }),
@@ -225,7 +229,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Load Native Benchmark Galaxy (TNG50-1 #472)',
-      'CGM · 4.8M cells · < 30 ms L3/L4',
+      'CGM — 4.8M cells, < 30 ms L3/L4',
       'benchmark galaxy tng50 native rust',
       28,
       () => {
@@ -237,7 +241,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Load Native Benchmark Cluster (TNG-Cluster #001)',
-      'ICM · 14.2M cells · Cool-Core',
+      'ICM — 14.2M cells, Cool-Core',
       'benchmark cluster icm tng-cluster native rust',
       28,
       () => {
@@ -249,7 +253,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Cast Sightline Ray (16-Ion Voigt Spectra)',
-      'Space · Rust /api/ray/cast',
+      'Space — Rust /api/ray/cast',
       'ray cast spectra voigt absorption',
       26,
       () => {
@@ -261,7 +265,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Camera: Face-on',
-      '1 · Align 3D stage to disk normal (0° inclination)',
+      '1 — Align 3D stage to disk normal (0° inclination)',
       'camera preset face-on face view disk normal 3d stage 1',
       26,
       () => this.extraActions.onCameraPreset?.('face-on'),
@@ -270,7 +274,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Camera: Edge-on',
-      '2 · Align 3D stage edge-on (90° inclination)',
+      '2 — Align 3D stage edge-on (90° inclination)',
       'camera preset edge-on edge view inclination 3d stage 2',
       26,
       () => this.extraActions.onCameraPreset?.('edge-on'),
@@ -279,7 +283,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Camera: Isometric',
-      '3 · 35°/45° isometric 3D projection',
+      '3 — 35°/45° isometric 3D projection',
       'camera preset isometric iso 3d projection 3',
       26,
       () => this.extraActions.onCameraPreset?.('iso'),
@@ -288,7 +292,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Camera: Reset',
-      '0 / R · Restore scale-appropriate default home view',
+      '0 / R — Restore scale-appropriate default home view',
       'camera preset reset home recenter 3d stage 0 r',
       26,
       () => this.extraActions.onCameraPreset?.('reset'),
@@ -306,7 +310,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Keyboard Shortcuts (?)',
-      '? · Open frosted keyboard shortcuts reference overlay',
+      '? — Open frosted keyboard shortcuts reference overlay',
       'keyboard shortcuts hotkeys keybindings help cheatsheet question mark ?',
       27,
       () => this.extraActions.onOpenShortcuts?.(),
@@ -315,7 +319,7 @@ export class CommandPalette {
       items,
       'Actions',
       'History: Back',
-      'Alt+← · Restore previous galaxy, cosmic scale, or sightline',
+      'Alt+← — Restore previous galaxy, cosmic scale, or sightline',
       'history back previous undo navigation alt left',
       26,
       () => this.extraActions.onHistoryBack?.(),
@@ -324,7 +328,7 @@ export class CommandPalette {
       items,
       'Actions',
       'History: Forward',
-      'Alt+→ · Step forward in navigation history stack',
+      'Alt+→ — Step forward in navigation history stack',
       'history forward next redo navigation alt right',
       25,
       () => this.extraActions.onHistoryForward?.(),
@@ -333,7 +337,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Observatory: Keck/HIRES (z=2)',
-      'Optical 3000–10000 Å · R 45,000 · Detectability at z_obs = 2.00',
+      'Optical 3000–10000 Å, R 45,000 (z_obs = 2.00)',
       'observatory preset keck hires optical redshift z=2 z2 detectability high-z',
       26,
       () => this.extraActions.onSelectObservatoryPreset?.('keck-hires', 2.0),
@@ -342,7 +346,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Observatory: HST/COS (z=0)',
-      'FUV 1135–1795 Å · R 18,000 · Detectability at z_obs = 0.00',
+      'FUV 1135–1795 Å, R 18,000 (z_obs = 0.00)',
       'observatory preset hst cos fuv uv redshift z=0 z0 detectability local',
       26,
       () => this.extraActions.onSelectObservatoryPreset?.('hst-cos', 0.0),
@@ -369,7 +373,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Export Publication Figure / Session',
-      '⌘⇧E / ⌘S · 2×/3× PNG Composite & .cgs-session.json',
+      '⌘⇧E / ⌘S — 2×/3× PNG Composite & .cgs-session.json',
       'export publication figure png journal paper save load session json',
       27,
       () => this.extraActions.onOpenExport?.(),
@@ -387,7 +391,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle Dark Obsidian / Light Alabaster Theme',
-      'T · Instant Liquid-Glass Theme Switch',
+      'T — Instant Liquid-Glass Theme Switch',
       'theme dark light alabaster obsidian mode appearance',
       25,
       () => store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' }),
@@ -396,7 +400,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Toggle UI Sound Effects (uisfx)',
-      'Web Audio tactile clicks · persisted in localStorage',
+      'Web Audio tactile clicks (persisted in localStorage)',
       'sound audio sfx mute unmute uisfx',
       22,
       () => uisfx.toggle(),
@@ -405,7 +409,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus',
-      '1 / 2 / 3 · Workspace Layout',
+      '1 / 2 / 3 — Workspace Layout',
       'layout split 3d spectra focus pane',
       20,
       () => {
@@ -418,7 +422,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Documentation, Shortcuts & Data Credits (BibTeX)',
-      'Help · 9 Guide Tabs & Citations',
+      'Help — 9 Guide Tabs & Citations',
       'help docs documentation shortcuts credits bibtex citations',
       20,
       () => store.openHelp('credits'),
@@ -427,7 +431,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Check for Software Updates…',
-      'GitHub Releases · GET /api/check-update',
+      'GitHub Releases (GET /api/check-update)',
       'update version release upgrade check',
       18,
       () => store.openUpdateModal(),
@@ -439,7 +443,7 @@ export class CommandPalette {
         items,
         'Cosmic Scales',
         `${s.id} — ${s.name}`,
-        `${s.rangeLabel} · ${s.statsLabel}`,
+        `${s.rangeLabel} (${s.statsLabel})`,
         `${s.id} ${s.name} ${s.rangeLabel} scale jump`,
         24,
         () => {
@@ -453,7 +457,7 @@ export class CommandPalette {
     for (const field of FIELDS) {
       this.pushItem(
         items,
-        `Fields · ${field.group}`,
+        `Fields / ${field.group}`,
         field.label,
         `${field.shortLabel} (${field.unit})`,
         `${field.id} ${field.label} ${field.group} temet ion gas`,
@@ -465,9 +469,9 @@ export class CommandPalette {
     for (const line of EMISSION_LINES_12) {
       this.pushItem(
         items,
-        `CLOUDY c17.03 Emission · ${line.band}`,
+        `CLOUDY c17.03 Emission / ${line.band}`,
         `${line.label} Surface Brightness`,
-        `SB_${line.id} · [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
+        `SB_${line.id}  [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
         `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
         14,
         () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
@@ -479,9 +483,9 @@ export class CommandPalette {
       const objPrio = obj.isNativeBenchmark ? 16 : obj.suite === 'TNG50-1' ? 12 : 10;
       this.pushItem(
         items,
-        `Objects · ${obj.scale}`,
+        `Objects / ${obj.scale}`,
         obj.name,
-        `${obj.suite} · ${obj.massLabel} · z=${obj.redshift.toFixed(1)}`,
+        `${obj.suite}  ${obj.massLabel}  z=${obj.redshift.toFixed(1)}`,
         `${obj.id} ${obj.rawId ?? ''} ${obj.name} ${obj.suite} ${obj.scale} ${obj.massLabel}`,
         objPrio,
         () => store.selectObject(obj),
@@ -498,7 +502,7 @@ export class CommandPalette {
     if (!q) {
       this.filtered = this.items.slice(0, 20);
       this.totalMatches = this.items.length;
-      this.metaEl.textContent = `${totalCatalog} objects · ${FIELDS.length} fields · ${EMISSION_LINES_12.length} lines`;
+      this.metaEl.textContent = `${totalCatalog} objects, ${FIELDS.length} fields, ${EMISSION_LINES_12.length} lines`;
     } else {
       const tokens = q.split(/\s+/).filter(Boolean);
       const scored: Array<{ item: PaletteItem; score: number }> = [];

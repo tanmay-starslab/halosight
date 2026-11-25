@@ -5,9 +5,190 @@ import { uisfx } from '../utils/uisfx';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 const SAVED_SUITE_FILTER = 'SAVED';
+const RAIL_STYLE_ID = 'cgs-scale-rail-wave10-styles';
 
-const STAR_OUTLINE_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
-const STAR_FILLED_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_OUTLINE_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_FILLED_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+
+function ensureScaleRailStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(RAIL_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = RAIL_STYLE_ID;
+  style.textContent = `
+    :where(.rail-header-title) {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 7px;
+      min-width: 0;
+    }
+    :where(.rail-atlas-heading) {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+      line-height: 1.2;
+    }
+    :where(.rail-atlas-count) {
+      font-size: 12px;
+      font-weight: 450;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .rail-scale-pills.rail-scale-segmented {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 2px;
+      padding: 3px;
+      margin: 8px 10px 4px;
+      border-radius: 8px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+    }
+    .scale-rail.collapsed .rail-scale-pills.rail-scale-segmented {
+      grid-template-columns: 1fr;
+      margin: 6px 5px;
+      padding: 2px;
+      gap: 4px;
+      background: transparent;
+      border: none;
+    }
+    .rail-scale-pills.rail-scale-segmented .rail-scale-pill {
+      justify-content: center;
+      height: 28px;
+      padding: 0 4px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .rail-scale-pills.rail-scale-segmented .rail-scale-pill .scale-badge {
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .scale-rail.collapsed .rail-scale-pills.rail-scale-segmented .rail-scale-pill {
+      height: 30px;
+      padding: 0;
+    }
+    .scale-rail.collapsed .rail-scale-pills.rail-scale-segmented .rail-scale-pill .scale-badge {
+      font-size: 10.5px;
+    }
+    :where(.rail-filter-row) {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+      gap: 6px;
+      align-items: center;
+    }
+    :where(.rail-suite-select),
+    :where(.rail-filter-row .rail-sort-select) {
+      width: 100%;
+      height: 30px;
+      padding: 0 8px;
+      border-radius: 7px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      font-size: 12px;
+      color: var(--text-primary);
+      outline: none;
+      cursor: pointer;
+      min-width: 0;
+    }
+    :where(.rail-suite-select:hover),
+    :where(.rail-filter-row .rail-sort-select:hover) {
+      border-color: var(--border-strong);
+    }
+    :where(.rail-suite-select:focus-visible) {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -1px;
+      border-color: var(--accent-border);
+      box-shadow: 0 0 0 3px var(--focus-ring-soft);
+    }
+    :where(.rail-quick-filters) {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    :where(.rail-objects-header) {
+      font-size: 12px;
+      min-height: 24px;
+    }
+    :where(.rail-count-label) {
+      font-size: 12px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    :where(.rail-quick-filters .suite-pill) {
+      height: 24px;
+      padding: 0 8px;
+      font-size: 11.5px;
+      border-radius: 6px;
+    }
+    :where(.rail-search-input) {
+      height: 32px;
+      padding: 0 10px;
+      font-size: 13px;
+      border-radius: 7px;
+    }
+    :where(.rail-object-list .object-item) {
+      padding: 8px 10px;
+      gap: 4px;
+      border-radius: 7px;
+    }
+    :where(.rail-object-list .object-name) {
+      font-size: 13.5px;
+      font-weight: 600;
+      line-height: 1.3;
+    }
+    :where(.rail-object-list .object-meta) {
+      font-size: 12px;
+      gap: 8px;
+      line-height: 1.25;
+    }
+    :where(.object-meta-left) {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    :where(.object-meta-left > span) {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    :where(.object-meta-scale) {
+      font-weight: 600;
+      color: var(--accent-text);
+      flex-shrink: 0;
+    }
+    :where(.object-meta-z) {
+      flex-shrink: 0;
+      color: var(--text-muted);
+    }
+    :where(.object-meta-mass) {
+      flex-shrink: 0;
+      white-space: nowrap;
+      color: var(--text-secondary);
+    }
+    :where(.rail-footer-actions) {
+      padding: 8px 10px 10px;
+      border-top: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    :where(.rail-footer-actions .rail-local-hdf5-btn) {
+      justify-content: center;
+      height: 32px;
+      font-size: 12.5px;
+      font-weight: 500;
+      border-radius: 7px;
+    }
+  `;
+  document.head.appendChild(style);
+}
 
 function readSavedFavorites(): Set<string> {
   try {
@@ -34,22 +215,13 @@ function objectMassMetric(obj: CosmicObject): number {
   return obj.mstar ?? obj.m200c ?? obj.boxSize ?? 0;
 }
 
-function shortSuiteLabel(suite: string): string {
-  if (suite.startsWith('Gronke-Oh')) return 'Gronke-Oh';
-  if (suite.startsWith('STARFORGE')) return 'STARFORGE';
-  if (suite.startsWith('TIGRESS / PRFM')) return 'TIGRESS-SB';
-  if (suite.startsWith('McCourt-Gronke')) return 'McCourt';
-  if (suite.startsWith('CAMELS')) return 'CAMELS';
-  return suite.length > 13 ? `${suite.slice(0, 12)}…` : suite;
-}
-
 export class ScaleRail {
   readonly el: HTMLElement;
-  private atlasTitleEl!: HTMLElement;
+  private atlasCountEl!: HTMLElement;
   private scalesWrap!: HTMLElement;
-  private suitesWrap!: HTMLElement;
-  private suitesOuterEl!: HTMLElement;
-  private suitesNextBtn!: HTMLButtonElement;
+  private suiteSelect!: HTMLSelectElement;
+  private allToggleBtn!: HTMLButtonElement;
+  private savedToggleBtn!: HTMLButtonElement;
   private objectListEl!: HTMLElement;
   private objectCountEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -63,6 +235,7 @@ export class ScaleRail {
   private lastScale: ScaleId | null = null;
 
   constructor() {
+    ensureScaleRailStyles();
     this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
@@ -94,26 +267,32 @@ export class ScaleRail {
   private render(): void {
     this.el.innerHTML = `
       <div class="rail-top">
-        <span class="rail-section-title rail-hide-collapsed" data-slot="atlas-title">Atlas · 901 Objects</span>
+        <div class="rail-header-title rail-hide-collapsed" data-slot="atlas-title">
+          <span class="rail-atlas-heading">Atlas</span>
+          <span class="rail-atlas-count" data-slot="atlas-count">901 objects</span>
+        </div>
         <button class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Toggle Object Sidebar">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
       </div>
 
-      <div class="rail-top-actions rail-hide-collapsed">
-        <button class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5/.h5 snapshot into Rust SALSA + CLOUDY">
-          <span>+ Open Local HDF5</span>
-          <span class="mono rail-rust-tag">Rust</span>
-        </button>
-      </div>
-
-      <div class="rail-scale-pills" data-slot="scales"></div>
+      <div class="rail-scale-pills rail-scale-segmented" data-slot="scales" role="tablist" aria-label="Cosmic scales"></div>
 
       <div class="rail-objects-wrap rail-hide-collapsed">
-        <div class="rail-objects-header">
-          <span class="mono" data-slot="object-count">507 of 507 galaxies</span>
+        <input
+          type="search"
+          class="studio-input rail-search-input"
+          data-slot="object-search"
+          placeholder="Search galaxies, suites…"
+          aria-label="Filter objects"
+        />
+
+        <div class="rail-filter-row">
+          <select class="rail-suite-select" data-slot="suite-select" aria-label="Filter by simulation suite">
+            <option value="ALL">All Suites</option>
+          </select>
           <select class="rail-sort-select" data-slot="sort-select" aria-label="Sort objects">
             <option value="default">Default</option>
             <option value="mass-desc">Mass ↓</option>
@@ -121,28 +300,39 @@ export class ScaleRail {
           </select>
         </div>
 
-        <input
-          type="search"
-          class="studio-input"
-          data-slot="object-search"
-          placeholder="Search halo, suite, cluster…"
-          aria-label="Filter objects"
-        />
-
-        <div class="rail-suite-pills-wrap" data-slot="suite-pills-wrap">
-          <div class="rail-suite-pills" data-slot="suite-pills" title="Scroll horizontally to browse simulation suites"></div>
-          <button type="button" class="rail-suite-scroll-btn" data-action="scroll-suites" title="More simulation suites" aria-label="Scroll simulation suites right">›</button>
+        <div class="rail-objects-header">
+          <span class="rail-count-label" data-slot="object-count">507 of 507 galaxies</span>
+          <div class="rail-quick-filters" data-slot="quick-filters">
+            <button
+              type="button"
+              class="suite-pill rail-all-toggle"
+              data-suite="ALL"
+              title="Show all simulation suites"
+            >All</button>
+            <button
+              type="button"
+              class="suite-pill suite-pill-saved rail-saved-toggle"
+              data-suite="SAVED"
+              title="Show bookmarked objects across all scales"
+            >★ Saved</button>
+          </div>
         </div>
 
         <div class="rail-object-list" data-slot="object-list"></div>
       </div>
+
+      <div class="rail-footer-actions rail-hide-collapsed">
+        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5/.h5 snapshot into Rust SALSA + CLOUDY">
+          <span>Open Local HDF5…</span>
+        </button>
+      </div>
     `;
 
-    this.atlasTitleEl = this.el.querySelector('[data-slot="atlas-title"]')!;
+    this.atlasCountEl = this.el.querySelector('[data-slot="atlas-count"]')!;
     this.scalesWrap = this.el.querySelector('[data-slot="scales"]')!;
-    this.suitesOuterEl = this.el.querySelector('[data-slot="suite-pills-wrap"]')!;
-    this.suitesWrap = this.el.querySelector('[data-slot="suite-pills"]')!;
-    this.suitesNextBtn = this.el.querySelector('[data-action="scroll-suites"]')!;
+    this.suiteSelect = this.el.querySelector('[data-slot="suite-select"]')!;
+    this.allToggleBtn = this.el.querySelector('[data-suite="ALL"]')!;
+    this.savedToggleBtn = this.el.querySelector('[data-suite="SAVED"]')!;
     this.objectListEl = this.el.querySelector('[data-slot="object-list"]')!;
     this.objectCountEl = this.el.querySelector('[data-slot="object-count"]')!;
     this.searchInput = this.el.querySelector('[data-slot="object-search"]')!;
@@ -157,47 +347,31 @@ export class ScaleRail {
       store.patch({ searchQuery: this.searchInput.value });
     });
 
+    this.suiteSelect.addEventListener('change', () => {
+      uisfx.play('select');
+      store.patch({ suiteFilter: this.suiteSelect.value });
+    });
+
     this.sortSelect.addEventListener('change', () => {
       uisfx.play('select');
       store.patch({ sortBy: this.sortSelect.value as CatalogSortId });
+    });
+
+    this.allToggleBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      store.patch({ suiteFilter: 'ALL' });
+    });
+
+    this.savedToggleBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      const next = store.get().suiteFilter === SAVED_SUITE_FILTER ? 'ALL' : SAVED_SUITE_FILTER;
+      store.patch({ suiteFilter: next });
     });
 
     this.el.querySelector('[data-action="open-hdf5-modal"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
     });
-
-    this.suitesWrap.addEventListener(
-      'wheel',
-      (e) => {
-        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-          this.suitesWrap.scrollLeft += e.deltaY;
-          e.preventDefault();
-          this.updateSuiteOverflow();
-        }
-      },
-      { passive: false },
-    );
-    this.suitesWrap.addEventListener('scroll', () => this.updateSuiteOverflow(), { passive: true });
-    this.suitesNextBtn.addEventListener('click', () => {
-      const remaining = this.suitesWrap.scrollWidth - this.suitesWrap.clientWidth - this.suitesWrap.scrollLeft;
-      if (remaining <= 6) {
-        this.suitesWrap.scrollTo({ left: 0, behavior: 'smooth' });
-      } else {
-        this.suitesWrap.scrollBy({ left: 110, behavior: 'smooth' });
-      }
-    });
-  }
-
-  private updateSuiteOverflow(): void {
-    const el = this.suitesWrap;
-    if (!el || !this.suitesOuterEl) return;
-    const hasOverflow = el.scrollWidth - el.clientWidth > 4;
-    const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 4;
-    const atStart = el.scrollLeft <= 4;
-    this.suitesOuterEl.classList.toggle('has-overflow-right', hasOverflow && !atEnd);
-    this.suitesOuterEl.classList.toggle('has-overflow-left', hasOverflow && !atStart);
-    this.suitesNextBtn.hidden = !hasOverflow || atEnd;
   }
 
   private sync(state: StudioState): void {
@@ -210,11 +384,11 @@ export class ScaleRail {
     }
 
     const totalObjects = CATALOG_OBJECTS.length + state.nativeSnapshots.length;
-    if (this.atlasTitleEl) {
-      this.atlasTitleEl.textContent = `Atlas · ${totalObjects} Objects`;
+    if (this.atlasCountEl) {
+      this.atlasCountEl.textContent = `${totalObjects} objects`;
     }
 
-    // 4 compact scale pills: dynamic count includes loaded Local HDF5 snapshots (only re-render on real change)
+    // Single-row 4-way segmented Scale Switcher (ISM | CGM | ICM | IGM)
     const scalesKey = `${state.activeScale}|${state.railCollapsed}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
     if (scalesKey !== this.lastScalesKey) {
       this.lastScalesKey = scalesKey;
@@ -223,19 +397,15 @@ export class ScaleRail {
         const meta = SCALES[scaleId];
         const nativeCount = state.nativeSnapshots.filter((o) => o.scale === scaleId).length;
         const scaleCount = meta.objectCount + nativeCount;
+        const isActive = state.activeScale === scaleId;
         const btn = document.createElement('button');
-        btn.className = `rail-scale-pill${state.activeScale === scaleId ? ' active' : ''}`;
-        btn.title = `${meta.id} — ${meta.rangeLabel} (${meta.statsLabel})`;
-
-        if (state.railCollapsed) {
-          btn.innerHTML = `<span class="scale-badge" style="font-size:10px;">${meta.id}</span>`;
-        } else {
-          btn.innerHTML = `
-            <span class="scale-badge">${meta.id}</span>
-            <span class="rail-scale-count mono">${scaleCount}</span>
-          `;
-        }
-
+        btn.type = 'button';
+        btn.className = `rail-scale-pill${isActive ? ' active' : ''}`;
+        btn.dataset.scale = meta.id;
+        btn.setAttribute('role', 'tab');
+        btn.setAttribute('aria-selected', String(isActive));
+        btn.title = `${meta.id} — ${meta.rangeLabel} (${scaleCount} ${meta.pluralNoun})`;
+        btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
         btn.addEventListener('click', () => this.selectScale(scaleId));
         this.scalesWrap.appendChild(btn);
       }
@@ -254,9 +424,7 @@ export class ScaleRail {
       const key = obj.suite.startsWith('CAMELS') ? 'CAMELS' : obj.suite;
       suiteCounts.set(key, (suiteCounts.get(key) ?? 0) + 1);
     }
-    const suiteKeys = Array.from(suiteCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([k]) => k);
+    const suiteEntries = Array.from(suiteCounts.entries()).sort((a, b) => b[1] - a[1]);
 
     const viewKey = `${state.activeScale}|${state.suiteFilter}|${state.searchQuery}|${state.sortBy}`;
     const listKey = `${viewKey}|${state.nativeSnapshots.length}|${state.activeObject.id}|fav:${this.favoritesVersion}`;
@@ -266,38 +434,38 @@ export class ScaleRail {
     this.lastListKey = listKey;
     this.lastViewKey = viewKey;
 
-    const pillsFrag = document.createDocumentFragment();
-    const makePill = (label: string, value: string, extraClass = '', title?: string) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `suite-pill${extraClass ? ` ${extraClass}` : ''}${state.suiteFilter === value ? ' active' : ''}`;
-      btn.textContent = label;
-      btn.title = title ?? (value === 'ALL' ? 'Show all simulation suites' : `Filter by ${value}`);
-      btn.addEventListener('click', () => {
-        uisfx.play('select');
-        store.patch({ suiteFilter: value });
-      });
-      return btn;
-    };
-    pillsFrag.appendChild(makePill('All', 'ALL'));
-    pillsFrag.appendChild(
-      makePill(
-        `★ Saved (${savedCount})`,
-        SAVED_SUITE_FILTER,
-        `suite-pill-saved${savedCount > 0 ? ' has-saved' : ''}`,
-        `Show ${savedCount} bookmarked objects across all scales`,
-      ),
-    );
-    for (const s of suiteKeys) {
-      pillsFrag.appendChild(makePill(shortSuiteLabel(s), s));
+    // Populate Suite Filter <select> dropdown
+    const optionsFrag = document.createDocumentFragment();
+    const allOpt = document.createElement('option');
+    allOpt.value = 'ALL';
+    allOpt.textContent = 'All Suites';
+    optionsFrag.appendChild(allOpt);
+
+    const savedOpt = document.createElement('option');
+    savedOpt.value = SAVED_SUITE_FILTER;
+    savedOpt.textContent = `★ Saved (${savedCount})`;
+    optionsFrag.appendChild(savedOpt);
+
+    for (const [suiteName, count] of suiteEntries) {
+      const opt = document.createElement('option');
+      opt.value = suiteName;
+      opt.textContent = `${suiteName} (${count})`;
+      optionsFrag.appendChild(opt);
     }
-    this.suitesWrap.innerHTML = '';
-    this.suitesWrap.appendChild(pillsFrag);
-    requestAnimationFrame(() => this.updateSuiteOverflow());
-    const activePill = this.suitesWrap.querySelector<HTMLElement>('.suite-pill.active');
-    if (activePill) {
-      activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
-    }
+    this.suiteSelect.innerHTML = '';
+    this.suiteSelect.appendChild(optionsFrag);
+    const validValues = new Set(['ALL', SAVED_SUITE_FILTER, ...suiteEntries.map(([k]) => k)]);
+    this.suiteSelect.value = validValues.has(state.suiteFilter) ? state.suiteFilter : 'ALL';
+
+    // Sync compact All / ★ Saved quick-filter buttons
+    this.allToggleBtn.classList.toggle('active', state.suiteFilter === 'ALL');
+    this.allToggleBtn.setAttribute('aria-pressed', String(state.suiteFilter === 'ALL'));
+
+    this.savedToggleBtn.classList.toggle('active', isSavedMode);
+    this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
+    this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
+    this.savedToggleBtn.textContent = savedCount > 0 ? `★ Saved (${savedCount})` : '★ Saved';
+    this.savedToggleBtn.title = `Show ${savedCount} bookmarked objects across all scales`;
 
     const q = state.searchQuery.trim().toLowerCase();
     const sourcePool = isSavedMode ? savedAll : allForScale;
@@ -329,9 +497,12 @@ export class ScaleRail {
     if (isSavedMode) {
       this.objectCountEl.textContent = q
         ? `${filtered.length} of ${savedCount} saved`
-        : `${savedCount} saved · ${allObjects.length} atlas`;
+        : `${savedCount} saved / ${allObjects.length} atlas`;
     } else {
-      this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
+      this.objectCountEl.textContent =
+        filtered.length === allForScale.length
+          ? `${allForScale.length} ${scaleMeta.pluralNoun}`
+          : `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
     }
 
     const frag = document.createDocumentFragment();
@@ -354,9 +525,7 @@ export class ScaleRail {
         item.tabIndex = 0;
         item.dataset.objectId = obj.id;
 
-        const metaLeft = isSavedMode
-          ? `${obj.scale} · ${obj.suite} · z=${obj.redshift.toFixed(1)}`
-          : `${obj.suite} · z=${obj.redshift.toFixed(1)}`;
+        const scaleSpan = isSavedMode ? `<span class="object-meta-scale">${obj.scale}</span>` : '';
 
         item.innerHTML = `
           <div class="object-item-head">
@@ -365,14 +534,15 @@ export class ScaleRail {
               type="button"
               class="rail-fav-btn${isFav ? ' is-fav' : ''}"
               data-action="toggle-fav"
+              data-fav-toggle="${obj.id}"
               aria-pressed="${isFav}"
               aria-label="${isFav ? `Remove ${obj.name} from saved objects` : `Save ${obj.name} to favorites`}"
               title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
             >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
           </div>
           <div class="object-meta">
-            <span>${metaLeft}</span>
-            <span class="mono">${obj.massLabel}</span>
+            <span class="object-meta-left">${scaleSpan}<span>${obj.suite}</span><span class="mono object-meta-z">z=${obj.redshift.toFixed(1)}</span></span>
+            <span class="mono object-meta-mass">${obj.massLabel}</span>
           </div>
         `;
 

@@ -515,7 +515,7 @@ function installWindowHdf5DropOverlay(
       });
       showToast(
         `Loaded ${res.object.name}`,
-        `${res.latencyMs.toFixed(1)} ms · ${res.source === 'rust-local' ? 'Rust KD-tree' : 'Preview'}`,
+        `${res.latencyMs.toFixed(1)} ms (${res.source === 'rust-local' ? 'Rust KD-tree' : 'Preview'})`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1075,10 +1075,10 @@ function bootstrap(): void {
     uisfx.play('select');
     const activeName = entry.label ?? store.get().activeObject.name;
     const sightlineTag =
-      typeof entry.sightlineIdx === 'number' ? ` · Ray #${entry.sightlineIdx + 1}` : '';
+      typeof entry.sightlineIdx === 'number' ? `, Ray #${entry.sightlineIdx + 1}` : '';
     showToast(
       direction === 'back' ? 'History Back' : 'History Forward',
-      `${entry.scale} · ${activeName}${sightlineTag}`,
+      `${entry.scale} › ${activeName}${sightlineTag}`,
     );
   };
 
@@ -1123,7 +1123,7 @@ function bootstrap(): void {
     uisfx.play('select');
     showToast(
       `Observatory: ${preset.shortName}`,
-      `z_obs = ${zObs.toFixed(2)} · ${formatObservatoryWindow(preset, false)}`,
+      `z_obs = ${zObs.toFixed(2)}, ${formatObservatoryWindow(preset, false)}`,
     );
   };
 
@@ -1196,7 +1196,7 @@ function bootstrap(): void {
       }
       showToast(
         'Cast live SALSA sightline ray',
-        `b = ${formatPhysicalLength(targetPhysB, bounds.unit, false)} · φ = ${Math.round(paDeg)}°`,
+        `b = ${formatPhysicalLength(targetPhysB, bounds.unit, false)}, φ = ${Math.round(paDeg)}°`,
       );
       return;
     }
@@ -1243,7 +1243,7 @@ function bootstrap(): void {
       });
       showToast(
         `Aimed sightline ${best.id}`,
-        `b = ${formatPhysicalLength(bestPhysB, bounds.unit, false)} · PA ${Math.round(paDeg)}°`,
+        `b = ${formatPhysicalLength(bestPhysB, bounds.unit, false)}, PA ${Math.round(paDeg)}°`,
       );
       return;
     }
@@ -1255,7 +1255,7 @@ function bootstrap(): void {
     );
     showToast(
       'Aimed nearest hosted sightline',
-      `b ≈ ${formatPhysicalLength(targetPhysB, bounds.unit, false)} · PA ${Math.round(paDeg)}°`,
+      `b ≈ ${formatPhysicalLength(targetPhysB, bounds.unit, false)}, PA ${Math.round(paDeg)}°`,
     );
   };
 

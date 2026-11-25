@@ -99,7 +99,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'ISM',
     name: 'Interstellar Medium',
     rangeLabel: '31 AU – 1 kpc',
-    statsLabel: '6 regimes · 720 rays',
+    statsLabel: '6 regimes, 720 rays',
     pluralNoun: 'regimes',
     objectCount: 6,
     unit: 'pc',
@@ -111,7 +111,7 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
     id: 'CGM',
     name: 'Circumgalactic Medium',
     rangeLabel: '12 pc – 400 kpc',
-    statsLabel: '507 galaxies · 9 suites',
+    statsLabel: '507 galaxies, 9 suites',
     pluralNoun: 'galaxies',
     objectCount: 507,
     unit: 'kpc',
@@ -282,7 +282,7 @@ function toSuperscript(numStr: string): string {
     '7': '⁷',
     '8': '⁸',
     '9': '⁹',
-    '.': '·',
+    '.': '˙',
     '-': '⁻',
   };
   return numStr

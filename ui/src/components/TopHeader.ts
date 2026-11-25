@@ -534,16 +534,17 @@ export class TopHeader {
 
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ HF SSD';
+    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ SSD';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
         <span class="crumb-scale">${obj.scale}</span>
-        <span class="crumb-sep">·</span>
-        <span class="crumb-name">${obj.name}</span>
-        <span class="crumb-sep">·</span>
-        <span class="crumb-src">${sourceBadge}</span>
+        <span class="crumb-sep" aria-hidden="true">›</span>
+        <span class="crumb-name crumb-obj">${obj.name}</span>
       </span>
-      <span class="kbd crumb-kbd">⌘K</span>
+      <span class="crumb-right" style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
+        <span class="crumb-src">${sourceBadge}</span>
+        <span class="kbd crumb-kbd">⌘K</span>
+      </span>
     `;
 
     if (this.themeBtn) {

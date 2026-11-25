@@ -36,96 +36,109 @@ function ensureCameraPresetStyles(): void {
   const style = document.createElement('style');
   style.id = CAM_PRESET_STYLE_ID;
   style.textContent = `
-.cgs-cam-preset-pill {
-  position: absolute;
-  top: 48px;
-  left: 12px;
-  z-index: 15;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
-  background: rgba(14, 14, 17, 0.78);
-  backdrop-filter: blur(20px) saturate(165%);
-  -webkit-backdrop-filter: blur(20px) saturate(165%);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 8px 24px rgba(0, 0, 0, 0.44);
-  pointer-events: auto;
-  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+/* Jakob's Law Left-Edge Vertical Camera Preset Rail — aligns cleanly at left: 12px with #v3d-left-rail (width: 44px) */
+.viewport-root.local3d-viewport-root .cgs-cam-preset-pill {
+  position: absolute !important;
+  left: 12px !important;
+  bottom: 14px !important;
+  top: auto !important;
+  right: auto !important;
+  z-index: 15 !important;
+  box-sizing: border-box !important;
+  width: 44px !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  gap: 3px !important;
+  padding: 3px 2px !important;
+  border-radius: 13px !important;
+  background: rgba(14, 14, 17, 0.80) !important;
+  backdrop-filter: blur(22px) saturate(165%) !important;
+  -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
+  border: 1px solid rgba(255, 255, 255, 0.12) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 32px rgba(0, 0, 0, 0.50) !important;
+  pointer-events: auto !important;
+  opacity: 1 !important;
+  transform: none !important;
+  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1) !important;
 }
-[data-theme="light"] .cgs-cam-preset-pill {
-  background: rgba(250, 250, 248, 0.86);
-  border-color: rgba(24, 24, 27, 0.13);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(24, 24, 27, 0.14);
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-pill {
+  background: rgba(250, 250, 248, 0.88) !important;
+  border-color: rgba(24, 24, 27, 0.14) !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 12px 28px rgba(24, 24, 27, 0.16) !important;
 }
-.cgs-cam-preset-pill.drawer-narrow-hidden {
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(-4px);
+.viewport-root.local3d-viewport-root .cgs-cam-preset-pill.drawer-narrow-hidden {
+  opacity: 0 !important;
+  pointer-events: none !important;
+  transform: translateX(-6px) !important;
 }
-.cgs-cam-preset-btn {
-  appearance: none;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: #d4d4d8;
-  font: 500 10.5px/1 var(--font-sans, system-ui, -apple-system, sans-serif);
-  letter-spacing: 0.01em;
-  white-space: nowrap;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
+.viewport-root.local3d-viewport-root .cgs-cam-preset-btn {
+  appearance: none !important;
+  box-sizing: border-box !important;
+  width: 38px !important;
+  height: 28px !important;
+  padding: 0 2px !important;
+  border-radius: 8px !important;
+  border: 1px solid transparent !important;
+  background: transparent !important;
+  color: #d4d4d8 !important;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  line-height: 1 !important;
+  letter-spacing: -0.01em !important;
+  white-space: nowrap !important;
+  cursor: pointer !important;
+  display: inline-flex !important;
+  align-items: center !important;
+  justify-content: center !important;
   transition:
     background-color 140ms ease,
     color 140ms ease,
     border-color 140ms ease,
-    transform 100ms ease;
+    transform 100ms ease !important;
 }
-[data-theme="light"] .cgs-cam-preset-btn {
-  color: #3f3f46;
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn {
+  color: #3f3f46 !important;
 }
-.cgs-cam-preset-btn:hover {
-  background: rgba(255, 255, 255, 0.09);
-  color: #f4f4f5;
+.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:hover {
+  background: rgba(255, 255, 255, 0.10) !important;
+  color: #f4f4f5 !important;
 }
-[data-theme="light"] .cgs-cam-preset-btn:hover {
-  background: rgba(24, 24, 27, 0.06);
-  color: #18181b;
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn:hover {
+  background: rgba(24, 24, 27, 0.07) !important;
+  color: #18181b !important;
 }
-.cgs-cam-preset-btn:active {
-  transform: scale(0.96);
+.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:active {
+  transform: scale(0.95) !important;
 }
-.cgs-cam-preset-btn.active {
-  background: rgba(217, 164, 65, 0.18);
-  border-color: rgba(217, 164, 65, 0.44);
-  color: #e8c373;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+.viewport-root.local3d-viewport-root .cgs-cam-preset-btn.active {
+  background: rgba(217, 164, 65, 0.18) !important;
+  border-color: rgba(217, 164, 65, 0.46) !important;
+  color: #e8c373 !important;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
 }
-[data-theme="light"] .cgs-cam-preset-btn.active {
-  background: rgba(184, 132, 32, 0.14);
-  border-color: rgba(184, 132, 32, 0.42);
-  color: #8c6212;
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn.active {
+  background: rgba(184, 132, 32, 0.15) !important;
+  border-color: rgba(184, 132, 32, 0.46) !important;
+  color: #7a520c !important;
 }
-.cgs-cam-preset-btn:focus-visible {
-  outline: 2px solid rgba(217, 164, 65, 0.80);
-  outline-offset: 2px;
+.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:focus-visible {
+  outline: 2px solid rgba(217, 164, 65, 0.82) !important;
+  outline-offset: 2px !important;
 }
-[data-theme="light"] .cgs-cam-preset-btn:focus-visible {
-  outline-color: rgba(154, 101, 8, 0.80);
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn:focus-visible {
+  outline-color: rgba(154, 101, 8, 0.82) !important;
 }
-.cgs-cam-preset-sep {
-  width: 1px;
-  height: 11px;
-  background: rgba(255, 255, 255, 0.12);
-  margin: 0 1px;
-  flex-shrink: 0;
+.viewport-root.local3d-viewport-root .cgs-cam-preset-sep {
+  width: 22px !important;
+  height: 1px !important;
+  background: rgba(255, 255, 255, 0.14) !important;
+  margin: 2px 0 !important;
+  flex-shrink: 0 !important;
 }
-[data-theme="light"] .cgs-cam-preset-sep {
-  background: rgba(24, 24, 27, 0.12);
+[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-sep {
+  background: rgba(24, 24, 27, 0.14) !important;
 }
 `;
   document.head.appendChild(style);
@@ -327,14 +340,16 @@ export class Viewport3D {
     const pill = document.createElement('div');
     pill.className = 'cgs-cam-preset-pill';
     pill.setAttribute('role', 'toolbar');
+    pill.setAttribute('aria-orientation', 'vertical');
     pill.setAttribute('aria-label', '3D camera presets');
     pill.setAttribute('data-camera-preset-pill', '');
+    pill.setAttribute('data-camera-presets', '');
 
     const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
-      { preset: 'face-on', label: 'Face', title: 'Face-on view (disk normal) · 1' },
-      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (90° inclination) · 2' },
-      { preset: 'iso', label: 'Iso', title: 'Isometric 35°/45° view · 3' },
-      { preset: 'reset', label: 'Reset', title: 'Reset default home view · 0 / R', sepBefore: true },
+      { preset: 'face-on', label: 'Face', title: 'Face-on view (disk normal) (1)' },
+      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (90° inclination) (2)' },
+      { preset: 'iso', label: 'Iso', title: 'Isometric 35°/45° view (3)' },
+      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 / R)', sepBefore: true },
     ];
 
     for (const spec of specs) {
@@ -374,10 +389,13 @@ export class Viewport3D {
   }
 
   private updatePresetPillVisibility(): void {
+    this.el.dataset.drawerOpen = String(this.drawerOpen);
     if (!this.presetPillEl) return;
-    const width = this.el.clientWidth || 0;
-    const hideForNarrowDrawer = this.drawerOpen && width > 0 && width < 540;
-    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForNarrowDrawer);
+    // Left camera preset rail (left: 12px, width: 44px) never collides with the left drawer (left: 62px);
+    // only hide if the 3D viewport is extremely short (< 410px) so it never touches the top-left tool rail.
+    const height = this.el.clientHeight || 0;
+    const hideForShortStage = height > 0 && height < 410;
+    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForShortStage);
   }
 
   private scheduleReload(): void {

@@ -1862,7 +1862,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
     typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
       ? entry.inclination_deg
       : orientationToIncDeg(entry.orientation);
-  const provenance = 'THOR · CLOUDY c17.03 (HF SSD)';
+  const provenance = 'THOR / CLOUDY c17.03 (HF SSD)';
 
   return {
     spectra: built.spectra,

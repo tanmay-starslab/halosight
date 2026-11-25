@@ -276,14 +276,14 @@ function ensureExportModalStyles(): void {
       min-width: 0;
     }
     .export-title {
-      font-size: 13.5px;
+      font-size: 14.5px;
       font-weight: 600;
       letter-spacing: -0.015em;
       color: var(--text-primary);
-      line-height: 1.2;
+      line-height: 1.25;
     }
     .export-subtitle {
-      font-size: 11px;
+      font-size: 12.5px;
       color: var(--text-muted);
       margin-top: 2px;
       white-space: nowrap;
@@ -305,10 +305,10 @@ function ensureExportModalStyles(): void {
       border: 1px solid var(--border-hairline);
     }
     .export-mode-btn {
-      height: 24px;
-      padding: 0 11px;
+      height: 28px;
+      padding: 0 12px;
       border-radius: 5px;
-      font-size: 11.5px;
+      font-size: 12.5px;
       font-weight: 500;
       color: var(--text-muted);
       white-space: nowrap;
@@ -358,11 +358,9 @@ function ensureExportModalStyles(): void {
       gap: 7px;
     }
     .export-field-label {
-      font-size: 10.5px;
+      font-size: 12.5px;
       font-weight: 600;
-      letter-spacing: 0.05em;
-      text-transform: uppercase;
-      color: var(--text-muted);
+      color: var(--text-secondary);
     }
     .export-preview-frame {
       position: relative;
@@ -418,7 +416,7 @@ function ensureExportModalStyles(): void {
       min-width: 0;
     }
     .export-meta-line {
-      font-size: 11px;
+      font-size: 12px;
       color: var(--text-muted);
       min-width: 0;
       overflow: hidden;
@@ -462,15 +460,13 @@ function ensureExportModalStyles(): void {
       border-bottom: none;
     }
     .export-summary-key {
-      font-size: 10.5px;
+      font-size: 12px;
       font-weight: 500;
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
       color: var(--text-muted);
       flex-shrink: 0;
     }
     .export-summary-val {
-      font-size: 11.5px;
+      font-size: 12.5px;
       color: var(--text-primary);
       text-align: right;
       overflow: hidden;
@@ -487,12 +483,12 @@ function ensureExportModalStyles(): void {
       padding-top: 4px;
     }
     .export-session-note {
-      font-size: 11px;
+      font-size: 12.5px;
       color: var(--text-muted);
-      line-height: 1.45;
+      line-height: 1.5;
     }
     .export-status {
-      font-size: 11px;
+      font-size: 12px;
       min-height: 16px;
       color: var(--text-secondary);
     }
@@ -521,13 +517,13 @@ function ensureExportModalStyles(): void {
       flex: 1 1 260px;
     }
     .export-catalog-title {
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 600;
       color: var(--text-primary);
       letter-spacing: -0.01em;
     }
     .export-catalog-meta {
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--text-muted);
       overflow: hidden;
       text-overflow: ellipsis;
@@ -694,7 +690,7 @@ export class ExportModal {
             </div>
 
             <div class="export-meta-line mono" data-slot="figure-meta">
-              2800 × 1640 px · 300 DPI · Dark Observatory
+              2800 × 1640 px  |  300 DPI  |  Dark Observatory
             </div>
           </section>
 
@@ -716,7 +712,7 @@ export class ExportModal {
               <div class="export-catalog-info">
                 <div class="export-catalog-title">Full Halo Sightline Catalog (RFC-4180 CSV)</div>
                 <div class="export-catalog-meta mono" data-catalog-export-meta>
-                  ray_id · b_kpc · b_over_r200c · angle_deg · ion logN columns
+                  ray_id, b_kpc, b_over_r200c, angle_deg, ion logN columns
                 </div>
               </div>
             </div>
@@ -1039,7 +1035,7 @@ export class ExportModal {
 
   private updateHeaderSubtitle(ctx: ExportContext): void {
     const bStr = formatKpc(ctx.bKpc);
-    this.subtitleEl.textContent = `${ctx.scale} · ${ctx.galaxyLabel} · b = ${bStr} kpc`;
+    this.subtitleEl.textContent = `${ctx.scale} › ${ctx.galaxyLabel}  |  b = ${bStr} kpc`;
   }
 
   private updateFigureMetaLine(): void {
@@ -1047,7 +1043,7 @@ export class ExportModal {
     const outH = FIGURE_BASE_H * this.resolution;
     const dpi = this.resolution === 3 ? 450 : 300;
     const themeLabel = this.figureTheme === 'light' ? 'Light Journal Paper' : 'Dark Observatory';
-    this.figureMetaEl.textContent = `${outW} × ${outH} px · ${dpi} DPI · ${themeLabel}`;
+    this.figureMetaEl.textContent = `${outW} × ${outH} px  |  ${dpi} DPI  |  ${themeLabel}`;
   }
 
   private setFigureStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
@@ -1092,9 +1088,9 @@ export class ExportModal {
         logNCols.length > 0
           ? `${keySet.size} columns (${logNCols.length} ion logN columns)`
           : `${keySet.size} columns (${Array.from(keySet).slice(0, 6).join(', ')})`;
-      this.catalogMetaEl.textContent = `${rows.length} sightlines ready · ${colSummary}`;
+      this.catalogMetaEl.textContent = `${rows.length} sightlines ready — ${colSummary}`;
     } catch {
-      this.catalogMetaEl.textContent = 'ray_id · b_kpc · b_over_r200c · angle_deg · ion logN columns';
+      this.catalogMetaEl.textContent = 'ray_id, b_kpc, b_over_r200c, angle_deg, ion logN columns';
     }
   }
 
@@ -1295,22 +1291,25 @@ export class ExportModal {
         : '—';
     const zStr = formatRedshift(ctx.redshift);
 
+    const SANS_FONT = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif';
+    const MONO_FONT = 'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
+
     // ===== Header Banner =====
     g.fillStyle = pal.ink;
-    g.font = '600 18px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = `600 18px ${SANS_FONT}`;
     g.textBaseline = 'alphabetic';
     g.textAlign = 'left';
-    const headline = `Cosmic Gas Studio · ${ctx.scale} · ${ctx.galaxyLabel}`;
+    const headline = `Cosmic Gas Studio  |  ${ctx.scale}  |  ${ctx.galaxyLabel}`;
     g.fillText(headline, padX, 29);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 11.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    const subline = `${ctx.suite}  ·  z = ${zStr}  ·  b = ${bStr} kpc (${bFrac} R200c)  ·  R200c = ${rVirStr} kpc`;
+    g.font = `500 11.5px ${MONO_FONT}`;
+    const subline = `${ctx.suite}   |   z = ${zStr}   |   b = ${bStr} kpc (${bFrac} R200c)   |   R200c = ${rVirStr} kpc`;
     g.fillText(subline, padX, 50);
 
     // Header right publication tag
-    const rightTag = 'CLOUDY c17.03 · FG11 UVB';
-    g.font = '600 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    const rightTag = 'CLOUDY c17.03 / FG11 UVB';
+    g.font = `600 10.5px ${MONO_FONT}`;
     const tagW = g.measureText(rightTag).width + 18;
     const tagX = W - padX - tagW;
     const tagY = 14;
@@ -1326,7 +1325,7 @@ export class ExportModal {
     g.fillText(rightTag, tagX + tagW / 2, tagY + 11.5);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = `500 11px ${SANS_FONT}`;
     g.textAlign = 'right';
     g.textBaseline = 'alphabetic';
     g.fillText(formatActiveTabTitle(ctx.activeTab), W - padX, 50);
@@ -1355,7 +1354,7 @@ export class ExportModal {
       bodyTop,
       leftW,
       labelStripH,
-      `(a) 3D Volumetric Stage · ${ctx.scale}`,
+      `(a) 3D Volumetric Stage (${ctx.scale})`,
       `b = ${bStr} kpc`,
       pal,
     );
@@ -1373,7 +1372,7 @@ export class ExportModal {
       this.drawImageContain(g, img3d, stageX, stageY, stageW, stageH);
     } else {
       g.fillStyle = '#9aa1b0';
-      g.font = '500 12px "JetBrains Mono", ui-monospace, monospace';
+      g.font = `500 12px ${MONO_FONT}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText('3D WebGL2 render unavailable — click Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
@@ -1407,7 +1406,7 @@ export class ExportModal {
 
     if (validRight.length === 0) {
       g.fillStyle = pal.inkMuted;
-      g.font = '500 12px "JetBrains Mono", ui-monospace, monospace';
+      g.font = `500 12px ${MONO_FONT}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText('No active spectral or analysis canvas to composite', plotX + plotW / 2, plotY + plotH / 2);
@@ -1456,9 +1455,9 @@ export class ExportModal {
     g.lineTo(W - padX, footerTop);
     g.stroke();
 
-    const bannerText = `Cosmic Gas Studio · ${ctx.scale} · ${ctx.galaxyLabel} · b = ${bStr} kpc · CLOUDY c17.03`;
+    const bannerText = `Cosmic Gas Studio  |  ${ctx.scale}  |  ${ctx.galaxyLabel}  |  b = ${bStr} kpc  |  CLOUDY c17.03`;
     g.fillStyle = pal.ink;
-    g.font = '500 11.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    g.font = `500 11.5px ${MONO_FONT}`;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillText(bannerText, padX, footerTop + footerH / 2 + 1);
@@ -1466,9 +1465,9 @@ export class ExportModal {
     const outW = FIGURE_BASE_W * this.resolution;
     const outH = FIGURE_BASE_H * this.resolution;
     const today = new Date().toISOString().slice(0, 10);
-    const metaRight = `${this.resolution}× (${outW}×${outH}) · ${isLight ? 'Journal Light' : 'Observatory Dark'} · ${today}`;
+    const metaRight = `${this.resolution}× (${outW}×${outH})  |  ${isLight ? 'Journal Light' : 'Observatory Dark'}  |  ${today}`;
     g.fillStyle = pal.inkMuted;
-    g.font = '500 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    g.font = `500 10.5px ${MONO_FONT}`;
     g.textAlign = 'right';
     g.fillText(metaRight, W - padX, footerTop + footerH / 2 + 1);
 
@@ -1528,13 +1527,13 @@ export class ExportModal {
     g.stroke();
 
     g.fillStyle = pal.ink;
-    g.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = '600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", system-ui, sans-serif';
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillText(leftLabel, x + 10, y + h / 2 + 0.5);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    g.font = '500 10.5px ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
     g.textAlign = 'right';
     g.fillText(rightLabel, x + w - 10, y + h / 2 + 0.5);
   }
@@ -1614,7 +1613,7 @@ export class ExportModal {
       if (Number.isFinite(Number(ray.inclinationDeg))) {
         parts.push(`i ${Math.round(Number(ray.inclinationDeg))}°`);
       }
-      sightlineStr = parts.join(' · ');
+      sightlineStr = parts.join(', ');
     }
 
     const pinnedRaw =

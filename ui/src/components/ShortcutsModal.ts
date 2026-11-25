@@ -125,11 +125,11 @@ function ensureShortcutsModalStyles(): void {
     }
     .shortcuts-title {
       margin: 0;
-      font-size: 13.5px;
+      font-size: 15px;
       font-weight: 600;
       letter-spacing: -0.015em;
       color: var(--text-primary);
-      line-height: 1.2;
+      line-height: 1.25;
     }
     .shortcuts-body {
       padding: 14px 16px 16px;
@@ -163,10 +163,8 @@ function ensureShortcutsModalStyles(): void {
       margin: 0;
       padding-bottom: 6px;
       border-bottom: 1px solid var(--border-hairline);
-      font-size: 10px;
-      font-weight: 650;
-      letter-spacing: 0.07em;
-      text-transform: uppercase;
+      font-size: 12.5px;
+      font-weight: 600;
       color: var(--accent-text);
     }
     .shortcuts-list {
@@ -175,19 +173,19 @@ function ensureShortcutsModalStyles(): void {
       padding: 0;
       display: flex;
       flex-direction: column;
-      gap: 6px;
+      gap: 7px;
     }
     .shortcuts-row {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      min-height: 22px;
+      min-height: 24px;
     }
     .shortcuts-desc {
-      font-size: 11.5px;
+      font-size: 13px;
       color: var(--text-secondary);
-      line-height: 1.25;
+      line-height: 1.3;
       min-width: 0;
     }
     .shortcuts-keys {
@@ -202,12 +200,12 @@ function ensureShortcutsModalStyles(): void {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 20px;
-      height: 20px;
-      padding: 0 6px;
+      min-width: 22px;
+      height: 22px;
+      padding: 0 7px;
       border-radius: 5px;
-      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 10.5px;
+      font-family: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 11.5px;
       font-weight: 500;
       line-height: 1;
       letter-spacing: 0.01em;
@@ -226,7 +224,7 @@ function ensureShortcutsModalStyles(): void {
       box-shadow: 0 1px 0 rgba(17, 19, 24, 0.11), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
     .shortcuts-key-sep {
-      font-size: 10px;
+      font-size: 11px;
       color: var(--text-muted);
       padding: 0 2px;
       user-select: none;
@@ -236,10 +234,10 @@ function ensureShortcutsModalStyles(): void {
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 9px 16px;
+      padding: 10px 16px;
       border-top: 1px solid var(--border-hairline);
       background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
-      font-size: 11px;
+      font-size: 12px;
       color: var(--text-muted);
       flex-shrink: 0;
     }

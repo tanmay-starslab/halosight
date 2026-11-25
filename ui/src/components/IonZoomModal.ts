@@ -27,6 +27,8 @@ import type { IonSpectrum, SpectralBand, StudioState, VoigtComponent } from '../
 import { uisfx } from '../utils/uisfx';
 
 const C_KMS = 299792.458;
+const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+const UI_MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
 const FWHM_TO_SIGMA = 1 / 2.35482;
 const SIGMA0 = 0.02654008;
 const SQPI = Math.sqrt(Math.PI);
@@ -246,10 +248,11 @@ function ensureZoomStyles(): void {
     .ion-zoom-title {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
-      font-size: 14px;
+      gap: 8px;
+      font-family: ${UI_SANS};
+      font-size: 15px;
       font-weight: 650;
-      letter-spacing: -0.015em;
+      letter-spacing: -0.01em;
       color: var(--text-primary);
       white-space: nowrap;
     }
@@ -259,20 +262,28 @@ function ensureZoomStyles(): void {
       border-radius: 50%;
       flex-shrink: 0;
     }
-    .ion-zoom-band-pill {
-      font-size: 10px;
+    .ion-zoom-band-pill,
+    .ion-zoom-wave-pill {
+      font-family: ${UI_MONO};
+      font-size: 11.5px;
       font-weight: 600;
-      padding: 1.5px 6px;
-      border-radius: 999px;
+      padding: 2px 8px;
+      border-radius: 6px;
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .ion-zoom-wave-pill {
+      font-weight: 500;
+      color: var(--text-primary);
     }
     .ion-zoom-obs-pill {
-      font-size: 10px;
+      font-family: ${UI_MONO};
+      font-size: 11.5px;
       font-weight: 600;
-      padding: 1.5px 6px;
-      border-radius: 999px;
+      padding: 2px 8px;
+      border-radius: 6px;
       background: var(--accent-soft);
       border: 1px solid var(--accent-border);
       color: var(--accent-text);
@@ -283,11 +294,12 @@ function ensureZoomStyles(): void {
       display: none;
     }
     .ion-zoom-obs-status {
-      font-size: 9.5px;
+      font-family: ${UI_MONO};
+      font-size: 11px;
       font-weight: 650;
       letter-spacing: 0.02em;
-      padding: 1.5px 6px;
-      border-radius: 999px;
+      padding: 2px 8px;
+      border-radius: 6px;
       white-space: nowrap;
       border: 1px solid var(--border-hairline);
       background: var(--bg-surface-2);
@@ -307,7 +319,11 @@ function ensureZoomStyles(): void {
       opacity: 0.78;
     }
     .ion-zoom-sub {
-      font-size: 11px;
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: ${UI_MONO};
+      font-size: 12px;
       color: var(--text-secondary);
       white-space: nowrap;
       overflow: hidden;
@@ -316,26 +332,26 @@ function ensureZoomStyles(): void {
     .ion-zoom-actions {
       display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
       flex-shrink: 0;
     }
     .ion-zoom-subbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px 12px;
+      gap: 8px 14px;
       flex-wrap: wrap;
-      padding: 6px 15px;
+      padding: 8px 16px;
       border-bottom: 1px solid var(--border-hairline);
       background: var(--bg-canvas);
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--text-secondary);
       flex-shrink: 0;
     }
     .ion-zoom-metrics {
       display: flex;
       align-items: center;
-      gap: 6px 12px;
+      gap: 6px 14px;
       flex-wrap: wrap;
     }
     .ion-zoom-metrics strong {
@@ -345,28 +361,33 @@ function ensureZoomStyles(): void {
     .ion-zoom-toggles {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 6px;
       flex-wrap: wrap;
     }
     .ion-zoom-toggles .segmented {
-      height: 22px;
-      padding: 1px;
+      height: 26px;
+      padding: 2px;
     }
     .ion-zoom-toggles .segmented-btn {
-      height: 18px;
-      padding: 0 7px;
-      font-size: 10px;
+      height: 20px;
+      padding: 0 9px;
+      font-size: 11.5px;
       line-height: 1;
+    }
+    .ion-zoom-toggles .toggle-chip {
+      height: 25px;
+      padding: 0 9px;
+      font-size: 11.5px;
     }
     .ion-zoom-kinematics-strip {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px 14px;
-      padding: 5px 15px;
+      gap: 8px 16px;
+      padding: 7px 16px;
       border-bottom: 1px solid var(--border-hairline);
       background: var(--bg-glass);
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--text-secondary);
       flex-shrink: 0;
       overflow-x: auto;
@@ -374,32 +395,38 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-kin-items {
       display: inline-flex;
-      align-items: center;
-      gap: 10px;
+      align-items: stretch;
+      gap: 0;
       white-space: nowrap;
+      border: 1px solid var(--border-hairline);
+      border-radius: 7px;
+      background: var(--bg-surface-2);
+      overflow: hidden;
+    }
+    .ion-zoom-kin-cell {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 11px;
+      border-right: 1px solid var(--border-hairline);
+    }
+    .ion-zoom-kin-cell:last-child {
+      border-right: none;
     }
     .ion-zoom-kin-items strong {
       color: var(--text-primary);
       font-weight: 600;
     }
-    .ion-zoom-kin-sep {
-      display: inline-block;
-      width: 1px;
-      height: 11px;
-      background: var(--border-strong);
-      opacity: 0.65;
-      flex-shrink: 0;
-    }
     .ion-zoom-kin-range {
-      font-size: 10px;
-      color: var(--text-muted);
+      font-size: 11.5px;
+      color: var(--text-secondary);
       white-space: nowrap;
       flex-shrink: 0;
     }
     .ion-zoom-status-pill {
-      padding: 1.5px 7px;
-      border-radius: 999px;
-      font-size: 10px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
       font-weight: 600;
       background: var(--accent-soft);
       border: 1px solid var(--accent-border);
@@ -423,9 +450,9 @@ function ensureZoomStyles(): void {
       position: absolute;
       top: 8px;
       right: 12px;
-      padding: 4px 10px;
+      padding: 5px 11px;
       border-radius: 8px;
-      font-size: 10.5px;
+      font-size: 12px;
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
@@ -443,11 +470,11 @@ function ensureZoomStyles(): void {
     .ion-zoom-reset-btn {
       position: absolute;
       top: 8px;
-      left: 64px;
-      height: 22px;
-      padding: 0 8px;
+      left: 72px;
+      height: 26px;
+      padding: 0 10px;
       border-radius: 6px;
-      font-size: 10px;
+      font-size: 11.5px;
       font-weight: 600;
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);
@@ -461,7 +488,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-table-section {
       flex: 0 0 auto;
-      max-height: 186px;
+      max-height: 196px;
       display: flex;
       flex-direction: column;
       border-top: 1px solid var(--border-hairline);
@@ -471,21 +498,20 @@ function ensureZoomStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 6px 15px 4px;
-      font-size: 10px;
+      padding: 7px 16px 5px;
+      font-size: 11.5px;
       font-weight: 600;
-      text-transform: uppercase;
-      letter-spacing: 0.07em;
-      color: var(--text-muted);
+      letter-spacing: 0.03em;
+      color: var(--text-secondary);
     }
     .ion-zoom-table-scroll {
       overflow-y: auto;
-      padding: 0 15px 10px;
+      padding: 0 16px 12px;
     }
     .ion-zoom-table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 11px;
+      font-size: 12px;
     }
     .ion-zoom-table th {
       position: sticky;
@@ -493,11 +519,11 @@ function ensureZoomStyles(): void {
       z-index: 2;
       background: var(--bg-surface-solid);
       text-align: right;
-      padding: 5px 8px;
-      font-size: 9.5px;
+      padding: 6px 9px;
+      font-size: 11.5px;
       font-weight: 600;
-      letter-spacing: 0.04em;
-      color: var(--text-muted);
+      letter-spacing: 0.02em;
+      color: var(--text-secondary);
       border-bottom: 1px solid var(--border-strong);
       white-space: nowrap;
     }
@@ -1075,6 +1101,7 @@ export class IonZoomModal {
   private titleDotEl!: HTMLElement;
   private titleLabelEl!: HTMLElement;
   private bandPillEl!: HTMLElement;
+  private wavePillEl!: HTMLElement;
   private obsWavePillEl!: HTMLElement;
   private obsStatusPillEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
@@ -1169,6 +1196,7 @@ export class IonZoomModal {
               <span class="ion-zoom-dot" data-slot="dot"></span>
               <span data-slot="title-label">Ion Profile</span>
               <span class="mono ion-zoom-band-pill" data-slot="band-pill">UV</span>
+              <span class="mono ion-zoom-wave-pill" data-slot="wave-pill">λ 1215.67 Å</span>
               <span class="mono ion-zoom-obs-pill" data-zoom-obs-wavelength hidden></span>
               <span class="mono ion-zoom-obs-status" data-zoom-obs-status></span>
             </span>
@@ -1180,7 +1208,7 @@ export class IonZoomModal {
               class="primary-btn"
               data-action="refit-voigt"
               title="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
-              style="height:26px;padding:0 10px;font-size:11px;"
+              style="height:30px;padding:0 12px;font-size:12.5px;"
             >
               <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/>
@@ -1193,21 +1221,21 @@ export class IonZoomModal {
               class="mini-pill-btn"
               data-zoom-copy-latex
               title="Copy publication-ready LaTeX kinematics table row for this ion"
-              style="height:26px;padding:0 9px;font-size:11px;"
+              style="height:30px;padding:0 11px;font-size:12.5px;"
             >Copy LaTeX</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-png"
               title="Export 2x Retina publication-grade PNG"
-              style="height:26px;padding:0 9px;font-size:11px;"
+              style="height:30px;padding:0 11px;font-size:12.5px;"
             >Export PNG</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-csv"
               title="Export velocity, flux, Voigt model & O−C residual CSV"
-              style="height:26px;padding:0 9px;font-size:11px;"
+              style="height:30px;padding:0 11px;font-size:12.5px;"
             >Export CSV</button>
             <button
               type="button"
@@ -1245,7 +1273,7 @@ export class IonZoomModal {
         <div class="ion-zoom-table-section">
           <div class="ion-zoom-table-head">
             <span>Voigt Component Decomposition</span>
-            <span class="mono" data-slot="table-meta">Drag horizontally to zoom · Scroll wheel to zoom · Double-click plot to reset</span>
+            <span class="mono" data-slot="table-meta">Drag horizontally to zoom — scroll to zoom — double-click to reset</span>
           </div>
           <div class="ion-zoom-table-scroll">
             <table class="ion-zoom-table mono">
@@ -1271,6 +1299,7 @@ export class IonZoomModal {
     this.titleDotEl = this.el.querySelector('[data-slot="dot"]')!;
     this.titleLabelEl = this.el.querySelector('[data-slot="title-label"]')!;
     this.bandPillEl = this.el.querySelector('[data-slot="band-pill"]')!;
+    this.wavePillEl = this.el.querySelector('[data-slot="wave-pill"]')!;
     this.obsWavePillEl = this.el.querySelector('[data-zoom-obs-wavelength]')!;
     this.obsStatusPillEl = this.el.querySelector('[data-zoom-obs-status]')!;
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
@@ -1794,7 +1823,7 @@ export class IonZoomModal {
           }
         }
         this.activeEwMilliA = Math.max(0, (ewKmS / C_KMS) * atom.lam0A * 1000);
-        this.fitSourceBadge = `Live Refit · ${fit.components.length}c · ${elapsedMs.toFixed(1)} ms`;
+        this.fitSourceBadge = `Live Refit (${fit.components.length}c, ${elapsedMs.toFixed(1)} ms)`;
 
         this.context.onVoigtRefit?.(spec.ionId, {
           voigtFit: new Float32Array(this.activeModelFlux),
@@ -1835,7 +1864,7 @@ export class IonZoomModal {
     if (hostedMeta) {
       const toKpc = unitToKpcFactor(bounds.unit);
       const bInUnit = toKpc > 0 ? hostedMeta.bKpc / toKpc : hostedMeta.bKpc;
-      return `${hostedMeta.sid} · b = ${formatPhysicalLength(bInUnit, bounds.unit, false)}`;
+      return `${hostedMeta.sid}   b = ${formatPhysicalLength(bInUnit, bounds.unit, false)}`;
     }
     const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
     return `b = ${formatPhysicalLength(physB, bounds.unit, false)}`;
@@ -1848,10 +1877,12 @@ export class IonZoomModal {
     const bandCol = pal.bandColor[spec.band];
     const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
     const ewStr = this.activeEwMilliA >= 10 ? this.activeEwMilliA.toFixed(1) : this.activeEwMilliA.toFixed(2);
+    const cleanSource = (sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
 
     this.titleDotEl.style.background = bandCol;
     this.titleLabelEl.textContent = spec.label;
-    this.bandPillEl.textContent = `${spec.band} · λ ${waveStr} Å`;
+    this.bandPillEl.textContent = spec.band;
+    this.wavePillEl.textContent = `λ ${waveStr} Å`;
 
     const obsState = getObservatoryState();
     const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
@@ -1864,13 +1895,13 @@ export class IonZoomModal {
       this.obsWavePillEl.textContent = '';
     }
     this.obsStatusPillEl.hidden = false;
-    this.obsStatusPillEl.textContent = `${obsState.preset.shortName} · ${inBand ? 'IN BAND' : 'OUT OF BAND'}`;
+    this.obsStatusPillEl.textContent = `${obsState.preset.shortName} — ${inBand ? 'IN BAND' : 'OUT OF BAND'}`;
     this.obsStatusPillEl.setAttribute('data-obs-in-band', String(inBand));
     this.obsStatusPillEl.classList.toggle('is-in', inBand);
     this.obsStatusPillEl.classList.toggle('is-out', !inBand);
     this.obsStatusPillEl.title = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
 
-    this.subtitleEl.textContent = `${state.activeObject.name} · ${this.formatImpactForContext()} · ${sourceLabel}`;
+    this.subtitleEl.innerHTML = `<span>${state.activeObject.name}</span> <span>${this.formatImpactForContext()}</span> <span>${cleanSource}</span>`;
     this.statusPillEl.textContent = this.fitSourceBadge;
 
     const chiCol =
@@ -1900,13 +1931,10 @@ export class IonZoomModal {
 
       this.kinematicsEl.innerHTML = `
         <span class="ion-zoom-kin-items">
-          <span>W<sub>r</sub> = <strong>${ewFmt}</strong> mÅ</span>
-          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
-          <span>Δv<sub>90</sub> = <strong style="color:${pal.dv90Text};">${dv90Fmt}</strong> km/s</span>
-          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
-          <span>v̄ = <strong>${vcFmt}</strong> km/s</span>
-          <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
-          <span>log N<sub>AOD</sub> ${aodOp}<strong>${aodVal}</strong>${satTag}</span>
+          <span class="ion-zoom-kin-cell">W<sub>r</sub> = <strong>${ewFmt}</strong> mÅ</span>
+          <span class="ion-zoom-kin-cell">Δv<sub>90</sub> = <strong style="color:${pal.dv90Text};">${dv90Fmt}</strong> km/s</span>
+          <span class="ion-zoom-kin-cell">v̄ = <strong>${vcFmt}</strong> km/s</span>
+          <span class="ion-zoom-kin-cell">log N<sub>AOD</sub> ${aodOp}<strong>${aodVal}</strong>${satTag}</span>
         </span>
         <span class="ion-zoom-kin-range">${rangeTxt}</span>
       `;
@@ -1916,8 +1944,8 @@ export class IonZoomModal {
 
     this.tableMetaEl.textContent =
       this.decomposed.length > 0
-        ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} · hover row to highlight · drag or scroll plot to zoom`
-        : 'Drag or scroll plot to zoom · double-click plot to reset';
+        ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row to highlight, drag or scroll plot to zoom`
+        : 'Drag or scroll plot to zoom — double-click plot to reset';
 
     if (this.decomposed.length === 0) {
       this.tableBodyEl.innerHTML = `
@@ -2029,9 +2057,9 @@ export class IonZoomModal {
       const atom = getAtomicParams(spec);
       const lam = velocityToRestWavelength(vKms, atom.lam0A);
       const lamDec = atom.lam0A >= 100 ? 3 : 4;
-      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)  ·  F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})  ·  τ = ${tau.toFixed(3)}  ·  O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     } else {
-      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s  ·  F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})  ·  τ = ${tau.toFixed(3)}  ·  O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     }
     this.hudEl.classList.add('visible');
   }
@@ -2090,10 +2118,10 @@ export class IonZoomModal {
     const isWaveAxis = this.xAxisMode === 'wave';
     const atom = getAtomicParams(spec);
     const lam0A = atom.lam0A;
-    const topHeaderH = opts.forExport ? 38 : 0;
-    const footerH = opts.forExport ? 22 : 0;
-    const pad = { top: 14 + topHeaderH, right: 20, bottom: 38 + footerH, left: 56 };
-    const panelGap = isWaveAxis ? 20 : 10;
+    const topHeaderH = opts.forExport ? 42 : 0;
+    const footerH = opts.forExport ? 26 : 0;
+    const pad = { top: 14 + topHeaderH, right: 20, bottom: 46 + footerH, left: 64 };
+    const panelGap = isWaveAxis ? 24 : 12;
     const usableH = Math.max(120, h - pad.top - pad.bottom - panelGap);
     const topH = Math.round(usableH * 0.7);
     const botH = usableH - topH;
@@ -2129,39 +2157,40 @@ export class IonZoomModal {
     // Optional publication header/footer when exporting 2x Retina PNG
     if (opts.forExport) {
       const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
+      const cleanSource = (context.sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
       ctx.fillStyle = pal.bandColor[spec.band];
       ctx.beginPath();
       ctx.arc(plotX + 5, 22, 4, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.font = '600 14px Inter, sans-serif';
+      ctx.font = `600 14px ${UI_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${spec.label}  (λ ${waveStr} Å · ${spec.band})`, plotX + 15, 22);
+      ctx.fillText(`${spec.label}  (λ ${waveStr} Å, ${spec.band})`, plotX + 15, 22);
 
-      ctx.font = '500 10.5px "JetBrains Mono", monospace';
+      ctx.font = `500 12px ${UI_MONO}`;
       ctx.fillStyle = pal.textSecondary;
       ctx.textAlign = 'right';
       ctx.fillText(
-        `${state.activeObject.name} · ${this.formatImpactForContext()} · R=${this.activeR.toLocaleString()} · S/N=${state.spectraControls.snr}`,
+        `${state.activeObject.name}   ${this.formatImpactForContext()}   R=${this.activeR.toLocaleString()}   S/N=${state.spectraControls.snr}`,
         plotX + plotW,
         22,
       );
 
-      ctx.font = '500 9.5px "JetBrains Mono", monospace';
+      ctx.font = `500 11.5px ${UI_MONO}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
       const kinSummary = this.activeKinematics
-        ? `  ·  dv90 = ${this.activeKinematics.dv90Kms.toFixed(1)} km/s  ·  log N_AOD ${this.activeKinematics.saturated ? '>' : '='} ${this.activeKinematics.logNAod.toFixed(2)}`
+        ? `   dv90 = ${this.activeKinematics.dv90Kms.toFixed(1)} km/s   log N_AOD ${this.activeKinematics.saturated ? '>' : '='} ${this.activeKinematics.logNAod.toFixed(2)}`
         : '';
       ctx.fillText(
-        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2  ·  EW = ${this.activeEwMilliA.toFixed(1)} mA${kinSummary}  ·  chi2_red = ${this.globalChi2Red.toFixed(2)}`,
+        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2   EW = ${this.activeEwMilliA.toFixed(1)} mA${kinSummary}   chi2_red = ${this.globalChi2Red.toFixed(2)}`,
         plotX,
-        h - 10,
+        h - 11,
       );
       ctx.textAlign = 'right';
-      ctx.fillText(`Cosmic Gas Studio · ${context.sourceLabel}`, plotX + plotW, h - 10);
+      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
     }
 
     // X-axis tick positions (shared by both flux and residual panels)
@@ -2379,7 +2408,7 @@ export class IonZoomModal {
       // De-overlap adjacent component tick labels horizontally so close doublets stay legible
       if (tickLabels.length > 0) {
         tickLabels.sort((a, b) => a.x - b.x);
-        const minGap = 11;
+        const minGap = 13;
         for (let i = 1; i < tickLabels.length; i++) {
           if (tickLabels[i].x - tickLabels[i - 1].x < minGap) {
             const mid = (tickLabels[i].x + tickLabels[i - 1].x) * 0.5;
@@ -2392,7 +2421,7 @@ export class IonZoomModal {
         ctx.textBaseline = 'bottom';
         for (const lbl of tickLabels) {
           const lx = Math.max(plotX + 8, Math.min(plotX + plotW - 8, lbl.x));
-          ctx.font = `${lbl.bold ? '700' : '600'} 9px "JetBrains Mono", monospace`;
+          ctx.font = `${lbl.bold ? '700' : '600'} 11.5px ${UI_MONO}`;
           ctx.fillStyle = lbl.color;
           ctx.fillText(lbl.text, lx, lbl.yBase);
         }
@@ -2477,10 +2506,10 @@ export class IonZoomModal {
     }
 
     if (legItems.length > 0) {
-      ctx.font = '500 9.5px Inter, sans-serif';
-      const padX = 8;
-      const itemGap = 11;
-      const swatchSpan = 17;
+      ctx.font = `500 11.5px ${UI_SANS}`;
+      const padX = 9;
+      const itemGap = 13;
+      const swatchSpan = 18;
       let totalW = padX * 2;
       for (let i = 0; i < legItems.length; i++) {
         totalW += swatchSpan + ctx.measureText(legItems[i].label).width;
@@ -2488,40 +2517,41 @@ export class IonZoomModal {
       }
       const boxW = Math.min(plotW - 16, Math.ceil(totalW));
       const lx = plotX + 8;
-      const ly = topY + topH - 22;
+      const ly = topY + topH - 27;
+      const boxH = 21;
       ctx.fillStyle = pal.isLight ? 'rgba(255,255,255,0.88)' : 'rgba(12,14,20,0.84)';
       ctx.strokeStyle = pal.borderHairline;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(lx, ly, boxW, 17, 5);
+      ctx.roundRect(lx, ly, boxW, boxH, 5);
       ctx.fill();
       ctx.stroke();
 
       // Companion Δv_90 badge on bottom-right, aligned with legend so it never collides with top component ticks
       if (this.activeKinematics && this.activeKinematics.dv90Kms > 0.5) {
         const dvTag = `Δv₉₀ = ${this.activeKinematics.dv90Kms.toFixed(0)} km/s`;
-        ctx.font = '600 9.5px "JetBrains Mono", monospace';
-        const dvW = Math.ceil(ctx.measureText(dvTag).width) + 14;
+        ctx.font = `600 11.5px ${UI_MONO}`;
+        const dvW = Math.ceil(ctx.measureText(dvTag).width) + 16;
         const dvX = plotX + plotW - dvW - 8;
         if (dvX > lx + boxW + 8) {
           ctx.fillStyle = pal.isLight ? 'rgba(255,255,255,0.92)' : 'rgba(12,14,20,0.88)';
           ctx.strokeStyle = pal.dv90Stroke;
           ctx.lineWidth = 1;
           ctx.beginPath();
-          ctx.roundRect(dvX, ly, dvW, 17, 5);
+          ctx.roundRect(dvX, ly, dvW, boxH, 5);
           ctx.fill();
           ctx.stroke();
 
           ctx.fillStyle = pal.dv90Text;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(dvTag, dvX + dvW * 0.5, ly + 8.5);
+          ctx.fillText(dvTag, dvX + dvW * 0.5, ly + boxH * 0.5);
         }
-        ctx.font = '500 9.5px Inter, sans-serif';
+        ctx.font = `500 11.5px ${UI_SANS}`;
       }
 
       let cx = lx + padX;
-      const cy = ly + 8.5;
+      const cy = ly + boxH * 0.5;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       for (const item of legItems) {
@@ -2639,15 +2669,15 @@ export class IonZoomModal {
     }
 
     // Inline right-edge ±1σ / ±3σ tags
-    ctx.font = '600 8.5px "JetBrains Mono", monospace';
+    ctx.font = `600 11.5px ${UI_MONO}`;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = pal.band3Stroke;
-    ctx.fillText('+3σ', plotX + plotW - 6, yP3 + 7);
-    ctx.fillText('−3σ', plotX + plotW - 6, yM3 - 7);
+    ctx.fillText('+3σ', plotX + plotW - 6, yP3 + 9);
+    ctx.fillText('−3σ', plotX + plotW - 6, yM3 - 9);
     ctx.fillStyle = pal.band1Stroke;
-    ctx.fillText('+1σ', plotX + plotW - 6, yP1 + 6);
-    ctx.fillText('−1σ', plotX + plotW - 6, yM1 - 6);
+    ctx.fillText('+1σ', plotX + plotW - 6, yP1 + 7);
+    ctx.fillText('−1σ', plotX + plotW - 6, yM1 - 7);
 
     // Drag-zoom selection overlay on bottom panel
     if (!opts.forExport && this.dragStartX !== null && this.dragCurX !== null) {
@@ -2689,19 +2719,19 @@ export class IonZoomModal {
     ctx.restore(); // end bottom panel clip
 
     // ==================== AXES, TICKS & LABELS ====================
-    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.font = `500 11.5px ${UI_MONO}`;
     ctx.fillStyle = pal.textMuted;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const ft of fTicks) {
-      ctx.fillText(ft.toFixed(2), plotX - 7, mapF(ft));
+      ctx.fillText(ft.toFixed(2), plotX - 8, mapF(ft));
     }
 
     // Top Y-axis label
     ctx.save();
-    ctx.translate(15, topY + topH / 2);
+    ctx.translate(16, topY + topH / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 10.5px Inter, sans-serif';
+    ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -2709,18 +2739,18 @@ export class IonZoomModal {
     ctx.restore();
 
     // Bottom Y-axis ticks & label
-    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.font = `500 11.5px ${UI_MONO}`;
     ctx.fillStyle = pal.textMuted;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText('+3', plotX - 7, yP3);
-    ctx.fillText('0', plotX - 7, yZeroR);
-    ctx.fillText('−3', plotX - 7, yM3);
+    ctx.fillText('+3', plotX - 8, yP3);
+    ctx.fillText('0', plotX - 8, yZeroR);
+    ctx.fillText('−3', plotX - 8, yM3);
 
     ctx.save();
-    ctx.translate(15, botY + botH / 2);
+    ctx.translate(16, botY + botH / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 10px Inter, sans-serif';
+    ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -2728,28 +2758,28 @@ export class IonZoomModal {
     ctx.restore();
 
     // X-axis ticks & title (velocity or rest-frame wavelength on both flux and residual panels)
-    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.font = `500 11.5px ${UI_MONO}`;
     ctx.fillStyle = pal.textMuted;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
-    const edgeMargin = isWaveAxis ? 28 : 8;
+    const edgeMargin = isWaveAxis ? 34 : 10;
     for (const tk of xTicks) {
       const tx = mapX(tk.vel);
       if (tx < plotX + edgeMargin || tx > plotX + plotW - edgeMargin) continue;
       if (isWaveAxis) {
-        ctx.fillText(tk.label, tx, topY + topH + 4);
+        ctx.fillText(tk.label, tx, topY + topH + 5);
       }
-      ctx.fillText(tk.label, tx, botY + botH + 6);
+      ctx.fillText(tk.label, tx, botY + botH + 7);
     }
 
-    ctx.font = '600 10.5px Inter, sans-serif';
+    ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'top';
     ctx.fillText(
       isWaveAxis ? 'Rest Wavelength λ_rest [Å]' : 'Velocity [km/s]',
       plotX + plotW / 2,
-      botY + botH + 20,
+      botY + botH + 24,
     );
 
     ctx.restore();

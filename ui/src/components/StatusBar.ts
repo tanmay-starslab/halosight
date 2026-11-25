@@ -28,31 +28,30 @@ export class StatusBar {
           <span class="status-dot" data-slot="engine-dot"></span>
           <span class="status-val status-snapshot-val" data-slot="snapshot"></span>
         </span>
-        <span class="status-sep"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <span class="status-item mono">
-          <span>Cells:</span>
           <span class="status-val" data-slot="cells"></span>
         </span>
-        <span class="status-sep"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <span class="status-item mono">
-          <span>Ray:</span>
+          <span>Ray</span>
           <span class="status-val" data-slot="ray-lat"></span>
         </span>
-        <span class="status-sep"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <span class="status-item mono">
-          <span>Vox:</span>
+          <span>Vox</span>
           <span class="status-val" data-slot="vox-lat"></span>
         </span>
-        <span class="status-sep"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <span class="status-item mono">
-          <span>Mem:</span>
+          <span>Mem</span>
           <span class="status-val" data-slot="mem"></span>
         </span>
       </div>
 
       <div class="status-group">
-        <span class="status-item mono" data-slot="engine-label" style="font-size:10.5px;"></span>
-        <span class="status-sep"></span>
+        <span class="status-item mono" data-slot="engine-label"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <a
           class="status-link-btn"
           href="${GITHUB_REPO_URL}"
@@ -64,7 +63,7 @@ export class StatusBar {
         >
           GitHub ↗
         </a>
-        <span class="status-sep"></span>
+        <span class="status-sep" aria-hidden="true"></span>
         <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
           Data Credits
         </button>
@@ -97,28 +96,28 @@ export class StatusBar {
     this.dotEl.classList.toggle('connected', t.connected);
 
     if (!isLocal) {
-      const snapLabel = `[${obj.scale}] ${obj.name} · 256³ × 5 LOD · HF SSD Proxy`;
+      const snapLabel = `[${obj.scale}] ${obj.name}`;
       this.snapshotEl.textContent = snapLabel;
-      this.snapshotEl.title = snapLabel;
+      this.snapshotEl.title = `${snapLabel} (256³ × 5 LOD SSD Proxy)`;
       this.cellsEl.textContent = '256³ × 5 LOD';
       this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
       this.voxLatEl.textContent = '< 2 ms SSD';
       this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
-      this.engineEl.textContent = t.connected
-        ? `Local SSD HF Proxy · ${t.cores} cores`
-        : `Hosted Atlas · 901 objects`;
+      this.engineEl.innerHTML = t.connected
+        ? `<span>Local SSD Proxy</span><span class="status-sep" aria-hidden="true"></span><span>${t.cores} cores</span>`
+        : `<span>Hosted Atlas</span><span class="status-sep" aria-hidden="true"></span><span>901 objects</span>`;
       return;
     }
 
     const localLabel = `[Local HDF5] ${t.snapshotLabel}`;
     this.snapshotEl.textContent = localLabel;
     this.snapshotEl.title = localLabel;
-    this.cellsEl.textContent = t.activeCells.toLocaleString();
+    this.cellsEl.textContent = `${t.activeCells.toLocaleString()} cells`;
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
     this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
-    this.engineEl.textContent = t.connected
-      ? `Rust SALSA + CLOUDY c17.03 · ${t.cores} cores`
-      : `Local Preview · 901 objects`;
+    this.engineEl.innerHTML = t.connected
+      ? `<span>Rust SALSA + CLOUDY c17.03</span><span class="status-sep" aria-hidden="true"></span><span>${t.cores} cores</span>`
+      : `<span>Local Preview</span><span class="status-sep" aria-hidden="true"></span><span>901 objects</span>`;
   }
 }
