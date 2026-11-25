@@ -30,7 +30,7 @@ Cosmic Gas Studio unifies all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM*
 All hosted 901 catalog objects stream real 5-level $256^3$ volumetric cubes, sightline catalogs (`catalog.json`), TNGS v1/v2 sightline binaries (`s/<sid>.bin`), and Voigt component tables (`components.json`) from `https://huggingface.co/datasets/tanmay-starslab/...` transparently through the embedded Rust `cgs-server` local SSD cache proxy:
 
 - **Unified SSD Cache Proxy (`GET /api/hf-cache?url=...` & `GET /api/hf/{scale}/{path}`)**: Validates that upstream URLs match `https://huggingface.co/datasets/tanmay-starslab/`, blocks path traversal, fetches each cube or sightline spectrum once from Hugging Face, persists it atomically under `~/.cache/cosmic-gas-studio/hf/`, and serves all repeat requests directly from local SSD with header `X-CGS-Cache: HIT` in **`< 2 ms`** (continuously asserted `< 10 ms` by `scripts/qa_visual_suite.py`).
-- **Live SSD Cache Manager (`GET /api/stats` & `POST /api/cache/clear`)**: Reports real-time SSD cache file count (`cache_files`), total disk footprint in MB (`cache_mb`), per-top-level-directory breakdown (`scales`), engine `core_version`, and `process_rss_mb` (returning `0` files / `0.0` MB cleanly if the cache directory does not exist yet), surfaced in **Help → Data Credits** (`[data-cache-stats]`) alongside a safe in-directory purge button (`[data-cache-clear]` → `POST /api/cache/clear`, returning `{ cleared_files, freed_mb }` without ever traversing outside `cache_dir`).
+- **Live SSD Cache Manager & Fast Cached Telemetry (`GET /api/stats`, `GET /api/telemetry`, `POST /api/cache/clear`)**: `/api/stats` reports real-time SSD cache file count (`cache_files`), total disk footprint in MB (`cache_mb`), per-top-level-directory breakdown (`scales`), engine `core_version`, and `process_rss_mb` (surfaced in **Help → Data Credits** `[data-cache-stats]` alongside `[data-cache-clear]` → `POST /api/cache/clear`). For continuous `PerfHud` polling without stalling disk I/O, `GET /api/telemetry` wraps the cache directory walk and RSS sampling in a 10s TTL cache (`< 0.2 ms` p50 cached latency, invalidated automatically on `POST /api/cache/clear`) returning `{ rss_mb, cache_files, cache_mb, uptime_sec, core_version }` plus active snapshot and ray/voxel counters.
 - **Real Hosted Sightline Catalog & TNGS Binary Decoder (`GET /api/hosted/catalog` & `GET /api/hosted/spectrum`)**: Decodes raw or gzip-wrapped `s/<sid>.bin` TNGS v1/v2 sightline binaries byte-for-byte with `fit.js::decodeTNGS`, annotates Voigt component limit flags (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`), and caches every fetched object across all 901 catalog galaxies, clusters, ISM boxes, and IGM volumes on local SSD. Local HDF5 snapshots compute exact on-the-fly spectra directly from the in-memory Rust KD-tree via `POST /api/ray/cast`.
 
 ---
@@ -150,9 +150,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 46-Step Automated Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 48-Step Automated Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 46-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 48-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -164,7 +164,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 46-step suite verifies:**
+**What the 48-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -202,13 +202,16 @@ Optional flags:
 12. Exercises **Exact CLOUDY c17.03 CIE/PIE Ion-Ratio Bands & Accessibility / Keyboard Audit (Steps 45–46)**:
     - `ion_ion_cloudy_ratio_band`: Verifies `GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0` returns HTTP 200 JSON with ordered CIE & PIE ratio bands, opens `Analysis` → `Covering & Ratios`, confirms `[data-cloudy-ratio-toggle]` is visible and active, verifies Ion–Ion canvas renders CLOUDY CIE/PIE bands with `0` middle dots & `0` overlaps in Dark Obsidian (`ion_ion_cloudy_ratio_dark.png`), and verifies Light Alabaster WCAG contrast & `0` overlaps (`ion_ion_cloudy_ratio_light.png`).
     - `accessibility_keyboard_audit`: Audits all visible icon-only `<button>` elements across all workspace views for non-empty `aria-label` or `title`, verifies visible dialogs (`?` Shortcuts, `⌘K` Command Palette, Export modal) carry `role="dialog"` & `aria-modal="true"`, verifies `0` middle dots across all views + 3D iframe, and verifies clean keyboard `Tab` focus traversal (`a11y_keyboard_audit.png`).
-13. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **46 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+13. Exercises **Spectra Velocity Stack + Caliper & 3D Iframe Shortcut Pass-Through (Steps 47–48)**:
+    - `spectra_velocity_stack_caliper`: In CGM Spectra, clicks `[data-spectra-view='stack']`, verifies stacked panels render non-blank with `0` overlaps & `0` middle dots, drags across the Stack canvas to open a velocity caliper `[v_min, v_max]`, verifies `[data-caliper-readout]` becomes visible with non-empty km/s bounds in Dark Obsidian (`spectra_velocity_stack_dark.png`) and Light Alabaster (`spectra_velocity_stack_light.png`), clears the caliper, switches back to `[data-spectra-view='grid']`, and restores Dark Obsidian cleanly.
+    - `iframe_3d_shortcut_passthrough`: Verifies `GET /api/telemetry` returns HTTP 200 JSON with `rss_mb` and `uptime_sec`, focuses the 3D iframe canvas and dispatches `?` keydown inside the iframe, verifies parent `[data-shortcuts-modal]` opens via `cgs:keydown` pass-through (`iframe_shortcut_passthrough.png`), and closes cleanly with `Escape`.
+14. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **48 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
 ## 9. Keyboard Shortcuts & Navigation History
 
-Press **`?`** anywhere (outside text inputs) to toggle the frosted-glass **Keyboard Shortcuts** overlay (`[data-shortcuts-modal]`), and use **`Alt+←`** / **`Alt+→`** to step backward and forward through your visited object history.
+Press **`?`** anywhere (outside text inputs — including while focused inside the 3D WebGL2 stage canvas via `cgs:keydown` pass-through) to toggle the frosted-glass **Keyboard Shortcuts** overlay (`[data-shortcuts-modal]`), and use **`Alt+←`** / **`Alt+→`** to step backward and forward through your visited object history. Host shortcuts (`1`/`2`/`3`/`0`, `[`/`]`, `T`, `F`, `P`, `E`, `?`, `Esc`, `⌘K`/`Ctrl+K`, `Alt+←`/`Alt+→`) are forwarded cleanly from `/portals/unified3d/index.html` to the Studio shell while ignoring `<input>`, `<textarea>`, and `<select>` controls inside the 3D drawer.
 
 | Shortcut | Action |
 | --- | --- |

@@ -2800,19 +2800,65 @@ pillHandsFreeBtn?.addEventListener("click", () => {
 });
 
 window.addEventListener("keydown", (e) => {
-  const tag = e.target?.tagName;
-  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
-  if (e.key === "Escape" && drawerOpen) {
-    setDrawerOpen(false);
+  if (e.isComposing) return;
+  const target = e.target;
+  const tag = target?.tagName;
+  const typing =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    Boolean(target?.isContentEditable) ||
+    Boolean(target?.closest?.("input, textarea, select"));
+  if (typing) return;
+
+  if (e.key === "Escape") {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    if (drawerOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setDrawerOpen(false);
+      return;
+    }
+  }
+
+  const key = typeof e.key === "string" ? e.key : "";
+  const lower = key.toLowerCase();
+  const code = typeof e.code === "string" ? e.code : "";
+  const noCmdMods = !e.ctrlKey && !e.metaKey && !e.altKey;
+
+  const isHostShortcut =
+    (noCmdMods && !e.shiftKey && (
+      key === "1" || key === "2" || key === "3" || key === "0" ||
+      key === "[" || key === "]" ||
+      lower === "t" || lower === "f" || lower === "p" || lower === "e" ||
+      key === "Escape"
+    )) ||
+    (noCmdMods && (key === "?" || (e.shiftKey && code === "Slash"))) ||
+    ((e.metaKey || e.ctrlKey) && !e.altKey && lower === "k") ||
+    (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (key === "ArrowLeft" || key === "ArrowRight"));
+
+  if (isHostShortcut) {
+    e.preventDefault();
+    e.stopPropagation();
+    postToParent({
+      type: "cgs:keydown",
+      key,
+      code,
+      shiftKey: Boolean(e.shiftKey),
+      altKey: Boolean(e.altKey),
+      ctrlKey: Boolean(e.ctrlKey),
+      metaKey: Boolean(e.metaKey),
+    });
     return;
   }
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "h" || e.key === "H") {
+
+  if (!noCmdMods) return;
+  if (lower === "h") {
     e.preventDefault();
     sfx("press");
     void triggerHandsFree();
   }
-});
+}, true);
 
 let headObserver = null;
 let orbitObserver = null;
