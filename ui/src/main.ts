@@ -1,5 +1,10 @@
 import './styles/studio.css';
-import { checkBackendHealth, openNativeSnapshot } from './api/client';
+import {
+  checkBackendHealth,
+  formatPhysicalLength,
+  getPhysicalRayBounds,
+  openNativeSnapshot,
+} from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
@@ -10,7 +15,7 @@ import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
-import { Viewport3D } from './components/Viewport3D';
+import { Viewport3D, type CameraPreset, type RayPickResult } from './components/Viewport3D';
 import { CATALOG_OBJECTS } from './data/catalog';
 import {
   clearPinnedRef,
@@ -1038,6 +1043,117 @@ function bootstrap(): void {
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
   };
 
+  const applyCameraPreset = (preset: CameraPreset) => {
+    uisfx.play('click');
+    viewport.setCameraPreset(preset);
+  };
+
+  const copy12IonLatexTable = () => {
+    void spectra.copyLatexTable().then(() => {
+      showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
+    });
+  };
+
+  const handleViewportRayPick = (pick: RayPickResult) => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const isLocal =
+      st.engineMode === 'rust-local' ||
+      Boolean(obj.hdf5Path) ||
+      obj.id.startsWith('native-');
+    const bounds = getPhysicalRayBounds(obj);
+    const clampedRFrac = Math.max(0, Math.min(0.95, Number.isFinite(pick.rFrac) ? pick.rFrac : 0));
+    const paDeg = (((Number.isFinite(pick.paDeg) ? pick.paDeg : 0) % 360) + 360) % 360;
+    const r200Phys = obj.r200c && obj.r200c > 0 ? obj.r200c : bounds.halfBox;
+    const targetPhysB = Math.max(0, Math.min(bounds.maxImpact, clampedRFrac * r200Phys));
+    const targetBKpc = targetPhysB * bounds.toKpc;
+    const targetImpactB = Math.max(
+      0,
+      Math.min(0.95, targetPhysB / Math.max(1e-6, bounds.halfBox)),
+    );
+
+    uisfx.play('click');
+
+    if (isLocal) {
+      const prevRay = st.ray;
+      store.updateRay({
+        impactB: targetImpactB,
+        azimuthDeg: paDeg,
+        custom: true,
+      });
+      if (
+        Math.abs(prevRay.impactB - targetImpactB) < 1e-4 &&
+        Math.abs(prevRay.azimuthDeg - paDeg) < 0.5
+      ) {
+        void spectra.castRay();
+      }
+      showToast(
+        'Cast live SALSA sightline ray',
+        `b = ${formatPhysicalLength(targetPhysB, bounds.unit, false)} · φ = ${Math.round(paDeg)}°`,
+      );
+      return;
+    }
+
+    const catalogEntries = spectra.getAnalysisView().getActiveCatalogEntries();
+    if (catalogEntries.length > 0) {
+      const r200Kpc = Math.max(1e-6, r200Phys * bounds.toKpc);
+      const hasFiniteAz = catalogEntries.some(
+        (e) => typeof e.azimuth_deg === 'number' && Number.isFinite(e.azimuth_deg),
+      );
+      let best = catalogEntries[0];
+      let bestDist = Infinity;
+      for (const entry of catalogEntries) {
+        const entryBKpc = Number.isFinite(entry.b_kpc) ? entry.b_kpc : targetBKpc;
+        const db = Math.abs(entryBKpc - targetBKpc) / Math.max(1e-6, r200Kpc * 0.08);
+        let dist = db;
+        if (
+          hasFiniteAz &&
+          typeof entry.azimuth_deg === 'number' &&
+          Number.isFinite(entry.azimuth_deg)
+        ) {
+          const dpa = Math.abs((((entry.azimuth_deg - paDeg + 540) % 360) + 360) % 360 - 180) / 45;
+          dist += dpa;
+        }
+        if (dist < bestDist) {
+          bestDist = dist;
+          best = entry;
+        }
+      }
+
+      const bestPhysB =
+        Number.isFinite(best.b_kpc) && bounds.toKpc > 0 ? best.b_kpc / bounds.toKpc : targetPhysB;
+      const bestImpactB = Math.max(
+        0,
+        Math.min(0.95, bestPhysB / Math.max(1e-6, bounds.halfBox)),
+      );
+      const bestAz =
+        typeof best.azimuth_deg === 'number' && Number.isFinite(best.azimuth_deg)
+          ? best.azimuth_deg
+          : paDeg;
+      store.selectSightline(best.id, {
+        impactB: bestImpactB,
+        azimuthDeg: bestAz,
+      });
+      showToast(
+        `Aimed sightline ${best.id}`,
+        `b = ${formatPhysicalLength(bestPhysB, bounds.unit, false)} · PA ${Math.round(paDeg)}°`,
+      );
+      return;
+    }
+
+    store.selectSightline(
+      null,
+      { impactB: targetImpactB, azimuthDeg: paDeg },
+      { matchNearest: true },
+    );
+    showToast(
+      'Aimed nearest hosted sightline',
+      `b ≈ ${formatPhysicalLength(targetPhysB, bounds.unit, false)} · PA ${Math.round(paDeg)}°`,
+    );
+  };
+
+  viewport.onRayPick(handleViewportRayPick);
+
   const palette = new CommandPalette(
     () => {
       void spectra.castRay();
@@ -1047,6 +1163,8 @@ function bootstrap(): void {
       onClearCompare: clearComparisonReference,
       onOpenExport: () => openExportStudio('figure'),
       onTogglePerfHud: togglePerfHud,
+      onCameraPreset: applyCameraPreset,
+      onCopyLatexTable: copy12IonLatexTable,
     },
   );
 
@@ -1363,15 +1481,18 @@ function bootstrap(): void {
       window.dispatchEvent(
         new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
       );
-    } else if (noModifiers && e.key === '1') {
-      uisfx.play('select');
-      store.patch({ layoutMode: 'split' });
-    } else if (noModifiers && e.key === '2') {
-      uisfx.play('select');
-      store.patch({ layoutMode: '3d' });
-    } else if (noModifiers && e.key === '3') {
-      uisfx.play('select');
-      store.patch({ layoutMode: 'spectra' });
+    } else if (noModifiers && !e.shiftKey && e.key === '1') {
+      e.preventDefault();
+      applyCameraPreset('face-on');
+    } else if (noModifiers && !e.shiftKey && e.key === '2') {
+      e.preventDefault();
+      applyCameraPreset('edge-on');
+    } else if (noModifiers && !e.shiftKey && e.key === '3') {
+      e.preventDefault();
+      applyCameraPreset('iso');
+    } else if (noModifiers && !e.shiftKey && e.key === '0') {
+      e.preventDefault();
+      applyCameraPreset('reset');
     } else if (noModifiers && e.key === '[') {
       uisfx.play('click');
       store.patch({ railCollapsed: !st.railCollapsed });

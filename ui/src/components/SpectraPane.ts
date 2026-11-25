@@ -18,6 +18,13 @@ import {
   subscribePinnedRef,
   type PinnedComparisonRef,
 } from '../state/comparison';
+import {
+  computeKinematics,
+  copyTextToClipboard,
+  formatLatexTable,
+  getIonAtomicLine,
+  type LatexKinematicsRow,
+} from '../lib/kinematics';
 import { store } from '../state/store';
 import type {
   CosmicObject,
@@ -295,6 +302,8 @@ export class SpectraPane {
   private controlsBtn!: HTMLButtonElement;
   private controlsPopover!: HTMLElement;
   private controlsOpen = false;
+  private copyLatexBtn!: HTMLButtonElement;
+  private copyLatexTimer: number | null = null;
   private abortCtrl: AbortController | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private unsubComparison!: () => void;
@@ -885,6 +894,12 @@ export class SpectraPane {
               <span class="swatch swatch-voigt"></span>Voigt
             </button>
             <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-spectra-copy-latex
+              title="Copy 12-ion LaTeX kinematics table"
+            >LaTeX</button>
           </div>
         </div>
 
@@ -1006,6 +1021,7 @@ export class SpectraPane {
     this.impactLabelEl = this.el.querySelector('[data-slot="impact-label"]')!;
     this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
     this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
+    this.copyLatexBtn = this.el.querySelector('[data-spectra-copy-latex]')!;
 
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
@@ -1389,6 +1405,9 @@ export class SpectraPane {
       uisfx.play('ray');
       void this.castRay();
     });
+    this.copyLatexBtn.addEventListener('click', () => {
+      void this.copyLatexTable();
+    });
 
     // Click-to-inspect ion subplot (both Spectra grid & Detectability ion rail)
     this.canvas.addEventListener('click', (e) => {
@@ -1614,6 +1633,11 @@ export class SpectraPane {
       this.allBandBtn.textContent = `All ${count}`;
     }
 
+    if (this.copyLatexBtn) {
+      const count = this.spectra.length > 0 ? this.spectra.length : isLocal ? 16 : 12;
+      this.copyLatexBtn.title = `Copy ${count}-ion LaTeX kinematics table`;
+    }
+
     if (this.sourceBadgeEl) {
       this.sourceBadgeEl.textContent = isHostedActive && this.activeHosted
         ? `${badgeText} · ${this.activeHosted.sid}`
@@ -1747,6 +1771,71 @@ export class SpectraPane {
     } catch {
       // aborted
     }
+  }
+
+  async copyLatexTable(): Promise<string> {
+    const st = store.get();
+    const list = this.spectra;
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
+    const bKpc =
+      this.activeHosted && Number.isFinite(this.activeHosted.bKpc)
+        ? this.activeHosted.bKpc
+        : physB * bounds.toKpc;
+
+    const rows: LatexKinematicsRow[] = list.map((spec) => {
+      const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+      const n = spec.velocity.length;
+      const fluxSource =
+        spec.intrinsic.length === n
+          ? spec.intrinsic
+          : spec.voigtFit.length === n
+            ? spec.voigtFit
+            : spec.noisy;
+      const kin = computeKinematics(
+        spec.velocity,
+        fluxSource,
+        atom.lambda0A,
+        atom.fOsc,
+        st.spectraControls.snr,
+      );
+      return {
+        ion: spec.label,
+        lambda0A: atom.lambda0A,
+        logN: spec.logNTotal,
+        ewMa: kin.ewMa,
+        ewErrMa: kin.ewErrMa,
+        dv90Kms: kin.dv90Kms,
+        vCentroidKms: kin.vCentroidKms,
+        logNAod: kin.logNAod,
+        saturated: kin.saturated,
+      };
+    });
+
+    const latex = formatLatexTable(
+      {
+        haloLabel: st.activeObject.name,
+        suite: st.activeObject.suite,
+        bKpc,
+      },
+      rows,
+    );
+
+    uisfx.play('click');
+    await copyTextToClipboard(latex);
+
+    if (this.copyLatexBtn) {
+      this.copyLatexBtn.textContent = 'Copied ✓';
+      this.copyLatexBtn.classList.add('active');
+      if (this.copyLatexTimer !== null) window.clearTimeout(this.copyLatexTimer);
+      this.copyLatexTimer = window.setTimeout(() => {
+        this.copyLatexTimer = null;
+        this.copyLatexBtn.textContent = 'LaTeX';
+        this.copyLatexBtn.classList.remove('active');
+      }, 1800);
+    }
+
+    return latex;
   }
 
   exportCsv(): void {

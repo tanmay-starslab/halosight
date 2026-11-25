@@ -16,6 +16,7 @@ use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     ionization::ION_SPECS,
+    kinematics::{compute_kinematics, SpectrumKinematics},
     raycast::{RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
@@ -680,6 +681,35 @@ fn default_true() -> bool {
     true
 }
 
+/// Per-ion synthesized spectrum enriched with exact observational kinematics
+/// (`W_r`, `sigma(W_r)`, `dv90`, `v05`, `v95`, `v_centroid`, `log_n_aod`, `saturated`).
+#[derive(Debug, Clone, Serialize)]
+pub struct IonSpectrumWithKinematics {
+    #[serde(flatten)]
+    pub spectrum: IonSpectrum,
+    pub kinematics: SpectrumKinematics,
+}
+
+fn attach_kinematics(spectra: Vec<IonSpectrum>, snr: f64) -> Vec<IonSpectrumWithKinematics> {
+    spectra
+        .into_iter()
+        .map(|spectrum| {
+            let spec = spectrum.ion.spec();
+            let kinematics = compute_kinematics(
+                &spectrum.velocity_kms,
+                &spectrum.flux_lsf,
+                spec.lambda_a,
+                spec.f_osc,
+                snr,
+            );
+            IonSpectrumWithKinematics {
+                spectrum,
+                kinematics,
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
     pub raycast_ms: f64,
@@ -689,7 +719,7 @@ pub struct RayCastApiResponse {
     pub column_densities_cm2: [f64; 16],
     pub num_cells_intersected: usize,
     pub samples: Vec<cgs_core::RayCellSample>,
-    pub spectra: Vec<IonSpectrum>,
+    pub spectra: Vec<IonSpectrumWithKinematics>,
 }
 
 async fn resolve_snapshot_for_request(
@@ -760,7 +790,8 @@ async fn ray_cast_handler(
         let t_total = std::time::Instant::now();
         let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
         let t_voigt = std::time::Instant::now();
-        let spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
+        let snr = req.synthesis.snr.unwrap_or(30.0);
+        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &req.synthesis), snr);
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -877,7 +908,7 @@ pub struct SpectrumApiResponse {
     pub column_densities_cm2: [f64; 16],
     pub num_cells_intersected: usize,
     pub samples: Vec<cgs_core::RayCellSample>,
-    pub spectra: Vec<IonSpectrum>,
+    pub spectra: Vec<IonSpectrumWithKinematics>,
 }
 
 fn default_impact_b() -> f64 {
@@ -1026,7 +1057,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         let t_total = std::time::Instant::now();
         let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
         let t_voigt = std::time::Instant::now();
-        let spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let snr = synthesis.snr.unwrap_or(30.0);
+        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -3180,7 +3212,20 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let rc: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(rc["spectra"].as_array().unwrap().len(), 16);
+        let spectra_arr = rc["spectra"].as_array().unwrap();
+        assert_eq!(spectra_arr.len(), 16);
+        for spec in spectra_arr {
+            let kin = &spec["kinematics"];
+            assert!(kin.is_object(), "Every /api/ray/cast ion must include kinematics object");
+            assert!(kin["ew_ma"].as_f64().unwrap() >= 0.0);
+            assert!(kin["ew_err_ma"].as_f64().unwrap() > 0.0);
+            assert!(kin["dv90_kms"].as_f64().unwrap() >= 0.0);
+            assert!(kin["v05_kms"].as_f64().is_some());
+            assert!(kin["v95_kms"].as_f64().is_some());
+            assert!(kin["v_centroid_kms"].as_f64().is_some());
+            assert!(kin["log_n_aod"].as_f64().is_some());
+            assert!(kin["saturated"].as_bool().is_some());
+        }
 
         // 5. POST /api/volume/voxelize (TEMET Pth binary f32 stream)
         let vol_body = serde_json::json!({

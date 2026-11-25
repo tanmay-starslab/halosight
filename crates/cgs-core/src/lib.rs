@@ -7,6 +7,8 @@
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
+//! - [`kinematics`]: Observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
+//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag).
 //! - [`emissivity`]: Scientifically exact CLOUDY c17.03 12-line volume emissivity & surface
 //!   brightness engine (`Ha_6563` through `FeXXV_1.85`).
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
@@ -16,6 +18,7 @@
 pub mod atlas;
 pub mod emissivity;
 pub mod ionization;
+pub mod kinematics;
 pub mod raycast;
 pub mod snapshot;
 pub mod voigt;
@@ -31,6 +34,7 @@ pub use ionization::{
     all_16_ion_densities, ion_fraction, ion_fraction_cloudy, ion_number_density,
     log10_ion_fraction, IonId, IonSpec, ALL_IONS, CLOUDY_ION_PROVENANCE,
 };
+pub use kinematics::{compute_kinematics, SpectrumKinematics, AOD_CONST, C_KMS};
 pub use raycast::{RayCastResult, RayCellSample, RaySpec, SpatialIndex};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{

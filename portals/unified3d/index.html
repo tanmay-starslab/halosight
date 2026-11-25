@@ -131,10 +131,10 @@
     transform: none !important;
     z-index: 8;
   }
-  /* Status / LOD progress pill sits cleanly below top-left scale bar, clearing top-right buttons */
+  /* Status / LOD progress pill sits cleanly below top-left scale bar & camera preset micro-pill */
   #v3d-stage .v3d-msg {
     left: 12px !important;
-    top: 50px !important;
+    top: 86px !important;
     right: auto !important;
     max-width: min(440px, calc(100% - 196px)) !important;
     z-index: 8;
@@ -931,6 +931,106 @@
     }
   }
 
+  /* ===== Shift+Click 3D Sightline Aiming Gold Target Reticle ===== */
+  #v3d-aim-reticle {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 44px;
+    height: 44px;
+    margin-left: -22px;
+    margin-top: -22px;
+    z-index: 38;
+    pointer-events: none;
+    opacity: 0;
+    will-change: transform, opacity;
+  }
+  #v3d-aim-reticle .aim-reticle-wave {
+    position: absolute;
+    inset: 4px;
+    border-radius: 50%;
+    border: 1.5px solid var(--cgs-gold);
+    box-shadow: 0 0 14px var(--cgs-gold-glow);
+    opacity: 0;
+  }
+  #v3d-aim-reticle .aim-reticle-ring {
+    position: absolute;
+    inset: 10px;
+    border-radius: 50%;
+    border: 1.5px solid var(--cgs-gold-ink);
+    box-shadow: 0 0 10px var(--cgs-gold-glow), inset 0 0 6px var(--cgs-gold-glow);
+  }
+  #v3d-aim-reticle .aim-reticle-h,
+  #v3d-aim-reticle .aim-reticle-v {
+    position: absolute;
+    background: var(--cgs-gold-ink);
+    opacity: 0.85;
+  }
+  #v3d-aim-reticle .aim-reticle-h {
+    left: 2px;
+    right: 2px;
+    top: 50%;
+    height: 1px;
+    margin-top: -0.5px;
+    background: linear-gradient(90deg, var(--cgs-gold) 0 24%, transparent 24% 76%, var(--cgs-gold) 76% 100%);
+  }
+  #v3d-aim-reticle .aim-reticle-v {
+    top: 2px;
+    bottom: 2px;
+    left: 50%;
+    width: 1px;
+    margin-left: -0.5px;
+    background: linear-gradient(180deg, var(--cgs-gold) 0 24%, transparent 24% 76%, var(--cgs-gold) 76% 100%);
+  }
+  #v3d-aim-reticle .aim-reticle-dot {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    margin: -3px 0 0 -3px;
+    border-radius: 50%;
+    background: #fffbeb;
+    box-shadow: 0 0 0 2px var(--cgs-gold), 0 0 12px var(--cgs-gold);
+  }
+  [data-theme="light"] #v3d-aim-reticle .aim-reticle-dot {
+    background: #ffffff;
+  }
+  #v3d-aim-reticle.pulsing {
+    animation: cgs-aim-fade 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  #v3d-aim-reticle.pulsing .aim-reticle-wave {
+    animation: cgs-aim-wave 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  #v3d-aim-reticle.pulsing .aim-reticle-ring {
+    animation: cgs-aim-ring 680ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+  @keyframes cgs-aim-fade {
+    0% { opacity: 0; }
+    14% { opacity: 1; }
+    72% { opacity: 0.92; }
+    100% { opacity: 0; }
+  }
+  @keyframes cgs-aim-wave {
+    0% { transform: scale(0.55); opacity: 0.95; }
+    100% { transform: scale(1.65); opacity: 0; }
+  }
+  @keyframes cgs-aim-ring {
+    0% { transform: scale(0.72); }
+    28% { transform: scale(1.06); }
+    100% { transform: scale(0.96); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #v3d-aim-reticle.pulsing {
+      animation: none;
+      opacity: 1;
+    }
+    #v3d-aim-reticle.pulsing .aim-reticle-wave,
+    #v3d-aim-reticle.pulsing .aim-reticle-ring {
+      animation: none;
+    }
+  }
+
   /* ===== Liquid-Glass Floating Bottom Control Pill ===== */
   .v3d-float-pill {
     position: absolute;
@@ -1092,6 +1192,14 @@
         <span class="parcel-sep parcel-ew-sep" hidden>·</span>
         <span class="parcel-ew" hidden></span>
       </div>
+    </div>
+    <!-- Shift+Click 3D Sightline Aiming Gold Target Reticle -->
+    <div id="v3d-aim-reticle" aria-hidden="true">
+      <span class="aim-reticle-wave"></span>
+      <span class="aim-reticle-ring"></span>
+      <span class="aim-reticle-h"></span>
+      <span class="aim-reticle-v"></span>
+      <span class="aim-reticle-dot"></span>
     </div>
   </div>
 
@@ -1920,8 +2028,8 @@ function attachRayPicker() {
   if (!host) return;
   const note =
     mode === "hosted"
-      ? `Click any 3D sightline or drag sliders · ${scale} 256³ HF SSD Proxy`
-      : "Click any 3D sightline or drag sliders · Live Rust SALSA + CLOUDY";
+      ? `Click sightline, Shift+Click canvas to aim, or drag sliders · ${scale} 256³ HF Proxy`
+      : "Click sightline, Shift+Click canvas to aim, or drag sliders · Live Rust SALSA + CLOUDY";
   host.innerHTML = `
     <div class="local-picker">
       <div class="local-picker-row">
@@ -1986,6 +2094,7 @@ function setDrawerOpen(open, { silent = false } = {}) {
   if (parcelState.active) {
     updateParcelOverlayDOM();
   }
+  postToParent({ type: "cgs-drawer-state", open: drawerOpen });
   if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
 }
 
@@ -2034,10 +2143,380 @@ async function triggerHandsFree() {
   }, 600);
 }
 
-function triggerRecenter() {
+/* ===== Wave 7: Smooth 3D Camera Presets (~320ms easeOutCubic) & Shift+Click Sightline Aiming ===== */
+const aimReticleEl = document.getElementById("v3d-aim-reticle");
+let homeCameraPose = null;
+let camAnimToken = 0;
+let camAnimRaf = 0;
+let pendingCameraPreset = null;
+let currentCameraPreset = null;
+let aimReticleTimer = 0;
+let aimCleanup = null;
+
+function normalizeCameraPreset(raw) {
+  if (typeof raw !== "string") return null;
+  const p = raw.trim().toLowerCase();
+  if (p === "face-on" || p === "face" || p === "faceon") return "face-on";
+  if (p === "edge-on" || p === "edge" || p === "edgeon") return "edge-on";
+  if (p === "iso" || p === "isometric") return "iso";
+  if (p === "reset" || p === "home" || p === "default") return "reset";
+  return null;
+}
+
+function captureHomeCameraPose(v) {
+  if (!v?.camera || !v?.controls) return;
+  homeCameraPose = {
+    pos: v.camera.position.clone(),
+    target: v.controls.target.clone(),
+    up: v.camera.up.clone().normalize(),
+    dist: Math.max(1e-3, v.camera.position.distanceTo(v.controls.target)),
+  };
+}
+
+function cancelCameraPresetAnimation({ clearActive = false } = {}) {
+  camAnimToken += 1;
+  if (camAnimRaf) {
+    cancelAnimationFrame(camAnimRaf);
+    camAnimRaf = 0;
+  }
+  if (clearActive && currentCameraPreset !== null) {
+    currentCameraPreset = null;
+    postToParent({ type: "cgs:camera-preset-applied", preset: null });
+  }
+}
+
+function computeDiskBasis(v) {
+  const T = v.THREE;
+  const f = v.frame || app.config.frame || {};
+  const toVec = (arr, fallback) => {
+    if (Array.isArray(arr) && arr.length === 3) {
+      const vec = new T.Vector3(Number(arr[0]) || 0, Number(arr[1]) || 0, Number(arr[2]) || 0);
+      if (vec.lengthSq() > 1e-8) return vec.normalize();
+    }
+    return new T.Vector3(...fallback);
+  };
+  const Lv = toVec(f.Lhat, [0, 0, 1]);
+  const Xv = toVec(f.xhat, [1, 0, 0]);
+  const Yv = toVec(f.yhat, [0, 1, 0]);
+  return { Lv, Xv, Yv };
+}
+
+function slerpUnitDir(T, d0, d1, t, fallbackAxis) {
+  const dot = clampNum(d0.dot(d1), -1, 1);
+  if (dot > 0.9998) return d1.clone();
+  if (dot < -0.9998) {
+    let axis = new T.Vector3().crossVectors(d0, fallbackAxis);
+    if (axis.lengthSq() < 1e-6) {
+      axis = new T.Vector3().crossVectors(d0, new T.Vector3(0, 1, 0));
+    }
+    if (axis.lengthSq() < 1e-6) {
+      axis = new T.Vector3(1, 0, 0);
+    }
+    axis.normalize();
+    return d0.clone().applyAxisAngle(axis, Math.PI * t).normalize();
+  }
+  const omega = Math.acos(dot);
+  const sinO = Math.sin(omega);
+  const w0 = Math.sin((1 - t) * omega) / sinO;
+  const w1 = Math.sin(t * omega) / sinO;
+  return d0.clone().multiplyScalar(w0).addScaledVector(d1, w1).normalize();
+}
+
+function applyCameraPreset(rawPreset, { silent = false } = {}) {
+  const preset = normalizeCameraPreset(rawPreset);
+  if (!preset) return false;
+  if (!viewer || !viewer.THREE || !viewer.camera || !viewer.controls) {
+    pendingCameraPreset = preset;
+    return false;
+  }
+
+  pendingCameraPreset = null;
+  if (!homeCameraPose) captureHomeCameraPose(viewer);
+
+  const T = viewer.THREE;
+  const camera = viewer.camera;
+  const controls = viewer.controls;
+  const { Lv, Xv, Yv } = computeDiskBasis(viewer);
+  const upFor = (dir) => {
+    const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
+    return u.lengthSq() > 1e-8 ? u.normalize() : Yv.clone();
+  };
+
+  const c0 = controls.target.clone();
+  const baseDist = homeCameraPose ? homeCameraPose.dist : Math.max(110, camera.position.distanceTo(c0));
+  const curDist = clampNum(camera.position.distanceTo(c0), baseDist * 0.14, baseDist * 9.0);
+
+  let targetPos;
+  let targetCtr;
+  let targetUp;
+
+  if (preset === "face-on") {
+    // Azimuth 0, elevation ~0 from disk normal (looking straight down Lv)
+    const dir = Lv.clone();
+    targetCtr = c0.clone();
+    targetPos = c0.clone().addScaledVector(dir, curDist);
+    targetUp = Yv.clone();
+  } else if (preset === "edge-on") {
+    // Elevation ~90 deg from disk normal (edge-on disk plane)
+    const dir = Xv.clone();
+    targetCtr = c0.clone();
+    targetPos = c0.clone().addScaledVector(dir, curDist);
+    targetUp = Lv.clone();
+  } else if (preset === "iso") {
+    // Classic 35.264° / 45° isometric camera orientation
+    const elev = (35.264 * Math.PI) / 180;
+    const az = (45 * Math.PI) / 180;
+    const cosE = Math.cos(elev);
+    const dir = Lv.clone()
+      .multiplyScalar(Math.sin(elev))
+      .addScaledVector(Xv, cosE * Math.cos(az))
+      .addScaledVector(Yv, cosE * Math.sin(az))
+      .normalize();
+    targetCtr = c0.clone();
+    targetPos = c0.clone().addScaledVector(dir, curDist);
+    targetUp = upFor(dir);
+  } else {
+    // 'reset': default home view + default zoom
+    targetPos = homeCameraPose ? homeCameraPose.pos.clone() : camera.position.clone();
+    targetCtr = homeCameraPose ? homeCameraPose.target.clone() : new T.Vector3(0, 0, 0);
+    targetUp = homeCameraPose ? homeCameraPose.up.clone() : upFor(targetPos.clone().normalize());
+  }
+
+  cancelCameraPresetAnimation({ clearActive: false });
+  currentCameraPreset = preset;
+  postToParent({ type: "cgs:camera-preset-applied", preset });
+  if (!silent) sfx("snap");
+
+  const token = ++camAnimToken;
+  const p0 = camera.position.clone();
+  const t0 = controls.target.clone();
+  const u0 = camera.up.clone().normalize();
+  const off0 = p0.clone().sub(t0);
+  const off1 = targetPos.clone().sub(targetCtr);
+  const r0 = Math.max(1e-3, off0.length());
+  const r1 = Math.max(1e-3, off1.length());
+  const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
+  const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
+
+  const dur = isReducedMotion() ? 0 : 320;
+  const tStart = performance.now();
+  const curTarget = new T.Vector3();
+  const curUp = new T.Vector3();
+
+  const applyFrame = (ease, done) => {
+    const dir = slerpUnitDir(T, d0, d1, ease, Yv);
+    const r = r0 + (r1 - r0) * ease;
+    curTarget.lerpVectors(t0, targetCtr, ease);
+    camera.position.copy(curTarget).addScaledVector(dir, r);
+    controls.target.copy(curTarget);
+    curUp.lerpVectors(u0, targetUp, ease);
+    if (curUp.lengthSq() < 1e-6) curUp.copy(upFor(dir));
+    camera.up.copy(curUp.normalize());
+    camera.lookAt(controls.target);
+    controls.update();
+    viewer.render?.();
+    if (parcelState.active || parcelState.emphasis > 0.005) {
+      updateParcelOverlayDOM();
+    }
+    if (done) {
+      // Trigger an exact settle draw so progressive accumulation starts crisply
+      viewer.render?.();
+    }
+  };
+
+  if (dur <= 0) {
+    applyFrame(1, true);
+    return true;
+  }
+
+  const step = (now) => {
+    camAnimRaf = 0;
+    if (cancelled || token !== camAnimToken) return;
+    const f = clampNum((now - tStart) / dur, 0, 1);
+    const ease = 1 - Math.pow(1 - f, 3); // easeOutCubic
+    applyFrame(ease, f >= 1);
+    if (f < 1) {
+      camAnimRaf = requestAnimationFrame(step);
+    }
+  };
+
+  camAnimRaf = requestAnimationFrame(step);
+  return true;
+}
+
+window.__cgsCameraPreset = applyCameraPreset;
+window.addEventListener("cgs:camera-preset", (ev) => {
+  const detail = ev?.detail;
+  const preset = typeof detail === "string" ? detail : detail?.preset;
+  if (preset) applyCameraPreset(preset);
+});
+
+function pulseAimReticle(stageX, stageY) {
+  if (!aimReticleEl) return;
+  aimReticleEl.style.transform = `translate3d(${stageX.toFixed(1)}px, ${stageY.toFixed(1)}px, 0)`;
+  aimReticleEl.classList.remove("pulsing");
+  void aimReticleEl.offsetWidth;
+  aimReticleEl.classList.add("pulsing");
+  clearTimeout(aimReticleTimer);
+  aimReticleTimer = window.setTimeout(() => {
+    aimReticleEl.classList.remove("pulsing");
+  }, isReducedMotion() ? 420 : 720);
+}
+
+function emitRayPick(nxRaw, nyRaw, stageX, stageY) {
+  const nx = Math.round(clampNum(nxRaw, -1, 1) * 10000) / 10000;
+  const ny = Math.round(clampNum(nyRaw, -1, 1) * 10000) / 10000;
+  const rFrac = Math.round(Math.hypot(nx, ny) * 10000) / 10000;
+  let paDeg = (Math.atan2(ny, nx) * 180) / Math.PI;
+  if (paDeg < 0) paDeg += 360;
+  paDeg = Math.round(paDeg * 100) / 100;
+
+  if (Number.isFinite(stageX) && Number.isFinite(stageY)) {
+    pulseAimReticle(stageX, stageY);
+  }
   sfx("snap");
-  if (viewer?.setPreset) {
-    viewer.setPreset("reset");
+  postToParent({
+    type: "cgs:ray-pick",
+    nx,
+    ny,
+    rFrac,
+    paDeg,
+  });
+}
+
+function handleCanvasAimPick(clientX, clientY) {
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas || !stageEl) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const localX = clientX - rect.left;
+  const localY = clientY - rect.top;
+  const nx = (localX / rect.width) * 2 - 1;
+  const ny = 1 - (localY / rect.height) * 2;
+
+  const stageRect = stageEl.getBoundingClientRect();
+  const stageX = clientX - stageRect.left;
+  const stageY = clientY - stageRect.top;
+  emitRayPick(nx, ny, stageX, stageY);
+}
+
+function handleProgrammaticAimPick(msg) {
+  const nx = Number(msg?.nx);
+  const ny = Number(msg?.ny);
+  if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  let stageX = NaN;
+  let stageY = NaN;
+  if (canvas && stageEl) {
+    const rect = canvas.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    const clientX = rect.left + ((clampNum(nx, -1, 1) + 1) * 0.5) * rect.width;
+    const clientY = rect.top + ((1 - clampNum(ny, -1, 1)) * 0.5) * rect.height;
+    stageX = clientX - stageRect.left;
+    stageY = clientY - stageRect.top;
+  }
+  emitRayPick(nx, ny, stageX, stageY);
+}
+
+function attachCanvasAimPicker(v) {
+  detachCanvasAimPicker();
+  const canvas = v?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas) return;
+
+  let pointerDown = null;
+  let lastShiftTapTs = 0;
+  let lastDragEndTs = 0;
+
+  const onPointerDown = (e) => {
+    if (e.button === 0 || e.button === 2) {
+      cancelCameraPresetAnimation({ clearActive: true });
+    }
+    if (e.button !== 0) return;
+    pointerDown = {
+      x: e.clientX,
+      y: e.clientY,
+      t: performance.now(),
+      shiftKey: Boolean(e.shiftKey),
+      dragged: false,
+    };
+  };
+
+  const onPointerMove = (e) => {
+    if (!pointerDown || pointerDown.dragged) return;
+    if (Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y) >= 6) {
+      pointerDown.dragged = true;
+    }
+  };
+
+  const onPointerUp = (e) => {
+    if (!pointerDown) return;
+    const moved = Math.hypot(e.clientX - pointerDown.x, e.clientY - pointerDown.y);
+    const wasDragged = pointerDown.dragged || moved >= 6;
+    const wasShift = Boolean(e.shiftKey || pointerDown.shiftKey);
+    pointerDown = null;
+
+    if (wasDragged) {
+      lastDragEndTs = performance.now();
+      return;
+    }
+    if (wasShift && e.button === 0) {
+      lastShiftTapTs = performance.now();
+      // Suppress viewer3d.js nearestLine pointerup picker for this Shift+Click
+      if (viewer) {
+        viewer.picking = true;
+        queueMicrotask(() => {
+          if (viewer) viewer.picking = false;
+        });
+      }
+    }
+  };
+
+  const onClick = (e) => {
+    const now = performance.now();
+    if (now - lastDragEndTs < 120) return;
+    const isShiftClick = Boolean(e.shiftKey) || (now - lastShiftTapTs < 90);
+    if (!isShiftClick) return;
+    lastShiftTapTs = 0;
+    e.preventDefault();
+    e.stopPropagation();
+    handleCanvasAimPick(e.clientX, e.clientY);
+  };
+
+  const onWheel = () => {
+    cancelCameraPresetAnimation({ clearActive: true });
+  };
+
+  canvas.addEventListener("pointerdown", onPointerDown, true);
+  canvas.addEventListener("pointermove", onPointerMove, true);
+  canvas.addEventListener("pointerup", onPointerUp, true);
+  canvas.addEventListener("click", onClick, true);
+  canvas.addEventListener("wheel", onWheel, { passive: true });
+
+  aimCleanup = () => {
+    canvas.removeEventListener("pointerdown", onPointerDown, true);
+    canvas.removeEventListener("pointermove", onPointerMove, true);
+    canvas.removeEventListener("pointerup", onPointerUp, true);
+    canvas.removeEventListener("click", onClick, true);
+    canvas.removeEventListener("wheel", onWheel);
+  };
+}
+
+function detachCanvasAimPicker() {
+  if (aimCleanup) {
+    aimCleanup();
+    aimCleanup = null;
+  }
+  clearTimeout(aimReticleTimer);
+  aimReticleTimer = 0;
+  aimReticleEl?.classList.remove("pulsing");
+}
+
+function triggerRecenter() {
+  if (!applyCameraPreset("reset")) {
+    sfx("snap");
+    if (viewer?.setPreset) {
+      viewer.setPreset("reset");
+    }
   }
 }
 
@@ -2306,6 +2785,11 @@ function bindViewerObservers() {
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
+  cancelCameraPresetAnimation({ clearActive: false });
+  detachCanvasAimPicker();
+  homeCameraPose = null;
+  pendingCameraPreset = null;
+  currentCameraPreset = null;
   setTelemetrySubscribed(false);
   telemetryCachedRenderer = "";
   catalogAbort.abort();
@@ -2343,9 +2827,16 @@ app.loadHostedCatalog().finally(() => {
       v.select?.(app.selectedId);
     }
     window.__unified3dViewer = v;
+    captureHomeCameraPose(v);
     attachRayPicker();
     bindViewerObservers();
     attachParcel3DLayer(v);
+    attachCanvasAimPicker(v);
+    if (pendingCameraPreset) {
+      const queued = pendingCameraPreset;
+      pendingCameraPreset = null;
+      applyCameraPreset(queued, { silent: true });
+    }
     if (parcelState.active) {
       syncParcelPillText();
       syncParcelWebGL(true);
@@ -2387,6 +2878,10 @@ window.addEventListener("message", (ev) => {
         updateParcelOverlayDOM();
       }
     });
+  } else if (msg.type === "cgs:camera-preset") {
+    applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:aim-ray-pick") {
+    handleProgrammaticAimPick(msg);
   } else if (msg.type === "cgs-highlight-velocity") {
     applyVelocityHighlight(msg);
   } else if (msg.type === "cgs-recenter") {

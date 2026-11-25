@@ -84,6 +84,8 @@ export interface CommandPaletteActions {
   onClearCompare?: () => void;
   onOpenExport?: () => void;
   onTogglePerfHud?: () => void;
+  onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
+  onCopyLatexTable?: () => void;
 }
 
 export class CommandPalette {
@@ -250,6 +252,51 @@ export class CommandPalette {
         uisfx.play('ray');
         this.onCastRay();
       },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Camera: Face-on',
+      '1 · Align 3D stage to disk normal (0° inclination)',
+      'camera preset face-on face view disk normal 3d stage 1',
+      26,
+      () => this.extraActions.onCameraPreset?.('face-on'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Camera: Edge-on',
+      '2 · Align 3D stage edge-on (90° inclination)',
+      'camera preset edge-on edge view inclination 3d stage 2',
+      26,
+      () => this.extraActions.onCameraPreset?.('edge-on'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Camera: Isometric',
+      '3 · 35°/45° isometric 3D projection',
+      'camera preset isometric iso 3d projection 3',
+      26,
+      () => this.extraActions.onCameraPreset?.('iso'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Camera: Reset',
+      '0 / R · Restore scale-appropriate default home view',
+      'camera preset reset home recenter 3d stage 0 r',
+      26,
+      () => this.extraActions.onCameraPreset?.('reset'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Copy 12-Ion LaTeX Table',
+      'Copy publication-ready kinematics table (W_r, Δv₉₀, log N_AOD)',
+      'copy latex table kinematics ew dv90 aod tex paper spectra 12-ion',
+      26,
+      () => this.extraActions.onCopyLatexTable?.(),
     );
     this.pushItem(
       items,

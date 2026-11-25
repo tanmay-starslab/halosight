@@ -17,13 +17,16 @@ Chromium:
   - Multi-Galaxy Comparison overlay (Pin Reference -> switch galaxy -> Analysis & Spectra overlays -> Clear)
   - Publication Figure Export & Research Session (.cgs-session.json) modal (Light Journal Paper preview)
   - Opt-in GPU/FPS Performance Telemetry HUD toggle (#perf-hud)
+  - Ion Zoom Kinematics (W_r, Δv_90, N_AOD, λ_rest [Å] x-axis toggle, LaTeX table copy)
+  - 3D Camera Presets (edge-on, face-on, reset) with non-blank WebGL canvas & 0 overlaps
+  - Light Alabaster theme Ion Zoom modal high-contrast & 0-overlap verification
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (27 steps total):
+Asserts (30 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -1043,6 +1046,40 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
                     }
                 }
             }
+
+            const camPresetEl = document.querySelector('[data-camera-preset-pill]');
+            const camPresetBox = visibleBox(camPresetEl);
+            if (camPresetBox) {
+                if (
+                    camPresetBox.left < -2 ||
+                    camPresetBox.top < -2 ||
+                    camPresetBox.right > window.innerWidth + 2 ||
+                    camPresetBox.bottom > window.innerHeight + 2
+                ) {
+                    issues.push({
+                        scope: 'host',
+                        pair: ['camera-preset-pill', 'viewport'],
+                        reason: 'Camera preset pill clips viewport',
+                        a: camPresetBox,
+                    });
+                }
+                const ovHeader = intersect(hBox, camPresetBox);
+                if (ovHeader) {
+                    issues.push({ scope: 'host', pair: ['top-header', 'camera-preset-pill'], overlap: ovHeader, a: hBox, b: camPresetBox });
+                }
+                if (statusBox) {
+                    const ovStatus = intersect(statusBox, camPresetBox);
+                    if (ovStatus) {
+                        issues.push({ scope: 'host', pair: ['status-bar', 'camera-preset-pill'], overlap: ovStatus, a: statusBox, b: camPresetBox });
+                    }
+                }
+                if (perfHudBox) {
+                    const ovPerf = intersect(perfHudBox, camPresetBox);
+                    if (ovPerf) {
+                        issues.push({ scope: 'host', pair: ['perf-hud', 'camera-preset-pill'], overlap: ovPerf, a: perfHudBox, b: camPresetBox });
+                    }
+                }
+            }
             return issues;
         }"""
     )
@@ -1097,6 +1134,7 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
                             ['v3d-colorbar', document.querySelector('#v3d-stage .v3d-leg')],
                             ['v3d-lines', document.querySelector('#v3d-stage .v3d-lines')],
                             ['v3d-float-pill', document.querySelector('.v3d-float-pill')],
+                            ['v3d-cam-presets', document.querySelector('[data-camera-presets], .v3d-cam-presets, .camera-presets-bar')],
                             ['v3d-controls-drawer', document.querySelector('#v3d-controls-drawer.open')],
                             ['v3-orbit', document.getElementById('v3-orbit')],
                             ['v3-save-stage', document.getElementById('v3-save-stage')],
@@ -3151,6 +3189,411 @@ def run_suite(args: argparse.Namespace) -> int:
                         check_overlaps=True,
                         after_screenshot=_after_perf_hud_toggle,
                     )
+
+                    # Helper for opening the Ion Zoom modal cleanly on HI or OVI in CGM Spectra
+                    def _open_ion_zoom_for_cgm() -> str:
+                        # Ensure Split layout and Spectra view are active
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(300)
+
+                        crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
+                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        if cur_scale != "CGM":
+                            select_scale("CGM")
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+
+                        wait_for_spectra_canvas(page, timeout_ms=15000)
+
+                        # Click HI (top-left subplot) to populate docked inspector, then open via Expand or dblclick
+                        canvas = page.locator("canvas.spectra-canvas").first
+                        box = canvas.bounding_box()
+                        if not box or box["width"] < 80 or box["height"] < 80:
+                            raise AssertionError("Spectra canvas bounding box unavailable for Ion Zoom")
+                        canvas.click(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+                        page.wait_for_timeout(250)
+
+                        expand_btn = page.locator(
+                            "[data-slot='ion-inspector'] button[data-action*='expand' i], "
+                            "[data-slot='ion-inspector'] button[data-action*='zoom' i], "
+                            "[data-slot='ion-inspector'] button:has-text('Expand'), "
+                            "[data-slot='ion-inspector'] button:has-text('Zoom')"
+                        ).first
+                        trigger = "dblclick"
+                        if expand_btn.count() > 0 and expand_btn.is_visible():
+                            expand_btn.click()
+                            trigger = "expand_button"
+                        else:
+                            canvas.dblclick(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+
+                        page.locator(zoom_modal_selector).first.wait_for(state="visible", timeout=10000)
+                        page.wait_for_timeout(300)
+                        return trigger
+
+                    def _close_ion_zoom_modal() -> None:
+                        modal = page.locator(zoom_modal_selector).first
+                        if modal.count() > 0 and modal.is_visible():
+                            page.keyboard.press("Escape")
+                            modal.wait_for(state="hidden", timeout=5000)
+                            page.wait_for_timeout(200)
+                        close_insp = page.locator("[data-action='close-inspector']")
+                        if close_insp.count() > 0 and close_insp.first.is_visible():
+                            close_insp.first.click()
+                            page.wait_for_timeout(150)
+
+                    # Step 28: Ion Zoom Kinematics (W_r, Δv_90, λ_rest [Å] x-axis toggle, Copy LaTeX)
+                    def _step_ion_zoom_kinematics() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(350)
+
+                        trigger = _open_ion_zoom_for_cgm()
+                        modal = page.locator(zoom_modal_selector).first
+
+                        # Verify [data-zoom-kinematics] displays non-empty W_r and Δv values
+                        kin_el = modal.locator("[data-zoom-kinematics]").first
+                        if kin_el.count() == 0:
+                            kin_el = page.locator("[data-zoom-kinematics]").first
+                        kin_el.wait_for(state="visible", timeout=10000)
+                        kin_text = (kin_el.inner_text() or "").strip()
+                        has_wr = bool(re.search(r"(?:W[_\sᵣr]*|EW)\s*[=:]?\s*[\d.,]+", kin_text, re.IGNORECASE))
+                        has_dv = bool(re.search(r"(?:Δv|dv)\s*(?:90|₉₀)?\s*[=:]?\s*[\d.,]+", kin_text, re.IGNORECASE))
+                        if not kin_text or not has_wr or not has_dv:
+                            raise AssertionError(
+                                f"[data-zoom-kinematics] missing expected W_r and Δv numeric values: {kin_text!r}"
+                            )
+
+                        # Toggle [data-zoom-xaxis='wave'] to switch x-axis to λ_rest [Å]
+                        wave_btn = page.locator("[data-zoom-xaxis='wave']").first
+                        wave_btn.wait_for(state="visible", timeout=10000)
+                        wave_btn.click()
+                        page.wait_for_timeout(300)
+
+                        wave_cls = wave_btn.get_attribute("class") or ""
+                        wave_pressed = wave_btn.get_attribute("aria-pressed") or ""
+                        wave_active = "active" in wave_cls or wave_pressed == "true"
+                        if not wave_active:
+                            raise AssertionError(
+                                f"[data-zoom-xaxis='wave'] did not become active after click "
+                                f"(class={wave_cls!r}, aria-pressed={wave_pressed!r})"
+                            )
+
+                        zoom_canvas_info = wait_for_canvas_non_blank(
+                            page, ".ion-zoom-canvas, .ion-zoom-card canvas", timeout_ms=10000
+                        )
+
+                        # Click [data-zoom-copy-latex] and verify 'Copied' feedback
+                        copy_btn = page.locator("[data-zoom-copy-latex]").first
+                        copy_btn.wait_for(state="visible", timeout=10000)
+                        copy_btn.click()
+                        page.wait_for_function(
+                            """() => {
+                                const btn = document.querySelector("[data-zoom-copy-latex]");
+                                if (btn && /copied/i.test(btn.textContent || '')) return true;
+                                const modal = document.querySelector(".ion-zoom-card, .ion-zoom-modal");
+                                if (modal && /copied/i.test(modal.innerText || '')) return true;
+                                const toasts = Array.from(document.querySelectorAll(".toast, [role='status'], [data-slot='toast']"));
+                                return toasts.some((el) => /copied/i.test(el.textContent || ''));
+                            }""",
+                            timeout=5000,
+                        )
+                        copy_btn_text = (copy_btn.inner_text() or "").strip()
+                        page.wait_for_timeout(150)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_zoom_kinematics triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "trigger": trigger,
+                            "kinematics_text": kin_text,
+                            "wave_xaxis_active": wave_active,
+                            "copy_latex_feedback": copy_btn_text,
+                            "zoom_canvas": zoom_canvas_info,
+                        }
+
+                    def _after_ion_zoom_kinematics() -> dict[str, Any]:
+                        _close_ion_zoom_modal()
+                        return {"modal_closed": True}
+
+                    record_step(
+                        "ion_zoom_kinematics",
+                        _step_ion_zoom_kinematics,
+                        screenshot_name="ion_zoom_kinematics.png",
+                        page_ref=page,
+                        after_screenshot=_after_ion_zoom_kinematics,
+                    )
+
+                    # Safety guard in case ion_zoom_kinematics failed while modal was open
+                    try:
+                        _close_ion_zoom_modal()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+                    # Step 29: 3D Camera Presets (edge-on -> face-on -> verify non-blank 3D canvas & 0 overlaps -> reset)
+                    def _locate_camera_preset(frame: Frame, preset: str) -> tuple[str, Any]:
+                        sel = f"[data-camera-preset='{preset}']"
+                        host_loc = page.locator(sel).first
+                        if host_loc.count() > 0 and host_loc.is_visible():
+                            return ("host", host_loc)
+                        frame_loc = frame.locator(sel).first
+                        if frame_loc.count() > 0 and frame_loc.is_visible():
+                            return ("iframe", frame_loc)
+                        if frame_loc.count() > 0:
+                            # If presets live inside the Controls drawer, open it to reveal them
+                            pill_ctl = frame.locator("#pill-controls").first
+                            if pill_ctl.count() > 0 and pill_ctl.is_visible():
+                                pill_ctl.click()
+                                frame_loc.wait_for(state="visible", timeout=5000)
+                                return ("iframe", frame_loc)
+                        # Wait briefly for host or iframe selector to mount
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            if host_loc.count() > 0 and host_loc.is_visible():
+                                return ("host", host_loc)
+                            if frame_loc.count() > 0 and frame_loc.is_visible():
+                                return ("iframe", frame_loc)
+                            time.sleep(0.15)
+                        raise AssertionError(
+                            f"Camera preset button {sel} not found or not visible in host page or 3D iframe"
+                        )
+
+                    def _verify_3d_canvas_non_blank(frame: Frame) -> dict[str, Any]:
+                        info = frame.evaluate(
+                            """() => {
+                                const c = document.querySelector('#v3d-root canvas') || document.querySelector('canvas');
+                                if (!c || !(c instanceof HTMLCanvasElement)) return null;
+                                const r = c.getBoundingClientRect();
+                                let dataUrlLen = 0;
+                                try {
+                                    dataUrlLen = c.toDataURL('image/png').length;
+                                } catch (_err) {
+                                    dataUrlLen = -1;
+                                }
+                                return {
+                                    width: Math.round(r.width),
+                                    height: Math.round(r.height),
+                                    cw: c.width,
+                                    ch: c.height,
+                                    dataUrlLen,
+                                    nonBlank: r.width > 80 && r.height > 80 && c.width > 0 && c.height > 0 && (dataUrlLen < 0 || dataUrlLen > 1200),
+                                };
+                            }"""
+                        )
+                        if not info or not info.get("nonBlank"):
+                            raise AssertionError(f"3D WebGL canvas blank or collapsed after camera preset: {info}")
+                        return info
+
+                    def _step_camera_presets_3d() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+
+                        edge_scope, edge_btn = _locate_camera_preset(frame, "edge-on")
+                        edge_btn.click()
+                        page.wait_for_timeout(650)
+
+                        face_scope, face_btn = _locate_camera_preset(frame, "face-on")
+                        face_btn.click()
+                        page.wait_for_timeout(650)
+
+                        canvas_3d = _verify_3d_canvas_non_blank(frame)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"camera_presets_3d triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "edge_on_scope": edge_scope,
+                            "face_on_scope": face_scope,
+                            "canvas_3d": canvas_3d,
+                        }
+
+                    def _after_camera_presets_3d() -> dict[str, Any]:
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        reset_scope, reset_btn = _locate_camera_preset(frame, "reset")
+                        reset_btn.click()
+                        page.wait_for_timeout(500)
+                        return {"reset_clicked": True, "reset_scope": reset_scope}
+
+                    record_step(
+                        "camera_presets_3d",
+                        _step_camera_presets_3d,
+                        screenshot_name="camera_presets_3d.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                        after_screenshot=_after_camera_presets_3d,
+                    )
+
+                    # Step 30: Light Alabaster Theme + Ion Zoom Modal (high contrast, 0 overlaps -> close & restore Dark)
+                    def _step_light_theme_ion_zoom() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed before Ion Zoom: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        trigger = _open_ion_zoom_for_cgm()
+                        page.wait_for_timeout(250)
+
+                        contrast = page.evaluate(
+                            r"""() => {
+                                const parseRgb = (str) => {
+                                    const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                                    if (!m) return null;
+                                    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+                                };
+                                const relLum = (r, g, b) => {
+                                    const lin = (v) => {
+                                        const s = v / 255;
+                                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                                    };
+                                    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+                                };
+                                const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                                const resolveOpaqueBg = (el) => {
+                                    let cur = el;
+                                    while (cur) {
+                                        const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                                        if (rgb && rgb.a > 0.5) return rgb;
+                                        cur = cur.parentElement;
+                                    }
+                                    return { r: 245, g: 245, b: 240, a: 1 };
+                                };
+
+                                const card = document.querySelector('.ion-zoom-backdrop.open .ion-zoom-card, .ion-zoom-card');
+                                if (!card) return { ok: false, reason: 'no-modal-card' };
+                                const bg = resolveOpaqueBg(card);
+                                const fg = parseRgb(getComputedStyle(card).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                const cardBgLum = relLum(bg.r, bg.g, bg.b);
+                                const cardFgLum = relLum(fg.r, fg.g, fg.b);
+                                const cardContrast = contrastRatio(cardBgLum, cardFgLum);
+
+                                const canvas = card.querySelector('canvas');
+                                let canvasCheck = { ok: false, reason: 'no-canvas' };
+                                if (canvas && canvas.width > 0 && canvas.height > 0) {
+                                    const ctx = canvas.getContext('2d');
+                                    if (ctx) {
+                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
+                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
+                                        const lums = [];
+                                        const colors = new Set();
+                                        let darkInkPixels = 0;
+                                        for (let y = 0; y < canvas.height; y += stepY) {
+                                            for (let x = 0; x < canvas.width; x += stepX) {
+                                                const off = (y * canvas.width + x) * 4;
+                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                                if (pa < 20) continue;
+                                                const lum = relLum(pr, pg, pb);
+                                                lums.push(lum);
+                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                                if (lum < 0.45) darkInkPixels++;
+                                            }
+                                        }
+                                        lums.sort((a, b) => a - b);
+                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
+                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
+                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
+                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
+                                        canvasCheck = {
+                                            medianLum: +medianLum.toFixed(3),
+                                            p90Lum: +p90Lum.toFixed(3),
+                                            p01Lum: +p01Lum.toFixed(3),
+                                            inkContrast: +inkContrast.toFixed(2),
+                                            darkInkPixels,
+                                            uniqueColors: colors.size,
+                                            ok: medianLum > 0.55 && p90Lum > 0.65 && darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 3,
+                                        };
+                                    }
+                                }
+                                return {
+                                    cardBgLum: +cardBgLum.toFixed(3),
+                                    cardFgLum: +cardFgLum.toFixed(3),
+                                    cardContrast: +cardContrast.toFixed(2),
+                                    canvas: canvasCheck,
+                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && canvasCheck.ok,
+                                };
+                            }"""
+                        )
+                        if not contrast.get("ok"):
+                            raise AssertionError(
+                                f"Light Alabaster Ion Zoom modal failed high-contrast check: {contrast}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"light_theme_ion_zoom triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "trigger": trigger,
+                            "host_theme": host_theme,
+                            "iframe_theme": iframe_theme,
+                            "contrast": contrast,
+                        }
+
+                    def _after_light_theme_ion_zoom() -> dict[str, Any]:
+                        _close_ion_zoom_modal()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian theme after light_theme_ion_zoom: {restored_theme!r}"
+                            )
+                        return {"modal_closed": True, "restored_theme": restored_theme}
+
+                    try:
+                        record_step(
+                            "light_theme_ion_zoom",
+                            _step_light_theme_ion_zoom,
+                            screenshot_name="light_theme_ion_zoom.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_light_theme_ion_zoom,
+                        )
+                    finally:
+                        try:
+                            _close_ion_zoom_modal()
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").click()
+                                page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()

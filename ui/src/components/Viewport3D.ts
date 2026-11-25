@@ -7,6 +7,16 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 }
 
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
+const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
+
+export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
+
+export interface RayPickResult {
+  nx: number;
+  ny: number;
+  rFrac: number;
+  paDeg: number;
+}
 
 export interface VelocityHighlightDetail {
   v_kms?: number | null;
@@ -19,6 +29,106 @@ export interface VelocityHighlightDetail {
   band?: string | null;
   velWindow?: number | null;
   t?: number | null;
+}
+
+function ensureCameraPresetStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(CAM_PRESET_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = CAM_PRESET_STYLE_ID;
+  style.textContent = `
+.cgs-cam-preset-pill {
+  position: absolute;
+  top: 48px;
+  left: 12px;
+  z-index: 15;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(14, 14, 17, 0.78);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 8px 24px rgba(0, 0, 0, 0.44);
+  pointer-events: auto;
+  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-theme="light"] .cgs-cam-preset-pill {
+  background: rgba(250, 250, 248, 0.86);
+  border-color: rgba(24, 24, 27, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(24, 24, 27, 0.14);
+}
+.cgs-cam-preset-pill.drawer-narrow-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-4px);
+}
+.cgs-cam-preset-btn {
+  appearance: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #d4d4d8;
+  font: 500 10.5px/1 var(--font-sans, system-ui, -apple-system, sans-serif);
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    border-color 140ms ease,
+    transform 100ms ease;
+}
+[data-theme="light"] .cgs-cam-preset-btn {
+  color: #3f3f46;
+}
+.cgs-cam-preset-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f4f4f5;
+}
+[data-theme="light"] .cgs-cam-preset-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
+}
+.cgs-cam-preset-btn:active {
+  transform: scale(0.96);
+}
+.cgs-cam-preset-btn.active {
+  background: rgba(217, 164, 65, 0.18);
+  border-color: rgba(217, 164, 65, 0.44);
+  color: #e8c373;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+[data-theme="light"] .cgs-cam-preset-btn.active {
+  background: rgba(184, 132, 32, 0.14);
+  border-color: rgba(184, 132, 32, 0.42);
+  color: #8c6212;
+}
+.cgs-cam-preset-btn:focus-visible {
+  outline: 2px solid rgba(217, 164, 65, 0.80);
+  outline-offset: 2px;
+}
+[data-theme="light"] .cgs-cam-preset-btn:focus-visible {
+  outline-color: rgba(154, 101, 8, 0.80);
+}
+.cgs-cam-preset-sep {
+  width: 1px;
+  height: 11px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 0 1px;
+  flex-shrink: 0;
+}
+[data-theme="light"] .cgs-cam-preset-sep {
+  background: rgba(24, 24, 27, 0.12);
+}
+`;
+  document.head.appendChild(style);
 }
 
 /**
@@ -43,6 +153,13 @@ export class Viewport3D {
   private ignoreNextRaySync = false;
   private ignoreNextOrbitSync = false;
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
+  private pendingCameraPreset: CameraPreset | null = null;
+  private activeCameraPreset: CameraPreset | null = null;
+  private drawerOpen = false;
+  private presetPillEl: HTMLElement | null = null;
+  private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
+  private resizeObserver: ResizeObserver | null = null;
+  private rayPickListeners = new Set<(pick: RayPickResult) => void>();
   private telemetrySubscribed = false;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
@@ -57,6 +174,7 @@ export class Viewport3D {
   private unsubscribe: () => void;
 
   constructor() {
+    ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
 
@@ -67,6 +185,11 @@ export class Viewport3D {
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
 
     this.ensureMounted(store.get());
+    this.mountCameraPresetPill();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
+      this.resizeObserver.observe(this.el);
+    }
 
     this.unsubscribe = store.subscribe((state, changed) => {
       if (!this.iframe) return;
@@ -199,6 +322,64 @@ export class Viewport3D {
     this.el.appendChild(iframe);
   }
 
+  private mountCameraPresetPill(): void {
+    if (this.presetPillEl) return;
+    const pill = document.createElement('div');
+    pill.className = 'cgs-cam-preset-pill';
+    pill.setAttribute('role', 'toolbar');
+    pill.setAttribute('aria-label', '3D camera presets');
+    pill.setAttribute('data-camera-preset-pill', '');
+
+    const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
+      { preset: 'face-on', label: 'Face', title: 'Face-on view (disk normal) · 1' },
+      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (90° inclination) · 2' },
+      { preset: 'iso', label: 'Iso', title: 'Isometric 35°/45° view · 3' },
+      { preset: 'reset', label: 'Reset', title: 'Reset default home view · 0 / R', sepBefore: true },
+    ];
+
+    for (const spec of specs) {
+      if (spec.sepBefore) {
+        const sep = document.createElement('span');
+        sep.className = 'cgs-cam-preset-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        pill.appendChild(sep);
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cgs-cam-preset-btn';
+      btn.dataset.cameraPreset = spec.preset;
+      btn.title = spec.title;
+      btn.textContent = spec.label;
+      btn.setAttribute('aria-pressed', 'false');
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.setCameraPreset(spec.preset);
+      });
+      this.presetButtons.set(spec.preset, btn);
+      pill.appendChild(btn);
+    }
+
+    this.presetPillEl = pill;
+    this.el.appendChild(pill);
+    this.updatePresetPillVisibility();
+  }
+
+  private syncActivePresetUI(preset: CameraPreset | null): void {
+    this.activeCameraPreset = preset;
+    for (const [key, btn] of this.presetButtons) {
+      const isActive = key === preset && preset !== 'reset';
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    }
+  }
+
+  private updatePresetPillVisibility(): void {
+    if (!this.presetPillEl) return;
+    const width = this.el.clientWidth || 0;
+    const hideForNarrowDrawer = this.drawerOpen && width > 0 && width < 540;
+    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForNarrowDrawer);
+  }
+
   private scheduleReload(): void {
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
@@ -210,10 +391,13 @@ export class Viewport3D {
       this.reloadTimer = null;
     }
 
-    // Drop transient hover highlight when switching objects; pinned selections resync on ready
+    // Drop transient hover highlight & drawer state when switching objects; pinned selections resync on ready
     if (this.pendingVelocityHighlight && !this.pendingVelocityHighlight.pinned) {
       this.pendingVelocityHighlight = null;
     }
+    this.drawerOpen = false;
+    this.syncActivePresetUI(null);
+    this.updatePresetPillVisibility();
 
     // Tell the outgoing stage to immediately cancel fetches and free its WebGL2 context
     this.postRaw({ type: 'cgs-cancel-load', loadId: targetLoadId });
@@ -257,6 +441,11 @@ export class Viewport3D {
     }
     if (this.pendingVelocityHighlight) {
       this.post(this.pendingVelocityHighlight);
+    }
+    if (this.pendingCameraPreset) {
+      const preset = this.pendingCameraPreset;
+      this.pendingCameraPreset = null;
+      this.post({ type: 'cgs:camera-preset', preset, silent: true });
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
@@ -379,7 +568,55 @@ export class Viewport3D {
           // isolate telemetry listeners
         }
       }
+    } else if (msg.type === 'cgs:ray-pick' || msg.type === 'cgs:aim-ray-pick') {
+      const nx = Number(msg.nx);
+      const ny = Number(msg.ny);
+      const rFrac = Number.isFinite(Number(msg.rFrac)) ? Number(msg.rFrac) : Math.hypot(nx, ny);
+      const paDeg = Number.isFinite(Number(msg.paDeg))
+        ? Number(msg.paDeg)
+        : ((Math.atan2(ny, nx) * 180) / Math.PI + 360) % 360;
+      if (Number.isFinite(nx) && Number.isFinite(ny)) {
+        const pick: RayPickResult = { nx, ny, rFrac, paDeg };
+        for (const cb of this.rayPickListeners) {
+          try {
+            cb(pick);
+          } catch {
+            // isolate ray-pick listeners
+          }
+        }
+      }
+    } else if (msg.type === 'cgs:camera-preset-applied') {
+      const p = msg.preset;
+      if (p === 'face-on' || p === 'edge-on' || p === 'iso' || p === 'reset') {
+        this.syncActivePresetUI(p);
+      } else {
+        this.syncActivePresetUI(null);
+      }
+    } else if (msg.type === 'cgs-drawer-state') {
+      this.drawerOpen = Boolean(msg.open);
+      this.updatePresetPillVisibility();
     }
+  }
+
+  setCameraPreset(preset: CameraPreset): void {
+    this.syncActivePresetUI(preset);
+    if (!this.iframeReady) {
+      this.pendingCameraPreset = preset;
+      return;
+    }
+    this.pendingCameraPreset = null;
+    this.post({ type: 'cgs:camera-preset', preset });
+  }
+
+  getActiveCameraPreset(): CameraPreset | null {
+    return this.activeCameraPreset;
+  }
+
+  onRayPick(cb: (pick: RayPickResult) => void): () => void {
+    this.rayPickListeners.add(cb);
+    return () => {
+      this.rayPickListeners.delete(cb);
+    };
   }
 
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
@@ -416,7 +653,7 @@ export class Viewport3D {
   }
 
   recenterCamera(): void {
-    this.post({ type: 'cgs-recenter' });
+    this.setCameraPreset('reset');
   }
 
   toggleHandsFree(): void {
@@ -429,6 +666,7 @@ export class Viewport3D {
 
   resize(): void {
     // Iframe fills container via CSS 100% x 100%; viewer3d.js responds to window resize.
+    this.updatePresetPillVisibility();
   }
 
   dispose(): void {
@@ -442,13 +680,22 @@ export class Viewport3D {
     window.removeEventListener('message', this.onMessageBound);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
     this.pendingVelocityHighlight = null;
+    this.pendingCameraPreset = null;
+    this.activeCameraPreset = null;
+    this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
       window.clearTimeout(entry.timer);
       entry.resolve(null);
     }
     this.pendingCaptures.clear();
     this.telemetryListeners.clear();
+    this.rayPickListeners.clear();
     this.telemetrySubscribed = false;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
+    this.presetButtons.clear();
+    this.presetPillEl?.remove();
+    this.presetPillEl = null;
     this.unsubscribe();
     this.iframe?.remove();
     this.iframe = null;
