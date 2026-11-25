@@ -12,7 +12,7 @@
     --uiz: 1 !important;
     --vh: 1vh !important;
     --vw: 1vw !important;
-    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif !important;
+    --sans: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif !important;
     --font-ui: var(--sans) !important;
     --body: var(--sans) !important;
     --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Segoe UI Mono', Menlo, Consolas, monospace !important;
@@ -73,7 +73,7 @@
     background: #05070b;
     background-image: none !important;
     color: var(--cgs-ink);
-    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+    font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
   [data-theme="light"] body {
@@ -492,12 +492,6 @@
     font: 600 13.5px/1.2 var(--sans);
     letter-spacing: -0.01em;
     color: var(--ink);
-  }
-  .drawer-title-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent, #d9a441);
   }
   .drawer-close-btn {
     width: 26px;
@@ -1452,7 +1446,7 @@
   <!-- Liquid-Glass Left-Anchored Slide-Over Controls Drawer (closed by default) -->
   <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
     <div class="drawer-header">
-      <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
+      <span class="drawer-title">3D Controls</span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
     <div id="v3d-controls"></div>

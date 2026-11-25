@@ -29,13 +29,14 @@ Chromium:
   - Zero middle-dot (`·`) separator regression gate across host workspace & 3D iframe
   - Jakob's Law left-docked 3D controls rail (`#v3d-left-rail`) & drawer (`#v3d-controls-drawer`) with no bottom floating bar
   - Readable native typography scale (`>= 13px` body / `.pane-tab` / `.galaxy-item`, no `'Inter'` or `'JetBrains Mono'`)
+  - Compact 1024x700 CGM Spectra toolbar vertical budget guard (`.spectra-header` / `.spectra-toolbar` `<= 128px`, spectra canvas container `>= 420px`, 0 overlaps, 0 horizontal overflow)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (39 steps total):
+Asserts (40 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -4820,6 +4821,196 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_readable_typography_scale,
                         page_ref=page,
                     )
+
+                    # Step 40: Compact 1024x700 Toolbar Vertical Budget Guard (CGM Spectra Split)
+                    # Ensures the spectra header/toolbar stays compact (<= 128px) instead of wrapping into
+                    # 5-6 rows that crush the spectra plots, and that the spectra grid canvas container
+                    # receives >= 420px vertical height with 0 horizontal overflow and 0 overlaps.
+                    def _step_compact_toolbar_budget() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Dark Obsidian theme, Split layout, CGM scale, and Spectra view
+                        cur_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if cur_theme != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(300)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        # Close ion inspector bar if open so we measure the default CGM Spectra canvas budget
+                        close_insp = page.locator(".spectra-inspector-bar .inspector-close-btn").first
+                        if close_insp.count() > 0 and close_insp.is_visible():
+                            close_insp.click()
+                            page.wait_for_timeout(150)
+
+                        select_scale("CGM")
+
+                        # Resize viewport to compact 1024 x 700 MacBook geometry
+                        page.set_viewport_size(compact_viewport)
+                        page.wait_for_timeout(500)
+
+                        get_3d_frame(page, expected_scale="CGM", timeout_ms=15000)
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        page.wait_for_timeout(250)
+
+                        budget = page.evaluate(
+                            """() => {
+                                const headerEl =
+                                    document.querySelector('.spectra-header') ||
+                                    document.querySelector('.spectra-toolbar');
+                                const canvasWrapEl =
+                                    document.querySelector('.spectra-canvas-wrap') ||
+                                    document.querySelector('[data-slot="canvas-wrap"]') ||
+                                    document.querySelector('canvas.spectra-canvas');
+                                const canvasEl = document.querySelector('canvas.spectra-canvas');
+                                const tabRowEl = document.querySelector('.spectra-tab-row');
+                                const ctxRowEl = document.querySelector('.spectra-context-row');
+
+                                const rectSummary = (el) => {
+                                    if (!el) return null;
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    return {
+                                        visible: cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) >= 0.05 && r.width > 0 && r.height > 0,
+                                        width: +r.width.toFixed(1),
+                                        height: +r.height.toFixed(1),
+                                        top: +r.top.toFixed(1),
+                                        bottom: +r.bottom.toFixed(1),
+                                    };
+                                };
+
+                                const headerSelector = headerEl
+                                    ? (headerEl.classList.contains('spectra-header') ? '.spectra-header' : '.spectra-toolbar')
+                                    : null;
+                                const canvasWrapSelector = canvasWrapEl
+                                    ? (canvasWrapEl.classList.contains('spectra-canvas-wrap')
+                                        ? '.spectra-canvas-wrap'
+                                        : (canvasWrapEl.getAttribute('data-slot') === 'canvas-wrap'
+                                            ? '[data-slot="canvas-wrap"]'
+                                            : 'canvas.spectra-canvas'))
+                                    : null;
+
+                                return {
+                                    viewport: { width: window.innerWidth, height: window.innerHeight },
+                                    headerSelector,
+                                    header: rectSummary(headerEl),
+                                    canvasWrapSelector,
+                                    canvasWrap: rectSummary(canvasWrapEl),
+                                    canvas: rectSummary(canvasEl),
+                                    tabRow: rectSummary(tabRowEl),
+                                    contextRow: rectSummary(ctxRowEl),
+                                };
+                            }"""
+                        )
+
+                        header_info = budget.get("header")
+                        canvas_wrap_info = budget.get("canvasWrap")
+                        if not header_info or not header_info.get("visible"):
+                            raise AssertionError(
+                                f"Compact 1024x700 spectra header/toolbar not visible: {budget}"
+                            )
+                        if not canvas_wrap_info or not canvas_wrap_info.get("visible"):
+                            raise AssertionError(
+                                f"Compact 1024x700 spectra grid canvas container not visible: {budget}"
+                            )
+
+                        header_h = float(header_info["height"])
+                        canvas_wrap_h = float(canvas_wrap_info["height"])
+                        header_max_px = 128.0
+                        canvas_min_px = 420.0
+
+                        if header_h > header_max_px:
+                            raise AssertionError(
+                                f"Compact 1024x700 {budget['headerSelector']} height {header_h:.1f}px "
+                                f"> {header_max_px:.0f}px budget (excessive toolbar wrapping crushes spectra plots): {budget}"
+                            )
+                        if canvas_wrap_h < canvas_min_px:
+                            raise AssertionError(
+                                f"Compact 1024x700 {budget['canvasWrapSelector']} height {canvas_wrap_h:.1f}px "
+                                f"< {canvas_min_px:.0f}px minimum vertical budget: {budget}"
+                            )
+
+                        overlaps = check_layout_overlaps(page, "compact_toolbar_budget")
+                        overflow = check_horizontal_overflow(page)
+
+                        if overlaps:
+                            overlap_violations.extend(overlaps)
+                            raise AssertionError(
+                                f"Compact 1024x700 toolbar budget check has {len(overlaps)} bounding-box overlap(s): {overlaps[:3]}"
+                            )
+                        if overflow["hasOverflow"]:
+                            raise AssertionError(
+                                f"Compact 1024x700 toolbar budget check has horizontal overflow / clipped controls: {overflow}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"compact_toolbar_budget triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "viewport": compact_viewport,
+                            "scale": "CGM",
+                            "theme": "dark",
+                            "layout": "split",
+                            "header_selector": budget["headerSelector"],
+                            "header_height_px": header_h,
+                            "header_max_px": header_max_px,
+                            "canvas_wrap_selector": budget["canvasWrapSelector"],
+                            "canvas_wrap_height_px": canvas_wrap_h,
+                            "canvas_wrap_min_px": canvas_min_px,
+                            "canvas_height_px": (budget.get("canvas") or {}).get("height"),
+                            "tab_row_height_px": (budget.get("tabRow") or {}).get("height"),
+                            "context_row_height_px": (budget.get("contextRow") or {}).get("height"),
+                            "overlap_count": 0,
+                            "overflow": overflow,
+                            "spectra_canvas": spec_info,
+                        }
+
+                    def _after_compact_toolbar_budget() -> dict[str, Any]:
+                        page.set_viewport_size(orig_viewport)
+                        page.wait_for_timeout(300)
+                        restored = page.evaluate(
+                            "() => ({ width: window.innerWidth, height: window.innerHeight })"
+                        )
+                        if (
+                            restored["width"] != orig_viewport["width"]
+                            or restored["height"] != orig_viewport["height"]
+                        ):
+                            raise AssertionError(
+                                f"Failed to restore viewport {orig_viewport} after compact_toolbar_budget, got {restored}"
+                            )
+                        return {"restored_viewport": restored}
+
+                    try:
+                        record_step(
+                            "compact_toolbar_budget",
+                            _step_compact_toolbar_budget,
+                            screenshot_name="compact_toolbar_budget.png",
+                            page_ref=page,
+                            after_screenshot=_after_compact_toolbar_budget,
+                        )
+                    finally:
+                        # Always restore desktop viewport even if compact_toolbar_budget failed before after_screenshot
+                        try:
+                            page.set_viewport_size(orig_viewport)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()
