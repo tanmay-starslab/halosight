@@ -2,14 +2,17 @@ import {
   castSightlineRay,
   formatPhysicalLength,
   getPhysicalRayBounds,
+  resolveHostedBaseUrl,
   SCALE_PHYSICS,
+  toServerAssetUrl,
   unitToKpcFactor,
   type HostedComponentDetail,
   type HostedSightlineMeta,
 } from '../api/client';
 import { store } from '../state/store';
-import type { IonSpectrum, SpectralBand, StudioState } from '../types';
+import type { CosmicObject, IonSpectrum, SpectralBand, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
 
 const C_KMS = 299792.458;
 
@@ -280,6 +283,12 @@ export class SpectraPane {
   private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
   private onWindowMessageBound: (ev: MessageEvent) => void;
+  private onSelectSightlineBound: (ev: Event) => void;
+  private onStepSightlineBound: (ev: Event) => void;
+  private zoomModal: IonZoomModal;
+  private zoomIonId: string | null = null;
+  private prefetchedUrls = new Set<string>();
+  private prefetchTimer: number | null = null;
 
   // Slider refs
   private rUvInput!: HTMLInputElement;
@@ -294,12 +303,17 @@ export class SpectraPane {
   constructor() {
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
+    this.zoomModal = new IonZoomModal();
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
+    this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
+    this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.render();
     this.syncControls(store.get());
     this.syncProvenance(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
     window.addEventListener('message', this.onWindowMessageBound);
+    window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
+    window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
     void this.castRay();
 
     store.subscribe((state, changed) => {
@@ -355,6 +369,213 @@ export class SpectraPane {
     } else {
       store.selectSightline(null, rayPatch, { matchNearest: true });
     }
+  }
+
+  private handleSelectSightlineEvent(ev: Event): void {
+    const detail = (ev as CustomEvent<Record<string, unknown> | null>).detail;
+    if (!detail || typeof detail !== 'object') return;
+    if (detail.source === 'spectra-scrubber') return;
+
+    const rawSid =
+      typeof detail.sid === 'string' && detail.sid.trim().length > 0
+        ? detail.sid.trim()
+        : typeof detail.sightlineId === 'string' && detail.sightlineId.trim().length > 0
+          ? detail.sightlineId.trim()
+          : null;
+
+    const rawIdx = typeof detail.index === 'number' && Number.isInteger(detail.index) ? detail.index : null;
+    let targetSid = rawSid;
+    if (!targetSid && rawIdx !== null && this.activeHosted && this.activeHosted.entryIds.length > 0) {
+      const n = this.activeHosted.entryIds.length;
+      const wrapped = ((rawIdx % n) + n) % n;
+      targetSid = this.activeHosted.entryIds[wrapped] ?? null;
+    }
+    if (!targetSid) return;
+
+    const rayPatch: Partial<StudioState['ray']> = {};
+    const impactB = Number(detail.impactB);
+    const azimuthDeg = Number(detail.azimuthDeg);
+    const inclinationDeg = Number(detail.inclinationDeg);
+    if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
+    if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
+    if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
+
+    store.selectSightline(targetSid, Object.keys(rayPatch).length > 0 ? rayPatch : undefined);
+  }
+
+  private handleStepSightlineEvent(ev: Event): void {
+    if (this.zoomModal.isOpen()) return;
+    const detail = (ev as CustomEvent<{ delta?: number } | null>).detail;
+    const rawDelta = Number(detail?.delta);
+    if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
+    this.stepSightline(rawDelta < 0 ? -1 : 1);
+  }
+
+  selectHostedSightline(
+    target: { sid?: string; index?: number },
+    opts?: { dispatchEvent?: boolean },
+  ): void {
+    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) return;
+    const ids = this.activeHosted.entryIds;
+    const n = ids.length;
+    let nextIdx = -1;
+    let nextSid: string | null = null;
+
+    if (typeof target.index === 'number' && Number.isFinite(target.index)) {
+      nextIdx = ((Math.trunc(target.index) % n) + n) % n;
+      nextSid = ids[nextIdx] ?? null;
+    } else if (typeof target.sid === 'string' && target.sid.trim().length > 0) {
+      nextSid = target.sid.trim();
+      nextIdx = ids.indexOf(nextSid);
+    }
+    if (!nextSid) return;
+
+    uisfx.play('select');
+    store.selectSightline(nextSid);
+
+    if (opts?.dispatchEvent !== false) {
+      const st = store.get();
+      window.dispatchEvent(
+        new CustomEvent('cgs:select-sightline', {
+          detail: {
+            sid: nextSid,
+            sightlineId: nextSid,
+            index: nextIdx >= 0 ? nextIdx : this.activeHosted.sightlineIndex,
+            catalogSize: n,
+            objectId: st.activeObject.id,
+            bKpc: this.activeHosted.bKpc,
+            azimuthDeg: this.activeHosted.azimuthDeg,
+            inclinationDeg: this.activeHosted.inclinationDeg,
+            source: 'spectra-scrubber',
+          },
+        }),
+      );
+    }
+  }
+
+  stepSightline(delta: -1 | 1): void {
+    if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
+    const n = this.activeHosted.entryIds.length;
+    const nextIdx = (this.activeHosted.sightlineIndex + delta + n) % n;
+    this.selectHostedSightline({ index: nextIdx }, { dispatchEvent: true });
+  }
+
+  private prefetchAdjacentSightlines(object: CosmicObject, hosted: HostedSightlineMeta): void {
+    if (hosted.entryIds.length <= 1) return;
+    const baseUrl = resolveHostedBaseUrl(object);
+    if (!baseUrl) return;
+
+    if (this.prefetchTimer !== null) {
+      window.clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+
+    const n = hosted.entryIds.length;
+    const adjIndices = [
+      (hosted.sightlineIndex + 1) % n,
+      (hosted.sightlineIndex - 1 + n) % n,
+    ];
+    const adjSids = Array.from(
+      new Set(
+        adjIndices
+          .map((idx) => hosted.entryIds[idx])
+          .filter((sid): sid is string => Boolean(sid && sid !== hosted.sid)),
+      ),
+    );
+    if (adjSids.length === 0) return;
+
+    const runPrefetch = () => {
+      for (const sid of adjSids) {
+        const urls = [toServerAssetUrl(`${baseUrl}s/${encodeURIComponent(sid)}.bin`)];
+        if (baseUrl.startsWith('/portals/cgm/')) {
+          urls.push(toServerAssetUrl(`${baseUrl}c/${encodeURIComponent(sid)}.json`));
+        }
+        for (const url of urls) {
+          if (this.prefetchedUrls.has(url)) continue;
+          this.prefetchedUrls.add(url);
+          if (this.prefetchedUrls.size > 160) {
+            const oldest = this.prefetchedUrls.values().next().value;
+            if (oldest !== undefined) this.prefetchedUrls.delete(oldest);
+          }
+          void fetch(url, { priority: 'low' } as RequestInit).catch(() => {
+            this.prefetchedUrls.delete(url);
+          });
+        }
+      }
+    };
+
+    this.prefetchTimer = window.setTimeout(() => {
+      this.prefetchTimer = null;
+      const ric = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number })
+        .requestIdleCallback;
+      if (typeof ric === 'function') {
+        ric(runPrefetch, { timeout: 600 });
+      } else {
+        runPrefetch();
+      }
+    }, 110);
+  }
+
+  openIonZoom(spec: IonSpectrum): void {
+    this.selectedIonId = spec.ionId;
+    this.zoomIonId = spec.ionId;
+    this.syncInspector();
+    this.syncSelectedHighlight();
+    this.draw();
+
+    const st = store.get();
+    this.zoomModal.open({
+      spec,
+      hostedMeta: this.activeHosted,
+      detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
+      state: st,
+      sourceLabel: this.lastProvenance,
+      onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+    });
+  }
+
+  private applyLiveVoigtRefit(ionId: string, updated: IonVoigtRefitPayload): void {
+    const idx = this.spectra.findIndex((s) => s.ionId === ionId);
+    if (idx < 0) return;
+    const prev = this.spectra[idx];
+    this.spectra[idx] = {
+      ...prev,
+      voigtFit: new Float32Array(updated.voigtFit),
+      components: updated.components.map((c) => ({ ...c })),
+      logNTotal: updated.logNTotal,
+      ewMilliA: updated.ewMilliA,
+    };
+
+    if (this.activeHosted) {
+      const nextCompsByIon: Record<string, HostedComponentDetail[]> = {
+        ...this.activeHosted.componentsByIonId,
+        [ionId]: updated.components.map((c) => ({
+          v: c.vCenter,
+          dv: null,
+          logN: c.logN,
+          dlogN: null,
+          b: c.bDoppler,
+          db: null,
+          region: 0,
+          flag: 0,
+          ew: null,
+          isLowerLimit: false,
+          logNLo: null,
+        })),
+      };
+      let totalComponents = 0;
+      for (const list of Object.values(nextCompsByIon)) totalComponents += list.length;
+      this.activeHosted = {
+        ...this.activeHosted,
+        componentsByIonId: nextCompsByIon,
+        totalComponents,
+      };
+    }
+
+    this.syncProvenance(store.get());
+    this.syncInspector();
+    this.syncSelectedHighlight();
+    this.draw();
   }
 
   private buildCastKey(st: StudioState): string {
@@ -502,13 +723,28 @@ export class SpectraPane {
           </div>
           <div style="display:inline-flex;align-items:center;gap:4px;flex-shrink:0;">
             <span
+              class="sightline-scrubber"
               data-slot="sightline-nav"
               hidden
-              style="display:inline-flex;align-items:center;gap:3px;"
+              role="group"
+              aria-label="Hosted sightline scrubber"
             >
-              <button type="button" class="mini-pill-btn" data-action="prev-sightline" title="Previous hosted sightline" style="padding:0 6px;height:20px;">‹</button>
-              <span class="mono" data-slot="sightline-index" style="color:var(--text-muted);font-size:9.5px;min-width:42px;text-align:center;">1/1</span>
-              <button type="button" class="mini-pill-btn" data-action="next-sightline" title="Next hosted sightline" style="padding:0 6px;height:20px;">›</button>
+              <button
+                type="button"
+                data-action="prev-sightline"
+                title="Previous hosted sightline (←)"
+                aria-label="Previous hosted sightline"
+              >←</button>
+              <span
+                class="sightline-scrubber-index mono"
+                data-slot="sightline-index"
+              >Ray 1 / 1</span>
+              <button
+                type="button"
+                data-action="next-sightline"
+                title="Next hosted sightline (→)"
+                aria-label="Next hosted sightline"
+              >→</button>
             </span>
             <button
               type="button"
@@ -758,14 +994,33 @@ export class SpectraPane {
         </span>
         ${compsHtml}
       </div>
-      <button
-        type="button"
-        class="inspector-close-btn"
-        data-action="close-inspector"
-        title="Dismiss ion inspection (Esc)"
-        aria-label="Close ion inspection"
-      >×</button>
+      <div style="display:inline-flex;align-items:center;gap:5px;flex-shrink:0;">
+        <button
+          type="button"
+          class="primary-btn"
+          data-action="expand-ion"
+          title="Open high-res single-ion velocity zoom, Voigt decomposition &amp; O−C residuals (or double-click subplot)"
+          style="height:22px;padding:0 9px;font-size:10.5px;gap:4px;"
+        >
+          <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 2h4v4M6 14H2v-4M14 2L9.5 6.5M2 14l4.5-4.5"/>
+          </svg>
+          <span>Expand / Fit</span>
+        </button>
+        <button
+          type="button"
+          class="inspector-close-btn"
+          data-action="close-inspector"
+          title="Dismiss ion inspection (Esc)"
+          aria-label="Close ion inspection"
+        >×</button>
+      </div>
     `;
+
+    this.inspectorEl.querySelector('[data-action="expand-ion"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.openIonZoom(spec);
+    });
 
     this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -810,18 +1065,10 @@ export class SpectraPane {
     });
 
     this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', () => {
-      if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
-      const n = this.activeHosted.entryIds.length;
-      const prevIdx = (this.activeHosted.sightlineIndex - 1 + n) % n;
-      uisfx.play('select');
-      store.selectSightline(this.activeHosted.entryIds[prevIdx]);
+      this.stepSightline(-1);
     });
     this.el.querySelector('[data-action="next-sightline"]')?.addEventListener('click', () => {
-      if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
-      const n = this.activeHosted.entryIds.length;
-      const nextIdx = (this.activeHosted.sightlineIndex + 1) % n;
-      uisfx.play('select');
-      store.selectSightline(this.activeHosted.entryIds[nextIdx]);
+      this.stepSightline(1);
     });
     this.snapHostedBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -841,6 +1088,7 @@ export class SpectraPane {
       if (this.controlsOpen) this.setControlsOpen(false);
     });
     window.addEventListener('keydown', (e) => {
+      if (this.zoomModal.isOpen()) return;
       if (e.key === 'Escape') {
         if (this.controlsOpen) {
           this.setControlsOpen(false);
@@ -932,6 +1180,32 @@ export class SpectraPane {
       this.syncInspector();
       this.syncSelectedHighlight();
       this.draw();
+    });
+
+    // Double-click any ion subplot (or Detectability ion rail row) to open high-res Voigt zoom modal
+    this.canvas.addEventListener('dblclick', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const visible = this.getVisibleSpectra();
+      if (visible.length === 0) return;
+
+      if (this.viewMode === 'detectability') {
+        const dl = this.lastDetectLayout;
+        if (dl && dl.showRail && x >= dl.railX) {
+          const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
+          if (hit) {
+            e.preventDefault();
+            this.openIonZoom(hit.spec);
+          }
+        }
+        return;
+      }
+
+      const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+      if (!hit) return;
+      e.preventDefault();
+      this.openIonZoom(visible[hit.idx]);
     });
 
     // Crosshair hover interaction
@@ -1076,8 +1350,9 @@ export class SpectraPane {
 
     if (this.sightlineNavEl && this.sightlineIndexEl) {
       if (isHostedActive && this.activeHosted && this.activeHosted.catalogSize > 1) {
+        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         this.sightlineNavEl.hidden = false;
-        this.sightlineIndexEl.textContent = `${this.activeHosted.sightlineIndex + 1}/${this.activeHosted.catalogSize}`;
+        this.sightlineIndexEl.textContent = `Ray ${this.activeHosted.sightlineIndex + 1} / ${this.activeHosted.catalogSize} · b = ${bTxt}`;
       } else {
         this.sightlineNavEl.hidden = true;
       }
@@ -1198,10 +1473,27 @@ export class SpectraPane {
       this.lastProvenance = res.provenance;
       this.activeHosted = res.hosted ?? null;
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
-      this.syncControls(store.get());
+      const latestState = store.get();
+      this.syncControls(latestState);
       this.syncInspector();
       if (this.hoverVel === null) {
         this.syncSelectedHighlight();
+      }
+      if (this.activeHosted) {
+        this.prefetchAdjacentSightlines(latestState.activeObject, this.activeHosted);
+      }
+      if (this.zoomModal.isOpen() && this.zoomIonId) {
+        const refreshed = this.spectra.find((s) => s.ionId === this.zoomIonId);
+        if (refreshed) {
+          this.zoomModal.update({
+            spec: refreshed,
+            hostedMeta: this.activeHosted,
+            detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
+            state: latestState,
+            sourceLabel: this.lastProvenance,
+            onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+          });
+        }
       }
       this.draw();
     } catch {

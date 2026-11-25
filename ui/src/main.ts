@@ -84,7 +84,23 @@ function bootstrap(): void {
     }
 
     const st = store.get();
-    if (isInput || st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
+    const openOverlay = document.querySelector<HTMLElement>(
+      '.ion-zoom-backdrop.open, .modal-backdrop.open',
+    );
+    const hasOpenOverlay = Boolean(
+      openOverlay &&
+        !openOverlay.hidden &&
+        window.getComputedStyle(openOverlay).display !== 'none',
+    );
+    if (
+      isInput ||
+      st.paletteOpen ||
+      st.hdf5ModalOpen ||
+      st.helpModalOpen ||
+      st.updateModalOpen ||
+      hasOpenOverlay ||
+      Boolean(target?.closest('[role="dialog"]'))
+    ) {
       return;
     }
 
@@ -92,6 +108,12 @@ function bootstrap(): void {
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+      e.preventDefault();
+      const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
+      window.dispatchEvent(
+        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+      );
     } else if (e.key === '1') {
       uisfx.play('select');
       store.patch({ layoutMode: 'split' });

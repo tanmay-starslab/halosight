@@ -3,6 +3,32 @@ import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 
+const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
+const SAVED_SUITE_FILTER = 'SAVED';
+
+const STAR_OUTLINE_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_FILLED_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+
+function readSavedFavorites(): Set<string> {
+  try {
+    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return new Set<string>();
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set<string>();
+    return new Set(parsed.filter((v): v is string => typeof v === 'string' && v.length > 0));
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function writeSavedFavorites(favs: Set<string>): void {
+  try {
+    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(Array.from(favs)));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
 function objectMassMetric(obj: CosmicObject): number {
   if (obj.scale === 'ICM') return obj.m200c ?? obj.mstar ?? 0;
   return obj.mstar ?? obj.m200c ?? obj.boxSize ?? 0;
@@ -29,16 +55,40 @@ export class ScaleRail {
   private searchInput!: HTMLInputElement;
   private sortSelect!: HTMLSelectElement;
 
+  private favorites: Set<string>;
+  private favoritesVersion = 0;
   private lastListKey = '';
+  private lastViewKey = '';
   private lastScalesKey = '';
   private lastScale: ScaleId | null = null;
 
   constructor() {
+    this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
     this.render();
     this.sync(store.get());
     store.subscribe((state) => this.sync(state));
+    window.addEventListener('storage', (ev) => {
+      if (ev.key !== FAVORITES_STORAGE_KEY) return;
+      this.favorites = readSavedFavorites();
+      this.favoritesVersion += 1;
+      this.sync(store.get());
+    });
+  }
+
+  private toggleFavorite(objectId: string): boolean {
+    const nextFav = !this.favorites.has(objectId);
+    if (nextFav) {
+      this.favorites.add(objectId);
+    } else {
+      this.favorites.delete(objectId);
+    }
+    writeSavedFavorites(this.favorites);
+    this.favoritesVersion += 1;
+    uisfx.play(nextFav ? 'toggle-on' : 'toggle-off');
+    this.sync(store.get());
+    return nextFav;
   }
 
   private render(): void {
@@ -193,9 +243,11 @@ export class ScaleRail {
 
     if (state.railCollapsed) return;
 
-    const allForScale = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter(
-      (obj) => obj.scale === state.activeScale,
-    );
+    const allObjects = [...state.nativeSnapshots, ...CATALOG_OBJECTS];
+    const allForScale = allObjects.filter((obj) => obj.scale === state.activeScale);
+    const savedAll = allObjects.filter((obj) => this.favorites.has(obj.id));
+    const savedCount = savedAll.length;
+    const isSavedMode = state.suiteFilter === SAVED_SUITE_FILTER;
 
     const suiteCounts = new Map<string, number>();
     for (const obj of allForScale) {
@@ -206,16 +258,21 @@ export class ScaleRail {
       .sort((a, b) => b[1] - a[1])
       .map(([k]) => k);
 
-    const listKey = `${state.activeScale}|${state.suiteFilter}|${state.searchQuery}|${state.sortBy}|${state.nativeSnapshots.length}|${state.activeObject.id}`;
+    const viewKey = `${state.activeScale}|${state.suiteFilter}|${state.searchQuery}|${state.sortBy}`;
+    const listKey = `${viewKey}|${state.nativeSnapshots.length}|${state.activeObject.id}|fav:${this.favoritesVersion}`;
     if (listKey === this.lastListKey) return;
+    const preserveScroll = viewKey === this.lastViewKey;
+    const prevScrollTop = preserveScroll ? this.objectListEl.scrollTop : 0;
     this.lastListKey = listKey;
+    this.lastViewKey = viewKey;
 
     const pillsFrag = document.createDocumentFragment();
-    const makePill = (label: string, value: string) => {
+    const makePill = (label: string, value: string, extraClass = '', title?: string) => {
       const btn = document.createElement('button');
-      btn.className = `suite-pill${state.suiteFilter === value ? ' active' : ''}`;
+      btn.type = 'button';
+      btn.className = `suite-pill${extraClass ? ` ${extraClass}` : ''}${state.suiteFilter === value ? ' active' : ''}`;
       btn.textContent = label;
-      btn.title = value === 'ALL' ? 'Show all simulation suites' : `Filter by ${value}`;
+      btn.title = title ?? (value === 'ALL' ? 'Show all simulation suites' : `Filter by ${value}`);
       btn.addEventListener('click', () => {
         uisfx.play('select');
         store.patch({ suiteFilter: value });
@@ -223,6 +280,14 @@ export class ScaleRail {
       return btn;
     };
     pillsFrag.appendChild(makePill('All', 'ALL'));
+    pillsFrag.appendChild(
+      makePill(
+        `★ Saved (${savedCount})`,
+        SAVED_SUITE_FILTER,
+        `suite-pill-saved${savedCount > 0 ? ' has-saved' : ''}`,
+        `Show ${savedCount} bookmarked objects across all scales`,
+      ),
+    );
     for (const s of suiteKeys) {
       pillsFrag.appendChild(makePill(shortSuiteLabel(s), s));
     }
@@ -235,8 +300,9 @@ export class ScaleRail {
     }
 
     const q = state.searchQuery.trim().toLowerCase();
-    let filtered = allForScale.filter((obj) => {
-      if (state.suiteFilter !== 'ALL') {
+    const sourcePool = isSavedMode ? savedAll : allForScale;
+    let filtered = sourcePool.filter((obj) => {
+      if (!isSavedMode && state.suiteFilter !== 'ALL') {
         if (state.suiteFilter === 'CAMELS') {
           if (!obj.suite.startsWith('CAMELS')) return false;
         } else if (obj.suite !== state.suiteFilter) {
@@ -248,7 +314,8 @@ export class ScaleRail {
         obj.name.toLowerCase().includes(q) ||
         obj.suite.toLowerCase().includes(q) ||
         obj.massLabel.toLowerCase().includes(q) ||
-        obj.id.toLowerCase().includes(q)
+        obj.id.toLowerCase().includes(q) ||
+        (isSavedMode && obj.scale.toLowerCase().includes(q))
       );
     });
 
@@ -259,29 +326,80 @@ export class ScaleRail {
     }
 
     const scaleMeta = SCALES[state.activeScale];
-    this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
+    if (isSavedMode) {
+      this.objectCountEl.textContent = q
+        ? `${filtered.length} of ${savedCount} saved`
+        : `${savedCount} saved · ${allObjects.length} atlas`;
+    } else {
+      this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
+    }
 
     const frag = document.createDocumentFragment();
-    for (const obj of filtered) {
-      const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-      const item = document.createElement('button');
-      item.className = `object-item${state.activeObject.id === obj.id ? ' active' : ''}`;
-      item.dataset.objectId = obj.id;
-      item.innerHTML = `
-        <div class="object-name">${isLocal ? '⬡ ' : ''}${obj.name}</div>
-        <div class="object-meta">
-          <span>${obj.suite} · z=${obj.redshift.toFixed(1)}</span>
-          <span class="mono">${obj.massLabel}</span>
-        </div>
-      `;
-      item.addEventListener('click', () => {
-        uisfx.play('select');
-        store.selectObject(obj);
-      });
-      frag.appendChild(item);
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rail-empty-state';
+      empty.textContent = isSavedMode
+        ? q
+          ? 'No saved objects match this search.'
+          : 'No saved objects yet. Hover any row and click ★ to pin favorite halos, clusters, or volumes.'
+        : 'No matching objects.';
+      frag.appendChild(empty);
+    } else {
+      for (const obj of filtered) {
+        const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+        const isFav = this.favorites.has(obj.id);
+        const item = document.createElement('div');
+        item.className = `object-item${state.activeObject.id === obj.id ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
+        item.setAttribute('role', 'button');
+        item.tabIndex = 0;
+        item.dataset.objectId = obj.id;
+
+        const metaLeft = isSavedMode
+          ? `${obj.scale} · ${obj.suite} · z=${obj.redshift.toFixed(1)}`
+          : `${obj.suite} · z=${obj.redshift.toFixed(1)}`;
+
+        item.innerHTML = `
+          <div class="object-item-head">
+            <div class="object-name">${isLocal ? '⬡ ' : ''}${obj.name}</div>
+            <button
+              type="button"
+              class="rail-fav-btn${isFav ? ' is-fav' : ''}"
+              data-action="toggle-fav"
+              aria-pressed="${isFav}"
+              aria-label="${isFav ? `Remove ${obj.name} from saved objects` : `Save ${obj.name} to favorites`}"
+              title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
+            >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
+          </div>
+          <div class="object-meta">
+            <span>${metaLeft}</span>
+            <span class="mono">${obj.massLabel}</span>
+          </div>
+        `;
+
+        const favBtn = item.querySelector<HTMLButtonElement>('[data-action="toggle-fav"]');
+        favBtn?.addEventListener('click', (e) => {
+          e.stopPropagation();
+          this.toggleFavorite(obj.id);
+        });
+
+        item.addEventListener('click', () => {
+          uisfx.play('select');
+          store.selectObject(obj);
+        });
+        item.addEventListener('keydown', (e) => {
+          if (e.target !== item) return;
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            uisfx.play('select');
+            store.selectObject(obj);
+          }
+        });
+        frag.appendChild(item);
+      }
     }
     this.objectListEl.innerHTML = '';
     this.objectListEl.appendChild(frag);
+    this.objectListEl.scrollTop = prevScrollTop;
     if (this.lastScale !== null && this.lastScale !== state.activeScale) {
       this.objectListEl.classList.remove('scale-enter');
       void this.objectListEl.offsetWidth;
