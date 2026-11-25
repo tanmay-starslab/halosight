@@ -3108,56 +3108,72 @@ function forwardKeyToParent(e) {
 }
 
 window.addEventListener("keydown", (e) => {
-  const tag = e.target?.tagName;
+  if (e.isComposing) return;
+  const target = e.target;
+  const tag = target?.tagName;
   const typing =
     tag === "INPUT" ||
     tag === "TEXTAREA" ||
     tag === "SELECT" ||
-    Boolean(e.target?.isContentEditable);
+    Boolean(target?.isContentEditable) ||
+    Boolean(target?.closest?.("input, textarea, select"));
 
-  if (e.key === "Escape" && roiDragState) {
-    cancelActiveRoiDrag();
-    return;
+  if (e.key === "Escape") {
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    if (roiDragState) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelActiveRoiDrag();
+      return;
+    }
+    if (roiMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      setRoiMode(false);
+      return;
+    }
+    if (drawerOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      setDrawerOpen(false);
+      return;
+    }
   }
 
-  if (e.key === "Escape" && roiMode) {
-    setRoiMode(false);
-    return;
-  }
-
-  if (e.key === "Escape" && drawerOpen) {
-    setDrawerOpen(false);
-    return;
-  }
-
-  const lower = typeof e.key === "string" ? e.key.toLowerCase() : "";
+  const key = typeof e.key === "string" ? e.key : "";
+  const lower = key.toLowerCase();
+  const code = typeof e.code === "string" ? e.code : "";
   const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
   if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b")) {
     e.preventDefault();
+    e.stopPropagation();
     forwardKeyToParent(e);
     return;
   }
 
   if (typing) return;
 
-  if (e.key === "Escape") {
+  if (key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
     forwardKeyToParent(e);
     return;
   }
 
   if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
     if (
-      e.code === "Digit1" ||
-      e.code === "Digit2" ||
-      e.code === "Digit3" ||
-      e.key === "1" ||
-      e.key === "2" ||
-      e.key === "3" ||
-      e.key === "ArrowLeft" ||
-      e.key === "ArrowRight"
+      code === "Digit1" ||
+      code === "Digit2" ||
+      code === "Digit3" ||
+      key === "1" ||
+      key === "2" ||
+      key === "3" ||
+      key === "ArrowLeft" ||
+      key === "ArrowRight"
     ) {
       e.preventDefault();
+      e.stopPropagation();
       forwardKeyToParent(e);
       return;
     }
@@ -3166,17 +3182,17 @@ window.addEventListener("keydown", (e) => {
 
   if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-  const isQuestion = e.key === "?" || (e.shiftKey && e.code === "Slash");
+  const isQuestion = key === "?" || (e.shiftKey && code === "Slash");
   const isUnshiftedGlobal =
     !e.shiftKey &&
-    (e.key === "\\" ||
-      e.code === "Backslash" ||
-      e.key === "[" ||
-      e.key === "]" ||
-      e.key === "1" ||
-      e.key === "2" ||
-      e.key === "3" ||
-      e.key === "0" ||
+    (key === "\\" ||
+      code === "Backslash" ||
+      key === "[" ||
+      key === "]" ||
+      key === "1" ||
+      key === "2" ||
+      key === "3" ||
+      key === "0" ||
       lower === "t" ||
       lower === "e" ||
       lower === "p" ||
@@ -3188,6 +3204,7 @@ window.addEventListener("keydown", (e) => {
 
   if (isQuestion || isUnshiftedGlobal) {
     e.preventDefault();
+    e.stopPropagation();
     forwardKeyToParent(e);
     return;
   }
@@ -3200,7 +3217,7 @@ window.addEventListener("keydown", (e) => {
     e.preventDefault();
     setRoiMode(!roiMode);
   }
-});
+}, true);
 
 let headObserver = null;
 let orbitObserver = null;

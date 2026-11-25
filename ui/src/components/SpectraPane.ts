@@ -54,6 +54,8 @@ import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
 
 const C_KMS = 299792.458;
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_SANS = UI_FONT;
+const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
 
 function sanitizeDots(text: string): string {
   return text.replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
@@ -157,20 +159,208 @@ interface GridLayout {
   cellH: number;
 }
 
+interface StackStripLayout {
+  spec: IonSpectrum;
+  idx: number;
+  y: number;
+  h: number;
+  plotY: number;
+  plotH: number;
+}
+
 interface StackLayout {
-  cardX: number;
-  cardY: number;
-  cardW: number;
-  cardH: number;
-  headerH: number;
-  leftGutterW: number;
-  rightGutterW: number;
+  w: number;
+  h: number;
+  padLeft: number;
+  padRight: number;
+  padTop: number;
+  padBottom: number;
+  leftLabelW: number;
+  rightMetricW: number;
   plotX: number;
+  plotY: number;
   plotW: number;
-  stackTop: number;
-  stackH: number;
-  stripH: number;
-  count: number;
+  plotH: number;
+  axisY: number;
+  vWin: number;
+  strips: StackStripLayout[];
+}
+
+interface CaliperKinematicsEntry {
+  ewMa: number;
+  logNAod: number;
+  saturated: boolean;
+}
+
+interface CaliperDragState {
+  pointerId: number;
+  startX: number;
+  startY: number;
+  startVel: number;
+  movedPx: number;
+  dragging: boolean;
+}
+
+const STACK_ION_ORDER: ReadonlyArray<string> = [
+  'HI_1216',
+  'MgII_2796',
+  'SiII_1260',
+  'CII_1335',
+  'SiIII_1206',
+  'CIII_977',
+  'SiIV_1394',
+  'CIV_1548',
+  'NV_1239',
+  'OVI_1032',
+  'NeVIII_770',
+  'MgX_610',
+  'MgX_625',
+  'OVII_21.6',
+  'OVIII_18.97',
+  'NeIX_13.45',
+  'FeXVII_15.01',
+  'FeXXV_1.85',
+];
+
+const STACK_SPECIES_ORDER: ReadonlyArray<string> = [
+  'HI',
+  'MgII',
+  'SiII',
+  'CII',
+  'SiIII',
+  'CIII',
+  'SiIV',
+  'CIV',
+  'NV',
+  'OVI',
+  'NeVIII',
+  'MgX',
+  'OVII',
+  'OVIII',
+  'NeIX',
+  'FeXVII',
+  'FeXXV',
+];
+
+const STACK_ION_RANK_BY_NORM = new Map<string, number>();
+STACK_ION_ORDER.forEach((id, i) => {
+  STACK_ION_RANK_BY_NORM.set(id.toLowerCase().replace(/[\s_-]+/g, ''), i);
+});
+
+const STACK_SPECIES_RANK = new Map<string, number>();
+STACK_SPECIES_ORDER.forEach((sp, i) => {
+  STACK_SPECIES_RANK.set(sp.toLowerCase(), i);
+});
+
+function getStackIonRank(spec: IonSpectrum): number {
+  const normId = (spec.ionId || '').toLowerCase().replace(/[\s_-]+/g, '');
+  const exactId = STACK_ION_RANK_BY_NORM.get(normId);
+  if (exactId !== undefined) return exactId;
+  const normLbl = (spec.label || '').toLowerCase().replace(/[\s_-]+/g, '');
+  const exactLbl = STACK_ION_RANK_BY_NORM.get(normLbl);
+  if (exactLbl !== undefined) return exactLbl;
+  const sp = (spec.label || spec.ionId || '').split(/[\s_]+/)[0]?.toLowerCase() ?? '';
+  const spRank = STACK_SPECIES_RANK.get(sp);
+  if (spRank !== undefined) return 100 + spRank;
+  return 999;
+}
+
+function formatSignedVelocity(v: number): string {
+  const rounded = Math.round(v);
+  if (rounded === 0) return '0';
+  return rounded > 0 ? `+${rounded}` : `${rounded}`;
+}
+
+function formatCaliperEw(ewMa: number): string {
+  if (!Number.isFinite(ewMa) || ewMa <= 0.04) return '0.0';
+  if (ewMa >= 100) return String(Math.round(ewMa));
+  return ewMa.toFixed(1);
+}
+
+function interpolateFluxAtVelocity(
+  vel: Float32Array,
+  flux: Float32Array,
+  vTarget: number,
+  ascending: boolean,
+): number {
+  const n = Math.min(vel.length, flux.length);
+  if (n === 0) return 1;
+  if (n === 1) return flux[0] ?? 1;
+  const getV = (idx: number) => (ascending ? vel[idx] : vel[n - 1 - idx]);
+  const getF = (idx: number) => (ascending ? flux[idx] : flux[n - 1 - idx]);
+
+  if (vTarget <= getV(0)) return getF(0);
+  if (vTarget >= getV(n - 1)) return getF(n - 1);
+
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (getV(mid) <= vTarget) lo = mid;
+    else hi = mid;
+  }
+  const v0 = getV(lo);
+  const v1 = getV(hi);
+  const span = v1 - v0;
+  const frac = span > 1e-9 ? Math.max(0, Math.min(1, (vTarget - v0) / span)) : 0;
+  return getF(lo) + frac * (getF(hi) - getF(lo));
+}
+
+function computeWindowedKinematicsForIon(
+  spec: IonSpectrum,
+  vMinRaw: number,
+  vMaxRaw: number,
+  snr: number,
+): CaliperKinematicsEntry {
+  const vLo = Math.min(vMinRaw, vMaxRaw);
+  const vHi = Math.max(vMinRaw, vMaxRaw);
+  const vel = spec.velocity;
+  const n = vel.length;
+  if (n < 2 || !(vHi > vLo)) {
+    return { ewMa: 0, logNAod: 0, saturated: false };
+  }
+
+  const fluxSource =
+    spec.intrinsic.length === n
+      ? spec.intrinsic
+      : spec.voigtFit.length === n
+        ? spec.voigtFit
+        : spec.noisy;
+  if (fluxSource.length < 2) {
+    return { ewMa: 0, logNAod: 0, saturated: false };
+  }
+
+  const ascending = vel[n - 1] >= vel[0];
+  const domainMin = ascending ? vel[0] : vel[n - 1];
+  const domainMax = ascending ? vel[n - 1] : vel[0];
+  const clampLo = Math.max(domainMin, vLo);
+  const clampHi = Math.min(domainMax, vHi);
+  if (!(clampHi > clampLo)) {
+    return { ewMa: 0, logNAod: 0, saturated: false };
+  }
+
+  const vSlice: number[] = [clampLo];
+  const fSlice: number[] = [interpolateFluxAtVelocity(vel, fluxSource, clampLo, ascending)];
+
+  for (let i = 0; i < n; i++) {
+    const srcIdx = ascending ? i : n - 1 - i;
+    const vi = vel[srcIdx];
+    if (vi > clampLo && vi < clampHi) {
+      vSlice.push(vi);
+      fSlice.push(fluxSource[srcIdx]);
+    }
+  }
+
+  vSlice.push(clampHi);
+  fSlice.push(interpolateFluxAtVelocity(vel, fluxSource, clampHi, ascending));
+
+  const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+  const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, snr);
+  return {
+    ewMa: kin.ewMa,
+    logNAod: kin.logNAod,
+    saturated: kin.saturated,
+  };
 }
 
 interface DetectabilityLayout {
@@ -854,6 +1044,87 @@ function ensureObservatoryStyles(): void {
       border-color: var(--border-hairline);
       color: var(--text-muted);
     }
+    .spectra-view-toggle {
+      flex-shrink: 0;
+    }
+    .spectra-caliper-badge {
+      position: absolute;
+      top: 6px;
+      left: 8px;
+      height: 24px;
+      padding: 0 3px 0 8px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(20, 18, 13, 0.94);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      border: 1px solid rgba(220, 168, 67, 0.56);
+      box-shadow: var(--shadow-float);
+      color: #f5dfa8;
+      white-space: nowrap;
+      z-index: 8;
+    }
+    .spectra-caliper-badge[hidden] {
+      display: none !important;
+    }
+    [data-theme='light'] .spectra-caliper-badge {
+      background: rgba(255, 253, 247, 0.96);
+      border-color: rgba(154, 101, 8, 0.52);
+      color: #5c3b00;
+      box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+    }
+    .spectra-caliper-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--gold);
+      flex-shrink: 0;
+    }
+    .spectra-caliper-text {
+      letter-spacing: -0.01em;
+    }
+    .spectra-caliper-clear {
+      height: 18px;
+      padding: 0 6px;
+      border-radius: 5px;
+      font-family: ${UI_SANS};
+      font-size: 10.5px;
+      font-weight: 600;
+      background: rgba(220, 168, 67, 0.16);
+      border: 1px solid rgba(220, 168, 67, 0.44);
+      color: #f8e7bc;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .spectra-caliper-clear:hover {
+      background: var(--gold);
+      border-color: var(--gold);
+      color: #090a0d;
+    }
+    .spectra-caliper-clear:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+    [data-theme='light'] .spectra-caliper-clear {
+      background: rgba(154, 101, 8, 0.12);
+      border-color: rgba(154, 101, 8, 0.44);
+      color: #5c3b00;
+    }
+    [data-theme='light'] .spectra-caliper-clear:hover {
+      background: #9a6508;
+      border-color: #9a6508;
+      color: #ffffff;
+    }
+    .spectra-hover-readout.caliper-offset {
+      top: 36px;
+    }
     @media (max-width: 1180px) {
       .spectra-toolbar {
         padding: 4px 8px;
@@ -870,37 +1141,33 @@ function ensureObservatoryStyles(): void {
       }
       .spectra-root .sightline-scrubber {
         height: 22px;
-        padding: 1px 5px 1px 2px;
+        padding: 1px 4px 1px 2px;
         gap: 2px;
       }
       .spectra-root .sightline-scrubber button {
         min-width: 16px;
         height: 18px;
         padding: 0 2px;
+        font-size: 11px;
       }
       .spectra-root .sightline-scrubber-index,
       .spectra-root .sightline-scrubber-b,
       .spectra-root .sightline-b-solo {
         font-size: 10px;
+        padding: 0 2px;
       }
       .spectra-row-context {
         padding-top: 4px;
-        gap: 3px 5px;
+        gap: 3px 4px;
+        justify-content: flex-start;
       }
       .spectra-context-left,
       .spectra-context-right {
-        gap: 4px;
+        display: contents;
       }
-      .spectra-row-context .segmented-btn {
-        height: 21px;
-        padding: 0 6px;
+      .spectra-telemetry-content {
         font-size: 10.5px;
-      }
-      .spectra-row-context .spectra-telemetry-pill,
-      .spectra-row-context .mini-pill-btn {
-        height: 21px;
-        padding: 0 6px;
-        font-size: 10.5px;
+        gap: 3px;
       }
       .spectra-toolbar .spectra-controls-popover {
         left: 8px;
@@ -936,6 +1203,14 @@ export class SpectraPane {
   private spectraLayoutGroupEl!: HTMLElement;
   private spectraContextRowEl!: HTMLElement;
   private provenanceFooterEl!: HTMLElement;
+  private caliperReadoutEl!: HTMLElement;
+  private caliperTextEl!: HTMLElement;
+  private caliperClearBtn!: HTMLButtonElement;
+  private caliperRange: [number, number] | null = null;
+  private caliperDrag: CaliperDragState | null = null;
+  private lastStackLayout: StackLayout | null = null;
+  private suppressNextCanvasClick = false;
+  private pendingStackClickTimer: number | null = null;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
   private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
@@ -1090,9 +1365,11 @@ export class SpectraPane {
 
       if (needsCast) {
         this.lastCastKey = nextKey;
+        this.clampCaliperToWindow(state.spectraControls.velWindow);
         this.syncAnalysisView(state);
         this.scheduleCast();
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
+        this.clampCaliperToWindow(state.spectraControls.velWindow);
         this.syncProvenance(state);
         this.syncComparisonUi();
         this.syncInspector();
@@ -1121,6 +1398,9 @@ export class SpectraPane {
   setSpectraViewMode(mode: SpectraLayoutMode): void {
     const next: SpectraLayoutMode = mode === 'stack' ? 'stack' : 'grid';
     this.spectraLayoutMode = next;
+    this.caliperDrag = null;
+    this.suppressNextCanvasClick = false;
+    this.cancelPendingStackClick();
     this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
       const isActive = btn.dataset.spectraView === next;
       btn.classList.toggle('active', isActive);
@@ -1129,6 +1409,8 @@ export class SpectraPane {
     this.hoverIonIdx = null;
     this.hoverVel = null;
     this.hoverReadout?.classList.remove('visible');
+    this.syncCaliperBadge();
+    this.syncSelectedHighlight();
     if (this.viewMode === 'spectra') {
       this.draw();
     }
@@ -1183,6 +1465,8 @@ export class SpectraPane {
     if (e.key === 'Escape') {
       if (this.controlsOpen) {
         this.setControlsOpen(false);
+      } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
+        this.clearCaliper();
       } else if (this.selectedIonId) {
         this.selectedIonId = null;
         this.syncInspector();
@@ -1671,7 +1955,7 @@ export class SpectraPane {
 
             <div class="segmented spectra-layout-toggle" role="group" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
               <button type="button" class="segmented-btn active" data-spectra-view="grid" aria-pressed="true" title="Multi-panel grid view (V)">Grid</button>
-              <button type="button" class="segmented-btn" data-spectra-view="stack" aria-pressed="false" title="Aligned multi-ion velocity stack (V)">Stack</button>
+              <button type="button" class="segmented-btn" data-spectra-view="stack" aria-pressed="false" title="Aligned multi-ion velocity stack &amp; drag caliper (V)">Stack</button>
             </div>
 
             <div class="spectra-popover-anchor">
@@ -1873,6 +2157,22 @@ export class SpectraPane {
           </div>
           <div class="detect-ion-list" data-obs-ion-list></div>
         </aside>
+        <div
+          class="spectra-caliper-badge mono"
+          data-caliper-readout
+          hidden
+          role="status"
+          aria-live="polite"
+        >
+          <span class="spectra-caliper-dot" aria-hidden="true"></span>
+          <span class="spectra-caliper-text" data-slot="caliper-text">Caliper [-120, +120] km/s</span>
+          <button
+            type="button"
+            class="spectra-caliper-clear"
+            data-action="clear-caliper"
+            title="Clear velocity integration caliper (Esc or double-click)"
+          >Clear</button>
+        </div>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
       </div>
 
@@ -1897,6 +2197,9 @@ export class SpectraPane {
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
+    this.caliperReadoutEl = this.el.querySelector('[data-caliper-readout]')!;
+    this.caliperTextEl = this.el.querySelector('[data-slot="caliper-text"]')!;
+    this.caliperClearBtn = this.el.querySelector('[data-action="clear-caliper"]')!;
     this.inspectorEl = this.el.querySelector('[data-slot="ion-inspector"]')!;
     this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
     this.provenanceFooterEl = this.el.querySelector('[data-slot="provenance-bar"]')!;
@@ -2139,58 +2442,158 @@ export class SpectraPane {
     return { cols, rows, pad, cellW, cellH };
   }
 
-  private computeStackLayout(w: number, h: number, count: number): StackLayout {
-    const cardX = 10;
-    const cardY = 8;
-    const bottomAxisH = 36;
-    const cardW = Math.max(180, w - 20);
-    const cardH = Math.max(60, h - cardY - bottomAxisH);
-    const headerH = cardH >= 190 ? 20 : 0;
-    const leftGutterW = cardW >= 500 ? 96 : cardW >= 390 ? 84 : 68;
-    const rightGutterW = cardW >= 500 ? 82 : cardW >= 390 ? 70 : 54;
-    const plotX = cardX + leftGutterW;
-    const plotW = Math.max(80, cardW - leftGutterW - rightGutterW);
-    const stackTop = cardY + headerH;
-    const stackH = Math.max(30, cardH - headerH);
-    const stripH = stackH / Math.max(1, count);
+  setSpectraLayout(layout: 'grid' | 'stack'): void {
+    const next: SpectraLayoutMode = layout === 'stack' ? 'stack' : 'grid';
+    if (next !== this.spectraLayoutMode) uisfx.play('select');
+    this.setSpectraViewMode(next);
+  }
+
+  private cancelPendingStackClick(): void {
+    if (this.pendingStackClickTimer !== null) {
+      window.clearTimeout(this.pendingStackClickTimer);
+      this.pendingStackClickTimer = null;
+    }
+  }
+
+  private clampCaliperToWindow(vWin: number): void {
+    if (!this.caliperRange) return;
+    const vLo = Math.max(-vWin, Math.min(vWin, this.caliperRange[0]));
+    const vHi = Math.max(-vWin, Math.min(vWin, this.caliperRange[1]));
+    if (vHi - vLo < 2) {
+      this.caliperRange = null;
+    } else {
+      this.caliperRange = [vLo, vHi];
+    }
+    this.syncCaliperBadge();
+  }
+
+  clearCaliper(): void {
+    const hadCaliper = this.caliperRange !== null || this.caliperDrag !== null;
+    this.caliperRange = null;
+    this.caliperDrag = null;
+    this.cancelPendingStackClick();
+    this.syncCaliperBadge();
+    if (hadCaliper) {
+      uisfx.play('click');
+      this.draw();
+    }
+  }
+
+  private syncCaliperBadge(): void {
+    if (!this.caliperReadoutEl || !this.caliperTextEl || !this.caliperClearBtn) return;
+    const visible =
+      this.viewMode === 'spectra' &&
+      this.spectraLayoutMode === 'stack' &&
+      this.caliperRange !== null;
+    this.caliperReadoutEl.hidden = !visible;
+    this.hoverReadout.classList.toggle('caliper-offset', visible);
+    if (visible && this.caliperRange) {
+      const [v1, v2] = this.caliperRange;
+      const s1 = formatSignedVelocity(Math.min(v1, v2));
+      const s2 = formatSignedVelocity(Math.max(v1, v2));
+      this.caliperTextEl.textContent = `Caliper [${s1}, ${s2}] km/s`;
+      this.caliperClearBtn.setAttribute('aria-label', `Clear caliper [${s1}, ${s2}] km/s`);
+    }
+  }
+
+  private getOrderedStackSpectra(): IonSpectrum[] {
+    const visible = this.getVisibleSpectra();
+    return visible
+      .map((spec, idx) => ({ spec, idx, rank: getStackIonRank(spec) }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.idx - b.idx))
+      .map((item) => item.spec);
+  }
+
+  private computeStackLayout(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    ordered: IonSpectrum[],
+    vWin: number,
+    _caliperActive: boolean,
+  ): StackLayout {
+    const padLeft = 8;
+    const padRight = 8;
+    // Consistent top lane hosts either the subtle stack header or the floating [data-caliper-readout] badge with zero layout shift
+    const padTop = 32;
+    const padBottom = 34;
+
+    // Measure left ion label width at 12px semibold so full ion + rest wavelength never clips
+    ctx.font = `600 12px ${UI_SANS}`;
+    let maxLabelW = 0;
+    for (const s of ordered) {
+      const lw = ctx.measureText(s.label).width;
+      if (lw > maxLabelW) maxLabelW = lw;
+    }
+    const leftLabelW = Math.max(84, Math.min(116, Math.ceil(maxLabelW) + 22));
+
+    // Consistent right column width prevents any horizontal jump when dragging or clearing the caliper
+    const rightMetricW = w >= 560 ? 140 : w >= 460 ? 124 : 106;
+
+    const plotX = padLeft + leftLabelW;
+    const plotY = padTop;
+    const plotW = Math.max(100, w - plotX - rightMetricW - padRight);
+    const plotH = Math.max(80, h - padTop - padBottom);
+    const count = Math.max(1, ordered.length);
+    const stripGap = plotH / count < 34 ? 1 : 2;
+    const stripH = Math.max(16, (plotH - stripGap * (count - 1)) / count);
+
+    const strips: StackStripLayout[] = ordered.map((spec, idx) => {
+      const y = plotY + idx * (stripH + stripGap);
+      const innerPadY = stripH >= 36 ? 3 : 2;
+      const sPlotY = y + innerPadY;
+      const sPlotH = Math.max(10, stripH - innerPadY * 2);
+      return {
+        spec,
+        idx,
+        y,
+        h: stripH,
+        plotY: sPlotY,
+        plotH: sPlotH,
+      };
+    });
+
+    const lastStrip = strips[strips.length - 1];
+    const axisY = lastStrip ? lastStrip.y + lastStrip.h : plotY + plotH;
+
     return {
-      cardX,
-      cardY,
-      cardW,
-      cardH,
-      headerH,
-      leftGutterW,
-      rightGutterW,
+      w,
+      h,
+      padLeft,
+      padRight,
+      padTop,
+      padBottom,
+      leftLabelW,
+      rightMetricW,
       plotX,
+      plotY,
       plotW,
-      stackTop,
-      stackH,
-      stripH,
-      count,
+      plotH: Math.max(20, axisY - plotY),
+      axisY,
+      vWin,
+      strips,
     };
   }
 
-  private hitTestStackRow(
+  private stackXToVel(x: number, layout: StackLayout): number {
+    const frac = Math.max(0, Math.min(1, (x - layout.plotX) / Math.max(1, layout.plotW)));
+    return (frac * 2 - 1) * layout.vWin;
+  }
+
+  private hitTestStackStrip(
     x: number,
     y: number,
-    rectW: number,
-    rectH: number,
-    ordered: IonSpectrum[],
-  ): { idx: number; layout: StackLayout; inPlot: boolean } | null {
-    if (ordered.length === 0) return null;
-    const layout = this.computeStackLayout(rectW, rectH, ordered.length);
-    if (
-      x < layout.cardX ||
-      x > layout.cardX + layout.cardW ||
-      y < layout.stackTop ||
-      y > layout.stackTop + layout.stackH
-    ) {
-      return null;
+    layout: StackLayout,
+  ): { strip: StackStripLayout; inPlot: boolean; vel: number } | null {
+    if (x < layout.padLeft || x > layout.w - layout.padRight) return null;
+    for (const strip of layout.strips) {
+      if (y >= strip.y && y <= strip.y + strip.h + 2) {
+        const inPlot = x >= layout.plotX && x <= layout.plotX + layout.plotW;
+        const vel = this.stackXToVel(x, layout);
+        return { strip, inPlot, vel };
+      }
     }
-    const idx = Math.floor((y - layout.stackTop) / layout.stripH);
-    if (idx < 0 || idx >= ordered.length) return null;
-    const inPlot = x >= layout.plotX && x <= layout.plotX + layout.plotW;
-    return { idx, layout, inPlot };
+    return null;
   }
 
   private hitTestSpectraCell(
@@ -2499,6 +2902,18 @@ export class SpectraPane {
     window.addEventListener('click', this.onWindowClickBound);
     window.addEventListener('keydown', this.onWindowKeyDownBound);
 
+    this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextLayout = btn.dataset.spectraView === 'stack' ? 'stack' : 'grid';
+        this.setSpectraLayout(nextLayout);
+      });
+    });
+
+    this.caliperClearBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.clearCaliper();
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const rawView = btn.dataset.view;
@@ -2534,6 +2949,9 @@ export class SpectraPane {
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
         this.analysisView.setVisible(isAnalysis);
+        this.caliperDrag = null;
+        this.cancelPendingStackClick();
+        this.syncCaliperBadge();
         this.syncComparisonUi();
         this.syncInspector();
         if (isDetectability) {
@@ -2553,14 +2971,6 @@ export class SpectraPane {
       btn.addEventListener('click', () => {
         uisfx.play('select');
         store.updateSpectraControls({ bandFilter: btn.dataset.band as 'ALL' | SpectralBand });
-      });
-    });
-
-    this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next: SpectraLayoutMode = btn.dataset.spectraView === 'stack' ? 'stack' : 'grid';
-        if (next !== this.spectraLayoutMode) uisfx.play('select');
-        this.setSpectraViewMode(next);
       });
     });
 
@@ -2587,8 +2997,79 @@ export class SpectraPane {
       void this.copyLatexTable();
     });
 
-    // Click-to-inspect ion subplot (Grid) or click-to-zoom ion strip (Stack) & Detectability ion rail
+    // Interactive drag velocity caliper in Stack mode (horizontal drag >= 6px selects [v_min, v_max])
+    this.canvas.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (this.viewMode !== 'spectra' || this.spectraLayoutMode !== 'stack') return;
+      const sl = this.lastStackLayout;
+      if (!sl || sl.strips.length === 0) return;
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      if (y < sl.plotY || y > sl.axisY + 4) return;
+      if (x < sl.plotX - 4 || x > sl.plotX + sl.plotW + 4) return;
+
+      const startVel = this.stackXToVel(x, sl);
+      this.caliperDrag = {
+        pointerId: e.pointerId,
+        startX: x,
+        startY: y,
+        startVel,
+        movedPx: 0,
+        dragging: false,
+      };
+      try {
+        this.canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture failures in synthetic environments
+      }
+    });
+
+    const finishCaliperDrag = (e: PointerEvent, cancelled: boolean) => {
+      const drag = this.caliperDrag;
+      if (!drag) return;
+      if (drag.pointerId !== 0 && e.pointerId !== 0 && drag.pointerId !== e.pointerId) return;
+      try {
+        if (this.canvas.hasPointerCapture(e.pointerId)) {
+          this.canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      this.caliperDrag = null;
+      if (cancelled) {
+        this.draw();
+        return;
+      }
+      if (drag.dragging) {
+        this.suppressNextCanvasClick = true;
+        const sl = this.lastStackLayout;
+        if (sl) {
+          const rect = this.canvas.getBoundingClientRect();
+          const x = e.clientX - rect.left;
+          const endVel = this.stackXToVel(x, sl);
+          const vLo = Math.min(drag.startVel, endVel);
+          const vHi = Math.max(drag.startVel, endVel);
+          if (vHi - vLo >= 2) {
+            this.caliperRange = [vLo, vHi];
+            uisfx.play('select');
+          }
+        }
+        this.syncCaliperBadge();
+        this.hoverReadout.classList.remove('visible');
+        this.draw();
+      }
+    };
+
+    this.canvas.addEventListener('pointerup', (e) => finishCaliperDrag(e, false));
+    this.canvas.addEventListener('pointercancel', (e) => finishCaliperDrag(e, true));
+
+    // Click-to-inspect ion subplot (Grid & Detectability) or open IonZoomModal (Stack single-click)
     this.canvas.addEventListener('click', (e) => {
+      if (this.suppressNextCanvasClick) {
+        this.suppressNextCanvasClick = false;
+        return;
+      }
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
@@ -2614,12 +3095,22 @@ export class SpectraPane {
       }
 
       if (this.spectraLayoutMode === 'stack') {
-        const ordered = this.getStackOrderedSpectra(visible);
-        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
+        const sl = this.lastStackLayout;
+        if (!sl) return;
+        const hit = this.hitTestStackStrip(x, y, sl);
         if (!hit) return;
-        const spec = ordered[hit.idx];
-        uisfx.play('select');
-        this.openIonZoom(spec);
+        const spec = hit.strip.spec;
+        if (this.caliperRange !== null) {
+          // Allow double-click to clear an active caliper without opening IonZoomModal
+          this.cancelPendingStackClick();
+          if (e.detail >= 2) return;
+          this.pendingStackClickTimer = window.setTimeout(() => {
+            this.pendingStackClickTimer = null;
+            this.openIonZoom(spec);
+          }, 220);
+        } else {
+          this.openIonZoom(spec);
+        }
         return;
       }
 
@@ -2635,7 +3126,7 @@ export class SpectraPane {
       this.draw();
     });
 
-    // Double-click any ion subplot (or Detectability ion rail row) to open high-res Voigt zoom modal
+    // Double-click any ion subplot (or clear active caliper in Stack mode)
     this.canvas.addEventListener('dblclick', (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -2656,13 +3147,18 @@ export class SpectraPane {
       }
 
       if (this.spectraLayoutMode === 'stack') {
-        const ordered = this.getStackOrderedSpectra(visible);
-        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
+        this.cancelPendingStackClick();
+        if (this.caliperRange !== null) {
+          e.preventDefault();
+          this.clearCaliper();
+          return;
+        }
+        const sl = this.lastStackLayout;
+        if (!sl) return;
+        const hit = this.hitTestStackStrip(x, y, sl);
         if (!hit) return;
         e.preventDefault();
-        if (!this.zoomModal.isOpen()) {
-          this.openIonZoom(ordered[hit.idx]);
-        }
+        this.openIonZoom(hit.strip.spec);
         return;
       }
 
@@ -2722,18 +3218,46 @@ export class SpectraPane {
       }
 
       if (this.spectraLayoutMode === 'stack') {
-        const ordered = this.getStackOrderedSpectra(visible);
-        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
-        if (hit) {
-          this.canvas.style.cursor = 'pointer';
-          const { idx, layout, inPlot } = hit;
-          const vWin = store.get().spectraControls.velWindow;
-          const spec = ordered[idx];
-          this.hoverIonIdx = idx;
+        const sl = this.lastStackLayout;
+        if (!sl || sl.strips.length === 0) return;
 
-          if (inPlot) {
-            const localX = (x - layout.plotX) / Math.max(1, layout.plotW);
-            this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
+        // Active horizontal drag caliper update
+        if (
+          this.caliperDrag &&
+          (this.caliperDrag.pointerId === e.pointerId || this.caliperDrag.pointerId === 0 || e.pointerId === 0)
+        ) {
+          const dx = Math.abs(x - this.caliperDrag.startX);
+          const dist = Math.hypot(x - this.caliperDrag.startX, y - this.caliperDrag.startY);
+          this.caliperDrag.movedPx = Math.max(this.caliperDrag.movedPx, dist);
+          if (dx >= 6 || this.caliperDrag.movedPx >= 6) {
+            this.caliperDrag.dragging = true;
+          }
+          if (this.caliperDrag.dragging) {
+            const curVel = this.stackXToVel(x, sl);
+            const vLo = Math.min(this.caliperDrag.startVel, curVel);
+            const vHi = Math.max(this.caliperDrag.startVel, curVel);
+            this.caliperRange = [vLo, vHi];
+            this.hoverVel = curVel;
+            const stripHit = this.hitTestStackStrip(x, y, sl);
+            const activeSpec = stripHit?.strip.spec ?? sl.strips[0].spec;
+            this.hoverIonIdx = stripHit?.strip.idx ?? 0;
+            this.canvas.style.cursor = 'ew-resize';
+            this.syncCaliperBadge();
+            this.hoverReadout.classList.remove('visible');
+            this.scheduleHoverHighlight(activeSpec, (vLo + vHi) * 0.5);
+            this.draw();
+            return;
+          }
+        }
+
+        const hit = this.hitTestStackStrip(x, y, sl);
+        if (hit) {
+          const spec = hit.strip.spec;
+          const vWin = sl.vWin;
+          this.hoverIonIdx = hit.strip.idx;
+          if (hit.inPlot) {
+            this.canvas.style.cursor = 'crosshair';
+            this.hoverVel = hit.vel;
             const pix = Math.max(
               0,
               Math.min(
@@ -2741,20 +3265,30 @@ export class SpectraPane {
                 Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1)),
               ),
             );
-            const flux = spec.voigtFit[pix] ?? 1;
-            const refMatch = this.findMatchingRefSpectrum(spec);
-            const deltaTxt =
-              refMatch && Number.isFinite(spec.logNTotal) && Number.isFinite(refMatch.logNTotal)
-                ? `  ΔlogN=${spec.logNTotal - refMatch.logNTotal >= 0 ? '+' : ''}${(spec.logNTotal - refMatch.logNTotal).toFixed(2)}`
-                : '';
-            this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+            const flux = spec.voigtFit[pix] ?? spec.intrinsic[pix] ?? 1;
+            const vTxt = formatSignedVelocity(this.hoverVel);
+            let extraTxt = `logN ${spec.logNTotal.toFixed(2)}`;
+            if (this.caliperRange) {
+              const kin = computeWindowedKinematicsForIon(
+                spec,
+                this.caliperRange[0],
+                this.caliperRange[1],
+                store.get().spectraControls.snr,
+              );
+              const nPart =
+                kin.logNAod > 0 ? `${kin.saturated ? '>' : ''}${kin.logNAod.toFixed(2)}` : '—';
+              extraTxt = `W ${formatCaliperEw(kin.ewMa)} mÅ  N ${nPart}`;
+            }
+            this.hoverReadout.textContent = `${spec.label}  v = ${vTxt} km/s  F=${flux.toFixed(3)}  ${extraTxt}`;
             this.hoverReadout.classList.add('visible');
             this.scheduleHoverHighlight(spec, this.hoverVel);
           } else {
+            this.canvas.style.cursor = 'pointer';
             this.hoverVel = null;
-            this.hoverReadout.textContent = `${spec.label}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ  (click to zoom)`;
+            const m = computeIonMetrics(spec, store.get());
+            this.hoverReadout.textContent = `${spec.label}  logN ${spec.logNTotal.toFixed(2)}  EW ${spec.ewMilliA.toFixed(1)} mÅ  Click to zoom`;
             this.hoverReadout.classList.add('visible');
-            this.syncSelectedHighlight();
+            this.dispatchVelocityHighlight(spec, { vKms: m.vCen, pinned: false });
           }
           this.draw();
         } else {
@@ -2803,6 +3337,7 @@ export class SpectraPane {
     });
 
     this.canvas.addEventListener('pointerleave', () => {
+      if (this.caliperDrag?.dragging) return;
       this.hoverVel = null;
       this.hoverIonIdx = null;
       this.hoverDetectPt = null;
@@ -3199,7 +3734,7 @@ export class SpectraPane {
 
     if (this.spectraLayoutMode === 'stack') {
       ctx.save();
-      this.drawVelocityStack(ctx, w, h, this.getStackOrderedSpectra(visible), pal, st);
+      this.drawVelocityStack(ctx, w, h, pal, st);
       ctx.restore();
       return;
     }
@@ -3473,172 +4008,249 @@ export class SpectraPane {
     ctx: CanvasRenderingContext2D,
     w: number,
     h: number,
-    ordered: IonSpectrum[],
     pal: ThemePalette,
     st: StudioState,
   ): void {
+    const ordered = this.getOrderedStackSpectra();
+    if (ordered.length === 0) {
+      this.lastStackLayout = null;
+      return;
+    }
+
     const c = st.spectraControls;
     const vWin = c.velWindow;
-    const layout = this.computeStackLayout(w, h, ordered.length);
-    const {
-      cardX,
-      cardY,
-      cardW,
-      cardH,
-      headerH,
-      leftGutterW,
-      rightGutterW,
-      plotX,
-      plotW,
-      stackTop,
-      stackH,
-      stripH,
-    } = layout;
+    const caliperActive = this.caliperRange !== null;
+    const layout = this.computeStackLayout(ctx, w, h, ordered, vWin, caliperActive);
+    this.lastStackLayout = layout;
+    this.syncCaliperBadge();
 
+    const { plotX, plotY, plotW, plotH, axisY, strips } = layout;
     const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
     const bandColor = (band: SpectralBand): string =>
       band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
 
-    // Outer aligned stack card
+    // Crisp top column headers inside the reserved 32px header lane (zero layout jump when caliper activates)
+    ctx.save();
+    ctx.textBaseline = 'middle';
+    const headerMidY = 17;
+    if (!caliperActive) {
+      ctx.font = `600 10.5px ${UI_SANS}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.fillText('TRANSITION', layout.padLeft + 14, headerMidY);
+
+      const hintTxt =
+        plotW >= 240 ? 'Drag horizontally to measure [v1, v2]' : 'Drag to integrate [v1, v2]';
+      ctx.font = `500 10.5px ${UI_SANS}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'center';
+      ctx.fillText(hintTxt, plotX + plotW * 0.5, headerMidY);
+    }
+    ctx.font = `600 10.5px ${UI_MONO}`;
+    ctx.fillStyle = caliperActive ? pal.accentText : pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.fillText(
+      caliperActive ? 'W_r  log N_AOD' : 'log N [cm⁻²]',
+      w - layout.padRight - 2,
+      headerMidY,
+    );
+    ctx.restore();
+
+    // Unified publication-grade stack frame behind the aligned velocity panels
     ctx.fillStyle = pal.cardBg;
     ctx.strokeStyle = pal.borderHairline;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(cardX, cardY, cardW, cardH, 7);
+    ctx.roundRect(plotX, plotY, plotW, plotH, 6);
     ctx.fill();
     ctx.stroke();
 
-    // Clip all interior stack elements cleanly to card frame
-    ctx.save();
-    ctx.beginPath();
-    ctx.roundRect(cardX + 0.5, cardY + 0.5, cardW - 1, cardH - 1, 6.5);
-    ctx.clip();
-
-    // Compact column header bar
-    if (headerH > 0) {
-      ctx.fillStyle = pal.surface2;
-      ctx.fillRect(cardX, cardY, cardW, headerH);
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      const hdrY = Math.round(stackTop) - 0.5;
-      ctx.moveTo(cardX, hdrY);
-      ctx.lineTo(cardX + cardW, hdrY);
-      ctx.stroke();
-
-      ctx.font = `600 10px ${UI_FONT}`;
-      ctx.fillStyle = pal.textMuted;
-      ctx.textBaseline = 'middle';
-      const hdrMidY = cardY + headerH * 0.5 + 0.5;
-      ctx.textAlign = 'left';
-      ctx.fillText(leftGutterW >= 88 ? 'Ion (low → high)' : 'Ion', cardX + 9, hdrMidY);
-      ctx.textAlign = 'center';
-      ctx.fillText(plotW >= 200 ? 'Aligned Velocity Stack (click strip to zoom)' : 'Velocity Stack', plotX + plotW * 0.5, hdrMidY);
-      ctx.textAlign = 'right';
-      ctx.fillText('log N', cardX + cardW - 9, hdrMidY);
+    // Alternating subtle strip backgrounds & hover/selection row highlights across full width
+    for (const strip of strips) {
+      const isSelected = this.selectedIonId === strip.spec.ionId;
+      const isHovered = this.hoverIonIdx === strip.idx;
+      if (isSelected) {
+        ctx.fillStyle = pal.cardBgSelected;
+        ctx.fillRect(layout.padLeft, strip.y, w - layout.padLeft - layout.padRight, strip.h);
+        ctx.fillStyle = pal.gold;
+        ctx.fillRect(layout.padLeft, strip.y + 2, 2.5, Math.max(4, strip.h - 4));
+      } else if (isHovered) {
+        ctx.fillStyle = pal.isLight ? 'rgba(154, 101, 8, 0.065)' : 'rgba(220, 168, 67, 0.065)';
+        ctx.fillRect(layout.padLeft, strip.y, w - layout.padLeft - layout.padRight, strip.h);
+      } else if (strip.idx % 2 === 1) {
+        ctx.fillStyle = pal.isLight ? 'rgba(17, 19, 24, 0.022)' : 'rgba(255, 255, 255, 0.016)';
+        ctx.fillRect(layout.padLeft, strip.y, w - layout.padLeft - layout.padRight, strip.h);
+      }
     }
 
-    // Continuous vertical gutter hairlines
-    ctx.strokeStyle = pal.borderHairline;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    const leftSepX = Math.round(plotX) - 0.5;
-    const rightSepX = Math.round(plotX + plotW) + 0.5;
-    ctx.moveTo(leftSepX, stackTop);
-    ctx.lineTo(leftSepX, stackTop + stackH);
-    ctx.moveTo(rightSepX, stackTop);
-    ctx.lineTo(rightSepX, stackTop + stackH);
-    ctx.stroke();
+    // Determine clean major velocity tick positions
+    const tickStep = vWin <= 250 ? 100 : vWin <= 650 ? 200 : vWin <= 1050 ? 250 : 500;
+    const rawTicks: number[] = [];
+    for (let v = -Math.floor(vWin / tickStep) * tickStep; v <= vWin; v += tickStep) {
+      rawTicks.push(v);
+    }
+    if (!rawTicks.includes(0)) rawTicks.push(0);
 
-    // Shared velocity grid ticks across every strip
-    const halfV = Math.round(vWin * 0.5);
-    const vTicks = plotW >= 260 ? [-vWin, -halfV, 0, halfV, vWin] : [-vWin, 0, vWin];
-
+    // Continuous vertical major gridlines running across ALL strips
+    ctx.save();
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (const vt of vTicks) {
-      if (vt === -vWin || vt === vWin || vt === 0) continue;
-      const gx = Math.round(mapX(vt)) + 0.5;
-      ctx.moveTo(gx, stackTop);
-      ctx.lineTo(gx, stackTop + stackH);
+    for (const tv of rawTicks) {
+      if (tv === 0) continue;
+      const gx = Math.round(mapX(tv)) + 0.5;
+      if (gx <= plotX + 2 || gx >= plotX + plotW - 2) continue;
+      ctx.moveTo(gx, plotY + 1);
+      ctx.lineTo(gx, axisY - 1);
     }
     ctx.stroke();
 
-    // Shared continuous v = 0 reference line
-    ctx.save();
+    // Continuous vertical v = 0 km/s systemic velocity line across ALL strips
     const xZero = Math.round(mapX(0)) + 0.5;
-    ctx.strokeStyle = pal.borderStrong;
-    ctx.globalAlpha = pal.isLight ? 0.52 : 0.44;
-    ctx.lineWidth = 1;
+    ctx.strokeStyle = pal.isLight ? 'rgba(17, 19, 24, 0.30)' : 'rgba(244, 245, 247, 0.24)';
+    ctx.lineWidth = 1.15;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
-    ctx.moveTo(xZero, stackTop);
-    ctx.lineTo(xZero, stackTop + stackH);
+    ctx.moveTo(xZero, plotY + 1);
+    ctx.lineTo(xZero, axisY - 1);
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.restore();
 
-    const lblFontSize = stripH >= 36 ? 11.5 : stripH >= 27 ? 10.5 : 9.5;
-    const badgeFontSize = stripH >= 36 ? 10.5 : stripH >= 27 ? 10 : 9;
-    const badgeH = Math.max(14, Math.min(18, stripH - 6));
+    // Interactive Drag Caliper shaded integration window [v_min, v_max] across ALL strips simultaneously
+    if (this.caliperRange) {
+      const vLo = Math.min(this.caliperRange[0], this.caliperRange[1]);
+      const vHi = Math.max(this.caliperRange[0], this.caliperRange[1]);
+      const cx0 = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(vLo)));
+      const cx1 = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(vHi)));
+      const cw = Math.max(1, cx1 - cx0);
 
-    // Render each aligned ion strip ordered by ionization energy
-    for (let idx = 0; idx < ordered.length; idx++) {
-      const spec = ordered[idx];
-      const y0 = stackTop + idx * stripH;
-      const yMid = y0 + stripH * 0.5;
-      const isSelected = this.selectedIonId === spec.ionId;
-      const isHovered = this.hoverIonIdx === idx;
+      ctx.save();
+      ctx.fillStyle = this.caliperDrag?.dragging
+        ? pal.isLight
+          ? 'rgba(154, 101, 8, 0.18)'
+          : 'rgba(220, 168, 67, 0.19)'
+        : pal.isLight
+          ? 'rgba(154, 101, 8, 0.13)'
+          : 'rgba(220, 168, 67, 0.14)';
+      ctx.fillRect(cx0, plotY + 1, cw, plotH - 2);
 
-      if (isSelected) {
-        ctx.fillStyle = pal.cardBgSelected;
-        ctx.fillRect(cardX, y0, cardW, stripH);
-        ctx.fillStyle = pal.gold;
-        ctx.fillRect(cardX, y0, 2.5, stripH);
-      } else if (isHovered) {
-        ctx.save();
-        ctx.fillStyle = pal.accentSoft;
-        ctx.globalAlpha = 0.65;
-        ctx.fillRect(cardX, y0, cardW, stripH);
-        ctx.restore();
+      // Crisp caliper jaw boundaries & bracket serifs
+      ctx.strokeStyle = pal.gold;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(cx0, plotY);
+      ctx.lineTo(cx0, axisY);
+      ctx.moveTo(cx1, plotY);
+      ctx.lineTo(cx1, axisY);
+      const serif = Math.min(6, cw * 0.4);
+      ctx.moveTo(cx0, plotY + 1);
+      ctx.lineTo(cx0 + serif, plotY + 1);
+      ctx.moveTo(cx1, plotY + 1);
+      ctx.lineTo(cx1 - serif, plotY + 1);
+      ctx.moveTo(cx0, axisY - 1);
+      ctx.lineTo(cx0 + serif, axisY - 1);
+      ctx.moveTo(cx1, axisY - 1);
+      ctx.lineTo(cx1 - serif, axisY - 1);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Precompute windowed kinematics for every stacked ion when caliper is active
+    const caliperKinByIdx: Array<CaliperKinematicsEntry | null> = this.caliperRange
+      ? strips.map((s) =>
+          computeWindowedKinematicsForIon(
+            s.spec,
+            this.caliperRange![0],
+            this.caliperRange![1],
+            c.snr,
+          ),
+        )
+      : strips.map(() => null);
+
+    // Choose consistent right-hand font size so inline caliper readout never clips
+    let rightFontPx = caliperActive ? (w >= 540 ? 11.5 : w >= 450 ? 10.5 : 9.5) : 11.5;
+    if (caliperActive) {
+      const maxRightAvail = layout.rightMetricW - 6;
+      for (const candidatePx of [11.5, 11, 10.5, 10, 9.5]) {
+        ctx.font = `500 ${candidatePx}px ${UI_MONO}`;
+        let widest = 0;
+        for (let i = 0; i < strips.length; i++) {
+          const kin = caliperKinByIdx[i];
+          if (!kin) continue;
+          const nStr = kin.logNAod > 0 ? `${kin.saturated ? '>' : ''}${kin.logNAod.toFixed(2)}` : '—';
+          const txt = `W ${formatCaliperEw(kin.ewMa)} mÅ  N ${nStr}`;
+          const tw = ctx.measureText(txt).width;
+          if (tw > widest) widest = tw;
+        }
+        rightFontPx = candidatePx;
+        if (widest <= maxRightAvail) break;
       }
+    }
 
-      // Crisp hairline strip separator
-      if (idx > 0) {
+    // Render each stacked ion strip
+    for (let i = 0; i < strips.length; i++) {
+      const strip = strips[i];
+      const spec = strip.spec;
+      const isSelected = this.selectedIonId === spec.ionId;
+      const isHovered = this.hoverIonIdx === strip.idx;
+      const bCol = bandColor(spec.band);
+
+      const mapY = (f: number) =>
+        strip.plotY + (1 - Math.max(-0.08, Math.min(1.18, f)) / 1.18) * strip.plotH;
+      const y1 = mapY(1.0);
+      const y0Line = mapY(0.0);
+
+      // Hairline divider between stacked strips
+      if (i > 0) {
         ctx.strokeStyle = pal.borderHairline;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        const sepY = Math.round(y0) + 0.5;
-        ctx.moveTo(cardX, sepY);
-        ctx.lineTo(cardX + cardW, sepY);
+        const divY = Math.round(strip.y - 0.5) + 0.5;
+        ctx.moveTo(plotX + 1, divY);
+        ctx.lineTo(plotX + plotW - 1, divY);
         ctx.stroke();
       }
-
-      const vPad = Math.max(2, Math.min(4.5, stripH * 0.12));
-      const pyTop = y0 + vPad;
-      const pyH = Math.max(6, stripH - vPad * 2);
-      const mapY = (f: number) => pyTop + (1 - Math.max(-0.08, Math.min(1.16, f)) / 1.16) * pyH;
-
-      // Subtle continuum (F = 1.0) & zero-flux (F = 0.0) hairlines inside plot region
-      ctx.save();
-      ctx.strokeStyle = pal.gridLine;
-      ctx.globalAlpha = 0.72;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      const y1Line = Math.round(mapY(1.0)) + 0.5;
-      ctx.moveTo(plotX, y1Line);
-      ctx.lineTo(plotX + plotW, y1Line);
-      ctx.stroke();
-      ctx.restore();
 
       // Clipped spectral traces inside strip plot area
       ctx.save();
       ctx.beginPath();
-      ctx.rect(plotX, y0 + 1, plotW, Math.max(2, stripH - 2));
+      ctx.rect(plotX + 1, strip.y, plotW - 2, strip.h);
       ctx.clip();
 
-      // 0) Pinned reference sightline overlay
+      // Continuum (F=1.0) & zero-flux (F=0.0) subtle reference hairlines
+      ctx.strokeStyle = pal.gridLine;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(plotX + 1, y1);
+      ctx.lineTo(plotX + plotW - 1, y1);
+      ctx.moveTo(plotX + 1, y0Line);
+      ctx.lineTo(plotX + plotW - 1, y0Line);
+      ctx.stroke();
+
+      // Subtle absorption shading under F=1.0 for immediate visual legibility across the stack
+      const fillSource =
+        c.showVoigtFit && spec.voigtFit.length > 1
+          ? spec.voigtFit
+          : c.showIntrinsic && spec.intrinsic.length > 1
+            ? spec.intrinsic
+            : null;
+      if (fillSource && spec.velocity.length > 1) {
+        ctx.save();
+        ctx.fillStyle = bCol;
+        ctx.globalAlpha = pal.isLight ? 0.08 : 0.095;
+        ctx.beginPath();
+        ctx.moveTo(mapX(spec.velocity[0]), y1);
+        for (let k = 0; k < spec.velocity.length; k++) {
+          ctx.lineTo(mapX(spec.velocity[k]), mapY(Math.min(1.0, fillSource[k])));
+        }
+        ctx.lineTo(mapX(spec.velocity[spec.velocity.length - 1]), y1);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // 0) Pinned reference sightline overlay (dashed teal)
       const refSpec = this.findMatchingRefSpectrum(spec);
       if (refSpec && refSpec.velocity.length > 1) {
         const refFlux =
@@ -3648,16 +4260,14 @@ export class SpectraPane {
               ? refSpec.voigtFit
               : null;
         if (refFlux) {
-          ctx.strokeStyle = pal.isLight
-            ? 'rgba(3, 105, 161, 0.68)'
-            : 'rgba(56, 189, 248, 0.72)';
+          ctx.strokeStyle = pal.isLight ? 'rgba(3, 105, 161, 0.68)' : 'rgba(56, 189, 248, 0.72)';
           ctx.lineWidth = 1.15;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
-          for (let i = 0; i < refSpec.velocity.length; i++) {
-            const px = mapX(refSpec.velocity[i]);
-            const py = mapY(refFlux[i]);
-            if (i === 0) ctx.moveTo(px, py);
+          for (let k = 0; k < refSpec.velocity.length; k++) {
+            const px = mapX(refSpec.velocity[k]);
+            const py = mapY(refFlux[k]);
+            if (k === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           }
           ctx.stroke();
@@ -3668,53 +4278,54 @@ export class SpectraPane {
       // 1) Noisy spectrum
       if (c.showNoise && spec.noisy.length > 1) {
         ctx.strokeStyle = pal.noiseStroke;
-        ctx.lineWidth = 0.95;
+        ctx.lineWidth = 1;
         ctx.beginPath();
-        for (let i = 0; i < spec.velocity.length; i++) {
-          const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.noisy[i]);
-          if (i === 0) ctx.moveTo(px, py);
+        for (let k = 0; k < spec.velocity.length; k++) {
+          const px = mapX(spec.velocity[k]);
+          const py = mapY(spec.noisy[k]);
+          if (k === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
       }
 
-      // 2) Intrinsic profile
+      // 2) Intrinsic unconvolved profile
       if (c.showIntrinsic && spec.intrinsic.length > 1) {
         ctx.strokeStyle = pal.intrinsicStroke;
-        ctx.lineWidth = 1.05;
+        ctx.lineWidth = 1.15;
         ctx.beginPath();
-        for (let i = 0; i < spec.velocity.length; i++) {
-          const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.intrinsic[i]);
-          if (i === 0) ctx.moveTo(px, py);
+        for (let k = 0; k < spec.velocity.length; k++) {
+          const px = mapX(spec.velocity[k]);
+          const py = mapY(spec.intrinsic[k]);
+          if (k === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
       }
 
-      // 3) Voigt fit
+      // 3) Voigt fit (LSF-convolved)
       if (c.showVoigtFit && spec.voigtFit.length > 1) {
         ctx.strokeStyle = pal.voigtStroke;
-        ctx.lineWidth = isSelected || isHovered ? 1.85 : 1.45;
+        ctx.lineWidth = isSelected || isHovered ? 1.9 : 1.5;
         ctx.beginPath();
-        for (let i = 0; i < spec.velocity.length; i++) {
-          const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.voigtFit[i]);
-          if (i === 0) ctx.moveTo(px, py);
+        for (let k = 0; k < spec.velocity.length; k++) {
+          const px = mapX(spec.velocity[k]);
+          const py = mapY(spec.voigtFit[k]);
+          if (k === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
       }
 
-      // Subtle Voigt component velocity ticks along top of strip
-      if (spec.components.length > 0 && (isSelected || isHovered || this.activeHosted !== null)) {
-        const yTickTop = y0 + 2;
-        const yTickBot = Math.min(mapY(1.02), y0 + Math.max(5, stripH * 0.18));
+      // 4) Voigt component velocity ticks at top of strip
+      if (spec.components.length > 0 && (isSelected || this.activeHosted !== null)) {
+        const yTickTop = mapY(1.15);
+        const yTickBot = mapY(1.03);
         const detailComps = this.activeHosted?.componentsByIonId[spec.ionId];
+        ctx.save();
         ctx.strokeStyle = pal.gold;
-        ctx.globalAlpha = isSelected || isHovered ? 0.95 : 0.48;
-        ctx.lineWidth = isSelected ? 1.25 : 0.95;
+        ctx.globalAlpha = isSelected || isHovered ? 1.0 : 0.65;
+        ctx.lineWidth = isSelected || isHovered ? 1.35 : 1.05;
         for (let ci = 0; ci < spec.components.length; ci++) {
           const comp = spec.components[ci];
           if (comp.vCenter < -vWin || comp.vCenter > vWin) continue;
@@ -3728,156 +4339,94 @@ export class SpectraPane {
           ctx.stroke();
         }
         ctx.setLineDash([]);
-        ctx.globalAlpha = 1;
+        ctx.restore();
       }
+
+      // Subtle normalized 1 / 0 y-scale ticks on the left inside edge of first & bottom strips (or all when spacious)
+      if (strip.plotH >= 32 || i === 0 || i === strips.length - 1) {
+        ctx.font = `500 9px ${UI_MONO}`;
+        ctx.fillStyle = pal.textMuted;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('1', plotX + 4, Math.max(strip.y + 6, y1));
+        ctx.fillText('0', plotX + 4, Math.min(strip.y + strip.h - 5, y0Line));
+      }
+
       ctx.restore();
 
-      // Left-aligned ion label + band dot
-      ctx.fillStyle = bandColor(spec.band);
+      // Left-aligned band dot + crisp 12px semibold ion name + rest wavelength
+      const midY = strip.y + strip.h * 0.5;
+      const dotX = layout.padLeft + 7;
+      ctx.fillStyle = bCol;
       ctx.beginPath();
-      ctx.arc(cardX + 10, yMid, 2.8, 0, Math.PI * 2);
+      ctx.arc(dotX, midY, 2.7, 0, Math.PI * 2);
       ctx.fill();
 
-      const labelX = cardX + 17;
-      const maxLblW = Math.max(26, leftGutterW - 22);
-      ctx.font = `600 ${lblFontSize}px ${UI_FONT}`;
-      let leftText = spec.label;
-      if (ctx.measureText(leftText).width > maxLblW) {
-        const strippedDec = leftText.replace(/\.\d+$/, '');
-        const speciesOnly = leftText.replace(/\s+\d+(?:\.\d+)?$/, '');
-        leftText = ctx.measureText(strippedDec).width <= maxLblW ? strippedDec : speciesOnly;
-      }
       ctx.save();
       ctx.beginPath();
-      ctx.rect(labelX, y0 + 1, maxLblW, stripH - 2);
+      ctx.rect(dotX + 6, strip.y, Math.max(20, plotX - (dotX + 10)), strip.h);
       ctx.clip();
+      ctx.font = `600 12px ${UI_SANS}`;
       ctx.fillStyle = isSelected ? pal.accentText : pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(leftText, labelX, yMid + 0.5);
+      ctx.fillText(spec.label, dotX + 7, midY + 0.5);
       ctx.restore();
 
-      // Right-aligned log N badge
-      ctx.font = `500 ${badgeFontSize}px ${UI_FONT}`;
-      const fullBadge = `log N ${spec.logNTotal.toFixed(1)}`;
-      const medBadge = `N ${spec.logNTotal.toFixed(1)}`;
-      const shortBadge = spec.logNTotal.toFixed(1);
-      const availBadgeW = Math.max(24, rightGutterW - 12);
-      let badgeTxt = fullBadge;
-      if (ctx.measureText(badgeTxt).width + 10 > availBadgeW) {
-        badgeTxt = ctx.measureText(medBadge).width + 10 <= availBadgeW ? medBadge : shortBadge;
-      }
-      const badgeW = Math.min(availBadgeW, ctx.measureText(badgeTxt).width + 10);
-      const badgeX = cardX + cardW - 6 - badgeW;
-      const badgeY = yMid - badgeH * 0.5;
-
-      ctx.fillStyle = isSelected ? pal.accentSoft : pal.surface2;
-      ctx.strokeStyle = isSelected ? pal.accentBorder : pal.borderHairline;
-      ctx.lineWidth = 0.85;
-      ctx.beginPath();
-      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 4);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
+      // Right-aligned tabular log N (11.5px) OR inline windowed caliper readout (W ... mÅ  N ...)
+      const rightEdge = w - layout.padRight - 2;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(badgeTxt, badgeX + badgeW - 5, yMid + 0.5);
-    }
 
-    // ONE continuous full-height gold vertical crosshair spanning every ion simultaneously
-    if (this.hoverVel !== null) {
-      const hx = mapX(this.hoverVel);
-      ctx.save();
-      ctx.strokeStyle = pal.gold;
-      ctx.globalAlpha = pal.isLight ? 0.16 : 0.2;
-      ctx.lineWidth = 5;
-      ctx.beginPath();
-      ctx.moveTo(hx, stackTop);
-      ctx.lineTo(hx, stackTop + stackH);
-      ctx.stroke();
-
-      ctx.globalAlpha = 0.96;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(hx, stackTop);
-      ctx.lineTo(hx, stackTop + stackH);
-      ctx.stroke();
-
-      // Highlight trace intersections at hoverVel on every strip
-      for (let idx = 0; idx < ordered.length; idx++) {
-        const spec = ordered[idx];
-        if (spec.velocity.length < 2) continue;
-        const y0 = stackTop + idx * stripH;
-        const vPad = Math.max(2, Math.min(4.5, stripH * 0.12));
-        const pyTop = y0 + vPad;
-        const pyH = Math.max(6, stripH - vPad * 2);
-        const mapY = (f: number) => pyTop + (1 - Math.max(-0.08, Math.min(1.16, f)) / 1.16) * pyH;
-        const pix = Math.max(
-          0,
-          Math.min(
-            spec.velocity.length - 1,
-            Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1)),
-          ),
-        );
-        const trace =
-          c.showVoigtFit && spec.voigtFit.length === spec.velocity.length
-            ? spec.voigtFit
-            : spec.intrinsic.length === spec.velocity.length
-              ? spec.intrinsic
-              : spec.noisy;
-        const py = mapY(trace[pix] ?? 1);
-        const isRowHovered = this.hoverIonIdx === idx;
-        ctx.fillStyle = pal.gold;
-        ctx.globalAlpha = isRowHovered ? 1 : 0.72;
-        ctx.beginPath();
-        ctx.arc(hx, py, isRowHovered ? 3.2 : 2, 0, Math.PI * 2);
-        ctx.fill();
+      const kin = caliperKinByIdx[i];
+      if (kin) {
+        const ewStr = formatCaliperEw(kin.ewMa);
+        const nStr =
+          kin.logNAod > 0 ? `${kin.saturated ? '>' : ''}${kin.logNAod.toFixed(2)}` : '—';
+        const readout = `W ${ewStr} mÅ  N ${nStr}`;
+        ctx.font = `600 ${rightFontPx}px ${UI_MONO}`;
+        ctx.fillStyle = kin.ewMa > 0.2 || kin.logNAod > 0 ? pal.accentText : pal.textMuted;
+        ctx.fillText(readout, rightEdge, midY + 0.5);
+      } else {
+        const useFullLogN = layout.rightMetricW >= 78;
+        const logNLabel = useFullLogN
+          ? `logN ${spec.logNTotal.toFixed(2)}`
+          : `N ${spec.logNTotal.toFixed(2)}`;
+        ctx.font = `500 11.5px ${UI_MONO}`;
+        ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
+        ctx.fillText(logNLabel, rightEdge, midY + 0.5);
       }
-      ctx.restore();
     }
 
-    ctx.restore(); // end card clip
-
-    // ONE continuous shared velocity x-axis along the bottom
-    const axisY = cardY + cardH;
-    ctx.strokeStyle = pal.borderStrong;
+    // Re-stroke outer frame spine cleanly on top of strip dividers
+    ctx.strokeStyle = pal.borderHairline;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (const vt of vTicks) {
-      const tx = Math.round(mapX(vt)) + 0.5;
-      ctx.moveTo(tx, axisY);
-      ctx.lineTo(tx, axisY + 4);
-    }
+    ctx.roundRect(plotX, plotY, plotW, plotH, 6);
     ctx.stroke();
 
-    ctx.font = `500 11px ${UI_FONT}`;
-    ctx.fillStyle = pal.textSecondary;
-    ctx.textBaseline = 'alphabetic';
-    const tickLabelY = axisY + 15;
-    for (const vt of vTicks) {
-      const tx = mapX(vt);
-      const lbl = vt > 0 ? `+${vt}` : String(vt);
-      ctx.textAlign = vt === -vWin ? 'left' : vt === vWin ? 'right' : 'center';
-      ctx.fillText(lbl, tx, tickLabelY);
-    }
-
-    ctx.font = `600 11px ${UI_FONT}`;
-    ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    ctx.fillText('Velocity (km/s)', plotX + plotW * 0.5, axisY + 30);
-
-    // Live velocity pill on the shared x-axis when hovering
+    // Synchronized vertical gold velocity crosshair across ALL stacked ions simultaneously
     if (this.hoverVel !== null) {
-      const hx = mapX(this.hoverVel);
-      const vTxt = `${this.hoverVel >= 0 ? '+' : ''}${Math.round(this.hoverVel)} km/s`;
-      ctx.font = `600 10.5px ${UI_FONT}`;
-      const pillW = ctx.measureText(vTxt).width + 12;
-      const pillH = 17;
-      const pillX = Math.max(plotX, Math.min(plotX + plotW - pillW, hx - pillW * 0.5));
-      const pillY = axisY + 2;
+      const hx = Math.max(plotX + 1, Math.min(plotX + plotW - 1, mapX(this.hoverVel)));
+      ctx.save();
+      ctx.strokeStyle = pal.gold;
+      ctx.globalAlpha = 0.92;
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      ctx.moveTo(hx, plotY);
+      ctx.lineTo(hx, axisY);
+      ctx.stroke();
 
-      ctx.fillStyle = pal.isLight ? '#fcfaf2' : '#1b170e';
+      // Live v = +XX km/s pill anchored cleanly at the bottom axis
+      const vPillTxt = `v = ${formatSignedVelocity(this.hoverVel)} km/s`;
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      const pillW = Math.ceil(ctx.measureText(vPillTxt).width) + 10;
+      const pillH = 17;
+      const pillX = Math.max(plotX + 2, Math.min(plotX + plotW - pillW - 2, hx - pillW / 2));
+      const pillY = axisY + 3;
+
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = pal.isLight ? '#fffdf7' : '#18150f';
       ctx.strokeStyle = pal.gold;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -3888,8 +4437,46 @@ export class SpectraPane {
       ctx.fillStyle = pal.accentText;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(vTxt, pillX + pillW * 0.5, pillY + pillH * 0.5 + 0.5);
+      ctx.fillText(vPillTxt, pillX + pillW / 2, pillY + pillH / 2 + 0.5);
+      ctx.restore();
     }
+
+    // Shared aligned bottom v [km/s] x-axis ticks & title
+    ctx.save();
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.font = `500 11px ${UI_MONO}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'alphabetic';
+
+    // Filter ticks so adjacent labels never collide on narrow viewports
+    const minLabelGapPx = 46;
+    let lastDrawnX = -Infinity;
+    for (const tv of rawTicks) {
+      const tx = mapX(tv);
+      if (tx < plotX + 4 || tx > plotX + plotW - 4) continue;
+
+      ctx.beginPath();
+      ctx.moveTo(tx, axisY);
+      ctx.lineTo(tx, axisY + 4);
+      ctx.stroke();
+
+      // Hide static tick text directly underneath live hover velocity pill to avoid overlap
+      const blockedByHoverPill =
+        this.hoverVel !== null && Math.abs(tx - mapX(this.hoverVel)) < 46;
+      if (!blockedByHoverPill && tx - lastDrawnX >= minLabelGapPx) {
+        const lbl = tv === 0 ? '0' : tv > 0 ? `+${tv}` : `${tv}`;
+        ctx.fillText(lbl, tx, axisY + 16);
+        lastDrawnX = tx;
+      }
+    }
+
+    ctx.font = `500 11.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    ctx.fillText('v [km/s]', plotX + plotW / 2, axisY + 30);
+    ctx.restore();
   }
 
   private drawDetectability(
@@ -4409,6 +4996,7 @@ export class SpectraPane {
     this.unsubObservatory();
     this.abortCtrl?.abort();
     this.cancelHoverHighlight();
+    this.cancelPendingStackClick();
     if (this.prefetchTimer !== null) {
       window.clearTimeout(this.prefetchTimer);
       this.prefetchTimer = null;

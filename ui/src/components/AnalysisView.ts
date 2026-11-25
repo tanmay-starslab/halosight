@@ -218,26 +218,45 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 660px) {
       .analysis-root .analysis-toolbar {
-        padding: 6px 8px;
+        padding: 5px 8px;
         gap: 5px;
       }
       .analysis-root .analysis-toolbar-row {
         gap: 4px 5px;
+        overflow: hidden;
       }
       .analysis-root .analysis-toolbar-group {
         gap: 4px;
       }
+      .analysis-root .analysis-field {
+        gap: 3px;
+        font-size: 11px;
+      }
       .analysis-root .analysis-select {
-        max-width: 86px;
+        height: 24px;
+        max-width: 82px;
         padding: 0 4px;
         font-size: 11px;
       }
       .analysis-root .analysis-chip {
+        height: 24px;
         padding: 0 6px;
         font-size: 11px;
       }
       .analysis-root [data-slot="fc-thresh-slider"] {
-        width: 54px !important;
+        width: 48px !important;
+      }
+      .analysis-root [data-slot="fc-thresh-val"] {
+        min-width: 24px !important;
+        font-size: 11px;
+      }
+      .analysis-root [data-slot="ray-count"] {
+        font-size: 11px;
+      }
+    }
+    @container (max-width: 530px) {
+      .analysis-root [data-slot="ray-count"] {
+        display: none;
       }
     }
     @media (max-width: 1180px) {
@@ -533,15 +552,21 @@ export interface CloudyIonRatioResponse {
   ion_num: string;
   ion_den: string;
   z: number;
-  log_z_sun_assumed: number;
-  cie_ratio_min: number | null;
-  cie_ratio_max: number | null;
-  cie_ratio_peak: number | null;
-  cie_peak_log_t: number | null;
-  pie_ratio_min: number | null;
-  pie_ratio_max: number | null;
-  pie_ratio_peak: number | null;
-  pie_peak_log_nh: number | null;
+  log_z_sun_assumed?: number;
+  cie_ratio_min?: number | null;
+  cie_ratio_max?: number | null;
+  cie_ratio_peak?: number | null;
+  cie_log_ratio_min?: number | null;
+  cie_log_ratio_max?: number | null;
+  cie_peak_log_ratio?: number | null;
+  cie_peak_log_t?: number | null;
+  pie_ratio_min?: number | null;
+  pie_ratio_max?: number | null;
+  pie_ratio_peak?: number | null;
+  pie_log_ratio_min?: number | null;
+  pie_log_ratio_max?: number | null;
+  pie_peak_log_ratio?: number | null;
+  pie_peak_log_nh?: number | null;
 }
 
 interface CloudyIonRatioBand {
@@ -1037,24 +1062,30 @@ function parseCloudyIonRatio(
   const logZSunAssumed =
     rawLogZ !== null ? rawLogZ : ionNum === 'HI' || ionDen === 'HI' ? Math.log10(0.3) : 0;
 
-  let cieMin = parseFiniteOpt(obj.cie_ratio_min);
-  let cieMax = parseFiniteOpt(obj.cie_ratio_max);
+  let cieMin = parseFiniteOpt(obj.cie_ratio_min ?? obj.cie_log_ratio_min);
+  let cieMax = parseFiniteOpt(obj.cie_ratio_max ?? obj.cie_log_ratio_max);
   if (cieMin !== null && cieMax !== null && cieMin > cieMax) {
     const tmp = cieMin;
     cieMin = cieMax;
     cieMax = tmp;
   }
-  const ciePeak = parseFiniteOpt(obj.cie_ratio_peak);
+  let ciePeak = parseFiniteOpt(obj.cie_ratio_peak ?? obj.cie_peak_log_ratio);
+  if (ciePeak === null && cieMin !== null && cieMax !== null) {
+    ciePeak = 0.5 * (cieMin + cieMax);
+  }
   const ciePeakLogT = parseFiniteOpt(obj.cie_peak_log_t);
 
-  let pieMin = parseFiniteOpt(obj.pie_ratio_min);
-  let pieMax = parseFiniteOpt(obj.pie_ratio_max);
+  let pieMin = parseFiniteOpt(obj.pie_ratio_min ?? obj.pie_log_ratio_min);
+  let pieMax = parseFiniteOpt(obj.pie_ratio_max ?? obj.pie_log_ratio_max);
   if (pieMin !== null && pieMax !== null && pieMin > pieMax) {
     const tmp = pieMin;
     pieMin = pieMax;
     pieMax = tmp;
   }
-  const piePeak = parseFiniteOpt(obj.pie_ratio_peak);
+  let piePeak = parseFiniteOpt(obj.pie_ratio_peak ?? obj.pie_peak_log_ratio);
+  if (piePeak === null && pieMin !== null && pieMax !== null) {
+    piePeak = 0.5 * (pieMin + pieMax);
+  }
   const piePeakLogNh = parseFiniteOpt(obj.pie_peak_log_nh);
 
   const hasCie = cieMin !== null || cieMax !== null || ciePeak !== null;
@@ -6204,10 +6235,17 @@ export class AnalysisView {
       };
       const ciePeakStr = fmtPeak(cloudyRatio.cieRatioPeak);
       const piePeakStr = fmtPeak(cloudyRatio.pieRatioPeak);
-      const cieText = ciePeakStr !== null ? `CIE ${ciePeakStr}` : null;
-      const pieText = piePeakStr !== null ? `PIE ${piePeakStr}` : null;
+      const cieFullText = ciePeakStr !== null ? `CIE log(Y/X) = ${ciePeakStr}` : null;
+      const pieFullText =
+        piePeakStr !== null
+          ? cieFullText !== null
+            ? `PIE = ${piePeakStr}`
+            : `PIE log(Y/X) = ${piePeakStr}`
+          : null;
+      const cieCompactText = ciePeakStr !== null ? `CIE = ${ciePeakStr}` : null;
+      const pieCompactText = piePeakStr !== null ? `PIE = ${piePeakStr}` : null;
 
-      if (cieText !== null || pieText !== null) {
+      if (cieCompactText !== null || pieCompactText !== null) {
         const zTag = formatCloudyRatioMetallicityTag(cloudyRatio);
         const fullHeader = `CLOUDY c17.03  ${zTag}`;
         const shortHeader = 'CLOUDY c17.03';
@@ -6218,28 +6256,48 @@ export class AnalysisView {
         const shortHeaderW = ctx.measureText(shortHeader).width;
         ctx.font = `600 11.5px ${UI_MONO}`;
         const swatchW = 16;
-        const cieItemW = cieText ? swatchW + ctx.measureText(cieText).width : 0;
-        const pieItemW = pieText ? swatchW + ctx.measureText(pieText).width : 0;
-        const row2Gap = cieText && pieText ? 10 : 0;
-        const row2W = cieItemW + row2Gap + pieItemW;
+        const row2Gap = cieCompactText && pieCompactText ? 10 : 0;
+        const measureRow2 = (cTxt: string | null, pTxt: string | null): number =>
+          (cTxt ? swatchW + ctx.measureText(cTxt).width : 0) +
+          (cTxt && pTxt ? row2Gap : 0) +
+          (pTxt ? swatchW + ctx.measureText(pTxt).width : 0);
+
+        const row2FullW = measureRow2(cieFullText, pieFullText);
+        const row2CompactW = measureRow2(cieCompactText, pieCompactText);
 
         const maxAllowedW = plot.w - 14;
         let headerText = fullHeader;
+        let cieText = cieFullText;
+        let pieText = pieFullText;
         let bw: number;
         let bh: number;
 
         if (compactSingleRow) {
-          const singleFullW = shortHeaderW + 10 + row2W + 14;
-          bw = Math.min(maxAllowedW, Math.max(120, singleFullW));
+          const singleFullW = shortHeaderW + 10 + row2FullW + 14;
+          const singleCompactW = shortHeaderW + 10 + row2CompactW + 14;
+          if (singleFullW <= maxAllowedW) {
+            bw = Math.max(120, singleFullW);
+          } else {
+            cieText = cieCompactText;
+            pieText = pieCompactText;
+            bw = Math.min(maxAllowedW, Math.max(120, singleCompactW));
+          }
           bh = 22;
           headerText = shortHeader;
         } else {
-          const desiredW = Math.max(headerW, row2W) + 16;
-          if (desiredW > maxAllowedW) {
-            headerText = shortHeader;
-            bw = Math.min(maxAllowedW, Math.max(shortHeaderW, row2W) + 16);
+          const desiredFullW = Math.max(headerW, row2FullW) + 16;
+          if (desiredFullW <= maxAllowedW) {
+            bw = desiredFullW;
           } else {
-            bw = desiredW;
+            cieText = cieCompactText;
+            pieText = pieCompactText;
+            const desiredCompactW = Math.max(headerW, row2CompactW) + 16;
+            if (desiredCompactW <= maxAllowedW) {
+              bw = desiredCompactW;
+            } else {
+              headerText = shortHeader;
+              bw = Math.min(maxAllowedW, Math.max(shortHeaderW, row2CompactW) + 16);
+            }
           }
           bh = 36;
         }
