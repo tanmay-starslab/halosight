@@ -5743,11 +5743,12 @@ input[type='range'].studio-range:focus-visible {
   top: 6px;
   left: 8px;
   height: 24px;
+  max-width: calc(100% - 122px);
   padding: 0 3px 0 8px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
@@ -5759,6 +5760,7 @@ input[type='range'].studio-range:focus-visible {
   box-shadow: var(--shadow-float);
   color: #f5dfa8;
   white-space: nowrap;
+  overflow: hidden;
   z-index: 8;
 }
 
@@ -5785,23 +5787,90 @@ input[type='range'].studio-range:focus-visible {
 
 .spectra-caliper-text {
   letter-spacing: -0.01em;
+  flex-shrink: 0;
 }
 
-.spectra-caliper-clear {
+[data-caliper-ratios],
+.spectra-caliper-ratios {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-left: 6px;
+  border-left: 1px solid rgba(220, 168, 67, 0.34);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  color: #dce3ef;
+}
+
+[data-caliper-ratios][hidden],
+.spectra-caliper-ratios[hidden] {
+  display: none !important;
+}
+
+.spectra-caliper-ratio-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.spectra-caliper-ratio-item + .spectra-caliper-ratio-item {
+  margin-left: 7px;
+}
+
+.spectra-caliper-ratio-key {
+  color: #b8c2d4;
+  font-weight: 500;
+}
+
+.spectra-caliper-ratio-val {
+  color: #f8e7bc;
+  font-weight: 600;
+}
+
+[data-theme='light'] [data-caliper-ratios],
+[data-theme='light'] .spectra-caliper-ratios {
+  border-left-color: rgba(154, 101, 8, 0.34);
+  color: #2c303a;
+}
+
+[data-theme='light'] .spectra-caliper-ratio-key {
+  color: #4b5160;
+}
+
+[data-theme='light'] .spectra-caliper-ratio-val {
+  color: #5c3b00;
+  font-weight: 700;
+}
+
+.spectra-caliper-clear,
+[data-caliper-latex],
+.spectra-caliper-latex {
   height: 18px;
   padding: 0 6px;
   border-radius: 5px;
   font-family: var(--font-sans);
   font-size: 10.5px;
   font-weight: 600;
-  background: rgba(220, 168, 67, 0.16);
-  border: 1px solid rgba(220, 168, 67, 0.44);
-  color: #f8e7bc;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.spectra-caliper-clear {
+  background: rgba(220, 168, 67, 0.16);
+  border: 1px solid rgba(220, 168, 67, 0.44);
+  color: #f8e7bc;
 }
 
 .spectra-caliper-clear:hover {
@@ -5810,7 +5879,30 @@ input[type='range'].studio-range:focus-visible {
   color: #090a0d;
 }
 
-.spectra-caliper-clear:focus-visible {
+[data-caliper-latex],
+.spectra-caliper-latex {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(220, 168, 67, 0.36);
+  color: #f4f5f7;
+}
+
+[data-caliper-latex]:hover,
+.spectra-caliper-latex:hover {
+  background: rgba(220, 168, 67, 0.24);
+  border-color: rgba(220, 168, 67, 0.68);
+  color: #fff4d6;
+}
+
+[data-caliper-latex].active,
+.spectra-caliper-latex.active {
+  background: rgba(74, 222, 128, 0.18);
+  border-color: rgba(74, 222, 128, 0.54);
+  color: var(--emerald);
+}
+
+.spectra-caliper-clear:focus-visible,
+[data-caliper-latex]:focus-visible,
+.spectra-caliper-latex:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
@@ -5825,6 +5917,27 @@ input[type='range'].studio-range:focus-visible {
   background: #9a6508;
   border-color: #9a6508;
   color: #ffffff;
+}
+
+[data-theme='light'] [data-caliper-latex],
+[data-theme='light'] .spectra-caliper-latex {
+  background: rgba(17, 19, 24, 0.05);
+  border-color: rgba(154, 101, 8, 0.38);
+  color: #2c303a;
+}
+
+[data-theme='light'] [data-caliper-latex]:hover,
+[data-theme='light'] .spectra-caliper-latex:hover {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.62);
+  color: #472d00;
+}
+
+[data-theme='light'] [data-caliper-latex].active,
+[data-theme='light'] .spectra-caliper-latex.active {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: rgba(21, 128, 61, 0.50);
+  color: #14532d;
 }
 
 .spectra-hover-readout.caliper-offset {
@@ -5948,6 +6061,7 @@ input[type='range'].studio-range:focus-visible {
   [data-export-catalog-csv],
   [data-spectra-view],
   [data-caliper-readout],
+  [data-caliper-latex],
   .spectra-caliper-clear {
     animation: none !important;
     transition-duration: 1ms !important;

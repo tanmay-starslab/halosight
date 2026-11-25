@@ -258,6 +258,133 @@ pub fn compute_kinematics(
     }
 }
 
+/// Compute observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
+/// $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, and saturation flag)
+/// integrated strictly over a velocity caliper window $[v_{\min}, v_{\max}]\,[\mathrm{km\,s^{-1}}]$.
+///
+/// Reversed bounds (`v_min_kms > v_max_kms`) are normalized gracefully. Non-finite,
+/// degenerate (`v_min == v_max`), empty, or non-overlapping windows safely return
+/// [`SpectrumKinematics::default()`]. When either window edge falls between discrete
+/// velocity pixels, the normalized flux is linearly interpolated at the exact boundary
+/// velocity so trapezoidal quadrature spans $[v_{\min}, v_{\max}]$ with zero
+/// out-of-window contamination.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_windowed_kinematics(
+    v_kms: &[f64],
+    flux: &[f64],
+    v_min_kms: f64,
+    v_max_kms: f64,
+    lambda0_a: f64,
+    f_osc: f64,
+    snr: f64,
+) -> SpectrumKinematics {
+    let n = v_kms.len().min(flux.len());
+    if n < 2
+        || !lambda0_a.is_finite()
+        || lambda0_a <= 0.0
+        || !v_min_kms.is_finite()
+        || !v_max_kms.is_finite()
+    {
+        return SpectrumKinematics::default();
+    }
+
+    let (lo, hi) = if v_min_kms <= v_max_kms {
+        (v_min_kms, v_max_kms)
+    } else {
+        (v_max_kms, v_min_kms)
+    };
+    if hi <= lo {
+        return SpectrumKinematics::default();
+    }
+
+    // Collect finite (v, F) samples in ascending velocity order.
+    let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n);
+    for i in 0..n {
+        let v = v_kms[i];
+        if !v.is_finite() {
+            continue;
+        }
+        let f_raw = flux[i];
+        let f = if f_raw.is_finite() { f_raw } else { 1.0 };
+        pairs.push((v, f));
+    }
+    if pairs.len() < 2 {
+        return SpectrumKinematics::default();
+    }
+    if pairs[0].0 > pairs[pairs.len() - 1].0 {
+        pairs.reverse();
+    }
+
+    let grid_min = pairs[0].0;
+    let grid_max = pairs[pairs.len() - 1].0;
+    if hi <= grid_min || lo >= grid_max {
+        return SpectrumKinematics::default();
+    }
+
+    const EPS: f64 = 1e-12;
+    let mut sub_v: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
+    let mut sub_f: Vec<f64> = Vec::with_capacity(pairs.len() + 2);
+
+    let push_point = |sv: &mut Vec<f64>, sf: &mut Vec<f64>, v: f64, f: f64| {
+        if sv.last().is_some_and(|&last_v| (v - last_v).abs() <= EPS) {
+            return;
+        }
+        sv.push(v);
+        sf.push(f);
+    };
+
+    // Exact linear boundary interpolation when `lo` lies strictly inside the velocity grid.
+    if lo > grid_min + EPS {
+        for w in pairs.windows(2) {
+            let (v0, f0) = w[0];
+            let (v1, f1) = w[1];
+            if lo >= v0 - EPS && lo <= v1 + EPS {
+                if (lo - v0).abs() <= EPS {
+                    push_point(&mut sub_v, &mut sub_f, v0, f0);
+                } else if (lo - v1).abs() <= EPS {
+                    push_point(&mut sub_v, &mut sub_f, v1, f1);
+                } else if (v1 - v0).abs() > EPS {
+                    let t = ((lo - v0) / (v1 - v0)).clamp(0.0, 1.0);
+                    push_point(&mut sub_v, &mut sub_f, lo, f0 + t * (f1 - f0));
+                }
+                break;
+            }
+        }
+    }
+
+    // Interior grid samples strictly inside [lo, hi].
+    for &(v, f) in &pairs {
+        if v >= lo - EPS && v <= hi + EPS {
+            push_point(&mut sub_v, &mut sub_f, v, f);
+        }
+    }
+
+    // Exact linear boundary interpolation when `hi` lies strictly inside the velocity grid.
+    if hi < grid_max - EPS {
+        for w in pairs.windows(2) {
+            let (v0, f0) = w[0];
+            let (v1, f1) = w[1];
+            if hi >= v0 - EPS && hi <= v1 + EPS {
+                if (hi - v0).abs() <= EPS {
+                    push_point(&mut sub_v, &mut sub_f, v0, f0);
+                } else if (hi - v1).abs() <= EPS {
+                    push_point(&mut sub_v, &mut sub_f, v1, f1);
+                } else if (v1 - v0).abs() > EPS {
+                    let t = ((hi - v0) / (v1 - v0)).clamp(0.0, 1.0);
+                    push_point(&mut sub_v, &mut sub_f, hi, f0 + t * (f1 - f0));
+                }
+                break;
+            }
+        }
+    }
+
+    if sub_v.len() < 2 {
+        return SpectrumKinematics::default();
+    }
+
+    compute_kinematics(&sub_v, &sub_f, lambda0_a, f_osc, snr)
+}
+
 /// Single Doppler-parameter Curve of Growth ($W_r$ and $\log_{10} W_r$ vs. $\log_{10} N$).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CogCurve {
@@ -955,5 +1082,261 @@ mod tests {
         let ew_gauss = curve_of_growth_ew_ma(11.0, 20.0, 1215.6701, 0.4164, 0.0);
         let ew_analytic = 8.8528e-21 * 1e11 * 0.4164 * 1215.6701_f64.powi(2) * 1e3;
         assert!(((ew_gauss - ew_analytic) / ew_analytic).abs() < 0.005);
+    }
+
+    #[test]
+    fn test_windowed_kinematics_isolates_two_component_absorber() {
+        // Two-component O VI 1031.9261 absorber:
+        //   Component 1: v1 = -120 km/s, optically thin (tau0 = 0.02, b = 20 km/s)
+        //   Component 2: v2 = +180 km/s, strong & deeply saturated (tau0 = 4.5, b = 22 km/s)
+        let lambda0_a = 1031.9261;
+        let f_osc = 0.1325;
+        let tau1 = 0.02;
+        let b1 = 20.0;
+        let v1 = -120.0;
+        let tau2 = 4.5;
+        let b2 = 22.0;
+        let v2 = 180.0;
+
+        let v = uniform_grid(-350.0, 350.0, 0.5);
+        let flux_both: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let t1 = tau1 * (-((vi - v1) / b1).powi(2)).exp();
+                let t2 = tau2 * (-((vi - v2) / b2).powi(2)).exp();
+                (-(t1 + t2)).exp()
+            })
+            .collect();
+        let flux_comp1_only: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let t1 = tau1 * (-((vi - v1) / b1).powi(2)).exp();
+                (-t1).exp()
+            })
+            .collect();
+
+        // Full spectrum is contaminated and saturated by component 2
+        let kin_full = compute_kinematics(&v, &flux_both, lambda0_a, f_osc, 30.0);
+        assert!(kin_full.saturated);
+        assert!(kin_full.v_centroid_kms > 100.0);
+
+        // Window [-220, -20] km/s must cleanly isolate component 1 with zero contamination from component 2
+        let kin_w1 = compute_windowed_kinematics(&v, &flux_both, -220.0, -20.0, lambda0_a, f_osc, 30.0);
+        let kin_comp1_ref =
+            compute_windowed_kinematics(&v, &flux_comp1_only, -220.0, -20.0, lambda0_a, f_osc, 30.0);
+
+        // Exact zero contamination relative to the single-component spectrum
+        assert!(
+            (kin_w1.ew_ma - kin_comp1_ref.ew_ma).abs() < 1e-9,
+            "Component 2 contaminated windowed ew_ma: got {}, ref {}",
+            kin_w1.ew_ma,
+            kin_comp1_ref.ew_ma
+        );
+        assert!(
+            (kin_w1.log_n_aod - kin_comp1_ref.log_n_aod).abs() < 1e-9,
+            "Component 2 contaminated windowed log_n_aod: got {}, ref {}",
+            kin_w1.log_n_aod,
+            kin_comp1_ref.log_n_aod
+        );
+        assert!(
+            (kin_w1.v_centroid_kms - kin_comp1_ref.v_centroid_kms).abs() < 1e-9,
+            "Component 2 contaminated windowed v_centroid_kms: got {}, ref {}",
+            kin_w1.v_centroid_kms,
+            kin_comp1_ref.v_centroid_kms
+        );
+        assert!(!kin_w1.saturated, "Component 1 window must not inherit saturation from component 2");
+
+        // Analytical accuracy for component 1 within < 1.5%
+        let n1_exact = tau1 * PI.sqrt() * b1 * AOD_CONST / (f_osc * lambda0_a);
+        let log_n1_exact = n1_exact.log10();
+        let ew1_exact_ma = 8.8528e-21 * n1_exact * f_osc * lambda0_a * lambda0_a * 1e3;
+
+        let ew_rel_err = ((kin_w1.ew_ma - ew1_exact_ma) / ew1_exact_ma).abs();
+        assert!(
+            ew_rel_err < 0.015,
+            "Windowed ew_ma mismatch: got {:.4} mA, expected {:.4} mA (rel_err={:.3}%)",
+            kin_w1.ew_ma,
+            ew1_exact_ma,
+            ew_rel_err * 100.0
+        );
+
+        let n_aod_rel_err = ((10.0_f64.powf(kin_w1.log_n_aod) - n1_exact) / n1_exact).abs();
+        let log_n_rel_err = ((kin_w1.log_n_aod - log_n1_exact) / log_n1_exact).abs();
+        assert!(
+            n_aod_rel_err < 0.015 && log_n_rel_err < 0.015,
+            "Windowed log_n_aod mismatch: got {:.6}, expected {:.6} (linear rel_err={:.3}%)",
+            kin_w1.log_n_aod,
+            log_n1_exact,
+            n_aod_rel_err * 100.0
+        );
+
+        let vcen_rel_err = ((kin_w1.v_centroid_kms - v1) / v1.abs()).abs();
+        assert!(
+            vcen_rel_err < 0.015 && (kin_w1.v_centroid_kms - v1).abs() < 0.2,
+            "Windowed v_centroid_kms mismatch: got {:.4}, expected {:.4}",
+            kin_w1.v_centroid_kms,
+            v1
+        );
+
+        let dv90_exact = 2.0 * 1.644_853_6 * (b1 / SQRT_2);
+        let dv90_rel_err = ((kin_w1.dv90_kms - dv90_exact) / dv90_exact).abs();
+        assert!(
+            dv90_rel_err < 0.015,
+            "Windowed dv90_kms mismatch: got {:.4}, expected {:.4} (rel_err={:.3}%)",
+            kin_w1.dv90_kms,
+            dv90_exact,
+            dv90_rel_err * 100.0
+        );
+
+        // Window [+80, +280] km/s cleanly isolates saturated component 2
+        let kin_w2 = compute_windowed_kinematics(&v, &flux_both, 80.0, 280.0, lambda0_a, f_osc, 30.0);
+        assert!(kin_w2.saturated);
+        assert!(
+            (kin_w2.v_centroid_kms - v2).abs() < 0.2,
+            "Windowed component 2 centroid got {:.4}, expected {:.4}",
+            kin_w2.v_centroid_kms,
+            v2
+        );
+    }
+
+    #[test]
+    fn test_windowed_kinematics_reversed_bounds_and_full_span_equivalence() {
+        let lambda0_a = 1548.204;
+        let f_osc = 0.1899;
+        let v = uniform_grid(-300.0, 300.0, 1.0);
+        let flux: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let t1 = 0.12 * (-((vi + 80.0) / 18.0).powi(2)).exp();
+                let t2 = 0.25 * (-((vi - 95.0) / 22.0).powi(2)).exp();
+                (-(t1 + t2)).exp()
+            })
+            .collect();
+
+        // Reversed bounds [v_max, v_min] must match [v_min, v_max] exactly
+        let k_fwd = compute_windowed_kinematics(&v, &flux, -160.0, 0.0, lambda0_a, f_osc, 25.0);
+        let k_rev = compute_windowed_kinematics(&v, &flux, 0.0, -160.0, lambda0_a, f_osc, 25.0);
+        assert_eq!(k_fwd, k_rev);
+
+        // Full-span window must equal full compute_kinematics exactly
+        let k_full_direct = compute_kinematics(&v, &flux, lambda0_a, f_osc, 25.0);
+        let k_full_window =
+            compute_windowed_kinematics(&v, &flux, -1000.0, 1000.0, lambda0_a, f_osc, 25.0);
+        assert_eq!(k_full_direct, k_full_window);
+
+        // Descending monotonic velocity array produces identical observables
+        let mut v_desc = v.clone();
+        let mut f_desc = flux.clone();
+        v_desc.reverse();
+        f_desc.reverse();
+        let k_desc = compute_windowed_kinematics(&v_desc, &f_desc, -160.0, 0.0, lambda0_a, f_osc, 25.0);
+        assert_eq!(k_fwd, k_desc);
+    }
+
+    #[test]
+    fn test_windowed_kinematics_empty_degenerate_and_out_of_range_windows() {
+        let lambda0_a = 1215.6701;
+        let f_osc = 0.4164;
+        let v = uniform_grid(-250.0, 250.0, 1.0);
+        let flux: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let t1 = 0.15 * (-((vi + 120.0) / 15.0).powi(2)).exp();
+                let t2 = 0.15 * (-((vi - 180.0) / 15.0).powi(2)).exp();
+                (-(t1 + t2)).exp()
+            })
+            .collect();
+
+        // Empty slices and single-point slice
+        assert_eq!(
+            compute_windowed_kinematics(&[], &[], -100.0, 100.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+        assert_eq!(
+            compute_windowed_kinematics(&[0.0], &[0.5], -100.0, 100.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+
+        // Zero-width window (v_min == v_max)
+        assert_eq!(
+            compute_windowed_kinematics(&v, &flux, -120.0, -120.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+
+        // Completely out-of-range windows (below and above velocity grid)
+        assert_eq!(
+            compute_windowed_kinematics(&v, &flux, -600.0, -300.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+        assert_eq!(
+            compute_windowed_kinematics(&v, &flux, 300.0, 600.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+
+        // Non-finite bounds
+        assert_eq!(
+            compute_windowed_kinematics(&v, &flux, f64::NAN, 100.0, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+        assert_eq!(
+            compute_windowed_kinematics(&v, &flux, -100.0, f64::INFINITY, lambda0_a, f_osc, 30.0),
+            SpectrumKinematics::default()
+        );
+
+        // Pure continuum window between two well-separated components
+        let k_cont = compute_windowed_kinematics(&v, &flux, 10.0, 60.0, lambda0_a, f_osc, 30.0);
+        assert!(k_cont.ew_ma < 1e-6);
+        assert_eq!(k_cont.log_n_aod, 0.0);
+        assert_eq!(k_cont.dv90_kms, 0.0);
+        assert!(!k_cont.saturated);
+        assert!(k_cont.ew_err_ma > 0.0 && k_cont.ew_err_ma.is_finite());
+    }
+
+    #[test]
+    fn test_windowed_kinematics_subpixel_boundary_clipping_and_additivity() {
+        let lambda0_a = 2796.3543;
+        let f_osc = 0.6155;
+        let v = uniform_grid(-200.0, 200.0, 2.0);
+        let flux: Vec<f64> = v
+            .iter()
+            .map(|&vi| (-0.08 * (-((vi - 15.0) / 30.0).powi(2)).exp()).exp())
+            .collect();
+
+        // Split strictly between grid pixels at v_split = 12.37 km/s
+        let v_split = 12.37;
+        let k_full = compute_windowed_kinematics(&v, &flux, -180.0, 180.0, lambda0_a, f_osc, 40.0);
+        let k_left = compute_windowed_kinematics(&v, &flux, -180.0, v_split, lambda0_a, f_osc, 40.0);
+        let k_right = compute_windowed_kinematics(&v, &flux, v_split, 180.0, lambda0_a, f_osc, 40.0);
+
+        // Exact piecewise-linear additivity of rest-frame equivalent width across sub-pixel split
+        let ew_sum = k_left.ew_ma + k_right.ew_ma;
+        assert!(
+            (ew_sum - k_full.ew_ma).abs() < 1e-9,
+            "Sub-pixel EW additivity failed: left ({}) + right ({}) = {} != full ({})",
+            k_left.ew_ma,
+            k_right.ew_ma,
+            ew_sum,
+            k_full.ew_ma
+        );
+
+        // Optically thin AOD column density additivity matches within < 0.5%
+        let n_sum = 10.0_f64.powf(k_left.log_n_aod) + 10.0_f64.powf(k_right.log_n_aod);
+        let n_full = 10.0_f64.powf(k_full.log_n_aod);
+        let n_rel_err = ((n_sum - n_full) / n_full).abs();
+        assert!(
+            n_rel_err < 0.005,
+            "Sub-pixel N_AOD additivity failed: rel_err={:.4}%",
+            n_rel_err * 100.0
+        );
+
+        // Sub-pixel window contained entirely within a single 2 km/s pixel interval [14.25, 15.75]
+        let k_narrow = compute_windowed_kinematics(&v, &flux, 14.25, 15.75, lambda0_a, f_osc, 40.0);
+        assert!(k_narrow.ew_ma > 0.0 && k_narrow.ew_ma.is_finite());
+        assert!(k_narrow.log_n_aod > 0.0 && k_narrow.log_n_aod.is_finite());
+        assert!(
+            (k_narrow.v_centroid_kms - 15.0).abs() < 0.8,
+            "Narrow sub-pixel centroid out of window: {}",
+            k_narrow.v_centroid_kms
+        );
     }
 }

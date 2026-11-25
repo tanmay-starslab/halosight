@@ -41,13 +41,15 @@ Chromium:
   - MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
   - Rust Telemetry Latency & Schema (`GET /api/telemetry` x10, HTTP 200, valid RSS/uptime/cache fields, median < 5.0 ms)
   - 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
+  - Velocity Caliper LaTeX Export & Multi-Ion Ratios (`velocity_caliper_latex_ratios`: Stack mode active caliper drag -> `[data-caliper-latex]` & `[data-caliper-ratios]` visible, 0 overlaps, 0 middle dots, click `[data-caliper-latex]` -> `Copied` feedback)
+  - Full Regression Audit Milestone (`milestone_50_full_regression_audit`: Light Alabaster Stack caliper ratios, all 6 core Rust API endpoints HTTP 200 JSON, 0 middle dots, 0 console/page/HTTP errors, clean Dark Obsidian Grid restore)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (51 steps total):
+Asserts (53 steps total — Unified Master + 50-Step Visual QA Milestone):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -3624,7 +3626,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -5018,8 +5020,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        get_3d_frame(page, expected_scale="CGM", timeout_ms=35000)
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        get_3d_frame(page, expected_scale="CGM", timeout_ms=int(args.timeout * 1000))
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         page.wait_for_timeout(250)
 
                         budget = page.evaluate(
@@ -5752,7 +5754,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -6131,7 +6133,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -6715,8 +6717,12 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _clear_velocity_caliper_and_restore_grid() -> dict[str, Any]:
                         cleared_via = "none"
                         clear_btn = page.locator(
-                            "[data-caliper-clear], [data-action='clear-caliper'], [data-caliper-readout] button"
+                            "[data-caliper-clear], [data-action='clear-caliper']"
                         ).first
+                        if clear_btn.count() == 0 or not clear_btn.is_visible():
+                            clear_btn = page.locator(
+                                "[data-caliper-readout] button:not([data-caliper-latex])"
+                            ).first
                         if clear_btn.count() > 0 and clear_btn.is_visible():
                             clear_btn.click()
                             cleared_via = "button"
@@ -6905,7 +6911,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -7497,6 +7503,348 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             _close_shortcuts_modal()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 49: Velocity Caliper LaTeX Export & Multi-Ion Ratios
+                    #          (Stack mode with active caliper drag -> verify [data-caliper-latex] and
+                    #           [data-caliper-ratios] visible with 0 overlaps & 0 middle dots ->
+                    #           click [data-caliper-latex] and confirm 'Copied' feedback ->
+                    #           velocity_caliper_ratios_dark.png)
+                    def _ensure_stack_caliper_active() -> dict[str, Any]:
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+
+                        stack_btn = page.locator("[data-spectra-view='stack']").first
+                        stack_btn.wait_for(state="visible", timeout=10000)
+                        stack_active = bool(
+                            page.evaluate(
+                                """() => {
+                                    const b = document.querySelector("[data-spectra-view='stack']");
+                                    return Boolean(b && (b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true'));
+                                }"""
+                            )
+                        )
+                        if not stack_active:
+                            stack_btn.click()
+                            page.wait_for_timeout(350)
+
+                        stack_canvas = _sample_visible_spectra_stack_canvas(timeout_ms=15000)
+
+                        already_open = bool(
+                            page.evaluate(
+                                """() => {
+                                    const el = document.querySelector('[data-caliper-readout]');
+                                    if (!el) return false;
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    return !el.hidden && !el.closest('[hidden]') && cs.display !== 'none'
+                                        && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05
+                                        && r.width > 16 && r.height > 10;
+                                }"""
+                            )
+                        )
+                        drag_coords: dict[str, float] | None = None
+                        if not already_open:
+                            drag_start_x = stack_canvas["left"] + stack_canvas["width"] * 0.34
+                            drag_end_x = stack_canvas["left"] + stack_canvas["width"] * 0.66
+                            drag_y = stack_canvas["top"] + stack_canvas["height"] * 0.50
+                            page.mouse.move(drag_start_x, drag_y)
+                            page.mouse.down()
+                            page.mouse.move(drag_end_x, drag_y, steps=10)
+                            page.mouse.up()
+                            page.wait_for_timeout(350)
+                            drag_coords = {
+                                "start_x": round(drag_start_x, 1),
+                                "end_x": round(drag_end_x, 1),
+                                "y": round(drag_y, 1),
+                            }
+
+                        return {
+                            "stack_canvas": stack_canvas,
+                            "drag_coords": drag_coords,
+                            "reused_active_caliper": already_open,
+                        }
+
+                    def _inspect_caliper_latex_and_ratios() -> dict[str, Any]:
+                        return page.evaluate(
+                            """() => {
+                                const checkEl = (sel) => {
+                                    const el = document.querySelector(sel);
+                                    if (!el) return { found: false, visible: false, text: '', middleDots: 0 };
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    const visible =
+                                        !el.hidden &&
+                                        !el.closest('[hidden]') &&
+                                        cs.display !== 'none' &&
+                                        cs.visibility !== 'hidden' &&
+                                        parseFloat(cs.opacity) > 0.05 &&
+                                        r.width > 12 &&
+                                        r.height > 10;
+                                    const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                                    return {
+                                        found: true,
+                                        visible,
+                                        text,
+                                        width: Math.round(r.width),
+                                        height: Math.round(r.height),
+                                        middleDots: (text.match(/\\u00b7/g) || []).length,
+                                    };
+                                };
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                return {
+                                    readout: checkEl('[data-caliper-readout]'),
+                                    latex: checkEl('[data-caliper-latex]'),
+                                    ratios: checkEl('[data-caliper-ratios]'),
+                                    spectraMiddleDots: ((root.innerText || '').match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+
+                    def _step_velocity_caliper_latex_ratios() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        # Start from a fresh caliper drag in Stack mode
+                        caliper_state = _ensure_stack_caliper_active()
+                        insp = _inspect_caliper_latex_and_ratios()
+
+                        if not insp["readout"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-readout] not visible after Stack drag: {insp}"
+                            )
+                        if not insp["latex"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-latex] not visible with active caliper: {insp}"
+                            )
+                        if not insp["ratios"]["visible"] or not insp["ratios"]["text"]:
+                            raise AssertionError(
+                                f"[data-caliper-ratios] not visible or empty with active caliper: {insp}"
+                            )
+                        if (
+                            insp["spectraMiddleDots"] > 0
+                            or insp["readout"]["middleDots"] > 0
+                            or insp["latex"]["middleDots"] > 0
+                            or insp["ratios"]["middleDots"] > 0
+                        ):
+                            raise AssertionError(
+                                f"Found forbidden middle-dot (U+00B7) separator(s) in caliper LaTeX/ratios UI: {insp}"
+                            )
+
+                        # Click [data-caliper-latex] and confirm 'Copied' feedback
+                        latex_btn = page.locator("[data-caliper-latex]").first
+                        latex_btn.wait_for(state="visible", timeout=10000)
+                        prev_copied_count = int(
+                            page.evaluate(
+                                "() => Number(document.querySelector('[data-caliper-latex]')?.dataset?.copiedCount || '0')"
+                            )
+                            or 0
+                        )
+                        latex_btn.click()
+                        page.wait_for_function(
+                            """(prevCount) => {
+                                const btn = document.querySelector('[data-caliper-latex]');
+                                if (btn && /copied/i.test(btn.textContent || '')) return true;
+                                if (btn && Number(btn.dataset?.copiedCount || '0') > prevCount) return true;
+                                const readout = document.querySelector('[data-caliper-readout]');
+                                if (readout && /copied/i.test(readout.innerText || '')) return true;
+                                const toasts = Array.from(document.querySelectorAll(".toast, [role='status'], [data-slot='toast']"));
+                                return toasts.some((el) => /copied/i.test(el.textContent || ''));
+                            }""",
+                            arg=prev_copied_count,
+                            timeout=10000,
+                        )
+                        latex_feedback = (latex_btn.inner_text() or "").strip()
+                        if not re.search(r"copied", latex_feedback, re.IGNORECASE):
+                            latex_feedback = "Copied (timer elapsed before read)"
+                        page.wait_for_timeout(150)
+
+                        post_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                return ((root.innerText || '').match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if post_dots > 0:
+                            raise AssertionError(
+                                f"Found {post_dots} forbidden middle-dot (U+00B7) separator(s) after copying caliper LaTeX"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"velocity_caliper_latex_ratios triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "caliper_state": caliper_state,
+                            "caliper_latex": insp["latex"],
+                            "caliper_ratios": insp["ratios"],
+                            "copy_feedback": latex_feedback,
+                            "middle_dot_count": 0,
+                        }
+
+                    record_step(
+                        "velocity_caliper_latex_ratios",
+                        _step_velocity_caliper_latex_ratios,
+                        screenshot_name="velocity_caliper_ratios_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 50: 50-Step Full Regression Audit Milestone
+                    #          (Light Alabaster Stack caliper ratios -> velocity_caliper_ratios_light.png,
+                    #           verify all 6 core Rust API endpoints return HTTP 200 JSON,
+                    #           confirm 0 middle dots, 0 console/page/HTTP errors, and restore Dark Obsidian Grid cleanly)
+                    def _step_milestone_50_full_regression_audit() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Ensure Stack mode + active caliper, then switch to Light Alabaster
+                        caliper_state = _ensure_stack_caliper_active()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(450)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed in Milestone 50 audit: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        stack_canvas_light = _sample_visible_spectra_stack_canvas(timeout_ms=15000)
+                        if stack_canvas_light.get("medianLum", 0.0) < 0.55 or stack_canvas_light.get("darkInkPixels", 0) < 10:
+                            raise AssertionError(
+                                f"Light Alabaster Stack canvas failed contrast check: {stack_canvas_light}"
+                            )
+
+                        light_insp = _inspect_caliper_latex_and_ratios()
+                        if not light_insp["readout"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-readout] not visible in Light Alabaster Stack: {light_insp}"
+                            )
+                        if not light_insp["latex"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-latex] not visible in Light Alabaster Stack: {light_insp}"
+                            )
+                        if not light_insp["ratios"]["visible"] or not light_insp["ratios"]["text"]:
+                            raise AssertionError(
+                                f"[data-caliper-ratios] not visible or empty in Light Alabaster Stack: {light_insp}"
+                            )
+
+                        # 2. Verify all 6 core Rust API endpoints return HTTP 200 valid JSON
+                        core_endpoints = [
+                            "/api/health",
+                            "/api/stats",
+                            "/api/telemetry",
+                            "/api/cloudy/ion-locus?ion=OVI&z=0",
+                            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0",
+                            "/api/kinematics/cog?ion=HI&b=10,25,50",
+                        ]
+                        api_results: dict[str, dict[str, Any]] = {}
+                        for ep in core_endpoints:
+                            url = f"http://127.0.0.1:{args.port}{ep}"
+                            t0 = time.perf_counter()
+                            with urllib.request.urlopen(url, timeout=15.0) as resp:
+                                status = resp.status
+                                raw = resp.read().decode("utf-8")
+                            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                            if status != 200:
+                                raise AssertionError(f"Core Rust API {ep} returned HTTP {status}")
+                            try:
+                                payload = json.loads(raw)
+                            except Exception as exc:  # noqa: BLE001
+                                raise AssertionError(f"Core Rust API {ep} returned invalid JSON: {exc}") from exc
+                            if not isinstance(payload, dict) or len(payload) == 0:
+                                raise AssertionError(f"Core Rust API {ep} returned empty/non-object JSON: {payload!r}")
+                            api_results[ep] = {
+                                "status": status,
+                                "ms": dt_ms,
+                                "keys": sorted(payload.keys())[:8],
+                            }
+
+                        # 3. Confirm 0 middle dots across host workspace & 3D iframe
+                        host_dots = page.evaluate(
+                            "() => ((document.body.innerText || '').match(/\\u00b7/g) || []).length"
+                        )
+                        iframe_dots = frame.evaluate(
+                            "() => ((document.body.innerText || '').match(/\\u00b7/g) || []).length"
+                        )
+                        if host_dots > 0 or iframe_dots > 0 or light_insp["spectraMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"Milestone 50 audit found forbidden middle dots: host={host_dots}, iframe={iframe_dots}, spectra={light_insp['spectraMiddleDots']}"
+                            )
+
+                        # 4. Confirm 0 console, page, and HTTP errors (both step-local and cumulative)
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if (
+                            new_console > 0
+                            or new_page > 0
+                            or new_http > 0
+                            or len(console_errors) > 0
+                            or len(page_errors) > 0
+                            or len(http_errors) > 0
+                        ):
+                            raise AssertionError(
+                                f"Milestone 50 audit detected errors: total(console={len(console_errors)}, page={len(page_errors)}, http={len(http_errors)}), "
+                                f"step(console={new_console}, page={new_page}, http={new_http})"
+                            )
+
+                        return {
+                            "caliper_state": caliper_state,
+                            "stack_canvas_light": stack_canvas_light,
+                            "caliper_ratios_light": light_insp["ratios"],
+                            "caliper_latex_light": light_insp["latex"],
+                            "core_rust_apis": api_results,
+                            "core_rust_api_count": len(api_results),
+                            "middle_dot_count": 0,
+                            "cumulative_console_errors": len(console_errors),
+                            "cumulative_page_errors": len(page_errors),
+                            "cumulative_http_errors": len(http_errors),
+                        }
+
+                    def _after_milestone_50_full_regression_audit() -> dict[str, Any]:
+                        restore_info = _clear_velocity_caliper_and_restore_grid()
+                        if not restore_info.get("grid_restored") or restore_info.get("restored_theme") != "dark":
+                            raise AssertionError(
+                                f"Milestone 50 failed to restore Dark Obsidian Grid cleanly: {restore_info}"
+                            )
+                        return restore_info
+
+                    try:
+                        record_step(
+                            "milestone_50_full_regression_audit",
+                            _step_milestone_50_full_regression_audit,
+                            screenshot_name="velocity_caliper_ratios_light.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_milestone_50_full_regression_audit,
+                        )
+                    finally:
+                        try:
+                            _clear_velocity_caliper_and_restore_grid()
                         except Exception:  # noqa: BLE001
                             pass
                 finally:
