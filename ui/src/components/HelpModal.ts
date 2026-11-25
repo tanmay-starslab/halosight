@@ -115,9 +115,9 @@ const HELP_TABS: HelpTabDef[] = [
   { id: 'layers', label: '3D Layers' },
   { id: 'transfer', label: 'Transfer & Orbit' },
   { id: 'cloudy', label: 'CLOUDY Emission' },
-  { id: 'spectra', label: 'TEMET & Spectra' },
+  { id: 'spectra', label: 'Spectra & Analysis' },
   { id: 'hdf5', label: 'Local HDF5' },
-  { id: 'shortcuts', label: 'Shortcuts' },
+  { id: 'shortcuts', label: 'Shortcuts & Links' },
   { id: 'credits', label: 'Data Credits' },
 ];
 
@@ -165,8 +165,10 @@ export class HelpModal {
   constructor() {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
+    this.el.setAttribute('aria-hidden', 'true');
     this.updateEl = document.createElement('div');
     this.updateEl.className = 'modal-backdrop';
+    this.updateEl.setAttribute('aria-hidden', 'true');
 
     this.renderHelp();
     this.renderUpdate();
@@ -174,12 +176,14 @@ export class HelpModal {
     store.subscribe((state, changed) => {
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
+        this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
         }
       }
       if (changed.has('updateModalOpen')) {
         this.updateEl.classList.toggle('open', state.updateModalOpen);
+        this.updateEl.setAttribute('aria-hidden', String(!state.updateModalOpen));
         if (state.updateModalOpen) {
           void this.runUpdateCheck();
         }
@@ -189,20 +193,23 @@ export class HelpModal {
 
   private renderHelp(): void {
     this.el.innerHTML = `
-      <div class="help-card" role="dialog" aria-modal="true" aria-label="Documentation and Data Credits">
+      <div class="help-card" role="dialog" aria-modal="true" aria-labelledby="cgs-help-title" tabindex="-1">
         <div class="help-header">
           <div class="help-brand">
             <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
             <div>
-              <div class="help-title">Cosmic Gas Studio <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
+              <div id="cgs-help-title" class="help-title">Cosmic Gas Studio <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
               <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
             </div>
           </div>
-          <button class="icon-btn" data-action="close-help" aria-label="Close">✕</button>
+          <div class="help-header-actions">
+            <button type="button" class="mini-pill-btn" data-action="copy-share-link" title="Copy shareable workspace deep-link URL (L)">Copy Link</button>
+            <button type="button" class="icon-btn" data-action="close-help" aria-label="Close documentation">✕</button>
+          </div>
         </div>
         <div class="help-body">
-          <aside class="help-sidebar" data-slot="tab-list"></aside>
-          <div class="help-content" data-slot="tab-content"></div>
+          <aside class="help-sidebar" data-slot="tab-list" role="tablist" aria-label="Documentation sections" aria-orientation="vertical"></aside>
+          <div class="help-content" data-slot="tab-content" id="cgs-help-panel" role="tabpanel" tabindex="0"></div>
         </div>
       </div>
     `;
@@ -210,17 +217,54 @@ export class HelpModal {
     this.tabListEl = this.el.querySelector('[data-slot="tab-list"]')!;
     this.contentEl = this.el.querySelector('[data-slot="tab-content"]')!;
 
-    for (const tab of HELP_TABS) {
+    HELP_TABS.forEach((tab, idx) => {
       const btn = document.createElement('button');
+      btn.type = 'button';
       btn.className = 'help-tab-btn';
+      btn.id = `help-tab-${tab.id}`;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-controls', 'cgs-help-panel');
+      btn.setAttribute('aria-selected', 'false');
       btn.dataset.helpTab = tab.id;
       btn.textContent = tab.label;
       btn.addEventListener('click', () => {
         if (store.get().helpTab !== tab.id) uisfx.play('select');
         store.patch({ helpTab: tab.id });
       });
+      btn.addEventListener('keydown', (e) => {
+        let nextIdx: number | null = null;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+          nextIdx = (idx + 1) % HELP_TABS.length;
+        } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+          nextIdx = (idx - 1 + HELP_TABS.length) % HELP_TABS.length;
+        } else if (e.key === 'Home') {
+          nextIdx = 0;
+        } else if (e.key === 'End') {
+          nextIdx = HELP_TABS.length - 1;
+        }
+        if (nextIdx !== null) {
+          e.preventDefault();
+          const nextTab = HELP_TABS[nextIdx];
+          uisfx.play('select');
+          store.patch({ helpTab: nextTab.id });
+          this.tabListEl
+            .querySelector<HTMLButtonElement>(`[data-help-tab="${nextTab.id}"]`)
+            ?.focus();
+        }
+      });
       this.tabListEl.appendChild(btn);
-    }
+    });
+
+    const headerCopyBtn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-share-link"]');
+    headerCopyBtn?.addEventListener('click', () => {
+      void copyTextReliable(store.getShareableUrl()).then((ok) => {
+        uisfx.play(ok ? 'select' : 'click');
+        headerCopyBtn.textContent = ok ? 'Copied Link ✓' : 'Link Ready';
+        window.setTimeout(() => {
+          headerCopyBtn.textContent = 'Copy Link';
+        }, 2000);
+      });
+    });
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
@@ -236,9 +280,13 @@ export class HelpModal {
 
   private renderActiveTab(tab: HelpTabId): void {
     this.tabListEl.querySelectorAll<HTMLButtonElement>('[data-help-tab]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.helpTab === tab);
+      const isActive = btn.dataset.helpTab === tab;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+      btn.tabIndex = isActive ? 0 : -1;
     });
 
+    this.contentEl.setAttribute('aria-labelledby', `help-tab-${tab}`);
     this.contentEl.innerHTML = this.getTabHtml(tab);
     this.contentEl.scrollTop = 0;
     this.contentEl.classList.remove('help-tab-enter');
@@ -257,25 +305,47 @@ export class HelpModal {
         });
       });
     }
+
+    const copyDeepLinkBtn = this.contentEl.querySelector<HTMLButtonElement>(
+      '[data-action="copy-deeplink-inline"]',
+    );
+    if (copyDeepLinkBtn) {
+      copyDeepLinkBtn.addEventListener('click', () => {
+        void copyTextReliable(store.getShareableUrl()).then((ok) => {
+          uisfx.play(ok ? 'select' : 'click');
+          copyDeepLinkBtn.textContent = ok ? 'Copied Link ✓' : 'Copy Link';
+          window.setTimeout(() => {
+            copyDeepLinkBtn.textContent = 'Copy Shareable Link';
+          }, 2000);
+        });
+      });
+    }
   }
 
   private getTabHtml(tab: HelpTabId): string {
+    const liveShareUrl = escapeHtml(store.getShareableUrl());
     switch (tab) {
       case 'quickstart':
         return `
           <h3>Quick Start</h3>
           <p><strong>Cosmic Gas Studio</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
-            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately.</li>
+            <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>[</kbd>) or press <kbd>⌘K</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately. Pin favorite halos with the star icon (<code>★</code>) and filter them via the <strong>Saved</strong> pill.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
             <li><strong>Control Everything from the Bottom Dock:</strong> Switch render modes, 15 physical fields, 12 CLOUDY c17.03 emission lines, 3D layers (Gas, Stars, Dust, R₂₀₀c shell), transfer functions, camera views, auto-orbit (<kbd>O</kbd>), and re-center (<kbd>R</kbd>).</li>
-            <li><strong>Synthesize 16-Ion Spectra:</strong> Press <kbd>Space</kbd> or drag the impact parameter <em>b</em>, azimuth φ, inclination θ, resolving power <em>R</em>, and <em>S/N</em> sliders in the Spectra pane.</li>
+            <li><strong>Synthesize 16-Ion Spectra &amp; Voigt Zoom:</strong> Press <kbd>Space</kbd> to cast a sightline, step hosted sightlines with <kbd>←</kbd>/<kbd>→</kbd>, or click any ion panel to open the full-resolution <strong>Ion Zoom / Voigt Refit</strong> modal.</li>
+            <li><strong>Analysis View (Phase Diagram + Clickable Radial Profile):</strong> Switch the right pane to <strong>Analysis</strong> to explore the 2D density–temperature phase diagram alongside interactive radial profiles — click any impact radius to jump the 3D sightline beam directly there.</li>
+            <li><strong>Persistent Workspace &amp; Shareable Deep-Links:</strong> Your scale, object, layout, theme, and sound state persist in <code>localStorage</code> and sync automatically to the URL hash. Press <kbd>L</kbd> or use <strong>File → Copy Link (Shareable URL)</strong> to copy a direct link to your exact view.</li>
           </ul>
         `;
       case 'catalog':
         return `
-          <h3>901-Object Multi-Scale Catalog</h3>
-          <p>All <strong>901 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, and sorting (Default, Mass ↓, Name):</p>
+          <h3>901-Object Multi-Scale Catalog &amp; Favorites</h3>
+          <p>All <strong>901 real simulated objects</strong> are bundled and immediately browsable with live search, simulation-suite filter pills, <strong>Favorites bookmarking</strong>, and sorting (Default, Mass ↓, Name):</p>
+          <ul>
+            <li><strong>Favorites (<code>★</code>) &amp; Saved Filter:</strong> Hover or focus any object row in the Left Rail and click the star button to bookmark it. Favorites persist across sessions in <code>localStorage</code> (<code>cgs_favorites_v1</code>) and can be isolated with the <strong>Saved</strong> filter pill.</li>
+            <li><strong>Shareable Deep-Link URLs:</strong> Every selected object updates the URL hash (e.g. <code>#scale=ICM&amp;obj=icm-tngc_h14258311&amp;layout=split&amp;theme=dark</code>) so bookmarks, page reloads, and shared links open the exact galaxy or cluster automatically.</li>
+          </ul>
           <table class="help-table">
             <thead><tr><th>Scale</th><th>Count</th><th>Physical Range</th><th>Included Suites</th></tr></thead>
             <tbody>
@@ -326,42 +396,60 @@ export class HelpModal {
         `;
       case 'spectra':
         return `
-          <h3>TEMET Thermodynamics &amp; 16-Ion Voigt Spectra</h3>
+          <h3>TEMET Spectra, Ion Zoom / Voigt Refit &amp; Analysis View</h3>
           <p>Inspect 15 physical fields across <strong>Base</strong> (nH, T, Z), <strong>TEMET Thermodynamics</strong> (Thermal Pressure Pth, Entropy K, X-ray Emission Measure EM, Cooling Time tcool, Shock Mach Number), and <strong>7 Ion Densities</strong> (HI, MgII, CIV, OVI, NeVIII, OVII, OVIII).</p>
-          <p>The Spectra pane casts rays through the 3D gas distribution and synthesizes <strong>16 UV / EUV / X-ray absorption lines</strong> with multi-component Voigt profiles, adjustable resolving power <em>R</em> (300–150,000), photon noise (<em>S/N</em> 2–100), velocity window (±200–1500 km/s), and synchronized velocity crosshairs. Export the active 16-ion spectrum to CSV via <strong>File → Export Spectrum (CSV)</strong>.</p>
+          <ul>
+            <li><strong>16-Ion Voigt Spectra &amp; Sightline Scrubber:</strong> Synthesizes <strong>16 UV / EUV / X-ray absorption lines</strong> with multi-component Voigt profiles, adjustable resolving power <em>R</em> (300–150,000), photon noise (<em>S/N</em> 2–100), velocity window, synchronized 3D ray-parcel velocity crosshairs, and <kbd>←</kbd>/<kbd>→</kbd> sightline scrubbing. Export via <strong>File → Export Spectrum (CSV)</strong>.</li>
+            <li><strong>Ion Zoom &amp; Interactive Voigt Refit:</strong> Click any ion panel to launch the full-resolution <strong>Ion Zoom Modal</strong> featuring normalized flux, 1σ/3σ residual panels, per-component Voigt decomposition (<code>v</code>, <code>b</code>, <code>log N</code>, <code>EW</code>, reduced χ²), drag-to-zoom velocity brushing, and live Weideman Faddeeva multi-component refitting.</li>
+            <li><strong>Analysis View (Phase Diagram + Clickable Radial Profile):</strong> Toggle the right-pane view selector to <strong>Analysis</strong> to inspect the 2D <code>log nH – log T</code> thermodynamic phase diagram (cold, warm, WHIM, and hot halo gas regimes) paired with an interactive radial profile vs. impact parameter <em>b</em>. Click anywhere on the radial profile to jump the 3D sightline beam and re-cast spectra at that exact radius.</li>
+          </ul>
         `;
       case 'hdf5':
         return `
-          <h3>Local HDF5 Snapshot Loading</h3>
-          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong> or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <h3>Local HDF5 Directory Browser &amp; Snapshot Loading</h3>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong>, the left-rail <strong>HDF5</strong> button, or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
           <ul>
-            <li>Supported formats: <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
-            <li>The Rust server (<code>POST /api/snapshot/open</code>) streams PartType0 gas coordinates, density, temperature, and metallicity directly into an in-memory spatial KD-tree for &lt;30 ms ray-casting and 3D voxelization.</li>
+            <li><strong>Built-In HDF5 Directory Browser:</strong> Navigate your local workstation or cluster directories directly inside the modal via the Rust server (<code>GET /api/fs/list</code>), jump with quick folder shortcut pills (<code>Home</code>, <code>Scratch</code>, parent <code>↑</code>), inspect file sizes, and click any highlighted <code>.hdf5</code> / <code>.h5</code> snapshot to open it immediately.</li>
+            <li><strong>Supported Formats:</strong> <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
+            <li><strong>High-Speed KD-Tree Streaming:</strong> The Rust server (<code>POST /api/snapshot/open</code>) streams PartType0 gas coordinates, density, temperature, and metallicity directly into an in-memory spatial KD-tree for &lt;30 ms ray-casting and 3D voxelization.</li>
           </ul>
         `;
       case 'shortcuts':
         return `
-          <h3>Keyboard Shortcuts</h3>
+          <h3>Keyboard Shortcuts &amp; Shareable Deep-Link URLs</h3>
           <table class="help-table">
             <thead><tr><th>Key</th><th>Action</th></tr></thead>
             <tbody>
               <tr><td><kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd></td><td>Open Command Palette (fuzzy search 901 objects, fields, lines)</td></tr>
               <tr><td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
               <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
+              <tr><td><kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber</td></tr>
+              <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
+              <tr><td><kbd>L</kbd></td><td>Copy shareable deep-link URL for active scale, object, layout, and theme</td></tr>
               <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
               <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
               <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
-              <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
               <tr><td><kbd>T</kbd></td><td>Toggle Obsidian Dark / Warm Alabaster Light Theme</td></tr>
-              <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover</td></tr>
+              <tr><td><kbd>Tab</kbd> / <kbd>⇧Tab</kbd></td><td>Keyboard navigation with focus rings (focus trapped inside open modals)</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover and restore focus to trigger</td></tr>
             </tbody>
           </table>
+          <div class="help-deeplink-box">
+            <div class="help-deeplink-row">
+              <strong>Shareable Deep-Link URL &amp; State Persistence</strong>
+              <button type="button" class="primary-btn" style="height:25px;padding:0 10px;" data-action="copy-deeplink-inline">Copy Shareable Link</button>
+            </div>
+            <p style="margin:0;font-size:11.5px;">
+              Workspace state (<code>scale</code>, <code>objectId</code>, <code>theme</code>, <code>layoutMode</code>, <code>soundMuted</code>) is persisted in <code>localStorage</code> (<code>cgs_workspace_v1</code>) and synced live to the URL hash via <code>history.replaceState</code>. On load, URL hash parameters take priority over saved workspace defaults:
+            </p>
+            <code class="help-deeplink-url mono">${liveShareUrl}</code>
+          </div>
         `;
       case 'credits':
         return `
           <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:10px;">
             <h3 style="margin:0;">Data Credits &amp; Citations</h3>
-            <button class="primary-btn" data-action="copy-bibtex">Copy All BibTeX</button>
+            <button type="button" class="primary-btn" data-action="copy-bibtex">Copy All BibTeX</button>
           </div>
           <p>Cosmic Gas Studio integrates public simulation data releases, photoionization tables, and analysis pipelines from the astrophysical community:</p>
           <ul>
@@ -382,16 +470,16 @@ export class HelpModal {
 
   private renderUpdate(): void {
     this.updateEl.innerHTML = `
-      <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates">
+      <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates" aria-labelledby="cgs-update-title" tabindex="-1">
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div style="display:flex;align-items:center;gap:9px;">
             <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
             <div>
-              <div style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
+              <div id="cgs-update-title" style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
               <div class="mono" style="font-size:11px;color:var(--text-muted);">Cosmic Gas Studio v${APP_VERSION}</div>
             </div>
           </div>
-          <button class="icon-btn" data-action="close-update" aria-label="Close">✕</button>
+          <button type="button" class="icon-btn" data-action="close-update" aria-label="Close update dialog">✕</button>
         </div>
         <div data-slot="update-body" class="update-body">
           <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking GitHub Releases via GET /api/check-update…</div>

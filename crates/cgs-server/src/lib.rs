@@ -1854,8 +1854,9 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
     None
 }
 
-/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism}/*` with
-/// transparent local-SSD-cached upstream fallback for large optional assets.
+/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism|local3d|unified3d}/*`
+/// with transparent `portals/shared/js/*` fallback for deduplicated JS modules and
+/// local-SSD-cached upstream fallback for large optional assets.
 async fn portals_asset_handler(
     State(state): State<AppState>,
     AxumPath(raw_path): AxumPath<String>,
@@ -1878,7 +1879,10 @@ async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
-    if !matches!(portal, "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d") {
+    if !matches!(
+        portal,
+        "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d" | "shared"
+    ) {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Unknown portal" })),
@@ -1912,6 +1916,28 @@ async fn portals_asset_handler(
                 headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                 headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
                 return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+    }
+
+    // 1c. Transparent fallback for deduplicated shared JS modules (`portals/shared/js/<name>`)
+    //     so relative `import "./..."` inside every portal works without import-path rewrites.
+    if portal != "shared" {
+        if let Some(js_rel) = inside.strip_prefix("js/") {
+            if !js_rel.is_empty() {
+                if let Some(shared_path) =
+                    safe_join_relative(&state.portals_dir.join("shared").join("js"), js_rel)
+                {
+                    if let Ok(bytes) = tokio::fs::read(&shared_path).await {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert(
+                            "x-cgs-portal-source",
+                            HeaderValue::from_static("bundled-shared"),
+                        );
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
             }
         }
     }
@@ -4161,5 +4187,209 @@ mod tests {
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_shared_portal_js_fallback() {
+        // 1. Synthetic portals directory: verify `/portals/icm/js/raymarch.js` falls back to
+        //    `portals/shared/js/raymarch.js` while portal-local override in `cgm` takes precedence.
+        let tmp_portals = std::env::temp_dir().join(format!(
+            "cgs-server-test-shared-js-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_portals);
+        std::fs::create_dir_all(tmp_portals.join("shared/js")).unwrap();
+        std::fs::create_dir_all(tmp_portals.join("cgm/js")).unwrap();
+        std::fs::create_dir_all(tmp_portals.join("icm/js")).unwrap();
+        std::fs::write(
+            tmp_portals.join("shared/js/raymarch.js"),
+            b"export const SHARED_RAYMARCH = true;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_portals.join("cgm/js/raymarch.js"),
+            b"export const CGM_RAYMARCH = true;\n",
+        )
+        .unwrap();
+
+        let tmp_state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-shared-js")
+            .with_portals_dir(&tmp_portals);
+        let tmp_app = build_router(tmp_state);
+
+        let resp_icm = tmp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/icm/js/raymarch.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+        assert!(resp_icm
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("application/javascript"));
+        assert_eq!(
+            resp_icm
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled-shared"
+        );
+        let icm_body = resp_icm.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&icm_body[..], b"export const SHARED_RAYMARCH = true;\n");
+
+        // Portal-specific copy takes precedence over shared copy
+        let resp_cgm = tmp_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/js/raymarch.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cgm.status(), StatusCode::OK);
+        assert_eq!(
+            resp_cgm
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled"
+        );
+        let cgm_body = resp_cgm.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&cgm_body[..], b"export const CGM_RAYMARCH = true;\n");
+
+        // Unified3D falls back to CGM first, and to shared when absent in CGM
+        std::fs::write(
+            tmp_portals.join("shared/js/colormaps.js"),
+            b"export const SHARED_CMAP = 1;\n",
+        )
+        .unwrap();
+        let resp_u3d = tmp_app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/unified3d/js/colormaps.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_u3d.status(), StatusCode::OK);
+        assert_eq!(
+            resp_u3d
+                .headers()
+                .get("x-cgs-portal-source")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "bundled-shared"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_portals);
+
+        // 2. Real workspace `portals/` tree: verify deduplicated shared JS modules serve 200 OK
+        //    with `application/javascript` across all portals and preserve per-portal overrides.
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("portals");
+        let shared_colormaps = portals_root.join("shared/js/colormaps.js");
+        if shared_colormaps.exists() {
+            let expected_bytes = std::fs::read(&shared_colormaps).unwrap();
+            let real_state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-shared-real")
+                .with_portals_dir(&portals_root);
+            let real_app = build_router(real_state);
+
+            for uri in [
+                "/portals/icm/js/colormaps.js",
+                "/portals/cgm/js/colormaps.js",
+                "/portals/igm/js/colormaps.js",
+                "/portals/ism/js/colormaps.js",
+                "/portals/unified3d/js/colormaps.js",
+            ] {
+                let resp = real_app
+                    .clone()
+                    .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{uri} should serve 200 OK");
+                assert!(resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .contains("application/javascript"));
+                assert_eq!(
+                    resp.headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled-shared",
+                    "{uri} should be served from portals/shared/js/"
+                );
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(&body[..], &expected_bytes[..]);
+            }
+
+            // Portal-specific tfeditor.js in CGM must still serve CGM's local override,
+            // while ICM serves the shared deduped copy.
+            if portals_root.join("cgm/js/tfeditor.js").exists()
+                && portals_root.join("shared/js/tfeditor.js").exists()
+            {
+                let resp_cgm_tf = real_app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/portals/cgm/js/tfeditor.js")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_cgm_tf.status(), StatusCode::OK);
+                assert_eq!(
+                    resp_cgm_tf
+                        .headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled"
+                );
+
+                let resp_icm_tf = real_app
+                    .oneshot(
+                        Request::builder()
+                            .uri("/portals/icm/js/tfeditor.js")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp_icm_tf.status(), StatusCode::OK);
+                assert_eq!(
+                    resp_icm_tf
+                        .headers()
+                        .get("x-cgs-portal-source")
+                        .unwrap()
+                        .to_str()
+                        .unwrap(),
+                    "bundled-shared"
+                );
+            }
+        }
     }
 }

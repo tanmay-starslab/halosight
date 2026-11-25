@@ -9,6 +9,8 @@ Chromium:
   - All 4 cosmic scales: CGM, ISM, ICM, IGM
   - 3D Controls Drawer + CLOUDY c17.03 Emission SB mode
   - Spectra Detectability view
+  - Analysis tab: Radial N_ion(b) Profile & T-n_H Phase Diagram canvases + click-to-jump
+  - URL hash deep-link restore (#scale=ICM&layout=split)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
@@ -389,6 +391,129 @@ def wait_for_spectra_canvas(page: Page, timeout_ms: int = 15000) -> dict[str, An
             return info
         time.sleep(0.15)
     raise TimeoutError(f"Spectra canvas not ready within {timeout_ms} ms")
+
+
+def wait_for_analysis_canvases(page: Page, timeout_ms: int = 20000) -> dict[str, Any]:
+    """Wait until both Radial N_ion(b) Profile and T-n_H Phase Diagram canvases render non-empty."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_snapshot: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        info = page.evaluate(
+            r"""() => {
+                const root = document.querySelector('.spectra-root') || document.body;
+                const canvases = Array.from(root.querySelectorAll('canvas'));
+                const visible = [];
+                for (let idx = 0; idx < canvases.length; idx++) {
+                    const c = canvases[idx];
+                    const cs = getComputedStyle(c);
+                    if (
+                        c.hidden ||
+                        cs.display === 'none' ||
+                        cs.visibility === 'hidden' ||
+                        parseFloat(cs.opacity) < 0.05
+                    ) {
+                        continue;
+                    }
+                    const r = c.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 60 || c.width <= 0 || c.height <= 0) {
+                        continue;
+                    }
+                    let uniqueColors = 0;
+                    let nonBgPixels = 0;
+                    let sampled = 0;
+                    let method = '2d';
+                    try {
+                        const ctx = c.getContext('2d');
+                        if (ctx) {
+                            const img = ctx.getImageData(0, 0, c.width, c.height).data;
+                            const stepX = Math.max(1, Math.floor(c.width / 80));
+                            const stepY = Math.max(1, Math.floor(c.height / 60));
+                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
+                            const colors = new Set();
+                            for (let y = 0; y < c.height; y += stepY) {
+                                for (let x = 0; x < c.width; x += stepX) {
+                                    const off = (y * c.width + x) * 4;
+                                    const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                    sampled++;
+                                    if (pa > 10) {
+                                        colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                        if (
+                                            Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB) + Math.abs(pa - bgA) > 28
+                                        ) {
+                                            nonBgPixels++;
+                                        }
+                                    }
+                                }
+                            }
+                            uniqueColors = colors.size;
+                        } else {
+                            method = 'dataurl';
+                            const urlLen = c.toDataURL('image/png').length;
+                            nonBgPixels = urlLen > 1600 ? 100 : 0;
+                            uniqueColors = urlLen > 1600 ? 8 : 1;
+                        }
+                    } catch (_err) {
+                        method = 'fallback';
+                        nonBgPixels = c.width * c.height > 0 ? 50 : 0;
+                        uniqueColors = 4;
+                    }
+
+                    const card = c.closest('section, article, .analysis-card, .analysis-panel, .panel-card, div');
+                    const cardText = ((card && card.innerText) || '').slice(0, 180);
+                    const meta = [
+                        c.id || '',
+                        c.className || '',
+                        c.getAttribute('data-slot') || '',
+                        c.getAttribute('data-panel') || '',
+                        c.getAttribute('data-chart') || '',
+                        c.getAttribute('aria-label') || '',
+                        cardText,
+                    ].join(' ');
+                    const isRadial = /radial|n_?ion|impact|b\s*\(/i.test(meta);
+                    const isPhase = /phase|t[\s\-–—]+n|n_?h|temp/i.test(meta);
+
+                    visible.push({
+                        domIndex: idx,
+                        width: Math.round(r.width),
+                        height: Math.round(r.height),
+                        cw: c.width,
+                        ch: c.height,
+                        left: Math.round(r.left),
+                        top: Math.round(r.top),
+                        uniqueColors,
+                        nonBgPixels,
+                        sampled,
+                        method,
+                        isRadial,
+                        isPhase,
+                        nonEmpty: uniqueColors >= 4 && nonBgPixels >= 25,
+                        slot: c.getAttribute('data-slot') || c.id || c.className || `canvas-${idx}`,
+                    });
+                }
+                return { visibleCount: visible.length, canvases: visible };
+            }"""
+        )
+        last_snapshot = info
+        canvases = info.get("canvases") or []
+        if len(canvases) >= 2:
+            radial = next((c for c in canvases if c["isRadial"] and not c["isPhase"]), None)
+            phase = next((c for c in canvases if c["isPhase"] and not c["isRadial"]), None)
+            if radial is None:
+                radial = canvases[0]
+            if phase is None:
+                phase = next((c for c in canvases if c["domIndex"] != radial["domIndex"]), canvases[1])
+            if radial["nonEmpty"] and phase["nonEmpty"]:
+                return {
+                    "visible_canvas_count": len(canvases),
+                    "radial": radial,
+                    "phase": phase,
+                }
+        time.sleep(0.25)
+
+    raise TimeoutError(
+        f"Analysis Radial/Phase canvases did not both render non-empty within {timeout_ms} ms "
+        f"(last={last_snapshot})"
+    )
 
 
 def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
@@ -1143,7 +1268,10 @@ def run_suite(args: argparse.Namespace) -> int:
                     # Step 10: Updater Modal
                     def _step_updater() -> dict[str, Any]:
                         page.locator("[data-action='open-update']").click()
-                        dialog = page.locator("[role='dialog'][aria-label='Check for Updates']")
+                        dialog = page.locator(
+                            "[role='dialog'][aria-label='Check for Updates'], "
+                            "[role='dialog'][aria-labelledby='cgs-update-title']"
+                        ).first
                         dialog.wait_for(state="visible")
                         box = dialog.locator(".update-status-box")
                         box.wait_for(state="visible", timeout=15000)
@@ -1435,6 +1563,254 @@ def run_suite(args: argparse.Namespace) -> int:
                         after_screenshot=_after_hdf5_file_browser,
                     )
 
+                    # Step 10g: Analysis Tab — Radial N_ion(b) Profile & T-n_H Phase Diagram canvases
+                    analysis_state: dict[str, Any] = {}
+
+                    def _step_analysis_phase_radial() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        analysis_btn.click()
+                        page.wait_for_timeout(400)
+
+                        cls = analysis_btn.get_attribute("class") or ""
+                        aria_pressed = analysis_btn.get_attribute("aria-pressed") or ""
+                        aria_selected = analysis_btn.get_attribute("aria-selected") or ""
+                        if (
+                            "active" not in cls
+                            and aria_pressed != "true"
+                            and aria_selected != "true"
+                        ):
+                            raise AssertionError(
+                                f"Analysis tab button did not become active (class={cls!r})"
+                            )
+
+                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=20000)
+                        analysis_state["radial_dom_index"] = canvas_info["radial"]["domIndex"]
+                        page.wait_for_timeout(250)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Analysis tab triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return canvas_info
+
+                    record_step(
+                        "analysis_phase_radial",
+                        _step_analysis_phase_radial,
+                        screenshot_name="analysis_phase_radial.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 10h: Radial Profile Click-to-Jump -> active sightline updates cleanly with 0 errors
+                    def _step_radial_click_jump() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+                        radial_dom_index = analysis_state.get("radial_dom_index")
+                        if radial_dom_index is None:
+                            canvas_info = wait_for_analysis_canvases(page, timeout_ms=15000)
+                            radial_dom_index = canvas_info["radial"]["domIndex"]
+
+                        def _snapshot_sightline() -> dict[str, str]:
+                            return page.evaluate(
+                                """() => {
+                                    const idxEl = document.querySelector("[data-slot='sightline-index']");
+                                    const telEl = document.querySelector("[data-slot='telemetry-pill']");
+                                    const provEl = document.querySelector("[data-slot='provenance-detail']");
+                                    return {
+                                        indexText: (idxEl?.textContent || '').trim(),
+                                        indexTitle: (idxEl?.getAttribute('title') || '').trim(),
+                                        telemetry: (telEl?.textContent || '').trim(),
+                                        provenance: (provEl?.textContent || '').trim(),
+                                        hash: window.location.hash || '',
+                                    };
+                                }"""
+                            )
+
+                        before_snap = _snapshot_sightline()
+
+                        # Install temporary listener for sightline selection events
+                        page.evaluate(
+                            """() => {
+                                window.__cgsQaRadialJumpEvents = [];
+                                if (window.__cgsQaRadialJumpHandler) {
+                                    window.removeEventListener('cgs:select-sightline', window.__cgsQaRadialJumpHandler);
+                                }
+                                window.__cgsQaRadialJumpHandler = (ev) => {
+                                    window.__cgsQaRadialJumpEvents.push(ev.detail || { fired: true });
+                                };
+                                window.addEventListener('cgs:select-sightline', window.__cgsQaRadialJumpHandler);
+                            }"""
+                        )
+
+                        # Discover bright scatter-point clusters inside the Radial Profile plot area
+                        probe = page.evaluate(
+                            """(domIndex) => {
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                const canvases = Array.from(root.querySelectorAll('canvas'));
+                                const c = canvases[domIndex] || canvases.find((el) => {
+                                    const r = el.getBoundingClientRect();
+                                    return !el.hidden && r.width > 80 && r.height > 60;
+                                });
+                                if (!c) return null;
+                                const r = c.getBoundingClientRect();
+                                const candidates = [];
+                                try {
+                                    const ctx = c.getContext('2d');
+                                    if (ctx && c.width > 20 && c.height > 20) {
+                                        const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                                        // Estimate plot interior background color from upper-right corner of interior
+                                        const bgX = Math.floor(c.width * 0.88);
+                                        const bgY = Math.floor(c.height * 0.16);
+                                        const bgOff = (bgY * c.width + bgX) * 4;
+                                        const bgR = data[bgOff], bgG = data[bgOff + 1], bgB = data[bgOff + 2];
+
+                                        const x0 = Math.floor(c.width * 0.14);
+                                        const x1 = Math.floor(c.width * 0.92);
+                                        const y0 = Math.floor(c.height * 0.14);
+                                        const y1 = Math.floor(c.height * 0.82);
+
+                                        const bins = new Map();
+                                        const binSize = Math.max(8, Math.round(c.width / 28));
+                                        for (let y = y0; y < y1; y += 2) {
+                                            for (let x = x0; x < x1; x += 2) {
+                                                const off = (y * c.width + x) * 4;
+                                                const pr = data[off], pg = data[off + 1], pb = data[off + 2], pa = data[off + 3];
+                                                if (pa < 80) continue;
+                                                const diff = Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB);
+                                                const sat = Math.max(pr, pg, pb) - Math.min(pr, pg, pb);
+                                                if (diff < 65) continue;
+                                                // Prefer colored scatter dots (saturated) over gray grid/axes
+                                                const score = diff + sat * 2.0;
+                                                const key = `${Math.floor(x / binSize)}:${Math.floor(y / binSize)}`;
+                                                const prev = bins.get(key);
+                                                if (!prev || score > prev.score) {
+                                                    bins.set(key, {
+                                                        x: r.left + (x / c.width) * r.width,
+                                                        y: r.top + (y / c.height) * r.height,
+                                                        score,
+                                                        sat,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        const ranked = Array.from(bins.values()).sort((a, b) => b.score - a.score);
+                                        // Pick spatially separated top candidates across the radial profile
+                                        for (const pt of ranked) {
+                                            if (candidates.length >= 14) break;
+                                            const tooClose = candidates.some(
+                                                (p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 18
+                                            );
+                                            if (!tooClose) candidates.push(pt);
+                                        }
+                                    }
+                                } catch (_err) {
+                                    // Fallback to deterministic interior grid below
+                                }
+
+                                // Append deterministic interior fallback probes
+                                for (const fx of [0.28, 0.48, 0.68, 0.82]) {
+                                    for (const fy of [0.35, 0.55, 0.70]) {
+                                        candidates.push({
+                                            x: r.left + r.width * fx,
+                                            y: r.top + r.height * fy,
+                                            score: 0,
+                                            sat: 0,
+                                        });
+                                    }
+                                }
+                                return {
+                                    rect: { left: r.left, top: r.top, width: r.width, height: r.height },
+                                    candidates,
+                                };
+                            }""",
+                            radial_dom_index,
+                        )
+                        if not probe or not probe.get("candidates"):
+                            raise AssertionError("Radial Profile canvas unavailable for click-to-jump")
+
+                        jumped = False
+                        clicked_pt: dict[str, Any] | None = None
+                        after_snap = before_snap
+                        jump_events: list[Any] = []
+
+                        for pt in probe["candidates"][:18]:
+                            page.mouse.click(pt["x"], pt["y"])
+                            page.wait_for_timeout(300)
+                            after_snap = _snapshot_sightline()
+                            jump_events = page.evaluate("() => window.__cgsQaRadialJumpEvents || []")
+                            changed = (
+                                len(jump_events) > 0
+                                or after_snap["indexText"] != before_snap["indexText"]
+                                or after_snap["indexTitle"] != before_snap["indexTitle"]
+                                or after_snap["telemetry"] != before_snap["telemetry"]
+                                or after_snap["provenance"] != before_snap["provenance"]
+                                or after_snap["hash"] != before_snap["hash"]
+                            )
+                            if changed:
+                                jumped = True
+                                clicked_pt = {
+                                    "x": round(pt["x"], 1),
+                                    "y": round(pt["y"], 1),
+                                    "score": round(pt["score"], 1),
+                                }
+                                break
+
+                        # Cleanup temporary event listener
+                        page.evaluate(
+                            """() => {
+                                if (window.__cgsQaRadialJumpHandler) {
+                                    window.removeEventListener('cgs:select-sightline', window.__cgsQaRadialJumpHandler);
+                                    delete window.__cgsQaRadialJumpHandler;
+                                }
+                            }"""
+                        )
+
+                        if not jumped:
+                            raise AssertionError(
+                                f"Clicking Radial Profile points did not update active sightline "
+                                f"(before={before_snap}, after={after_snap})"
+                            )
+
+                        page.wait_for_timeout(300)
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Radial click-to-jump triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "clicked_point": clicked_pt,
+                            "before": before_snap,
+                            "after": after_snap,
+                            "events_captured": len(jump_events),
+                        }
+
+                    def _after_radial_click_jump() -> dict[str, Any]:
+                        # Restore Spectra view so subsequent scale checks verify Spectra canvas cleanly
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+                        return {"restored_spectra_view": True}
+
+                    record_step(
+                        "radial_click_jump",
+                        _step_radial_click_jump,
+                        screenshot_name="radial_click_jump.png",
+                        page_ref=page,
+                        after_screenshot=_after_radial_click_jump,
+                    )
+
                     # Step 11: ISM Scale
                     record_step(
                         "scale_ism",
@@ -1517,6 +1893,68 @@ def run_suite(args: argparse.Namespace) -> int:
                             )
                         )
                         print(f"  [SKIP] local_hdf5 ({HDF5_FILENAME} not present)")
+
+                    # Step 15: URL Hash Deep-Link Restore (#scale=ICM&layout=split -> ICM restores cleanly with 0 errors)
+                    def _step_deeplink_restore() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+                        deeplink_url = f"{base_url}/#scale=ICM&layout=split"
+                        # Navigate via about:blank first so Chromium performs a genuine full reload with the hash
+                        page.goto("about:blank", wait_until="load")
+                        page.goto(deeplink_url, wait_until="domcontentloaded")
+                        page.locator(".top-header").wait_for(state="visible", timeout=15000)
+
+                        # Verify ICM scale restored cleanly in breadcrumb, rail, and 3D iframe
+                        page.locator(
+                            ".header-breadcrumb .crumb-scale:text-is('ICM')"
+                        ).wait_for(state="visible", timeout=15000)
+                        icm_pill = page.locator(
+                            ".rail-scale-pill:has(.scale-badge:text-is('ICM'))"
+                        ).first
+                        icm_pill.wait_for(state="visible", timeout=10000)
+                        if "active" not in (icm_pill.get_attribute("class") or ""):
+                            raise AssertionError("ICM scale pill did not become active after deep-link reload")
+
+                        # Verify split layout restored cleanly (both 3D iframe and Spectra pane visible)
+                        split_btn = page.locator("[data-layout='split']").first
+                        split_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (split_btn.get_attribute("class") or ""):
+                            raise AssertionError("Split layout button did not become active after deep-link reload")
+
+                        frame = get_3d_frame(page, expected_scale="ICM", timeout_ms=int(args.timeout * 1000))
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        try:
+                            frame.locator("#v3d-stage .v3d-leg").wait_for(
+                                state="visible",
+                                timeout=int(max(0.5, args.render_wait) * 1000),
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                        page.wait_for_timeout(300)
+
+                        crumb = page.locator(".header-breadcrumb").inner_text().strip()
+                        current_hash = page.evaluate("() => window.location.hash")
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Deep-link reload triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "url": deeplink_url,
+                            "current_hash": current_hash,
+                            "breadcrumb": crumb,
+                            "layout": "split",
+                            "spectra_canvas": spec_info,
+                        }
+
+                    record_step(
+                        "deeplink_restore",
+                        _step_deeplink_restore,
+                        screenshot_name="deeplink_restore.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
                 finally:
                     context.close()
                     browser.close()
