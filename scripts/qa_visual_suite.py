@@ -8,20 +8,24 @@ SSD repeat-hit latency (< 10 ms), and exercises the full unified workspace in he
 Chromium:
   - All 4 cosmic scales: CGM, ISM, ICM, IGM
   - 3D Controls Drawer + CLOUDY c17.03 Emission SB mode
-  - Spectra Detectability view
+  - Spectra Detectability view, Ion Zoom modal, Sightline Scrubber, Favorites, HDF5 Browser
   - Analysis tab: Radial N_ion(b) Profile & T-n_H Phase Diagram canvases + click-to-jump
+  - Analysis tab: Covering Fraction f_c(b) & Ion-Ion Diagnostics sub-view + click-to-jump
+  - Analysis tab: Light Alabaster theme contrast & canvas re-render verification
   - URL hash deep-link restore (#scale=ICM&layout=split)
+  - Compact 1024x700 MacBook viewport overlap & horizontal-overflow verification (with 1440x900 restore)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts:
+Asserts (24 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
   - 0 overlapping header / colorbar / stage overlay bounding boxes
+  - 0 horizontal overflow on desktop (1440x900) and compact MacBook (1024x700) viewports
   - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
 
 Writes a visual screenshot gallery (`index.html`, PNGs) and machine-readable
@@ -514,6 +518,338 @@ def wait_for_analysis_canvases(page: Page, timeout_ms: int = 20000) -> dict[str,
         f"Analysis Radial/Phase canvases did not both render non-empty within {timeout_ms} ms "
         f"(last={last_snapshot})"
     )
+
+
+def wait_for_fc_ion_ion_canvases(page: Page, timeout_ms: int = 20000) -> dict[str, Any]:
+    """Wait until both Covering Fraction f_c(b) and Ion-Ion Diagnostics canvases render non-empty."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_snapshot: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        info = page.evaluate(
+            r"""() => {
+                const root =
+                    document.querySelector('.analysis-root') ||
+                    document.querySelector('.spectra-root') ||
+                    document.body;
+                const canvases = Array.from(root.querySelectorAll('canvas'));
+                const visible = [];
+                for (let idx = 0; idx < canvases.length; idx++) {
+                    const c = canvases[idx];
+                    const cs = getComputedStyle(c);
+                    if (
+                        c.hidden ||
+                        c.closest('[hidden]') ||
+                        cs.display === 'none' ||
+                        cs.visibility === 'hidden' ||
+                        parseFloat(cs.opacity) < 0.05
+                    ) {
+                        continue;
+                    }
+                    const r = c.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 60 || c.width <= 0 || c.height <= 0) {
+                        continue;
+                    }
+                    let uniqueColors = 0;
+                    let nonBgPixels = 0;
+                    let sampled = 0;
+                    let method = '2d';
+                    try {
+                        const ctx = c.getContext('2d');
+                        if (ctx) {
+                            const img = ctx.getImageData(0, 0, c.width, c.height).data;
+                            const stepX = Math.max(1, Math.floor(c.width / 80));
+                            const stepY = Math.max(1, Math.floor(c.height / 60));
+                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
+                            const colors = new Set();
+                            for (let y = 0; y < c.height; y += stepY) {
+                                for (let x = 0; x < c.width; x += stepX) {
+                                    const off = (y * c.width + x) * 4;
+                                    const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                    sampled++;
+                                    if (pa > 10) {
+                                        colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                        if (
+                                            Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB) + Math.abs(pa - bgA) > 28
+                                        ) {
+                                            nonBgPixels++;
+                                        }
+                                    }
+                                }
+                            }
+                            uniqueColors = colors.size;
+                        } else {
+                            method = 'dataurl';
+                            const urlLen = c.toDataURL('image/png').length;
+                            nonBgPixels = urlLen > 1600 ? 100 : 0;
+                            uniqueColors = urlLen > 1600 ? 8 : 1;
+                        }
+                    } catch (_err) {
+                        method = 'fallback';
+                        nonBgPixels = c.width * c.height > 0 ? 50 : 0;
+                        uniqueColors = 4;
+                    }
+
+                    const card = c.closest('section, article, .analysis-card, .analysis-panel, .panel-card, div');
+                    const cardText = ((card && card.innerText) || '').slice(0, 200);
+                    const meta = [
+                        c.id || '',
+                        c.className || '',
+                        c.getAttribute('data-slot') || '',
+                        c.getAttribute('data-panel') || '',
+                        c.getAttribute('data-chart') || '',
+                        c.getAttribute('aria-label') || '',
+                        cardText,
+                    ].join(' ');
+                    const isCovering = /cover|f_?c\b|fraction|fc[-_]/i.test(meta);
+                    const isIonIon = /ion[\s\-–—_]+(?:to[\s\-–—_]+)?ion|column[\s\-–—_]+(?:density[\s\-–—_]+diagnostic|ratio)|ion[-_]?ratio|vs\.?\s*log\s*n/i.test(meta);
+
+                    visible.push({
+                        domIndex: idx,
+                        width: Math.round(r.width),
+                        height: Math.round(r.height),
+                        cw: c.width,
+                        ch: c.height,
+                        left: Math.round(r.left),
+                        top: Math.round(r.top),
+                        uniqueColors,
+                        nonBgPixels,
+                        sampled,
+                        method,
+                        isCovering,
+                        isIonIon,
+                        nonEmpty: uniqueColors >= 4 && nonBgPixels >= 25,
+                        slot: c.getAttribute('data-slot') || c.id || c.className || `canvas-${idx}`,
+                    });
+                }
+                return { visibleCount: visible.length, canvases: visible };
+            }"""
+        )
+        last_snapshot = info
+        canvases = info.get("canvases") or []
+        if len(canvases) >= 2:
+            covering = next((c for c in canvases if c["isCovering"] and not c["isIonIon"]), None)
+            ion_ion = next((c for c in canvases if c["isIonIon"] and not c["isCovering"]), None)
+            if covering is None:
+                covering = canvases[0]
+            if ion_ion is None:
+                ion_ion = next((c for c in canvases if c["domIndex"] != covering["domIndex"]), canvases[1])
+            if covering["nonEmpty"] and ion_ion["nonEmpty"]:
+                return {
+                    "visible_canvas_count": len(canvases),
+                    "covering_fraction": covering,
+                    "ion_ion": ion_ion,
+                }
+        time.sleep(0.25)
+
+    raise TimeoutError(
+        f"Analysis Covering Fraction / Ion-Ion canvases did not both render non-empty within {timeout_ms} ms "
+        f"(last={last_snapshot})"
+    )
+
+
+def check_analysis_light_contrast(page: Page) -> dict[str, Any]:
+    """Verify Light Alabaster theme contrast across Analysis DOM chrome and rendered canvases."""
+    return page.evaluate(
+        r"""() => {
+            const parseRgb = (str) => {
+                const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                if (!m) return null;
+                return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+            };
+            const relLum = (r, g, b) => {
+                const lin = (v) => {
+                    const s = v / 255;
+                    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+            };
+            const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+
+            const root = document.querySelector('.analysis-root') || document.querySelector('.spectra-root') || document.body;
+            const toolbar = root.querySelector('.analysis-toolbar') || root;
+            const panel = root.querySelector('.analysis-panel') || root;
+
+            const resolveOpaqueBg = (el) => {
+                let cur = el;
+                while (cur) {
+                    const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                    if (rgb && rgb.a > 0.5) return rgb;
+                    cur = cur.parentElement;
+                }
+                return { r: 245, g: 245, b: 240, a: 1 };
+            };
+
+            const tbBg = resolveOpaqueBg(toolbar);
+            const tbFg = parseRgb(getComputedStyle(toolbar).color) || { r: 17, g: 19, b: 24, a: 1 };
+            const tbBgLum = relLum(tbBg.r, tbBg.g, tbBg.b);
+            const tbFgLum = relLum(tbFg.r, tbFg.g, tbFg.b);
+            const toolbarContrast = contrastRatio(tbBgLum, tbFgLum);
+
+            const panelBg = resolveOpaqueBg(panel);
+            const panelBgLum = relLum(panelBg.r, panelBg.g, panelBg.b);
+
+            const canvases = Array.from(root.querySelectorAll('canvas')).filter((c) => {
+                const cs = getComputedStyle(c);
+                const r = c.getBoundingClientRect();
+                return !c.hidden && !c.closest('[hidden]') && cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 80 && r.height > 60 && c.width > 0 && c.height > 0;
+            });
+
+            const canvasChecks = canvases.map((c, idx) => {
+                const ctx = c.getContext('2d');
+                if (!ctx) {
+                    return { slot: c.getAttribute('data-slot') || `canvas-${idx}`, ok: false, reason: 'no-2d-ctx' };
+                }
+                const img = ctx.getImageData(0, 0, c.width, c.height).data;
+                const stepX = Math.max(1, Math.floor(c.width / 80));
+                const stepY = Math.max(1, Math.floor(c.height / 60));
+                const lums = [];
+                const colors = new Set();
+                let darkInkPixels = 0;
+                for (let y = 0; y < c.height; y += stepY) {
+                    for (let x = 0; x < c.width; x += stepX) {
+                        const off = (y * c.width + x) * 4;
+                        const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                        if (pa < 20) continue;
+                        const lum = relLum(pr, pg, pb);
+                        lums.push(lum);
+                        colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                        if (lum < 0.42) darkInkPixels++;
+                    }
+                }
+                lums.sort((a, b) => a - b);
+                const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
+                const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
+                const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
+                const p05Lum = lums.length ? lums[Math.floor(lums.length * 0.05)] : 0;
+                // Sparse scientific line/scatter charts have ~2-8% ink coverage on a clean light canvas,
+                // so measure ink contrast using p01Lum (darkest 1% ~ 50+ sampled ink pixels) rather than p05Lum.
+                const inkContrast = contrastRatio(p90Lum, p01Lum);
+                const isLightCanvas = medianLum > 0.60 && p90Lum > 0.68;
+                const hasCrispInk = darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 4;
+                return {
+                    slot: c.getAttribute('data-slot') || c.id || `canvas-${idx}`,
+                    medianLum: +medianLum.toFixed(3),
+                    p90Lum: +p90Lum.toFixed(3),
+                    p01Lum: +p01Lum.toFixed(3),
+                    p05Lum: +p05Lum.toFixed(3),
+                    inkContrast: +inkContrast.toFixed(2),
+                    darkInkPixels,
+                    uniqueColors: colors.size,
+                    isLightCanvas,
+                    hasCrispInk,
+                    ok: isLightCanvas && hasCrispInk,
+                };
+            });
+
+            return {
+                toolbarBgLum: +tbBgLum.toFixed(3),
+                toolbarFgLum: +tbFgLum.toFixed(3),
+                toolbarContrast: +toolbarContrast.toFixed(2),
+                panelBgLum: +panelBgLum.toFixed(3),
+                canvasCount: canvasChecks.length,
+                canvases: canvasChecks,
+            };
+        }"""
+    )
+
+
+def check_horizontal_overflow(page: Page) -> dict[str, Any]:
+    """Check host shell and 3D iframe for horizontal overflow or clipped top-bar/pill controls."""
+    host = page.evaluate(
+        """() => {
+            const innerW = window.innerWidth;
+            const innerH = window.innerHeight;
+            const docScrollW = document.documentElement.scrollWidth;
+            const bodyScrollW = document.body.scrollWidth;
+            const header = document.querySelector('.top-header');
+            const headerRect = header ? header.getBoundingClientRect() : null;
+            const headerOverflow = header ? Math.max(0, Math.round(header.scrollWidth - header.clientWidth)) : 0;
+            const clippedHeaderItems = [];
+            if (header) {
+                for (const el of header.querySelectorAll('button, a, .brand-mark, .header-breadcrumb, .segmented')) {
+                    const cs = getComputedStyle(el);
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) continue;
+                    if (r.right > innerW + 2 || r.left < -2) {
+                        clippedHeaderItems.push({
+                            text: (el.textContent || '').trim().slice(0, 32),
+                            className: el.className || '',
+                            left: +r.left.toFixed(1),
+                            right: +r.right.toFixed(1),
+                        });
+                    }
+                }
+            }
+            return {
+                viewport: { width: innerW, height: innerH },
+                docScrollW,
+                bodyScrollW,
+                docOverflowPx: Math.max(0, docScrollW - innerW, bodyScrollW - innerW),
+                headerOverflowPx: headerOverflow,
+                headerRight: headerRect ? +headerRect.right.toFixed(1) : null,
+                clippedHeaderItems,
+            };
+        }"""
+    )
+
+    iframe_info: dict[str, Any] = {"present": False, "overflowPx": 0, "clippedOverlays": []}
+    iframe_handle = page.locator("iframe.local3d-iframe").first.element_handle()
+    if iframe_handle is not None:
+        frame = iframe_handle.content_frame()
+        if frame is not None:
+            try:
+                iframe_info = frame.evaluate(
+                    """() => {
+                        const innerW = window.innerWidth;
+                        const innerH = window.innerHeight;
+                        const docScrollW = document.documentElement.scrollWidth;
+                        const bodyScrollW = document.body ? document.body.scrollWidth : innerW;
+                        const clippedOverlays = [];
+                        const selectors = [
+                            ['v3d-float-pill', '.v3d-float-pill'],
+                            ['v3d-colorbar', '#v3d-stage .v3d-leg'],
+                            ['v3d-scale', '#v3d-stage .v3d-scale'],
+                        ];
+                        for (const [name, sel] of selectors) {
+                            const el = document.querySelector(sel);
+                            if (!el) continue;
+                            const cs = getComputedStyle(el);
+                            if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.08) continue;
+                            const r = el.getBoundingClientRect();
+                            if (r.width < 2 || r.height < 2) continue;
+                            if (r.left < -2 || r.right > innerW + 2 || r.top < -2 || r.bottom > innerH + 2) {
+                                clippedOverlays.push({
+                                    name,
+                                    rect: { left: +r.left.toFixed(1), top: +r.top.toFixed(1), right: +r.right.toFixed(1), bottom: +r.bottom.toFixed(1) },
+                                    frame: { width: innerW, height: innerH },
+                                });
+                            }
+                        }
+                        return {
+                            present: true,
+                            frameSize: { width: innerW, height: innerH },
+                            docScrollW,
+                            bodyScrollW,
+                            overflowPx: Math.max(0, docScrollW - innerW, bodyScrollW - innerW),
+                            clippedOverlays,
+                        };
+                    }"""
+                )
+            except Exception as exc:  # noqa: BLE001
+                iframe_info = {"present": True, "error": str(exc), "overflowPx": 0, "clippedOverlays": []}
+
+    return {
+        "host": host,
+        "iframe": iframe_info,
+        "hasOverflow": (
+            host["docOverflowPx"] > 1
+            or host["headerOverflowPx"] > 2
+            or len(host["clippedHeaderItems"]) > 0
+            or iframe_info.get("overflowPx", 0) > 1
+            or len(iframe_info.get("clippedOverlays") or []) > 0
+        ),
+    }
 
 
 def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
@@ -1794,22 +2130,354 @@ def run_suite(args: argparse.Namespace) -> int:
                             "events_captured": len(jump_events),
                         }
 
-                    def _after_radial_click_jump() -> dict[str, Any]:
-                        # Restore Spectra view so subsequent scale checks verify Spectra canvas cleanly
-                        spec_btn = page.locator("[data-view='spectra']").first
-                        if spec_btn.count() > 0 and spec_btn.is_visible():
-                            if "active" not in (spec_btn.get_attribute("class") or ""):
-                                spec_btn.click()
-                                page.wait_for_timeout(250)
-                        return {"restored_spectra_view": True}
-
                     record_step(
                         "radial_click_jump",
                         _step_radial_click_jump,
                         screenshot_name="radial_click_jump.png",
                         page_ref=page,
-                        after_screenshot=_after_radial_click_jump,
                     )
+
+                    # Step 10i: Analysis Tab — Covering Fraction f_c(b) & Ion-Ion Diagnostics sub-view + click-to-jump
+                    def _step_analysis_fc_ion_ion() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Analysis tab is active
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        if analysis_btn.count() > 0 and analysis_btn.is_visible():
+                            cls = analysis_btn.get_attribute("class") or ""
+                            if "active" not in cls:
+                                analysis_btn.click()
+                                page.wait_for_timeout(300)
+
+                        # Switch to f_c + Ion-Ion sub-view inside Analysis toolbar
+                        fc_btn = page.locator(
+                            ".analysis-root button[data-submode*='fc' i], "
+                            ".analysis-root button[data-submode*='ion' i], "
+                            ".analysis-root button[data-analysis-submode*='fc' i], "
+                            ".analysis-root button[data-analysis-submode*='ion' i], "
+                            ".analysis-root button[data-subview*='fc' i], "
+                            ".analysis-root button[data-subview*='ion' i], "
+                            ".analysis-root button[data-analysis-subview*='fc' i], "
+                            ".analysis-root button[data-analysis-subview*='ion' i], "
+                            ".analysis-root button[data-analysis-mode*='fc' i], "
+                            ".analysis-root button[data-analysis-mode*='ion' i], "
+                            ".analysis-root button[data-mode*='fc' i], "
+                            ".analysis-root button:has-text('Ion-Ion'), "
+                            ".analysis-root button:has-text('Ion–Ion'), "
+                            ".analysis-root button:has-text('f_c'), "
+                            ".analysis-root button:has-text('Covering')"
+                        ).first
+                        fc_btn.wait_for(state="visible", timeout=10000)
+                        fc_btn.click()
+                        page.wait_for_timeout(450)
+
+                        fc_cls = fc_btn.get_attribute("class") or ""
+                        fc_pressed = fc_btn.get_attribute("aria-pressed") or ""
+                        fc_selected = fc_btn.get_attribute("aria-selected") or ""
+                        if (
+                            "active" not in fc_cls
+                            and fc_pressed != "true"
+                            and fc_selected != "true"
+                        ):
+                            raise AssertionError(
+                                f"f_c + Ion-Ion sub-view button did not become active (class={fc_cls!r})"
+                            )
+
+                        canvas_info = wait_for_fc_ion_ion_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(250)
+
+                        def _snapshot_sightline() -> dict[str, str]:
+                            return page.evaluate(
+                                """() => {
+                                    const idxEl = document.querySelector("[data-slot='sightline-index']");
+                                    const telEl = document.querySelector("[data-slot='telemetry-pill']");
+                                    const provEl = document.querySelector("[data-slot='provenance-detail']");
+                                    return {
+                                        indexText: (idxEl?.textContent || '').trim(),
+                                        indexTitle: (idxEl?.getAttribute('title') || '').trim(),
+                                        telemetry: (telEl?.textContent || '').trim(),
+                                        provenance: (provEl?.textContent || '').trim(),
+                                        hash: window.location.hash || '',
+                                    };
+                                }"""
+                            )
+
+                        before_snap = _snapshot_sightline()
+                        page.evaluate(
+                            """() => {
+                                window.__cgsQaFcIonJumpEvents = [];
+                                if (window.__cgsQaFcIonJumpHandler) {
+                                    window.removeEventListener('cgs:select-sightline', window.__cgsQaFcIonJumpHandler);
+                                }
+                                window.__cgsQaFcIonJumpHandler = (ev) => {
+                                    window.__cgsQaFcIonJumpEvents.push(ev.detail || { fired: true });
+                                };
+                                window.addEventListener('cgs:select-sightline', window.__cgsQaFcIonJumpHandler);
+                            }"""
+                        )
+
+                        # Probe Ion-Ion scatter plot first, then Covering Fraction canvas as fallback
+                        probe_order = [
+                            ("ion_ion", canvas_info["ion_ion"]["domIndex"]),
+                            ("covering_fraction", canvas_info["covering_fraction"]["domIndex"]),
+                        ]
+                        jumped = False
+                        clicked_pt: dict[str, Any] | None = None
+                        clicked_panel: str | None = None
+                        after_snap = before_snap
+                        jump_events: list[Any] = []
+
+                        for panel_name, dom_index in probe_order:
+                            if jumped:
+                                break
+                            probe = page.evaluate(
+                                """(domIndex) => {
+                                    const root =
+                                        document.querySelector('.analysis-root') ||
+                                        document.querySelector('.spectra-root') ||
+                                        document.body;
+                                    const canvases = Array.from(root.querySelectorAll('canvas'));
+                                    const c = canvases[domIndex];
+                                    if (!c) return null;
+                                    const r = c.getBoundingClientRect();
+                                    if (r.width < 40 || r.height < 40) return null;
+                                    const candidates = [];
+                                    try {
+                                        const ctx = c.getContext('2d');
+                                        if (ctx && c.width > 20 && c.height > 20) {
+                                            const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                                            const bgX = Math.floor(c.width * 0.88);
+                                            const bgY = Math.floor(c.height * 0.16);
+                                            const bgOff = (bgY * c.width + bgX) * 4;
+                                            const bgR = data[bgOff], bgG = data[bgOff + 1], bgB = data[bgOff + 2];
+
+                                            const x0 = Math.floor(c.width * 0.14);
+                                            const x1 = Math.floor(c.width * 0.92);
+                                            const y0 = Math.floor(c.height * 0.14);
+                                            const y1 = Math.floor(c.height * 0.82);
+
+                                            const bins = new Map();
+                                            const binSize = Math.max(8, Math.round(c.width / 28));
+                                            for (let y = y0; y < y1; y += 2) {
+                                                for (let x = x0; x < x1; x += 2) {
+                                                    const off = (y * c.width + x) * 4;
+                                                    const pr = data[off], pg = data[off + 1], pb = data[off + 2], pa = data[off + 3];
+                                                    if (pa < 80) continue;
+                                                    const diff = Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB);
+                                                    const sat = Math.max(pr, pg, pb) - Math.min(pr, pg, pb);
+                                                    if (diff < 60) continue;
+                                                    const score = diff + sat * 2.2;
+                                                    const key = `${Math.floor(x / binSize)}:${Math.floor(y / binSize)}`;
+                                                    const prev = bins.get(key);
+                                                    if (!prev || score > prev.score) {
+                                                        bins.set(key, {
+                                                            x: r.left + (x / c.width) * r.width,
+                                                            y: r.top + (y / c.height) * r.height,
+                                                            score,
+                                                            sat,
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                            const ranked = Array.from(bins.values()).sort((a, b) => b.score - a.score);
+                                            for (const pt of ranked) {
+                                                if (candidates.length >= 14) break;
+                                                const tooClose = candidates.some(
+                                                    (p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 16
+                                                );
+                                                if (!tooClose) candidates.push(pt);
+                                            }
+                                        }
+                                    } catch (_err) {
+                                        // Fallback to interior grid
+                                    }
+                                    for (const fx of [0.30, 0.50, 0.70, 0.82]) {
+                                        for (const fy of [0.32, 0.52, 0.70]) {
+                                            candidates.push({
+                                                x: r.left + r.width * fx,
+                                                y: r.top + r.height * fy,
+                                                score: 0,
+                                                sat: 0,
+                                            });
+                                        }
+                                    }
+                                    return { candidates };
+                                }""",
+                                dom_index,
+                            )
+                            if not probe or not probe.get("candidates"):
+                                continue
+                            for pt in probe["candidates"][:16]:
+                                page.mouse.click(pt["x"], pt["y"])
+                                page.wait_for_timeout(300)
+                                after_snap = _snapshot_sightline()
+                                jump_events = page.evaluate("() => window.__cgsQaFcIonJumpEvents || []")
+                                changed = (
+                                    len(jump_events) > 0
+                                    or after_snap["indexText"] != before_snap["indexText"]
+                                    or after_snap["indexTitle"] != before_snap["indexTitle"]
+                                    or after_snap["telemetry"] != before_snap["telemetry"]
+                                    or after_snap["provenance"] != before_snap["provenance"]
+                                    or after_snap["hash"] != before_snap["hash"]
+                                )
+                                if changed:
+                                    jumped = True
+                                    clicked_panel = panel_name
+                                    clicked_pt = {
+                                        "x": round(pt["x"], 1),
+                                        "y": round(pt["y"], 1),
+                                        "score": round(pt["score"], 1),
+                                    }
+                                    break
+
+                        page.evaluate(
+                            """() => {
+                                if (window.__cgsQaFcIonJumpHandler) {
+                                    window.removeEventListener('cgs:select-sightline', window.__cgsQaFcIonJumpHandler);
+                                    delete window.__cgsQaFcIonJumpHandler;
+                                }
+                            }"""
+                        )
+
+                        if not jumped:
+                            raise AssertionError(
+                                f"Clicking Ion-Ion / Covering Fraction points did not update active sightline "
+                                f"(before={before_snap}, after={after_snap})"
+                            )
+
+                        page.wait_for_timeout(250)
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"f_c + Ion-Ion sub-view triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "subview_label": (fc_btn.inner_text() or "").strip(),
+                            "covering_fraction": canvas_info["covering_fraction"],
+                            "ion_ion": canvas_info["ion_ion"],
+                            "click_jump_panel": clicked_panel,
+                            "clicked_point": clicked_pt,
+                            "before": before_snap,
+                            "after": after_snap,
+                            "events_captured": len(jump_events),
+                        }
+
+                    record_step(
+                        "analysis_fc_ion_ion",
+                        _step_analysis_fc_ion_ion,
+                        screenshot_name="analysis_fc_ion_ion.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 10j: Analysis Tab — Light Alabaster Theme contrast & 0 errors
+                    def _step_analysis_light_theme() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Analysis tab is visible
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        if analysis_btn.count() > 0 and analysis_btn.is_visible():
+                            if "active" not in (analysis_btn.get_attribute("class") or ""):
+                                analysis_btn.click()
+                                page.wait_for_timeout(300)
+
+                        # Toggle Light Alabaster theme
+                        theme_now = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if theme_now != "light":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Analysis Light theme sync failed: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        contrast = check_analysis_light_contrast(page)
+                        if contrast["toolbarBgLum"] < 0.65:
+                            raise AssertionError(
+                                f"Analysis Light toolbar background luminance too dark: {contrast}"
+                            )
+                        if contrast["toolbarContrast"] < 4.5:
+                            raise AssertionError(
+                                f"Analysis Light toolbar WCAG text contrast {contrast['toolbarContrast']} < 4.5 ({contrast})"
+                            )
+                        if contrast["canvasCount"] < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 visible Analysis canvases in Light theme, found {contrast['canvasCount']}"
+                            )
+                        bad_canvases = [c for c in contrast["canvases"] if not c.get("ok")]
+                        if bad_canvases:
+                            raise AssertionError(
+                                f"Analysis Light canvases failed crisp contrast check: {bad_canvases}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Analysis Light theme triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "host_theme": host_theme,
+                            "iframe_theme": iframe_theme,
+                            "contrast": contrast,
+                        }
+
+                    def _after_analysis_light_theme() -> dict[str, Any]:
+                        # Restore Dark Obsidian theme and Spectra view for subsequent scale checks
+                        cur_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if cur_theme != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(400)
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+                        return {"restored_dark_theme": True, "restored_spectra_view": True}
+
+                    record_step(
+                        "analysis_light_theme",
+                        _step_analysis_light_theme,
+                        screenshot_name="analysis_light_theme.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                        after_screenshot=_after_analysis_light_theme,
+                    )
+
+                    # Safety guard: ensure Dark theme + Spectra view are restored even if analysis_light_theme failed
+                    try:
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible() and "active" not in (spec_btn.get_attribute("class") or ""):
+                            spec_btn.click()
+                            page.wait_for_timeout(250)
+                    except Exception:  # noqa: BLE001
+                        pass
 
                     # Step 11: ISM Scale
                     record_step(
@@ -1955,6 +2623,107 @@ def run_suite(args: argparse.Namespace) -> int:
                         page_ref=page,
                         check_overlaps=True,
                     )
+
+                    # Step 16: Compact 1024x700 MacBook Viewport Check (Dark Split -> 0 overlaps, 0 horizontal overflow -> restore 1440x900)
+                    orig_viewport = {
+                        "width": int(args.viewport.get("width", 1440)),
+                        "height": int(args.viewport.get("height", 900)),
+                    }
+                    compact_viewport = {"width": 1024, "height": 700}
+
+                    def _step_compact_1024x700() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Dark Obsidian theme + Split layout before resizing
+                        cur_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if cur_theme != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(350)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        # Resize viewport to compact 1024 x 700 MacBook geometry
+                        page.set_viewport_size(compact_viewport)
+                        page.wait_for_timeout(500)
+
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        try:
+                            frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        page.wait_for_timeout(250)
+
+                        overlaps = check_layout_overlaps(page, "compact_1024x700")
+                        overflow = check_horizontal_overflow(page)
+
+                        if overlaps:
+                            overlap_violations.extend(overlaps)
+                            raise AssertionError(
+                                f"Compact 1024x700 viewport has {len(overlaps)} bounding-box overlap(s): {overlaps[:3]}"
+                            )
+                        if overflow["hasOverflow"]:
+                            raise AssertionError(
+                                f"Compact 1024x700 viewport has horizontal overflow / clipped controls: {overflow}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Compact 1024x700 check triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+                        return {
+                            "viewport": compact_viewport,
+                            "theme": "dark",
+                            "layout": "split",
+                            "overlap_count": 0,
+                            "overflow": overflow,
+                            "spectra_canvas": spec_info,
+                        }
+
+                    def _after_compact_1024x700() -> dict[str, Any]:
+                        page.set_viewport_size(orig_viewport)
+                        page.wait_for_timeout(300)
+                        restored = page.evaluate(
+                            "() => ({ width: window.innerWidth, height: window.innerHeight })"
+                        )
+                        if (
+                            restored["width"] != orig_viewport["width"]
+                            or restored["height"] != orig_viewport["height"]
+                        ):
+                            raise AssertionError(
+                                f"Failed to restore viewport {orig_viewport}, got {restored}"
+                            )
+                        return {"restored_viewport": restored}
+
+                    try:
+                        record_step(
+                            "compact_1024x700",
+                            _step_compact_1024x700,
+                            screenshot_name="compact_1024x700.png",
+                            page_ref=page,
+                            after_screenshot=_after_compact_1024x700,
+                        )
+                    finally:
+                        # Always restore desktop viewport even if compact_1024x700 failed before after_screenshot
+                        try:
+                            page.set_viewport_size(orig_viewport)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()

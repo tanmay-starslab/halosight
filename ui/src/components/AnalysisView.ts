@@ -49,6 +49,35 @@ const ION_OPTION_MAP = new Map<AnalysisIonKey, AnalysisIonOption>(
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion';
+
+/** Physically sensible default log10(N_thresh / cm^-2) detection thresholds per ion. */
+const DEFAULT_FC_THRESH: Record<AnalysisIonKey, number> = {
+  HI: 14.5,
+  MgII: 12.5,
+  SiII: 12.8,
+  SiIII: 13.0,
+  CIV: 13.5,
+  OVI: 13.5,
+  NeVIII: 13.5,
+  OVII: 15.0,
+  OVIII: 14.8,
+  FeXVII: 14.5,
+};
+
+const FC_THRESH_BASE_RANGE: Record<AnalysisIonKey, [number, number]> = {
+  HI: [12.0, 20.5],
+  MgII: [11.0, 16.5],
+  SiII: [11.0, 16.5],
+  SiIII: [11.0, 16.5],
+  CIV: [11.0, 16.5],
+  OVI: [11.0, 16.5],
+  NeVIII: [11.0, 16.5],
+  OVII: [12.0, 17.5],
+  OVIII: [12.0, 17.5],
+  FeXVII: [11.5, 17.0],
+};
+
 export interface AnalysisViewUpdate {
   state: StudioState;
   spectra: IonSpectrum[];
@@ -118,6 +147,61 @@ interface PhasePlotCache {
   yMin: number;
   yMax: number;
   screenPts: Array<{ parcel: PhaseParcelPoint; sx: number; sy: number }>;
+}
+
+interface CoveringFractionBin {
+  binIndex: number;
+  bLo: number;
+  bHi: number;
+  bMid: number;
+  bMedian: number;
+  k: number;
+  n: number;
+  fc: number;
+  lo: number;
+  hi: number;
+}
+
+interface CoveringFractionPlotCache {
+  rect: PlotRect;
+  bMin: number;
+  bMax: number;
+  unit: CosmicObject['unit'];
+  bins: Array<{
+    bin: CoveringFractionBin;
+    sxLo: number;
+    sxHi: number;
+    sxMid: number;
+    syFc: number;
+    syLo: number;
+    syHi: number;
+  }>;
+  overallK: number;
+  overallN: number;
+  overallFc: number;
+  overallLo: number;
+  overallHi: number;
+}
+
+interface IonIonPoint {
+  pt: RadialSightlinePoint;
+  logNX: number;
+  logNY: number;
+  logRatio: number;
+  isEstimatedX: boolean;
+  isEstimatedY: boolean;
+}
+
+interface IonIonPlotCache {
+  rect: PlotRect;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  bMin: number;
+  bMax: number;
+  unit: CosmicObject['unit'];
+  screenPts: Array<{ item: IonIonPoint; sx: number; sy: number }>;
 }
 
 interface RawRayCellSample {
@@ -219,9 +303,9 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     canvasBg: css('--canvas-bg', isLight ? '#ebebe5' : '#07080b'),
     cardBg: css('--bg-surface-solid', isLight ? '#fcfcf9' : '#111216'),
     surface2: css('--bg-surface-2', isLight ? '#e9e9e2' : '#1a1c24'),
-    borderHairline: css('--border-hairline', isLight ? 'rgba(17,19,24,0.13)' : 'rgba(255,255,255,0.085)'),
-    borderStrong: css('--border-strong', isLight ? 'rgba(17,19,24,0.25)' : 'rgba(255,255,255,0.165)'),
-    gridLine: css('--grid-line', isLight ? 'rgba(17,19,24,0.085)' : 'rgba(255,255,255,0.06)'),
+    borderHairline: css('--border-hairline', isLight ? 'rgba(17,19,24,0.18)' : 'rgba(255,255,255,0.085)'),
+    borderStrong: css('--border-strong', isLight ? 'rgba(17,19,24,0.28)' : 'rgba(255,255,255,0.165)'),
+    gridLine: css('--grid-line', isLight ? 'rgba(17,19,24,0.10)' : 'rgba(255,255,255,0.06)'),
     textPrimary: css('--text-primary', isLight ? '#111318' : '#f4f5f7'),
     textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#b0b5c0'),
     textMuted: css('--text-muted', isLight ? '#3f4450' : '#7f8696'),
@@ -229,14 +313,14 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     goldBright: isLight ? '#c27803' : '#fbbf24',
     goldGlow: isLight ? 'rgba(180, 114, 10, 0.30)' : 'rgba(251, 191, 36, 0.34)',
     accentText: css('--accent-text', isLight ? '#5c3b00' : '#f0cb78'),
-    accentBorder: css('--accent-border', isLight ? 'rgba(154,101,8,0.50)' : 'rgba(217,164,65,0.44)'),
+    accentBorder: css('--accent-border', isLight ? 'rgba(154,101,8,0.52)' : 'rgba(217,164,65,0.44)'),
     accentSoft: css('--accent-soft', isLight ? 'rgba(154,101,8,0.14)' : 'rgba(217,164,65,0.145)'),
-    dotFill: isLight ? 'rgba(3, 105, 161, 0.68)' : 'rgba(56, 189, 248, 0.72)',
-    dotStroke: isLight ? 'rgba(12, 74, 110, 0.35)' : 'rgba(186, 230, 253, 0.35)',
+    dotFill: isLight ? 'rgba(3, 105, 161, 0.72)' : 'rgba(56, 189, 248, 0.72)',
+    dotStroke: isLight ? 'rgba(12, 74, 110, 0.38)' : 'rgba(186, 230, 253, 0.35)',
     dotHover: isLight ? '#0c4a6e' : '#e0f2fe',
     medianStroke: isLight ? '#0369a1' : '#38bdf8',
-    bandFill: isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)',
-    bandStroke: isLight ? 'rgba(3, 105, 161, 0.28)' : 'rgba(56, 189, 248, 0.28)',
+    bandFill: isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.14)',
+    bandStroke: isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.28)',
     contourStroke: isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(228, 228, 231, 0.24)',
     contourFill: isLight ? 'rgba(17, 19, 24, 0.03)' : 'rgba(255, 255, 255, 0.025)',
     contourLabel: isLight ? 'rgba(44, 48, 58, 0.78)' : 'rgba(176, 181, 192, 0.78)',
@@ -286,6 +370,77 @@ function phaseName(logT: number): string {
   if (logT < 4.5) return 'Cold (<10⁴·⁵ K)';
   if (logT <= 5.5) return 'Cool/Warm (10⁴·⁵–10⁵·⁵ K)';
   return 'Hot (>10⁵·⁵ K)';
+}
+
+/**
+ * Exact 68% (1σ, z = 1.0) Wilson score binomial confidence interval for covering fraction f_c = k / n.
+ * Never collapses to zero-width at k = 0 or k = n and always remains strictly within [0, 1].
+ */
+function wilsonScoreInterval(k: number, n: number, z = 1.0): { fc: number; lo: number; hi: number } {
+  if (!(n > 0)) return { fc: 0, lo: 0, hi: 0 };
+  const clampedK = Math.max(0, Math.min(n, k));
+  const p = clampedK / n;
+  const z2 = z * z;
+  const denom = 1 + z2 / n;
+  const center = (p + z2 / (2 * n)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p)) / n + z2 / (4 * n * n))) / denom;
+  return {
+    fc: p,
+    lo: Math.max(0, center - half),
+    hi: Math.min(1, center + half),
+  };
+}
+
+/**
+ * Perceptually uniform, gold-free colormap for impact parameter b (teal -> sky -> indigo -> violet)
+ * so the glowing gold active sightline marker always has unmistakable visual contrast.
+ */
+function impactParamColor(tNorm: number, isLight: boolean): string {
+  const t = Math.max(0, Math.min(1, tNorm));
+  const stops: Array<[number, number, number]> = isLight
+    ? [
+        [11, 118, 110], // inner b: deep teal (high contrast on Alabaster)
+        [3, 105, 161],  // mid-inner: deep ocean sky
+        [67, 56, 202],  // mid-outer: rich indigo
+        [126, 34, 206], // outer b: deep violet
+      ]
+    : [
+        [45, 212, 191], // inner b: bright teal
+        [56, 189, 248], // mid-inner: sky
+        [129, 140, 248],// mid-outer: periwinkle indigo
+        [192, 132, 252],// outer b: luminous violet
+      ];
+  const scaled = t * (stops.length - 1);
+  const lo = Math.floor(scaled);
+  const hi = Math.min(stops.length - 1, lo + 1);
+  const f = scaled - lo;
+  const r = Math.round(stops[lo][0] + (stops[hi][0] - stops[lo][0]) * f);
+  const g = Math.round(stops[lo][1] + (stops[hi][1] - stops[lo][1]) * f);
+  const b = Math.round(stops[lo][2] + (stops[hi][2] - stops[lo][2]) * f);
+  return `rgb(${r},${g},${b})`;
+}
+
+function formatRatioGuideLabel(decadeOffset: number): string {
+  if (decadeOffset === 0) return '1×';
+  if (decadeOffset === 1) return '10×';
+  if (decadeOffset === -1) return '0.1×';
+  if (decadeOffset === -2) return '0.01×';
+  if (decadeOffset === 2) return '100×';
+  const supMap: Record<string, string> = {
+    '-': '⁻',
+    '0': '⁰',
+    '1': '¹',
+    '2': '²',
+    '3': '³',
+    '4': '⁴',
+    '5': '⁵',
+    '6': '⁶',
+  };
+  const exp = String(decadeOffset)
+    .split('')
+    .map((ch) => supMap[ch] ?? ch)
+    .join('');
+  return `10${exp}×`;
 }
 
 function estimateMissingIonLogN(
@@ -367,17 +522,31 @@ async function fetchCatalogCached(
 }
 
 /**
- * Interactive Analysis View:
- *  - Top 50%: Interactive Radial Column Density Profile (log10 N_ion vs Impact Parameter b)
- *             with running median + 16–84th percentile shaded band, active sightline glow,
- *             and click-to-jump sightline navigation.
- *  - Bottom 50%: Sightline T–nH Phase Diagram (log10 T vs log10 nH) colored by metallicity
- *                log10(Z/Zsun) or temperature phase, with annotated ISM/CGM/ICM phase contours.
- *  - 1-Click 2x Retina PNG export.
+ * Interactive Analysis View with dual diagnostic sub-modes:
+ *  1) Radial + Phase:
+ *     - Top 50%: Interactive Radial Column Density Profile (log10 N_ion vs Impact Parameter b)
+ *                with running median + 16–84th percentile shaded band, active sightline glow,
+ *                and click-to-jump sightline navigation.
+ *     - Bottom 50%: Sightline T–nH Phase Diagram (log10 T vs log10 nH) colored by metallicity
+ *                   log10(Z/Zsun) or temperature phase, with annotated ISM/CGM/ICM phase contours.
+ *  2) f_c + Ion-Ion:
+ *     - Top 50%: Radial Covering Fraction f_c(b; > N_thresh) binned into 6–8 radial annuli with
+ *                exact 68% Wilson score binomial confidence intervals, interactive log10 N_thresh
+ *                slider, f_c = 0.5 reference line, and integrated f_c badge.
+ *     - Bottom 50%: Clickable Ion-to-Ion Column Density Diagnostic (log10 N_Y vs log10 N_X)
+ *                   colored by impact parameter b with constant-ratio guides (0.1x, 1x, 10x),
+ *                   glowing active sightline marker, and click-to-jump navigation.
+ *  - 1-Click 2x Retina PNG export for whichever sub-mode is active.
  */
 export class AnalysisView {
   readonly el: HTMLElement;
+  private ionLabelEl!: HTMLElement;
   private ionSelect!: HTMLSelectElement;
+  private ionXSelect!: HTMLSelectElement;
+  private phaseColorGroupEl!: HTMLElement;
+  private fcControlsGroupEl!: HTMLElement;
+  private fcThreshSlider!: HTMLInputElement;
+  private fcThreshValEl!: HTMLElement;
   private countPillEl!: HTMLElement;
   private gridEl!: HTMLElement;
   private radialCanvas!: HTMLCanvasElement;
@@ -388,7 +557,13 @@ export class AnalysisView {
   private resizeObserver: ResizeObserver;
 
   private callbacks: AnalysisViewCallbacks;
+  private analysisMode: AnalysisSubMode = 'radial-phase';
   private selectedIon: AnalysisIonKey = 'OVI';
+  private selectedIonX: AnalysisIonKey = 'HI';
+  private fcThresholds = new Map<AnalysisIonKey, number>(
+    Object.entries(DEFAULT_FC_THRESH) as Array<[AnalysisIonKey, number]>,
+  );
+  private fcThreshold: number = DEFAULT_FC_THRESH.OVI;
   private phaseColorMode: PhaseColorMode = 'metallicity';
   private isVisible = false;
 
@@ -400,14 +575,19 @@ export class AnalysisView {
 
   private radialPoints: RadialSightlinePoint[] = [];
   private radialIsEstimated = false;
+  private ionIonPoints: IonIonPoint[] = [];
   private phaseParcels: PhaseParcelPoint[] = [];
   private phaseFromRustSamples = false;
   private optimisticSid: string | null = null;
 
   private radialCache: RadialPlotCache | null = null;
   private phaseCache: PhasePlotCache | null = null;
+  private fcCache: CoveringFractionPlotCache | null = null;
+  private ionIonCache: IonIonPlotCache | null = null;
   private hoveredRadialIdx: number | null = null;
   private hoveredPhaseIdx: number | null = null;
+  private hoveredFcBinIdx: number | null = null;
+  private hoveredIonIonIdx: number | null = null;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     this.callbacks = callbacks;
@@ -449,6 +629,8 @@ export class AnalysisView {
       this.optimisticSid = null;
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = null;
+      this.hoveredFcBinIdx = null;
+      this.hoveredIonIonIdx = null;
       this.hideTooltip();
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
@@ -501,18 +683,29 @@ export class AnalysisView {
       (ion) =>
         `<option value="${ion.key}"${ion.key === this.selectedIon ? ' selected' : ''}>${ion.label}</option>`,
     ).join('');
+    const optionsXHtml = ANALYSIS_IONS.map(
+      (ion) =>
+        `<option value="${ion.key}"${ion.key === this.selectedIonX ? ' selected' : ''}>${ion.label}</option>`,
+    ).join('');
+    const [initMin, initMax] = FC_THRESH_BASE_RANGE[this.selectedIon];
 
     this.el.innerHTML = `
       <div class="analysis-toolbar" data-slot="analysis-bar">
         <div class="analysis-toolbar-group">
+          <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
+            <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile + T–nH Phase Diagram">Radial + Phase</button>
+            <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) + Multi-Ion Column Density Diagnostic">f<sub style="font-size:0.78em;vertical-align:-0.18em;line-height:0;">c</sub> + Ion-Ion</button>
+          </div>
+
           <label style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;">
-            <span>Ion</span>
+            <span data-slot="ion-label">Ion</span>
             <select
               data-slot="ion-select"
-              aria-label="Radial profile ion"
+              aria-label="Primary analysis ion"
               class="analysis-select mono"
             >${optionsHtml}</select>
           </label>
+
           <span
             class="analysis-toolbar-meta mono"
             data-slot="ray-count"
@@ -520,7 +713,12 @@ export class AnalysisView {
         </div>
 
         <div class="analysis-toolbar-group">
-          <div class="segmented" role="group" aria-label="Phase diagram coloring">
+          <div
+            class="segmented"
+            role="group"
+            aria-label="Phase diagram coloring"
+            data-slot="phase-color-group"
+          >
             <button type="button" class="segmented-btn active" data-phase-color="metallicity" title="Color gas parcels by log10(Z/Zsun)">log Z/Z☉</button>
             <button type="button" class="segmented-btn" data-phase-color="phase" title="Color gas parcels by Cold / Warm / Hot phase">T Phase</button>
           </div>
@@ -528,13 +726,55 @@ export class AnalysisView {
             type="button"
             class="analysis-chip"
             data-action="export-png"
-            title="Export Analysis plots as 2× Retina PNG"
+            title="Export active Analysis plots as 2× Retina PNG"
           >
             <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/>
             </svg>
             <span>Export PNG</span>
           </button>
+        </div>
+
+        <div
+          class="analysis-toolbar-group"
+          data-slot="fc-controls"
+          hidden
+          style="display:none;flex-basis:100%;justify-content:space-between;"
+        >
+          <label
+            style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;"
+            title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
+          >
+            <span class="mono" style="font-size:10px;white-space:nowrap;">log₁₀ N<sub style="font-size:0.76em;vertical-align:-0.18em;line-height:0;">th</sub></span>
+            <input
+              type="range"
+              class="studio-range"
+              data-slot="fc-thresh-slider"
+              aria-label="Covering fraction log10 N threshold"
+              min="${initMin.toFixed(1)}"
+              max="${initMax.toFixed(1)}"
+              step="0.1"
+              value="${this.fcThreshold.toFixed(1)}"
+              style="width:88px;flex-shrink:0;"
+            />
+            <span
+              class="mono"
+              data-slot="fc-thresh-val"
+              style="min-width:28px;font-size:10px;color:var(--accent-text);font-weight:600;text-align:right;"
+            >${this.fcThreshold.toFixed(1)}</span>
+          </label>
+
+          <label
+            style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;"
+            title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
+          >
+            <span>Ion X</span>
+            <select
+              data-slot="ion-x-select"
+              aria-label="Ion-Ion X-axis ion"
+              class="analysis-select mono"
+            >${optionsXHtml}</select>
+          </label>
         </div>
       </div>
 
@@ -565,7 +805,13 @@ export class AnalysisView {
       </div>
     `;
 
+    this.ionLabelEl = this.el.querySelector('[data-slot="ion-label"]')!;
     this.ionSelect = this.el.querySelector('[data-slot="ion-select"]')!;
+    this.ionXSelect = this.el.querySelector('[data-slot="ion-x-select"]')!;
+    this.phaseColorGroupEl = this.el.querySelector('[data-slot="phase-color-group"]')!;
+    this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
+    this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
+    this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
     this.countPillEl = this.el.querySelector('[data-slot="ray-count"]')!;
     this.gridEl = this.el.querySelector('[data-slot="analysis-grid"]')!;
     this.radialCanvas = this.el.querySelector('[data-slot="radial-canvas"]')!;
@@ -575,17 +821,111 @@ export class AnalysisView {
     this.tooltipEl = this.el.querySelector('[data-slot="analysis-tooltip"]')!;
   }
 
+  private syncToolbarForMode(): void {
+    const isFc = this.analysisMode === 'fc-ion';
+    this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
+    });
+    this.ionLabelEl.textContent = isFc ? 'Ion Y' : 'Ion';
+    this.fcControlsGroupEl.hidden = !isFc;
+    this.fcControlsGroupEl.style.display = isFc ? 'flex' : 'none';
+    this.phaseColorGroupEl.hidden = isFc;
+    this.phaseColorGroupEl.style.display = isFc ? 'none' : 'inline-flex';
+
+    this.radialCanvas.dataset.chart = isFc ? 'covering-fraction' : 'radial-profile';
+    this.radialCanvas.setAttribute(
+      'aria-label',
+      isFc ? 'Radial Covering Fraction f_c(b; > N_thresh)' : 'Radial N_ion(b) Profile',
+    );
+    this.phaseCanvas.dataset.chart = isFc ? 'ion-ion-diagnostic' : 'phase-diagram';
+    this.phaseCanvas.setAttribute(
+      'aria-label',
+      isFc ? 'Ion-to-Ion Column Density Diagnostic' : 'Sightline T-n_H Phase Diagram',
+    );
+  }
+
+  private syncThresholdSliderBounds(): void {
+    const [baseMin, baseMax] = FC_THRESH_BASE_RANGE[this.selectedIon];
+    let minVal = baseMin;
+    let maxVal = baseMax;
+    if (this.radialPoints.length > 0) {
+      let dataLo = Infinity;
+      let dataHi = -Infinity;
+      for (const pt of this.radialPoints) {
+        if (pt.logN < dataLo) dataLo = pt.logN;
+        if (pt.logN > dataHi) dataHi = pt.logN;
+      }
+      if (Number.isFinite(dataLo) && Number.isFinite(dataHi)) {
+        minVal = Math.min(minVal, Math.floor((dataLo - 0.3) * 2) / 2);
+        maxVal = Math.max(maxVal, Math.ceil((dataHi + 0.3) * 2) / 2);
+      }
+    }
+    this.fcThreshold = Math.max(minVal, Math.min(maxVal, Number(this.fcThreshold.toFixed(1))));
+    this.fcThreshSlider.min = minVal.toFixed(1);
+    this.fcThreshSlider.max = maxVal.toFixed(1);
+    this.fcThreshSlider.value = this.fcThreshold.toFixed(1);
+    this.fcThreshValEl.textContent = this.fcThreshold.toFixed(1);
+  }
+
   private bindEvents(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode: AnalysisSubMode = btn.dataset.analysisMode === 'fc-ion' ? 'fc-ion' : 'radial-phase';
+        if (mode === this.analysisMode) return;
+        uisfx.play('select');
+        this.analysisMode = mode;
+        this.hoveredRadialIdx = null;
+        this.hoveredPhaseIdx = null;
+        this.hoveredFcBinIdx = null;
+        this.hoveredIonIonIdx = null;
+        this.radialCanvas.style.cursor = 'default';
+        this.phaseCanvas.style.cursor = 'default';
+        this.hideTooltip();
+        this.syncToolbarForMode();
+        this.syncThresholdSliderBounds();
+        if (mode === 'fc-ion') {
+          this.rebuildIonIonPoints();
+        }
+        requestAnimationFrame(() => this.resize());
+      });
+    });
+
     this.ionSelect.addEventListener('change', () => {
       const next = this.ionSelect.value as AnalysisIonKey;
       if (ION_OPTION_MAP.has(next)) {
         uisfx.play('select');
         this.selectedIon = next;
+        this.fcThreshold = this.fcThresholds.get(next) ?? DEFAULT_FC_THRESH[next];
         this.hoveredRadialIdx = null;
+        this.hoveredFcBinIdx = null;
+        this.hoveredIonIonIdx = null;
         this.hideTooltip();
         this.rebuildRadialPoints();
         this.draw();
       }
+    });
+
+    this.ionXSelect.addEventListener('change', () => {
+      const next = this.ionXSelect.value as AnalysisIonKey;
+      if (ION_OPTION_MAP.has(next)) {
+        uisfx.play('select');
+        this.selectedIonX = next;
+        this.hoveredIonIonIdx = null;
+        this.hideTooltip();
+        this.rebuildIonIonPoints();
+        this.draw();
+      }
+    });
+
+    this.fcThreshSlider.addEventListener('input', () => {
+      const val = Number(this.fcThreshSlider.value);
+      if (!Number.isFinite(val)) return;
+      this.fcThreshold = val;
+      this.fcThresholds.set(this.selectedIon, val);
+      this.fcThreshValEl.textContent = val.toFixed(1);
+      this.hoveredFcBinIdx = null;
+      this.hideTooltip();
+      this.draw();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-phase-color]').forEach((btn) => {
@@ -605,24 +945,49 @@ export class AnalysisView {
       this.exportPng2x();
     });
 
-    this.radialCanvas.addEventListener('pointermove', (e) => this.handleRadialPointerMove(e));
+    this.radialCanvas.addEventListener('pointermove', (e) => {
+      if (this.analysisMode === 'fc-ion') {
+        this.handleFcPointerMove(e);
+      } else {
+        this.handleRadialPointerMove(e);
+      }
+    });
     this.radialCanvas.addEventListener('pointerleave', () => {
-      if (this.hoveredRadialIdx !== null) {
-        this.hoveredRadialIdx = null;
-        this.radialCanvas.style.cursor = 'default';
+      const hadHover = this.hoveredRadialIdx !== null || this.hoveredFcBinIdx !== null;
+      this.hoveredRadialIdx = null;
+      this.hoveredFcBinIdx = null;
+      this.radialCanvas.style.cursor = 'default';
+      if (hadHover) {
         this.hideTooltip();
         this.draw();
       }
     });
-    this.radialCanvas.addEventListener('click', (e) => this.handleRadialClick(e));
+    this.radialCanvas.addEventListener('click', (e) => {
+      if (this.analysisMode === 'radial-phase') {
+        this.handleRadialClick(e);
+      }
+    });
 
-    this.phaseCanvas.addEventListener('pointermove', (e) => this.handlePhasePointerMove(e));
+    this.phaseCanvas.addEventListener('pointermove', (e) => {
+      if (this.analysisMode === 'fc-ion') {
+        this.handleIonIonPointerMove(e);
+      } else {
+        this.handlePhasePointerMove(e);
+      }
+    });
     this.phaseCanvas.addEventListener('pointerleave', () => {
-      if (this.hoveredPhaseIdx !== null) {
-        this.hoveredPhaseIdx = null;
-        this.phaseCanvas.style.cursor = 'default';
+      const hadHover = this.hoveredPhaseIdx !== null || this.hoveredIonIonIdx !== null;
+      this.hoveredPhaseIdx = null;
+      this.hoveredIonIonIdx = null;
+      this.phaseCanvas.style.cursor = 'default';
+      if (hadHover) {
         this.hideTooltip();
         this.draw();
+      }
+    });
+    this.phaseCanvas.addEventListener('click', (e) => {
+      if (this.analysisMode === 'fc-ion') {
+        this.handleIonIonClick(e);
       }
     });
   }
@@ -873,6 +1238,8 @@ export class AnalysisView {
       this.radialIsEstimated = estimatedCount > pts.length * 0.5;
       const suffix = this.radialIsEstimated ? ' · CLOUDY est.' : '';
       this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+      this.syncThresholdSliderBounds();
+      this.rebuildIonIonPoints();
       return;
     }
 
@@ -962,6 +1329,317 @@ export class AnalysisView {
     this.radialPoints = pts;
     this.radialIsEstimated = false;
     this.countPillEl.textContent = `${nSample} multi-ray samples`;
+    this.syncThresholdSliderBounds();
+    this.rebuildIonIonPoints();
+  }
+
+  private getFallbackIonParams(ionKey: AnalysisIonKey, scale: ScaleId): { baseLogN0: number; scaleOffset: number; slope: number; sigma: number } {
+    const opt = ION_OPTION_MAP.get(ionKey)!;
+    const baseLogN0 =
+      ionKey === 'HI'
+        ? 18.8
+        : ionKey === 'MgII' || ionKey === 'SiII'
+          ? 14.9
+          : ionKey === 'SiIII'
+            ? 14.5
+            : ionKey === 'CIV'
+              ? 14.6
+              : ionKey === 'OVI'
+                ? 14.9
+                : ionKey === 'NeVIII'
+                  ? 14.2
+                  : ionKey === 'OVII'
+                    ? 16.0
+                    : ionKey === 'OVIII'
+                      ? 15.7
+                      : 15.1;
+    const scaleOffset =
+      scale === 'ISM' ? 0.65 : scale === 'ICM' ? (opt.logTpeak >= 6.0 ? 0.95 : -0.75) : scale === 'IGM' ? -0.85 : 0;
+    const slope =
+      ionKey === 'HI' ? 3.8 : opt.logTpeak < 4.7 ? 2.6 : opt.logTpeak < 5.7 ? 1.55 : 1.05;
+    const sigma = ionKey === 'HI' ? 0.72 : opt.logTpeak < 4.7 ? 0.52 : 0.34;
+    return { baseLogN0, scaleOffset, slope, sigma };
+  }
+
+  private rebuildIonIonPoints(): void {
+    const u = this.lastUpdate;
+    if (!u) {
+      this.ionIonPoints = [];
+      return;
+    }
+
+    const { activeObject: obj, ray } = u.state;
+    const bounds = getPhysicalRayBounds(obj);
+    const toKpc = unitToKpcFactor(bounds.unit);
+    const ionX = this.selectedIonX;
+    const ionY = this.selectedIon;
+    const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
+
+    if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
+      const out: IonIonPoint[] = [];
+      for (let i = 0; i < this.activeCatalog.entries.length; i++) {
+        const entry = this.activeCatalog.entries[i];
+        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
+        const bPhys = toKpc > 0 ? bKpc / toKpc : bKpc;
+
+        const directY = entry.logN?.[ionY] ?? entry.logN_aod?.[ionY];
+        let logNY: number | null =
+          typeof directY === 'number' && Number.isFinite(directY) && directY > 0 ? directY : null;
+        let isEstimatedY = false;
+        if (logNY === null) {
+          logNY = estimateMissingIonLogN(entry, ionY, obj);
+          isEstimatedY = logNY !== null;
+        }
+
+        const directX = entry.logN?.[ionX] ?? entry.logN_aod?.[ionX];
+        let logNX: number | null =
+          typeof directX === 'number' && Number.isFinite(directX) && directX > 0 ? directX : null;
+        let isEstimatedX = false;
+        if (logNX === null) {
+          logNX = estimateMissingIonLogN(entry, ionX, obj);
+          isEstimatedX = logNX !== null;
+        }
+
+        if (logNX === null || logNY === null || !Number.isFinite(logNX) || !Number.isFinite(logNY)) continue;
+
+        const az = Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0;
+        const inc =
+          typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+            ? entry.inclination_deg
+            : orientationToIncDeg(entry.orientation);
+        const nComp = entry.ions?.[ionY]?.n_comp ?? entry.n_fit?.[ionY] ?? 0;
+
+        const pt: RadialSightlinePoint = {
+          id: entry.id,
+          index: i,
+          bPhys,
+          bKpc,
+          logN: logNY,
+          azimuthDeg: az,
+          inclinationDeg: inc,
+          orientation: entry.orientation || 'random',
+          isActive: activeSid !== null && entry.id === activeSid,
+          isStarred: Boolean(entry.star || entry.showcase),
+          isEstimated: isEstimatedY,
+          nComp: Number.isFinite(nComp) ? nComp : 0,
+        };
+
+        out.push({
+          pt,
+          logNX,
+          logNY,
+          logRatio: logNY - logNX,
+          isEstimatedX,
+          isEstimatedY,
+        });
+      }
+
+      // Append active custom ray when not matched to a hosted catalog sightline
+      if (!out.some((item) => item.pt.isActive)) {
+        const activeLogNY = this.getActiveSpectrumLogN(ionY);
+        const activeLogNX = this.getActiveSpectrumLogN(ionX);
+        if (activeLogNY !== null && activeLogNX !== null) {
+          const bPhys = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
+          const pt: RadialSightlinePoint = {
+            id: 'custom-ray',
+            index: -1,
+            bPhys,
+            bKpc: bPhys * toKpc,
+            logN: activeLogNY,
+            azimuthDeg: ray.azimuthDeg,
+            inclinationDeg: ray.inclinationDeg,
+            orientation: 'custom',
+            isActive: true,
+            isStarred: false,
+            isEstimated: false,
+            nComp: 0,
+          };
+          out.push({
+            pt,
+            logNX: activeLogNX,
+            logNY: activeLogNY,
+            logRatio: activeLogNY - activeLogNX,
+            isEstimatedX: false,
+            isEstimatedY: false,
+          });
+        }
+      }
+
+      this.ionIonPoints = out;
+      return;
+    }
+
+    // Fallback multi-ray pairing: compute sightline-consistent logNX paired to each point in radialPoints
+    const px = this.getFallbackIonParams(ionX, obj.scale);
+    const py = this.getFallbackIonParams(ionY, obj.scale);
+    const activePhysB = Math.max(0, Math.min(bounds.maxImpact, ray.impactB * bounds.halfBox));
+    const activeFrac = Math.max(0.02, Math.min(0.92, activePhysB / Math.max(1e-6, bounds.halfBox)));
+    const activeSpecX = this.getActiveSpectrumLogN(ionX);
+    const rawXAtActive = px.baseLogN0 + px.scaleOffset - px.slope * Math.pow(activeFrac, 0.85);
+    const anchorShiftX = activeSpecX !== null ? (activeSpecX - rawXAtActive) * 0.65 : 0;
+
+    const out: IonIonPoint[] = [];
+    for (const pt of this.radialPoints) {
+      let logNX: number;
+      if (ionX === ionY) {
+        logNX = pt.logN;
+      } else if (pt.isActive && activeSpecX !== null) {
+        logNX = activeSpecX;
+      } else {
+        const clampedFrac = Math.max(0.02, Math.min(0.92, pt.bPhys / Math.max(1e-6, bounds.halfBox)));
+        const trendY = py.baseLogN0 + py.scaleOffset - py.slope * Math.pow(clampedFrac, 0.85);
+        const trendX = px.baseLogN0 + px.scaleOffset + anchorShiftX - px.slope * Math.pow(clampedFrac, 0.85);
+        // Mild physical correlation between co-spatial column-density fluctuations along the same ray
+        const residY = (pt.logN - trendY) / Math.max(0.15, py.sigma);
+        const rng = mulberry32(hashSeed(`${obj.id}|${pt.id}|${ionX}|ion-pair-v1`));
+        const indep = boxMuller(rng);
+        const optX = ION_OPTION_MAP.get(ionX)!;
+        const optY = ION_OPTION_MAP.get(ionY)!;
+        const rho = Math.max(0.18, 0.78 - Math.abs(optX.logTpeak - optY.logTpeak) * 0.25);
+        const zX = rho * Math.max(-2.5, Math.min(2.5, residY)) + Math.sqrt(1 - rho * rho) * indep;
+        logNX = Math.max(10.4, trendX + zX * px.sigma);
+      }
+
+      out.push({
+        pt,
+        logNX,
+        logNY: pt.logN,
+        logRatio: pt.logN - logNX,
+        isEstimatedX: false,
+        isEstimatedY: pt.isEstimated,
+      });
+    }
+    this.ionIonPoints = out;
+  }
+
+  private computeCoveringFractionBins(
+    pts: RadialSightlinePoint[],
+    thresh: number,
+  ): {
+    bins: CoveringFractionBin[];
+    overallK: number;
+    overallN: number;
+    overallFc: number;
+    overallLo: number;
+    overallHi: number;
+  } {
+    const catalogOnly = pts.filter((p) => p.id !== 'custom-ray');
+    const source = catalogOnly.length > 0 ? catalogOnly : pts;
+    const overallN = source.length;
+    if (overallN === 0) {
+      return { bins: [], overallK: 0, overallN: 0, overallFc: 0, overallLo: 0, overallHi: 0 };
+    }
+
+    let overallK = 0;
+    for (const p of source) {
+      if (p.logN > thresh) overallK++;
+    }
+    const overall = wilsonScoreInterval(overallK, overallN, 1.0);
+
+    const sorted = [...source].sort((a, b) => a.bPhys - b.bPhys);
+    const bDataMin = sorted[0].bPhys;
+    const bDataMax = sorted[sorted.length - 1].bPhys;
+    if (!(bDataMax > bDataMin)) {
+      const w = wilsonScoreInterval(overallK, overallN, 1.0);
+      return {
+        bins: [
+          {
+            binIndex: 0,
+            bLo: Math.max(0, bDataMin * 0.9),
+            bHi: bDataMax * 1.1 || 1,
+            bMid: bDataMin,
+            bMedian: bDataMin,
+            k: overallK,
+            n: overallN,
+            fc: w.fc,
+            lo: w.lo,
+            hi: w.hi,
+          },
+        ],
+        overallK,
+        overallN,
+        overallFc: overall.fc,
+        overallLo: overall.lo,
+        overallHi: overall.hi,
+      };
+    }
+
+    // 6–8 radial annuli for catalogued sightlines
+    const nBins = overallN >= 56 ? 8 : overallN >= 36 ? 7 : Math.max(1, Math.min(6, overallN));
+    const bStart = bDataMin < bDataMax * 0.14 ? 0 : bDataMin;
+    const span = bDataMax - bStart;
+
+    const buildFromEdges = (edges: number[]): { bins: CoveringFractionBin[]; emptyCount: number } => {
+      const out: CoveringFractionBin[] = [];
+      let emptyCount = 0;
+      for (let i = 0; i < edges.length - 1; i++) {
+        const bLo = edges[i];
+        const bHi = edges[i + 1];
+        const isLast = i === edges.length - 2;
+        const slice = sorted.filter((p) =>
+          isLast ? p.bPhys >= bLo && p.bPhys <= bHi + 1e-9 : p.bPhys >= bLo && p.bPhys < bHi,
+        );
+        if (slice.length === 0) {
+          emptyCount++;
+          continue;
+        }
+        let k = 0;
+        for (const p of slice) {
+          if (p.logN > thresh) k++;
+        }
+        const w = wilsonScoreInterval(k, slice.length, 1.0);
+        const bVals = slice.map((p) => p.bPhys);
+        out.push({
+          binIndex: out.length,
+          bLo,
+          bHi,
+          bMid: (bLo + bHi) * 0.5,
+          bMedian: quantileSorted(bVals, 0.5),
+          k,
+          n: slice.length,
+          fc: w.fc,
+          lo: w.lo,
+          hi: w.hi,
+        });
+      }
+      return { bins: out, emptyCount };
+    };
+
+    // Equal-width geometric radial annuli first; fall back to quantile annuli only if heavily sparse
+    const equalEdges: number[] = [];
+    for (let i = 0; i <= nBins; i++) {
+      equalEdges.push(bStart + (span * i) / nBins);
+    }
+    const equalAttempt = buildFromEdges(equalEdges);
+    if (equalAttempt.emptyCount <= 1 && equalAttempt.bins.length >= Math.min(4, nBins)) {
+      return {
+        bins: equalAttempt.bins,
+        overallK,
+        overallN,
+        overallFc: overall.fc,
+        overallLo: overall.lo,
+        overallHi: overall.hi,
+      };
+    }
+
+    const qEdges: number[] = [bStart];
+    for (let i = 1; i < nBins; i++) {
+      const idx = Math.floor((i * sorted.length) / nBins);
+      const edge = sorted[Math.min(sorted.length - 1, idx)].bPhys;
+      if (edge > qEdges[qEdges.length - 1] + 1e-6) {
+        qEdges.push(edge);
+      }
+    }
+    qEdges.push(bDataMax);
+    const quantileAttempt = buildFromEdges(qEdges);
+    return {
+      bins: quantileAttempt.bins,
+      overallK,
+      overallN,
+      overallFc: overall.fc,
+      overallLo: overall.lo,
+      overallHi: overall.hi,
+    };
   }
 
   private rebuildSynthesizedPhaseParcels(): void {
@@ -1155,6 +1833,7 @@ export class AnalysisView {
 
     const st = u.state;
     const pal = readAnalysisPalette(st.theme === 'light');
+    const isFc = this.analysisMode === 'fc-ion';
 
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
@@ -1165,14 +1844,25 @@ export class AnalysisView {
       this.radialCtx.fillRect(0, 0, rw, rh);
       this.radialCtx.textBaseline = 'alphabetic';
       this.radialCtx.textAlign = 'left';
-      this.radialCache = this.drawRadialProfile(
-        this.radialCtx,
-        { x: 0, y: 0, w: rw, h: rh },
-        pal,
-        st,
-        false,
-        false,
-      );
+      if (isFc) {
+        this.fcCache = this.drawCoveringFraction(
+          this.radialCtx,
+          { x: 0, y: 0, w: rw, h: rh },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else {
+        this.radialCache = this.drawRadialProfile(
+          this.radialCtx,
+          { x: 0, y: 0, w: rw, h: rh },
+          pal,
+          st,
+          false,
+          false,
+        );
+      }
       this.radialCtx.restore();
     }
 
@@ -1185,14 +1875,25 @@ export class AnalysisView {
       this.phaseCtx.fillRect(0, 0, pw, ph);
       this.phaseCtx.textBaseline = 'alphabetic';
       this.phaseCtx.textAlign = 'left';
-      this.phaseCache = this.drawPhaseDiagram(
-        this.phaseCtx,
-        { x: 0, y: 0, w: pw, h: ph },
-        pal,
-        st,
-        false,
-        false,
-      );
+      if (isFc) {
+        this.ionIonCache = this.drawIonIonDiagnostic(
+          this.phaseCtx,
+          { x: 0, y: 0, w: pw, h: ph },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else {
+        this.phaseCache = this.drawPhaseDiagram(
+          this.phaseCtx,
+          { x: 0, y: 0, w: pw, h: ph },
+          pal,
+          st,
+          false,
+          false,
+        );
+      }
       this.phaseCtx.restore();
     }
   }
@@ -1208,6 +1909,7 @@ export class AnalysisView {
 
     const st = u.state;
     const pal = readAnalysisPalette(st.theme === 'light');
+    const isFc = this.analysisMode === 'fc-ion';
 
     ctx.save();
     ctx.clearRect(0, 0, w, h);
@@ -1219,11 +1921,15 @@ export class AnalysisView {
     const headerH = isExport ? 26 : 0;
     if (isExport) {
       const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+      const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
       const activePt = this.radialPoints.find((p) => p.isActive);
       const bounds = getPhysicalRayBounds(st.activeObject);
       const activeTxt = activePt
         ? ` · Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
         : '';
+      const modeTxt = isFc
+        ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
+        : ionOpt.label;
       ctx.fillStyle = pal.cardBg;
       ctx.fillRect(0, 0, w, headerH);
       ctx.strokeStyle = pal.borderHairline;
@@ -1237,7 +1943,7 @@ export class AnalysisView {
       ctx.fillStyle = pal.textPrimary;
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        `Cosmic Gas Studio · ${st.activeObject.name} (${st.activeObject.scale}) · ${ionOpt.label}${activeTxt}`,
+        `Cosmic Gas Studio · ${st.activeObject.name} (${st.activeObject.scale}) · ${modeTxt}${activeTxt}`,
         12,
         headerH / 2,
       );
@@ -1268,12 +1974,20 @@ export class AnalysisView {
       h: botCardH,
     };
 
-    const radialLayout = this.drawRadialProfile(ctx, topCard, pal, st, isExport, true);
-    const phaseLayout = this.drawPhaseDiagram(ctx, botCard, pal, st, isExport, true);
-
-    if (!isExport) {
-      this.radialCache = radialLayout;
-      this.phaseCache = phaseLayout;
+    if (isFc) {
+      const fcLayout = this.drawCoveringFraction(ctx, topCard, pal, st, isExport, true);
+      const ionIonLayout = this.drawIonIonDiagnostic(ctx, botCard, pal, st, isExport, true);
+      if (!isExport) {
+        this.fcCache = fcLayout;
+        this.ionIonCache = ionIonLayout;
+      }
+    } else {
+      const radialLayout = this.drawRadialProfile(ctx, topCard, pal, st, isExport, true);
+      const phaseLayout = this.drawPhaseDiagram(ctx, botCard, pal, st, isExport, true);
+      if (!isExport) {
+        this.radialCache = radialLayout;
+        this.phaseCache = phaseLayout;
+      }
     }
 
     ctx.restore();
@@ -1937,6 +2651,785 @@ export class AnalysisView {
     return { rect: plot, xMin, xMax, yMin, yMax, screenPts };
   }
 
+  private drawCoveringFraction(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): CoveringFractionPlotCache {
+    const obj = st.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const toKpc = unitToKpcFactor(bounds.unit);
+    const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    const plot: PlotRect = {
+      x: card.x + 52,
+      y: card.y + 26,
+      w: Math.max(60, card.w - 66),
+      h: Math.max(40, card.h - 58),
+    };
+
+    let dataBMax = bounds.maxImpact;
+    for (const p of this.radialPoints) {
+      if (p.bPhys > dataBMax) dataBMax = p.bPhys;
+    }
+    const bMin = 0;
+    const bMax = Math.max(1e-3, dataBMax * 1.05);
+
+    const { bins, overallK, overallN, overallFc, overallLo, overallHi } =
+      this.computeCoveringFractionBins(this.radialPoints, this.fcThreshold);
+
+    // Slight vertical margin inside plot so markers at f_c = 0.0 and 1.0 are never clipped in half
+    const yPad = Math.max(6, Math.min(10, plot.h * 0.055));
+    const mapX = (b: number) => plot.x + ((b - bMin) / Math.max(1e-9, bMax - bMin)) * plot.w;
+    const mapY = (fc: number) => plot.y + yPad + (1 - Math.max(0, Math.min(1, fc))) * (plot.h - yPad * 2);
+
+    // Header title
+    ctx.font = '600 10.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    const titleStr = `Radial Covering Fraction · f_c(${ionOpt.key} > 10^${this.fcThreshold.toFixed(1)} cm⁻²)`;
+    const compactTitleStr = `Covering Fraction · f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
+    const useTitle = card.w >= 430 ? titleStr : compactTitleStr;
+    ctx.fillText(useTitle, plot.x, card.y + 16);
+
+    // Integrated overall f_c pill badge in top-right header
+    if (overallN > 0) {
+      const plusErr = Math.max(0, overallHi - overallFc);
+      const minusErr = Math.max(0, overallFc - overallLo);
+      const badgeText =
+        card.w >= 470
+          ? `Overall f_c = ${overallFc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${overallK}/${overallN}`
+          : `f_c = ${overallFc.toFixed(2)} (${overallK}/${overallN})`;
+      ctx.save();
+      ctx.font = '600 8.5px "JetBrains Mono", monospace';
+      const bw = ctx.measureText(badgeText).width + 12;
+      const bh = 16;
+      const bx = card.x + card.w - 10 - bw;
+      const by = card.y + 4.5;
+      ctx.fillStyle = pal.accentSoft;
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+      ctx.restore();
+    }
+
+    // Gridlines
+    const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
+    const yTicks = [0, 0.25, 0.5, 0.75, 1.0];
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const xt of xTicks) {
+      const gx = Math.round(mapX(xt)) + 0.5;
+      if (gx >= plot.x && gx <= plot.x + plot.w) {
+        ctx.moveTo(gx, plot.y);
+        ctx.lineTo(gx, plot.y + plot.h);
+      }
+    }
+    for (const yt of yTicks) {
+      const gy = Math.round(mapY(yt)) + 0.5;
+      if (gy >= plot.y && gy <= plot.y + plot.h) {
+        ctx.moveTo(plot.x, gy);
+        ctx.lineTo(plot.x + plot.w, gy);
+      }
+    }
+    ctx.stroke();
+
+    // Plot frame hairline
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+    ctx.clip();
+
+    // Subtle f_c = 0.5 reference line
+    const yHalf = Math.round(mapY(0.5)) + 0.5;
+    ctx.save();
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    ctx.moveTo(plot.x, yHalf);
+    ctx.lineTo(plot.x + plot.w, yHalf);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '600 8px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('f_c = 0.5', plot.x + plot.w - 6, yHalf - 3);
+    ctx.restore();
+
+    // Subtle R_200c vertical reference marker when within range
+    const r200Kpc =
+      this.activeCatalog?.galaxy?.R200c_kpc ??
+      (obj.r200c && obj.r200c > 0 ? obj.r200c : null);
+    if (r200Kpc && toKpc > 0) {
+      const r200Phys = r200Kpc / toKpc;
+      if (r200Phys > bMin + (bMax - bMin) * 0.08 && r200Phys < bMax * 0.96) {
+        const rx = mapX(r200Phys);
+        ctx.save();
+        ctx.strokeStyle = pal.r200Stroke;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(rx, plot.y);
+        ctx.lineTo(rx, plot.y + plot.h);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.fillStyle = pal.accentText;
+        ctx.textAlign = rx > plot.x + plot.w - 42 ? 'right' : 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 42 ? -4 : 4), plot.y + 11);
+        ctx.restore();
+      }
+    }
+
+    // Active sightline vertical impact-parameter marker (diamond drawn on bottom spine after clip)
+    const activePt = this.radialPoints.find((p) => p.isActive);
+    if (activePt) {
+      const ax = mapX(activePt.bPhys);
+      ctx.save();
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(ax, plot.y);
+      ctx.lineTo(ax, plot.y + plot.h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const screenBins: CoveringFractionPlotCache['bins'] = [];
+    for (const bin of bins) {
+      screenBins.push({
+        bin,
+        sxLo: mapX(bin.bLo),
+        sxHi: mapX(bin.bHi),
+        sxMid: mapX(bin.bMid),
+        syFc: mapY(bin.fc),
+        syLo: mapY(bin.lo),
+        syHi: mapY(bin.hi),
+      });
+    }
+
+    // Highlight hovered annulus strip
+    if (!isExport && this.hoveredFcBinIdx !== null && screenBins[this.hoveredFcBinIdx]) {
+      const hb = screenBins[this.hoveredFcBinIdx];
+      ctx.save();
+      ctx.fillStyle = pal.isLight ? 'rgba(154, 101, 8, 0.08)' : 'rgba(251, 191, 36, 0.08)';
+      ctx.fillRect(hb.sxLo, plot.y, Math.max(2, hb.sxHi - hb.sxLo), plot.h);
+      ctx.restore();
+    }
+
+    if (screenBins.length >= 1) {
+      // Shaded 68% Wilson confidence envelope spanning radial annuli
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(screenBins[0].sxLo, screenBins[0].syHi);
+      for (let i = 0; i < screenBins.length; i++) {
+        ctx.lineTo(screenBins[i].sxMid, screenBins[i].syHi);
+      }
+      ctx.lineTo(screenBins[screenBins.length - 1].sxHi, screenBins[screenBins.length - 1].syHi);
+      ctx.lineTo(screenBins[screenBins.length - 1].sxHi, screenBins[screenBins.length - 1].syLo);
+      for (let i = screenBins.length - 1; i >= 0; i--) {
+        ctx.lineTo(screenBins[i].sxMid, screenBins[i].syLo);
+      }
+      ctx.lineTo(screenBins[0].sxLo, screenBins[0].syLo);
+      ctx.closePath();
+      ctx.fillStyle = pal.bandFill;
+      ctx.fill();
+
+      // Subtle dashed 68% Wilson envelope boundaries
+      ctx.strokeStyle = pal.bandStroke;
+      ctx.lineWidth = 0.9;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(screenBins[0].sxLo, screenBins[0].syHi);
+      for (const sb of screenBins) ctx.lineTo(sb.sxMid, sb.syHi);
+      ctx.lineTo(screenBins[screenBins.length - 1].sxHi, screenBins[screenBins.length - 1].syHi);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(screenBins[0].sxLo, screenBins[0].syLo);
+      for (const sb of screenBins) ctx.lineTo(sb.sxMid, sb.syLo);
+      ctx.lineTo(screenBins[screenBins.length - 1].sxHi, screenBins[screenBins.length - 1].syLo);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Step profile across radial annuli
+      ctx.save();
+      ctx.strokeStyle = pal.medianStroke;
+      ctx.lineWidth = 1.9;
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < screenBins.length; i++) {
+        const sb = screenBins[i];
+        if (i === 0) {
+          ctx.moveTo(sb.sxLo, sb.syFc);
+        } else {
+          ctx.lineTo(sb.sxLo, sb.syFc);
+        }
+        ctx.lineTo(sb.sxHi, sb.syFc);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      // Connected bin-center markers + exact 68% Wilson vertical error bars
+      for (let i = 0; i < screenBins.length; i++) {
+        const sb = screenBins[i];
+        const isHov = !isExport && this.hoveredFcBinIdx === i;
+
+        // Vertical Wilson error bar + horizontal caps
+        ctx.save();
+        ctx.strokeStyle = isHov ? pal.goldBright : pal.medianStroke;
+        ctx.lineWidth = isHov ? 2.0 : 1.35;
+        ctx.beginPath();
+        ctx.moveTo(sb.sxMid, sb.syHi);
+        ctx.lineTo(sb.sxMid, sb.syLo);
+        ctx.moveTo(sb.sxMid - 3.5, sb.syHi);
+        ctx.lineTo(sb.sxMid + 3.5, sb.syHi);
+        ctx.moveTo(sb.sxMid - 3.5, sb.syLo);
+        ctx.lineTo(sb.sxMid + 3.5, sb.syLo);
+        ctx.stroke();
+
+        // Bin marker
+        ctx.beginPath();
+        ctx.arc(sb.sxMid, sb.syFc, isHov ? 5.2 : 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = isHov ? pal.goldBright : pal.medianStroke;
+        ctx.fill();
+        ctx.strokeStyle = pal.cardBg;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+
+        // Subtle k/n sample count label above/below marker on sufficiently wide plots
+        if (plot.w >= 340 && sb.sxHi - sb.sxLo >= 28) {
+          ctx.font = '500 7.5px "JetBrains Mono", monospace';
+          ctx.fillStyle = isHov ? pal.accentText : pal.textMuted;
+          ctx.textAlign = 'center';
+          const putBelow = sb.syHi < plot.y + 15;
+          ctx.textBaseline = putBelow ? 'top' : 'bottom';
+          const ly = putBelow ? Math.min(plot.y + plot.h - 11, sb.syLo + 4) : Math.max(plot.y + 11, sb.syHi - 3);
+          ctx.fillText(`${sb.bin.k}/${sb.bin.n}`, sb.sxMid, ly);
+        }
+        ctx.restore();
+      }
+    }
+
+    // Subtle footer hint inside plot
+    if (!isExport && plot.w >= 260 && plot.h >= 95) {
+      ctx.font = '500 8px "JetBrains Mono", monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('68% Wilson score binomial CI · Drag log₁₀ N_th slider to probe', plot.x + 7, plot.y + plot.h - 4);
+    }
+
+    ctx.restore(); // end covering fraction clip
+
+    // Active sightline diamond indicator centered on the bottom axis spine (never overlaps interior text)
+    if (activePt) {
+      const ax = mapX(activePt.bPhys);
+      if (ax >= plot.x && ax <= plot.x + plot.w) {
+        const detected = activePt.logN > this.fcThreshold;
+        const dy = plot.y + plot.h;
+        ctx.save();
+        ctx.fillStyle = detected ? pal.goldBright : pal.cardBg;
+        ctx.strokeStyle = pal.goldBright;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ax, dy - 4);
+        ctx.lineTo(ax + 4, dy);
+        ctx.lineTo(ax, dy + 4);
+        ctx.lineTo(ax - 4, dy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // X-axis ticks & title
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const xt of xTicks) {
+      const gx = mapX(xt);
+      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+    }
+    ctx.font = '600 9.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 25);
+
+    // Y-axis ticks & rotated title
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const yt of yTicks) {
+      const gy = mapY(yt);
+      ctx.fillText(yt.toFixed(2), plot.x - 6, gy);
+    }
+    ctx.save();
+    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = '600 9.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.fillText('Covering Fraction  f_c', 0, 0);
+    ctx.restore();
+
+    return {
+      rect: plot,
+      bMin,
+      bMax,
+      unit: bounds.unit,
+      bins: screenBins,
+      overallK,
+      overallN,
+      overallFc,
+      overallLo,
+      overallHi,
+    };
+  }
+
+  private drawIonIonDiagnostic(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): IonIonPlotCache {
+    const obj = st.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
+    const ionYOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    const showColorbar = card.w >= 320;
+    const cbWidth = showColorbar ? 46 : 0;
+
+    const plot: PlotRect = {
+      x: card.x + 52,
+      y: card.y + 24,
+      w: Math.max(60, card.w - 66 - cbWidth),
+      h: Math.max(40, card.h - 56),
+    };
+
+    // Determine data ranges
+    let dataXMin = Infinity;
+    let dataXMax = -Infinity;
+    let dataYMin = Infinity;
+    let dataYMax = -Infinity;
+    let dataBMax = bounds.maxImpact;
+    for (const item of this.ionIonPoints) {
+      if (item.logNX < dataXMin) dataXMin = item.logNX;
+      if (item.logNX > dataXMax) dataXMax = item.logNX;
+      if (item.logNY < dataYMin) dataYMin = item.logNY;
+      if (item.logNY > dataYMax) dataYMax = item.logNY;
+      if (item.pt.bPhys > dataBMax) dataBMax = item.pt.bPhys;
+    }
+    if (!Number.isFinite(dataXMin) || !Number.isFinite(dataXMax)) {
+      dataXMin = 12.0;
+      dataXMax = 18.0;
+    }
+    if (!Number.isFinite(dataYMin) || !Number.isFinite(dataYMax)) {
+      dataYMin = 12.0;
+      dataYMax = 16.0;
+    }
+    let xMin = Math.floor((dataXMin - 0.45) * 2) / 2;
+    let xMax = Math.ceil((dataXMax + 0.45) * 2) / 2;
+    if (xMax - xMin < 2.5) {
+      const mid = (xMin + xMax) * 0.5;
+      xMin = Math.floor((mid - 1.35) * 2) / 2;
+      xMax = Math.ceil((mid + 1.35) * 2) / 2;
+    }
+    let yMin = Math.floor((dataYMin - 0.45) * 2) / 2;
+    let yMax = Math.ceil((dataYMax + 0.55) * 2) / 2;
+    if (yMax - yMin < 2.5) {
+      const mid = (yMin + yMax) * 0.5;
+      yMin = Math.floor((mid - 1.35) * 2) / 2;
+      yMax = Math.ceil((mid + 1.35) * 2) / 2;
+    }
+    const bMin = 0;
+    const bMax = Math.max(1e-3, dataBMax);
+
+    const mapX = (v: number) => plot.x + ((v - xMin) / Math.max(1e-9, xMax - xMin)) * plot.w;
+    const mapY = (v: number) => plot.y + (1 - (v - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
+
+    // Header title + compact inline legend
+    ctx.font = '600 10.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(
+      `Ion–Ion Diagnostic · log₁₀ N(${ionYOpt.key}) vs. log₁₀ N(${ionXOpt.key})`,
+      plot.x,
+      card.y + 15.5,
+    );
+
+    if (card.w >= 390) {
+      const rightEdge = card.x + card.w - 12;
+      ctx.font = '500 9px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = pal.accentText;
+      const actLbl = '● Active Ray';
+      ctx.fillText(actLbl, rightEdge, card.y + 15);
+      const wAct = ctx.measureText(actLbl).width;
+      ctx.fillStyle = pal.textMuted;
+      ctx.fillText(`Colored by b [${bounds.unit}]`, rightEdge - wAct - 12, card.y + 15);
+      ctx.textAlign = 'left';
+    }
+
+    // Gridlines
+    const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 68))));
+    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const xt of xTicks) {
+      const gx = Math.round(mapX(xt)) + 0.5;
+      if (gx >= plot.x && gx <= plot.x + plot.w) {
+        ctx.moveTo(gx, plot.y);
+        ctx.lineTo(gx, plot.y + plot.h);
+      }
+    }
+    for (const yt of yTicks) {
+      const gy = Math.round(mapY(yt)) + 0.5;
+      if (gy >= plot.y && gy <= plot.y + plot.h) {
+        ctx.moveTo(plot.x, gy);
+        ctx.lineTo(plot.x + plot.w, gy);
+      }
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+    ctx.clip();
+
+    // Diagonal constant-ratio guide lines: y = x + offset (prioritizing 0.1×, 1×, 10× + visible decades)
+    const minOffset = Math.ceil(yMin - xMax);
+    const maxOffset = Math.floor(yMax - xMin);
+    const decadeOffsets: number[] = [];
+    for (let d = Math.max(-6, minOffset); d <= Math.min(4, maxOffset); d++) {
+      decadeOffsets.push(d);
+    }
+
+    const ratioLabels: Array<{ text: string; x: number; y: number; isPrimary: boolean }> = [];
+    ctx.save();
+    for (const d of decadeOffsets) {
+      // Intersect y = x + d with [xMin, xMax] x [yMin, yMax]
+      const xStart = Math.max(xMin, yMin - d);
+      const xEnd = Math.min(xMax, yMax - d);
+      if (!(xEnd > xStart + 0.05)) continue;
+      const yStart = xStart + d;
+      const yEnd = xEnd + d;
+
+      const isUnity = d === 0;
+      const isPrimary = d === -1 || d === 0 || d === 1;
+      ctx.strokeStyle = isUnity
+        ? pal.borderStrong
+        : isPrimary
+          ? pal.contourStroke
+          : pal.isobarStroke;
+      ctx.lineWidth = isUnity ? 1.25 : isPrimary ? 0.95 : 0.8;
+      ctx.setLineDash(isUnity ? [5, 4] : [3, 4]);
+      ctx.beginPath();
+      ctx.moveTo(mapX(xStart), mapY(yStart));
+      ctx.lineTo(mapX(xEnd), mapY(yEnd));
+      ctx.stroke();
+
+      // Position label cleanly near upper-right end of the visible segment
+      const frac = 0.84;
+      const lx = mapX(xStart + (xEnd - xStart) * frac);
+      const ly = mapY(yStart + (yEnd - yStart) * frac);
+      if (
+        lx > plot.x + 18 &&
+        lx < plot.x + plot.w - 18 &&
+        ly > plot.y + 12 &&
+        ly < plot.y + plot.h - 14
+      ) {
+        ratioLabels.push({ text: formatRatioGuideLabel(d), x: lx, y: ly, isPrimary });
+      }
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Subtle horizontal N_thresh tie-in guide line linking to top covering-fraction slider
+    const showFcThreshLine = this.fcThreshold > yMin + 0.08 && this.fcThreshold < yMax - 0.08;
+    const fcThreshY = showFcThreshLine ? Math.round(mapY(this.fcThreshold)) + 0.5 : 0;
+    if (showFcThreshLine) {
+      ctx.save();
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 0.95;
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath();
+      ctx.moveTo(plot.x, fcThreshY);
+      ctx.lineTo(plot.x + plot.w, fcThreshY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Plot all sightline points colored by impact parameter b
+    const screenPts: IonIonPlotCache['screenPts'] = [];
+    let activeScreen: { item: IonIonPoint; sx: number; sy: number } | null = null;
+    const dotRadius = this.ionIonPoints.length > 220 ? 2.7 : this.ionIonPoints.length > 90 ? 3.3 : 3.9;
+
+    for (let i = 0; i < this.ionIonPoints.length; i++) {
+      const item = this.ionIonPoints[i];
+      const sx = mapX(item.logNX);
+      const sy = mapY(item.logNY);
+      screenPts.push({ item, sx, sy });
+      if (item.pt.isActive) {
+        activeScreen = { item, sx, sy };
+        continue;
+      }
+
+      const isHov = !isExport && this.hoveredIonIonIdx === i;
+      const bNorm = (item.pt.bPhys - bMin) / Math.max(1e-6, bMax - bMin);
+      const col = impactParamColor(bNorm, pal.isLight);
+
+      ctx.save();
+      ctx.globalAlpha = isHov ? 1.0 : pal.isLight ? 0.82 : 0.86;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isHov ? dotRadius + 2.2 : dotRadius, 0, Math.PI * 2);
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.strokeStyle = isHov ? pal.goldBright : pal.cardBg;
+      ctx.lineWidth = isHov ? 1.7 : 0.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Paint ratio labels with card-background halo so they stay crisp over scatter points
+    if (ratioLabels.length > 0) {
+      ctx.save();
+      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = pal.cardBg;
+      for (const lbl of ratioLabels) {
+        ctx.fillStyle = lbl.isPrimary ? pal.contourLabel : pal.textMuted;
+        ctx.strokeText(lbl.text, lbl.x, lbl.y);
+        ctx.fillText(lbl.text, lbl.x, lbl.y);
+      }
+      ctx.restore();
+    }
+
+    // Paint N_th label over scatter with a crisp card-background halo on the right side
+    if (showFcThreshLine) {
+      ctx.save();
+      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.fillStyle = pal.accentText;
+      const lbl = `N_th ${this.fcThreshold.toFixed(1)}`;
+      ctx.strokeText(lbl, plot.x + plot.w - 6, fcThreshY - 2);
+      ctx.fillText(lbl, plot.x + plot.w - 6, fcThreshY - 2);
+      ctx.restore();
+    }
+
+    // Hover crosshair drop-lines
+    if (!isExport && this.hoveredIonIonIdx !== null && screenPts[this.hoveredIonIonIdx]) {
+      const h = screenPts[this.hoveredIonIonIdx];
+      ctx.save();
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(h.sx, plot.y);
+      ctx.lineTo(h.sx, plot.y + plot.h);
+      ctx.moveTo(plot.x, h.sy);
+      ctx.lineTo(plot.x + plot.w, h.sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Glowing gold highlight on the active sightline
+    if (activeScreen) {
+      const { sx, sy, item } = activeScreen;
+      ctx.save();
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx, plot.y + plot.h);
+      ctx.moveTo(plot.x, sy);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const grad = ctx.createRadialGradient(sx, sy, 2, sx, sy, 15);
+      grad.addColorStop(0, pal.goldGlow);
+      grad.addColorStop(1, 'rgba(251, 191, 36, 0)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 15, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = pal.goldBright;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 7.2, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = pal.goldBright;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      const sign = item.logRatio >= 0 ? '+' : '';
+      const tag = `log Y/X ${sign}${item.logRatio.toFixed(2)}`;
+      ctx.font = '600 8.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(tag).width + 8;
+      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
+      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 19, sy - 7.5));
+      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.94)' : 'rgba(20,18,13,0.92)';
+      ctx.strokeStyle = pal.gold;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(tx, ty, tw, 15, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(tag, tx + 4, ty + 8);
+      ctx.restore();
+    }
+
+    // Subtle click-to-jump hint
+    if (!isExport && plot.w >= 260 && plot.h >= 95) {
+      ctx.font = '500 8.5px Inter, sans-serif';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('Click any sightline dot to jump 3D ray & spectra', plot.x + 7, plot.y + plot.h - 5);
+    }
+
+    ctx.restore(); // end ion-ion clip
+
+    // Impact parameter b colorbar on right edge
+    if (showColorbar) {
+      const cbX = plot.x + plot.w + 9;
+      const cbW = 8;
+      const cbY = plot.y + 4;
+      const cbH = Math.max(24, plot.h - 8);
+      const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
+      for (let i = 0; i <= 8; i++) {
+        const frac = i / 8;
+        grad.addColorStop(frac, impactParamColor(frac, pal.isLight));
+      }
+      ctx.fillStyle = grad;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.roundRect(cbX, cbY, cbW, cbH, 3);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = '500 8px "JetBrains Mono", monospace';
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formatTickValue(bMax), cbX + cbW + 3, cbY + 3);
+      ctx.fillText(formatTickValue(bMax * 0.5), cbX + cbW + 3, cbY + cbH * 0.5);
+      ctx.fillText('0', cbX + cbW + 3, cbY + cbH - 3);
+    }
+
+    // X-axis ticks & title
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const xt of xTicks) {
+      const gx = mapX(xt);
+      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+    }
+    ctx.font = '600 9.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText(`log₁₀ N(${ionXOpt.key})  [cm⁻²]`, plot.x + plot.w / 2, plot.y + plot.h + 25);
+
+    // Y-axis ticks & rotated title
+    ctx.font = '500 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const yt of yTicks) {
+      const gy = mapY(yt);
+      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
+      ctx.fillText(formatTickValue(yt), plot.x - 6, gy);
+    }
+    ctx.save();
+    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = '600 9.5px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.fillText(`log₁₀ N(${ionYOpt.key})  [cm⁻²]`, 0, 0);
+    ctx.restore();
+
+    return { rect: plot, xMin, xMax, yMin, yMax, bMin, bMax, unit: bounds.unit, screenPts };
+  }
+
   private findNearestRadial(x: number, y: number, maxRadius = 14): number | null {
     const rc = this.radialCache;
     if (!rc) return null;
@@ -1989,6 +3482,165 @@ export class AnalysisView {
       }
     }
     return bestIdx;
+  }
+
+  private findNearestFcBin(x: number, y: number): number | null {
+    const fc = this.fcCache;
+    if (!fc) return null;
+    if (
+      x < fc.rect.x - 6 ||
+      x > fc.rect.x + fc.rect.w + 6 ||
+      y < fc.rect.y - 6 ||
+      y > fc.rect.y + fc.rect.h + 6
+    ) {
+      return null;
+    }
+    for (let i = 0; i < fc.bins.length; i++) {
+      const b = fc.bins[i];
+      if (x >= b.sxLo - 2 && x <= b.sxHi + 2) {
+        return i;
+      }
+    }
+    let bestIdx: number | null = null;
+    let bestDist = 24;
+    for (let i = 0; i < fc.bins.length; i++) {
+      const d = Math.abs(fc.bins[i].sxMid - x);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private findNearestIonIon(x: number, y: number, maxRadius = 16): number | null {
+    const ic = this.ionIonCache;
+    if (!ic) return null;
+    if (
+      x < ic.rect.x - 10 ||
+      x > ic.rect.x + ic.rect.w + 10 ||
+      y < ic.rect.y - 10 ||
+      y > ic.rect.y + ic.rect.h + 10
+    ) {
+      return null;
+    }
+    let bestIdx: number | null = null;
+    let bestD2 = maxRadius * maxRadius;
+    for (let i = 0; i < ic.screenPts.length; i++) {
+      const sp = ic.screenPts[i];
+      const dx = sp.sx - x;
+      const dy = sp.sy - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private handleFcPointerMove(e: PointerEvent): void {
+    const rect = this.radialCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const bIdx = this.findNearestFcBin(x, y);
+    if (bIdx !== null && this.fcCache && this.fcCache.bins[bIdx]) {
+      const hit = this.fcCache.bins[bIdx];
+      const bin = hit.bin;
+      const changed = this.hoveredFcBinIdx !== bIdx || this.hoveredIonIonIdx !== null;
+      this.hoveredFcBinIdx = bIdx;
+      this.hoveredIonIonIdx = null;
+      this.radialCanvas.style.cursor = 'crosshair';
+
+      const bLoStr = formatPhysicalLength(bin.bLo, this.fcCache.unit, true);
+      const bHiStr = formatPhysicalLength(bin.bHi, this.fcCache.unit, false);
+      const plusErr = Math.max(0, bin.hi - bin.fc);
+      const minusErr = Math.max(0, bin.fc - bin.lo);
+      this.showTooltip(
+        this.radialCanvas,
+        hit.sxMid,
+        hit.syFc,
+        `Annulus #${bIdx + 1} · b = ${bLoStr}–${bHiStr} · f_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${bin.k}/${bin.n} > 10^${this.fcThreshold.toFixed(1)}`,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
+    if (this.hoveredFcBinIdx !== null) {
+      this.hoveredFcBinIdx = null;
+      this.radialCanvas.style.cursor = 'default';
+      this.hideTooltip();
+      this.draw();
+    }
+  }
+
+  private handleIonIonPointerMove(e: PointerEvent): void {
+    const rect = this.phaseCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const idx = this.findNearestIonIon(x, y, 16);
+    if (idx !== null && this.ionIonCache) {
+      const hit = this.ionIonCache.screenPts[idx];
+      const { pt, logNX, logNY, logRatio } = hit.item;
+      const changed = this.hoveredIonIonIdx !== idx || this.hoveredFcBinIdx !== null;
+      this.hoveredIonIonIdx = idx;
+      this.hoveredFcBinIdx = null;
+      this.phaseCanvas.style.cursor = 'pointer';
+
+      const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
+      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
+      const sign = logRatio >= 0 ? '+' : '';
+      const activeTag = pt.isActive ? ' · ACTIVE' : ' · Click to jump';
+      this.showTooltip(
+        this.phaseCanvas,
+        hit.sx,
+        hit.sy,
+        `${rayLabel} (${pt.id}) · b = ${bStr} · log N(${this.selectedIonX}) = ${logNX.toFixed(2)} · log N(${this.selectedIon}) = ${logNY.toFixed(2)} · log(Y/X) = ${sign}${logRatio.toFixed(2)}${activeTag}`,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
+    if (this.hoveredIonIonIdx !== null) {
+      this.hoveredIonIonIdx = null;
+      this.phaseCanvas.style.cursor = 'default';
+      this.hideTooltip();
+      this.draw();
+    }
+  }
+
+  private handleIonIonClick(e: MouseEvent): void {
+    const rect = this.phaseCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const idx = this.findNearestIonIon(x, y, 22);
+    if (idx === null || !this.ionIonCache) return;
+
+    const hit = this.ionIonCache.screenPts[idx];
+    const { pt, logNX, logNY, logRatio } = hit.item;
+    this.optimisticSid = pt.id;
+    for (const p of this.radialPoints) {
+      p.isActive = p.id === pt.id;
+    }
+    for (const item of this.ionIonPoints) {
+      item.pt.isActive = item.pt.id === pt.id;
+    }
+    if (this.tooltipEl.classList.contains('visible')) {
+      const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
+      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
+      const sign = logRatio >= 0 ? '+' : '';
+      this.showTooltip(
+        this.phaseCanvas,
+        hit.sx,
+        hit.sy,
+        `${rayLabel} (${pt.id}) · b = ${bStr} · log N(${this.selectedIonX}) = ${logNX.toFixed(2)} · log N(${this.selectedIon}) = ${logNY.toFixed(2)} · log(Y/X) = ${sign}${logRatio.toFixed(2)} · ACTIVE`,
+      );
+    }
+    this.draw();
+    this.callbacks.onSelectSightline(pt);
   }
 
   private handleRadialPointerMove(e: PointerEvent): void {
@@ -2078,6 +3730,9 @@ export class AnalysisView {
     for (const p of this.radialPoints) {
       p.isActive = p.id === pt.id;
     }
+    for (const item of this.ionIonPoints) {
+      item.pt.isActive = item.pt.id === pt.id;
+    }
     if (this.tooltipEl.classList.contains('visible')) {
       const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
       const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
@@ -2134,7 +3789,10 @@ export class AnalysisView {
     this.renderToContext(offCtx, baseW, baseH, true);
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const filename = `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
+    const filename =
+      this.analysisMode === 'fc-ion'
+        ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
+        : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
 
     off.toBlob((blob) => {
       if (!blob) return;

@@ -1,5 +1,5 @@
 import './styles/studio.css';
-import { checkBackendHealth } from './api/client';
+import { checkBackendHealth, openNativeSnapshot } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
@@ -297,6 +297,350 @@ function createToastController(root: HTMLElement): (message: string, sub?: strin
   };
 }
 
+interface TauriDragPayload {
+  paths?: string[];
+}
+
+interface TauriEventLike<T = unknown> {
+  payload?: T;
+}
+
+interface TauriGlobalLike {
+  event?: {
+    listen?: (
+      eventName: string,
+      handler: (event: TauriEventLike<unknown>) => void,
+    ) => Promise<() => void> | (() => void);
+  };
+}
+
+function isHdf5Filename(name: string): boolean {
+  return /\.(hdf5|h5)$/i.test(name.trim());
+}
+
+function basenameOf(path: string): string {
+  const cleaned = path.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
+
+function isAbsoluteFilePath(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  return (
+    trimmed.startsWith('/') ||
+    trimmed.startsWith('~/') ||
+    trimmed.startsWith('\\\\') ||
+    /^[A-Za-z]:[\\/]/.test(trimmed)
+  );
+}
+
+function parseFileUri(raw: string): string | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith('#'));
+  for (const line of lines) {
+    if (!/^file:\/\//i.test(line)) continue;
+    try {
+      const stripped = line.replace(/^file:\/\/(?:localhost)?/i, '');
+      let decoded = decodeURIComponent(stripped);
+      if (/^\/[A-Za-z]:[\\/]/.test(decoded)) {
+        decoded = decoded.slice(1);
+      }
+      if (isAbsoluteFilePath(decoded)) return decoded;
+    } catch {
+      // ignore malformed URI
+    }
+  }
+  return null;
+}
+
+function hasDraggedFiles(e: DragEvent): boolean {
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+  if (dt.types) {
+    for (let i = 0; i < dt.types.length; i++) {
+      const t = dt.types[i];
+      if (t === 'Files' || t === 'application/x-moz-file') return true;
+    }
+  }
+  return (dt.files?.length ?? 0) > 0;
+}
+
+function extractNativePathFromDrop(file: File | null, dt: DataTransfer | null): string | null {
+  const maybePath = (file as (File & { path?: unknown }) | null)?.path;
+  if (typeof maybePath === 'string' && isAbsoluteFilePath(maybePath)) {
+    return maybePath.trim();
+  }
+  if (dt) {
+    try {
+      const uriList = dt.getData('text/uri-list');
+      const fromUri = uriList ? parseFileUri(uriList) : null;
+      if (fromUri) return fromUri;
+      const plain = dt.getData('text/plain');
+      if (plain) {
+        const fromPlainUri = parseFileUri(plain);
+        if (fromPlainUri) return fromPlainUri;
+        if (isAbsoluteFilePath(plain)) return plain.trim();
+      }
+    } catch {
+      // ignore restricted DataTransfer access
+    }
+  }
+  return null;
+}
+
+function installWindowHdf5DropOverlay(
+  root: HTMLElement,
+  hdf5Modal: Hdf5Modal,
+  showToast: (message: string, sub?: string) => void,
+): () => void {
+  const overlay = document.createElement('div');
+  overlay.className = 'cgs-dnd-overlay';
+  overlay.dataset.slot = 'window-dnd-overlay';
+  overlay.setAttribute('role', 'region');
+  overlay.setAttribute('aria-label', 'Drop HDF5 simulation snapshot');
+  overlay.setAttribute('aria-hidden', 'true');
+  overlay.innerHTML = `
+    <div class="cgs-dnd-card">
+      <div class="cgs-dnd-icon" aria-hidden="true">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v11"/>
+          <path d="M7.5 9.5L12 14l4.5-4.5"/>
+          <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
+        </svg>
+      </div>
+      <div class="cgs-dnd-title">Drop .hdf5 / .h5 Simulation Snapshot to Load in Rust Engine</div>
+      <div class="cgs-dnd-sub">
+        Streams Voronoi, SPH, or AMR gas cells directly into the local Rust KD-tree &amp; CLOUDY c17.03 engine
+      </div>
+      <div class="cgs-dnd-badges mono">
+        <span>IllustrisTNG</span>
+        <span>FIRE-2</span>
+        <span>EAGLE</span>
+        <span>SIMBA</span>
+        <span>Enzo / FOGGIE</span>
+        <span>Athena++</span>
+      </div>
+    </div>
+  `;
+  root.appendChild(overlay);
+
+  let dragDepth = 0;
+  let visible = false;
+
+  const setVisible = (next: boolean) => {
+    if (visible === next) return;
+    visible = next;
+    overlay.classList.toggle('visible', next);
+    overlay.setAttribute('aria-hidden', String(!next));
+  };
+
+  const resetOverlay = () => {
+    dragDepth = 0;
+    setVisible(false);
+  };
+
+  const openHdf5ModalPrefilled = (filename: string, errorMessage?: string) => {
+    store.closeAllModals();
+    store.patch({ hdf5ModalOpen: true });
+
+    const applyFields = () => {
+      const pathInput = hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]');
+      const feedbackEl = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="feedback"]');
+      if (pathInput) {
+        pathInput.value = filename;
+        pathInput.focus({ preventScroll: true });
+        try {
+          pathInput.setSelectionRange(0, 0);
+        } catch {
+          // ignore selection errors
+        }
+      }
+      if (feedbackEl) {
+        if (errorMessage) {
+          feedbackEl.classList.add('is-error');
+          feedbackEl.textContent = errorMessage;
+        } else {
+          feedbackEl.classList.remove('is-error');
+          feedbackEl.textContent = `Dropped "${filename}" — browsers hide local folder paths for security. Select it in Browse Local Files below, or prepend its directory path above and press Enter.`;
+        }
+      }
+    };
+
+    applyFields();
+    requestAnimationFrame(applyFields);
+  };
+
+  const loadNativePath = async (fullPath: string) => {
+    const fileLabel = basenameOf(fullPath);
+    uisfx.play('select');
+    showToast('Loading HDF5 snapshot…', fileLabel);
+    try {
+      const res = await openNativeSnapshot(fullPath);
+      const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
+      store.patch({
+        engineMode: 'rust-local',
+        nativeSnapshots: [res.object, ...existing],
+        hdf5ModalOpen: false,
+      });
+      store.selectObject(res.object);
+      store.updateTelemetry({
+        voxelizeLatencyMs: res.latencyMs,
+        lastError: null,
+      });
+      showToast(
+        `Loaded ${res.object.name}`,
+        `${res.latencyMs.toFixed(1)} ms · ${res.source === 'rust-local' ? 'Rust KD-tree' : 'Preview'}`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      openHdf5ModalPrefilled(fullPath, `Failed to open dropped snapshot: ${msg}`);
+    }
+  };
+
+  const handleNativePaths = (paths: string[]) => {
+    const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
+    if (cleaned.length === 0) return;
+    const target = cleaned.find(isHdf5Filename) ?? cleaned[0];
+    if (isHdf5Filename(target)) {
+      void loadNativePath(target);
+    } else {
+      uisfx.play('click');
+      showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(target));
+    }
+  };
+
+  const onDragEnter = (e: DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    setVisible(true);
+  };
+
+  const onDragOver = (e: DragEvent) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = 'copy';
+    }
+    if (!visible) setVisible(true);
+  };
+
+  const onDragLeave = (e: DragEvent) => {
+    if (!visible && dragDepth === 0) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0 || e.relatedTarget === null) {
+      resetOverlay();
+    }
+  };
+
+  const onDrop = (e: DragEvent) => {
+    const dt = e.dataTransfer;
+    const files = Array.from(dt?.files ?? []);
+    const targetFile = files.find((f) => isHdf5Filename(f.name)) ?? files[0] ?? null;
+    const nativePath = extractNativePathFromDrop(targetFile, dt);
+    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
+    resetOverlay();
+    if (!isFileDrop) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    if (nativePath) {
+      if (isHdf5Filename(nativePath)) {
+        void loadNativePath(nativePath);
+      } else {
+        uisfx.play('click');
+        showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(nativePath));
+      }
+      return;
+    }
+
+    if (targetFile) {
+      if (isHdf5Filename(targetFile.name)) {
+        uisfx.play('popover-open');
+        openHdf5ModalPrefilled(targetFile.name);
+        showToast('HDF5 file ready to load', targetFile.name);
+      } else {
+        uisfx.play('click');
+        showToast('Drop an .hdf5 or .h5 snapshot', targetFile.name);
+      }
+    }
+  };
+
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === 'Escape' && visible) {
+      resetOverlay();
+    }
+  };
+
+  window.addEventListener('dragenter', onDragEnter, true);
+  window.addEventListener('dragover', onDragOver, true);
+  window.addEventListener('dragleave', onDragLeave, true);
+  window.addEventListener('drop', onDrop, true);
+  window.addEventListener('dragend', resetOverlay, true);
+  window.addEventListener('blur', resetOverlay);
+  window.addEventListener('keydown', onKeyDown, true);
+
+  // Optional Tauri v2/v1 desktop native file-drop event integration (no npm package required)
+  const unlisteners: Array<() => void> = [];
+  const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
+  if (typeof tauriListen === 'function') {
+    const bindTauri = (eventName: string, handler: (ev: TauriEventLike<unknown>) => void) => {
+      try {
+        const res = tauriListen(eventName, handler);
+        if (typeof res === 'function') {
+          unlisteners.push(res);
+        } else if (res && typeof res.then === 'function') {
+          void res.then((unsub) => {
+            if (typeof unsub === 'function') unlisteners.push(unsub);
+          });
+        }
+      } catch {
+        // ignore if event bridge unavailable
+      }
+    };
+
+    bindTauri('tauri://drag-enter', () => setVisible(true));
+    bindTauri('tauri://drag-over', () => setVisible(true));
+    bindTauri('tauri://drag-leave', () => resetOverlay());
+    bindTauri('tauri://drag-drop', (ev) => {
+      resetOverlay();
+      const payload = ev.payload as TauriDragPayload | string[] | undefined;
+      const paths = Array.isArray(payload) ? payload : Array.isArray(payload?.paths) ? payload.paths : [];
+      handleNativePaths(paths);
+    });
+    // Tauri v1 event aliases
+    bindTauri('tauri://file-drop-hover', () => setVisible(true));
+    bindTauri('tauri://file-drop-cancelled', () => resetOverlay());
+    bindTauri('tauri://file-drop', (ev) => {
+      resetOverlay();
+      const paths = Array.isArray(ev.payload) ? (ev.payload as string[]) : [];
+      handleNativePaths(paths);
+    });
+  }
+
+  return () => {
+    window.removeEventListener('dragenter', onDragEnter, true);
+    window.removeEventListener('dragover', onDragOver, true);
+    window.removeEventListener('dragleave', onDragLeave, true);
+    window.removeEventListener('drop', onDrop, true);
+    window.removeEventListener('dragend', resetOverlay, true);
+    window.removeEventListener('blur', resetOverlay);
+    window.removeEventListener('keydown', onKeyDown, true);
+    for (const unsub of unlisteners) {
+      try {
+        unsub();
+      } catch {
+        // ignore
+      }
+    }
+    overlay.remove();
+  };
+}
+
 function bootstrap(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -471,18 +815,7 @@ function bootstrap(): void {
     }
   });
 
-  window.addEventListener('dragover', (e) => {
-    if (e.dataTransfer?.types.includes('Files')) {
-      e.preventDefault();
-    }
-  });
-  window.addEventListener('drop', (e) => {
-    const file = e.dataTransfer?.files?.[0];
-    if (file && /\.(hdf5|h5)$/i.test(file.name)) {
-      e.preventDefault();
-      store.patch({ hdf5ModalOpen: true });
-    }
-  });
+  installWindowHdf5DropOverlay(root, hdf5Modal, showToast);
 
   requestAnimationFrame(handleResize);
   void checkBackendHealth().then((health) => {

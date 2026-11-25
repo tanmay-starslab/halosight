@@ -11,8 +11,8 @@ Cosmic Gas Studio unifies all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM*
 - **Collapsible Left Object Rail (`[`)**: Browse all 901 real simulated objects across `ISM (6)`, `CGM (507)`, `ICM (382)`, and `IGM (6)` alongside dynamically loaded Local HDF5 snapshots, with live search, scrollable simulation-suite filter pills, and sorting (`Default`, `Mass ↓`, `Name`).
 - **Unified 3D Volumetric Stage (`/portals/unified3d/index.html`)**: Mounts the exact scale-matched `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` + `headctl.js` + `temet.js` + `cloudy_emissivity.js` WebGL2 ray-marching engine inside the Studio split-pane. Rapid scale/object switches use monotonic `load_id` tracking, outgoing `cgs-cancel-load` WebGL context disposal, and 55 ms switch coalescing for zero race conditions or context leaks.
 - **Minimal Floating Bottom Pill & Slide-Over 3D Controls Drawer**: The 3D viewport stays uncluttered by default with a centered liquid-glass pill (**Controls**, **Hands-Free**, **Re-center**). Opening **Controls** slides in the glass drawer exposing all 6 `viewer3d.js` control cards (Fields, Sightlines, Render Mode & 12 CLOUDY c17.03 Emission Lines, Transfer Function Editor, Stars & 5 Dust Laws, Camera & Guides) with zero colorbar or header collisions.
-- **Synchronized 16-Ion Spectra & Detectability Pane**: Runs alongside the 3D stage in Split (`1`), 3D Focus (`2`), or Spectra Focus (`3`) layout, offering both the 16-panel velocity absorption grid (**Spectra**) and the multi-facility $R$–$\mathrm{S/N}$ **Detectability** diagram (XRISM, Athena X-IFU, LEM, COS, MagAO-X, HWO, E-ELT) with a docked selected-ion Voigt inspector.
-- **Atomic Obsidian Dark & Warm Alabaster Light Themes (`T`)**: Synchronizes CSS tokens across the host shell, Spectra canvas, and embedded 3D stage/drawer in a single atomic paint.
+- **Synchronized 16-Ion Spectra, Detectability & Quantitative Analysis Pane**: Runs alongside the 3D stage in Split (`1`), 3D Focus (`2`), or Spectra Focus (`3`) layout with a draggable vertical divider whose split ratio (`30%–72%`, default `50/50`) persists across sessions in `localStorage` (`cgs_split_ratio_v1`, double-click or press `Home`/`0`/`Enter` on the separator to reset, `←`/`→` for keyboard resizing). Offers the 16-panel velocity absorption grid (**Spectra**), the multi-facility $R$–$\mathrm{S/N}$ **Detectability** diagram (XRISM, Athena X-IFU, LEM, COS, MagAO-X, HWO, E-ELT) with docked Voigt inspector & Single-Ion Zoom modal, and the **Analysis** tab (**Radial + Phase** and **$f_c$ + Ion-Ion** diagnostics).
+- **Atomic Obsidian Dark & Warm Alabaster Light Themes (`T`)**: Synchronizes CSS tokens across the host shell, Spectra & Analysis canvases, and embedded 3D stage/drawer in a single atomic paint, with responsive compact layout polish down to **`1024 × 700`** MacBook screens.
 
 | Scale / Source | Objects | Engine & Features |
 | --- | --- | --- |
@@ -113,22 +113,34 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 
 ---
 
-## 6. TEMET Thermodynamics & 16-Ion Voigt Spectra
+## 6. TEMET Thermodynamics, 16-Ion Voigt Spectra & Analysis Diagnostics
 
 - **15 Physical Fields:** Base (`nH`, `T`, `Z`), TEMET Thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 7 Ion Densities (`HI`, `MgII`, `CIV`, `OVI`, `NeVIII`, `OVII`, `OVIII`).
-- **16-Ion Voigt Absorption Spectra & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+- **16-Ion Voigt Absorption Spectra & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+- **Analysis Tab — Radial + Phase & Covering Fraction $f_c(b)$ + Ion-Ion Diagnostics:**
+  - **Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram (`Radial + Phase`):** Plots catalog sightline column densities vs. impact parameter $b$ with running median + 16th–84th percentile envelopes alongside the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10}(Z/Z_\odot)$ or Cold/Warm/Hot phase, sourced from live Rust Voronoi ray samples on Local HDF5 or multiphase Voigt loci on hosted objects). Clicking any sightline dot immediately jumps the active 3D ray and 16-ion spectra to that sightline.
+  - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Switches the Analysis grid into covering-fraction and multi-ion column-density diagnostic mode:
+    - **Radial Covering Fraction $f_c(b;\, > N_{\mathrm{thresh}})$:** Bins sightlines radially by impact parameter $b$ and plots $f_c(b) = k/n$ with exact 68% ($1\sigma$, $z = 1.0$) Wilson score binomial confidence intervals and a live $\log_{10} N_{\mathrm{th}}$ threshold slider.
+    - **Ion-to-Ion Column Density Diagnostic (`Ion X` vs. `Ion Y`):** Plots $\log_{10} N(\mathrm{Ion\,Y})$ vs. $\log_{10} N(\mathrm{Ion\,X})$ across the object's sightline ensemble with reference ratio lines and interactive hover tooltips; clicking any sightline point jumps the active 3D sightline and 16-ion spectra directly to that ray.
+  - **2× Retina PNG Export & Light Alabaster Parity:** One-click **Export PNG** saves publication-ready 2× Retina plots for whichever sub-view is active, with full high-contrast Dark Obsidian and Light Alabaster theme rendering.
+- **Split-Ratio Persistence & Compact `1024 × 700` Layout:**
+  - Dragging the vertical split divider between the 3D Stage and Spectra/Analysis pane clamps cleanly to `30%–72%` and persists automatically in `localStorage` (`cgs_split_ratio_v1`, synced across tabs); double-clicking the divider (or pressing `Home`/`0`/`Enter` while focused) resets to `50/50`, and `ArrowLeft`/`ArrowRight` adjusts in `2%` keyboard steps.
+  - Responsive header, rail, colorbar, and floating-pill geometry stays overlap-free with zero horizontal overflow down to compact **`1024 × 700`** MacBook screens.
 
 ---
 
-## 7. Local HDF5 Snapshot Loading
+## 7. Local HDF5 Snapshot Loading & Window Drag-and-Drop
 
-Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-bar **HDF5** pill, the left-rail **+ Open Local HDF5** button, or drag-and-drop `.hdf5` / `.h5` files onto the window. Supported formats include **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
+Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-bar **HDF5** pill, the left-rail **+ Open Local HDF5** button (with built-in server-side local file browser via `GET /api/fs/list`), or **window-wide `.hdf5` / `.h5` drag-and-drop**:
+
+- **Window `.hdf5` / `.h5` Drag-and-Drop:** Drag any `.hdf5` or `.h5` simulation file anywhere over the Cosmic Gas Studio window to reveal the full-window glass drop overlay. In desktop/Tauri builds with native file paths, dropping streams the snapshot directly into the local Rust KD-tree & CLOUDY c17.03 engine; in standard browsers (which mask local directory paths for security), dropping opens the Local HDF5 modal pre-filled with the filename alongside the interactive local directory browser.
+- **Supported Simulation Formats:** **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
 
 ---
 
-## 8. Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 24-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
-Run the end-to-end visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 24-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -137,14 +149,19 @@ python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
 Optional flags:
 - `--hdf5 /path/to/cutout_slim_R400_sub488530.hdf5` — explicitly provide the TNG50-1 HDF5 cutout (auto-discovered if present; gracefully skipped if absent)
 - `--ssd-limit-ms 10.0` — repeat-hit SSD cache latency assertion threshold (default `< 10 ms`)
-- `--viewport 1440x900` — headless Chromium viewport geometry
-- `--timeout 35` / `--suite-timeout 300` — per-step and overall watchdog timeout guards
+- `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
+- `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What it verifies:**
+**What the 24-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
-2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`**.
-3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, and **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available).
-4. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay bounding boxes**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
+3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
+4. Exercises the full **Analysis** suite:
+   - `analysis_phase_radial` & `radial_click_jump`: Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram canvases render non-empty and click-to-jump updates the active sightline cleanly.
+   - `analysis_fc_ion_ion`: Switches to the **`f_c + Ion-Ion`** sub-view, verifies both **Covering Fraction $f_c(b)$** and **Ion-Ion Diagnostics** canvases render non-empty, and verifies click-to-jump works with `0` errors (`analysis_fc_ion_ion.png`).
+   - `analysis_light_theme`: Toggles **Light Alabaster** theme while in `Analysis`, asserts crisp WCAG text contrast ($\ge 4.5:1$) and light-canvas foreground ink contrast with `0` errors (`analysis_light_theme.png`), then restores Dark Obsidian + Spectra view.
+5. Exercises **`compact_1024x700`**: Resizes headless Chromium to **`1024 × 700`** in Dark Split view, asserts **`0` header/colorbar/pill bounding-box overlaps** and **`0` horizontal overflow**, captures `compact_1024x700.png`, and restores **`1440 × 900`**.
+6. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay bounding boxes** across all 24 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
