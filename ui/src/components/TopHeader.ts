@@ -1,6 +1,43 @@
-import { APP_VERSION } from '../data/catalog';
+import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
-import type { LayoutMode, StudioState, WorkspaceTabId } from '../types';
+import type { LayoutMode, ScaleId, StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+
+export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
+
+const GITHUB_ICON_SVG = `
+<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+  <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+</svg>
+`;
+
+const SOUND_ON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+  <path d="M11 5.5a3.5 3.5 0 0 1 0 5"/>
+  <path d="M12.9 3.6a6 6 0 0 1 0 8.8"/>
+</svg>
+`;
+
+const SOUND_OFF_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+  <path d="M11 6l3.5 4M14.5 6L11 10"/>
+</svg>
+`;
+
+const THEME_SUN_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+  <circle cx="8" cy="8" r="3"/>
+  <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
+</svg>
+`;
+
+const THEME_MOON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"/>
+</svg>
+`;
 
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -26,8 +63,9 @@ type MenuName = 'file' | 'view' | 'window' | 'help' | null;
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
-  private workspaceBtns = new Map<WorkspaceTabId, HTMLButtonElement>();
-  private localOnlyEls: HTMLElement[] = [];
+  private breadcrumbEl!: HTMLButtonElement;
+  private soundBtn!: HTMLButtonElement;
+  private themeBtn!: HTMLButtonElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -37,13 +75,15 @@ export class TopHeader {
     this.el.className = 'top-header';
     this.render();
     this.sync(store.get());
+    this.syncSound(uisfx.isEnabled());
     store.subscribe((state) => this.sync(state));
+    uisfx.subscribe((enabled) => this.syncSound(enabled));
   }
 
   private render(): void {
     this.el.innerHTML = `
       <div class="header-left">
-        <button class="icon-btn-flat" data-local-only data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
+        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
             <path d="M9 4v16"/>
@@ -57,91 +97,121 @@ export class TopHeader {
 
         <nav class="menu-bar" aria-label="Application menu">
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="file">File</button>
-            <div class="menu-dropdown" data-dropdown="file">
-              <button class="menu-option" data-cmd="open-hdf5">
+            <button class="menu-trigger" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+            <div class="menu-dropdown" data-dropdown="file" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Local HDF5 Snapshot…</span>
               </button>
-              <button class="menu-option" data-cmd="export-csv">
+              <button class="menu-option" role="menuitem" data-cmd="export-csv">
                 <span>Export Spectrum (CSV)</span>
               </button>
-              <button class="menu-option" data-cmd="save-png">
+              <button class="menu-option" role="menuitem" data-cmd="save-png">
                 <span>Save 3D Snapshot (PNG)</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="check-updates">
+              <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
               </button>
             </div>
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="view">View</button>
-            <div class="menu-dropdown" data-dropdown="view">
-              <button class="menu-option" data-cmd="toggle-rail">
+            <button class="menu-trigger" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+            <div class="menu-dropdown" data-dropdown="view" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-rail">
                 <span>Toggle Object Sidebar</span>
                 <span class="menu-kbd">[</span>
               </button>
-              <button class="menu-option" data-cmd="recenter">
+              <button class="menu-option" role="menuitem" data-cmd="recenter">
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">R</span>
               </button>
-              <button class="menu-option" data-cmd="toggle-handsfree">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-handsfree">
                 <span>Hands-Free (Head &amp; Hand)</span>
                 <span class="menu-check" data-check="handsFree"></span>
               </button>
-              <button class="menu-option" data-cmd="toggle-orbit">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-orbit">
                 <span data-label="orbit-check">Auto-Orbit</span>
-                <span class="menu-kbd">O</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="autoOrbit"></span>
+                  <span class="menu-kbd">O</span>
+                </span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="toggle-stars">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-stars">
                 <span data-label="stars-check">Stars / Stellar Light</span>
                 <span class="menu-check" data-check="stars"></span>
               </button>
-              <button class="menu-option" data-cmd="toggle-dust">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-dust">
                 <span data-label="dust-check">Dust Lanes / Extinction</span>
                 <span class="menu-check" data-check="dust"></span>
               </button>
-              <button class="menu-option" data-cmd="toggle-virial">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-virial">
                 <span>Virial R₂₀₀c Shell</span>
                 <span class="menu-check" data-check="virialShell"></span>
               </button>
-              <button class="menu-option" data-cmd="toggle-sightline">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-sightline">
                 <span>3D Sightline Ray</span>
                 <span class="menu-check" data-check="sightline"></span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="toggle-theme">
-                <span>Toggle Dark / Light Theme</span>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-sound">
+                <span>UI Sound Effects (uisfx)</span>
+                <span class="menu-check" data-check="sound"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-theme">
+                <span data-label="theme-mode">Switch to Light Alabaster</span>
                 <span class="menu-kbd">T</span>
               </button>
             </div>
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="window">Window</button>
-            <div class="menu-dropdown" data-dropdown="window">
-              <button class="menu-option" data-cmd="ws-ism"><span>ISM (6) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-cgm"><span>CGM (507) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-icm"><span>ICM (382) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-igm"><span>IGM (6) Portal</span></button>
-              <button class="menu-option" data-cmd="ws-local-hdf5"><span>Local HDF5 (Rust)</span></button>
+            <button class="menu-trigger" data-menu="window" aria-haspopup="menu" aria-expanded="false">Window</button>
+            <div class="menu-dropdown" data-dropdown="window" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="scale-ism">
+                <span>Jump to ISM (6)</span>
+                <span class="menu-check" data-scale-check="ISM"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="scale-cgm">
+                <span>Jump to CGM (507)</span>
+                <span class="menu-check" data-scale-check="CGM"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="scale-icm">
+                <span>Jump to ICM (382)</span>
+                <span class="menu-check" data-scale-check="ICM"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="scale-igm">
+                <span>Jump to IGM (6)</span>
+                <span class="menu-check" data-scale-check="IGM"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
+                <span>Open Local HDF5…</span>
+              </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="layout-split">
+              <button class="menu-option" role="menuitem" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
-                <span class="menu-kbd">1</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-layout-check="split"></span>
+                  <span class="menu-kbd">1</span>
+                </span>
               </button>
-              <button class="menu-option" data-cmd="layout-3d">
+              <button class="menu-option" role="menuitem" data-cmd="layout-3d">
                 <span>3D Focus</span>
-                <span class="menu-kbd">2</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-layout-check="3d"></span>
+                  <span class="menu-kbd">2</span>
+                </span>
               </button>
-              <button class="menu-option" data-cmd="layout-spectra">
+              <button class="menu-option" role="menuitem" data-cmd="layout-spectra">
                 <span>Spectra Focus</span>
-                <span class="menu-kbd">3</span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-layout-check="spectra"></span>
+                  <span class="menu-kbd">3</span>
+                </span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="open-palette">
+              <button class="menu-option" role="menuitem" data-cmd="open-palette">
                 <span>Command Palette</span>
                 <span class="menu-kbd">⌘K</span>
               </button>
@@ -149,22 +219,25 @@ export class TopHeader {
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="help">Help</button>
-            <div class="menu-dropdown" data-dropdown="help">
-              <button class="menu-option" data-cmd="help-docs">
+            <button class="menu-trigger" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
+            <div class="menu-dropdown" data-dropdown="help" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="help-docs">
                 <span>Documentation &amp; User Guide</span>
               </button>
-              <button class="menu-option" data-cmd="help-shortcuts">
+              <button class="menu-option" role="menuitem" data-cmd="help-shortcuts">
                 <span>Keyboard Shortcuts</span>
               </button>
-              <button class="menu-option" data-cmd="help-credits">
+              <button class="menu-option" role="menuitem" data-cmd="help-credits">
                 <span>Data Credits &amp; Citations</span>
               </button>
               <div class="menu-divider"></div>
-              <button class="menu-option" data-cmd="check-updates">
+              <button class="menu-option" role="menuitem" data-cmd="open-github">
+                <span>GitHub Repository &amp; Issues ↗</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
               </button>
-              <button class="menu-option" data-cmd="help-about">
+              <button class="menu-option" role="menuitem" data-cmd="help-about">
                 <span>About Cosmic Gas Studio v${APP_VERSION}</span>
               </button>
             </div>
@@ -172,26 +245,17 @@ export class TopHeader {
         </nav>
       </div>
 
-      <nav class="workspace-tabs" role="tablist" aria-label="Cosmic Scale Workspaces">
-        <button class="workspace-tab" role="tab" data-workspace="ism" title="Multiphase ISM Atlas (6 regimes · 31 AU – 1 kpc)">
-          <span>ISM</span><span class="workspace-count">6</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="cgm" title="CGM-ATLAS (507 galaxies · 9 suites · 12 pc – 400 kpc)">
-          <span>CGM</span><span class="workspace-count">507</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="icm" title="ICM-ATLAS (382 clusters · ±4 Mpc)">
-          <span>ICM</span><span class="workspace-count">382</span>
-        </button>
-        <button class="workspace-tab" role="tab" data-workspace="igm" title="IGM-ATLAS (6 whole-box volumes · 313 cosmic-web halos)">
-          <span>IGM</span><span class="workspace-count">6</span>
-        </button>
-        <button class="workspace-tab workspace-tab-rust" role="tab" data-workspace="local-hdf5" title="Native Rust SALSA Voronoi Ray-Tracer &amp; CLOUDY c17.03 Local HDF5 Workbench">
-          <span>Local HDF5</span><span class="workspace-count">Rust</span>
-        </button>
-      </nav>
+      <button
+        type="button"
+        class="header-breadcrumb mono"
+        data-slot="breadcrumb"
+        data-action="open-palette"
+        title="Search 901 Objects, Scales, Fields &amp; Commands (⌘K)"
+        aria-label="Open Command Palette"
+      ></button>
 
       <div class="header-right">
-        <div class="segmented" data-local-only role="group" aria-label="Workspace layout">
+        <div class="segmented" role="group" aria-label="Workspace layout">
           <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (1)">Split</button>
           <button class="segmented-btn" data-layout="3d" title="3D Focus (2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (3)">Spectra</button>
@@ -205,43 +269,84 @@ export class TopHeader {
           <span>Update</span>
         </button>
 
+        <button class="icon-btn" data-action="toggle-theme" title="Switch Dark / Light Theme (T)" aria-label="Switch Dark / Light Theme">
+          ${THEME_SUN_SVG}
+        </button>
+
+        <button class="icon-btn" data-action="toggle-sound" title="Toggle Subtle UI Sounds" aria-label="Toggle Subtle UI Sounds" aria-pressed="true">
+          ${SOUND_ON_SVG}
+        </button>
+
+        <a
+          class="icon-btn github-btn"
+          href="${GITHUB_REPO_URL}"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="GitHub Repository, Issues &amp; Releases"
+          aria-label="GitHub Repository"
+        >
+          ${GITHUB_ICON_SVG}
+        </a>
+
         <button class="icon-btn" data-action="open-help" title="Documentation &amp; Help" aria-label="Documentation &amp; Help">
           <span style="font-weight:600;font-size:12px;">?</span>
         </button>
       </div>
     `;
 
-    this.localOnlyEls = Array.from(this.el.querySelectorAll<HTMLElement>('[data-local-only]'));
+    this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
+    this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
+    this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-workspace]').forEach((btn) => {
-      const ws = btn.dataset.workspace as WorkspaceTabId;
-      this.workspaceBtns.set(ws, btn);
-      btn.addEventListener('click', () => store.patch({ activeWorkspace: ws }));
+    this.breadcrumbEl.addEventListener('click', () => {
+      uisfx.play('popover-open');
+      store.closeAllModals();
+      store.patch({ paletteOpen: true });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
       const mode = btn.dataset.layout as LayoutMode;
       this.layoutBtns.set(mode, btn);
-      btn.addEventListener('click', () => store.patch({ layoutMode: mode }));
+      btn.addEventListener('click', () => {
+        if (store.get().layoutMode !== mode) uisfx.play('select');
+        store.patch({ layoutMode: mode });
+      });
+    });
+
+    this.soundBtn.addEventListener('click', () => {
+      uisfx.toggle();
+    });
+
+    this.themeBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      const cur = store.get().theme;
+      store.patch({ theme: cur === 'dark' ? 'light' : 'dark' });
     });
 
     this.el.querySelector('[data-action="toggle-rail"]')?.addEventListener('click', () => {
+      uisfx.play('click');
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
     this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
     });
 
     this.el.querySelector('[data-action="open-update"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openUpdateModal();
     });
 
     this.el.querySelector('[data-action="open-help"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openHelp('quickstart');
     });
 
-    // Menu bar triggers
+    this.el.querySelector('.github-btn')?.addEventListener('click', () => {
+      uisfx.play('click');
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const menu = btn.dataset.menu as Exclude<MenuName, null>;
       btn.addEventListener('click', (e) => {
@@ -255,12 +360,11 @@ export class TopHeader {
       });
     });
 
-    // Menu commands
     this.el.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const cmd = btn.dataset.cmd!;
-        this.setMenu(null);
+        this.setMenu(null, false);
         this.runCommand(cmd);
       });
     });
@@ -268,115 +372,192 @@ export class TopHeader {
     window.addEventListener('click', () => {
       if (this.openMenu) this.setMenu(null);
     });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.openMenu) {
+        this.setMenu(null);
+      }
+    });
   }
 
-  private setMenu(name: MenuName): void {
+  private setMenu(name: MenuName, playCloseSound = true): void {
+    const wasOpen = this.openMenu !== null;
     this.openMenu = name;
+    if (!wasOpen && name !== null) {
+      uisfx.play('popover-open');
+    } else if (wasOpen && name === null && playCloseSound) {
+      uisfx.play('popover-close');
+    }
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
-      btn.classList.toggle('open', btn.dataset.menu === name);
+      const isOpen = btn.dataset.menu === name;
+      btn.classList.toggle('open', isOpen);
+      btn.setAttribute('aria-expanded', String(isOpen));
     });
     this.el.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((dd) => {
       dd.classList.toggle('open', dd.dataset.dropdown === name);
     });
   }
 
+  private syncSound(enabled: boolean): void {
+    if (this.soundBtn) {
+      this.soundBtn.innerHTML = enabled ? SOUND_ON_SVG : SOUND_OFF_SVG;
+      this.soundBtn.setAttribute('aria-pressed', String(enabled));
+      this.soundBtn.classList.toggle('muted', !enabled);
+      this.soundBtn.title = enabled ? 'UI Sounds: On (click to mute)' : 'UI Sounds: Muted (click to enable)';
+    }
+    const check = this.el.querySelector('[data-check="sound"]');
+    if (check) check.textContent = enabled ? '✓' : '';
+  }
+
+  private jumpScale(scale: ScaleId): void {
+    uisfx.play('scale');
+    const st = store.get();
+    const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
+    if (first) {
+      store.selectObject(first);
+    } else {
+      store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+    }
+  }
+
   private runCommand(cmd: string): void {
     const st = store.get();
     switch (cmd) {
       case 'open-hdf5':
+        uisfx.play('popover-open');
         store.patch({ hdf5ModalOpen: true });
         break;
       case 'export-csv':
+        uisfx.play('click');
         this.actions.onExportCsv();
         break;
       case 'save-png':
+        uisfx.play('click');
         this.actions.onSavePng();
         break;
       case 'check-updates':
+        uisfx.play('popover-open');
         store.openUpdateModal();
         break;
       case 'toggle-rail':
+        uisfx.play('click');
         store.patch({ railCollapsed: !st.railCollapsed });
         break;
       case 'recenter':
+        uisfx.play('click');
         this.actions.onRecenter();
         break;
       case 'toggle-handsfree':
-        if (st.activeWorkspace !== 'local-hdf5') {
-          store.patch({ activeWorkspace: 'local-hdf5' });
-        }
+        uisfx.play(st.handsFree ? 'toggle-off' : 'toggle-on');
         this.actions.onToggleHandsFree();
         break;
       case 'toggle-orbit':
+        uisfx.play(st.autoOrbit ? 'toggle-off' : 'toggle-on');
         store.patch({ autoOrbit: !st.autoOrbit });
         break;
       case 'toggle-stars':
+        uisfx.play(st.layers.stars ? 'toggle-off' : 'toggle-on');
         store.updateLayers({ stars: !st.layers.stars });
         break;
       case 'toggle-dust':
+        uisfx.play(st.layers.dust ? 'toggle-off' : 'toggle-on');
         store.updateLayers({ dust: !st.layers.dust });
         break;
       case 'toggle-virial':
+        uisfx.play(st.layers.virialShell ? 'toggle-off' : 'toggle-on');
         store.updateLayers({ virialShell: !st.layers.virialShell });
         break;
       case 'toggle-sightline':
+        uisfx.play(st.layers.sightline ? 'toggle-off' : 'toggle-on');
         store.updateLayers({ sightline: !st.layers.sightline });
         break;
+      case 'toggle-sound':
+        uisfx.toggle();
+        break;
       case 'toggle-theme':
+        uisfx.play('click');
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
-      case 'ws-ism':
-        store.patch({ activeWorkspace: 'ism' });
+      case 'open-github':
+        uisfx.play('click');
+        window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
         break;
-      case 'ws-cgm':
-        store.patch({ activeWorkspace: 'cgm' });
+      case 'scale-ism':
+        this.jumpScale('ISM');
         break;
-      case 'ws-icm':
-        store.patch({ activeWorkspace: 'icm' });
+      case 'scale-cgm':
+        this.jumpScale('CGM');
         break;
-      case 'ws-igm':
-        store.patch({ activeWorkspace: 'igm' });
+      case 'scale-icm':
+        this.jumpScale('ICM');
         break;
-      case 'ws-local-hdf5':
-        store.patch({ activeWorkspace: 'local-hdf5' });
+      case 'scale-igm':
+        this.jumpScale('IGM');
         break;
       case 'layout-split':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'split' });
+        uisfx.play('select');
+        store.patch({ layoutMode: 'split' });
         break;
       case 'layout-3d':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: '3d' });
+        uisfx.play('select');
+        store.patch({ layoutMode: '3d' });
         break;
       case 'layout-spectra':
-        store.patch({ activeWorkspace: 'local-hdf5', layoutMode: 'spectra' });
+        uisfx.play('select');
+        store.patch({ layoutMode: 'spectra' });
         break;
       case 'open-palette':
-        store.patch({ activeWorkspace: 'local-hdf5', paletteOpen: true });
+        uisfx.play('popover-open');
+        store.closeAllModals();
+        store.patch({ paletteOpen: true });
         break;
       case 'help-docs':
       case 'help-about':
+        uisfx.play('popover-open');
         store.openHelp('quickstart');
         break;
       case 'help-shortcuts':
+        uisfx.play('popover-open');
         store.openHelp('shortcuts');
         break;
       case 'help-credits':
+        uisfx.play('popover-open');
         store.openHelp('credits');
         break;
     }
   }
 
   private sync(state: StudioState): void {
-    const isLocal = state.activeWorkspace === 'local-hdf5';
-    for (const el of this.localOnlyEls) {
-      el.style.display = isLocal ? '' : 'none';
-    }
-    for (const [ws, btn] of this.workspaceBtns) {
-      const active = state.activeWorkspace === ws;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    }
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
+    }
+
+    const obj = state.activeObject;
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ HF SSD';
+    this.breadcrumbEl.innerHTML = `
+      <span class="crumb-track">
+        <span class="crumb-scale">${obj.scale}</span>
+        <span class="crumb-sep">·</span>
+        <span class="crumb-name">${obj.name}</span>
+        <span class="crumb-sep">·</span>
+        <span class="crumb-src">${sourceBadge}</span>
+      </span>
+      <span class="kbd crumb-kbd">⌘K</span>
+    `;
+
+    if (this.themeBtn) {
+      const nextLabel =
+        state.theme === 'dark' ? 'Switch to Light Alabaster Glass (T)' : 'Switch to Dark Obsidian Glass (T)';
+      this.themeBtn.innerHTML = state.theme === 'dark' ? THEME_SUN_SVG : THEME_MOON_SVG;
+      this.themeBtn.title = nextLabel;
+      this.themeBtn.setAttribute('aria-label', nextLabel);
+    }
+
+    const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
+    if (themeMenuLabel) {
+      themeMenuLabel.textContent =
+        state.theme === 'dark' ? 'Switch to Light Alabaster' : 'Switch to Dark Obsidian';
     }
 
     const setCheck = (key: 'stars' | 'dust' | 'virialShell' | 'sightline') => {
@@ -387,7 +568,19 @@ export class TopHeader {
     setCheck('dust');
     setCheck('virialShell');
     setCheck('sightline');
+
+    const orbitNode = this.el.querySelector('[data-check="autoOrbit"]');
+    if (orbitNode) orbitNode.textContent = state.autoOrbit ? '✓' : '';
+
     const hfNode = this.el.querySelector('[data-check="handsFree"]');
     if (hfNode) hfNode.textContent = state.handsFree ? '✓' : 'H';
+
+    this.el.querySelectorAll<HTMLElement>('[data-scale-check]').forEach((node) => {
+      node.textContent = node.dataset.scaleCheck === state.activeScale ? '✓' : '';
+    });
+
+    this.el.querySelectorAll<HTMLElement>('[data-layout-check]').forEach((node) => {
+      node.textContent = node.dataset.layoutCheck === state.layoutMode ? '✓' : '';
+    });
   }
 }

@@ -207,6 +207,67 @@ interface RawCatalogEntry {
   boxSize?: number;
   unit?: 'AU' | 'pc' | 'kpc' | 'Mpc';
   nRays?: number;
+  baseUrl?: string | null;
+  vizUrl?: string | null;
+}
+
+function ensureTrailingSlash(u: string): string {
+  return u.endsWith('/') ? u : `${u}/`;
+}
+
+function resolveHostedPack(raw: RawCatalogEntry): {
+  baseUrl?: string;
+  vizBaseUrl?: string;
+  vizManifestUrl?: string;
+} {
+  const rawId = raw.rawId ?? raw.id.replace(/^(ism|cgm|icm|igm)-/i, '');
+  const expand = (tpl: string) => ensureTrailingSlash(tpl.replace(/\{id\}/g, rawId));
+
+  if (raw.scale === 'ISM') {
+    const vizBaseUrl = raw.vizUrl
+      ? expand(raw.vizUrl)
+      : `https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/${rawId}/viz/`;
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/ism/data/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
+  }
+
+  if (raw.scale === 'CGM') {
+    if (raw.id === 'cgm-488530') {
+      return {
+        baseUrl: '/portals/cgm/data/',
+        vizBaseUrl: 'https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main/',
+        vizManifestUrl: '/portals/cgm/data/viz/manifest_v2.json',
+      };
+    }
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/cgm/data/gal/${rawId}/`;
+    const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
+  }
+
+  if (raw.scale === 'ICM') {
+    const baseUrl =
+      raw.baseUrl && raw.baseUrl.startsWith('http')
+        ? ensureTrailingSlash(raw.baseUrl)
+        : `/portals/icm/data/gal/${rawId}/`;
+    const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl: `${baseUrl}viz/manifest_v2.json` };
+  }
+
+  // IGM
+  const vizBaseUrl = raw.vizUrl
+    ? expand(raw.vizUrl)
+    : `https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/${rawId}/viz/`;
+  const baseUrl =
+    raw.baseUrl && raw.baseUrl.startsWith('http')
+      ? ensureTrailingSlash(raw.baseUrl)
+      : `/portals/igm/data/`;
+  return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
 }
 
 function toSuperscript(numStr: string): string {
@@ -248,6 +309,29 @@ function estimateCells(scale: ScaleId, m200c?: number): number {
   return Math.round(2_400_000 + Math.max(0, logM - 11.0) * 1_900_000);
 }
 
+function cleanDisplayName(raw: RawCatalogEntry): string {
+  const name = raw.name.trim();
+  if (raw.scale === 'ICM') {
+    // Strip redundant suite prefix and trailing "(FoF ..., log M200c = ...)" metadata
+    const tngc = name.match(/tngc_h\d+/i);
+    if (tngc) return `Cluster ${tngc[0]}`;
+    const simba = name.match(/simba100_c\d+_h\d+/i);
+    if (simba) return `Cluster ${simba[0]}`;
+    const tng300 = name.match(/Halo\s*#(\d+)\s*\(subhalo\s*(\d+)/i);
+    if (tng300) return `Halo #${tng300[1]} (sub ${tng300[2]})`;
+    return name
+      .replace(new RegExp(`^${raw.suite.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s+`, 'i'), '')
+      .replace(/\s*\([^)]*log\s*M200c[^)]*\)\s*$/i, '')
+      .trim();
+  }
+  if (raw.scale === 'IGM') {
+    const base = name.replace(/\s*\([^)]*Mpc\s+box[^)]*\)\s*$/i, '').trim();
+    if (/^CAMELS-IllustrisTNG-L50n512$/i.test(base)) return 'CAMELS-TNG L50n512';
+    return `${base} Cosmic Web`;
+  }
+  return name;
+}
+
 function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
   const scale = raw.scale;
   const unit: CosmicObject['unit'] =
@@ -257,6 +341,14 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
   let boxSize = Number(raw.boxSize ?? SCALES[scale].defaultBoxSize);
   if (scale === 'ISM' && unit === 'pc' && boxSize > 0 && boxSize < 5) {
     boxSize = Math.round(boxSize * 2000); // r200c*2 in pc (e.g. 0.025 kpc -> 50 pc)
+  } else if (scale === 'IGM') {
+    // JSON stored r200c/1000 (1/8 of box) in boxSize; restore true whole-box length in Mpc
+    const mpcMatch = raw.name.match(/\((\d+(?:\.\d+)?)\s*Mpc\s+box/i);
+    if (mpcMatch) {
+      boxSize = Number(mpcMatch[1]);
+    } else if (boxSize > 0 && boxSize < 45) {
+      boxSize = Number((boxSize * 8).toFixed(1));
+    }
   }
 
   let massLabel = raw.massLabel ?? '';
@@ -270,10 +362,12 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     massLabel = formatLogMass(raw.mstar, 'M★') ?? formatLogMass(raw.m200c, 'M₂₀₀') ?? 'Galaxy';
   }
 
+  const displayName = cleanDisplayName(raw);
+  const hosted = resolveHostedPack(raw);
   return {
     id: raw.id,
     rawId: raw.rawId,
-    name: raw.name,
+    name: displayName,
     scale,
     suite: raw.suite,
     redshift: Number(raw.redshift ?? 0.0),
@@ -288,6 +382,9 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     unit,
     cells: estimateCells(scale, raw.m200c),
     isNativeBenchmark: raw.id === 'cgm-488530' || raw.id === 'icm-tngc_h14258311',
+    baseUrl: hosted.baseUrl,
+    vizBaseUrl: hosted.vizBaseUrl,
+    vizManifestUrl: hosted.vizManifestUrl,
   };
 }
 

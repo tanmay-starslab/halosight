@@ -8,21 +8,85 @@ import {
   SCALES,
 } from '../data/catalog';
 import { store } from '../state/store';
+import { uisfx } from '../utils/uisfx';
 
 interface PaletteItem {
   group: string;
   title: string;
   subtitle: string;
-  keywords: string;
+  titleLower: string;
+  subtitleLower: string;
+  haystack: string;
+  priority: number;
   run: () => void;
+}
+
+/**
+ * Fast fuzzy scorer supporting exact, prefix, word-boundary, substring, and
+ * ordered subsequence matching across all 901 objects + scales + fields + lines.
+ * Returns -1 when a token does not match.
+ */
+function fuzzyTokenScore(
+  token: string,
+  titleLower: string,
+  subtitleLower: string,
+  haystack: string,
+): number {
+  const titleIdx = titleLower.indexOf(token);
+  const subIdx = subtitleLower.indexOf(token);
+  if (titleIdx === 0) return 118 - Math.min(18, titleLower.length - token.length);
+  if (subIdx === 0) return 116;
+  if (titleIdx > 0) {
+    const prev = titleLower.charCodeAt(titleIdx - 1);
+    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 35;
+    return wordBoundary ? 96 : 82;
+  }
+
+  const hayIdx = haystack.indexOf(token);
+  if (hayIdx >= 0) {
+    const prev = hayIdx > 0 ? haystack.charCodeAt(hayIdx - 1) : 32;
+    const wordBoundary = prev === 32 || prev === 45 || prev === 95 || prev === 47 || prev === 46;
+    return wordBoundary ? 72 : 54;
+  }
+
+  // Ordered fuzzy subsequence match on title first, then full haystack
+  const subseq = (target: string, bonus: number): number => {
+    let ti = 0;
+    let consecutive = 0;
+    let maxConsecutive = 0;
+    let firstHit = -1;
+    let lastHit = -1;
+    for (let i = 0; i < target.length && ti < token.length; i++) {
+      if (target.charCodeAt(i) === token.charCodeAt(ti)) {
+        if (firstHit < 0) firstHit = i;
+        if (lastHit === i - 1) {
+          consecutive += 1;
+          if (consecutive > maxConsecutive) maxConsecutive = consecutive;
+        } else {
+          consecutive = 1;
+        }
+        lastHit = i;
+        ti += 1;
+      }
+    }
+    if (ti < token.length) return -1;
+    const spanPenalty = Math.min(24, (lastHit - firstHit - token.length + 1) * 0.6);
+    return Math.max(8, bonus + maxConsecutive * 5 - spanPenalty);
+  };
+
+  const titleSub = subseq(titleLower, 40);
+  if (titleSub >= 0) return titleSub;
+  return subseq(haystack, 22);
 }
 
 export class CommandPalette {
   readonly el: HTMLElement;
   private input!: HTMLInputElement;
   private resultsEl!: HTMLElement;
+  private metaEl!: HTMLElement;
   private items: PaletteItem[] = [];
   private filtered: PaletteItem[] = [];
+  private totalMatches = 0;
   private selectedIndex = 0;
 
   constructor(private onCastRay: () => void) {
@@ -51,26 +115,36 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2" aria-hidden="true">
             <circle cx="11" cy="11" r="7"/>
             <path d="M20 20l-3.5-3.5" stroke-linecap="round"/>
           </svg>
           <input
             type="text"
             class="palette-input"
-            placeholder="Search ISM / CGM / ICM / IGM, 901 objects, TEMET fields, HDF5…"
+            placeholder="Fuzzy search 901 objects, ISM/CGM/ICM/IGM, TEMET fields, CLOUDY lines…"
+            autocomplete="off"
+            spellcheck="false"
           />
           <span class="kbd">ESC</span>
         </div>
         <div class="palette-results" data-slot="results"></div>
+        <div class="palette-footer">
+          <span class="palette-footer-hint">↑↓ Navigate · ↵ Select · Esc Close</span>
+          <span class="mono palette-footer-meta" data-slot="meta"></span>
+        </div>
       </div>
     `;
 
     this.input = this.el.querySelector('.palette-input')!;
     this.resultsEl = this.el.querySelector('[data-slot="results"]')!;
+    this.metaEl = this.el.querySelector('[data-slot="meta"]')!;
 
     this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) store.patch({ paletteOpen: false });
+      if (e.target === this.el) {
+        uisfx.play('popover-close');
+        store.patch({ paletteOpen: false });
+      }
     });
 
     this.input.addEventListener('input', () => {
@@ -81,113 +155,195 @@ export class CommandPalette {
     this.input.addEventListener('keydown', (e) => {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        this.selectedIndex = Math.min(this.filtered.length - 1, this.selectedIndex + 1);
-        this.renderRows();
+        if (this.filtered.length === 0) return;
+        this.selectedIndex = (this.selectedIndex + 1) % this.filtered.length;
+        this.syncSelectedRow();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        this.selectedIndex = Math.max(0, this.selectedIndex - 1);
-        this.renderRows();
+        if (this.filtered.length === 0) return;
+        this.selectedIndex = (this.selectedIndex - 1 + this.filtered.length) % this.filtered.length;
+        this.syncSelectedRow();
       } else if (e.key === 'Enter') {
         e.preventDefault();
         const item = this.filtered[this.selectedIndex];
         if (item) {
+          uisfx.play('select');
           store.patch({ paletteOpen: false });
           item.run();
         }
       } else if (e.key === 'Escape') {
+        uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
       }
     });
   }
 
+  private pushItem(
+    items: PaletteItem[],
+    group: string,
+    title: string,
+    subtitle: string,
+    keywords: string,
+    priority: number,
+    run: () => void,
+  ): void {
+    const titleLower = title.toLowerCase();
+    const subtitleLower = subtitle.toLowerCase();
+    const haystack = `${title} ${subtitle} ${keywords}`.toLowerCase();
+    items.push({ group, title, subtitle, titleLower, subtitleLower, haystack, priority, run });
+  }
+
   private rebuildCatalogItems(): void {
-    const items: PaletteItem[] = [
-      {
-        group: 'Actions',
-        title: '+ Open Local HDF5 Simulation…',
-        subtitle: 'POST /api/snapshot/open · Rust KD-Tree',
-        keywords: 'hdf5 open local native snapshot file load',
-        run: () => store.patch({ hdf5ModalOpen: true }),
+    const items: PaletteItem[] = [];
+
+    this.pushItem(
+      items,
+      'Actions',
+      '+ Open Local HDF5 Simulation…',
+      'POST /api/snapshot/open · Rust KD-Tree',
+      'hdf5 open local native snapshot file load',
+      30,
+      () => store.patch({ hdf5ModalOpen: true }),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Load Native Benchmark Galaxy (TNG50-1 #472)',
+      'CGM · 4.8M cells · < 30 ms L3/L4',
+      'benchmark galaxy tng50 native rust',
+      28,
+      () => {
+        store.patch({ engineMode: 'rust-local' });
+        store.selectObject(NATIVE_BENCHMARK_GALAXY);
       },
-      {
-        group: 'Actions',
-        title: 'Load Native Benchmark Galaxy (TNG50-1 #472)',
-        subtitle: 'CGM · 4.8M cells · < 30 ms L3/L4',
-        keywords: 'benchmark galaxy tng50 native rust',
-        run: () => {
-          store.patch({ engineMode: 'rust-local' });
-          store.selectObject(NATIVE_BENCHMARK_GALAXY);
-        },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Load Native Benchmark Cluster (TNG-Cluster #001)',
+      'ICM · 14.2M cells · Cool-Core',
+      'benchmark cluster icm tng-cluster native rust',
+      28,
+      () => {
+        store.patch({ engineMode: 'rust-local' });
+        store.selectObject(NATIVE_BENCHMARK_CLUSTER);
       },
-      {
-        group: 'Actions',
-        title: 'Load Native Benchmark Cluster (TNG-Cluster #001)',
-        subtitle: 'ICM · 14.2M cells · Cool-Core',
-        keywords: 'benchmark cluster icm tng-cluster native rust',
-        run: () => {
-          store.patch({ engineMode: 'rust-local' });
-          store.selectObject(NATIVE_BENCHMARK_CLUSTER);
-        },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cast Sightline Ray (16-Ion Voigt Spectra)',
+      'Space · Rust /api/ray/cast',
+      'ray cast spectra voigt absorption',
+      26,
+      () => {
+        uisfx.play('ray');
+        this.onCastRay();
       },
-      {
-        group: 'Actions',
-        title: 'Cast Sightline Ray (16-Ion Voigt Spectra)',
-        subtitle: 'Space · Rust /api/ray/cast',
-        keywords: 'ray cast spectra voigt',
-        run: () => this.onCastRay(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Dark Obsidian / Light Alabaster Theme',
+      'T · Instant Liquid-Glass Theme Switch',
+      'theme dark light alabaster obsidian mode appearance',
+      25,
+      () => store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' }),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle UI Sound Effects (uisfx)',
+      'Web Audio tactile clicks · persisted in localStorage',
+      'sound audio sfx mute unmute uisfx',
+      22,
+      () => uisfx.toggle(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus',
+      '1 / 2 / 3 · Workspace Layout',
+      'layout split 3d spectra focus pane',
+      20,
+      () => {
+        const cur = store.get().layoutMode;
+        const next = cur === 'split' ? '3d' : cur === '3d' ? 'spectra' : 'split';
+        store.patch({ layoutMode: next });
       },
-      {
-        group: 'Actions',
-        title: 'Toggle Dark / Light Theme',
-        subtitle: 'Obsidian Dark ↔ Daylight Light',
-        keywords: 'theme dark light mode',
-        run: () => store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' }),
-      },
-    ];
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Documentation, Shortcuts & Data Credits (BibTeX)',
+      'Help · 9 Guide Tabs & Citations',
+      'help docs documentation shortcuts credits bibtex citations',
+      20,
+      () => store.openHelp('credits'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Check for Software Updates…',
+      'GitHub Releases · GET /api/check-update',
+      'update version release upgrade check',
+      18,
+      () => store.openUpdateModal(),
+    );
 
     for (const scaleId of SCALE_ORDER) {
       const s = SCALES[scaleId];
-      items.push({
-        group: 'Cosmic Scales',
-        title: `${s.id} — ${s.name}`,
-        subtitle: `${s.rangeLabel} · ${s.statsLabel}`,
-        keywords: `${s.id} ${s.name} ${s.rangeLabel} scale`,
-        run: () => {
+      this.pushItem(
+        items,
+        'Cosmic Scales',
+        `${s.id} — ${s.name}`,
+        `${s.rangeLabel} · ${s.statsLabel}`,
+        `${s.id} ${s.name} ${s.rangeLabel} scale jump`,
+        24,
+        () => {
+          uisfx.play('scale');
           const first = CATALOG_OBJECTS.find((o) => o.scale === scaleId);
           if (first) store.selectObject(first);
         },
-      });
+      );
     }
 
     for (const field of FIELDS) {
-      items.push({
-        group: `Fields · ${field.group}`,
-        title: field.label,
-        subtitle: `${field.shortLabel} (${field.unit})`,
-        keywords: `${field.id} ${field.label} ${field.group} temet ion`,
-        run: () => store.patch({ activeField: field.id }),
-      });
+      this.pushItem(
+        items,
+        `Fields · ${field.group}`,
+        field.label,
+        `${field.shortLabel} (${field.unit})`,
+        `${field.id} ${field.label} ${field.group} temet ion gas`,
+        16,
+        () => store.patch({ activeField: field.id }),
+      );
     }
 
     for (const line of EMISSION_LINES_12) {
-      items.push({
-        group: `CLOUDY c17.03 Emission · ${line.band}`,
-        title: `${line.label} Surface Brightness`,
-        subtitle: `SB_${line.id} · [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
-        keywords: `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
-        run: () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
-      });
+      this.pushItem(
+        items,
+        `CLOUDY c17.03 Emission · ${line.band}`,
+        `${line.label} Surface Brightness`,
+        `SB_${line.id} · [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
+        `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
+        14,
+        () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
+      );
     }
 
     const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
     for (const obj of allObjs) {
-      items.push({
-        group: `Objects · ${obj.scale}`,
-        title: obj.name,
-        subtitle: `${obj.suite} · ${obj.massLabel} · z=${obj.redshift}`,
-        keywords: `${obj.name} ${obj.suite} ${obj.scale} ${obj.massLabel}`,
-        run: () => store.selectObject(obj),
-      });
+      const objPrio = obj.isNativeBenchmark ? 16 : obj.suite === 'TNG50-1' ? 12 : 10;
+      this.pushItem(
+        items,
+        `Objects · ${obj.scale}`,
+        obj.name,
+        `${obj.suite} · ${obj.massLabel} · z=${obj.redshift.toFixed(1)}`,
+        `${obj.id} ${obj.rawId ?? ''} ${obj.name} ${obj.suite} ${obj.scale} ${obj.massLabel}`,
+        objPrio,
+        () => store.selectObject(obj),
+      );
     }
 
     this.items = items;
@@ -195,35 +351,71 @@ export class CommandPalette {
 
   private filterAndRender(query: string): void {
     const q = query.trim().toLowerCase();
+    const totalCatalog = CATALOG_OBJECTS.length + store.get().nativeSnapshots.length;
+
     if (!q) {
-      this.filtered = this.items.slice(0, 18);
+      this.filtered = this.items.slice(0, 20);
+      this.totalMatches = this.items.length;
+      this.metaEl.textContent = `${totalCatalog} objects · ${FIELDS.length} fields · ${EMISSION_LINES_12.length} lines`;
     } else {
-      const tokens = q.split(/\s+/);
-      this.filtered = this.items
-        .filter((it) => {
-          const hay = `${it.title} ${it.subtitle} ${it.keywords}`.toLowerCase();
-          return tokens.every((t) => hay.includes(t));
-        })
-        .slice(0, 28);
+      const tokens = q.split(/\s+/).filter(Boolean);
+      const scored: Array<{ item: PaletteItem; score: number }> = [];
+
+      for (const it of this.items) {
+        let totalScore = it.priority * 0.25;
+        let matchedAll = true;
+        for (const tok of tokens) {
+          const s = fuzzyTokenScore(tok, it.titleLower, it.subtitleLower, it.haystack);
+          if (s < 0) {
+            matchedAll = false;
+            break;
+          }
+          totalScore += s;
+        }
+        if (matchedAll) {
+          scored.push({ item: it, score: totalScore });
+        }
+      }
+
+      scored.sort((a, b) => b.score - a.score);
+      this.totalMatches = scored.length;
+      this.filtered = scored.slice(0, 32).map((s) => s.item);
+      this.metaEl.textContent =
+        this.totalMatches === 0
+          ? `0 of ${totalCatalog} objects`
+          : `${this.totalMatches} match${this.totalMatches === 1 ? '' : 'es'} across ${totalCatalog} objects`;
     }
+
     this.renderRows();
+  }
+
+  private syncSelectedRow(): void {
+    const rows = this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row');
+    rows.forEach((r, i) => {
+      const isSelected = i === this.selectedIndex;
+      r.classList.toggle('selected', isSelected);
+      if (isSelected) {
+        r.scrollIntoView({ block: 'nearest' });
+      }
+    });
   }
 
   private renderRows(): void {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
-      this.resultsEl.innerHTML = `<div style="padding:18px;text-align:center;color:var(--text-muted);">No matching scales, objects, or TEMET fields.</div>`;
+      this.resultsEl.innerHTML = `<div class="palette-empty">No matching objects, scales, TEMET fields, or emission lines.</div>`;
       return;
     }
 
     let lastGroup = '';
+    const frag = document.createDocumentFragment();
     this.filtered.forEach((item, idx) => {
       if (item.group !== lastGroup) {
         lastGroup = item.group;
         const header = document.createElement('div');
         header.className = 'palette-group-title';
         header.textContent = item.group;
-        this.resultsEl.appendChild(header);
+        frag.appendChild(header);
       }
 
       const row = document.createElement('button');
@@ -239,10 +431,12 @@ export class CommandPalette {
         });
       });
       row.addEventListener('click', () => {
+        uisfx.play('select');
         store.patch({ paletteOpen: false });
         item.run();
       });
-      this.resultsEl.appendChild(row);
+      frag.appendChild(row);
     });
+    this.resultsEl.appendChild(frag);
   }
 }

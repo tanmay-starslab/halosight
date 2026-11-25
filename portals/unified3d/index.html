@@ -1,0 +1,1306 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unified 3D Stage — Cosmic Gas Studio</title>
+<link rel="stylesheet" href="/portals/cgm/css/tokens.css">
+<link rel="stylesheet" href="/portals/cgm/css/page.css">
+<script src="/portals/cgm/js/cgs-hf-cache.js"></script>
+<style>
+  :root {
+    --uiz: 1 !important;
+    --vh: 1vh !important;
+    --vw: 1vw !important;
+    color-scheme: dark;
+    --cgs-glass-bg: rgba(14, 14, 17, 0.78);
+    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.88);
+    --cgs-glass-border: rgba(255, 255, 255, 0.12);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    --cgs-glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.54);
+    --cgs-ink: #f2f2f3;
+    --cgs-muted: #a1a1aa;
+    --cgs-faint: #71717a;
+    --cgs-gold: #d9a441;
+    --cgs-gold-ink: #e8c373;
+    --cgs-gold-bg: rgba(217, 164, 65, 0.16);
+    --cgs-gold-border: rgba(217, 164, 65, 0.42);
+    --cgs-gold-glow: rgba(217, 164, 65, 0.24);
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --cgs-glass-bg: rgba(250, 250, 248, 0.86);
+    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.94);
+    --cgs-glass-border: rgba(24, 24, 27, 0.13);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --cgs-glass-shadow: 0 14px 36px rgba(24, 24, 27, 0.16);
+    --cgs-ink: #18181b;
+    --cgs-muted: #52525b;
+    --cgs-faint: #71717a;
+    --cgs-gold: #b88420;
+    --cgs-gold-ink: #8c6212;
+    --cgs-gold-bg: rgba(184, 132, 32, 0.14);
+    --cgs-gold-border: rgba(184, 132, 32, 0.42);
+    --cgs-gold-glow: rgba(184, 132, 32, 0.18);
+  }
+  html.theme-switching *,
+  html.theme-switching *::before,
+  html.theme-switching *::after {
+    transition: none !important;
+  }
+  html {
+    zoom: 1 !important;
+  }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden !important;
+    background: #05070b;
+    background-image: none !important;
+    color: var(--cgs-ink);
+    font-family: var(--sans, system-ui, -apple-system, sans-serif);
+  }
+  [data-theme="light"] body {
+    background: #ecece8;
+  }
+  #unified3d-shell {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: #05070b;
+  }
+  [data-theme="light"] #unified3d-shell,
+  [data-theme="light"] #v3d-stage {
+    background: #ecece8;
+  }
+  #v3d-stage {
+    position: relative;
+    width: 100% !important;
+    height: 100% !important;
+    aspect-ratio: auto !important;
+    border-radius: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    background: #05070b;
+  }
+  #v3d-stage .v3d:not(.v3d-fs):not(:fullscreen) .v3d-stage canvas {
+    border-radius: 0 !important;
+  }
+  #v3d-root {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  /* ===== Unified Stage Overlay Positioning & Theme Sync (Zero Overlap) ===== */
+  #v3d-stage .v3d {
+    --s-panel: #101014;
+    --s-ink: var(--cgs-ink);
+    --s-ink2: var(--cgs-muted);
+    --s-rule: var(--cgs-glass-border);
+    --s-accent: var(--cgs-gold);
+    --s-mat: var(--cgs-glass-bg);
+    --s-blur: blur(20px) saturate(165%);
+    --s-edge: var(--cgs-glass-border);
+    --s-hi: var(--cgs-glass-hi);
+  }
+  [data-theme="light"] #v3d-stage .v3d {
+    --s-panel: #fafaf8;
+    --lib-line: #52525b;
+  }
+  /* Always keep scale bar at top-left so it never collides with bottom centered pill */
+  #v3d-stage .v3d-scale {
+    left: 12px !important;
+    top: 12px !important;
+    bottom: auto !important;
+    right: auto !important;
+    transform: none !important;
+    z-index: 8;
+  }
+  /* Status / LOD progress pill sits cleanly below top-left scale bar, clearing top-right buttons */
+  #v3d-stage .v3d-msg {
+    left: 12px !important;
+    top: 50px !important;
+    right: auto !important;
+    max-width: min(440px, calc(100% - 196px)) !important;
+    z-index: 8;
+  }
+  /* Colorbar legend: sits cleanly above bottom floating pill with room for single-line star note */
+  #v3d-stage .v3d-leg {
+    bottom: 60px !important;
+    left: 12px !important;
+    width: min(312px, calc(100% - 24px)) !important;
+    max-width: calc(100% - 24px) !important;
+    z-index: 10;
+    transition: opacity 180ms ease;
+  }
+  #v3d-stage .v3d-leg .st {
+    font-size: 10.5px;
+    line-height: 1.35;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #v3d-stage .v3d-leg .v3d-tag {
+    background: var(--cgs-gold-bg);
+    color: var(--cgs-gold-ink);
+    border-color: var(--cgs-gold-border);
+  }
+  /* Sightline legend: lifted cleanly above bottom pill plane; fades when right drawer is open */
+  #v3d-stage .v3d-lines {
+    right: 12px !important;
+    bottom: 60px !important;
+    top: auto !important;
+    z-index: 9;
+    gap: 3px;
+    padding: 6px 10px;
+    font-size: 11px;
+    transition: opacity 180ms ease;
+  }
+  #v3d-stage .v3d-lines > span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  #v3d-stage .v3d-lines i {
+    margin-right: 0;
+    border-radius: 1px;
+  }
+  #v3d-stage .v3d-lines i.sel {
+    border-top-width: 3px !important;
+    outline: none !important;
+    box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
+  }
+  #unified3d-shell.drawer-open #v3d-stage .v3d-lines {
+    opacity: 0;
+    pointer-events: none;
+  }
+  /* Keep colorbar visible alongside the 316px right drawer in default Split panes (>= 540px); hide only below 540px */
+  @media (min-width: 540px) and (max-width: 680px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      width: min(272px, calc(100% - 344px)) !important;
+    }
+  }
+  @media (max-width: 539px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+  /* Top-right stage controls (orbit, save, fullscreen) styled consistently in Dark & Light themes */
+  #v3d-stage .v3d-orb,
+  #v3d-stage .v3d-fsb,
+  #v3d-stage .v3d-pv {
+    z-index: 12;
+    color: var(--cgs-ink);
+    border-color: var(--cgs-glass-border);
+    background: var(--cgs-glass-bg);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.28);
+  }
+  #v3d-stage .v3d-orb[aria-pressed="true"],
+  #v3d-stage .v3d-fsb[aria-pressed="true"] {
+    border-color: var(--cgs-gold-border);
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cgs-glass-bg);
+    color: var(--cgs-gold-ink);
+  }
+  #v3d-stage .v3d-orb[aria-pressed="true"] svg {
+    color: var(--cgs-gold);
+  }
+  /* Save view popover clears top-right buttons and sits above drawer */
+  #v3d-stage .v3d-save-pop {
+    z-index: 55;
+    top: 48px !important;
+    right: 10px !important;
+    background: var(--cgs-glass-bg-strong);
+    border-color: var(--cgs-glass-border);
+    color: var(--cgs-ink);
+    color-scheme: inherit;
+    box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
+  }
+  [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
+    color: #18181b;
+    border-color: rgba(24, 24, 27, 0.14);
+    background: rgba(24, 24, 27, 0.04);
+  }
+  [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn.pri {
+    background: var(--cgs-gold);
+    border-color: var(--cgs-gold);
+    color: #fff;
+  }
+
+  /* Hands-Free native stage pill & guide/options overlays: zero collision & Light/Dark frosted glass */
+  #v3d-stage .v3d-hc,
+  #v3d-stage .v3d-hp {
+    z-index: 44 !important;
+    background: var(--cgs-glass-bg-strong) !important;
+    color: var(--cgs-ink) !important;
+    box-shadow: inset 0 0 0 1px var(--cgs-glass-border), var(--cgs-glass-hi), var(--cgs-glass-shadow) !important;
+    backdrop-filter: blur(22px) saturate(165%) !important;
+    -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
+  }
+  #v3d-stage .v3d-hc {
+    top: 10px !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+  }
+  #v3d-stage .v3d-hp {
+    top: 66px !important;
+    left: 50% !important;
+    transform: translateX(-50%) !important;
+  }
+  @media (max-width: 640px) {
+    #v3d-stage .v3d-hc {
+      top: 50px !important;
+      left: 12px !important;
+      transform: none !important;
+    }
+    #v3d-stage .v3d-hp {
+      top: 106px !important;
+      left: 12px !important;
+      transform: none !important;
+    }
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc button {
+    background: rgba(24, 24, 27, 0.08);
+    color: #18181b;
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc .hc-st {
+    color: #52525b;
+  }
+  [data-theme="light"] #v3d-stage .v3d-hc .hc-st.bad {
+    color: #b91c1c;
+  }
+
+  /* ===== Liquid-Glass Floating Slide-Over Controls Drawer ===== */
+  #v3d-controls-drawer {
+    position: absolute;
+    top: 48px;
+    right: 10px;
+    bottom: 60px;
+    width: min(316px, calc(100% - 20px));
+    z-index: 45;
+    display: flex;
+    flex-direction: column;
+    border-radius: 14px;
+    background: var(--cgs-glass-bg);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow:
+      0 20px 52px rgba(0, 0, 0, 0.56),
+      var(--cgs-glass-hi);
+    transform: translateX(calc(100% + 18px));
+    opacity: 0;
+    pointer-events: none;
+    transition:
+      transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    overflow: clip;
+
+    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards (zero AI blue/purple) */
+    --ink: #f2f2f3;
+    --muted: #a1a1aa;
+    --faint: #71717a;
+    --accent: #d9a441;
+    --accent-ink: #111114;
+    --accent-ring: rgba(217, 164, 65, 0.55);
+    --accent-glow: rgba(217, 164, 65, 0.28);
+    --hl: rgba(217, 164, 65, 0.16);
+    --bline: rgba(255, 255, 255, 0.13);
+    --gline: rgba(255, 255, 255, 0.11);
+    --mat-regular: rgba(24, 24, 28, 0.52);
+    --mat-thin: rgba(255, 255, 255, 0.055);
+    --mat-edge-c: rgba(255, 255, 255, 0.10);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --mat-shadow-s: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02));
+    --mat-fill-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
+    --mat-press: linear-gradient(180deg, rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.14));
+    --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0));
+    --mat-well: rgba(9, 9, 11, 0.60);
+    --mat-raised: rgba(34, 34, 39, 0.94);
+    --mat-tint: rgba(255, 255, 255, 0.045);
+    --cg-well: rgba(9, 9, 11, 0.60);
+    --cg-raised: rgba(34, 34, 39, 0.94);
+    --cg-tint: rgba(255, 255, 255, 0.045);
+    --cg-edge: rgba(255, 255, 255, 0.10);
+    --cg-thin: rgba(255, 255, 255, 0.055);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --cg-sheen: var(--mat-fill);
+    --cg-sheen-h: var(--mat-fill-hover);
+    --cg-press: var(--mat-press);
+    --cg-gloss: var(--mat-gloss);
+  }
+  [data-theme="light"] #v3d-controls-drawer {
+    background: var(--cgs-glass-bg);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow:
+      0 18px 46px rgba(24, 24, 27, 0.18),
+      var(--cgs-glass-hi);
+    --ink: #18181b;
+    --muted: #52525b;
+    --faint: #71717a;
+    --accent: #b88420;
+    --accent-ink: #ffffff;
+    --accent-ring: rgba(184, 132, 32, 0.48);
+    --accent-glow: rgba(184, 132, 32, 0.22);
+    --hl: rgba(184, 132, 32, 0.14);
+    --bline: rgba(24, 24, 27, 0.15);
+    --gline: rgba(24, 24, 27, 0.12);
+    --mat-regular: rgba(255, 255, 255, 0.66);
+    --mat-thin: rgba(24, 24, 27, 0.04);
+    --mat-edge-c: rgba(24, 24, 27, 0.11);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --mat-shadow-s: 0 1px 2px rgba(24, 24, 27, 0.08);
+    --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.64));
+    --mat-fill-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
+    --mat-press: linear-gradient(180deg, rgba(24, 24, 27, 0.09), rgba(24, 24, 27, 0.04));
+    --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 55%, rgba(255, 255, 255, 0));
+    --mat-well: rgba(24, 24, 27, 0.06);
+    --mat-raised: rgba(255, 255, 255, 0.98);
+    --mat-tint: rgba(24, 24, 27, 0.035);
+    --cg-well: rgba(24, 24, 27, 0.06);
+    --cg-raised: rgba(255, 255, 255, 0.98);
+    --cg-tint: rgba(24, 24, 27, 0.035);
+    --cg-edge: rgba(24, 24, 27, 0.11);
+    --cg-thin: rgba(24, 24, 27, 0.04);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+    --cg-sheen: var(--mat-fill);
+    --cg-sheen-h: var(--mat-fill-hover);
+    --cg-press: var(--mat-press);
+    --cg-gloss: var(--mat-gloss);
+  }
+  #v3d-controls-drawer.open {
+    transform: translateX(0);
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .drawer-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--cg-edge);
+    flex-shrink: 0;
+  }
+  .drawer-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font: 600 11px/1 var(--sans, system-ui, -apple-system, sans-serif);
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink);
+  }
+  .drawer-title-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent, #d9a441);
+  }
+  .drawer-close-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  }
+  .drawer-close-btn:hover {
+    background: var(--cg-tint);
+    border-color: var(--cg-edge);
+    color: var(--ink);
+  }
+  #v3d-controls {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior: contain;
+    padding: 10px 10px 14px;
+    box-sizing: border-box;
+    background: transparent;
+    border: 0;
+    display: block !important;
+    scrollbar-width: thin;
+  }
+  #v3d-controls > .v3c {
+    position: static !important;
+    inset: auto !important;
+    width: auto !important;
+    height: auto !important;
+    max-height: none !important;
+    padding: 0 !important;
+    background: transparent !important;
+    border: 0 !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    transform: none !important;
+    visibility: visible !important;
+    display: flex !important;
+    flex-direction: column !important;
+  }
+  #v3d-controls::-webkit-scrollbar { width: 5px; }
+  #v3d-controls::-webkit-scrollbar-thumb { background: rgba(161, 161, 170, 0.30); border-radius: 999px; }
+  #v3d-controls .v3c-body,
+  #v3d-controls .v3c-col {
+    display: flex !important;
+    flex-direction: column;
+    gap: 9px;
+    overflow: visible !important;
+  }
+  #v3d-controls .v3c-tabbar,
+  #v3d-controls .v3c-head {
+    display: none !important;
+  }
+  #v3d-controls .v3c-card {
+    display: block !important;
+    border-radius: 11px !important;
+    padding: 9px 10px 10px !important;
+    background: var(--mat-regular) !important;
+    border: 1px solid var(--cg-edge) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  #v3d-controls .v3c-btns.presets {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  #v3d-controls .ldrop {
+    background:
+      radial-gradient(120% 70% at 50% 0%, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 62%),
+      radial-gradient(90% 60% at 50% 115%, var(--cgs-gold-glow), transparent 70%),
+      var(--mat-raised) !important;
+  }
+  #v3d-controls .v3c-seg.liquid.ready > .ldrop,
+  #v3d-controls .v3c-seg.liquid.ready[data-dir="l"] > .ldrop {
+    transition:
+      left 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      right 180ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 150ms ease !important;
+  }
+  #v3d-controls .v3c-seg .ldrop.moving {
+    animation: none !important;
+  }
+  [data-theme="light"] #v3d-controls .ldrop {
+    background:
+      radial-gradient(120% 70% at 50% 0%, #ffffff, rgba(255, 255, 255, 0) 62%),
+      radial-gradient(90% 60% at 50% 115%, var(--cgs-gold-glow), transparent 70%),
+      var(--mat-raised) !important;
+  }
+  #v3d-controls input[type="range"]::-webkit-slider-thumb {
+    box-shadow: 0 0 0 2px var(--cgs-gold-glow), 0 1px 3px rgba(0, 0, 0, 0.34);
+  }
+  #v3d-controls select option,
+  #v3d-controls select optgroup {
+    background: #141418;
+    color: #f2f2f3;
+  }
+  [data-theme="light"] #v3d-controls select option,
+  [data-theme="light"] #v3d-controls select optgroup {
+    background: #fafaf8;
+    color: #18181b;
+  }
+  #v3d-controls input[type="checkbox"] {
+    accent-color: var(--accent);
+  }
+  /* In fullscreen mode inside iframe, keep controls readable with obsidian tokens */
+  .v3d:fullscreen .v3c,
+  .v3d.v3d-fs .v3c {
+    --accent: #d9a441;
+    --hl: rgba(217, 164, 65, 0.16);
+  }
+
+  /* ===== Liquid-Glass Floating Bottom Control Pill ===== */
+  .v3d-float-pill {
+    position: absolute;
+    left: 50%;
+    bottom: 14px;
+    transform: translateX(-50%);
+    z-index: 50;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow:
+      0 12px 32px rgba(0, 0, 0, 0.52),
+      var(--cgs-glass-hi);
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease;
+  }
+  [data-theme="light"] .v3d-float-pill {
+    box-shadow:
+      0 10px 28px rgba(24, 24, 27, 0.15),
+      var(--cgs-glass-hi);
+  }
+  .v3d-pill-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #d4d4d8;
+    font: 500 11.5px/1 var(--sans, system-ui, -apple-system, sans-serif);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease,
+      border-color 160ms ease,
+      transform 120ms ease;
+  }
+  [data-theme="light"] .v3d-pill-btn {
+    color: #3f3f46;
+  }
+  .v3d-pill-btn svg {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+  .v3d-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f4f4f5;
+  }
+  [data-theme="light"] .v3d-pill-btn:hover {
+    background: rgba(24, 24, 27, 0.06);
+    color: #18181b;
+  }
+  .v3d-pill-btn:active {
+    transform: scale(0.97);
+  }
+  .v3d-pill-btn.active {
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  }
+  .v3d-pill-sep {
+    width: 1px;
+    height: 14px;
+    background: var(--cgs-glass-border);
+    margin: 0 2px;
+  }
+
+  /* ===== Polite Frosted-Glass Status Toast (Hands-Free / Actions) ===== */
+  #v3d-toast {
+    position: absolute;
+    left: 50%;
+    top: 12px;
+    transform: translate(-50%, -6px);
+    z-index: 52;
+    max-width: min(340px, calc(100% - 210px));
+    padding: 7px 13px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
+    color: var(--cgs-ink);
+    font: 500 11.5px/1.3 var(--sans, system-ui, -apple-system, sans-serif);
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 180ms ease, transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  #v3d-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  #v3d-toast.warn {
+    border-color: var(--cgs-gold-border);
+  }
+
+  .local-picker {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 11.5px;
+  }
+  .local-picker-row {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr) 40px;
+    align-items: center;
+    gap: 6px;
+  }
+  .local-picker-row label {
+    font: 500 10.5px var(--mono, ui-monospace, monospace);
+    color: var(--muted, #a1a1aa);
+  }
+  .local-picker-row output {
+    font: 500 10.5px var(--mono, ui-monospace, monospace);
+    text-align: right;
+    color: var(--ink, #f2f2f3);
+  }
+  .local-picker-note {
+    font: 500 10px var(--mono, ui-monospace, monospace);
+    color: var(--faint, #71717a);
+    margin-top: 2px;
+  }
+  @media (max-width: 520px) {
+    .v3d-pill-btn span { font-size: 11px; }
+    .v3d-pill-btn { padding: 0 9px; gap: 4px; }
+  }
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
+</head>
+<body data-tab="3d">
+<div id="unified3d-shell">
+  <div id="v3d-stage"><div id="v3d-root"></div></div>
+
+  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
+  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
+    <div class="drawer-header">
+      <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
+      <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
+    </div>
+    <div id="v3d-controls"></div>
+  </aside>
+
+  <!-- Polite Frosted-Glass Toast -->
+  <div id="v3d-toast" role="status" aria-live="polite"></div>
+
+  <!-- Minimal Liquid-Glass Floating Control Pill -->
+  <div class="v3d-float-pill" role="toolbar" aria-label="3D viewport quick controls">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+      </svg>
+      <span>Controls</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" title="Head &amp; Hand Tracking (H)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" title="Re-center 3D Camera (R)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.5"/>
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
+      </svg>
+      <span>Re-center</span>
+    </button>
+  </div>
+</div>
+
+<script type="module">
+import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
+import { sfx } from "/portals/cgm/js/uisound.js";
+
+const qs = new URLSearchParams(location.search);
+const loadId = Number(qs.get("load_id") || 0) || 0;
+const themeParam = qs.get("theme");
+if (themeParam === "light" || themeParam === "dark") {
+  document.documentElement.dataset.theme = themeParam;
+}
+
+const mode = qs.get("mode") === "local" ? "local" : "hosted";
+const scale = (qs.get("scale") || "CGM").toUpperCase();
+const viewerModulePath =
+  scale === "ICM" ? "/portals/icm/js/viewer3d.js"
+  : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
+  : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
+  : "/portals/cgm/js/viewer3d.js";
+
+let cancelled = false;
+const catalogAbort = new AbortController();
+
+function postToParent(payload) {
+  if (cancelled) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ ...payload, loadId }, "*");
+  }
+}
+
+const { mount } = await import(viewerModulePath);
+const vizBaseParam = qs.get("viz_base") || "";
+const manifestUrlParam = qs.get("manifest_url") || "";
+const catalogUrlParam = qs.get("catalog_url") || "";
+
+function buildLocalManifestUrl() {
+  const mp = new URLSearchParams();
+  for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
+    const v = qs.get(k);
+    if (v) mp.set(k, v);
+  }
+  return "/api/local-viz/manifest_v2.json" + (mp.toString() ? `?${mp.toString()}` : "");
+}
+
+const vizCfg =
+  mode === "hosted" && vizBaseParam && manifestUrlParam
+    ? {
+        base: vizBaseParam.endsWith("/") ? vizBaseParam : `${vizBaseParam}/`,
+        manifest_url: manifestUrlParam,
+        fallback_base: null,
+        cache: true,
+      }
+    : {
+        base: "/api/local-viz/",
+        manifest_url: buildLocalManifestUrl(),
+        fallback_base: null,
+        cache: false,
+      };
+
+// Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
+function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
+  const phi = (azimuthDeg * Math.PI) / 180;
+  const theta = (inclinationDeg * Math.PI) / 180;
+  const dx = Math.sin(theta) * Math.cos(phi);
+  const dy = Math.cos(theta);
+  const dz = Math.sin(theta) * Math.sin(phi);
+
+  const rx = Math.abs(dy) > 0.9 ? 1 : 0;
+  const ry = Math.abs(dy) > 0.9 ? 0 : 1;
+  const rz = 0;
+  let px = dy * rz - dz * ry;
+  let py = dz * rx - dx * rz;
+  let pz = dx * ry - dy * rx;
+  const plen = Math.hypot(px, py, pz) || 1;
+  px /= plen; py /= plen; pz /= plen;
+
+  const bKpc = Math.max(0, Math.min(1.5, impactB)) * halfKpc * 0.85;
+  const halfLen = halfKpc * 1.1;
+  return {
+    p0: [px * bKpc - dx * halfLen, py * bKpc - dy * halfLen, pz * bKpc - dz * halfLen],
+    p1: [px * bKpc + dx * halfLen, py * bKpc + dy * halfLen, pz * bKpc + dz * halfLen],
+    b_kpc: bKpc,
+  };
+}
+
+class UnifiedStudioApp extends EventTarget {
+  constructor() {
+    super();
+    this.halfKpc = Number(qs.get("r200c") ?? 246.4) || 246.4;
+    this.selectedId = "custom-ray";
+    this.hostedEntries = [];
+    this.customRay = {
+      impactB: Number(qs.get("impactB") ?? 0.28),
+      azimuthDeg: Number(qs.get("azimuthDeg") ?? 38),
+      inclinationDeg: Number(qs.get("inclinationDeg") ?? 64),
+    };
+    const rawObjId = (qs.get("object_id") || "").replace(/^(ism|cgm|icm|igm)-/i, "");
+    this.config = {
+      viz: vizCfg,
+      galaxy: {
+        sim: qs.get("suite") || (mode === "local" ? "Local HDF5 (Rust)" : "TNG50-1"),
+        redshift: Number(qs.get("redshift") ?? 0.0) || 0.0,
+        subhalo_id: rawObjId || qs.get("galaxy_name") || "488530",
+        R200c_kpc: this.halfKpc,
+        Lhat: [0, 0, 1],
+        xhat: [1, 0, 0],
+        yhat: [0, 1, 0],
+      },
+      frame: {
+        Lhat: [0, 0, 1],
+        xhat: [1, 0, 0],
+        yhat: [0, 1, 0],
+        R200c_kpc: this.halfKpc,
+      },
+      ions: ION_FALLBACK.map((x, idx) => ({ ...x, order: idx })),
+    };
+    this._fallbackRays = [
+      { id: "ray-inner-1", impactB: 0.10, azimuthDeg: 15, inclinationDeg: 52, source: "library" },
+      { id: "ray-inner-2", impactB: 0.18, azimuthDeg: 110, inclinationDeg: 70, source: "library" },
+      { id: "ray-mid-1",   impactB: 0.32, azimuthDeg: 215, inclinationDeg: 45, source: "library" },
+      { id: "ray-mid-2",   impactB: 0.45, azimuthDeg: 300, inclinationDeg: 78, source: "library" },
+      { id: "ray-outer-1", impactB: 0.62, azimuthDeg: 65, inclinationDeg: 35, source: "library" },
+      { id: "ray-outer-2", impactB: 0.78, azimuthDeg: 160, inclinationDeg: 82, source: "library" },
+    ];
+  }
+
+  galaxy() {
+    return this.config.galaxy.subhalo_id;
+  }
+
+  setHalfKpc(h) {
+    if (Number.isFinite(h) && h > 0) this.halfKpc = h;
+  }
+
+  async loadHostedCatalog() {
+    if (cancelled || mode !== "hosted" || !catalogUrlParam) return;
+    try {
+      const resp = await fetch(catalogUrlParam, { signal: catalogAbort.signal });
+      if (!resp.ok || cancelled) return;
+      const raw = await resp.json();
+      if (cancelled) return;
+      const rows = Array.isArray(raw) ? raw : Array.isArray(raw?.sightlines) ? raw.sightlines : [];
+      if (!rows.length) return;
+      const r200 = this.halfKpc || 246.4;
+      this.hostedEntries = rows.slice(0, 180).map((row, idx) => {
+        const id = String(row.id ?? row.sid ?? `s${idx}`);
+        const bKpc = Number(row.b_kpc ?? row.b ?? row.impact_kpc ?? 0);
+        const impactB = Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
+        const azimuthDeg = Number(row.phi_deg ?? row.azimuth_deg ?? ((idx * 47) % 360));
+        const inclinationDeg = Number(row.inc_deg ?? row.theta_deg ?? 64);
+        const geom = Array.isArray(row.p0) && Array.isArray(row.p1)
+          ? { p0: row.p0, p1: row.p1, b_kpc: bKpc }
+          : rayEndpoints(this.halfKpc, impactB, azimuthDeg, inclinationDeg);
+        return {
+          ...row,
+          id,
+          impactB,
+          azimuthDeg,
+          inclinationDeg,
+          source: "hosted",
+          ...geom,
+        };
+      });
+    } catch {
+      // keep fallback rays (or cancelled)
+    }
+  }
+
+  getState() {
+    return { id: this.selectedId };
+  }
+
+  entries() {
+    const out = this.hostedEntries.length
+      ? this.hostedEntries.map((r) => ({ ...r }))
+      : this._fallbackRays.map((r) => ({
+          ...r,
+          ...rayEndpoints(this.halfKpc, r.impactB, r.azimuthDeg, r.inclinationDeg),
+        }));
+    out.push({
+      id: "custom-ray",
+      impactB: this.customRay.impactB,
+      azimuthDeg: this.customRay.azimuthDeg,
+      inclinationDeg: this.customRay.inclinationDeg,
+      source: "custom",
+      ...rayEndpoints(this.halfKpc, this.customRay.impactB, this.customRay.azimuthDeg, this.customRay.inclinationDeg),
+    });
+    return out;
+  }
+
+  entry(id) {
+    return this.entries().find((e) => e.id === id) || null;
+  }
+
+  select(id, opts = {}) {
+    const e = this.entry(id);
+    if (!e) return;
+    this.selectedId = e.id;
+    this.customRay = {
+      impactB: e.impactB,
+      azimuthDeg: e.azimuthDeg,
+      inclinationDeg: e.inclinationDeg,
+    };
+    this.dispatchEvent(new CustomEvent("select", { detail: { id: e.id } }));
+    syncPickerInputs(this.customRay);
+    if (opts.source !== "parent") {
+      postToParent({
+        type: "cgs-ray-selected",
+        rayId: e.id,
+        impactB: e.impactB,
+        azimuthDeg: e.azimuthDeg,
+        inclinationDeg: e.inclinationDeg,
+      });
+    }
+  }
+}
+
+const app = new UnifiedStudioApp();
+let viewer = null;
+let lastNonNoneLines = "selected";
+
+const shell = document.getElementById("unified3d-shell");
+const root = document.getElementById("v3d-root");
+const controls = document.getElementById("v3d-controls");
+const drawer = document.getElementById("v3d-controls-drawer");
+const toastEl = document.getElementById("v3d-toast");
+const pillControlsBtn = document.getElementById("pill-controls");
+const pillHandsFreeBtn = document.getElementById("pill-handsfree");
+const pillRecenterBtn = document.getElementById("pill-recenter");
+const drawerCloseBtn = document.getElementById("pill-close-drawer");
+
+let toastTimer = 0;
+function showToast(text, { warn = false, durationMs = 3400 } = {}) {
+  if (!toastEl) return;
+  toastEl.textContent = text;
+  toastEl.classList.toggle("warn", warn);
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    toastEl.classList.remove("show");
+  }, durationMs);
+}
+
+function syncPickerInputs(r) {
+  const bEl = document.getElementById("lp-b");
+  const azEl = document.getElementById("lp-az");
+  const incEl = document.getElementById("lp-inc");
+  if (bEl) { bEl.value = String(r.impactB); document.getElementById("lp-b-o").textContent = r.impactB.toFixed(2); }
+  if (azEl) { azEl.value = String(r.azimuthDeg); document.getElementById("lp-az-o").textContent = `${Math.round(r.azimuthDeg)}°`; }
+  if (incEl) { incEl.value = String(r.inclinationDeg); document.getElementById("lp-inc-o").textContent = `${Math.round(r.inclinationDeg)}°`; }
+}
+
+function attachRayPicker() {
+  const host = document.getElementById("picker-root");
+  if (!host) return;
+  const note =
+    mode === "hosted"
+      ? `Click any 3D sightline or drag sliders · ${scale} 256³ HF SSD Proxy`
+      : "Click any 3D sightline or drag sliders · Live Rust SALSA + CLOUDY";
+  host.innerHTML = `
+    <div class="local-picker">
+      <div class="local-picker-row">
+        <label for="lp-b">impact b</label>
+        <input id="lp-b" type="range" min="0.02" max="0.95" step="0.01" value="${app.customRay.impactB}">
+        <output id="lp-b-o">${app.customRay.impactB.toFixed(2)}</output>
+      </div>
+      <div class="local-picker-row">
+        <label for="lp-az">azimuth</label>
+        <input id="lp-az" type="range" min="0" max="360" step="1" value="${app.customRay.azimuthDeg}">
+        <output id="lp-az-o">${Math.round(app.customRay.azimuthDeg)}°</output>
+      </div>
+      <div class="local-picker-row">
+        <label for="lp-inc">inclin.</label>
+        <input id="lp-inc" type="range" min="5" max="175" step="1" value="${app.customRay.inclinationDeg}">
+        <output id="lp-inc-o">${Math.round(app.customRay.inclinationDeg)}°</output>
+      </div>
+      <div class="local-picker-note">${note}</div>
+    </div>
+  `;
+  const onInput = () => {
+    app.customRay = {
+      impactB: Number(document.getElementById("lp-b").value),
+      azimuthDeg: Number(document.getElementById("lp-az").value),
+      inclinationDeg: Number(document.getElementById("lp-inc").value),
+    };
+    app.selectedId = "custom-ray";
+    syncPickerInputs(app.customRay);
+    viewer?.refreshLines?.();
+    viewer?.select?.("custom-ray");
+    postToParent({
+      type: "cgs-ray-selected",
+      rayId: "custom-ray",
+      ...app.customRay,
+    });
+  };
+  for (const id of ["lp-b", "lp-az", "lp-inc"]) {
+    document.getElementById(id)?.addEventListener("input", onInput);
+  }
+}
+
+let drawerOpen = false;
+function setDrawerOpen(open, { silent = false } = {}) {
+  drawerOpen = !!open;
+  drawer?.classList.toggle("open", drawerOpen);
+  drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  shell?.classList.toggle("drawer-open", drawerOpen);
+  pillControlsBtn?.classList.toggle("active", drawerOpen);
+  pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
+  if (drawerOpen) {
+    // Ensure TF editor canvas repaints cleanly once visible inside the slide-over drawer
+    requestAnimationFrame(() => viewer?.tfEditor?.redraw?.());
+  }
+  if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
+}
+
+async function triggerHandsFree() {
+  const headBtn = document.getElementById("v3-head");
+  if (!viewer || !headBtn) {
+    showToast("3D stage is still initializing — try Hands-Free in a moment.", { warn: true });
+    return;
+  }
+  const wasActive = headBtn.getAttribute("aria-pressed") === "true";
+  if (wasActive) {
+    headBtn.click();
+    showToast("Hands-Free tracking stopped.");
+    return;
+  }
+  // Check camera availability gracefully so headless / camera-less desktops get a polite toast
+  const isTouchOnly =
+    window.matchMedia("(pointer: coarse)").matches &&
+    !window.matchMedia("(any-pointer: fine)").matches;
+  if (!isTouchOnly) {
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
+      showToast("Hands-Free requires webcam access (unavailable in this browser context).", { warn: true });
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
+      if (!hasCam) {
+        showToast("No webcam detected — connect a camera to use Hands-Free head & hand tracking.", { warn: true });
+        return;
+      }
+    } catch {
+      showToast("Camera access unavailable — allow webcam permissions for Hands-Free tracking.", { warn: true });
+      return;
+    }
+  }
+  headBtn.click();
+  // Guard against silent module load failure in headctl.js
+  window.setTimeout(() => {
+    if (cancelled) return;
+    const nowActive = headBtn.getAttribute("aria-pressed") === "true";
+    const nativePill = document.querySelector(".v3d-hc");
+    if (!nowActive && !nativePill) {
+      showToast("Hands-Free could not start — verify camera availability and permissions.", { warn: true });
+    }
+  }, 600);
+}
+
+function triggerRecenter() {
+  sfx("snap");
+  if (viewer?.setPreset) {
+    viewer.setPreset("reset");
+  }
+}
+
+pillControlsBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setDrawerOpen(!drawerOpen);
+});
+drawerCloseBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setDrawerOpen(false);
+});
+pillRecenterBtn?.addEventListener("click", () => {
+  triggerRecenter();
+});
+pillHandsFreeBtn?.addEventListener("click", () => {
+  sfx("press");
+  void triggerHandsFree();
+});
+
+window.addEventListener("keydown", (e) => {
+  const tag = e.target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
+  if (e.key === "Escape" && drawerOpen) {
+    setDrawerOpen(false);
+    return;
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "h" || e.key === "H") {
+    e.preventDefault();
+    sfx("press");
+    void triggerHandsFree();
+  }
+});
+
+let headObserver = null;
+let orbitObserver = null;
+
+function bindViewerObservers() {
+  const headBtn = document.getElementById("v3-head");
+  if (headBtn && pillHandsFreeBtn) {
+    const syncHead = () => {
+      const active = headBtn.getAttribute("aria-pressed") === "true";
+      pillHandsFreeBtn.classList.toggle("active", active);
+      pillHandsFreeBtn.setAttribute("aria-pressed", String(active));
+      postToParent({ type: "cgs-handsfree-state", active });
+    };
+    syncHead();
+    headObserver?.disconnect();
+    headObserver = new MutationObserver(syncHead);
+    headObserver.observe(headBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  }
+
+  const orbitBtn = document.getElementById("v3-orbit");
+  if (orbitBtn) {
+    const syncOrbit = () => {
+      const active = orbitBtn.getAttribute("aria-pressed") === "true";
+      postToParent({ type: "cgs-orbit-state", active });
+    };
+    syncOrbit();
+    orbitObserver?.disconnect();
+    orbitObserver = new MutationObserver(syncOrbit);
+    orbitObserver.observe(orbitBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
+  }
+
+  const linesSelect = document.getElementById("v3-lines");
+  linesSelect?.addEventListener("change", () => {
+    if (linesSelect.value && linesSelect.value !== "none") {
+      lastNonNoneLines = linesSelect.value;
+    }
+  });
+
+  // Close drawer cleanly if stage save popover is opened so they never collide
+  const saveStageBtn = document.getElementById("v3-save-stage");
+  saveStageBtn?.addEventListener("click", () => {
+    if (drawerOpen) setDrawerOpen(false, { silent: true });
+  });
+}
+
+function disposeStage() {
+  if (cancelled) return;
+  cancelled = true;
+  catalogAbort.abort();
+  headObserver?.disconnect();
+  orbitObserver?.disconnect();
+  try {
+    viewer?.dispose?.();
+  } catch {
+    // ignore disposal error during navigation
+  }
+  viewer = null;
+}
+
+window.addEventListener("pagehide", disposeStage);
+window.addEventListener("beforeunload", disposeStage);
+
+app.loadHostedCatalog().finally(() => {
+  if (cancelled) return;
+  mount(root, app, {
+    controls,
+    viz: app.config.viz,
+    species: qs.get("species") || "nH",
+  }).then((v) => {
+    if (cancelled) {
+      try { v?.dispose?.(); } catch { /* ignore */ }
+      return;
+    }
+    viewer = v;
+    const h0 = v.manifest?.levels?.L0?.half_kpc;
+    if (h0) {
+      app.setHalfKpc(h0);
+      v.refreshLines?.();
+      v.select?.(app.selectedId);
+    }
+    window.__unified3dViewer = v;
+    attachRayPicker();
+    bindViewerObservers();
+    postToParent({
+      type: "cgs-unified3d-ready",
+      mode,
+      snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
+      halfKpc: h0 ?? app.halfKpc,
+    });
+  }).catch((err) => {
+    if (!cancelled) {
+      console.error("[unified3d] mount failed:", err);
+      showToast("3D stage failed to initialize. Check console for details.", { warn: true, durationMs: 5000 });
+    }
+  });
+});
+
+window.addEventListener("message", (ev) => {
+  const msg = ev.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "cgs-cancel-load") {
+    disposeStage();
+    return;
+  }
+  if (cancelled) return;
+
+  if (msg.type === "cgs-set-theme" && (msg.theme === "dark" || msg.theme === "light")) {
+    document.documentElement.classList.add("theme-switching");
+    document.documentElement.dataset.theme = msg.theme;
+    void document.documentElement.offsetWidth;
+    requestAnimationFrame(() => {
+      document.documentElement.classList.remove("theme-switching");
+      viewer?.tfEditor?.redraw?.();
+    });
+  } else if (msg.type === "cgs-recenter") {
+    triggerRecenter();
+  } else if (msg.type === "cgs-toggle-controls") {
+    setDrawerOpen(typeof msg.open === "boolean" ? msg.open : !drawerOpen);
+  } else if (msg.type === "cgs-toggle-handsfree") {
+    void triggerHandsFree();
+  } else if (msg.type === "cgs-toggle-layer") {
+    if (msg.layer === "gas" && typeof msg.value === "boolean") {
+      viewer?.setStars?.({ gasMix: msg.value ? 0.85 : 0 });
+    } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
+      viewer?.setStars?.({ on: msg.value });
+    } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
+      viewer?.setStars?.({ dust: msg.value });
+    } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
+      viewer?.setStars?.({ dustLaw: msg.value });
+    } else if (msg.layer === "virialShell" && typeof msg.value === "boolean") {
+      if (viewer?.setGuides) {
+        viewer.setGuides({ ring: msg.value });
+      } else {
+        const cb = document.getElementById("v3-guides");
+        if (cb && cb.checked !== msg.value) cb.click();
+      }
+    } else if (msg.layer === "sightline" && typeof msg.value === "boolean") {
+      viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
+    }
+  } else if (msg.type === "cgs-set-orbit" && typeof msg.value === "boolean") {
+    const orbBtn = document.getElementById("v3-orbit");
+    if (orbBtn) {
+      const isOn = orbBtn.getAttribute("aria-pressed") === "true";
+      if (isOn !== msg.value) orbBtn.click();
+    }
+  } else if (msg.type === "cgs-export-png") {
+    const canvas = viewer?.canvas;
+    if (canvas) {
+      try {
+        viewer.drawNow?.();
+        const a = document.createElement("a");
+        a.href = canvas.toDataURL("image/png");
+        a.download = `cosmic-gas-studio-3d-${Date.now()}.png`;
+        a.click();
+      } catch (e) {
+        console.warn("PNG export failed:", e);
+      }
+    }
+  } else if (msg.type === "cgs-sync-ray") {
+    if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
+      app.customRay = {
+        impactB: msg.impactB,
+        azimuthDeg: msg.azimuthDeg,
+        inclinationDeg: msg.inclinationDeg,
+      };
+      app.selectedId = "custom-ray";
+      syncPickerInputs(app.customRay);
+      viewer?.refreshLines?.();
+      viewer?.select?.("custom-ray");
+    }
+  } else if (msg.type === "cgs-reload-manifest") {
+    const nextUrl = new URL(location.href);
+    const params = msg.params || {};
+    const keys = [
+      "mode", "viz_base", "manifest_url", "catalog_url", "galaxy_name",
+      "n", "object_id", "scale", "suite", "box_size", "r200c", "redshift", "species"
+    ];
+    for (const k of keys) {
+      if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {
+        nextUrl.searchParams.set(k, String(params[k]));
+      } else {
+        nextUrl.searchParams.delete(k);
+      }
+    }
+    nextUrl.searchParams.set("theme", document.documentElement.dataset.theme || "dark");
+    nextUrl.searchParams.set("impactB", String(app.customRay.impactB));
+    nextUrl.searchParams.set("azimuthDeg", String(app.customRay.azimuthDeg));
+    nextUrl.searchParams.set("inclinationDeg", String(app.customRay.inclinationDeg));
+    nextUrl.searchParams.set("_v", String(Date.now()));
+    disposeStage();
+    location.replace(nextUrl.toString());
+  }
+});
+
+window.addEventListener("resize", () => viewer?.resize?.());
+</script>
+</body>
+</html>

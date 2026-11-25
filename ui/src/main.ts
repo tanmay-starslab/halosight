@@ -3,7 +3,6 @@ import { checkBackendHealth } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
-import { PortalHost } from './components/PortalHost';
 import { ScaleRail } from './components/ScaleRail';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
@@ -11,6 +10,7 @@ import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
 import { Viewport3D } from './components/Viewport3D';
 import { store } from './state/store';
+import { uisfx } from './utils/uisfx';
 
 function bootstrap(): void {
   const root = document.getElementById('app');
@@ -19,7 +19,6 @@ function bootstrap(): void {
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
 
-  const portalHost = new PortalHost();
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
   const spectra = new SpectraPane();
@@ -32,7 +31,6 @@ function bootstrap(): void {
   });
 
   const handleResize = () => {
-    if (store.get().activeWorkspace !== 'local-hdf5') return;
     viewport.resize();
     spectra.resize();
   };
@@ -45,22 +43,9 @@ function bootstrap(): void {
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
 
-  const nativeWorkbench = document.createElement('div');
-  nativeWorkbench.className = 'native-workbench';
-  nativeWorkbench.append(rail.el, split.el);
-
-  const syncWorkspaceVisibility = () => {
-    const isLocal = store.get().activeWorkspace === 'local-hdf5';
-    nativeWorkbench.classList.toggle('hidden', !isLocal);
-    if (isLocal) {
-      window.setTimeout(handleResize, 30);
-    }
-  };
-  syncWorkspaceVisibility();
-
   const body = document.createElement('div');
   body.className = 'studio-body';
-  body.append(portalHost.el, nativeWorkbench);
+  body.append(rail.el, split.el);
 
   shell.append(header.el, body, statusBar.el);
   root.append(shell, palette.el, hdf5Modal.el, helpModal.el, helpModal.updateEl);
@@ -69,9 +54,6 @@ function bootstrap(): void {
   ro.observe(split.el);
   window.addEventListener('resize', handleResize);
   store.subscribe((_, changed) => {
-    if (changed.has('activeWorkspace')) {
-      syncWorkspaceVisibility();
-    }
     if (changed.has('railCollapsed') || changed.has('layoutMode')) {
       window.setTimeout(handleResize, 165);
     }
@@ -108,22 +90,31 @@ function bootstrap(): void {
 
     if (e.code === 'Space') {
       e.preventDefault();
+      uisfx.play('ray');
       void spectra.castRay();
     } else if (e.key === '1') {
+      uisfx.play('select');
       store.patch({ layoutMode: 'split' });
     } else if (e.key === '2') {
+      uisfx.play('select');
       store.patch({ layoutMode: '3d' });
     } else if (e.key === '3') {
+      uisfx.play('select');
       store.patch({ layoutMode: 'spectra' });
     } else if (e.key === '[') {
+      uisfx.play('click');
       store.patch({ railCollapsed: !st.railCollapsed });
     } else if (e.key.toLowerCase() === 't') {
+      uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
     } else if (e.key.toLowerCase() === 'o') {
+      uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
     } else if (e.key.toLowerCase() === 'h') {
+      uisfx.play('click');
       viewport.toggleHandsFree();
     } else if (e.key.toLowerCase() === 'r') {
+      uisfx.play('click');
       viewport.recenterCamera();
     }
   });

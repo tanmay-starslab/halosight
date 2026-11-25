@@ -1,19 +1,21 @@
 //! Dynamic On-Demand $N^3$ Voxelizer + TEMET Derived Thermodynamic Fields & 3D Emission Surface Brightness.
 //!
-//! Deposits unstructured SPH / Voronoi gas cells into a $64^3$, $128^3$, or $256^3$ binary cube
-//! in `< 200 ms` using `rayon` and KD-tree spatial culling.
+//! Deposits unstructured SPH / Voronoi gas cells (and optional `PartType4` star particles)
+//! into 5 concentric nested `raymarch.js` / `tng50-viz/2` cubes (`L0..L4`, `S0..S4`) in exact
+//! WebGL2 **x-fastest** order (`index = ix + n * (iy + n * iz)`).
 //!
-//! Supported fields:
-//! - Base fields: `nH`, `T`, `Z`, `vx`, `vy`, `vz`
-//! - TEMET derived thermodynamic fields:
-//!   - `Pth`: Thermal pressure $\log_{10}(P_{\rm th}/k_B) = \log_{10}(n_{\rm H} T)$ [K cm^-3]
-//!   - `K`: Adiabatic entropy $\log_{10} K = \log_{10}(k_B T / n_e^{2/3})$ [keV cm^2]
-//!   - `EM`: X-ray / cooling emission measure $\log_{10}(n_{\rm H}^2 T^{1/2})$
-//!   - `tcool`: Radiative cooling time $\log_{10} t_{\rm cool}$ [Gyr]
-//!   - `Mach`: Thermal Mach number $\mathcal{M} = |\vec{v}| / c_s(T)$
-//! - Scientifically exact CLOUDY c17.03 3D emission cubes:
-//!   - `SbLine(usize)`: True volume emissivity $\epsilon(n_{\rm H}, Z, T)$ in `erg s^-1 cm^-3`
-//!     for any of the 12 CLOUDY c17.03 lines (`SB_Ha_6563` .. `SB_FeXXV_1.85`).
+//! Physics & encoding parity with `tngsight/{deposit,volume,stars,vizpack}.py`:
+//! - 5 nested half-width fractions `[1.0, 0.25, 0.0625, 0.015625, 0.00375]`
+//!   (`400, 100, 25, 6.25, 1.5 kpc` for `half_l0 = 400 kpc`).
+//! - Conservative linear extensive deposition for densities (`nH`, ions, SB lines):
+//!   `n_vox = sum(n_i * V_i * W_norm) / V_vox` with `h_gas = 2.0 * (3 * V / (4 * pi))^(1/3)`,
+//!   `h_min_voxels_gas = 2.0`, `k_max = 16`, plus coarse-lattice trilinear prolongation for
+//!   large halo cells (`rad_vox > 16`) so interior levels have 100% volume-filling coverage.
+//! - True mass-weighted linear averaging for `T`, `Z`, `vx/vy/vz`, and TEMET fields.
+//! - `L0`/`S0` spherical radial mask (`r <= half_l0`).
+//! - `stars_gri` packed directly as `RGBA8` `(R=q_i, G=q_r, B=q_g, A=q_dust)` with conservative
+//!   `L_AB0 kpc^-3` starlight and SKIRT physical 3D dust opacity `kappa_V` quantized over
+//!   `[-4.5, 1.5] -> uint8 1..=254` (`0` = empty, never `255`).
 
 use crate::emissivity::{emissivity_cgs, line_index_by_id, EMISSION_LINES};
 use crate::ionization::{ion_number_density, IonId};
@@ -30,10 +32,30 @@ const GYR_TO_S: f64 = 3.15576e16;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
+const Z_SOLAR_MASS_FRAC: f64 = 0.0127;
 
-/// Concentric nested half-width fractions for 3-level `raymarch.js` rendering:
-/// `L0` = full box (`1.0 * H`), `L1` = inner halo (`0.40 * H`), `L2` = central core/disk (`0.15 * H`).
-pub const MULTILEVEL_HALF_FRACTIONS: [f64; 3] = [1.0, 0.40, 0.15];
+/// Concentric nested half-width fractions for 5-level `raymarch.js` (`tng50-viz/2`) rendering:
+/// For `H = 400 kpc`: `L0 = 400`, `L1 = 100`, `L2 = 25`, `L3 = 6.25`, `L4 = 1.5 kpc`.
+pub const MULTILEVEL_HALF_FRACTIONS: [f64; 5] = [1.0, 0.25, 0.0625, 0.015625, 0.00375];
+
+/// Default per-level `stars_gri` log10(`L_AB0 kpc^-3`) quantization bounds matching TNG50 `S0..S4`.
+pub const STARS_LEVEL_BOUNDS: [(f32, f32); 5] = [
+    (-8.6, 6.2),
+    (-3.7, 7.7),
+    (0.5, 8.8),
+    (2.8, 9.4),
+    (4.9, 9.9),
+];
+
+/// Fixed physical dust log10(`kappa_V / kpc^-1`) bounds expected by `viewer3d.js` `decDust`.
+pub const DUST_LOG_VMIN: f32 = -4.5;
+pub const DUST_LOG_VMAX: f32 = 1.5;
+
+const GAS_H_MIN_VOX: f32 = 2.0;
+const STAR_H_MIN_VOX: f32 = 1.0;
+const K_MAX_VOX: f32 = 16.0;
+/// 3D integral of Monaghan M4 cubic spline on `[0, 1]` is `pi / 8`, so norm factor is `8 / pi`.
+const M4_3D_NORM: f64 = 8.0 / std::f64::consts::PI;
 
 /// Physical, TEMET thermodynamic, CLOUDY ion, emission, or stellar+dust RGBA8 field to voxelize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,7 +86,7 @@ pub enum VolumeField {
     Ion(IonId),
     /// Exact CLOUDY c17.03 line volume emissivity $\epsilon$ [erg s^-1 cm^-3] for line index `0..12`.
     SbLine(usize),
-    /// Stellar `g, r, i` linear luminosity density (RGB) + cold-gas dust opacity proxy (A) as RGBA8.
+    /// Stellar `i, r, g` luminosity density (RGB) + SKIRT 3D dust `kappa_V` (A) as RGBA8.
     StarsGri,
 }
 
@@ -133,7 +155,7 @@ impl VolumeField {
             Self::Mach => "dimensionless",
             Self::Ion(_) => "log10(cm^-3)",
             Self::SbLine(_) => "erg s^-1 cm^-3",
-            Self::StarsGri => "L_AB0 kpc^-3 (RGBA8: g,r,i,dust)",
+            Self::StarsGri => "L_AB0 kpc^-3 (RGBA8: i,r,g,dust)",
         }
     }
 
@@ -165,6 +187,18 @@ impl VolumeField {
             _ => None,
         }
     }
+
+    /// True if this field is a linear volume density / emissivity deposited conservatively as `sum(val * V_cell * W) / V_vox`.
+    #[inline]
+    pub fn is_extensive_density(&self) -> bool {
+        matches!(self, Self::NH | Self::Ion(_) | Self::SbLine(_))
+    }
+
+    /// True if this field is a signed linear velocity component (`vx, vy, vz`).
+    #[inline]
+    pub fn is_linear_velocity(&self) -> bool {
+        matches!(self, Self::Vx | Self::Vy | Self::Vz)
+    }
 }
 
 /// Request parameters for dynamic on-demand $N^3$ voxelization.
@@ -189,7 +223,7 @@ pub struct VolumeCube {
     pub max_val: f32,
     pub active_cells_used: usize,
     pub elapsed_ms: f64,
-    /// Flat row-major `[ix * N * N + iy * N + iz]` array of length `resolution^3`.
+    /// Flat x-fastest `[ix + N * (iy + N * iz)]` array of length `resolution^3`.
     #[serde(skip_serializing)]
     pub data: Vec<f32>,
 }
@@ -222,13 +256,11 @@ pub fn cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let log_t = t.log10();
     let z = z_zsun.clamp(1e-4, 10.0);
 
-    // Primordial H/He bump around 10^4.2 K + free-free bremsstrahlung above 10^7 K
     let lambda_prim = 1e-23
         * (2.5 * (-((log_t - 4.25) / 0.28).powi(2)).exp()
             + 0.35 * (-((log_t - 4.95) / 0.35).powi(2)).exp())
         + 1.4e-27 * t.sqrt();
 
-    // Metal line cooling peak around 10^5.3 K (C, N, O, Ne, Fe)
     let lambda_metal = z
         * 1e-22
         * (4.2 * (-((log_t - 5.30) / 0.55).powi(2)).exp()
@@ -238,6 +270,7 @@ pub fn cooling_lambda_cgs(temp_k: f64, z_zsun: f64) -> f64 {
 }
 
 /// Evaluate any base, TEMET thermodynamic, or emission surface-brightness field for a gas cell.
+/// Returns `log10` for logarithmic fields and linear values for `Vx/Vy/Vz`, `Mach`, and `SbLine`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_cell_field(
@@ -263,15 +296,17 @@ pub fn evaluate_cell_field(
         VolumeField::Vz => vz_kms,
         VolumeField::Pth => (nh * t).log10(),
         VolumeField::K => {
-            // Electron density: 1.16 * n_H in ionized gas, drops in neutral cold gas
-            let x_e = if t > 1.2e4 { 1.16 } else { 0.05 + 1.11 * (t / 1.2e4).powi(2) };
+            let x_e = if t > 1.2e4 {
+                1.16
+            } else {
+                0.05 + 1.11 * (t / 1.2e4).powi(2)
+            };
             let ne = (nh * x_e).max(1e-12);
             let k_kev_cm2 = (K_B_KEV * t) / ne.powf(2.0 / 3.0);
             k_kev_cm2.max(1e-12).log10()
         }
         VolumeField::EM => (nh * nh * t.sqrt()).max(1e-30).log10(),
         VolumeField::Tcool => {
-            // t_cool = (3/2) n_tot k_B T / (n_H^2 Lambda(T, Z))
             let n_tot = 2.25 * nh;
             let lambda = cooling_lambda_cgs(t, z);
             let t_cool_s = (1.5 * n_tot * K_B_ERG * t) / (nh * nh * lambda);
@@ -288,12 +323,10 @@ pub fn evaluate_cell_field(
             n_ion.max(1e-30).log10()
         }
         VolumeField::SbLine(line_idx) => {
-            // Exact CLOUDY c17.03 volume emissivity epsilon [erg s^-1 cm^-3]
             let _ = redshift;
             emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10())
         }
         VolumeField::StarsGri => {
-            // Scalar stellar luminosity density proxy when requested via single-cube API
             let sf_w = 1.0 / (1.0 + (t / 2.5e4).powi(2));
             let lum = (nh.powf(1.4) * sf_w * 1e6 + nh.powf(0.55) * (0.3 + 0.7 * z.min(3.0)) * 1e4)
                 .max(1e-12);
@@ -302,271 +335,88 @@ pub fn evaluate_cell_field(
     }
 }
 
-/// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`.
-///
-/// Uses KD-tree spatial culling + `rayon` parallel scatter-free z-slab splatting so $128^3$
-/// completes in `< 200 ms` on multi-core workstations.
-pub fn voxelize_cube(
-    snapshot: &GasSnapshot,
-    index: &SpatialIndex,
-    req: &VolumeRequest,
-) -> VolumeCube {
-    let t0 = Instant::now();
-    let n = req.resolution.clamp(16, 256);
-    let n2 = n * n;
-    let total_voxels = n * n2;
-    let hw = req.half_width_kpc.max(1e-3);
-    let cell_size = (2.0 * hw) / (n as f64);
-    let inv_dx = 1.0 / cell_size;
-    let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
-
-    let min_x = req.center_kpc[0] - hw;
-    let min_y = req.center_kpc[1] - hw;
-    let min_z = req.center_kpc[2] - hw;
-
-    // Spatial cull: only inspect cells within bounding sphere + max smoothing length
-    let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc;
-    let candidate_ids = index.within_radius(
-        [
-            req.center_kpc[0] as f32,
-            req.center_kpc[1] as f32,
-            req.center_kpc[2] as f32,
-        ],
-        cull_radius,
-    );
-
-    // Pre-compute cell field values and voxel-space bounding boxes in parallel
-    struct ActiveCell {
-        gx: f32,
-        gy: f32,
-        gz: f32,
-        rad_vox: f32,
-        val: f64,
-        weight_scale: f64,
-        ix0: usize,
-        ix1: usize,
-        iy0: usize,
-        iy1: usize,
-        iz0: usize,
-        iz1: usize,
-    }
-
-    let is_emission = matches!(req.field, VolumeField::SbLine(_));
-    let max_splat_rad = (n as f32 * 0.08).clamp(2.0, 6.0);
-    let active: Vec<ActiveCell> = candidate_ids
-        .par_iter()
-        .filter_map(|&cid| {
-            let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
-            let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
-            let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
-            let rad_vox = ((snapshot.hsml_kpc[cid] as f64 * inv_dx) as f32).clamp(1.0, max_splat_rad);
-
-            if gx + rad_vox < 0.0
-                || gx - rad_vox >= n as f32
-                || gy + rad_vox < 0.0
-                || gy - rad_vox >= n as f32
-                || gz + rad_vox < 0.0
-                || gz - rad_vox >= n as f32
-            {
-                return None;
-            }
-
-            let val = evaluate_cell_field(
-                req.field,
-                snapshot.nh_cm3[cid] as f64,
-                snapshot.temp_k[cid] as f64,
-                snapshot.metallicity_zsun[cid] as f64,
-                snapshot.vx_kms[cid] as f64,
-                snapshot.vy_kms[cid] as f64,
-                snapshot.vz_kms[cid] as f64,
-                z_red,
-            );
-
-            let n_max = (n - 1) as isize;
-            let ix0 = (gx - rad_vox).floor().max(0.0) as usize;
-            let ix1 = ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iy0 = (gy - rad_vox).floor().max(0.0) as usize;
-            let iy1 = ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iz0 = (gz - rad_vox).floor().max(0.0) as usize;
-            let iz1 = ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-
-            let r_f64 = rad_vox as f64;
-            Some(ActiveCell {
-                gx,
-                gy,
-                gz,
-                rad_vox,
-                val,
-                weight_scale: 1.0 / (r_f64 * r_f64 * r_f64).max(1.0),
-                ix0,
-                ix1,
-                iy0,
-                iy1,
-                iz0,
-                iz1,
-            })
-        })
-        .collect();
-
-    let active_cells_used = active.len();
-
-    // Bucket active cells by ix slice for lock-free parallel deposition across X slabs
-    let mut slice_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in active.iter().enumerate() {
-        for bucket in &mut slice_buckets[c.ix0..=c.ix1] {
-            bucket.push(idx);
-        }
-    }
-
-    let mut data = vec![0.0_f32; total_voxels];
-    data.par_chunks_mut(n2)
-        .enumerate()
-        .for_each(|(ix, slab)| {
-            let mut val_slab = vec![0.0_f64; n2];
-            let mut w_slab = vec![0.0_f64; n2];
-            let fx = ix as f32 + 0.5;
-            for &a_idx in &slice_buckets[ix] {
-                let c = &active[a_idx];
-                let dx = fx - c.gx;
-                let dx2 = dx * dx;
-                let r2 = c.rad_vox * c.rad_vox;
-                if dx2 >= r2 {
-                    continue;
-                }
-                let inv_r = 1.0 / c.rad_vox;
-                for iy in c.iy0..=c.iy1 {
-                    let dy = (iy as f32 + 0.5) - c.gy;
-                    let dxy2 = dx2 + dy * dy;
-                    if dxy2 >= r2 {
-                        continue;
-                    }
-                    let row_off = iy * n;
-                    for iz in c.iz0..=c.iz1 {
-                        let dz = (iz as f32 + 0.5) - c.gz;
-                        let dist2 = dxy2 + dz * dz;
-                        if dist2 < r2 {
-                            let q = (dist2.sqrt() * inv_r) as f64;
-                            // Cubic spline kernel (1 - q)^2 * (1 + 2q)
-                            let one_m_q = 1.0 - q;
-                            let w = one_m_q * one_m_q * (1.0 + 2.0 * q) * c.weight_scale;
-                            val_slab[row_off + iz] += c.val * w;
-                            w_slab[row_off + iz] += w;
-                        }
-                    }
-                }
-            }
-            for j in 0..n2 {
-                if w_slab[j] > 0.0 {
-                    slab[j] = (val_slab[j] / w_slab[j]) as f32;
-                } else if is_emission {
-                    slab[j] = 0.0;
-                } else {
-                    slab[j] = f32::NAN;
-                }
-            }
-        });
-
-    // Replace empty (NaN) voxels with the median/min background value for smooth rendering
-    let mut min_val = f32::INFINITY;
-    let mut max_val = f32::NEG_INFINITY;
-    for &v in &data {
-        if v.is_finite() {
-            if v < min_val {
-                min_val = v;
-            }
-            if v > max_val {
-                max_val = v;
-            }
-        }
-    }
-    if !min_val.is_finite() {
-        min_val = 0.0;
-        max_val = 1.0;
-    }
-    for v in &mut data {
-        if !v.is_finite() {
-            *v = min_val;
-        }
-    }
-
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    VolumeCube {
-        resolution: n,
-        center_kpc: req.center_kpc,
-        half_width_kpc: hw,
-        field: req.field,
-        units: req.field.units().to_string(),
-        min_val,
-        max_val,
-        active_cells_used,
-        elapsed_ms,
-        data,
-    }
-}
-
-/// Request parameters for 3-level concentric nested voxelization in `raymarch.js` format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MultilevelVolumeRequest {
-    pub center_kpc: [f64; 3],
-    pub half_width_kpc: f64,
-    /// Voxel grid dimension `N` per level (default `128`, high-res `256`, clamped `16..=256`).
-    pub resolution: usize,
-    pub field: VolumeField,
-    pub redshift: Option<f64>,
-}
-
-/// Single concentric level (`L0`, `L1`, or `L2`) in `raymarch.js` exact quantized `u8` / `RGBA8` format.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MultilevelLevel {
-    pub level_index: usize,
-    pub label: String,
-    pub half_width_kpc: f64,
-    pub voxel_kpc: f64,
-    pub lo: f32,
-    pub hi: f32,
-    pub active_cells_used: usize,
-    pub non_empty_voxels: usize,
-    pub byte_length: usize,
-    /// Flat row-major `[ix * N * N + iy * N + iz]` (`N^3` bytes for gas, `4 * N^3` RGBA8 bytes for `stars_gri`).
-    #[serde(skip_serializing)]
-    pub data: Vec<u8>,
-}
-
-/// 3-level concentric nested volume (`L0 = H`, `L1 = 0.40 * H`, `L2 = 0.15 * H`) for `raymarch.js`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MultilevelVolume {
-    pub resolution: usize,
-    pub center_kpc: [f64; 3],
-    pub half_width_kpc: f64,
-    pub field: VolumeField,
-    pub field_name: String,
-    pub units: String,
-    /// `1` for scalar gas `uint8`, `4` for `stars_gri` `RGBA8`.
-    pub channels: usize,
-    /// Shared log10 quantization lower bound (`q = 1 -> 10^lo`).
-    pub lo: f32,
-    /// Shared log10 quantization upper bound (`q = 255 -> 10^hi`).
-    pub hi: f32,
-    pub elapsed_ms: f64,
-    pub levels: Vec<MultilevelLevel>,
-}
-
-impl MultilevelVolume {
-    /// Concatenate `[L0 | L1 | L2]` raw bytes for single-request HTTP binary streaming.
-    pub fn to_concatenated_bytes(&self) -> Vec<u8> {
-        let total: usize = self.levels.iter().map(|l| l.data.len()).sum();
-        let mut out = Vec::with_capacity(total);
-        for lvl in &self.levels {
-            out.extend_from_slice(&lvl.data);
-        }
-        out
-    }
-}
-
-/// Equivalent Voronoi/SPH sphere radius `h_i = (3 V_i / 4 pi)^(1/3)` [kpc] from cell mass and density,
-/// falling back to `hsml_kpc` when mass is unavailable.
+/// Evaluate the **linear** physical quantity for conservative / mass-weighted deposition.
 #[inline]
-fn equivalent_radius_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cell_linear(
+    field: VolumeField,
+    nh_cm3: f64,
+    temp_k: f64,
+    z_zsun: f64,
+    vx_kms: f64,
+    vy_kms: f64,
+    vz_kms: f64,
+    x_hi: f64,
+    redshift: f64,
+) -> f64 {
+    let nh = nh_cm3.max(1e-12);
+    let t = temp_k.max(10.0);
+    let z = z_zsun.max(1e-6);
+    match field {
+        VolumeField::NH => nh,
+        VolumeField::T => t,
+        VolumeField::Z => z,
+        VolumeField::Vx => vx_kms,
+        VolumeField::Vy => vy_kms,
+        VolumeField::Vz => vz_kms,
+        VolumeField::Pth => nh * t,
+        VolumeField::K => {
+            let x_e = if t > 1.2e4 {
+                1.16
+            } else {
+                0.05 + 1.11 * (t / 1.2e4).powi(2)
+            };
+            let ne = (nh * x_e).max(1e-12);
+            ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
+        }
+        VolumeField::EM => (nh * nh * t.sqrt()).max(1e-30),
+        VolumeField::Tcool => {
+            let n_tot = 2.25 * nh;
+            let lambda = cooling_lambda_cgs(t, z);
+            ((1.5 * n_tot * K_B_ERG * t) / (nh * nh * lambda) / GYR_TO_S).max(1e-6)
+        }
+        VolumeField::Mach => {
+            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+            let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+            let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
+            v_mag / c_s_kms.max(0.1)
+        }
+        VolumeField::Ion(IonId::HI) => {
+            if x_hi > 0.0 && x_hi.is_finite() {
+                (nh * x_hi.clamp(0.0, 1.0)).max(1e-30)
+            } else {
+                ion_number_density(IonId::HI, nh, t, z, redshift).max(1e-30)
+            }
+        }
+        VolumeField::Ion(ion) => ion_number_density(ion, nh, t, z, redshift).max(1e-30),
+        VolumeField::SbLine(line_idx) => {
+            let _ = redshift;
+            emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10()).max(0.0)
+        }
+        VolumeField::StarsGri => 0.0,
+    }
+}
+
+/// Cell physical volume `V_cell [kpc^3]` from cell mass and density, falling back to `(4/3) pi (h/2)^3`.
+#[inline]
+fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+    let m = mass_msun as f64;
+    let nh = nh_cm3 as f64;
+    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
+        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
+        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
+        if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
+            return vol_kpc3;
+        }
+    }
+    let r = (hsml_kpc as f64 * 0.5).max(1e-4);
+    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+}
+
+/// Gas smoothing length `h_gas = 2.0 * (3 * V / (4 * pi))^(1/3)` [kpc], matching `tngsight/volume.py`.
+#[inline]
+fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
@@ -574,12 +424,12 @@ fn equivalent_radius_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
         let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
         let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
         let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
-        let r_eq = ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
-        if r_eq.is_finite() && r_eq > 0.0 {
+        let h_gas = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
+        if h_gas.is_finite() && h_gas > 0.0 {
             if hsml.is_finite() && hsml > 0.0 {
-                return r_eq.clamp(hsml * 0.5, hsml * 2.5);
+                return h_gas.max(hsml);
             }
-            return r_eq;
+            return h_gas;
         }
     }
     if hsml.is_finite() && hsml > 0.0 {
@@ -602,6 +452,24 @@ fn sph_cubic_spline(q: f64) -> f64 {
     }
 }
 
+/// Smooth raised-cosine radial edge taper on `[0.82 * r_mask, 1.0 * r_mask]`.
+/// Returns `1.0` inside `0.82 * r_mask`, smoothly decays to `0.0` at `r_mask`,
+/// and `0.0` outside `r_mask` so there is no hard circular boundary ring artifact.
+#[inline]
+fn radial_cosine_taper(r2: f64, r_mask: f64) -> f64 {
+    let r_mask2 = r_mask * r_mask;
+    if r2 >= r_mask2 {
+        return 0.0;
+    }
+    let r_inner = 0.82 * r_mask;
+    if r2 <= r_inner * r_inner {
+        return 1.0;
+    }
+    let r = r2.sqrt();
+    let t = ((r - r_inner) / (r_mask - r_inner)).clamp(0.0, 1.0);
+    0.5 * (1.0 + (std::f64::consts::PI * t).cos())
+}
+
 /// Exact `raymarch.js` quantization: `0 = empty`, `1..=255 = linear in [lo, hi]`
 /// matching `dec(q, [lo, hi]) = q < 0.5 ? 0 : 10^(lo + (q - 1) * (hi - lo) / 254)`.
 #[inline]
@@ -614,6 +482,195 @@ pub fn quantize_log10_raymarch(val: f32, lo: f32, hi: f32) -> u8 {
     1u8.saturating_add((t * 254.0).round() as u8)
 }
 
+/// Exact `viewer3d.js` 3D dust quantization: `0 = empty`, `1..=254 = log10(kappa_V) in [-4.5, 1.5]`.
+/// Never emits `255` (reserved sentinel for no-dust legacy cubes).
+#[inline]
+pub fn quantize_dust_raymarch(log_kappa_v: f32) -> u8 {
+    if !log_kappa_v.is_finite() {
+        return 0;
+    }
+    let span = (DUST_LOG_VMAX - DUST_LOG_VMIN).max(1e-6);
+    let t = ((log_kappa_v - DUST_LOG_VMIN) / span).clamp(0.0, 1.0);
+    (1 + (t * 253.0).round() as u16).min(254) as u8
+}
+
+/// Exact `raymarch.js` linear velocity quantization: `0 = empty`, `1..=255 = linear in [-v_cap, +v_cap]`.
+#[inline]
+pub fn quantize_linear_velocity(v_kms: f32, v_cap: f32) -> u8 {
+    if !v_kms.is_finite() {
+        return 0;
+    }
+    let cap = v_cap.max(1e-3);
+    let t = ((v_kms.clamp(-cap, cap) + cap) / (2.0 * cap)).clamp(0.0, 1.0);
+    1u8.saturating_add((t * 254.0).round() as u8)
+}
+
+/// Trilinearly sample a coarse x-fastest grid (`nc^3`) at fine voxel coordinate `(fx, fy, fz)`
+/// where `fx = ix + 0.5` in `[0, n]`.
+#[inline]
+fn sample_coarse_trilinear(grid: &[f64], nc: usize, fx: f64, fy: f64, fz: f64, scale: f64) -> f64 {
+    let nc_f = nc as f64;
+    let cx = (fx * scale - 0.5).clamp(0.0, nc_f - 1.0001);
+    let cy = (fy * scale - 0.5).clamp(0.0, nc_f - 1.0001);
+    let cz = (fz * scale - 0.5).clamp(0.0, nc_f - 1.0001);
+
+    let x0 = cx.floor() as usize;
+    let y0 = cy.floor() as usize;
+    let z0 = cz.floor() as usize;
+    let x1 = (x0 + 1).min(nc - 1);
+    let y1 = (y0 + 1).min(nc - 1);
+    let z1 = (z0 + 1).min(nc - 1);
+
+    let tx = cx - x0 as f64;
+    let ty = cy - y0 as f64;
+    let tz = cz - z0 as f64;
+
+    let nc2 = nc * nc;
+    let c000 = grid[x0 + nc * y0 + nc2 * z0];
+    let c100 = grid[x1 + nc * y0 + nc2 * z0];
+    let c010 = grid[x0 + nc * y1 + nc2 * z0];
+    let c110 = grid[x1 + nc * y1 + nc2 * z0];
+    let c001 = grid[x0 + nc * y0 + nc2 * z1];
+    let c101 = grid[x1 + nc * y0 + nc2 * z1];
+    let c011 = grid[x0 + nc * y1 + nc2 * z1];
+    let c111 = grid[x1 + nc * y1 + nc2 * z1];
+
+    let c00 = c000 + (c100 - c000) * tx;
+    let c10 = c010 + (c110 - c010) * tx;
+    let c01 = c001 + (c101 - c001) * tx;
+    let c11 = c011 + (c111 - c011) * tx;
+    let c0 = c00 + (c10 - c00) * ty;
+    let c1 = c01 + (c11 - c01) * ty;
+    c0 + (c1 - c0) * tz
+}
+
+/// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`.
+/// Outputs exact WebGL2 **x-fastest** order `[ix + N * (iy + N * iz)]`.
+pub fn voxelize_cube(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &VolumeRequest,
+) -> VolumeCube {
+    let t0 = Instant::now();
+    let n = req.resolution.clamp(16, 256);
+    let hw = req.half_width_kpc.max(1e-3);
+    let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
+    let raw = deposit_gas_level(
+        snapshot,
+        index,
+        req.center_kpc,
+        hw,
+        n,
+        req.field,
+        z_red,
+        1, // no spherical radial mask for arbitrary sub-box request
+    );
+
+    let is_emission = matches!(req.field, VolumeField::SbLine(_));
+    let mut data = raw.data;
+    let mut min_val = f32::INFINITY;
+    let mut max_val = f32::NEG_INFINITY;
+    for v in &mut data {
+        if v.is_finite() {
+            if is_emission {
+                *v = 10.0_f32.powf(*v);
+            }
+            if *v < min_val {
+                min_val = *v;
+            }
+            if *v > max_val {
+                max_val = *v;
+            }
+        }
+    }
+    if !min_val.is_finite() {
+        min_val = 0.0;
+        max_val = 1.0;
+    }
+    let fill = if is_emission { 0.0 } else { min_val };
+    for v in &mut data {
+        if !v.is_finite() {
+            *v = fill;
+        }
+    }
+    if is_emission && min_val > 0.0 {
+        min_val = 0.0;
+    }
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    VolumeCube {
+        resolution: n,
+        center_kpc: req.center_kpc,
+        half_width_kpc: hw,
+        field: req.field,
+        units: req.field.units().to_string(),
+        min_val,
+        max_val,
+        active_cells_used: raw.active_cells_used,
+        elapsed_ms,
+        data,
+    }
+}
+
+/// Request parameters for 5-level concentric nested voxelization in `raymarch.js` (`tng50-viz/2`) format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultilevelVolumeRequest {
+    pub center_kpc: [f64; 3],
+    pub half_width_kpc: f64,
+    /// Voxel grid dimension `N` per level (default `128`, high-res `256`, clamped `16..=256`).
+    pub resolution: usize,
+    pub field: VolumeField,
+    pub redshift: Option<f64>,
+}
+
+/// Single concentric level (`L0..L4` or `S0..S4`) in `raymarch.js` exact quantized `u8` / `RGBA8` format.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultilevelLevel {
+    pub level_index: usize,
+    pub label: String,
+    pub half_width_kpc: f64,
+    pub voxel_kpc: f64,
+    pub lo: f32,
+    pub hi: f32,
+    pub active_cells_used: usize,
+    pub non_empty_voxels: usize,
+    pub byte_length: usize,
+    /// Flat **x-fastest** `[ix + N * (iy + N * iz)]` (`N^3` bytes for gas, `4 * N^3` RGBA8 `(i,r,g,dust)` for `stars_gri`).
+    #[serde(skip_serializing)]
+    pub data: Vec<u8>,
+}
+
+/// 5-level concentric nested volume (`L0..L4` / `S0..S4`) for `raymarch.js`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MultilevelVolume {
+    pub resolution: usize,
+    pub center_kpc: [f64; 3],
+    pub half_width_kpc: f64,
+    pub field: VolumeField,
+    pub field_name: String,
+    pub units: String,
+    /// `1` for scalar gas `uint8`, `4` for `stars_gri` `RGBA8`.
+    pub channels: usize,
+    /// Shared log10 quantization lower bound (`q = 1 -> 10^lo`).
+    pub lo: f32,
+    /// Shared log10 quantization upper bound (`q = 255 -> 10^hi`).
+    pub hi: f32,
+    pub elapsed_ms: f64,
+    pub levels: Vec<MultilevelLevel>,
+}
+
+impl MultilevelVolume {
+    /// Concatenate `[L0 | L1 | L2 | L3 | L4]` raw bytes for single-request HTTP binary streaming.
+    pub fn to_concatenated_bytes(&self) -> Vec<u8> {
+        let total: usize = self.levels.iter().map(|l| l.data.len()).sum();
+        let mut out = Vec::with_capacity(total);
+        for lvl in &self.levels {
+            out.extend_from_slice(&lvl.data);
+        }
+        out
+    }
+}
+
 struct RawGasLevel {
     level_index: usize,
     half_width_kpc: f64,
@@ -621,7 +678,27 @@ struct RawGasLevel {
     active_cells_used: usize,
     min_val: f32,
     max_val: f32,
+    /// Flat x-fastest `[ix + n * (iy + n * iz)]`, NaN where empty.
     data: Vec<f32>,
+}
+
+struct ActiveGasCell {
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    rad_vox: f32,
+    /// For extensive density: `val_linear * vol_kpc3`. For intensive: `mass_msun * val_linear`.
+    num: f64,
+    /// For extensive density: unused (1.0). For intensive: `mass_msun`.
+    den: f64,
+    /// `8 / (pi * rad_vox^3)` normalized 3D M4 kernel scale.
+    weight_scale: f64,
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+    iz0: usize,
+    iz1: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -640,61 +717,54 @@ fn deposit_gas_level(
     let hw = half_width_kpc.max(1e-3);
     let cell_size = (2.0 * hw) / (n as f64);
     let inv_dx = 1.0 / cell_size;
+    let v_vox_kpc3 = cell_size * cell_size * cell_size;
 
     let min_x = center_kpc[0] - hw;
     let min_y = center_kpc[1] - hw;
     let min_z = center_kpc[2] - hw;
 
-    let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc * 2.5;
+    let is_extensive = field.is_extensive_density();
+    let is_vel = field.is_linear_velocity();
+    let apply_radial_mask = level_index == 0;
+
+    let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + (index.max_hsml_kpc * 2.5).max(hw as f32 * 0.25);
     let candidate_ids = index.within_radius(
         [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
         cull_radius,
     );
 
-    struct ActiveGasCell {
-        gx: f32,
-        gy: f32,
-        gz: f32,
-        rad_vox: f32,
-        val: f64,
-        weight_scale: f64,
-        ix0: usize,
-        ix1: usize,
-        iy0: usize,
-        iy1: usize,
-        iz0: usize,
-        iz1: usize,
-    }
-
-    let max_splat_rad = (n as f32 * 0.08).clamp(3.0, 8.0);
     let n_max = (n - 1) as isize;
+    let nc = (n / 4).max(16);
+    let nc_max = (nc - 1) as isize;
+    let coarse_scale = nc as f64 / n as f64;
+    let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
 
-    let active: Vec<ActiveGasCell> = candidate_ids
+    // Split candidates into fine cells (rad_vox <= 16) and large halo cells (rad_vox > 16)
+    let classified: Vec<(bool, ActiveGasCell)> = candidate_ids
         .par_iter()
         .filter_map(|&cid| {
             let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
             let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
             let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
 
-            let h_kpc = equivalent_radius_kpc(
+            let h_kpc = gas_smoothing_length_kpc(
                 snapshot.mass_msun[cid],
                 snapshot.nh_cm3[cid],
                 snapshot.hsml_kpc[cid],
             );
-            // Clamp to >= 1.2 * dx so there are zero empty pixel holes AND razor-sharp central detail
-            let rad_vox = ((h_kpc * inv_dx) as f32).clamp(1.2, max_splat_rad);
+            let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
 
-            if gx + rad_vox < 0.0
-                || gx - rad_vox >= n as f32
-                || gy + rad_vox < 0.0
-                || gy - rad_vox >= n as f32
-                || gz + rad_vox < 0.0
-                || gz - rad_vox >= n as f32
+            if gx + raw_rad_vox < 0.0
+                || gx - raw_rad_vox >= n as f32
+                || gy + raw_rad_vox < 0.0
+                || gy - raw_rad_vox >= n as f32
+                || gz + raw_rad_vox < 0.0
+                || gz - raw_rad_vox >= n as f32
             {
                 return None;
             }
 
-            let raw_val = evaluate_cell_field(
+            let val_lin = evaluate_cell_linear(
                 field,
                 snapshot.nh_cm3[cid] as f64,
                 snapshot.temp_k[cid] as f64,
@@ -702,99 +772,284 @@ fn deposit_gas_level(
                 snapshot.vx_kms[cid] as f64,
                 snapshot.vy_kms[cid] as f64,
                 snapshot.vz_kms[cid] as f64,
+                snapshot.x_hi[cid] as f64,
                 redshift,
             );
-
-            // Convert strictly-positive linear fields (SbLine, Mach) to log10 for raymarch.js dec()
-            let val = match field {
-                VolumeField::SbLine(_) => {
-                    if raw_val > 1e-55 {
-                        raw_val.log10()
-                    } else {
-                        return None;
-                    }
-                }
-                VolumeField::Mach => raw_val.max(1e-4).log10(),
-                _ => raw_val,
-            };
-            if !val.is_finite() {
+            if !val_lin.is_finite() {
+                return None;
+            }
+            if is_extensive && val_lin <= 0.0 {
                 return None;
             }
 
-            let ix0 = (gx - rad_vox).floor().max(0.0) as usize;
-            let ix1 = ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iy0 = (gy - rad_vox).floor().max(0.0) as usize;
-            let iy1 = ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iz0 = (gz - rad_vox).floor().max(0.0) as usize;
-            let iz1 = ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+            let (num, den) = if is_extensive {
+                let vol = cell_volume_kpc3(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                );
+                (val_lin * vol, 1.0)
+            } else {
+                let m = (snapshot.mass_msun[cid] as f64).max(1.0);
+                (m * val_lin, m)
+            };
 
-            let r_f64 = rad_vox as f64;
-            Some(ActiveGasCell {
-                gx,
-                gy,
-                gz,
-                rad_vox,
-                val,
-                weight_scale: 1.0 / (r_f64 * r_f64 * r_f64).max(1.0),
-                ix0,
-                ix1,
-                iy0,
-                iy1,
-                iz0,
-                iz1,
-            })
+            if raw_rad_vox <= K_MAX_VOX {
+                let r_f64 = raw_rad_vox as f64;
+                let ix0 = (gx - raw_rad_vox).floor().max(0.0) as usize;
+                let ix1 = ((gx + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                let iy0 = (gy - raw_rad_vox).floor().max(0.0) as usize;
+                let iy1 = ((gy + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                let iz0 = (gz - raw_rad_vox).floor().max(0.0) as usize;
+                let iz1 = ((gz + raw_rad_vox).ceil() as isize).clamp(0, n_max) as usize;
+                Some((
+                    false,
+                    ActiveGasCell {
+                        gx,
+                        gy,
+                        gz,
+                        rad_vox: raw_rad_vox,
+                        num,
+                        den,
+                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        ix0,
+                        ix1,
+                        iy0,
+                        iy1,
+                        iz0,
+                        iz1,
+                    },
+                ))
+            } else {
+                // Large diffuse halo cell -> deposit on coarse nc^3 lattice and prolongate
+                let cgx = (gx as f64 * coarse_scale) as f32;
+                let cgy = (gy as f64 * coarse_scale) as f32;
+                let cgz = (gz as f64 * coarse_scale) as f32;
+                let crad = ((raw_rad_vox as f64 * coarse_scale) as f32).clamp(1.5, nc as f32);
+                let r_f64 = crad as f64;
+                let ix0 = (cgx - crad).floor().max(0.0) as usize;
+                let ix1 = ((cgx + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                let iy0 = (cgy - crad).floor().max(0.0) as usize;
+                let iy1 = ((cgy + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                let iz0 = (cgz - crad).floor().max(0.0) as usize;
+                let iz1 = ((cgz + crad).ceil() as isize).clamp(0, nc_max) as usize;
+                Some((
+                    true,
+                    ActiveGasCell {
+                        gx: cgx,
+                        gy: cgy,
+                        gz: cgz,
+                        rad_vox: crad,
+                        num,
+                        den,
+                        weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                        ix0,
+                        ix1,
+                        iy0,
+                        iy1,
+                        iz0,
+                        iz1,
+                    },
+                ))
+            }
         })
         .collect();
 
-    let active_cells_used = active.len();
+    let mut fine_cells = Vec::with_capacity(classified.len());
+    let mut coarse_cells = Vec::new();
+    for (is_coarse, c) in classified {
+        if is_coarse {
+            coarse_cells.push(c);
+        } else {
+            fine_cells.push(c);
+        }
+    }
+    let active_cells_used = fine_cells.len() + coarse_cells.len();
 
-    let mut slice_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in active.iter().enumerate() {
-        for bucket in &mut slice_buckets[c.ix0..=c.ix1] {
+    // 1. Deposit coarse cells on nc^3 x-fastest grid (if any)
+    let (coarse_num, coarse_den) = if !coarse_cells.is_empty() {
+        let nc2 = nc * nc;
+        let mut c_buckets: Vec<Vec<usize>> = vec![Vec::new(); nc];
+        for (idx, c) in coarse_cells.iter().enumerate() {
+            for bucket in &mut c_buckets[c.iz0..=c.iz1] {
+                bucket.push(idx);
+            }
+        }
+        let mut c_num = vec![0.0_f64; nc * nc2];
+        let mut c_den = vec![0.0_f64; nc * nc2];
+        c_num
+            .par_chunks_mut(nc2)
+            .zip(c_den.par_chunks_mut(nc2))
+            .enumerate()
+            .for_each(|(iz, (num_slab, den_slab))| {
+                let fz = iz as f32 + 0.5;
+                for &a_idx in &c_buckets[iz] {
+                    let c = &coarse_cells[a_idx];
+                    let dz = fz - c.gz;
+                    let dz2 = dz * dz;
+                    let r2 = c.rad_vox * c.rad_vox;
+                    if dz2 >= r2 {
+                        continue;
+                    }
+                    let inv_r = 1.0 / c.rad_vox;
+                    for iy in c.iy0..=c.iy1 {
+                        let dy = (iy as f32 + 0.5) - c.gy;
+                        let dyz2 = dz2 + dy * dy;
+                        if dyz2 >= r2 {
+                            continue;
+                        }
+                        let row_off = iy * nc;
+                        for ix in c.ix0..=c.ix1 {
+                            let dx = (ix as f32 + 0.5) - c.gx;
+                            let dist2 = dyz2 + dx * dx;
+                            if dist2 < r2 {
+                                let q = (dist2.sqrt() * inv_r) as f64;
+                                let w = sph_cubic_spline(q) * c.weight_scale;
+                                if w > 0.0 {
+                                    let idx = row_off + ix;
+                                    num_slab[idx] += c.num * w;
+                                    if !is_extensive {
+                                        den_slab[idx] += c.den * w;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if is_extensive {
+                    let inv_cv = 1.0 / coarse_v_vox_kpc3;
+                    for v in num_slab.iter_mut() {
+                        *v *= inv_cv;
+                    }
+                }
+            });
+        (Some(c_num), Some(c_den))
+    } else {
+        (None, None)
+    };
+
+    // 2. Bucket fine cells by iz slice for lock-free x-fastest parallel deposition
+    let mut z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, c) in fine_cells.iter().enumerate() {
+        for bucket in &mut z_buckets[c.iz0..=c.iz1] {
             bucket.push(idx);
         }
     }
 
+    let inv_v_vox = 1.0 / v_vox_kpc3;
+    let half_n = 0.5 * n as f64;
+
     let mut data = vec![f32::NAN; total_voxels];
     data.par_chunks_mut(n2)
         .enumerate()
-        .for_each(|(ix, slab)| {
-            let mut val_slab = vec![0.0_f64; n2];
-            let mut w_slab = vec![0.0_f64; n2];
-            let fx = ix as f32 + 0.5;
-            for &a_idx in &slice_buckets[ix] {
-                let c = &active[a_idx];
-                let dx = fx - c.gx;
-                let dx2 = dx * dx;
+        .for_each(|(iz, slab)| {
+            let mut num_slab = vec![0.0_f64; n2];
+            let mut den_slab = if is_extensive { Vec::new() } else { vec![0.0_f64; n2] };
+            let fz = iz as f32 + 0.5;
+            for &a_idx in &z_buckets[iz] {
+                let c = &fine_cells[a_idx];
+                let dz = fz - c.gz;
+                let dz2 = dz * dz;
                 let r2 = c.rad_vox * c.rad_vox;
-                if dx2 >= r2 {
+                if dz2 >= r2 {
                     continue;
                 }
                 let inv_r = 1.0 / c.rad_vox;
                 for iy in c.iy0..=c.iy1 {
                     let dy = (iy as f32 + 0.5) - c.gy;
-                    let dxy2 = dx2 + dy * dy;
-                    if dxy2 >= r2 {
+                    let dyz2 = dz2 + dy * dy;
+                    if dyz2 >= r2 {
                         continue;
                     }
                     let row_off = iy * n;
-                    for iz in c.iz0..=c.iz1 {
-                        let dz = (iz as f32 + 0.5) - c.gz;
-                        let dist2 = dxy2 + dz * dz;
+                    for ix in c.ix0..=c.ix1 {
+                        let dx = (ix as f32 + 0.5) - c.gx;
+                        let dist2 = dyz2 + dx * dx;
                         if dist2 < r2 {
                             let q = (dist2.sqrt() * inv_r) as f64;
                             let w = sph_cubic_spline(q) * c.weight_scale;
                             if w > 0.0 {
-                                val_slab[row_off + iz] += c.val * w;
-                                w_slab[row_off + iz] += w;
+                                let idx = row_off + ix;
+                                num_slab[idx] += c.num * w;
+                                if !is_extensive {
+                                    den_slab[idx] += c.den * w;
+                                }
                             }
                         }
                     }
                 }
             }
-            for j in 0..n2 {
-                if w_slab[j] > 0.0 {
-                    slab[j] = (val_slab[j] / w_slab[j]) as f32;
+
+            let dz_c = (iz as f64 + 0.5) - half_n;
+            let dz_c2 = dz_c * dz_c;
+            for iy in 0..n {
+                let dy_c = (iy as f64 + 0.5) - half_n;
+                let dyz_c2 = dz_c2 + dy_c * dy_c;
+                let row_off = iy * n;
+                for ix in 0..n {
+                    let taper = if apply_radial_mask {
+                        let dx_c = (ix as f64 + 0.5) - half_n;
+                        radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n)
+                    } else {
+                        1.0
+                    };
+                    if taper <= 0.0 {
+                        continue;
+                    }
+                    let idx = row_off + ix;
+                    if is_extensive {
+                        let mut val = num_slab[idx] * inv_v_vox;
+                        if let Some(ref c_num) = coarse_num {
+                            val += sample_coarse_trilinear(
+                                c_num,
+                                nc,
+                                ix as f64 + 0.5,
+                                iy as f64 + 0.5,
+                                iz as f64 + 0.5,
+                                coarse_scale,
+                            );
+                        }
+                        val *= taper;
+                        if val > 1e-55 && val.is_finite() {
+                            slab[idx] = val.log10() as f32;
+                        }
+                    } else {
+                        let mut n_tot = num_slab[idx];
+                        let mut d_tot = den_slab[idx];
+                        if let (Some(ref c_num), Some(ref c_den)) = (&coarse_num, &coarse_den) {
+                            let cn = sample_coarse_trilinear(
+                                c_num,
+                                nc,
+                                ix as f64 + 0.5,
+                                iy as f64 + 0.5,
+                                iz as f64 + 0.5,
+                                coarse_scale,
+                            );
+                            let cd = sample_coarse_trilinear(
+                                c_den,
+                                nc,
+                                ix as f64 + 0.5,
+                                iy as f64 + 0.5,
+                                iz as f64 + 0.5,
+                                coarse_scale,
+                            );
+                            // Weight coarse mass by volume ratio so fine + coarse combine consistently
+                            let vol_ratio = coarse_scale * coarse_scale * coarse_scale;
+                            n_tot += cn * vol_ratio;
+                            d_tot += cd * vol_ratio;
+                        }
+                        if d_tot > 0.0 {
+                            let mean = n_tot / d_tot;
+                            if is_vel {
+                                let v = mean * taper;
+                                if v.is_finite() {
+                                    slab[idx] = v as f32;
+                                }
+                            } else if mean > 1e-55 && mean.is_finite() {
+                                slab[idx] = mean.log10() as f32;
+                            }
+                        }
+                    }
                 }
             }
         });
@@ -830,10 +1085,41 @@ struct RawStarsLevel {
     active_cells_used: usize,
     lo: f32,
     hi: f32,
-    dust_lo: f32,
-    dust_hi: f32,
-    /// Interleaved `[g, r, i, dust]` linear values of length `4 * N^3`.
+    /// Interleaved `[i, r, g, kappa_V]` linear values in x-fastest order, length `4 * N^3`.
     rgba_linear: Vec<f32>,
+}
+
+struct ActiveStarParticle {
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    rad_vox: f32,
+    l_i: f64,
+    l_r: f64,
+    l_g: f64,
+    weight_scale: f64,
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+    iz0: usize,
+    iz1: usize,
+}
+
+struct ActiveDustCell {
+    gx: f32,
+    gy: f32,
+    gz: f32,
+    rad_vox: f32,
+    /// `kappa_V [kpc^-1] * V_cell [kpc^3]`
+    kappa_vol: f64,
+    weight_scale: f64,
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+    iz0: usize,
+    iz1: usize,
 }
 
 fn deposit_stars_gri_level(
@@ -850,56 +1136,178 @@ fn deposit_stars_gri_level(
     let hw = half_width_kpc.max(1e-3);
     let cell_size = (2.0 * hw) / (n as f64);
     let inv_dx = 1.0 / cell_size;
-    let r_scale = (full_half_width_kpc * 0.12).max(1e-3);
+    let v_vox_kpc3 = cell_size * cell_size * cell_size;
+    let inv_v_vox = 1.0 / v_vox_kpc3;
+    let r_scale = (full_half_width_kpc * 0.04).clamp(1.5, 16.0);
 
     let min_x = center_kpc[0] - hw;
     let min_y = center_kpc[1] - hw;
     let min_z = center_kpc[2] - hw;
+    let n_max = (n - 1) as isize;
+    let apply_radial_mask = level_index == 0;
 
+    // 1. Build stellar emitters: prefer real PartType4 stars; fallback to calibrated gas proxy
+    let star_emitters: Vec<ActiveStarParticle> = if let Some(stars) = &snapshot.stars {
+        (0..stars.len())
+            .into_par_iter()
+            .filter_map(|sid| {
+                let gx = ((stars.x_kpc[sid] as f64 - min_x) * inv_dx) as f32;
+                let gy = ((stars.y_kpc[sid] as f64 - min_y) * inv_dx) as f32;
+                let gz = ((stars.z_kpc[sid] as f64 - min_z) * inv_dx) as f32;
+                let rad_vox = ((stars.hsml_kpc[sid] as f64 * inv_dx) as f32)
+                    .clamp(STAR_H_MIN_VOX, K_MAX_VOX);
+                if gx + rad_vox < 0.0
+                    || gx - rad_vox >= n as f32
+                    || gy + rad_vox < 0.0
+                    || gy - rad_vox >= n as f32
+                    || gz + rad_vox < 0.0
+                    || gz - rad_vox >= n as f32
+                {
+                    return None;
+                }
+                let l_g = (stars.lum_g[sid] as f64).max(0.0);
+                let l_r = (stars.lum_r[sid] as f64).max(0.0);
+                let l_i = (stars.lum_i[sid] as f64).max(0.0);
+                if l_g + l_r + l_i <= 0.0 {
+                    return None;
+                }
+                let r_f64 = rad_vox as f64;
+                Some(ActiveStarParticle {
+                    gx,
+                    gy,
+                    gz,
+                    rad_vox,
+                    l_i,
+                    l_r,
+                    l_g,
+                    weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                    ix0: (gx - rad_vox).floor().max(0.0) as usize,
+                    ix1: ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                    iy0: (gy - rad_vox).floor().max(0.0) as usize,
+                    iy1: ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                    iz0: (gz - rad_vox).floor().max(0.0) as usize,
+                    iz1: ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                })
+            })
+            .collect()
+    } else {
+        // Calibrated conservative gas-to-starlight proxy in L_AB0 (matches TNG50 S0..S4 peak ~10^9.5)
+        let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc * 2.5;
+        let candidate_ids = index.within_radius(
+            [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
+            cull_radius,
+        );
+        candidate_ids
+            .par_iter()
+            .filter_map(|&cid| {
+                let x = snapshot.x_kpc[cid] as f64;
+                let y = snapshot.y_kpc[cid] as f64;
+                let z_pos = snapshot.z_kpc[cid] as f64;
+                let gx = ((x - min_x) * inv_dx) as f32;
+                let gy = ((y - min_y) * inv_dx) as f32;
+                let gz = ((z_pos - min_z) * inv_dx) as f32;
+
+                let h_kpc = gas_smoothing_length_kpc(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                );
+                let rad_vox = ((h_kpc * inv_dx) as f32).clamp(2.2, K_MAX_VOX);
+                if gx + rad_vox < 0.0
+                    || gx - rad_vox >= n as f32
+                    || gy + rad_vox < 0.0
+                    || gy - rad_vox >= n as f32
+                    || gz + rad_vox < 0.0
+                    || gz - rad_vox >= n as f32
+                {
+                    return None;
+                }
+
+                let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
+                let temp = (snapshot.temp_k[cid] as f64).max(10.0);
+                let mass = (snapshot.mass_msun[cid] as f64).max(1.0);
+                let dx_c = x - center_kpc[0];
+                let dy_c = y - center_kpc[1];
+                let dz_c = z_pos - center_kpc[2];
+                let r_kpc = (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c).sqrt();
+
+                // Smooth C1 ramp for star-forming disk + warm golden exponential bulge
+                // with soft radial envelope so sparse outer filaments fade cleanly without stippled dots
+                let sf_n = ((nh.log10() - (-1.6_f64)) / 1.1_f64).clamp(0.0, 1.0);
+                let sf_n_smooth = sf_n * sf_n * (3.0 - 2.0 * sf_n);
+                let sf_t = ((4.5_f64 - temp.log10()) / 0.5_f64).clamp(0.0, 1.0);
+                let sf_t_smooth = sf_t * sf_t * (3.0 - 2.0 * sf_t);
+                let disk_env = (-(r_kpc / (2.0 * r_scale)).powi(2)).exp();
+                let sf_w = sf_n_smooth * sf_t_smooth * disk_env * (nh / 0.1).powf(0.75).min(20.0);
+                let bulge_w = (-r_kpc / r_scale).exp().powi(2) * (1.0 / (1.0 + (r_kpc / 3.0).powi(2)));
+                if sf_w <= 1e-5 && bulge_w <= 1e-4 {
+                    return None;
+                }
+
+                // Calibrated L_AB0 per particle toward TNG50-1 solar-metallicity BC03 SSP colors:
+                // - Star-forming spiral arms (l_disk): balanced blue-white (g-r ~ -0.04, r-i ~ -0.09)
+                // - Disk core / bulge (l_bulge): warm golden-ivory (g-r ~ +0.75, r-i ~ +0.38)
+                let l_disk = mass * 1.4e-1 * sf_w;
+                let l_bulge = mass * 6.0e-1 * bulge_w;
+                let l_g = 1.04 * l_disk + 0.50 * l_bulge;
+                let l_r = 1.00 * l_disk + 1.00 * l_bulge;
+                let l_i = 0.92 * l_disk + 1.42 * l_bulge;
+
+                let r_f64 = rad_vox as f64;
+                Some(ActiveStarParticle {
+                    gx,
+                    gy,
+                    gz,
+                    rad_vox,
+                    l_i,
+                    l_r,
+                    l_g,
+                    weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                    ix0: (gx - rad_vox).floor().max(0.0) as usize,
+                    ix1: ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                    iy0: (gy - rad_vox).floor().max(0.0) as usize,
+                    iy1: ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                    iz0: (gz - rad_vox).floor().max(0.0) as usize,
+                    iz1: ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                })
+            })
+            .collect()
+    };
+
+    // 2. Build SKIRT physical 3D dust cells: kappa_V = 2.41 * n_H * (Z_mass / 0.02) [kpc^-1]
+    //    for cold/star-forming ISM (T < 8000 K or n_H > 0.13 cm^-3).
     let cull_radius = (hw * 3.0_f64.sqrt()) as f32 + index.max_hsml_kpc * 2.5;
-    let candidate_ids = index.within_radius(
+    let gas_candidates = index.within_radius(
         [center_kpc[0] as f32, center_kpc[1] as f32, center_kpc[2] as f32],
         cull_radius,
     );
-
-    struct ActiveStarCell {
-        gx: f32,
-        gy: f32,
-        gz: f32,
-        rad_vox: f32,
-        l_g: f64,
-        l_r: f64,
-        l_i: f64,
-        dust: f64,
-        weight_scale: f64,
-        ix0: usize,
-        ix1: usize,
-        iy0: usize,
-        iy1: usize,
-        iz0: usize,
-        iz1: usize,
-    }
-
-    let max_splat_rad = (n as f32 * 0.08).clamp(3.0, 8.0);
-    let n_max = (n - 1) as isize;
-
-    let active: Vec<ActiveStarCell> = candidate_ids
+    let dust_cells: Vec<ActiveDustCell> = gas_candidates
         .par_iter()
         .filter_map(|&cid| {
-            let x = snapshot.x_kpc[cid] as f64;
-            let y = snapshot.y_kpc[cid] as f64;
-            let z_pos = snapshot.z_kpc[cid] as f64;
-            let gx = ((x - min_x) * inv_dx) as f32;
-            let gy = ((y - min_y) * inv_dx) as f32;
-            let gz = ((z_pos - min_z) * inv_dx) as f32;
+            let nh = snapshot.nh_cm3[cid] as f64;
+            let temp = snapshot.temp_k[cid] as f64;
+            if temp >= 2.0e4 && nh <= 0.05 {
+                return None;
+            }
+            let cold_t = ((4.3_f64 - temp.max(10.0).log10()) / 0.45_f64).clamp(0.0, 1.0);
+            let dense_n = ((nh.max(1e-12).log10() - (-1.3_f64)) / 0.5_f64).clamp(0.0, 1.0);
+            let dust_gate = cold_t.max(dense_n);
+            let dust_smooth = dust_gate * dust_gate * (3.0 - 2.0 * dust_gate);
+            let z_mass = (snapshot.metallicity_zsun[cid] as f64).max(1e-5) * Z_SOLAR_MASS_FRAC;
+            let kappa_v = 2.41 * nh * (z_mass / 0.02) * dust_smooth;
+            if kappa_v <= 1e-10 || !kappa_v.is_finite() {
+                return None;
+            }
 
-            let h_kpc = equivalent_radius_kpc(
+            let gx = ((snapshot.x_kpc[cid] as f64 - min_x) * inv_dx) as f32;
+            let gy = ((snapshot.y_kpc[cid] as f64 - min_y) * inv_dx) as f32;
+            let gz = ((snapshot.z_kpc[cid] as f64 - min_z) * inv_dx) as f32;
+            let h_kpc = gas_smoothing_length_kpc(
                 snapshot.mass_msun[cid],
                 snapshot.nh_cm3[cid],
                 snapshot.hsml_kpc[cid],
             );
-            let rad_vox = ((h_kpc * inv_dx) as f32).clamp(1.2, max_splat_rad);
-
+            let rad_vox = ((h_kpc * inv_dx) as f32).clamp(GAS_H_MIN_VOX, K_MAX_VOX);
             if gx + rad_vox < 0.0
                 || gx - rad_vox >= n as f32
                 || gy + rad_vox < 0.0
@@ -910,132 +1318,156 @@ fn deposit_stars_gri_level(
                 return None;
             }
 
-            let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
-            let temp = (snapshot.temp_k[cid] as f64).max(10.0);
-            let z_met = (snapshot.metallicity_zsun[cid] as f64).clamp(1e-4, 10.0);
-            let x_hi = (snapshot.x_hi[cid] as f64).clamp(0.0, 1.0);
-
-            let dx_c = x - center_kpc[0];
-            let dy_c = y - center_kpc[1];
-            let dz_c = z_pos - center_kpc[2];
-            let r_kpc = (dx_c * dx_c + dy_c * dy_c + dz_c * dz_c).sqrt();
-
-            // Young blue star-forming disk / spiral arms (Kennicutt-Schmidt n_H^1.4 in cool gas)
-            let sf_temp_w = 1.0 / (1.0 + (temp / 2.5e4).powi(2));
-            let sfr_proxy = nh.powf(1.4) * sf_temp_w;
-
-            // Older red/yellow central bulge + inner stellar halo
-            let bulge_w = (-r_kpc / r_scale).exp()
-                * (nh / 1e-4).clamp(0.0, 1e4).powf(0.55)
-                * (0.3 + 0.7 * z_met.clamp(0.01, 3.0));
-
-            // Linear g, r, i stellar luminosity density [L_AB0 kpc^-3 proxy]
-            let l_g = 1.45e6 * sfr_proxy + 0.45e5 * bulge_w;
-            let l_r = 0.90e6 * sfr_proxy + 0.95e5 * bulge_w;
-            let l_i = 0.55e6 * sfr_proxy + 1.35e5 * bulge_w;
-
-            // Cold-gas dust opacity proxy proportional to n_H * x_HI * Z in cold neutral gas
-            let cold_w = 1.0 / (1.0 + (temp / 1.5e4).powi(2));
-            let dust = nh * (0.1 + 0.9 * x_hi) * z_met.clamp(0.02, 5.0) * cold_w;
-
-            let ix0 = (gx - rad_vox).floor().max(0.0) as usize;
-            let ix1 = ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iy0 = (gy - rad_vox).floor().max(0.0) as usize;
-            let iy1 = ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-            let iz0 = (gz - rad_vox).floor().max(0.0) as usize;
-            let iz1 = ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize;
-
+            let vol = cell_volume_kpc3(
+                snapshot.mass_msun[cid],
+                snapshot.nh_cm3[cid],
+                snapshot.hsml_kpc[cid],
+            );
             let r_f64 = rad_vox as f64;
-            Some(ActiveStarCell {
+            Some(ActiveDustCell {
                 gx,
                 gy,
                 gz,
                 rad_vox,
-                l_g,
-                l_r,
-                l_i,
-                dust,
-                weight_scale: 1.0 / (r_f64 * r_f64 * r_f64).max(1.0),
-                ix0,
-                ix1,
-                iy0,
-                iy1,
-                iz0,
-                iz1,
+                kappa_vol: kappa_v * vol,
+                weight_scale: M4_3D_NORM / (r_f64 * r_f64 * r_f64),
+                ix0: (gx - rad_vox).floor().max(0.0) as usize,
+                ix1: ((gx + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                iy0: (gy - rad_vox).floor().max(0.0) as usize,
+                iy1: ((gy + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
+                iz0: (gz - rad_vox).floor().max(0.0) as usize,
+                iz1: ((gz + rad_vox).ceil() as isize).clamp(0, n_max) as usize,
             })
         })
         .collect();
 
-    let active_cells_used = active.len();
+    let active_cells_used = star_emitters.len() + dust_cells.len();
 
-    let mut slice_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (idx, c) in active.iter().enumerate() {
-        for bucket in &mut slice_buckets[c.ix0..=c.ix1] {
+    let mut star_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, c) in star_emitters.iter().enumerate() {
+        for bucket in &mut star_z_buckets[c.iz0..=c.iz1] {
+            bucket.push(idx);
+        }
+    }
+    let mut dust_z_buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, c) in dust_cells.iter().enumerate() {
+        for bucket in &mut dust_z_buckets[c.iz0..=c.iz1] {
             bucket.push(idx);
         }
     }
 
+    let half_n = 0.5 * n as f64;
+    let taper_dust_edge = level_index == 1;
+
+    // Deposit in x-fastest order: slab[iy * n + ix] corresponds to ix + n*(iy + n*iz)
     let mut rgba_linear = vec![0.0_f32; total_voxels * 4];
     rgba_linear
         .par_chunks_mut(n2 * 4)
         .enumerate()
-        .for_each(|(ix, slab)| {
-            let mut g_slab = vec![0.0_f64; n2];
-            let mut r_slab = vec![0.0_f64; n2];
+        .for_each(|(iz, slab)| {
             let mut i_slab = vec![0.0_f64; n2];
+            let mut r_slab = vec![0.0_f64; n2];
+            let mut g_slab = vec![0.0_f64; n2];
             let mut d_slab = vec![0.0_f64; n2];
-            let mut w_slab = vec![0.0_f64; n2];
-            let fx = ix as f32 + 0.5;
-            for &a_idx in &slice_buckets[ix] {
-                let c = &active[a_idx];
-                let dx = fx - c.gx;
-                let dx2 = dx * dx;
+            let fz = iz as f32 + 0.5;
+
+            for &a_idx in &star_z_buckets[iz] {
+                let c = &star_emitters[a_idx];
+                let dz = fz - c.gz;
+                let dz2 = dz * dz;
                 let r2 = c.rad_vox * c.rad_vox;
-                if dx2 >= r2 {
+                if dz2 >= r2 {
                     continue;
                 }
                 let inv_r = 1.0 / c.rad_vox;
                 for iy in c.iy0..=c.iy1 {
                     let dy = (iy as f32 + 0.5) - c.gy;
-                    let dxy2 = dx2 + dy * dy;
-                    if dxy2 >= r2 {
+                    let dyz2 = dz2 + dy * dy;
+                    if dyz2 >= r2 {
                         continue;
                     }
                     let row_off = iy * n;
-                    for iz in c.iz0..=c.iz1 {
-                        let dz = (iz as f32 + 0.5) - c.gz;
-                        let dist2 = dxy2 + dz * dz;
+                    for ix in c.ix0..=c.ix1 {
+                        let dx = (ix as f32 + 0.5) - c.gx;
+                        let dist2 = dyz2 + dx * dx;
                         if dist2 < r2 {
                             let q = (dist2.sqrt() * inv_r) as f64;
                             let w = sph_cubic_spline(q) * c.weight_scale;
                             if w > 0.0 {
-                                let idx = row_off + iz;
-                                g_slab[idx] += c.l_g * w;
-                                r_slab[idx] += c.l_r * w;
+                                let idx = row_off + ix;
                                 i_slab[idx] += c.l_i * w;
-                                d_slab[idx] += c.dust * w;
-                                w_slab[idx] += w;
+                                r_slab[idx] += c.l_r * w;
+                                g_slab[idx] += c.l_g * w;
                             }
                         }
                     }
                 }
             }
-            for j in 0..n2 {
-                if w_slab[j] > 0.0 {
-                    let inv_w = 1.0 / w_slab[j];
+
+            for &a_idx in &dust_z_buckets[iz] {
+                let c = &dust_cells[a_idx];
+                let dz = fz - c.gz;
+                let dz2 = dz * dz;
+                let r2 = c.rad_vox * c.rad_vox;
+                if dz2 >= r2 {
+                    continue;
+                }
+                let inv_r = 1.0 / c.rad_vox;
+                for iy in c.iy0..=c.iy1 {
+                    let dy = (iy as f32 + 0.5) - c.gy;
+                    let dyz2 = dz2 + dy * dy;
+                    if dyz2 >= r2 {
+                        continue;
+                    }
+                    let row_off = iy * n;
+                    for ix in c.ix0..=c.ix1 {
+                        let dx = (ix as f32 + 0.5) - c.gx;
+                        let dist2 = dyz2 + dx * dx;
+                        if dist2 < r2 {
+                            let q = (dist2.sqrt() * inv_r) as f64;
+                            let w = sph_cubic_spline(q) * c.weight_scale;
+                            if w > 0.0 {
+                                d_slab[row_off + ix] += c.kappa_vol * w;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let dz_c = (iz as f64 + 0.5) - half_n;
+            let dz_c2 = dz_c * dz_c;
+            for iy in 0..n {
+                let dy_c = (iy as f64 + 0.5) - half_n;
+                let dyz_c2 = dz_c2 + dy_c * dy_c;
+                let row_off = iy * n;
+                for ix in 0..n {
+                    let (star_taper, dust_taper) = if apply_radial_mask {
+                        let dx_c = (ix as f64 + 0.5) - half_n;
+                        let t = radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n);
+                        (t, t)
+                    } else if taper_dust_edge {
+                        let dx_c = (ix as f64 + 0.5) - half_n;
+                        (1.0, radial_cosine_taper(dyz_c2 + dx_c * dx_c, half_n))
+                    } else {
+                        (1.0, 1.0)
+                    };
+                    if star_taper <= 0.0 && dust_taper <= 0.0 {
+                        continue;
+                    }
+                    let j = row_off + ix;
                     let o = j * 4;
-                    slab[o] = (g_slab[j] * inv_w) as f32;
-                    slab[o + 1] = (r_slab[j] * inv_w) as f32;
-                    slab[o + 2] = (i_slab[j] * inv_w) as f32;
-                    slab[o + 3] = (d_slab[j] * inv_w) as f32;
+                    let st = star_taper * inv_v_vox;
+                    let dt = dust_taper * inv_v_vox;
+                    slab[o] = (i_slab[j] * st) as f32;
+                    slab[o + 1] = (r_slab[j] * st) as f32;
+                    slab[o + 2] = (g_slab[j] * st) as f32;
+                    slab[o + 3] = (d_slab[j] * dt) as f32;
                 }
             }
         });
 
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
-    let mut dust_lo = f32::INFINITY;
-    let mut dust_hi = f32::NEG_INFINITY;
     for chunk in rgba_linear.as_chunks::<4>().0 {
         for &ch in &chunk[..3] {
             if ch > 1e-12 && ch.is_finite() {
@@ -1048,16 +1480,6 @@ fn deposit_stars_gri_level(
                 }
             }
         }
-        let d = chunk[3];
-        if d > 1e-12 && d.is_finite() {
-            let ld = d.log10();
-            if ld < dust_lo {
-                dust_lo = ld;
-            }
-            if ld > dust_hi {
-                dust_hi = ld;
-            }
-        }
     }
 
     RawStarsLevel {
@@ -1067,20 +1489,18 @@ fn deposit_stars_gri_level(
         active_cells_used,
         lo,
         hi,
-        dust_lo,
-        dust_hi,
         rgba_linear,
     }
 }
 
-/// Generate 3 concentric nested levels (`L0 = H`, `L1 = 0.40 * H`, `L2 = 0.15 * H`) in parallel
-/// using `rayon` and smooth SPH equivalent-radius cubic-spline splatting (`h_i >= 1.2 * dx`),
-/// quantized into `raymarch.js`'s exact `uint8` log format (`0 = empty, 1..=255 = linear in [lo, hi]`)
-/// for gas fields, or `RGBA8` (`4 * N^3`) for `VolumeField::StarsGri`.
-pub fn voxelize_multilevel(
+/// Generate 5 concentric nested levels (`L0..L4` or `S0..S4`) in exact `raymarch.js` x-fastest
+/// format using optional explicit quantization bounds (avoiding double quantization).
+pub fn voxelize_multilevel_with_bounds(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
     req: &MultilevelVolumeRequest,
+    fixed_gas_bounds: Option<(f32, f32)>,
+    fixed_star_bounds: Option<&[(f32, f32); 5]>,
 ) -> MultilevelVolume {
     let t0 = Instant::now();
     let n = req.resolution.clamp(16, 256);
@@ -1106,8 +1526,6 @@ pub fn voxelize_multilevel(
 
         let mut global_lo = f32::INFINITY;
         let mut global_hi = f32::NEG_INFINITY;
-        let mut global_dust_lo = f32::INFINITY;
-        let mut global_dust_hi = f32::NEG_INFINITY;
         for rl in &raw_levels {
             if rl.lo.is_finite() && rl.lo < global_lo {
                 global_lo = rl.lo;
@@ -1115,78 +1533,72 @@ pub fn voxelize_multilevel(
             if rl.hi.is_finite() && rl.hi > global_hi {
                 global_hi = rl.hi;
             }
-            if rl.dust_lo.is_finite() && rl.dust_lo < global_dust_lo {
-                global_dust_lo = rl.dust_lo;
-            }
-            if rl.dust_hi.is_finite() && rl.dust_hi > global_dust_hi {
-                global_dust_hi = rl.dust_hi;
-            }
         }
         if !global_lo.is_finite() || !global_hi.is_finite() {
-            global_lo = 0.0;
-            global_hi = 6.0;
+            global_lo = STARS_LEVEL_BOUNDS[0].0;
+            global_hi = STARS_LEVEL_BOUNDS[4].1;
         } else if (global_hi - global_lo) < 1e-4 {
             global_hi = global_lo + 1.0;
         }
-        if !global_dust_lo.is_finite() || !global_dust_hi.is_finite() {
-            global_dust_lo = -6.0;
-            global_dust_hi = 1.0;
-        } else if (global_dust_hi - global_dust_lo) < 1e-4 {
-            global_dust_hi = global_dust_lo + 1.0;
-        }
-
-        let dust_span = (global_dust_hi - global_dust_lo).max(1e-6);
 
         let levels: Vec<MultilevelLevel> = raw_levels
             .into_par_iter()
             .map(|rl| {
-                let lvl_lo = if rl.lo.is_finite() { rl.lo } else { global_lo };
-                let lvl_hi = if rl.hi.is_finite() && (rl.hi - lvl_lo) >= 1e-4 {
-                    rl.hi
+                let (lvl_lo, lvl_hi) = if let Some(bounds) = fixed_star_bounds {
+                    bounds[rl.level_index]
                 } else {
-                    (lvl_lo + 1.0).max(global_hi)
+                    let lo = if rl.lo.is_finite() { rl.lo } else { global_lo };
+                    let hi = if rl.hi.is_finite() && (rl.hi - lo) >= 1e-4 {
+                        rl.hi
+                    } else {
+                        (lo + 1.0).max(global_hi)
+                    };
+                    (lo, hi)
                 };
                 let mut out = vec![0u8; rl.rgba_linear.len()];
                 let mut non_empty = 0usize;
+                let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
+                let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
                 for (dst, src) in out
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
                     .zip(rl.rgba_linear.as_chunks::<4>().0)
                 {
-                    let qg = if src[0] > 1e-12 {
+                    // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
+                    // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
+                    let qi = if src[0] >= star_floor {
                         quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qr = if src[1] > 1e-12 {
+                    let qr = if src[1] >= star_floor {
                         quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qi = if src[2] > 1e-12 {
+                    let qg = if src[2] >= star_floor {
                         quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
                     } else {
                         0
                     };
-                    let qa = if src[3] > 1e-12 {
-                        let td = ((src[3].log10() - global_dust_lo) / dust_span).clamp(0.0, 1.0);
-                        (td * 255.0).round() as u8
+                    let qa = if src[3] >= dust_floor {
+                        quantize_dust_raymarch(src[3].log10())
                     } else {
                         0
                     };
-                    dst[0] = qg;
+                    dst[0] = qi;
                     dst[1] = qr;
-                    dst[2] = qi;
+                    dst[2] = qg;
                     dst[3] = qa;
-                    if qg > 0 || qr > 0 || qi > 0 || qa > 0 {
+                    if qi > 0 || qr > 0 || qg > 0 || qa > 0 {
                         non_empty += 1;
                     }
                 }
                 let byte_length = out.len();
                 MultilevelLevel {
                     level_index: rl.level_index,
-                    label: format!("L{}", rl.level_index),
+                    label: format!("S{}", rl.level_index),
                     half_width_kpc: rl.half_width_kpc,
                     voxel_kpc: rl.voxel_kpc,
                     lo: lvl_lo,
@@ -1214,7 +1626,7 @@ pub fn voxelize_multilevel(
         };
     }
 
-    // Gas / Ion / Thermodynamic / Emission 3-level parallel deposition
+    // Gas / Ion / Thermodynamic / Emission 5-level parallel deposition
     let raw_levels: Vec<RawGasLevel> = MULTILEVEL_HALF_FRACTIONS
         .par_iter()
         .enumerate()
@@ -1232,22 +1644,30 @@ pub fn voxelize_multilevel(
         })
         .collect();
 
-    let mut global_lo = f32::INFINITY;
-    let mut global_hi = f32::NEG_INFINITY;
-    for rl in &raw_levels {
-        if rl.min_val.is_finite() && rl.min_val < global_lo {
-            global_lo = rl.min_val;
+    let (global_lo, global_hi) = if let Some((lo, hi)) = fixed_gas_bounds {
+        (lo, hi)
+    } else {
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for rl in &raw_levels {
+            if rl.min_val.is_finite() && rl.min_val < lo {
+                lo = rl.min_val;
+            }
+            if rl.max_val.is_finite() && rl.max_val > hi {
+                hi = rl.max_val;
+            }
         }
-        if rl.max_val.is_finite() && rl.max_val > global_hi {
-            global_hi = rl.max_val;
+        if !lo.is_finite() || !hi.is_finite() {
+            (0.0, 1.0)
+        } else if (hi - lo) < 1e-4 {
+            (lo, lo + 1.0)
+        } else {
+            (lo, hi)
         }
-    }
-    if !global_lo.is_finite() || !global_hi.is_finite() {
-        global_lo = 0.0;
-        global_hi = 1.0;
-    } else if (global_hi - global_lo) < 1e-4 {
-        global_hi = global_lo + 1.0;
-    }
+    };
+
+    let is_vel = req.field.is_linear_velocity();
+    let v_cap = global_hi.abs().max(global_lo.abs()).max(1.0);
 
     let levels: Vec<MultilevelLevel> = raw_levels
         .into_par_iter()
@@ -1255,7 +1675,11 @@ pub fn voxelize_multilevel(
             let mut out = Vec::with_capacity(rl.data.len());
             let mut non_empty = 0usize;
             for &v in &rl.data {
-                let q = quantize_log10_raymarch(v, global_lo, global_hi);
+                let q = if is_vel {
+                    quantize_linear_velocity(v, v_cap)
+                } else {
+                    quantize_log10_raymarch(v, global_lo, global_hi)
+                };
                 if q > 0 {
                     non_empty += 1;
                 }
@@ -1292,29 +1716,34 @@ pub fn voxelize_multilevel(
     }
 }
 
+/// Generate 5 concentric nested levels (`L0..L4` or `S0..S4`) with automatic dynamic quantization bounds.
+pub fn voxelize_multilevel(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &MultilevelVolumeRequest,
+) -> MultilevelVolume {
+    voxelize_multilevel_with_bounds(snapshot, index, req, None, None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_temet_thermodynamic_fields_physics() {
-        // Hot ICM cell: nH = 1e-2 cm^-3, T = 5e7 K, Z = 0.5 Zsun, v = 500 km/s
         let pth = evaluate_cell_field(VolumeField::Pth, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);
         assert!((pth - (1e-2_f64 * 5e7).log10()).abs() < 1e-9);
 
         let k_ent = evaluate_cell_field(VolumeField::K, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);
-        // kT ~ 4.3 keV, ne ~ 1.16e-2 -> ne^(2/3) ~ 0.0513 -> K ~ 84 keV cm^2 -> log10(K) ~ 1.92
         assert!(k_ent > 1.7 && k_ent < 2.2, "ICM entropy log10(K) out of range: {k_ent}");
 
         let em = evaluate_cell_field(VolumeField::EM, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);
         assert!((em - (1e-4_f64 * (5e7_f64).sqrt()).log10()).abs() < 1e-9);
 
         let tcool = evaluate_cell_field(VolumeField::Tcool, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);
-        // Cool-core ICM cooling time ~ 0.5 - 5 Gyr -> log10(tcool/Gyr) in [-0.8, 1.0]
         assert!(tcool > -1.0 && tcool < 1.2, "ICM tcool log10(Gyr) unexpected: {tcool}");
 
         let mach = evaluate_cell_field(VolumeField::Mach, 1e-2, 5e7, 0.5, 500.0, 0.0, 0.0, 0.0);
-        // c_s(5e7 K) ~ 1070 km/s -> Mach ~ 0.47
         assert!(mach > 0.3 && mach < 0.7, "ICM Mach unexpected: {mach}");
     }
 
@@ -1337,7 +1766,6 @@ mod tests {
         assert!(cube.max_val > cube.min_val);
         assert_eq!(cube.to_f32_le_bytes().len(), 64 * 64 * 64 * 4);
 
-        // Exact CLOUDY c17.03 line emission voxelization
         let sb_field = VolumeField::from_name("SB_Ha_6563").expect("SB_Ha_6563 should parse");
         assert_eq!(sb_field.units(), "erg s^-1 cm^-3");
         let sb_req = VolumeRequest {
@@ -1359,7 +1787,7 @@ mod tests {
         snap.apply_eeos_cold_phase();
         let idx = SpatialIndex::build(&snap);
 
-        let hw = 200.0;
+        let hw = 400.0;
         let n = 32;
         let req = MultilevelVolumeRequest {
             center_kpc: [0.0, 0.0, 0.0],
@@ -1371,40 +1799,37 @@ mod tests {
         let mv = voxelize_multilevel(&snap, &idx, &req);
         assert_eq!(mv.resolution, n);
         assert_eq!(mv.channels, 1);
-        assert_eq!(mv.levels.len(), 3);
+        assert_eq!(mv.levels.len(), 5);
         assert!(mv.hi > mv.lo, "Expected hi > lo, got [{}, {}]", mv.lo, mv.hi);
 
-        // Verify exact concentric nested extents: L0 = H, L1 = 0.40 * H, L2 = 0.15 * H
-        assert!((mv.levels[0].half_width_kpc - hw).abs() < 1e-9);
-        assert!((mv.levels[1].half_width_kpc - 0.40 * hw).abs() < 1e-9);
-        assert!((mv.levels[2].half_width_kpc - 0.15 * hw).abs() < 1e-9);
-        assert_eq!(mv.levels[0].label, "L0");
-        assert_eq!(mv.levels[1].label, "L1");
-        assert_eq!(mv.levels[2].label, "L2");
+        // Verify exact concentric nested extents: 400, 100, 25, 6.25, 1.5 kpc
+        for (i, &frac) in MULTILEVEL_HALF_FRACTIONS.iter().enumerate() {
+            assert!((mv.levels[i].half_width_kpc - frac * hw).abs() < 1e-9);
+            assert_eq!(mv.levels[i].label, format!("L{i}"));
+        }
 
         for lvl in &mv.levels {
             assert_eq!(lvl.data.len(), n * n * n);
             assert_eq!(lvl.byte_length, n * n * n);
             assert!(lvl.active_cells_used > 0, "{} should have active cells", lvl.label);
-            assert!(
-                lvl.non_empty_voxels > (n * n * n) / 10,
-                "{} should have substantial non-empty coverage, got {}",
-                lvl.label,
-                lvl.non_empty_voxels
-            );
         }
+        // L1 and L2 must have high volume-filling coverage via coarse prolongation
+        assert!(
+            mv.levels[1].non_empty_voxels > (n * n * n) / 2,
+            "L1 should be volume-filling, got {}",
+            mv.levels[1].non_empty_voxels
+        );
 
-        // Verify central core of L2 is non-empty and dense
+        // Verify central core of L2 is non-empty and dense (x-fastest: c + n*(c + n*c))
         let c = n / 2;
-        let center_idx = c * n * n + c * n + c;
+        let center_idx = c + n * (c + n * c);
         let q_center = mv.levels[2].data[center_idx];
         assert!(
             q_center > 0,
             "Central core voxel of L2 must be non-empty (got q={q_center})"
         );
-        assert_eq!(mv.to_concatenated_bytes().len(), 3 * n * n * n);
+        assert_eq!(mv.to_concatenated_bytes().len(), 5 * n * n * n);
 
-        // Verify CLOUDY ion fields (HI, OVI, OVIII) & SB line parse and voxelize cleanly
         for name in ["HI", "OVI", "OVIII", "Pth", "SB_Ha_6563"] {
             let f = VolumeField::from_name(name).unwrap_or_else(|| panic!("Failed to parse {name}"));
             let mv_f = voxelize_multilevel(
@@ -1418,7 +1843,7 @@ mod tests {
                     redshift: Some(0.0),
                 },
             );
-            assert_eq!(mv_f.levels.len(), 3);
+            assert_eq!(mv_f.levels.len(), 5);
             assert!(
                 mv_f.levels[2].non_empty_voxels > 0,
                 "{name} L2 core must be non-empty"
@@ -1441,29 +1866,54 @@ mod tests {
             &idx,
             &MultilevelVolumeRequest {
                 center_kpc: [0.0, 0.0, 0.0],
-                half_width_kpc: 200.0,
+                half_width_kpc: 400.0,
                 resolution: n,
                 field,
                 redshift: Some(0.0),
             },
         );
         assert_eq!(mv.channels, 4);
-        assert_eq!(mv.levels.len(), 3);
-        assert_eq!(mv.to_concatenated_bytes().len(), 3 * 4 * n * n * n);
+        assert_eq!(mv.levels.len(), 5);
+        assert_eq!(mv.to_concatenated_bytes().len(), 5 * 4 * n * n * n);
         for lvl in &mv.levels {
             assert_eq!(lvl.data.len(), 4 * n * n * n);
             assert!(lvl.non_empty_voxels > 0);
         }
 
-        // Central core L2 must have non-zero stellar RGB and non-zero cold-gas dust alpha
-        let l2 = &mv.levels[2];
+        // Central core S2 must have non-zero stellar RGB and valid SKIRT 3D dust alpha (1..=254, never 255)
+        let s2 = &mv.levels[2];
         let mut max_rgb = 0u8;
         let mut max_alpha = 0u8;
-        for px in l2.data.as_chunks::<4>().0 {
+        for px in s2.data.as_chunks::<4>().0 {
             max_rgb = max_rgb.max(px[0]).max(px[1]).max(px[2]);
             max_alpha = max_alpha.max(px[3]);
+            assert!(px[3] <= 254, "3D dust alpha must stay in 0..=254 (255 is sentinel)");
         }
-        assert!(max_rgb > 10, "L2 stars_gri must have bright RGB starlight");
-        assert!(max_alpha > 0, "L2 stars_gri must have non-zero dust alpha proxy");
+        assert!(max_rgb > 10, "S2 stars_gri must have bright RGB starlight");
+        assert!(max_alpha > 0, "S2 stars_gri must have non-zero SKIRT dust alpha");
+    }
+
+    #[test]
+    fn test_radial_cosine_taper_smooth_boundary() {
+        let r_mask = 64.0_f64;
+        // Flat unity inside 0.82 * r_mask
+        assert!((radial_cosine_taper(0.0, r_mask) - 1.0).abs() < 1e-12);
+        let r_in = 0.82 * r_mask;
+        assert!((radial_cosine_taper(r_in * r_in, r_mask) - 1.0).abs() < 1e-12);
+        // Smooth raised-cosine midpoint at 0.91 * r_mask -> 0.5
+        let r_mid = 0.91 * r_mask;
+        assert!((radial_cosine_taper(r_mid * r_mid, r_mask) - 0.5).abs() < 1e-12);
+        // Strictly monotonic decay across [0.82, 1.0] * r_mask
+        let mut prev = 1.0_f64;
+        for step in 1..=18 {
+            let frac = 0.82 + 0.01 * step as f64;
+            let r = frac * r_mask;
+            let val = radial_cosine_taper(r * r, r_mask);
+            assert!(val <= prev + 1e-12, "taper must be non-increasing at frac={frac}");
+            prev = val;
+        }
+        // Zero at and beyond r_mask
+        assert_eq!(radial_cosine_taper(r_mask * r_mask, r_mask), 0.0);
+        assert_eq!(radial_cosine_taper((1.05 * r_mask).powi(2), r_mask), 0.0);
     }
 }

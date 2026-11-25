@@ -47,7 +47,7 @@ let _lutBase = null;
  * Lazy-fetch and parse CLOUDY c17.03 emissivity binary LUT + metadata.
  * Memoized per base URL so it is fetched at most once per session.
  */
-export function loadCloudyLut(baseUrl = "data/") {
+export function loadCloudyLut(baseUrl = new URL("../data/", import.meta.url).href) {
   const base = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
   if (_lutPromise && _lutBase === base) return _lutPromise;
   _lutBase = base;

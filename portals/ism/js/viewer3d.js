@@ -481,7 +481,7 @@ const isMobile = () => {
   try { const q = new URLSearchParams(location.search).get("gpu"); if (q === "full") return false; if (q === "lite") return true; } catch { /* no URL */ }
   if (pageTier()) return pageTier() !== "high";
   try { if (sessionStorage.getItem(LITE_KEY) === "1") return true; } catch { /* private mode */ }
-  if (matchMedia("(max-width: 720px)").matches) return true;
+  if (window.self === window.top && matchMedia("(max-width: 720px)").matches) return true;
   if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return true;
   if (navigator.userAgentData?.mobile) return true;
   if (/Android|iPhone|iPad|iPod|Mobile|Silk|Kindle/i.test(navigator.userAgent || "")) return true;
@@ -642,16 +642,16 @@ async function create(app, opts = {}) {
       ${(t => `<button type="button" class="v3c-btn v3c-wide" id="v3-head" data-testid="v3-head" aria-pressed="false" data-tip="${t ? "Head, hands or tilt." : "Head steers, hands act."} Your camera video stays on your device."><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/></svg><span>Hands-free</span></button>`)(matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches)}</div>
       <div class="v3c-pair v3c-save-row"><button type="button" class="v3c-btn v3c-wide" id="v3-save-open" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" data-tip="Save publication PNG, vector SVG or PDF, or HTML snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg><span>Save view</span></button>
       <button type="button" class="v3c-btn v3c-wide" id="v3-copy-link" data-tip="Copy a link to this exact 3D camera view"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6.6 9.4 9.4 6.6"/><path d="M7.4 4.6 8.6 3.4a2.6 2.6 0 0 1 3.7 3.7l-1.2 1.2M8.6 11.4l-1.2 1.2a2.6 2.6 0 0 1-3.7-3.7l1.2-1.2"/></svg><span>Copy link</span></button></div>
-      <div class="v3c-row v3c-pvrow" id="v3-pv-row"><span class="lab">centre</span><div class="v3c-btns v3c-pvb"><button type="button" class="v3c-btn" id="v3-pv-gal" aria-pressed="true" data-tip="Orbit about the galaxy centre (C); double-click elsewhere to move">galaxy</button><button type="button" class="v3c-btn" id="v3-pv-ray" aria-pressed="false" data-tip="Orbit about the selected sightline's closest point">ray</button></div></div>
-      <details id="v3-pv-more"><summary data-tip="Type an orbit centre in kpc, galaxy box axes">kpc</summary><form class="v3tf-g v3c-pvxyz" id="v3-pv-form"><input id="v3-pv-x" type="number" step="1" min="-400" max="400" aria-label="centre x, kpc" placeholder="x" data-tip="x in kpc from the galaxy centre"><input id="v3-pv-y" type="number" step="1" min="-400" max="400" aria-label="centre y, kpc" placeholder="y" data-tip="y in kpc from the galaxy centre"><input id="v3-pv-z" type="number" step="1" min="-400" max="400" aria-label="centre z, kpc" placeholder="z" data-tip="z in kpc from the galaxy centre"><button type="submit" class="v3c-btn" data-tip="Move the orbit centre there">go</button></form></details></section>
+      <div class="v3c-row v3c-pvrow" id="v3-pv-row"><span class="lab">centre</span><div class="v3c-btns v3c-pvb"><button type="button" class="v3c-btn" id="v3-pv-gal" aria-pressed="true" data-tip="Orbit about the ISM box centre (C); double-click elsewhere to move">volume</button><button type="button" class="v3c-btn" id="v3-pv-ray" aria-pressed="false" data-tip="Orbit about the selected sightline's closest point">ray</button></div></div>
+      <details id="v3-pv-more"><summary data-tip="Type an orbit centre in pc, ISM box axes">pc</summary><form class="v3tf-g v3c-pvxyz" id="v3-pv-form"><input id="v3-pv-x" type="number" step="1" min="-1000" max="1000" aria-label="centre x, pc" placeholder="x" data-tip="x in pc from the box centre"><input id="v3-pv-y" type="number" step="1" min="-1000" max="1000" aria-label="centre y, pc" placeholder="y" data-tip="y in pc from the box centre"><input id="v3-pv-z" type="number" step="1" min="-1000" max="1000" aria-label="centre z, pc" placeholder="z" data-tip="z in pc from the box centre"><button type="submit" class="v3c-btn" data-tip="Move the orbit centre there">go</button></form></details></section>
     <section class="v3c-card" data-group="layers" data-tab="layers"><h2>Layers</h2>
       <div class="v3c-row"><label for="v3-gasmix">gas</label><input id="v3-gasmix" type="range" min="0" max="1" step="0.05" data-tip="Strength of the gas layer; 0 hides it"><output id="v3-gasmix-o" for="v3-gasmix"></output></div>
-      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-stars" data-tip="Starlight as a g, r, i colour composite, asinh stretched">stars</label><input id="v3-starmix" type="range" min="0" max="1" step="0.05" aria-label="star layer" data-tip="Strength of the star layer"><output id="v3-starmix-o" for="v3-starmix"></output></div>
-      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-dust" checked data-tip="Attenuate starlight through cold dust lanes along the ray">dust lanes</label></div>
+      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-stars" data-tip="Embedded starlight as a g, r, i colour composite, asinh stretched">stars</label><input id="v3-starmix" type="range" min="0" max="1" step="0.05" aria-label="star layer" data-tip="Strength of the star layer"><output id="v3-starmix-o" for="v3-starmix"></output></div>
+      <div class="v3c-row"><label class="lab"><input type="checkbox" id="v3-dust" checked data-tip="Attenuate starlight through cold dust along the ray">dust lanes</label></div>
       <div class="v3c-row"><label for="v3-dust-law">dust law</label><select id="v3-dust-law" data-tip="Dust radiative transfer law: SKIRT, Temet MW, Calzetti, CCM89, or Pei"><option value="skirt">SKIRT (THEMIS + HG)</option><option value="temet">Temet MW (Cardelli+89)</option><option value="calzetti">Calzetti+00 starburst</option><option value="cardelli">Milky Way (CCM89)</option><option value="pei">FIRE Studio (Pei+92)</option></select></div>
       <details><summary>star brightness</summary><div class="v3c-row"><label for="v3-mu0">μ₀ base</label><input id="v3-mu0" type="range" min="17" max="26" step="0.1" data-tip="Asinh stretch level, mag/arcsec²; higher shows fainter starlight"><output id="v3-mu0-o" for="v3-mu0"></output></div></details>
       <div class="v3c-row"><label for="v3-lines">lines</label><select id="v3-lines" data-tip="Which sightlines to draw in 3D"><option value="selected">selected only</option><option value="showcase">highlights + your rays</option><option value="all">all</option><option value="none">none</option></select></div>
-      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the R200c ring and the disk normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show a length scale in kpc">scale bar</label></div></section></div>
+      <div class="v3c-sw"><label><input type="checkbox" id="v3-guides" data-tip="Draw the characteristic scale ring and box normal">guides</label><label><input type="checkbox" id="v3-scale" checked data-tip="Show physical length scale bar">scale bar</label></div></section></div>
     <div class="v3c-col" data-col="b"><section class="v3c-card" data-group="mode" data-tab="view"><h2>Mode</h2>
       <div id="v3-mode" class="v3c-seg" role="radiogroup" aria-label="Render mode"><label><input type="radio" name="v3-mode" value="integral" data-testid="v3-mode-integral" data-tip="Projected map: column or weighted mean along each ray"><span>integral</span></label>
         <label><input type="radio" name="v3-mode" value="emission" data-testid="v3-mode-emission" data-tip="CLOUDY c17.03 line surface brightness in erg s^-1 cm^-2 arcsec^-2"><span>emission</span></label>
@@ -703,11 +703,13 @@ async function create(app, opts = {}) {
   const AA = (devicePixelRatio || 1) < 1.5;
   const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
+  const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
+  const isSoftGL = /SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
-  const calcPR = () => Math.min(devicePixelRatio || 1, lowTier ? 0.75 : mobile ? 1.0 : 1.5) * cssZoom();
-  let PR = calcPR(), exactPR = PR, accMax = 8;
+  const calcPR = () => Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom());
+  let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
   const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
   const EXACT_MS = 100;
@@ -778,13 +780,7 @@ float starDustAt(vec3 p, int l) {
   return decDust(sa * 255.0); }
 float dustDiskKv(vec3 p, vec3 sv, float gv, float kvRaw) {
   if (kvRaw >= 0.0) return kvRaw;
-  float rDisk = length(p.xy);
-  if (rDisk > 22.0 || abs(p.z) > 0.6) return 0.0;
-  float mid = exp(-0.5 * (p.z / 0.12) * (p.z / 0.12));
-  float gasKv = gv > 0.08 ? clamp(1.8 * pow(gv - 0.08, 0.75), 0.0, 4.0) : 0.0;
-  float yb = max(sv.b - 0.65 * sv.r, 0.0);
-  float sfKv = yb > 1e3 ? clamp(0.45 * (log2(yb) / LOG2_10 - 3.0), 0.0, 2.2) : 0.0;
-  return mid * (gasKv + sfKv);
+  return 0.0;
 }
 vec3 starAt(vec3 p, int l) {`)
     .replace("if (uStarKnee > 0.0 && m > uStarKnee) { float k = uStarKnee, r = 1.0 - k; c *= (k + r * (1.0 - exp(-(m - k) / r))) / m; }\n  else if (m > 1.0) c /= m;",
@@ -810,14 +806,19 @@ vec3 starAt(vec3 p, int l) {`)
     .replace("vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);",
       `vec3 star0 = starOn ? uStarMix * lupton(sumS0) : vec3(0.0);
   vec3 starPre = starOn ? uStarMix * lupton(sumS) : vec3(0.0);
-  vec3 tBand = clamp(sumS / max(sumS0, vec3(1e-5)), 0.0, 1.0);
-  float tBol = clamp(dot(sumS, vec3(0.30, 0.45, 0.25)) / max(dot(sumS0, vec3(0.30, 0.45, 0.25)), 1e-5), 0.0, 1.0);
+  vec3 tBand = vec3(
+    sumS0.r > 1e-30 ? clamp(sumS.r / sumS0.r, 0.0, 1.0) : 1.0,
+    sumS0.g > 1e-30 ? clamp(sumS.g / sumS0.g, 0.0, 1.0) : 1.0,
+    sumS0.b > 1e-30 ? clamp(sumS.b / sumS0.b, 0.0, 1.0) : 1.0
+  );
+  float bol0 = dot(sumS0, vec3(0.30, 0.45, 0.25));
+  float tBol = bol0 > 1e-30 ? clamp(dot(sumS, vec3(0.30, 0.45, 0.25)) / bol0, 0.0, 1.0) : 1.0;
   vec3 redd = clamp(tBand / max(tBol, 1e-4), 0.35, 1.35);
   float coreGrey = clamp(tBol / 0.35, 0.0, 1.0);
   vec3 reddEff = 1.0 + (redd - 1.0) * (0.30 + 0.70 * coreGrey);
-  vec3 star = (starOn && uDust > 0.0 && sumS0 != vec3(0.0)) ? clamp(0.35 * starPre + 0.65 * (star0 * (0.10 + 0.90 * pow(tBol, 0.62)) * reddEff), 0.0, 1.0) : starPre;`)
+  vec3 star = (starOn && uDust > 0.0 && bol0 > 1e-30) ? clamp(0.35 * starPre + 0.65 * (star0 * (0.10 + 0.90 * pow(tBol, 0.62)) * reddEff), 0.0, 1.0) : starPre;`)
     .replace("float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);",
-      "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), dustT = (starOn && uDust > 0.0 && sumS0 != vec3(0.0)) ? clamp((sumS.r + sumS.g + sumS.b) / max(sumS0.r + sumS0.g + sumS0.b, 1e-5), 0.0, 1.0) : 1.0;")
+      "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.015, 0.09, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
       "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));");
   const half = lv => {
@@ -997,7 +998,9 @@ vec3 starAt(vec3 p, int l) {`)
     }
     return emisLine;
   }
-  const layer = {stars: !mobile && hasStars, dust: true, dustLaw: "skirt", gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
+  const ismObjTag = String(app.config?.galaxy?.subhalo_id || manifest?.galaxy?.subhalo_id || "");
+  const isHydroOnlyIsm = !/STARFORGE/i.test(ismObjTag);
+  const layer = {stars: !mobile && hasStars && !isHydroOnlyIsm, dust: true, dustLaw: "skirt", gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
     balance: manifest?.stars?.display?.balance ?? [1, 1, 1]};
   const tf = {integral: {}, emission: {}, volume: {}};   // per mode, per species: {lo, hi, opacity, cmap}
   /* tf3d: transfer-function (TF) volume mode, THOR (Byrohl & Nelson 2025) sec. 3.5.3: per field a tf.js state; a field
@@ -1270,7 +1273,7 @@ vec3 starAt(vec3 p, int l) {`)
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       if (!ok) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; FADE.delete(slot[i]); return; }
-      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
+      if (cur !== tex) { U[slot[i]].value = tex; if (reduced() || isSoftGL || !FADE.has("init:" + slot[0]) || winChanged || (wInstant && slot === SLOT.w)) { haveVec[comp] = 1; FADE.delete(slot[i]); } else { haveVec[comp] = 0.001; FADE.set(slot[i], now); } } };
     const vel = isVel(species), emis = mode === "emission" && !vel, wk = wKey(species);
     for (let i = 0; i < 3; i++) {
       const gL = gWin[i], sL = sWin[i];
@@ -1319,18 +1322,19 @@ vec3 starAt(vec3 p, int l) {`)
   let lastLod = "";
   function lodStatus() {
     const lv = levels(), mark = s => (s === "bound" ? "✓" : s === "loading" ? "…" : "–");
+    const activeLabel = mode === "emission" ? (emisLineOf(emisLine)?.label || emisLine) : lab(species);
     /* Phase 3 (C12): one fact per line, no dot separators */
-    let t = species ? `gas ${lab(species)}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
+    let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
       `\nGPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
-    if (species && (!wanted || wanted === species)) {
+    if ((species || mode === "emission") && (!wanted || wanted === species)) {
       const rest = plan.filter(x => !TEX.has(x) && !failed.has(x));
       if (rest.length && (!msgEl.textContent || msgEl.dataset.prog)) {
         const tot2 = rest.reduce((a, x) => a + (PROG.get(x)?.total ?? dlBytes(x)), 0), got2 = rest.reduce((a, x) => a + (PROG.get(x)?.got ?? 0), 0);
         const lvls = [...new Set(rest.map(x => x.split("|")[2]))].join(", ");
-        say(`${lab(species)} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true); }
+        say(`${activeLabel} shown, loading ${lvls} for this view, ${mb(got2)} of ${mb(tot2)}`, false, false, "", true); }
       else if (!rest.length) clearProg(); }
   }
   const cubeOf = key => { const [kind, kk, L] = key.split("|"); return kind === "stars" ? manifest?.stars?.cubes?.[L] : manifest?.gas?.fields?.[kk]?.cubes?.[L]; };
@@ -1671,8 +1675,8 @@ vec3 starAt(vec3 p, int l) {`)
     const uStr = units ? ` [${esc(pretty(units))}]` : "";
     const elLine = emis ? emisLineOf(emisLine) : null;
     L.querySelector(".ttl").innerHTML = emis ? `<span>${esc(elLine.label)} log₁₀ SB [erg s⁻¹ cm⁻² arcsec⁻²]</span><span class="v3d-badge">CLOUDY c17.03</span>`
-      : integ ? `log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}`
-      : `log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume`;
+      : integ ? `<span>log₁₀ ${COL_HTML[species] || esc(COL_TXT[species] || `N(${lab(species)})`)}${uStr}</span>`
+      : `<span>log₁₀ ${VOL_HTML[species] || esc(isIon(species) ? `n(${lab(species)})` : lab(species))}${uStr}, volume</span>`;
     L.querySelector(".bar").style.background = cssGradient(s.cmap);
     /* tf3d: in TF mode the bar is the transfer function itself (colour at its opacity over the stage) over the TF window */
     let lo = s.lo, hi = s.hi;
@@ -1686,7 +1690,7 @@ vec3 starAt(vec3 p, int l) {`)
       sp.style.left = Math.min(96, Math.max(4, 100 * (v - lo) / span)) + "%"; sp.textContent = (v < -1e-9 ? "−" : "") + Math.abs(+v.toFixed(1)); tk.appendChild(sp); }
     legendTail(L); }
   function legendTail(L) {
-    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !manifest.stars; lastMuTxt = ""; starLegend();
+    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !manifest.stars || isHydroOnlyIsm; lastMuTxt = ""; starLegend();
     /* final: with the gas layer at 0 the gas colour bar describes nothing on screen: hide it (and the legend, if stars are off too) */
     const gasOn = layer.gasMix > 0; for (const s2 of [".ttl", ".bar", ".ticks"]) L.querySelector(s2).hidden = !gasOn;
     if (!gasOn) { L.querySelector(".ends").hidden = true; L.querySelector(".off").hidden = true; if (!layer.stars) L.hidden = true; } }
@@ -1729,7 +1733,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
-    U.uSpv.value = th ? THUMB.spv : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = exact || useMovingExact ? 1 : 0;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() / boxScale < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
@@ -1741,7 +1745,7 @@ vec3 starAt(vec3 p, int l) {`)
     renderer.getDrawingBufferSize(accSize); U.uPxAng.value = 2 * Math.tan(camera.fov * Math.PI / 360) / Math.max(accSize.y, 1);
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
     const dT = camera.position.distanceTo(controls.target), nearD = U.uMode.value === 1 ? Math.min(dT * 0.12, 12.0 * boxScale) : 0; U.uNear.value.set(0.35 * nearD, nearD);
-    if (exact) {
+    if (exact && !isSoftGL) {
       if (accRT.width !== accSize.x || accRT.height !== accSize.y) { accRT.setSize(accSize.x, accSize.y); accK = 0; }
       const k = accK, [sx, sy] = SUB[k % ACC_N]; U.uSub.value.set(2 * sx / accSize.x, 2 * sy / accSize.y); U.uAccW.value = 1 / (k + 1);
       renderer.setRenderTarget(accRT); if (k === 0) renderer.clear(true, false, false);
@@ -1824,7 +1828,7 @@ vec3 starAt(vec3 p, int l) {`)
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
   function calibrate() {
-    if (docked !== "full") return;     // Phase 3: calibrated on the full stage only (dock() calls it)
+    if (docked !== "full" || isSoftGL) return;     // Phase 3: calibrated on the full stage only (dock() calls it)
     const sig = JSON.stringify(levels()) + (isFs() ? "|fs" : ""); if (!species || sig === calibrated) return; calibrated = sig;
     if (calPoll) { cancelAnimationFrame(calPoll); calPoll = 0; }
     const gl = renderer.getContext?.(), tq = gl?.getExtension?.("EXT_disjoint_timer_query_webgl2");
@@ -1951,10 +1955,10 @@ vec3 starAt(vec3 p, int l) {`)
     const e = selId && app.entry(selId), onRay = off && hasEnds(e) && V3(rayPivot(e.p0, e.p1)).distanceTo(controls.target) < 1;
     q("#v3-pv-ray").setAttribute("aria-pressed", String(!!onRay)); q("#v3-pv-ray").disabled = !hasEnds(e);
     if (!url) return;
-    for (const [i, a] of ["x", "y", "z"].entries()) { const inp = q("#v3-pv-" + a); if (document.activeElement !== inp) inp.value = off ? String(Math.round(p[i])) : ""; }
+    for (const [i, a] of ["x", "y", "z"].entries()) { const inp = q("#v3-pv-" + a); if (document.activeElement !== inp) inp.value = off ? String(Math.round(p[i] * 1000)) : ""; }
     const val = formatPivot(p);
     if (val !== pivotUrlLast) { pivotUrlLast = val;
-      if (pivotWhy) announce(off ? `Orbit centre ${p.map(x => fmtKpc(x)).join(", ")} kpc${pivotWhy === "ray" ? ", on the sightline" : ""}` : "Orbit centre back on the galaxy");
+      if (pivotWhy) announce(off ? `Orbit centre ${p.map(x => fmtLenKpc(x)).join(", ")}${pivotWhy === "ray" ? ", on the sightline" : ""}` : "Orbit centre back on the box centre");
       try { const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !x.startsWith("pv="));
         if (val) parts.push("pv=" + val);
         const search = parts.length ? "?" + parts.join("&") : "";
@@ -2122,7 +2126,7 @@ vec3 starAt(vec3 p, int l) {`)
   q("#v3-pv-gal").addEventListener("click", recentre);
   q("#v3-pv-ray").addEventListener("click", pivotToRay);
   q("#v3-pv-form").addEventListener("submit", ev => { ev.preventDefault();
-    const v = ["x", "y", "z"].map(a => { const x = parseFloat(q("#v3-pv-" + a).value); return Number.isFinite(x) ? x : 0; });
+    const v = ["x", "y", "z"].map(a => { const x = parseFloat(q("#v3-pv-" + a).value); return Number.isFinite(x) ? x / 1000 : 0; });
     const p = parsePivot(v.join(",")); pivotTo(p || [0, 0, 0], p ? "typed" : "galaxy"); });
   canvas.addEventListener("dblclick", ev => { if (viewer.picking || docked !== "full") return; ev.preventDefault();
     const r = canvas.getBoundingClientRect(), p = pickPivot(ev.clientX - r.left, ev.clientY - r.top); if (p) pivotTo(p, "pick"); });

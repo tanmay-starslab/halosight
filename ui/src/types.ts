@@ -1,7 +1,5 @@
 export type ScaleId = 'ISM' | 'CGM' | 'ICM' | 'IGM';
 
-export type WorkspaceTabId = 'ism' | 'cgm' | 'icm' | 'igm' | 'local-hdf5';
-
 export type EngineMode = 'rust-local' | 'hf-cloud';
 
 export type LayoutMode = 'split' | '3d' | 'spectra';
@@ -112,6 +110,12 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
+  baseUrl?: string;
+  /** Hosted 5-level 256^3 3D cube base URL (always ends in `/`). */
+  vizBaseUrl?: string;
+  /** Hosted `manifest_v2.json` URL for `unified3d`. */
+  vizManifestUrl?: string;
 }
 
 export type SpectralBand = 'UV' | 'EUV' | 'X-ray';
@@ -271,7 +275,6 @@ export interface TelemetryState {
 }
 
 export interface StudioState {
-  activeWorkspace: WorkspaceTabId;
   engineMode: EngineMode;
   layoutMode: LayoutMode;
   theme: ThemeMode;

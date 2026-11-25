@@ -3,7 +3,7 @@
 // (0 bytes added to initial first-frame load). Synthesizes a Uint8Array(N^3) 3D volume emissivity cube
 // log10(epsilon [erg s^-1 cm^-3]) over [-48.0, -12.0] via exact trilinear interpolation in (log10 nH, log10 Z/Zsun, log10 T).
 
-export const CLOUDY_LUT_URL = "data/cloudy_emissivity_z0.bin?v=20261124c";
+export const CLOUDY_LUT_URL = new URL("../data/cloudy_emissivity_z0.bin?v=20261124c", import.meta.url).href;
 export const CLOUDY_EPS_MIN = -48.0;
 export const CLOUDY_EPS_MAX = -12.0;
 // Float32 shift reference: encoding log10(eps) - (-25.0) maps [-48, -12] -> [-23, +13] so 10^(eps - ref)

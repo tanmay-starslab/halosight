@@ -523,6 +523,9 @@ mod tests {
                 rvir_kpc: 50.0,
                 eeos_reconstructed_cells: 0,
                 eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
             },
             x_kpc: x,
             y_kpc: y,
@@ -536,6 +539,7 @@ mod tests {
             hsml_kpc: hsml,
             mass_msun: vec![1.0e4; n],
             x_hi: vec![0.0; n],
+            stars: None,
         };
 
         let index = SpatialIndex::build(&snap);

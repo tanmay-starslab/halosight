@@ -1,9 +1,108 @@
-import { castSightlineRay } from '../api/client';
+import {
+  castSightlineRay,
+  formatPhysicalLength,
+  getPhysicalRayBounds,
+  SCALE_PHYSICS,
+} from '../api/client';
 import { store } from '../state/store';
 import type { IonSpectrum, SpectralBand, StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+
+const C_KMS = 299792.458;
+
+interface ThemePalette {
+  isLight: boolean;
+  canvasBg: string;
+  cardBg: string;
+  cardBgSelected: string;
+  surface2: string;
+  borderHairline: string;
+  borderStrong: string;
+  gridLine: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  gold: string;
+  accentText: string;
+  accentBorder: string;
+  accentSoft: string;
+  emerald: string;
+  noiseStroke: string;
+  intrinsicStroke: string;
+  voigtStroke: string;
+  bandUV: string;
+  bandEUV: string;
+  bandXray: string;
+  detect5: string;
+  detect3: string;
+  detectWeak: string;
+  curvePalette: Record<SpectralBand, string[]>;
+}
+
+interface IonMetrics {
+  vCen: number;
+  bEff: number;
+  nComp: number;
+  rActive: number;
+  sigmaEwMa: number;
+  nSigma: number;
+  snrMin5: (r: number) => number;
+  snrMin3: (r: number) => number;
+}
+
+interface FacilitySpec {
+  id: string;
+  label: string;
+  band: SpectralBand;
+  r: number;
+  snr: number;
+  shape: 'circle' | 'diamond' | 'square' | 'triangle';
+  labelDx?: number;
+  labelDy?: number;
+}
+
+const FACILITIES: FacilitySpec[] = [
+  { id: 'xrism', label: 'XRISM', band: 'X-ray', r: 1200, snr: 18, shape: 'square', labelDx: 0, labelDy: -14 },
+  { id: 'athena', label: 'Athena X-IFU', band: 'X-ray', r: 2500, snr: 45, shape: 'diamond', labelDx: 0, labelDy: -15 },
+  { id: 'lem', label: 'LEM', band: 'X-ray', r: 4000, snr: 28, shape: 'triangle', labelDx: 0, labelDy: 17 },
+  { id: 'cos', label: 'COS', band: 'UV', r: 18000, snr: 20, shape: 'circle', labelDx: 0, labelDy: 17 },
+  { id: 'magaox', label: 'MagAO-X', band: 'UV', r: 35000, snr: 35, shape: 'triangle', labelDx: 0, labelDy: -14 },
+  { id: 'hwo', label: 'HWO', band: 'UV', r: 60000, snr: 55, shape: 'diamond', labelDx: 0, labelDy: -15 },
+  { id: 'eelt', label: 'E-ELT', band: 'UV', r: 100000, snr: 85, shape: 'square', labelDx: -6, labelDy: -15 },
+];
+
+interface GridLayout {
+  cols: number;
+  rows: number;
+  pad: { top: number; right: number; bottom: number; left: number };
+  cellW: number;
+  cellH: number;
+}
+
+interface DetectabilityLayout {
+  plotX: number;
+  plotY: number;
+  plotW: number;
+  plotH: number;
+  rMin: number;
+  rMax: number;
+  snMin: number;
+  snMax: number;
+  railX: number;
+  railW: number;
+  showRail: boolean;
+  railRows: Array<{ spec: IonSpectrum; y: number; h: number }>;
+}
+
+function formatCompactR(r: number): string {
+  if (r >= 1000) {
+    const k = r / 1000;
+    return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
+  }
+  return String(r);
+}
 
 function logSliderToR(val: number): number {
-  // val in [0..1000] -> R in [300..150000]
   const minLog = Math.log10(300);
   const maxLog = Math.log10(150000);
   const r = Math.pow(10, minLog + (val / 1000) * (maxLog - minLog));
@@ -19,17 +118,152 @@ function rToLogSlider(r: number): number {
   return Math.round(((Math.log10(clamped) - minLog) / (maxLog - minLog)) * 1000);
 }
 
+function computeIonMetrics(spec: IonSpectrum, state: StudioState): IonMetrics {
+  const c = state.spectraControls;
+  const rActive =
+    spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
+
+  let vCen = 0;
+  let bEff = 25;
+  const comps = spec.components ?? [];
+
+  if (comps.length > 0) {
+    let sumN = 0;
+    let sumNv = 0;
+    for (const comp of comps) {
+      const nVal = Math.pow(10, comp.logN);
+      if (!Number.isFinite(nVal) || nVal <= 0) continue;
+      sumN += nVal;
+      sumNv += nVal * comp.vCenter;
+    }
+    if (sumN > 0) {
+      vCen = sumNv / sumN;
+      let sumVar = 0;
+      for (const comp of comps) {
+        const nVal = Math.pow(10, comp.logN);
+        if (!Number.isFinite(nVal) || nVal <= 0) continue;
+        const dv = comp.vCenter - vCen;
+        sumVar += nVal * (comp.bDoppler * comp.bDoppler + 2 * dv * dv);
+      }
+      bEff = Math.sqrt(Math.max(9, sumVar / sumN));
+    }
+  } else if (spec.velocity.length > 1) {
+    const profile = spec.intrinsic.length === spec.velocity.length ? spec.intrinsic : spec.voigtFit;
+    let sumTau = 0;
+    let sumTauV = 0;
+    for (let i = 0; i < spec.velocity.length; i++) {
+      const f = Math.max(1e-3, Math.min(1, profile[i] ?? 1));
+      const tau = Math.max(0, -Math.log(f));
+      sumTau += tau;
+      sumTauV += tau * spec.velocity[i];
+    }
+    if (sumTau > 1e-4) {
+      vCen = sumTauV / sumTau;
+      let sumTauV2 = 0;
+      for (let i = 0; i < spec.velocity.length; i++) {
+        const f = Math.max(1e-3, Math.min(1, profile[i] ?? 1));
+        const tau = Math.max(0, -Math.log(f));
+        const dv = spec.velocity[i] - vCen;
+        sumTauV2 += tau * dv * dv;
+      }
+      bEff = Math.sqrt(Math.max(9, 2 * (sumTauV2 / sumTau)));
+    }
+  }
+
+  bEff = Math.max(4, Math.min(450, bEff));
+
+  const effEwMa = Math.max(0.25, spec.ewMilliA);
+  const snrMinFor = (targetSigma: number) => (r: number): number => {
+    const rSafe = Math.max(100, r);
+    const dLambdaMa = (spec.wavelengthA / rSafe) * 1000;
+    const nRes = Math.sqrt(1 + Math.pow((1.665 * bEff * rSafe) / C_KMS, 2));
+    return (targetSigma * dLambdaMa * Math.sqrt(nRes)) / effEwMa;
+  };
+
+  const dLambdaNow = (spec.wavelengthA / Math.max(100, rActive)) * 1000;
+  const nResNow = Math.sqrt(1 + Math.pow((1.665 * bEff * Math.max(100, rActive)) / C_KMS, 2));
+  const sigmaEwMa = Math.max(0.05, (dLambdaNow * Math.sqrt(nResNow)) / Math.max(1, c.snr));
+  const nSigma = Math.min(99.9, spec.ewMilliA / sigmaEwMa);
+
+  return {
+    vCen,
+    bEff,
+    nComp: Math.max(1, comps.length),
+    rActive,
+    sigmaEwMa,
+    nSigma,
+    snrMin5: snrMinFor(5),
+    snrMin3: snrMinFor(3),
+  };
+}
+
+function readThemePalette(isLight: boolean): ThemePalette {
+  const cs = getComputedStyle(document.documentElement);
+  const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+
+  return {
+    isLight,
+    canvasBg: css('--canvas-bg', isLight ? '#efefec' : '#080809'),
+    cardBg: css('--bg-surface', isLight ? '#ffffff' : '#131315'),
+    cardBgSelected: isLight ? '#fcfaf2' : '#181611',
+    surface2: css('--bg-surface-2', isLight ? '#f0f0ec' : '#1a1a1d'),
+    borderHairline: css('--border-hairline', isLight ? 'rgba(24,24,27,0.10)' : 'rgba(255,255,255,0.08)'),
+    borderStrong: css('--border-strong', isLight ? 'rgba(24,24,27,0.20)' : 'rgba(255,255,255,0.16)'),
+    gridLine: css('--grid-line', isLight ? 'rgba(24,24,27,0.08)' : 'rgba(255,255,255,0.065)'),
+    textPrimary: css('--text-primary', isLight ? '#111318' : '#f2f2f3'),
+    textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#a1a1aa'),
+    textMuted: css('--text-muted', isLight ? '#3f4450' : '#8e8e98'),
+    gold: css('--gold', isLight ? '#9a6508' : '#d9a441'),
+    accentText: css('--accent-text', isLight ? '#5c3b00' : '#e8c373'),
+    accentBorder: css('--accent-border', isLight ? 'rgba(154,101,8,0.52)' : 'rgba(217,164,65,0.48)'),
+    accentSoft: css('--accent-soft', isLight ? 'rgba(154,101,8,0.12)' : 'rgba(217,164,65,0.12)'),
+    emerald: css('--emerald', isLight ? '#15803d' : '#4ade80'),
+    noiseStroke: isLight ? 'rgba(55, 59, 68, 0.54)' : 'rgba(161, 161, 170, 0.38)',
+    intrinsicStroke: isLight ? 'rgba(17, 19, 24, 0.80)' : 'rgba(228, 228, 231, 0.72)',
+    voigtStroke: css('--gold', isLight ? '#b88420' : '#d9a441'),
+    bandUV: isLight ? '#0369a1' : '#38bdf8',
+    bandEUV: isLight ? '#6d28d9' : '#c084fc',
+    bandXray: isLight ? '#b88420' : '#f59e0b',
+    detect5: isLight ? '#0369a1' : '#38bdf8',
+    detect3: isLight ? '#b45309' : '#d9a441',
+    detectWeak: isLight ? 'rgba(82, 82, 91, 0.34)' : 'rgba(161, 161, 170, 0.32)',
+    curvePalette: isLight
+      ? {
+          UV: ['#0369a1', '#1d4ed8', '#0f766e', '#2563eb', '#0e7490'],
+          EUV: ['#6d28d9', '#9333ea'],
+          'X-ray': ['#b45309', '#c2410c', '#b91c1c', '#a16207'],
+        }
+      : {
+          UV: ['#38bdf8', '#60a5fa', '#2dd4bf', '#93c5fd', '#22d3ee'],
+          EUV: ['#c084fc', '#e879f9'],
+          'X-ray': ['#f59e0b', '#fb923c', '#f87171', '#facc15'],
+        },
+  };
+}
+
 export class SpectraPane {
   readonly el: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
   private hoverReadout!: HTMLElement;
+  private inspectorEl!: HTMLElement;
 
   private spectra: IonSpectrum[] = [];
+  private viewMode: 'spectra' | 'detectability' = 'spectra';
+  private sourceBadgeEl!: HTMLElement;
+  private telemetryPillEl!: HTMLElement;
+  private impactLabelEl!: HTMLElement;
+  private controlsBtn!: HTMLButtonElement;
+  private controlsPopover!: HTMLElement;
+  private controlsOpen = false;
   private abortCtrl: AbortController | null = null;
   private hoverVel: number | null = null;
   private hoverIonIdx: number | null = null;
+  private hoverDetectPt: { x: number; y: number } | null = null;
+  private selectedIonId: string | null = null;
+  private lastCastKey = '';
+  private lastDetectLayout: DetectabilityLayout | null = null;
   private pendingFrame = 0;
 
   // Slider refs
@@ -47,32 +281,44 @@ export class SpectraPane {
     this.el.className = 'spectra-root';
     this.render();
     this.syncControls(store.get());
+    this.lastCastKey = this.buildCastKey(store.get());
     void this.castRay();
 
     store.subscribe((state, changed) => {
       this.syncControls(state);
-      if (
+      const nextKey = this.buildCastKey(state);
+      const needsCast =
         changed.has('activeObject') ||
         changed.has('engineMode') ||
-        changed.has('ray') ||
-        changed.has('spectraControls')
-      ) {
-        if (
-          changed.has('spectraControls') &&
-          !changed.has('ray') &&
-          !changed.has('activeObject') &&
-          !changed.has('engineMode')
-        ) {
-          // Always re-cast so R / S/N / velWindow update from Rust or synthesizer
-          this.scheduleCast();
-        } else {
-          this.scheduleCast();
-        }
-      }
-      if (changed.has('theme')) {
+        nextKey !== this.lastCastKey;
+
+      if (needsCast) {
+        this.lastCastKey = nextKey;
+        this.scheduleCast();
+      } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
+        this.syncInspector();
         this.draw();
       }
     });
+  }
+
+  private buildCastKey(st: StudioState): string {
+    const c = st.spectraControls;
+    const r = st.ray;
+    return [
+      st.engineMode,
+      st.activeObject.id,
+      st.activeObject.scale,
+      st.activeObject.boxSize,
+      r.impactB.toFixed(4),
+      Math.round(r.azimuthDeg),
+      Math.round(r.inclinationDeg),
+      c.rUV,
+      c.rEUV,
+      c.rXray,
+      c.snr,
+      c.velWindow,
+    ].join('|');
   }
 
   private render(): void {
@@ -80,62 +326,103 @@ export class SpectraPane {
       <div class="spectra-toolbar">
         <div class="spectra-toolbar-row">
           <div class="spectra-title-group">
-            <span class="spectra-title">16-Ion Voigt Absorption Spectra</span>
+            <div class="segmented" role="group" aria-label="Spectra view mode">
+              <button class="segmented-btn active" data-view="spectra">Spectra</button>
+              <button class="segmented-btn" data-view="detectability">Detectability</button>
+            </div>
             <div class="segmented" role="group" aria-label="Spectral band filter">
               <button class="segmented-btn" data-band="ALL">All 16</button>
               <button class="segmented-btn" data-band="UV">UV</button>
               <button class="segmented-btn" data-band="EUV">EUV</button>
               <button class="segmented-btn" data-band="X-ray">X-ray</button>
             </div>
+
+            <div class="spectra-popover-anchor">
+              <button
+                type="button"
+                class="spectra-telemetry-pill"
+                data-action="toggle-controls"
+                aria-expanded="false"
+                title="Instrument &amp; Sightline Ray Controls"
+              >
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                  <path d="M2 4h12M2 8h12M2 12h12"/>
+                  <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+                  <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+                  <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+                </svg>
+                <span class="mono" data-slot="telemetry-pill">R 18k · S/N 25 · b 69 kpc</span>
+                <span class="spectra-pill-caret" aria-hidden="true">▾</span>
+              </button>
+
+              <div class="spectra-controls-popover" data-slot="controls-popover" aria-hidden="true">
+                <div class="spectra-popover-head">
+                  <div>
+                    <div class="spectra-popover-title">Instrument &amp; Sightline Ray</div>
+                    <div class="spectra-popover-sub mono" data-slot="source-badge">Hosted Atlas · HF SSD</div>
+                  </div>
+                  <button type="button" class="icon-btn-flat" data-action="close-controls" title="Close (Esc)" aria-label="Close controls">×</button>
+                </div>
+
+                <div class="spectra-popover-section">
+                  <div class="field-group-label">Spectrograph</div>
+                  <div class="spectra-sliders-grid">
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rUV" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (EUV)</span><span class="slider-val mono" data-val="rEUV">6,000</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rEUV" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>R (X-ray)</span><span class="slider-val mono" data-val="rXray">2,500</span></span>
+                      <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
+                      <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
+                      <input type="range" class="studio-range" min="200" max="1500" step="50" data-slider="velWindow" />
+                    </label>
+                  </div>
+                </div>
+
+                <div class="spectra-popover-section">
+                  <div class="field-group-label">Sightline Ray</div>
+                  <div class="spectra-sliders-grid">
+                    <label class="slider-control">
+                      <span class="slider-header"><span data-slot="impact-label">Impact b (kpc)</span><span class="slider-val mono" data-val="impactB">69.0 kpc</span></span>
+                      <input type="range" class="studio-range" min="0" max="226" step="1" data-slider="impactB" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
+                      <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
+                    </label>
+                    <label class="slider-control">
+                      <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
+                      <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">
-            <button class="toggle-chip" data-toggle="intrinsic">
-              <span class="swatch" style="background:#a1a1aa;"></span>Intrinsic
+          <div class="spectra-actions-group">
+            <button class="toggle-chip" data-toggle="intrinsic" data-profile-only="1" title="Intrinsic unconvolved profile">
+              <span class="swatch swatch-intrinsic"></span>Intrinsic
             </button>
-            <button class="toggle-chip" data-toggle="noise">
-              <span class="swatch" style="background:#71717a;"></span>Noise
+            <button class="toggle-chip" data-toggle="noise" data-profile-only="1" title="Simulated Gaussian photon noise">
+              <span class="swatch swatch-noise"></span>Noise
             </button>
-            <button class="toggle-chip" data-toggle="voigt">
-              <span class="swatch" style="background:#d9a441;"></span>Voigt Fit
+            <button class="toggle-chip" data-toggle="voigt" data-profile-only="1" title="LSF-convolved Voigt fit">
+              <span class="swatch swatch-voigt"></span>Voigt
             </button>
             <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
           </div>
-        </div>
-
-        <div class="spectra-sliders-grid">
-          <label class="slider-control">
-            <span class="slider-header"><span>R (UV)</span><span class="slider-val mono" data-val="rUV">18,000</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rUV" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>R (EUV)</span><span class="slider-val mono" data-val="rEUV">6,000</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rEUV" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>R (X-ray)</span><span class="slider-val mono" data-val="rXray">2,500</span></span>
-            <input type="range" class="studio-range" min="0" max="1000" data-slider="rXray" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>S/N</span><span class="slider-val mono" data-val="snr">25</span></span>
-            <input type="range" class="studio-range" min="2" max="100" step="1" data-slider="snr" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Vel Window</span><span class="slider-val mono" data-val="velWindow">±600 km/s</span></span>
-            <input type="range" class="studio-range" min="200" max="1500" step="50" data-slider="velWindow" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Impact b</span><span class="slider-val mono" data-val="impactB">44.8 kpc</span></span>
-            <input type="range" class="studio-range" min="0" max="92" step="1" data-slider="impactB" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Azimuth φ</span><span class="slider-val mono" data-val="azimuth">38°</span></span>
-            <input type="range" class="studio-range" min="0" max="360" step="1" data-slider="azimuth" />
-          </label>
-          <label class="slider-control">
-            <span class="slider-header"><span>Inclination θ</span><span class="slider-val mono" data-val="inclination">64°</span></span>
-            <input type="range" class="studio-range" min="5" max="175" step="1" data-slider="inclination" />
-          </label>
         </div>
       </div>
 
@@ -143,12 +430,26 @@ export class SpectraPane {
         <canvas class="spectra-canvas" data-slot="canvas"></canvas>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
       </div>
+
+      <div
+        class="spectra-inspector-bar"
+        data-slot="ion-inspector"
+        role="region"
+        aria-label="Selected ion Voigt inspection"
+        hidden
+      ></div>
     `;
 
     this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
     this.ctx = this.canvas.getContext('2d')!;
     this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
+    this.inspectorEl = this.el.querySelector('[data-slot="ion-inspector"]')!;
+    this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
+    this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
+    this.impactLabelEl = this.el.querySelector('[data-slot="impact-label"]')!;
+    this.controlsBtn = this.el.querySelector('[data-action="toggle-controls"]')!;
+    this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
 
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
@@ -160,6 +461,108 @@ export class SpectraPane {
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
 
     this.bindEvents();
+  }
+
+  private setControlsOpen(open: boolean): void {
+    if (this.controlsOpen === open) return;
+    this.controlsOpen = open;
+    this.controlsPopover.classList.toggle('open', open);
+    this.controlsPopover.setAttribute('aria-hidden', String(!open));
+    this.controlsBtn.classList.toggle('active', open);
+    this.controlsBtn.setAttribute('aria-expanded', String(open));
+    uisfx.play(open ? 'popover-open' : 'popover-close');
+  }
+
+  private computeGridLayout(w: number, h: number, count: number): GridLayout {
+    const cols = count <= 4 ? 1 : count <= 8 ? 2 : w < 520 ? 2 : 4;
+    const rows = Math.max(1, Math.ceil(count / cols));
+    const pad = { top: 10, right: 10, bottom: 24, left: 32 };
+    const cellW = (w - pad.left - pad.right) / cols;
+    const cellH = (h - pad.top - pad.bottom) / rows;
+    return { cols, rows, pad, cellW, cellH };
+  }
+
+  private hitTestSpectraCell(
+    x: number,
+    y: number,
+    rectW: number,
+    rectH: number,
+    visible: IonSpectrum[],
+  ): { idx: number; col: number; row: number; layout: GridLayout } | null {
+    if (visible.length === 0) return null;
+    const layout = this.computeGridLayout(rectW, rectH, visible.length);
+    const { cols, rows, pad, cellW, cellH } = layout;
+    const col = Math.floor((x - pad.left) / cellW);
+    const row = Math.floor((y - pad.top) / cellH);
+    const idx = row * cols + col;
+    if (col >= 0 && col < cols && row >= 0 && row < rows && idx >= 0 && idx < visible.length) {
+      return { idx, col, row, layout };
+    }
+    return null;
+  }
+
+  private syncInspector(): void {
+    const wasHidden = this.inspectorEl.hidden;
+    if (!this.selectedIonId) {
+      this.inspectorEl.hidden = true;
+      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      return;
+    }
+    const visible = this.getVisibleSpectra();
+    const spec = visible.find((s) => s.ionId === this.selectedIonId);
+    if (!spec) {
+      this.inspectorEl.hidden = true;
+      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      return;
+    }
+
+    const st = store.get();
+    const pal = readThemePalette(st.theme === 'light');
+    const m = computeIonMetrics(spec, st);
+    const bandCol =
+      spec.band === 'UV' ? pal.bandUV : spec.band === 'EUV' ? pal.bandEUV : pal.bandXray;
+    const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
+    const ewStr = spec.ewMilliA >= 10 ? spec.ewMilliA.toFixed(1) : spec.ewMilliA.toFixed(2);
+    const vCenStr = `${m.vCen >= 0 ? '+' : ''}${m.vCen.toFixed(1)}`;
+    const sigColor = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
+
+    this.inspectorEl.hidden = false;
+    this.inspectorEl.innerHTML = `
+      <div class="inspector-main">
+        <span class="inspector-head">
+          <span class="inspector-dot" style="background:${bandCol};"></span>
+          <span class="inspector-label">${spec.label}</span>
+          <span class="mono inspector-band">${spec.band}</span>
+        </span>
+        <span class="inspector-sep" aria-hidden="true"></span>
+        <span class="mono inspector-metrics">
+          <span>λ <strong>${waveStr} Å</strong></span>
+          <span>log₁₀ N <strong>${spec.logNTotal.toFixed(2)}</strong> cm⁻²</span>
+          <span>EW <strong>${ewStr}</strong> mÅ</span>
+          <span>b<sub>eff</sub> <strong>${m.bEff.toFixed(1)}</strong> km/s</span>
+          <span>v<sub>cen</sub> <strong>${vCenStr}</strong> km/s</span>
+          <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
+        </span>
+      </div>
+      <button
+        type="button"
+        class="inspector-close-btn"
+        data-action="close-inspector"
+        title="Dismiss ion inspection (Esc)"
+        aria-label="Close ion inspection"
+      >×</button>
+    `;
+
+    this.inspectorEl.querySelector('[data-action="close-inspector"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.selectedIonId = null;
+      this.syncInspector();
+      this.draw();
+    });
+
+    if (wasHidden) {
+      requestAnimationFrame(() => this.resize());
+    }
   }
 
   private bindEvents(): void {
@@ -179,7 +582,10 @@ export class SpectraPane {
       store.updateSpectraControls({ velWindow: Number(this.velInput.value) });
     });
     this.impactInput.addEventListener('input', () => {
-      store.updateRay({ impactB: Number(this.impactInput.value) / 100 });
+      const bounds = getPhysicalRayBounds(store.get().activeObject);
+      const physB = Number(this.impactInput.value);
+      const frac = Math.max(0, Math.min(0.92, physB / bounds.halfBox));
+      store.updateRay({ impactB: frac });
     });
     this.azInput.addEventListener('input', () => {
       store.updateRay({ azimuthDeg: Number(this.azInput.value) });
@@ -188,23 +594,107 @@ export class SpectraPane {
       store.updateRay({ inclinationDeg: Number(this.incInput.value) });
     });
 
+    this.controlsBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setControlsOpen(!this.controlsOpen);
+    });
+    this.el.querySelector('[data-action="close-controls"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setControlsOpen(false);
+    });
+    this.controlsPopover.addEventListener('click', (e) => e.stopPropagation());
+    window.addEventListener('click', () => {
+      if (this.controlsOpen) this.setControlsOpen(false);
+    });
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (this.controlsOpen) {
+          this.setControlsOpen(false);
+        } else if (this.selectedIonId) {
+          this.selectedIonId = null;
+          this.syncInspector();
+          this.draw();
+        }
+      }
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextMode = btn.dataset.view === 'detectability' ? 'detectability' : 'spectra';
+        if (nextMode !== this.viewMode) uisfx.play('select');
+        this.viewMode = nextMode;
+        this.hoverVel = null;
+        this.hoverIonIdx = null;
+        this.hoverDetectPt = null;
+        this.hoverReadout.classList.remove('visible');
+        this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.view === this.viewMode);
+        });
+        this.el.querySelectorAll<HTMLElement>('[data-profile-only]').forEach((chip) => {
+          chip.hidden = this.viewMode === 'detectability';
+        });
+        this.syncInspector();
+        this.draw();
+      });
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        uisfx.play('select');
         store.updateSpectraControls({ bandFilter: btn.dataset.band as 'ALL' | SpectralBand });
       });
     });
 
     this.el.querySelector('[data-toggle="intrinsic"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showIntrinsic: !store.get().spectraControls.showIntrinsic });
+      const next = !store.get().spectraControls.showIntrinsic;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showIntrinsic: next });
     });
     this.el.querySelector('[data-toggle="noise"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showNoise: !store.get().spectraControls.showNoise });
+      const next = !store.get().spectraControls.showNoise;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showNoise: next });
     });
     this.el.querySelector('[data-toggle="voigt"]')?.addEventListener('click', () => {
-      store.updateSpectraControls({ showVoigtFit: !store.get().spectraControls.showVoigtFit });
+      const next = !store.get().spectraControls.showVoigtFit;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.updateSpectraControls({ showVoigtFit: next });
     });
     this.el.querySelector('[data-action="cast-now"]')?.addEventListener('click', () => {
+      uisfx.play('ray');
       void this.castRay();
+    });
+
+    // Click-to-inspect ion subplot (both Spectra grid & Detectability ion rail)
+    this.canvas.addEventListener('click', (e) => {
+      const rect = this.canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const visible = this.getVisibleSpectra();
+      if (visible.length === 0) return;
+
+      if (this.viewMode === 'detectability') {
+        const dl = this.lastDetectLayout;
+        if (dl && dl.showRail && x >= dl.railX) {
+          const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
+          if (hit) {
+            uisfx.play('select');
+            this.selectedIonId = this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId;
+            this.syncInspector();
+            this.draw();
+            return;
+          }
+        }
+        return;
+      }
+
+      const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+      if (!hit) return;
+      const spec = visible[hit.idx];
+      uisfx.play('select');
+      this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
+      this.syncInspector();
+      this.draw();
     });
 
     // Crosshair hover interaction
@@ -215,18 +705,52 @@ export class SpectraPane {
       const visible = this.getVisibleSpectra();
       if (visible.length === 0) return;
 
-      const cols = visible.length <= 4 ? 1 : visible.length <= 8 ? 2 : 4;
-      const rows = Math.ceil(visible.length / cols);
-      const pad = { top: 10, right: 10, bottom: 24, left: 32 };
-      const cellW = (rect.width - pad.left - pad.right) / cols;
-      const cellH = (rect.height - pad.top - pad.bottom) / rows;
+      if (this.viewMode === 'detectability') {
+        const dl = this.lastDetectLayout;
+        if (!dl) return;
+        if (dl.showRail && x >= dl.railX) {
+          const hit = dl.railRows.find((r) => y >= r.y && y <= r.y + r.h);
+          this.canvas.style.cursor = hit ? 'pointer' : 'default';
+          if (hit) {
+            const m = computeIonMetrics(hit.spec, store.get());
+            this.hoverReadout.textContent = `${hit.spec.label}  ${m.nSigma.toFixed(1)}σ  EW=${hit.spec.ewMilliA.toFixed(1)} mÅ  b=${m.bEff.toFixed(0)} km/s  (click to inspect)`;
+            this.hoverReadout.classList.add('visible');
+          } else {
+            this.hoverReadout.classList.remove('visible');
+          }
+          this.hoverDetectPt = null;
+          this.draw();
+          return;
+        }
+        const inPlot =
+          x >= dl.plotX && x <= dl.plotX + dl.plotW && y >= dl.plotY && y <= dl.plotY + dl.plotH;
+        this.canvas.style.cursor = inPlot ? 'crosshair' : 'default';
+        if (inPlot) {
+          this.hoverDetectPt = { x, y };
+          const logR =
+            Math.log10(dl.rMin) + ((x - dl.plotX) / dl.plotW) * (Math.log10(dl.rMax) - Math.log10(dl.rMin));
+          const logSn =
+            Math.log10(dl.snMax) - ((y - dl.plotY) / dl.plotH) * (Math.log10(dl.snMax) - Math.log10(dl.snMin));
+          const rVal = Math.pow(10, logR);
+          const snVal = Math.pow(10, logSn);
+          const st = store.get();
+          const detectedCount = visible.filter((s) => snVal >= computeIonMetrics(s, st).snrMin5(rVal)).length;
+          this.hoverReadout.textContent = `R = ${formatCompactR(Math.round(rVal))}  ·  S/N = ${snVal >= 10 ? snVal.toFixed(0) : snVal.toFixed(1)}  ·  ${detectedCount}/${visible.length} ions ≥ 5σ`;
+          this.hoverReadout.classList.add('visible');
+          this.draw();
+        } else {
+          this.hoverDetectPt = null;
+          this.hoverReadout.classList.remove('visible');
+          this.draw();
+        }
+        return;
+      }
 
-      const c = Math.floor((x - pad.left) / cellW);
-      const r = Math.floor((y - pad.top) / cellH);
-      const idx = r * cols + c;
-
-      if (c >= 0 && c < cols && r >= 0 && r < rows && idx < visible.length) {
-        const localX = (x - pad.left - c * cellW - 8) / Math.max(1, cellW - 16);
+      const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
+      if (hit) {
+        this.canvas.style.cursor = 'pointer';
+        const { idx, col, layout } = hit;
+        const localX = (x - layout.pad.left - col * layout.cellW - 8) / Math.max(1, layout.cellW - 16);
         const vWin = store.get().spectraControls.velWindow;
         this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
         this.hoverIonIdx = idx;
@@ -234,18 +758,25 @@ export class SpectraPane {
         const spec = visible[idx];
         const pix = Math.max(
           0,
-          Math.min(spec.velocity.length - 1, Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1))),
+          Math.min(
+            spec.velocity.length - 1,
+            Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1)),
+          ),
         );
         const flux = spec.voigtFit[pix] ?? 1;
         this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.draw();
+      } else {
+        this.canvas.style.cursor = 'default';
       }
     });
 
     this.canvas.addEventListener('pointerleave', () => {
       this.hoverVel = null;
       this.hoverIonIdx = null;
+      this.hoverDetectPt = null;
+      this.canvas.style.cursor = 'default';
       this.hoverReadout.classList.remove('visible');
       this.draw();
     });
@@ -254,34 +785,67 @@ export class SpectraPane {
   private syncControls(state: StudioState): void {
     const c = state.spectraControls;
     const r = state.ray;
-    const physB = r.impactB * (state.activeObject.boxSize * 0.5);
+    const bounds = getPhysicalRayBounds(state.activeObject);
+    const scaleCfg = SCALE_PHYSICS[state.activeObject.scale];
+    const physB = Math.max(0, Math.min(bounds.maxImpact, r.impactB * bounds.halfBox));
 
     this.rUvInput.value = String(rToLogSlider(c.rUV));
     this.rEuvInput.value = String(rToLogSlider(c.rEUV));
     this.rXrayInput.value = String(rToLogSlider(c.rXray));
     this.snrInput.value = String(c.snr);
-    this.velInput.value = String(c.velWindow);
-    this.impactInput.value = String(Math.round(r.impactB * 100));
+
+    // Scale-aware velocity window range
+    this.velInput.min = String(scaleCfg.minVelWindow);
+    this.velInput.max = String(scaleCfg.maxVelWindow);
+    this.velInput.step = String(scaleCfg.velStep);
+    this.velInput.value = String(Math.max(scaleCfg.minVelWindow, Math.min(scaleCfg.maxVelWindow, c.velWindow)));
+
+    // Scale-aware physical Impact b slider range & step
+    this.impactInput.min = '0';
+    this.impactInput.max = String(Number(bounds.maxImpact.toPrecision(4)));
+    this.impactInput.step = String(bounds.step);
+    this.impactInput.value = String(Number(physB.toPrecision(4)));
+    this.impactInput.setAttribute('aria-valuetext', formatPhysicalLength(physB, bounds.unit, false));
+
     this.azInput.value = String(Math.round(r.azimuthDeg));
     this.incInput.value = String(Math.round(r.inclinationDeg));
+
+    if (this.impactLabelEl) {
+      this.impactLabelEl.textContent = `Impact b (${bounds.unit})`;
+    }
 
     const setVal = (key: string, txt: string) => {
       const node = this.el.querySelector(`[data-val="${key}"]`);
       if (node) node.textContent = txt;
     };
 
+    const bCompact = formatPhysicalLength(physB, bounds.unit, true);
+    const bDetailed = formatPhysicalLength(physB, bounds.unit, false);
     setVal('rUV', c.rUV.toLocaleString());
     setVal('rEUV', c.rEUV.toLocaleString());
     setVal('rXray', c.rXray.toLocaleString());
     setVal('snr', String(c.snr));
     setVal('velWindow', `±${c.velWindow} km/s`);
-    setVal('impactB', `${physB >= 10 ? physB.toFixed(1) : physB.toFixed(2)} ${state.activeObject.unit}`);
+    setVal('impactB', bDetailed);
     setVal('azimuth', `${Math.round(r.azimuthDeg)}°`);
     setVal('inclination', `${Math.round(r.inclinationDeg)}°`);
+
+    if (this.telemetryPillEl) {
+      const rActive =
+        c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
+      this.telemetryPillEl.textContent = `R ${formatCompactR(rActive)} · S/N ${c.snr} · b ${bCompact}`;
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
     });
+
+    const isLocal = Boolean(state.activeObject.hdf5Path) || state.activeObject.id.startsWith('native-');
+    if (this.sourceBadgeEl) {
+      this.sourceBadgeEl.textContent = isLocal
+        ? `Live Rust SALSA + CLOUDY · ${state.activeObject.scale} (${bounds.unit})`
+        : `Hosted Atlas · ${state.activeObject.scale} (${bounds.unit})`;
+    }
 
     this.el.querySelector('[data-toggle="intrinsic"]')?.classList.toggle('active', c.showIntrinsic);
     this.el.querySelector('[data-toggle="noise"]')?.classList.toggle('active', c.showNoise);
@@ -313,6 +877,7 @@ export class SpectraPane {
       if (ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
+      this.syncInspector();
       this.draw();
     } catch {
       // aborted
@@ -322,22 +887,40 @@ export class SpectraPane {
   exportCsv(): void {
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) return;
-    const rows: string[] = ['ion_id,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA'];
+    const st = store.get();
+    const rows: string[] = [
+      'ion_id,label,band,wavelength_A,velocity_kms,flux_intrinsic,flux_noisy,flux_voigt_fit,logN_total,ew_mA,b_eff_kms,v_cen_kms',
+    ];
     for (const s of visible) {
+      if (!s.velocity || s.velocity.length === 0) continue;
+      const m = computeIonMetrics(s, st);
+      const safeLabel = `"${s.label.replace(/"/g, '""')}"`;
+      const logN = Number.isFinite(s.logNTotal) ? s.logNTotal.toFixed(3) : '0.000';
+      const ew = Number.isFinite(s.ewMilliA) ? s.ewMilliA.toFixed(2) : '0.00';
+      const bEff = Number.isFinite(m.bEff) ? m.bEff.toFixed(2) : '0.00';
+      const vCen = Number.isFinite(m.vCen) ? m.vCen.toFixed(2) : '0.00';
+      const wave = Number.isFinite(s.wavelengthA) ? s.wavelengthA.toFixed(3) : '0.000';
       for (let i = 0; i < s.velocity.length; i++) {
+        const v = Number.isFinite(s.velocity[i]) ? s.velocity[i].toFixed(2) : '0.00';
+        const fInt = Number.isFinite(s.intrinsic[i]) ? s.intrinsic[i].toFixed(5) : '1.00000';
+        const fNoisy = Number.isFinite(s.noisy[i]) ? s.noisy[i].toFixed(5) : '1.00000';
+        const fVoigt = Number.isFinite(s.voigtFit[i]) ? s.voigtFit[i].toFixed(5) : '1.00000';
         rows.push(
-          `${s.ionId},${s.band},${s.wavelengthA.toFixed(3)},${s.velocity[i].toFixed(2)},${(s.intrinsic[i] ?? 1).toFixed(5)},${(s.noisy[i] ?? 1).toFixed(5)},${(s.voigtFit[i] ?? 1).toFixed(5)},${s.logNTotal.toFixed(3)},${s.ewMilliA.toFixed(2)}`,
+          `${s.ionId},${safeLabel},${s.band},${wave},${v},${fInt},${fNoisy},${fVoigt},${logN},${ew},${bEff},${vCen}`,
         );
       }
     }
     const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    const safeId = store.get().activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeId = st.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     a.href = url;
     a.download = `cosmic-gas-studio_spectra_${safeId}.csv`;
+    a.style.display = 'none';
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   private getVisibleSpectra(): IonSpectrum[] {
@@ -364,32 +947,30 @@ export class SpectraPane {
 
     const ctx = this.ctx;
     const st = store.get();
-    const isLight = st.theme === 'light';
+    const pal = readThemePalette(st.theme === 'light');
     const c = st.spectraControls;
 
     ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = isLight ? '#efefec' : '#080809';
+    ctx.fillStyle = pal.canvasBg;
     ctx.fillRect(0, 0, w, h);
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = 'left';
 
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) return;
 
-    const cols = visible.length <= 4 ? 1 : visible.length <= 8 ? 2 : w < 520 ? 2 : 4;
-    const rows = Math.ceil(visible.length / cols);
+    if (this.viewMode === 'detectability') {
+      ctx.save();
+      this.drawDetectability(ctx, w, h, visible, pal, st);
+      ctx.restore();
+      return;
+    }
 
-    const pad = { top: 10, right: 10, bottom: 24, left: 32 };
-    const cellW = (w - pad.left - pad.right) / cols;
-    const cellH = (h - pad.top - pad.bottom) / rows;
+    const { cols, rows, pad, cellW, cellH } = this.computeGridLayout(w, h, visible.length);
     const vWin = c.velWindow;
 
-    const bgPanel = isLight ? '#ffffff' : '#131315';
-    const borderCol = isLight ? 'rgba(24,24,27,0.09)' : 'rgba(255,255,255,0.075)';
-    const gridCol = isLight ? 'rgba(24,24,27,0.06)' : 'rgba(255,255,255,0.055)';
-    const textPrimary = isLight ? '#18181b' : '#f2f2f3';
-    const textMuted = isLight ? '#71717a' : '#71717a';
-
     const bandColor = (band: SpectralBand): string =>
-      band === 'UV' ? '#a1a1aa' : band === 'EUV' ? '#d4d4d8' : '#d9a441';
+      band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
 
     for (let idx = 0; idx < visible.length; idx++) {
       const spec = visible[idx];
@@ -402,14 +983,32 @@ export class SpectraPane {
       const ph = cellH - 8;
       if (pw < 20 || ph < 20) continue;
 
+      const isSelected = this.selectedIonId === spec.ionId;
+      const isHovered = this.hoverIonIdx === idx;
+
       // Panel card background
-      ctx.fillStyle = bgPanel;
-      ctx.strokeStyle = this.hoverIonIdx === idx ? 'rgba(217,164,65,0.55)' : borderCol;
-      ctx.lineWidth = 1;
+      ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+      ctx.strokeStyle = isSelected
+        ? pal.gold
+        : isHovered
+          ? pal.accentBorder
+          : pal.borderHairline;
+      ctx.lineWidth = isSelected ? 1.6 : 1;
       ctx.beginPath();
       ctx.roundRect(x0, y0, pw, ph, 6);
       ctx.fill();
       ctx.stroke();
+
+      // Subtle top accent highlight on selected card
+      if (isSelected) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(x0 + 1, y0 + 1, pw - 2, ph - 2, 5);
+        ctx.clip();
+        ctx.fillStyle = pal.gold;
+        ctx.fillRect(x0 + 1, y0 + 1, pw - 2, 2);
+        ctx.restore();
+      }
 
       const plotX = x0 + 6;
       const plotY = y0 + 18;
@@ -421,7 +1020,7 @@ export class SpectraPane {
       const mapY = (f: number) => plotY + (1 - Math.max(-0.08, Math.min(1.18, f)) / 1.18) * plotH;
 
       // Continuum (F=1.0) & Zero-velocity (v=0) reference lines
-      ctx.strokeStyle = gridCol;
+      ctx.strokeStyle = pal.gridLine;
       ctx.lineWidth = 1;
       ctx.beginPath();
       const y1 = mapY(1.0);
@@ -435,9 +1034,9 @@ export class SpectraPane {
       ctx.lineTo(xZero, plotY + plotH);
       ctx.stroke();
 
-      // 1) Noisy spectrum (stepped histogram)
+      // 1) Noisy spectrum
       if (c.showNoise && spec.noisy.length > 1) {
-        ctx.strokeStyle = isLight ? 'rgba(82, 82, 91, 0.50)' : 'rgba(161, 161, 170, 0.38)';
+        ctx.strokeStyle = pal.noiseStroke;
         ctx.lineWidth = 1;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
@@ -451,7 +1050,7 @@ export class SpectraPane {
 
       // 2) Intrinsic unconvolved profile
       if (c.showIntrinsic && spec.intrinsic.length > 1) {
-        ctx.strokeStyle = isLight ? 'rgba(39, 39, 42, 0.65)' : 'rgba(228, 228, 231, 0.68)';
+        ctx.strokeStyle = pal.intrinsicStroke;
         ctx.lineWidth = 1.1;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
@@ -465,8 +1064,8 @@ export class SpectraPane {
 
       // 3) Voigt Fit (LSF-convolved)
       if (c.showVoigtFit && spec.voigtFit.length > 1) {
-        ctx.strokeStyle = isLight ? '#b88420' : '#d9a441';
-        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = pal.voigtStroke;
+        ctx.lineWidth = isSelected ? 1.85 : 1.5;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
           const px = mapX(spec.velocity[i]);
@@ -477,10 +1076,27 @@ export class SpectraPane {
         ctx.stroke();
       }
 
+      // Voigt component velocity ticks on inspected subplot
+      if (isSelected && spec.components.length > 0) {
+        const yTickTop = mapY(1.13);
+        const yTickBot = mapY(1.03);
+        ctx.strokeStyle = pal.gold;
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        for (const comp of spec.components) {
+          if (comp.vCenter < -vWin || comp.vCenter > vWin) continue;
+          const cx = mapX(comp.vCenter);
+          ctx.moveTo(cx, yTickTop);
+          ctx.lineTo(cx, yTickBot);
+        }
+        ctx.stroke();
+      }
+
       // Synchronized velocity crosshair across all panels
       if (this.hoverVel !== null) {
         const hx = mapX(this.hoverVel);
-        ctx.strokeStyle = 'rgba(217, 164, 65, 0.60)';
+        ctx.strokeStyle = pal.accentBorder;
+        ctx.lineWidth = 1;
         ctx.setLineDash([2, 2]);
         ctx.beginPath();
         ctx.moveTo(hx, plotY);
@@ -489,26 +1105,45 @@ export class SpectraPane {
         ctx.setLineDash([]);
       }
 
-      // Ion label + band dot + log N readout
+      // Ion label + band dot + non-overlapping log N readout
       ctx.fillStyle = bandColor(spec.band);
       ctx.beginPath();
-      ctx.arc(x0 + 10, y0 + 11, 2.5, 0, Math.PI * 2);
+      ctx.arc(x0 + 9, y0 + 10.5, 2.5, 0, Math.PI * 2);
       ctx.fill();
 
-      ctx.font = '600 10.5px Inter, sans-serif';
-      ctx.fillStyle = textPrimary;
-      ctx.textAlign = 'left';
-      ctx.fillText(spec.label, x0 + 16, y0 + 14);
+      ctx.font = pw >= 158 ? '500 9.5px "JetBrains Mono", monospace' : '500 8.5px "JetBrains Mono", monospace';
+      const fullLogN = `logN ${spec.logNTotal.toFixed(1)}`;
+      const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
+      const useFullLogN = pw >= 120;
+      const rightLabel = useFullLogN ? fullLogN : shortLogN;
+      const rightW = ctx.measureText(rightLabel).width;
 
-      ctx.font = '500 9.5px "JetBrains Mono", monospace';
-      ctx.fillStyle = textMuted;
+      ctx.fillStyle = isSelected ? pal.accentText : pal.textMuted;
       ctx.textAlign = 'right';
-      ctx.fillText(`logN ${spec.logNTotal.toFixed(1)}`, x0 + pw - 6, y0 + 14);
+      ctx.fillText(rightLabel, x0 + pw - 6, y0 + 13.5);
+
+      const leftX = x0 + 15;
+      const gap = 4;
+      const maxLeftW = Math.max(20, pw - 15 - 6 - rightW - gap);
+
+      ctx.font = '600 9.5px Inter, sans-serif';
+      let leftLabel = spec.label;
+      if (ctx.measureText(leftLabel).width > maxLeftW) {
+        leftLabel = leftLabel.replace(/\.\d+$/, '');
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(leftX, y0 + 1, maxLeftW, 16);
+      ctx.clip();
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.fillText(leftLabel, leftX, y0 + 13.5);
+      ctx.restore();
 
       // Leftmost column flux ticks
       if (col === 0) {
         ctx.font = '500 9px "JetBrains Mono", monospace';
-        ctx.fillStyle = textMuted;
+        ctx.fillStyle = pal.textMuted;
         ctx.textAlign = 'right';
         ctx.fillText('1.0', x0 - 4, y1 + 3);
         ctx.fillText('0.0', x0 - 4, y0Line + 3);
@@ -517,12 +1152,467 @@ export class SpectraPane {
       // Bottom row velocity ticks
       if (row === rows - 1) {
         ctx.font = '500 9px "JetBrains Mono", monospace';
-        ctx.fillStyle = textMuted;
+        ctx.fillStyle = pal.textMuted;
         ctx.textAlign = 'center';
         ctx.fillText(`-${vWin}`, plotX + 12, y0 + ph + 13);
         ctx.fillText('0 km/s', xZero, y0 + ph + 13);
         ctx.fillText(`+${vWin}`, plotX + plotW - 12, y0 + ph + 13);
       }
     }
+  }
+
+  private drawDetectability(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    visible: IonSpectrum[],
+    pal: ThemePalette,
+    st: StudioState,
+  ): void {
+    const c = st.spectraControls;
+    const showRail = w >= 520;
+    const railW = showRail ? (w >= 660 ? 174 : 138) : 0;
+    const railGap = showRail ? 10 : 0;
+
+    const pad = { top: 34, right: showRail ? railW + railGap + 12 : 68, bottom: 44, left: 54 };
+    const plotX = pad.left;
+    const plotY = pad.top;
+    const plotW = Math.max(120, w - pad.left - pad.right);
+    const plotH = Math.max(110, h - pad.top - pad.bottom);
+
+    const rMin = 200;
+    const rMax = 200000;
+    const snMin = 2;
+    const snMax = 200;
+
+    const logRMin = Math.log10(rMin);
+    const logRMax = Math.log10(rMax);
+    const logSnMin = Math.log10(snMin);
+    const logSnMax = Math.log10(snMax);
+
+    const mapX = (r: number) =>
+      plotX + ((Math.log10(Math.max(rMin, Math.min(rMax, r))) - logRMin) / (logRMax - logRMin)) * plotW;
+    const mapY = (sn: number) =>
+      plotY + (1 - (Math.log10(Math.max(snMin, Math.min(snMax, sn))) - logSnMin) / (logSnMax - logSnMin)) * plotH;
+
+    // Plot card background
+    ctx.fillStyle = pal.cardBg;
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(plotX, plotY, plotW, plotH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Header title
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const physB = st.ray.impactB * bounds.halfBox;
+    ctx.font = '600 11px Inter, sans-serif';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.fillText(
+      `5σ Detectability Curves (S/N vs. R) · ${st.activeObject.name} · b = ${formatPhysicalLength(physB, bounds.unit, true)}`,
+      plotX,
+      20,
+    );
+
+    // Log grid lines (R and S/N)
+    const rTicks = [300, 1000, 3000, 10000, 30000, 100000];
+    const snTicks = [2, 5, 10, 20, 50, 100, 200];
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const rt of rTicks) {
+      const gx = Math.round(mapX(rt)) + 0.5;
+      ctx.moveTo(gx, plotY);
+      ctx.lineTo(gx, plotY + plotH);
+    }
+    for (const snt of snTicks) {
+      const gy = Math.round(mapY(snt)) + 0.5;
+      ctx.moveTo(plotX, gy);
+      ctx.lineTo(plotX + plotW, gy);
+    }
+    ctx.stroke();
+
+    // Subtle band regime separators on X-axis (X-ray < 6k, UV/Optical >= 6k)
+    const xSplit = mapX(6000);
+    ctx.save();
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(xSplit, plotY);
+    ctx.lineTo(xSplit, plotY + plotH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = '600 9px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.fillText('X-RAY MICROCALORIMETERS', xSplit - 8, plotY + plotH - 8);
+    ctx.textAlign = 'left';
+    ctx.fillText('UV / OPTICAL SPECTROGRAPHS', xSplit + 8, plotY + plotH - 8);
+    ctx.restore();
+
+    // Select ions to trace on S/N vs. R diagram
+    const flagshipIds = new Set([
+      'HI_1216',
+      'CIV_1548',
+      'OVI_1032',
+      'NeVIII_770',
+      'OVII_21.6',
+      'OVIII_18.97',
+      'FeXVII_15.01',
+    ]);
+    let curveSpecs =
+      c.bandFilter === 'ALL'
+        ? visible.filter((s) => flagshipIds.has(s.ionId) || s.ionId === this.selectedIonId)
+        : visible;
+    if (curveSpecs.length === 0) curveSpecs = visible.slice(0, 6);
+
+    const bandCounters: Record<SpectralBand, number> = { UV: 0, EUV: 0, 'X-ray': 0 };
+    const curveEntries = curveSpecs.map((spec) => {
+      const metrics = computeIonMetrics(spec, st);
+      const palList = pal.curvePalette[spec.band];
+      const color = palList[bandCounters[spec.band] % palList.length];
+      bandCounters[spec.band]++;
+      const isFocused = this.selectedIonId === spec.ionId;
+      return { spec, metrics, color, isFocused };
+    });
+
+    // Determine primary focused curve for detectable-region shading
+    const focusedEntry =
+      curveEntries.find((e) => e.isFocused) ??
+      curveEntries.find((e) => e.spec.ionId === 'OVI_1032') ??
+      curveEntries[0];
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(plotX + 1, plotY + 1, plotW - 2, plotH - 2, 7);
+    ctx.clip();
+
+    const nSamples = 110;
+    const sampleRs: number[] = [];
+    for (let i = 0; i <= nSamples; i++) {
+      sampleRs.push(Math.pow(10, logRMin + (i / nSamples) * (logRMax - logRMin)));
+    }
+
+    // Translucent "Detectable >= 5 sigma" fill above focused curve
+    if (focusedEntry) {
+      ctx.beginPath();
+      let started = false;
+      for (const rVal of sampleRs) {
+        const px = mapX(rVal);
+        const py = mapY(focusedEntry.metrics.snrMin5(rVal));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.lineTo(plotX + plotW, plotY);
+      ctx.lineTo(plotX, plotY);
+      ctx.closePath();
+      ctx.fillStyle = pal.isLight ? 'rgba(3, 105, 161, 0.055)' : 'rgba(56, 189, 248, 0.065)';
+      ctx.fill();
+
+      // Subtle 3-sigma companion dashed curve for focused ion
+      ctx.strokeStyle = focusedEntry.color;
+      ctx.globalAlpha = pal.isLight ? 0.50 : 0.45;
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      for (let i = 0; i < sampleRs.length; i++) {
+        const px = mapX(sampleRs[i]);
+        const py = mapY(focusedEntry.metrics.snrMin3(sampleRs[i]));
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+
+    // Draw all 5-sigma curves
+    const curveLabels: Array<{ text: string; color: string; y: number; bold: boolean }> = [];
+    for (const entry of curveEntries) {
+      const { spec, metrics, color, isFocused } = entry;
+      const dimmed = this.selectedIonId !== null && !isFocused;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isFocused ? 2.4 : 1.5;
+      ctx.globalAlpha = dimmed ? 0.34 : 0.95;
+      ctx.beginPath();
+      let labelY = plotY + plotH * 0.5;
+      for (let i = 0; i < sampleRs.length; i++) {
+        const rVal = sampleRs[i];
+        const snVal = metrics.snrMin5(rVal);
+        const px = mapX(rVal);
+        const py = mapY(snVal);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+        if (i === sampleRs.length - 1) labelY = py;
+      }
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      curveLabels.push({
+        text: spec.label.split(' ')[0],
+        color,
+        y: Math.max(plotY + 10, Math.min(plotY + plotH - 18, labelY)),
+        bold: isFocused,
+      });
+    }
+
+    // Draw all 7 observatory markers (COS, HWO, E-ELT, MagAO-X, LEM, Athena X-IFU, XRISM)
+    for (const fac of FACILITIES) {
+      const fx = mapX(fac.r);
+      const fy = mapY(fac.snr);
+      const bandActive = c.bandFilter === 'ALL' || c.bandFilter === fac.band;
+      const facCol = fac.band === 'X-ray' ? pal.bandXray : pal.bandUV;
+      const alpha = bandActive ? 1 : 0.35;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+
+      // Subtle capability box halo
+      ctx.fillStyle = pal.isLight ? 'rgba(24,24,27,0.04)' : 'rgba(255,255,255,0.04)';
+      ctx.beginPath();
+      ctx.arc(fx, fy, 11, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Marker shape
+      ctx.fillStyle = facCol;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.6;
+      const s = 4.6;
+      ctx.beginPath();
+      if (fac.shape === 'circle') {
+        ctx.arc(fx, fy, s, 0, Math.PI * 2);
+      } else if (fac.shape === 'diamond') {
+        ctx.moveTo(fx, fy - s - 1);
+        ctx.lineTo(fx + s + 1, fy);
+        ctx.lineTo(fx, fy + s + 1);
+        ctx.lineTo(fx - s - 1, fy);
+        ctx.closePath();
+      } else if (fac.shape === 'square') {
+        ctx.rect(fx - s + 0.5, fy - s + 0.5, (s - 0.5) * 2, (s - 0.5) * 2);
+      } else {
+        ctx.moveTo(fx, fy - s - 1);
+        ctx.lineTo(fx + s + 0.8, fy + s);
+        ctx.lineTo(fx - s - 0.8, fy + s);
+        ctx.closePath();
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      // High-contrast pill label for facility name
+      ctx.font = '600 9.5px Inter, sans-serif';
+      const tw = ctx.measureText(fac.label).width;
+      const lx = Math.max(plotX + tw / 2 + 6, Math.min(plotX + plotW - tw / 2 - 6, fx + (fac.labelDx ?? 0)));
+      const ly = Math.max(plotY + 12, Math.min(plotY + plotH - 22, fy + (fac.labelDy ?? -14)));
+      const pillW = tw + 10;
+      const pillH = 15;
+
+      ctx.fillStyle = pal.isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(19, 19, 21, 0.88)';
+      ctx.strokeStyle = bandActive ? facCol : pal.borderHairline;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.roundRect(lx - pillW / 2, ly - pillH / 2, pillW, pillH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(fac.label, lx, ly + 0.5);
+      ctx.restore();
+    }
+
+    // Current studio spectrograph operating point (live gold crosshair)
+    const rCurrent =
+      c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
+    const ux = mapX(rCurrent);
+    const uy = mapY(c.snr);
+    ctx.save();
+    ctx.strokeStyle = pal.gold;
+    ctx.lineWidth = 1.2;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(ux, plotY);
+    ctx.lineTo(ux, plotY + plotH);
+    ctx.moveTo(plotX, uy);
+    ctx.lineTo(plotX + plotW, uy);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = pal.gold;
+    ctx.strokeStyle = pal.cardBg;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(ux, uy, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = '600 9px "JetBrains Mono", monospace';
+    const curTxt = `Current (${formatCompactR(rCurrent)}, S/N ${c.snr})`;
+    const curW = ctx.measureText(curTxt).width + 10;
+    const curX = ux + 10 + curW > plotX + plotW ? ux - curW - 8 : ux + 9;
+    const curY = Math.max(plotY + 8, Math.min(plotY + plotH - 28, uy - 8));
+    ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.95)' : 'rgba(20,18,13,0.92)';
+    ctx.strokeStyle = pal.gold;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(curX, curY, curW, 16, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = pal.accentText;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(curTxt, curX + 5, curY + 8.5);
+    ctx.restore();
+
+    // Hover crosshair inside S/N vs. R plot
+    if (this.hoverDetectPt) {
+      ctx.save();
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 2]);
+      ctx.beginPath();
+      ctx.moveTo(this.hoverDetectPt.x, plotY);
+      ctx.lineTo(this.hoverDetectPt.x, plotY + plotH);
+      ctx.moveTo(plotX, this.hoverDetectPt.y);
+      ctx.lineTo(plotX + plotW, this.hoverDetectPt.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    ctx.restore(); // end plot clip
+
+    // De-overlapped curve end-tags on right margin when rail is hidden
+    if (!showRail) {
+      curveLabels.sort((a, b) => a.y - b.y);
+      const minGap = 13;
+      for (let i = 1; i < curveLabels.length; i++) {
+        if (curveLabels[i].y - curveLabels[i - 1].y < minGap) {
+          curveLabels[i].y = curveLabels[i - 1].y + minGap;
+        }
+      }
+      const maxBottom = plotY + plotH - 8;
+      for (let i = curveLabels.length - 1; i >= 0; i--) {
+        const limit = i === curveLabels.length - 1 ? maxBottom : curveLabels[i + 1].y - minGap;
+        if (curveLabels[i].y > limit) curveLabels[i].y = limit;
+      }
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      for (const lbl of curveLabels) {
+        if (lbl.y < plotY + 6 || lbl.y > plotY + plotH) continue;
+        ctx.font = `${lbl.bold ? '700' : '600'} 9.5px "JetBrains Mono", monospace`;
+        ctx.fillStyle = lbl.color;
+        ctx.fillText(lbl.text, plotX + plotW + 6, lbl.y);
+      }
+    }
+
+    // X-axis ticks & title
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const rt of rTicks) {
+      ctx.fillText(formatCompactR(rt), mapX(rt), plotY + plotH + 15);
+    }
+    ctx.font = '600 10px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText('Resolving Power  R = λ / Δλ', plotX + plotW / 2, plotY + plotH + 32);
+
+    // Y-axis ticks & title
+    ctx.font = '500 9.5px "JetBrains Mono", monospace';
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const snt of snTicks) {
+      ctx.fillText(String(snt), plotX - 7, mapY(snt));
+    }
+    ctx.save();
+    ctx.translate(15, plotY + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = '600 10px Inter, sans-serif';
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.fillText('Min S/N per res. elem. (5σ)', 0, 0);
+    ctx.restore();
+
+    // Right-hand Per-Ion N-sigma Detectability Rail (clickable to highlight curve + inspect)
+    const railX = plotX + plotW + railGap;
+    const railRows: Array<{ spec: IonSpectrum; y: number; h: number }> = [];
+    if (showRail) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(railX, plotY, railW, plotH, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = '600 9px Inter, sans-serif';
+      ctx.fillStyle = pal.textSecondary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(railW >= 160 ? 'ION Nσ (CLICK TO FOCUS)' : 'ION Nσ (CLICK)', railX + 9, plotY + 16);
+
+      const listTop = plotY + 23;
+      const listH = Math.max(40, plotH - 29);
+      const rowH = listH / visible.length;
+
+      for (let i = 0; i < visible.length; i++) {
+        const spec = visible[i];
+        const m = computeIonMetrics(spec, st);
+        const ry = listTop + i * rowH;
+        const isSel = this.selectedIonId === spec.ionId;
+        railRows.push({ spec, y: ry, h: rowH });
+
+        if (isSel) {
+          ctx.fillStyle = pal.accentSoft;
+          ctx.beginPath();
+          ctx.roundRect(railX + 4, ry + 1, railW - 8, Math.max(10, rowH - 2), 4);
+          ctx.fill();
+        }
+
+        const dotCol = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.detectWeak;
+        const cy = ry + rowH * 0.5;
+        ctx.fillStyle = dotCol;
+        ctx.beginPath();
+        ctx.arc(railX + 12, cy, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.font = `${isSel ? '700' : '500'} 9.5px Inter, sans-serif`;
+        ctx.fillStyle = isSel ? pal.accentText : pal.textPrimary;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(spec.label, railX + 20, cy);
+
+        // Mini bar + Nsigma text
+        const sigStr = m.nSigma >= 20 ? `${Math.round(m.nSigma)}σ` : `${m.nSigma.toFixed(1)}σ`;
+        ctx.font = '600 9px "JetBrains Mono", monospace';
+        ctx.fillStyle = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
+        ctx.textAlign = 'right';
+        ctx.fillText(sigStr, railX + railW - 8, cy);
+      }
+    }
+
+    this.lastDetectLayout = {
+      plotX,
+      plotY,
+      plotW,
+      plotH,
+      rMin,
+      rMax,
+      snMin,
+      snMax,
+      railX,
+      railW,
+      showRail,
+      railRows,
+    };
   }
 }

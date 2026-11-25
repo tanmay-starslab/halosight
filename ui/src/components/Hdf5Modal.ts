@@ -2,6 +2,7 @@ import { openNativeSnapshot } from '../api/client';
 import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { store } from '../state/store';
 import type { CosmicObject } from '../types';
+import { uisfx } from '../utils/uisfx';
 
 export class Hdf5Modal {
   readonly el: HTMLElement;
@@ -19,6 +20,7 @@ export class Hdf5Modal {
         this.el.classList.toggle('open', state.hdf5ModalOpen);
         if (state.hdf5ModalOpen) {
           this.feedbackEl.textContent = '';
+          this.feedbackEl.classList.remove('is-error');
           requestAnimationFrame(() => this.pathInput.focus());
         }
       }
@@ -59,7 +61,7 @@ export class Hdf5Modal {
           <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
 
-        <div class="mono" data-slot="feedback" style="font-size:11px;color:var(--text-secondary);min-height:16px;"></div>
+        <div class="mono hdf5-feedback" data-slot="feedback"></div>
       </div>
     `;
 
@@ -68,31 +70,42 @@ export class Hdf5Modal {
     this.feedbackEl = this.el.querySelector('[data-slot="feedback"]')!;
 
     this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) store.patch({ hdf5ModalOpen: false });
+      if (e.target === this.el) {
+        uisfx.play('popover-close');
+        store.patch({ hdf5ModalOpen: false });
+      }
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      uisfx.play('popover-close');
       store.patch({ hdf5ModalOpen: false });
     });
 
     this.el.querySelector('[data-action="submit-path"]')?.addEventListener('click', () => {
       const p = this.pathInput.value.trim();
-      if (p) void this.openPath(p);
+      if (p) {
+        uisfx.play('select');
+        void this.openPath(p);
+      }
     });
 
     this.pathInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && this.pathInput.value.trim()) {
+        uisfx.play('select');
         void this.openPath(this.pathInput.value.trim());
       } else if (e.key === 'Escape') {
+        uisfx.play('popover-close');
         store.patch({ hdf5ModalOpen: false });
       }
     });
 
     this.el.querySelector('[data-action="preset-galaxy"]')?.addEventListener('click', () => {
+      uisfx.play('select');
       void this.openPath('benchmark://tng50-1/halo_488530.hdf5', NATIVE_BENCHMARK_GALAXY);
     });
 
     this.el.querySelector('[data-action="preset-cluster"]')?.addEventListener('click', () => {
+      uisfx.play('select');
       void this.openPath('benchmark://tng-cluster/h14258311.hdf5', NATIVE_BENCHMARK_CLUSTER);
     });
 
@@ -108,6 +121,7 @@ export class Hdf5Modal {
       this.dropzone.classList.remove('dragover');
       const file = e.dataTransfer?.files?.[0];
       if (file) {
+        uisfx.play('select');
         this.pathInput.value = file.name;
         void this.openPath(file.name);
       }
@@ -115,19 +129,24 @@ export class Hdf5Modal {
   }
 
   private async openPath(path: string, preset?: CosmicObject): Promise<void> {
+    this.feedbackEl.classList.remove('is-error');
     this.feedbackEl.textContent = `Loading ${path} into Rust KD-tree…`;
-    const res = await openNativeSnapshot(path, preset);
-    const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
-    store.patch({
-      activeWorkspace: 'local-hdf5',
-      engineMode: 'rust-local',
-      nativeSnapshots: [res.object, ...existing],
-      hdf5ModalOpen: false,
-    });
-    store.selectObject(res.object);
-    store.updateTelemetry({
-      voxelizeLatencyMs: res.latencyMs,
-      lastError: null,
-    });
+    try {
+      const res = await openNativeSnapshot(path, preset);
+      const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
+      store.patch({
+        engineMode: 'rust-local',
+        nativeSnapshots: [res.object, ...existing],
+        hdf5ModalOpen: false,
+      });
+      store.selectObject(res.object);
+      store.updateTelemetry({
+        voxelizeLatencyMs: res.latencyMs,
+        lastError: null,
+      });
+    } catch (err) {
+      this.feedbackEl.classList.add('is-error');
+      this.feedbackEl.textContent = `Failed to open snapshot: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 }

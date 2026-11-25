@@ -1,8 +1,11 @@
 import { store } from '../state/store';
 import type { StudioState } from '../types';
+import { uisfx } from '../utils/uisfx';
+import { GITHUB_REPO_URL } from './TopHeader';
 
 export class StatusBar {
   readonly el: HTMLElement;
+  private dotEl!: HTMLElement;
   private snapshotEl!: HTMLElement;
   private cellsEl!: HTMLElement;
   private rayLatEl!: HTMLElement;
@@ -20,10 +23,10 @@ export class StatusBar {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="status-group">
-        <span class="status-item">
+      <div class="status-group status-group-left">
+        <span class="status-item status-snapshot-item">
           <span class="status-dot" data-slot="engine-dot"></span>
-          <span class="status-val" data-slot="snapshot"></span>
+          <span class="status-val status-snapshot-val" data-slot="snapshot"></span>
         </span>
         <span class="status-sep"></span>
         <span class="status-item mono">
@@ -50,12 +53,25 @@ export class StatusBar {
       <div class="status-group">
         <span class="status-item mono" data-slot="engine-label" style="font-size:10.5px;"></span>
         <span class="status-sep"></span>
+        <a
+          class="status-link-btn"
+          href="${GITHUB_REPO_URL}"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Cosmic Gas Studio on GitHub (Issues &amp; Releases)"
+          style="text-decoration:none;"
+          data-action="open-github"
+        >
+          GitHub ↗
+        </a>
+        <span class="status-sep"></span>
         <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
           Data Credits
         </button>
       </div>
     `;
 
+    this.dotEl = this.el.querySelector('[data-slot="engine-dot"]')!;
     this.snapshotEl = this.el.querySelector('[data-slot="snapshot"]')!;
     this.cellsEl = this.el.querySelector('[data-slot="cells"]')!;
     this.rayLatEl = this.el.querySelector('[data-slot="ray-lat"]')!;
@@ -64,32 +80,39 @@ export class StatusBar {
     this.engineEl = this.el.querySelector('[data-slot="engine-label"]')!;
 
     this.el.querySelector('[data-action="open-credits"]')?.addEventListener('click', () => {
+      uisfx.play('popover-open');
       store.openHelp('credits');
+    });
+
+    this.el.querySelector('[data-action="open-github"]')?.addEventListener('click', () => {
+      uisfx.play('click');
     });
   }
 
   private sync(state: StudioState): void {
     const t = state.telemetry;
-    const ws = state.activeWorkspace;
-    if (ws !== 'local-hdf5') {
-      const labels: Record<Exclude<StudioState['activeWorkspace'], 'local-hdf5'>, string> = {
-        ism: '[ISM Portal] Multiphase ISM · 6 regimes · 256³ HF SSD Cache',
-        cgm: '[CGM Portal] CGM-ATLAS · 507 galaxies · 9 suites · 256³ HF SSD Cache',
-        icm: '[ICM Portal] ICM-ATLAS · 382 clusters · ±4 Mpc · 256³ HF SSD Cache',
-        igm: '[IGM Portal] IGM-ATLAS · 6 whole-box volumes · 313 halos · 256³ HF SSD Cache',
-      };
-      this.snapshotEl.textContent = labels[ws];
+    const obj = state.activeObject;
+    const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+
+    this.dotEl.classList.toggle('connected', t.connected);
+
+    if (!isLocal) {
+      const snapLabel = `[${obj.scale}] ${obj.name} · 256³ × 5 LOD · HF SSD Proxy`;
+      this.snapshotEl.textContent = snapLabel;
+      this.snapshotEl.title = snapLabel;
       this.cellsEl.textContent = '256³ × 5 LOD';
-      this.rayLatEl.textContent = '< 2 ms SSD';
-      this.voxLatEl.textContent = 'WebGL2';
+      this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
+      this.voxLatEl.textContent = '< 2 ms SSD';
       this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
       this.engineEl.textContent = t.connected
         ? `Local SSD HF Proxy · ${t.cores} cores`
-        : `Bundled Web Portal · 901 objects`;
+        : `Hosted Atlas · 901 objects`;
       return;
     }
 
-    this.snapshotEl.textContent = `[Local HDF5] ${t.snapshotLabel}`;
+    const localLabel = `[Local HDF5] ${t.snapshotLabel}`;
+    this.snapshotEl.textContent = localLabel;
+    this.snapshotEl.title = localLabel;
     this.cellsEl.textContent = t.activeCells.toLocaleString();
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
