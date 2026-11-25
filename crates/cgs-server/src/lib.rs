@@ -5463,15 +5463,40 @@ mod tests {
         assert!((ratio.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
         assert!(ratio.cie_ratio_min <= ratio.cie_ratio_peak);
         assert!(ratio.cie_ratio_peak <= ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_log_ratio_min, ratio.cie_ratio_min);
+        assert_eq!(ratio.cie_log_ratio_max, ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_peak_log_ratio, ratio.cie_ratio_peak);
         assert!(ratio.pie_ratio_min <= ratio.pie_ratio_peak);
         assert!(ratio.pie_ratio_peak <= ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_log_ratio_min, ratio.pie_ratio_min);
+        assert_eq!(ratio.pie_log_ratio_max, ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_peak_log_ratio, ratio.pie_ratio_peak);
         assert!(
             (5.2..=5.7).contains(&ratio.cie_peak_log_t),
             "expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {}",
             ratio.cie_peak_log_t
         );
 
-        // 2. Normalized aliases + explicit z and log_z for CIV / SiIV
+        // 2. Normalized aliases ("OVI 1032" -> "OVI", "HI 1216" -> "HI") match canonical ratio
+        let resp_alias = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI%201032&ion_den=HI%201216&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let body_alias = resp_alias.into_body().collect().await.unwrap().to_bytes();
+        let alias_ratio: CloudyIonRatio = serde_json::from_slice(&body_alias).unwrap();
+        assert_eq!(alias_ratio.ion_num, "OVI");
+        assert_eq!(alias_ratio.ion_den, "HI");
+        assert!((alias_ratio.cie_ratio_peak - ratio.cie_ratio_peak).abs() < 1e-12);
+        assert!((alias_ratio.pie_ratio_peak - ratio.pie_ratio_peak).abs() < 1e-12);
+
+        // 3. Normalized aliases + explicit z and log_z for CIV / SiIV
         let resp_civ = app
             .oneshot(
                 Request::builder()

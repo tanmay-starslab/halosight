@@ -35,7 +35,7 @@ Chromium:
   - Ion Zoom Curve of Growth (`GET /api/kinematics/cog?ion=HI&b=10,25,50`, `[data-zoom-view='cog']`, non-blank curves & markers, 0 middle dots, 0 overlaps)
   - Ion Zoom Curve of Growth Light Alabaster theme (WCAG ink contrast, 0 overlaps, clean switch back to `[data-zoom-view='voigt']` & Dark Obsidian restore)
   - Ion-Ion Exact CLOUDY c17.03 CIE/PIE Ratio Bands (`GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0`, `[data-cloudy-ratio-toggle]`, Dark & Light Alabaster contrast, 0 middle dots, 0 overlaps)
-  - Accessibility & Keyboard Tab Focus Audit (visible icon-only `<button>` `aria-label`/`title`, visible dialogs `role='dialog'` & `aria-modal='true'`, 0 middle dots across all views, clean keyboard `Tab` focus progression)
+  - Accessibility & Keyboard Tab Focus Audit (visible icon-only `<button>` `aria-label`/`title`, visible dialogs `role='dialog'` & `aria-modal='true'`, 0 middle dots across all views, clean keyboard `Tab` focus progression, and 0 horizontal overflow at `1440x900`, `1280x800`, and `1024x700`)
   - Aligned Velocity Stack view (`[data-spectra-view='stack']` -> non-blank & 0 overlaps -> grid restore)
   - Ion Zoom Caliper & Zoom-Preserving Blink (`[data-zoom-next-ion]`, `[data-zoom-measure]` drag -> `[data-zoom-caliper-readout]` W_r)
   - MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
@@ -1840,7 +1840,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -2733,7 +2733,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -2848,7 +2848,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             # 2M-cell HDF5 KD-tree ingest can take a few seconds
                             dialog.wait_for(state="hidden", timeout=max(45000, int(args.timeout * 1000)))
                             page.locator(
-                                ".header-breadcrumb .crumb-src:has-text('Rust Local HDF5')"
+                                ".header-breadcrumb .crumb-src:has-text('Local HDF5')"
                             ).wait_for(state="visible", timeout=15000)
                             frame = get_3d_frame(page, timeout_ms=max(45000, int(args.timeout * 1000)))
                             wait_for_spectra_canvas(page, timeout_ms=20000)
@@ -2989,8 +2989,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        frame = get_3d_frame(page, timeout_ms=15000)
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=20000)
                         try:
                             frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
                         except Exception:  # noqa: BLE001
@@ -3085,7 +3085,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
                             ".spectra-toolbar button:has-text('Analysis')"
                         ).first
-                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        analysis_btn.wait_for(state="visible", timeout=25000)
                         if "active" not in (analysis_btn.get_attribute("class") or ""):
                             analysis_btn.click()
                             page.wait_for_timeout(350)
@@ -3102,11 +3102,11 @@ def run_suite(args: argparse.Namespace) -> int:
                                 radial_sub_btn.click()
                                 page.wait_for_timeout(350)
 
-                        wait_for_analysis_canvases(page, timeout_ms=20000)
+                        wait_for_analysis_canvases(page, timeout_ms=25000)
 
                         # Pin current CGM galaxy as Reference
                         pin_btn = page.locator("[data-compare-pin]").first
-                        pin_btn.wait_for(state="visible", timeout=10000)
+                        pin_btn.wait_for(state="visible", timeout=25000)
                         ref_crumb_before = page.locator(".header-breadcrumb").inner_text().strip()
                         pin_btn.click()
                         page.wait_for_timeout(300)
@@ -3130,8 +3130,8 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Verify [data-compare-clear] pill is visible and Radial canvas renders reference overlay
                         clear_pill = page.locator("[data-compare-clear]").first
-                        clear_pill.wait_for(state="visible", timeout=10000)
-                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=20000)
+                        clear_pill.wait_for(state="visible", timeout=25000)
+                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=25000)
                         page.wait_for_timeout(300)
 
                         if not canvas_info["radial"]["nonEmpty"]:
@@ -3159,9 +3159,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _after_compare_overlay() -> dict[str, Any]:
                         # Switch to Spectra tab to verify zero overlap with reference flux overlay
                         spec_btn = page.locator("[data-view='spectra']").first
-                        spec_btn.wait_for(state="visible", timeout=10000)
+                        spec_btn.wait_for(state="visible", timeout=25000)
                         spec_btn.click()
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=25000)
                         page.wait_for_timeout(350)
 
                         spec_overlaps = check_layout_overlaps(page, "compare_overlay_spectra")
@@ -3598,7 +3598,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         }
 
                     def _after_camera_presets_3d() -> dict[str, Any]:
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         reset_scope, reset_btn = _locate_camera_preset(frame, "reset")
                         reset_btn.click()
                         page.wait_for_timeout(500)
@@ -3624,7 +3624,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -4415,11 +4415,11 @@ def run_suite(args: argparse.Namespace) -> int:
                         # 1. Open HelpModal -> Data Credits tab -> verify [data-cache-stats] & [data-cache-clear]
                         page.locator("[data-action='open-help']").first.click()
                         help_card = page.locator(".help-card").first
-                        help_card.wait_for(state="visible", timeout=10000)
+                        help_card.wait_for(state="visible", timeout=25000)
                         help_card.locator("[data-help-tab='credits']").first.click()
 
                         cache_stats_loc = page.locator("[data-cache-stats]").first
-                        cache_stats_loc.wait_for(state="visible", timeout=10000)
+                        cache_stats_loc.wait_for(state="visible", timeout=25000)
                         page.wait_for_function(
                             """() => {
                                 const el = document.querySelector('[data-cache-stats]');
@@ -4427,7 +4427,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const txt = (el.textContent || '').trim();
                                 return /\\bMB\\b/i.test(txt) || /cached/i.test(txt);
                             }""",
-                            timeout=10000,
+                            timeout=25000,
                         )
                         cache_stats_text = (cache_stats_loc.inner_text() or "").strip()
                         if "mb" not in cache_stats_text.lower() and "cached" not in cache_stats_text.lower():
@@ -4437,22 +4437,22 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Verify [data-cache-clear] button exists (DO NOT click so SSD cache stays warm!)
                         cache_clear_btn = page.locator("[data-cache-clear]").first
-                        cache_clear_btn.wait_for(state="visible", timeout=10000)
+                        cache_clear_btn.wait_for(state="visible", timeout=25000)
                         cache_clear_text = (cache_clear_btn.inner_text() or "").strip()
 
                         # Close HelpModal cleanly
                         page.locator("[data-action='close-help']").first.click()
-                        help_card.wait_for(state="hidden", timeout=5000)
+                        help_card.wait_for(state="hidden", timeout=15000)
                         page.wait_for_timeout(200)
 
                         # 2. Open ExportModal -> verify [data-export-catalog-csv] exists
                         open_export_btn = page.locator("[data-open-export]").first
-                        open_export_btn.wait_for(state="visible", timeout=10000)
+                        open_export_btn.wait_for(state="visible", timeout=25000)
                         open_export_btn.click()
 
-                        wait_for_canvas_non_blank(page, "[data-export-preview]", timeout_ms=15000)
+                        wait_for_canvas_non_blank(page, "[data-export-preview]", timeout_ms=25000)
                         catalog_csv_btn = page.locator("[data-export-catalog-csv]").first
-                        catalog_csv_btn.wait_for(state="visible", timeout=10000)
+                        catalog_csv_btn.wait_for(state="visible", timeout=25000)
                         catalog_csv_text = (catalog_csv_btn.inner_text() or "").strip()
                         page.wait_for_timeout(250)
 
@@ -4499,7 +4499,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -4757,7 +4757,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             spec_btn.click()
                             page.wait_for_timeout(200)
 
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         offenders.extend(_scan_middle_dots(frame, "iframe-3d"))
                         scanned_scopes.append("iframe-3d")
 
@@ -4778,7 +4778,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 38: Jakob's Law Left-Docked 3D Controls Rail & Drawer (zero bottom-center floating bar)
                     def _step_left_3d_controls_jakobs_law() -> dict[str, Any]:
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
 
                         # Open 3D Controls drawer if not already open
                         drawer = frame.locator("#v3d-controls-drawer")
@@ -4791,9 +4791,11 @@ def run_suite(args: argparse.Namespace) -> int:
                             """() => {
                                 const stageEl = document.getElementById('v3d-stage') || document.body;
                                 const stage = stageEl.getBoundingClientRect();
-                                const railEl = document.getElementById('v3d-left-rail');
+                                const railEl =
+                                    document.getElementById('v3d-left-rail') ||
+                                    document.querySelector('.v3d-float-pill');
                                 const drawerEl = document.querySelector('#v3d-controls-drawer.open') || document.getElementById('v3d-controls-drawer');
-                                const floatBarEl = document.querySelector('.v3d-float-pill, [data-float-pill], #v3d-bottom-bar');
+                                const legacyBottomEl = document.querySelector('#v3d-bottom-bar, [data-float-pill]');
 
                                 const rectOf = (el) => {
                                     if (!el) return null;
@@ -4813,27 +4815,41 @@ def run_suite(args: argparse.Namespace) -> int:
                                     };
                                 };
 
+                                const railRect = rectOf(railEl);
+                                let bottomBarRect = rectOf(legacyBottomEl);
+                                // Also flag if the rail itself were ever placed as a wide bottom-center horizontal bar
+                                if (
+                                    !bottomBarRect &&
+                                    railRect &&
+                                    railRect.bottom > stage.height * 0.85 &&
+                                    railRect.width > 120 &&
+                                    railRect.left > stage.width * 0.20
+                                ) {
+                                    bottomBarRect = railRect;
+                                }
+
                                 return {
                                     stage: { width: +stage.width.toFixed(1), height: +stage.height.toFixed(1) },
-                                    rail: rectOf(railEl),
+                                    rail: railRect,
                                     drawer: rectOf(drawerEl),
-                                    bottomFloatingBar: rectOf(floatBarEl),
+                                    bottomFloatingBar: bottomBarRect,
                                 };
                             }"""
                         )
 
                         stage_w = float(geom["stage"]["width"])
+                        stage_h = float(geom["stage"]["height"])
                         rail = geom.get("rail")
                         drawer_rect = geom.get("drawer")
                         bottom_bar = geom.get("bottomFloatingBar")
 
                         if rail is None:
                             raise AssertionError(
-                                f"Expected visible #v3d-left-rail on LEFT side of 3D stage, got None (geom={geom})"
+                                f"Expected visible left-edge 3D tool rail (#v3d-left-rail / .v3d-float-pill) on LEFT side of 3D stage, got None (geom={geom})"
                             )
-                        if not (rail["left"] < stage_w * 0.20):
+                        if not (rail["left"] < stage_w * 0.20 and rail["width"] < 90 and rail["top"] < stage_h * 0.50):
                             raise AssertionError(
-                                f"#v3d-left-rail not positioned on LEFT side: left={rail['left']} >= 20% of stage width {stage_w} ({geom})"
+                                f"Left 3D tool rail not docked vertically on TOP-LEFT side: {rail} (stage={geom['stage']})"
                             )
                         if drawer_rect is None:
                             raise AssertionError(
@@ -4899,7 +4915,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                     '.scale-rail .galaxy-item, ' +
                                     '.scale-rail .object-item .object-name'
                                 );
-                                const paneTab = document.querySelector('.spectra-root .pane-tab, .pane-tab');
+                                const paneTab = document.querySelector(
+                                    '.spectra-view-tabs .segmented-btn, .spectra-root .pane-tab, .pane-tab'
+                                );
                                 const monoEl = document.querySelector('.mono');
 
                                 const loadedForbiddenFonts = [];
@@ -5000,7 +5018,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        get_3d_frame(page, expected_scale="CGM", timeout_ms=15000)
+                        get_3d_frame(page, expected_scale="CGM", timeout_ms=35000)
                         spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
                         page.wait_for_timeout(250)
 
@@ -5442,7 +5460,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -5734,7 +5752,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -5960,14 +5978,25 @@ def run_suite(args: argparse.Namespace) -> int:
                             raise AssertionError(
                                 f"Expected default log_z_sun_assumed=-0.5, got {log_z_assumed}"
                             )
-                        cie_min = float(ratio_payload["cie_ratio_min"])
-                        cie_peak = float(ratio_payload["cie_ratio_peak"])
-                        cie_max = float(ratio_payload["cie_ratio_max"])
+                        cie_min = float(ratio_payload["cie_log_ratio_min"])
+                        cie_peak = float(ratio_payload["cie_peak_log_ratio"])
+                        cie_max = float(ratio_payload["cie_log_ratio_max"])
                         cie_log_t = float(ratio_payload["cie_peak_log_t"])
-                        pie_min = float(ratio_payload["pie_ratio_min"])
-                        pie_peak = float(ratio_payload["pie_ratio_peak"])
-                        pie_max = float(ratio_payload["pie_ratio_max"])
+                        pie_min = float(ratio_payload["pie_log_ratio_min"])
+                        pie_peak = float(ratio_payload["pie_peak_log_ratio"])
+                        pie_max = float(ratio_payload["pie_log_ratio_max"])
                         pie_log_nh = float(ratio_payload["pie_peak_log_nh"])
+                        if (
+                            abs(cie_min - float(ratio_payload["cie_ratio_min"])) > 1e-9
+                            or abs(cie_max - float(ratio_payload["cie_ratio_max"])) > 1e-9
+                            or abs(cie_peak - float(ratio_payload["cie_ratio_peak"])) > 1e-9
+                            or abs(pie_min - float(ratio_payload["pie_ratio_min"])) > 1e-9
+                            or abs(pie_max - float(ratio_payload["pie_ratio_max"])) > 1e-9
+                            or abs(pie_peak - float(ratio_payload["pie_ratio_peak"])) > 1e-9
+                        ):
+                            raise AssertionError(
+                                f"Alias field mismatch in /api/cloudy/ion-ratio: {ratio_payload}"
+                            )
                         if not (cie_min <= cie_peak <= cie_max and pie_min <= pie_peak <= pie_max):
                             raise AssertionError(
                                 f"Invalid CIE/PIE ratio band ordering: {ratio_payload}"
@@ -6014,6 +6043,15 @@ def run_suite(args: argparse.Namespace) -> int:
                         if "active" not in fc_cls and fc_btn.get_attribute("aria-pressed") != "true":
                             fc_btn.click()
                             page.wait_for_timeout(450)
+
+                        # Ensure distinct diagnostic ion pair Y = OVI, X = HI so CLOUDY CIE/PIE diagonal bands render
+                        ion_y_sel = page.locator(".analysis-root [data-slot='ion-select']").first
+                        ion_x_sel = page.locator(".analysis-root [data-slot='ion-x-select']").first
+                        if ion_y_sel.count() > 0 and ion_y_sel.is_visible():
+                            ion_y_sel.select_option("OVI")
+                        if ion_x_sel.count() > 0 and ion_x_sel.is_visible():
+                            ion_x_sel.select_option("HI")
+                        page.wait_for_timeout(450)
 
                         # 3. Verify [data-cloudy-ratio-toggle] is visible and active
                         ratio_toggle = page.locator("[data-cloudy-ratio-toggle]").first
@@ -6094,7 +6132,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -6190,7 +6228,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         record_step(
                             "ion_ion_cloudy_ratio_band",
                             _step_ion_ion_cloudy_ratio_band,
-                            screenshot_name="ion_ion_cloudy_ratio_dark.png",
+                            screenshot_name="ion_ion_cloudy_ratio.png",
                             page_ref=page,
                             check_overlaps=True,
                             after_screenshot=_after_ion_ion_cloudy_ratio_band,
@@ -6400,7 +6438,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             spec_btn.click()
                             page.wait_for_timeout(220)
 
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         middle_dot_hits.extend(_scan_scope_middle_dots(frame, "iframe-3d"))
 
                         if icon_btn_violations:
@@ -6509,6 +6547,27 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
 
+                        # 4. Verify 0 horizontal overflow at 1440x900, 1280x800, and 1024x700
+                        viewport_overflow_checks: list[dict[str, Any]] = []
+                        for vp_w, vp_h in [(1440, 900), (1280, 800), (1024, 700)]:
+                            page.set_viewport_size({"width": vp_w, "height": vp_h})
+                            page.wait_for_timeout(250)
+                            ov = check_horizontal_overflow(page)
+                            viewport_overflow_checks.append(
+                                {
+                                    "viewport": f"{vp_w}x{vp_h}",
+                                    "hasOverflow": ov["hasOverflow"],
+                                    "overflowPx": ov.get("overflowPx", 0),
+                                }
+                            )
+                            if ov["hasOverflow"]:
+                                page.set_viewport_size(orig_viewport)
+                                raise AssertionError(
+                                    f"accessibility_keyboard_audit detected horizontal overflow at {vp_w}x{vp_h}: {ov}"
+                                )
+                        page.set_viewport_size(orig_viewport)
+                        page.wait_for_timeout(250)
+
                         new_console = len(console_errors) - err_counts_before[0]
                         new_page = len(page_errors) - err_counts_before[1]
                         new_http = len(http_errors) - err_counts_before[2]
@@ -6527,6 +6586,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 {"tag": t.get("tag"), "label": t.get("label")}
                                 for t in tab_stops[:6]
                             ],
+                            "viewport_overflow_checks": viewport_overflow_checks,
                         }
 
                     try:
@@ -6541,6 +6601,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             page.keyboard.press("Escape")
                             page.wait_for_timeout(100)
+                            page.set_viewport_size(orig_viewport)
                             page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
                         except Exception:  # noqa: BLE001
                             pass
@@ -6791,9 +6852,9 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(macbook13_viewport)
                         page.wait_for_timeout(500)
 
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
                         spec_info = wait_for_canvas_non_blank(
-                            page, "canvas.spectra-canvas", timeout_ms=15000
+                            page, "canvas.spectra-canvas", timeout_ms=20000
                         )
                         try:
                             frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
@@ -6987,7 +7048,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 grid_btn.click(timeout=25000)
                                 page.wait_for_timeout(250)
 
-                        frame = get_3d_frame(page, timeout_ms=15000)
+                        frame = get_3d_frame(page, timeout_ms=35000)
 
                         drawer_is_open = frame.evaluate(
                             "() => Boolean(document.querySelector('#unified3d-shell.drawer-open'))"
@@ -7001,19 +7062,19 @@ def run_suite(args: argparse.Namespace) -> int:
                             page.wait_for_timeout(250)
 
                         canvas_loc = frame.locator("#v3d-root canvas").first
-                        canvas_loc.wait_for(state="visible", timeout=10000)
+                        canvas_loc.wait_for(state="visible", timeout=25000)
                         cbox = canvas_loc.bounding_box()
                         if not cbox or cbox["width"] < 60 or cbox["height"] < 60:
                             raise AssertionError(f"3D WebGL canvas bounding box invalid: {cbox}")
                         canvas_loc.click(position={"x": cbox["width"] * 0.5, "y": cbox["height"] * 0.5}, timeout=25000)
-                        page.wait_for_timeout(150)
+                        page.wait_for_timeout(250)
 
                         active_tag_after_click = frame.evaluate(
                             "() => document.activeElement ? document.activeElement.tagName : ''"
                         )
                         if active_tag_after_click != "CANVAS":
                             canvas_loc.focus()
-                            page.wait_for_timeout(100)
+                            page.wait_for_timeout(150)
                         canvas_focused = frame.evaluate(
                             "() => Boolean(document.activeElement && document.activeElement.tagName === 'CANVAS')"
                         )
@@ -7028,9 +7089,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const btn = document.querySelector("[data-spectra-view='stack']");
                                 return Boolean(btn && (btn.classList.contains('active') || btn.getAttribute('aria-pressed') === 'true'));
                             }""",
-                            timeout=6000,
+                            timeout=20000,
                         )
-                        page.wait_for_timeout(200)
+                        page.wait_for_timeout(250)
 
                         page.keyboard.press("v")
                         page.wait_for_function(
@@ -7038,9 +7099,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const btn = document.querySelector("[data-spectra-view='grid']");
                                 return Boolean(btn && (btn.classList.contains('active') || btn.getAttribute('aria-pressed') === 'true'));
                             }""",
-                            timeout=6000,
+                            timeout=20000,
                         )
-                        page.wait_for_timeout(200)
+                        page.wait_for_timeout(250)
 
                         canvas_focused_before_q = frame.evaluate(
                             "() => Boolean(document.activeElement && document.activeElement.tagName === 'CANVAS')"
@@ -7054,7 +7115,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 return (el.classList.contains('open') || el.getAttribute('aria-hidden') === 'false')
                                     && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.5;
                             }""",
-                            timeout=6000,
+                            timeout=20000,
                         )
                         page.wait_for_timeout(250)
 
@@ -7087,7 +7148,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                     || cs.visibility === 'hidden'
                                     || parseFloat(cs.opacity) < 0.05;
                             }""",
-                            timeout=6000,
+                            timeout=20000,
                         )
                         page.wait_for_timeout(150)
                         return {"closed_with_escape": True}

@@ -857,25 +857,46 @@ function ensureObservatoryStyles(): void {
     @media (max-width: 1180px) {
       .spectra-toolbar {
         padding: 5px 8px;
-        gap: 5px;
+        gap: 4px;
+      }
+      .spectra-row-primary {
+        gap: 4px 6px;
+        min-height: 24px;
       }
       .spectra-view-tabs .segmented-btn {
-        font-size: 12px;
-        height: 23px;
-        padding: 0 8px;
+        font-size: 11px;
+        height: 22px;
+        padding: 0 6px;
       }
       .spectra-root .sightline-scrubber {
-        height: 23px;
-        padding: 1px 6px 1px 3px;
+        height: 24px;
+        padding: 1px 4px 1px 2px;
+        gap: 1px;
+      }
+      .spectra-root .sightline-scrubber button {
+        min-width: 16px;
+        height: 18px;
+        padding: 0 2px;
+        font-size: 11px;
       }
       .spectra-root .sightline-scrubber-index,
       .spectra-root .sightline-scrubber-b,
       .spectra-root .sightline-b-solo {
         font-size: 10.5px;
+        padding: 0 2px;
       }
       .spectra-row-context {
-        padding-top: 5px;
-        gap: 4px 6px;
+        padding-top: 4px;
+        gap: 4px 5px;
+        justify-content: flex-start;
+      }
+      .spectra-context-left,
+      .spectra-context-right {
+        display: contents;
+      }
+      .spectra-telemetry-content {
+        font-size: 10.5px;
+        gap: 3px;
       }
       .spectra-toolbar .spectra-controls-popover {
         left: 8px;

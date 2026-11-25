@@ -793,10 +793,16 @@ pub struct CloudyIonRatio {
     pub cie_ratio_min: f64,
     pub cie_ratio_max: f64,
     pub cie_ratio_peak: f64,
+    pub cie_log_ratio_min: f64,
+    pub cie_log_ratio_max: f64,
+    pub cie_peak_log_ratio: f64,
     pub cie_peak_log_t: f64,
     pub pie_ratio_min: f64,
     pub pie_ratio_max: f64,
     pub pie_ratio_peak: f64,
+    pub pie_log_ratio_min: f64,
+    pub pie_log_ratio_max: f64,
+    pub pie_peak_log_ratio: f64,
     pub pie_peak_log_nh: f64,
 }
 
@@ -1036,10 +1042,16 @@ pub fn compute_cloudy_ion_ratio(
         cie_ratio_min,
         cie_ratio_max,
         cie_ratio_peak,
+        cie_log_ratio_min: cie_ratio_min,
+        cie_log_ratio_max: cie_ratio_max,
+        cie_peak_log_ratio: cie_ratio_peak,
         cie_peak_log_t,
         pie_ratio_min,
         pie_ratio_max,
         pie_ratio_peak,
+        pie_log_ratio_min: pie_ratio_min,
+        pie_log_ratio_max: pie_ratio_max,
+        pie_peak_log_ratio: pie_ratio_peak,
         pie_peak_log_nh,
     })
 }
@@ -1336,5 +1348,47 @@ mod tests {
             assert!(r.cie_ratio_min <= r.cie_ratio_peak && r.cie_ratio_peak <= r.cie_ratio_max);
             assert!(r.pie_ratio_min <= r.pie_ratio_peak && r.pie_ratio_peak <= r.pie_ratio_max);
         }
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_ovii_over_ovi_hot_cie_and_asplund09_abundances() {
+        // Verify exact Asplund et al. (2009) solar elemental abundances (X/H)_sun
+        assert!((IonId::HI.spec().solar_abundance - 1.0).abs() < 1e-12);
+        assert!((IonId::CIV.spec().solar_abundance - 2.69e-4).abs() < 1e-12);
+        assert!((IonId::NV.spec().solar_abundance - 6.76e-5).abs() < 1e-12);
+        assert!((IonId::OVI.spec().solar_abundance - 4.90e-4).abs() < 1e-12);
+        assert!((IonId::OVII.spec().solar_abundance - 4.90e-4).abs() < 1e-12);
+        assert!((IonId::NeVIII.spec().solar_abundance - 8.51e-5).abs() < 1e-12);
+        assert!((IonId::MgII.spec().solar_abundance - 3.98e-5).abs() < 1e-12);
+        assert!((IonId::SiIV.spec().solar_abundance - 3.24e-5).abs() < 1e-12);
+        assert!((IonId::FeXVII.spec().solar_abundance - 3.16e-5).abs() < 1e-12);
+
+        // OVII/OVI is a same-element oxygen ratio -> strictly metallicity-independent
+        let r_low = compute_cloudy_ion_ratio("OVII 21.6", "OVI 1032", 0.0, -1.0)
+            .expect("OVII/OVI at -1.0");
+        let r_sol =
+            compute_cloudy_ion_ratio("OVII", "OVI", 0.0, 0.0).expect("OVII/OVI at solar");
+
+        assert_eq!(r_low.ion_num, "OVII");
+        assert_eq!(r_low.ion_den, "OVI");
+        assert!((r_low.cie_ratio_min - r_sol.cie_ratio_min).abs() < 1e-12);
+        assert!((r_low.cie_ratio_max - r_sol.cie_ratio_max).abs() < 1e-12);
+        assert!((r_low.cie_ratio_peak - r_sol.cie_ratio_peak).abs() < 1e-12);
+        assert!((r_low.pie_ratio_peak - r_sol.pie_ratio_peak).abs() < 1e-12);
+
+        // OVII peaks in hot ~10^6 K CIE gas where f_OVII >> f_OVI
+        assert!(
+            (5.7..=6.5).contains(&r_sol.cie_peak_log_t),
+            "OVII/OVI CIE peak log T = {:.3}, expected [5.7, 6.5]",
+            r_sol.cie_peak_log_t
+        );
+        assert!(
+            r_sol.cie_ratio_peak > 0.0,
+            "OVII/OVI CIE peak log ratio should be > 0 in hot ~10^6 K gas, got {:.3}",
+            r_sol.cie_ratio_peak
+        );
+        assert!(r_sol.cie_ratio_min <= r_sol.cie_ratio_peak && r_sol.cie_ratio_peak <= r_sol.cie_ratio_max);
+        assert!(r_sol.pie_ratio_min.is_finite() && r_sol.pie_ratio_max.is_finite());
+        assert!(r_sol.pie_ratio_min <= r_sol.pie_ratio_peak && r_sol.pie_ratio_peak <= r_sol.pie_ratio_max);
     }
 }

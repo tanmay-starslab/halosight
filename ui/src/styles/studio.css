@@ -3837,16 +3837,16 @@ input[type='range'].studio-range:focus-visible {
 
   /* Compact Right SpectraPane Toolbar & Popover */
   .spectra-toolbar {
-    padding: 6px 10px;
-    gap: 6px;
+    padding: 5px 8px;
+    gap: 4px;
   }
 
   .spectra-toolbar-row {
-    gap: 5px 6px;
+    gap: 4px 5px;
   }
 
   .spectra-title-group {
-    gap: 5px;
+    gap: 4px;
     min-width: 0;
   }
 
@@ -3855,27 +3855,34 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .studio-shell .spectra-row-primary {
-    flex-wrap: wrap;
-    gap: 5px 8px;
+    flex-wrap: nowrap;
+    gap: 4px 6px;
   }
 
   .studio-shell .spectra-view-tabs .segmented-btn {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12.5px;
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
   }
 
+  .studio-shell .spectra-row-context {
+    padding-top: 4px;
+    gap: 4px 5px;
+  }
+
+  .studio-shell .spectra-row-context .segmented-btn,
   .spectra-toolbar .segmented-btn {
-    height: 24px;
-    padding: 0 7px;
-    font-size: 12px;
+    height: 22px;
+    padding: 0 5.5px;
+    font-size: 11px;
   }
 
+  .studio-shell .spectra-row-context .spectra-telemetry-pill,
   .spectra-telemetry-pill {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12px;
-    gap: 5px;
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 4px;
   }
 
   .spectra-popover-anchor {
@@ -3896,35 +3903,38 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .spectra-toolbar .toggle-chip {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12px;
-    gap: 4px;
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
   }
 
+  .studio-shell .spectra-row-context .mini-pill-btn,
   .spectra-toolbar .mini-pill-btn {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12px;
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
   }
 
   .studio-shell .sightline-scrubber {
-    height: 26px;
-    padding: 1px 6px 1px 3px;
+    height: 24px;
+    padding: 1px 4px 1px 2px;
+    gap: 1px;
   }
 
   .studio-shell .sightline-scrubber button {
-    min-width: 20px;
-    height: 20px;
-    padding: 0 4px;
-    font-size: 12px;
+    min-width: 16px;
+    height: 18px;
+    padding: 0 2px;
+    font-size: 11px;
   }
 
   .studio-shell .sightline-scrubber-index,
   .studio-shell .sightline-scrubber-b,
   .studio-shell .sightline-scrubber > span:not(.v-sep) {
-    font-size: 11.5px;
-    padding: 0 3px;
+    font-size: 10.5px;
+    padding: 0 2px;
   }
 
   .spectra-inspector-bar {
@@ -5092,6 +5102,78 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* Compact 1024×700 Spectra Toolbar Budget (<= 128px, zero clipping, 3 tight rows max) */
+@media (max-width: 1180px) {
+  .studio-shell .spectra-toolbar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+
+  .studio-shell .spectra-row-primary {
+    flex-wrap: nowrap;
+    gap: 4px;
+    min-height: 24px;
+  }
+
+  .studio-shell .spectra-view-tabs .segmented-btn {
+    height: 22px;
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+
+  .studio-shell .sightline-scrubber {
+    height: 24px;
+    padding: 1px 4px 1px 2px;
+    gap: 1px;
+    font-size: 10px;
+  }
+
+  .studio-shell .sightline-scrubber button {
+    min-width: 15px;
+    height: 18px;
+    padding: 0 2px;
+    font-size: 10.5px;
+  }
+
+  .studio-shell .sightline-scrubber > span:not(.v-sep),
+  .studio-shell .sightline-scrubber-index,
+  .studio-shell .sightline-scrubber-b {
+    font-size: 10px;
+    padding: 0 2px;
+  }
+
+  .studio-shell .spectra-row-context {
+    padding-top: 4px;
+    gap: 4px 5px;
+    justify-content: flex-start;
+  }
+
+  .studio-shell .spectra-context-left,
+  .studio-shell .spectra-context-right {
+    display: contents;
+  }
+
+  .studio-shell .spectra-row-context .segmented-btn {
+    height: 22px;
+    padding: 0 5.5px;
+    font-size: 11px;
+  }
+
+  .studio-shell .spectra-row-context .spectra-telemetry-pill {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 4px;
+  }
+
+  .studio-shell .spectra-row-context .mini-pill-btn {
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11px;
+    gap: 3px;
+  }
+}
+
 /* ===== Wave 9: CLOUDY f_ion Contour Chip, Catalog CSV Export, SSD Cache Manager & Light Detectability Polish ===== */
 
 /* CLOUDY c17.03 f_ion Contour & CIE/PIE Ratio Toggle Pills */
@@ -5107,18 +5189,28 @@ input[type='range'].studio-range:focus-visible {
     box-shadow 180ms var(--ease-flow);
 }
 
-.analysis-toolbar [data-cloudy-contour-toggle].active,
-.analysis-toolbar [data-cloudy-ratio-toggle].active {
+.analysis-toolbar [data-cloudy-contour-toggle].active {
   background: rgba(56, 189, 248, 0.14);
   border-color: rgba(56, 189, 248, 0.52);
   color: #bae6fd;
   box-shadow: var(--glass-specular);
 }
 
-.analysis-toolbar [data-cloudy-contour-toggle]:hover,
-.analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+.analysis-toolbar [data-cloudy-ratio-toggle].active {
+  background: rgba(45, 212, 191, 0.13);
+  border-color: rgba(45, 212, 191, 0.52);
+  color: #ccfbf1;
+  box-shadow: var(--glass-specular);
+}
+
+.analysis-toolbar [data-cloudy-contour-toggle]:hover {
   border-color: rgba(56, 189, 248, 0.64);
   color: #e0f2fe;
+}
+
+.analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+  border-color: rgba(45, 212, 191, 0.64);
+  color: #f0fdfa;
 }
 
 .analysis-toolbar [data-cloudy-contour-toggle] [data-slot='cloudy-contour-dot'],
@@ -5126,9 +5218,12 @@ input[type='range'].studio-range:focus-visible {
   transition: background-color 150ms ease, opacity 150ms ease, box-shadow 160ms ease;
 }
 
-.analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'],
-.analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+.analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
   box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+}
+
+.analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+  box-shadow: 0 0 6px rgba(45, 212, 191, 0.65);
 }
 
 [data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle],
@@ -5138,24 +5233,38 @@ input[type='range'].studio-range:focus-visible {
   color: #2c303a;
 }
 
-[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle]:hover,
-[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle]:hover {
   background: rgba(2, 132, 199, 0.08);
   border-color: rgba(2, 132, 199, 0.45);
   color: #075985;
 }
 
-[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active,
-[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active {
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle]:hover {
+  background: rgba(15, 118, 110, 0.08);
+  border-color: rgba(15, 118, 110, 0.48);
+  color: #115e59;
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active {
   background: rgba(2, 132, 199, 0.12);
   border-color: rgba(2, 132, 199, 0.52);
   color: #075985;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
 }
 
-[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'],
-[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active {
+  background: rgba(15, 118, 110, 0.11);
+  border-color: rgba(15, 118, 110, 0.52);
+  color: #115e59;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-contour-toggle].active [data-slot='cloudy-contour-dot'] {
   box-shadow: 0 0 5px rgba(2, 132, 199, 0.42);
+}
+
+[data-theme='light'] .analysis-toolbar [data-cloudy-ratio-toggle].active [data-slot='cloudy-ratio-dot'] {
+  box-shadow: 0 0 5px rgba(15, 118, 110, 0.42);
 }
 
 /* Full Halo Sightline Catalog CSV Export Controls (ExportModal) */
@@ -5462,7 +5571,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 @media (max-width: 1180px) {
-  .analysis-toolbar [data-cloudy-contour-toggle] {
+  .analysis-toolbar [data-cloudy-contour-toggle],
+  .analysis-toolbar [data-cloudy-ratio-toggle] {
     height: 21px;
     padding: 0 6px;
     font-size: 10px;

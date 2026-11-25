@@ -152,9 +152,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 46-Step Automated Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 51-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 46-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 51-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -166,7 +166,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after `1024 × 700` and `1280 × 800` viewport checks)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 46-step suite verifies:**
+**What the 51-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -202,9 +202,15 @@ Optional flags:
     - `ion_zoom_curve_of_growth`: Verifies `GET /api/kinematics/cog?ion=HI&b=10,25,50` returns HTTP 200 JSON with 3 strictly monotonic curves, opens the Ion Zoom Modal on HI 1216, clicks `[data-zoom-view='cog']`, verifies the CoG canvas renders non-blank curves & markers with `0` middle dots and `0` overlaps (`ion_zoom_cog_dark.png`).
     - `ion_zoom_cog_light`: Toggles Light Alabaster theme, opens Ion Zoom Modal → `[data-zoom-view='cog']`, verifies WCAG card & canvas ink contrast, `0` middle dots, and `0` overlaps (`ion_zoom_cog_light.png`), then switches back to `[data-zoom-view='voigt']`, closes the modal, and restores Dark Obsidian cleanly.
 12. Exercises **Exact CLOUDY c17.03 CIE/PIE Ion-Ratio Bands & Accessibility / Keyboard Audit (Steps 45–46)**:
-    - `ion_ion_cloudy_ratio_band`: Verifies `GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0` returns HTTP 200 JSON with ordered CIE & PIE ratio bands, opens `Analysis` → `Covering & Ratios`, confirms `[data-cloudy-ratio-toggle]` is visible and active, verifies Ion–Ion canvas renders CLOUDY CIE/PIE bands with `0` middle dots & `0` overlaps in Dark Obsidian (`ion_ion_cloudy_ratio_dark.png`), and verifies Light Alabaster WCAG contrast & `0` overlaps (`ion_ion_cloudy_ratio_light.png`).
-    - `accessibility_keyboard_audit`: Audits all visible icon-only `<button>` elements across all workspace views for non-empty `aria-label` or `title`, verifies visible dialogs (`?` Shortcuts, `⌘K` Command Palette, Export modal) carry `role="dialog"` & `aria-modal="true"`, verifies `0` middle dots across all views + 3D iframe, and verifies clean keyboard `Tab` focus traversal (`a11y_keyboard_audit.png`).
-13. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **46 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+    - `ion_ion_cloudy_ratio_band`: Verifies `GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0` returns HTTP 200 JSON with ordered CIE & PIE ratio bands, opens `Analysis` → `Covering & Ratios`, confirms `[data-cloudy-ratio-toggle]` is visible and active, verifies Ion–Ion canvas renders CLOUDY CIE/PIE bands with `0` middle dots & `0` overlaps in Dark Obsidian (`ion_ion_cloudy_ratio.png`), and verifies Light Alabaster WCAG contrast & `0` overlaps (`ion_ion_cloudy_ratio_light.png`).
+    - `accessibility_keyboard_audit`: Audits all visible icon-only `<button>` elements across all workspace views for non-empty `aria-label` or `title`, verifies visible dialogs (`?` Shortcuts, `⌘K` Command Palette, Export modal) carry `role="dialog"` & `aria-modal="true"`, verifies `0` middle dots across all views + 3D iframe, verifies clean keyboard `Tab` focus traversal, and verifies `0` horizontal overflow at `1440 × 900`, `1280 × 800`, and `1024 × 700` (`a11y_keyboard_audit.png`).
+13. Exercises **Aligned Velocity Stack, Ion Zoom Caliper & Blink, MacBook 13" Readability, Sub-5 ms Rust Telemetry & 3D Canvas Focus Shortcut Pass-Through (Steps 47–51)**:
+    - `velocity_stack_view`: Toggles `[data-spectra-view='stack']`, verifies non-blank aligned velocity stack canvas and `0` overlaps (`velocity_stack_view.png`), and restores Grid view.
+    - `ion_zoom_caliper_blink`: Blinks ions via `[data-zoom-next-ion]`, toggles `[data-zoom-measure]`, drags a custom caliper window, and asserts `[data-zoom-caliper-readout]` reports rest-frame $W_r$ (`ion_zoom_caliper.png`).
+    - `macbook13_1280x800`: Verifies `0` overlaps, `0` horizontal overflow, and crisp 3-column Spectra readability at `1280 × 800` before restoring `1440 × 900` (`macbook13_1280x800.png`).
+    - `telemetry_latency_sub5ms`: Benchmarks `GET /api/telemetry` × 10 and asserts HTTP 200, valid RSS memory readout, and median latency `< 5.0 ms`.
+    - `canvas_focus_shortcut_forward`: Clicks the 3D WebGL `<canvas>` inside the iframe, verifies `v` toggles Stack/Grid and `?` opens the Shortcuts modal (`canvas_shortcut_forward.png`), then closes cleanly via `Escape`.
+14. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **51 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
