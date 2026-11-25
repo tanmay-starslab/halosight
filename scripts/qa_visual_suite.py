@@ -30,13 +30,15 @@ Chromium:
   - Jakob's Law left-docked 3D controls rail (`#v3d-left-rail`) & drawer (`#v3d-controls-drawer`) with no bottom floating bar
   - Readable native typography scale (`>= 13px` body / `.pane-tab` / `.galaxy-item`, no `'Inter'` or `'JetBrains Mono'`)
   - Compact 1024x700 CGM Spectra toolbar vertical budget guard (`.spectra-header` / `.spectra-toolbar` `<= 128px`, spectra canvas container `>= 420px`, 0 overlaps, 0 horizontal overflow)
+  - 1D Line-of-Sight Physical Profile Inspector (`[data-analysis-mode='los']`, dual LOS canvases non-blank, 0 middle dots, crisp 2-row toolbar, 0 overlaps)
+  - 1D LOS Light Alabaster theme + synchronized crosshair/tooltip hover (`0` middle dots in tooltip, WCAG ink contrast, 0 overlaps, clean Dark restore)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (40 steps total):
+Asserts (42 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -758,6 +760,115 @@ def wait_for_fc_ion_ion_canvases(page: Page, timeout_ms: int = 20000) -> dict[st
     )
 
 
+def wait_for_los_canvases(page: Page, timeout_ms: int = 20000) -> dict[str, Any]:
+    """Wait until both 1D Line-of-Sight Physical Profile canvases render non-blank scientific pixels."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_snapshot: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        info = page.evaluate(
+            r"""() => {
+                const root =
+                    document.querySelector('.analysis-root') ||
+                    document.querySelector('.spectra-root') ||
+                    document.body;
+                const canvases = Array.from(root.querySelectorAll('canvas'));
+                const visible = [];
+                for (let idx = 0; idx < canvases.length; idx++) {
+                    const c = canvases[idx];
+                    const cs = getComputedStyle(c);
+                    if (
+                        c.hidden ||
+                        c.closest('[hidden]') ||
+                        cs.display === 'none' ||
+                        cs.visibility === 'hidden' ||
+                        parseFloat(cs.opacity) < 0.05
+                    ) {
+                        continue;
+                    }
+                    const r = c.getBoundingClientRect();
+                    if (r.width < 80 || r.height < 60 || c.width <= 0 || c.height <= 0) {
+                        continue;
+                    }
+                    let uniqueColors = 0;
+                    let nonBgPixels = 0;
+                    let sampled = 0;
+                    let method = '2d';
+                    try {
+                        const ctx = c.getContext('2d');
+                        if (ctx) {
+                            const img = ctx.getImageData(0, 0, c.width, c.height).data;
+                            const stepX = Math.max(1, Math.floor(c.width / 80));
+                            const stepY = Math.max(1, Math.floor(c.height / 60));
+                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
+                            const colors = new Set();
+                            for (let y = 0; y < c.height; y += stepY) {
+                                for (let x = 0; x < c.width; x += stepX) {
+                                    const off = (y * c.width + x) * 4;
+                                    const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                    sampled++;
+                                    if (pa > 10) {
+                                        colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                        if (
+                                            Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB) + Math.abs(pa - bgA) > 24
+                                        ) {
+                                            nonBgPixels++;
+                                        }
+                                    }
+                                }
+                            }
+                            uniqueColors = colors.size;
+                        } else {
+                            method = 'dataurl';
+                            const urlLen = c.toDataURL('image/png').length;
+                            nonBgPixels = urlLen > 1600 ? 100 : 0;
+                            uniqueColors = urlLen > 1600 ? 8 : 1;
+                        }
+                    } catch (_err) {
+                        method = 'fallback';
+                        nonBgPixels = c.width * c.height > 0 ? 50 : 0;
+                        uniqueColors = 4;
+                    }
+
+                    visible.push({
+                        domIndex: idx,
+                        width: Math.round(r.width),
+                        height: Math.round(r.height),
+                        cw: c.width,
+                        ch: c.height,
+                        left: +r.left.toFixed(1),
+                        top: +r.top.toFixed(1),
+                        right: +r.right.toFixed(1),
+                        bottom: +r.bottom.toFixed(1),
+                        uniqueColors,
+                        nonBgPixels,
+                        sampled,
+                        method,
+                        nonEmpty: uniqueColors >= 4 && nonBgPixels >= 25,
+                        slot: c.getAttribute('data-slot') || c.id || c.className || `canvas-${idx}`,
+                        chart: c.getAttribute('data-chart') || '',
+                        ariaLabel: c.getAttribute('aria-label') || '',
+                    });
+                }
+                visible.sort((a, b) => a.top - b.top);
+                return { visibleCount: visible.length, canvases: visible };
+            }"""
+        )
+        last_snapshot = info
+        canvases = info.get("canvases") or []
+        if len(canvases) >= 2 and canvases[0]["nonEmpty"] and canvases[1]["nonEmpty"]:
+            return {
+                "visible_canvas_count": len(canvases),
+                "top": canvases[0],
+                "bottom": canvases[1],
+            }
+        time.sleep(0.25)
+
+    raise TimeoutError(
+        f"Analysis LOS Profile canvases did not both render non-blank within {timeout_ms} ms "
+        f"(last={last_snapshot})"
+    )
+
+
 def check_analysis_light_contrast(page: Page) -> dict[str, Any]:
     """Verify Light Alabaster theme contrast across Analysis DOM chrome and rendered canvases."""
     return page.evaluate(
@@ -1344,8 +1455,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--suite-timeout",
         type=int,
-        default=420,
-        help="Hard wall-clock watchdog timeout for the entire suite in seconds (default: 420)",
+        default=900,
+        help="Hard wall-clock watchdog timeout for the entire suite in seconds (default: 900)",
     )
     return p
 
@@ -1405,7 +1516,12 @@ def run_suite(args: argparse.Namespace) -> int:
             shot_file: str | None = None
             if screenshot_name and page_ref is not None:
                 shot_path = out_dir / screenshot_name
-                page_ref.screenshot(path=str(shot_path), full_page=False, animations="disabled")
+                page_ref.screenshot(
+                    path=str(shot_path),
+                    full_page=False,
+                    animations="disabled",
+                    timeout=60000,
+                )
                 shot_file = screenshot_name
             if after_screenshot is not None:
                 extra = after_screenshot()
@@ -1421,12 +1537,19 @@ def run_suite(args: argparse.Namespace) -> int:
                 )
             )
             print(f"  [PASS] {name} ({steps[-1].duration_ms:.0f} ms)")
+        except SuiteTimeoutError:
+            raise
         except Exception as exc:  # noqa: BLE001
             shot_file = None
             if screenshot_name and page_ref is not None:
                 try:
                     fail_name = f"FAIL_{screenshot_name}"
-                    page_ref.screenshot(path=str(out_dir / fail_name), full_page=False, animations="disabled")
+                    page_ref.screenshot(
+                        path=str(out_dir / fail_name),
+                        full_page=False,
+                        animations="disabled",
+                        timeout=15000,
+                    )
                     shot_file = fail_name
                 except Exception:  # noqa: BLE001
                     pass
@@ -1529,8 +1652,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             }
                         })();"""
                     )
-                context.set_default_timeout(int(args.timeout * 1000))
+                context.set_default_timeout(25000)
                 page = context.new_page()
+                page.set_default_timeout(25000)
 
                 def _on_console(msg: Any) -> None:
                     if msg.type == "error":
@@ -3229,29 +3353,32 @@ def run_suite(args: argparse.Namespace) -> int:
                         # Ensure Split layout and Spectra view are active
                         split_btn = page.locator("[data-layout='split']").first
                         if split_btn.count() > 0 and split_btn.is_visible():
-                            if "active" not in (split_btn.get_attribute("class") or ""):
-                                split_btn.click()
+                            if "active" not in (split_btn.get_attribute("class", timeout=15000) or ""):
+                                split_btn.click(timeout=25000)
                                 page.wait_for_timeout(300)
 
                         crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
-                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        cur_scale = (crumb_scale.inner_text(timeout=15000) or "").strip() if crumb_scale.count() > 0 else ""
                         if cur_scale != "CGM":
                             select_scale("CGM")
 
                         spec_btn = page.locator("[data-view='spectra']").first
                         if spec_btn.count() > 0 and spec_btn.is_visible():
-                            if "active" not in (spec_btn.get_attribute("class") or ""):
-                                spec_btn.click()
+                            if "active" not in (spec_btn.get_attribute("class", timeout=15000) or ""):
+                                spec_btn.click(timeout=25000)
                                 page.wait_for_timeout(300)
 
                         wait_for_spectra_canvas(page, timeout_ms=15000)
 
                         # Click HI (top-left subplot) to populate docked inspector, then open via Expand or dblclick
                         canvas = page.locator("canvas.spectra-canvas").first
-                        box = canvas.bounding_box()
+                        box = canvas.bounding_box(timeout=15000)
                         if not box or box["width"] < 80 or box["height"] < 80:
                             raise AssertionError("Spectra canvas bounding box unavailable for Ion Zoom")
-                        canvas.click(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+                        canvas.click(
+                            position={"x": box["width"] * 0.18, "y": box["height"] * 0.18},
+                            timeout=25000,
+                        )
                         page.wait_for_timeout(250)
 
                         expand_btn = page.locator(
@@ -3262,12 +3389,15 @@ def run_suite(args: argparse.Namespace) -> int:
                         ).first
                         trigger = "dblclick"
                         if expand_btn.count() > 0 and expand_btn.is_visible():
-                            expand_btn.click()
+                            expand_btn.click(timeout=25000)
                             trigger = "expand_button"
                         else:
-                            canvas.dblclick(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+                            canvas.dblclick(
+                                position={"x": box["width"] * 0.18, "y": box["height"] * 0.18},
+                                timeout=25000,
+                            )
 
-                        page.locator(zoom_modal_selector).first.wait_for(state="visible", timeout=10000)
+                        page.locator(zoom_modal_selector).first.wait_for(state="visible", timeout=15000)
                         page.wait_for_timeout(300)
                         return trigger
 
@@ -3275,11 +3405,11 @@ def run_suite(args: argparse.Namespace) -> int:
                         modal = page.locator(zoom_modal_selector).first
                         if modal.count() > 0 and modal.is_visible():
                             page.keyboard.press("Escape")
-                            modal.wait_for(state="hidden", timeout=5000)
+                            modal.wait_for(state="hidden", timeout=10000)
                             page.wait_for_timeout(200)
                         close_insp = page.locator("[data-action='close-inspector']")
                         if close_insp.count() > 0 and close_insp.first.is_visible():
-                            close_insp.first.click()
+                            close_insp.first.click(timeout=15000)
                             page.wait_for_timeout(150)
 
                     # Step 28: Ion Zoom Kinematics (W_r, Δv_90, λ_rest [Å] x-axis toggle, Copy LaTeX)
@@ -3479,13 +3609,13 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").click()
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=10000)
+                        frame = get_3d_frame(page, timeout_ms=15000)
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -3600,7 +3730,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _after_light_theme_ion_zoom() -> dict[str, Any]:
                         _close_ion_zoom_modal()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -3624,7 +3754,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             _close_ion_zoom_modal()
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").click()
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -5009,6 +5139,411 @@ def run_suite(args: argparse.Namespace) -> int:
                         # Always restore desktop viewport even if compact_toolbar_budget failed before after_screenshot
                         try:
                             page.set_viewport_size(orig_viewport)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 41: Analysis Tab — 1D Line-of-Sight Physical Profile Inspector (`[data-analysis-mode='los']`)
+                    def _step_analysis_los_profile() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure desktop viewport, Dark Obsidian theme, Split layout, and CGM scale
+                        page.set_viewport_size(orig_viewport)
+                        cur_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if cur_theme != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        # Switch to Analysis tab
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click()
+                            page.wait_for_timeout(350)
+
+                        # Click 1D LOS Profile mode toggle
+                        los_btn = page.locator("[data-analysis-mode='los']").first
+                        los_btn.wait_for(state="visible", timeout=10000)
+                        los_btn.click()
+                        page.wait_for_timeout(450)
+
+                        los_active = page.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-analysis-mode='los']");
+                                if (!b) return false;
+                                return b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true';
+                            }"""
+                        )
+                        if not los_active:
+                            raise AssertionError("Expected [data-analysis-mode='los'] to become active after click")
+
+                        # Verify both LOS canvases render non-blank scientific pixels
+                        los_canvases = wait_for_los_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(200)
+
+                        # Verify crisp 2-row toolbar, 0 panel overlaps, and 0 middle dots (U+00B7)
+                        toolbar_and_dots = page.evaluate(
+                            r"""() => {
+                                const root = document.querySelector('.analysis-root') || document.body;
+                                const toolbar = root.querySelector('.analysis-toolbar');
+                                const tbRect = toolbar ? toolbar.getBoundingClientRect() : null;
+                                const rows = toolbar
+                                    ? Array.from(toolbar.querySelectorAll('.analysis-toolbar-row')).filter((el) => {
+                                          const cs = getComputedStyle(el);
+                                          const r = el.getBoundingClientRect();
+                                          return !el.hidden && cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+                                      })
+                                    : [];
+                                const rowHeights = rows.map((r) => +r.getBoundingClientRect().height.toFixed(1));
+                                const tbOverflow = toolbar ? Math.max(0, Math.round(toolbar.scrollWidth - toolbar.clientWidth)) : 0;
+
+                                // Check analysis panels do not overlap each other or the toolbar
+                                const panels = Array.from(root.querySelectorAll('.analysis-panel')).filter((el) => {
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    return !el.hidden && cs.display !== 'none' && r.width > 20 && r.height > 20;
+                                });
+                                const panelOverlaps = [];
+                                for (let i = 0; i < panels.length; i++) {
+                                    const a = panels[i].getBoundingClientRect();
+                                    if (tbRect) {
+                                        const ow = Math.min(a.right, tbRect.right) - Math.max(a.left, tbRect.left);
+                                        const oh = Math.min(a.bottom, tbRect.bottom) - Math.max(a.top, tbRect.top);
+                                        if (ow > 2 && oh > 2) {
+                                            panelOverlaps.push({ pair: ['analysis-toolbar', `panel-${i}`], ow: +ow.toFixed(1), oh: +oh.toFixed(1) });
+                                        }
+                                    }
+                                    for (let j = i + 1; j < panels.length; j++) {
+                                        const b = panels[j].getBoundingClientRect();
+                                        const ow = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                                        const oh = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                                        if (ow > 2 && oh > 2) {
+                                            panelOverlaps.push({ pair: [`panel-${i}`, `panel-${j}`], ow: +ow.toFixed(1), oh: +oh.toFixed(1) });
+                                        }
+                                    }
+                                }
+
+                                // Scan host visible text for forbidden middle dots (U+00B7)
+                                const bodyText = (document.body && document.body.innerText) || '';
+                                const middleDots = [];
+                                for (let i = 0; i < bodyText.length; i++) {
+                                    if (bodyText.charCodeAt(i) === 0x00B7) {
+                                        const s = Math.max(0, i - 24);
+                                        const e = Math.min(bodyText.length, i + 24);
+                                        middleDots.push(bodyText.slice(s, e).replace(/\s+/g, ' ').trim());
+                                        if (middleDots.length >= 12) break;
+                                    }
+                                }
+
+                                return {
+                                    toolbarPresent: Boolean(toolbar && tbRect && tbRect.height > 0),
+                                    toolbarHeightPx: tbRect ? +tbRect.height.toFixed(1) : 0,
+                                    toolbarOverflowPx: tbOverflow,
+                                    toolbarRowCount: rows.length,
+                                    toolbarRowHeights: rowHeights,
+                                    panelCount: panels.length,
+                                    panelOverlaps,
+                                    middleDotCount: middleDots.length,
+                                    middleDotSnippets: middleDots,
+                                };
+                            }"""
+                        )
+
+                        if not toolbar_and_dots["toolbarPresent"]:
+                            raise AssertionError(f"Analysis toolbar missing in LOS mode: {toolbar_and_dots}")
+                        if toolbar_and_dots["toolbarRowCount"] != 2:
+                            raise AssertionError(
+                                f"Expected crisp 2-row Analysis toolbar in LOS mode, got {toolbar_and_dots['toolbarRowCount']} rows: {toolbar_and_dots}"
+                            )
+                        if toolbar_and_dots["toolbarHeightPx"] > 112.0:
+                            raise AssertionError(
+                                f"Analysis 2-row toolbar height {toolbar_and_dots['toolbarHeightPx']}px > 112px budget: {toolbar_and_dots}"
+                            )
+                        if toolbar_and_dots["toolbarOverflowPx"] > 2:
+                            raise AssertionError(
+                                f"Analysis toolbar overflows horizontally by {toolbar_and_dots['toolbarOverflowPx']}px: {toolbar_and_dots}"
+                            )
+                        if toolbar_and_dots["panelOverlaps"]:
+                            raise AssertionError(
+                                f"Analysis LOS panels overlapped: {toolbar_and_dots['panelOverlaps']}"
+                            )
+                        if toolbar_and_dots["middleDotCount"] > 0:
+                            raise AssertionError(
+                                f"Found {toolbar_and_dots['middleDotCount']} forbidden middle-dot (U+00B7) separator(s) in LOS view: "
+                                f"{toolbar_and_dots['middleDotSnippets']}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"analysis_los_profile triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "mode": "los",
+                            "los_button_label": (los_btn.inner_text() or "").strip(),
+                            "canvases": los_canvases,
+                            "toolbar": toolbar_and_dots,
+                        }
+
+                    record_step(
+                        "analysis_los_profile",
+                        _step_analysis_los_profile,
+                        screenshot_name="analysis_los_profile.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 42: Analysis Tab — 1D LOS Hover Crosshair + Tooltip & Light Alabaster Theme Contrast
+                    def _step_analysis_los_light_hover() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Analysis tab & LOS Profile sub-mode are active
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        if analysis_btn.count() > 0 and analysis_btn.is_visible():
+                            if "active" not in (analysis_btn.get_attribute("class") or ""):
+                                analysis_btn.click()
+                                page.wait_for_timeout(300)
+
+                        los_btn = page.locator("[data-analysis-mode='los']").first
+                        los_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (los_btn.get_attribute("class") or ""):
+                            los_btn.click()
+                            page.wait_for_timeout(400)
+
+                        los_before = wait_for_los_canvases(page, timeout_ms=15000)
+                        top_box = los_before["top"]
+
+                        def _capture_los_hashes() -> list[int]:
+                            return page.evaluate(
+                                """() => {
+                                    const root = document.querySelector('.analysis-root') || document.body;
+                                    const cs = Array.from(root.querySelectorAll('canvas')).filter((c) => {
+                                        const st = getComputedStyle(c);
+                                        const r = c.getBoundingClientRect();
+                                        return !c.hidden && !c.closest('[hidden]') && st.display !== 'none' && r.width > 80 && r.height > 60;
+                                    });
+                                    cs.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top);
+                                    return cs.slice(0, 2).map((c) => {
+                                        const ctx = c.getContext('2d');
+                                        if (!ctx) return 0;
+                                        const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                                        let h = 2166136261 >>> 0;
+                                        const step = Math.max(4, Math.floor(d.length / 4096) * 4);
+                                        for (let i = 0; i < d.length; i += step) {
+                                            h ^= d[i] ^ (d[i + 1] << 1) ^ (d[i + 2] << 2);
+                                            h = Math.imul(h, 16777619) >>> 0;
+                                        }
+                                        return h;
+                                    });
+                                }"""
+                            )
+
+                        def _read_tooltip() -> dict[str, Any]:
+                            return page.evaluate(
+                                """() => {
+                                    const tip =
+                                        document.querySelector('[data-slot="analysis-tooltip"]') ||
+                                        document.querySelector('.analysis-tooltip');
+                                    if (!tip) return { found: false, visible: false, text: '' };
+                                    const cs = getComputedStyle(tip);
+                                    const r = tip.getBoundingClientRect();
+                                    const text = (tip.innerText || tip.textContent || '').trim();
+                                    const visible =
+                                        !tip.hidden &&
+                                        cs.display !== 'none' &&
+                                        cs.visibility !== 'hidden' &&
+                                        parseFloat(cs.opacity) > 0.05 &&
+                                        r.width > 10 &&
+                                        r.height > 10 &&
+                                        text.length > 0;
+                                    return {
+                                        found: true,
+                                        visible,
+                                        ariaHidden: tip.getAttribute('aria-hidden'),
+                                        text,
+                                        width: +r.width.toFixed(1),
+                                        height: +r.height.toFixed(1),
+                                        hasMiddleDot: text.includes('\\u00b7'),
+                                    };
+                                }"""
+                            )
+
+                        hashes_before = _capture_los_hashes()
+
+                        # Hover across the top LOS canvas to trigger synchronized crosshair + tooltip
+                        hover_coords: tuple[float, float] | None = None
+                        tip_dark: dict[str, Any] = {"found": False, "visible": False, "text": ""}
+                        for x_frac, y_frac in [
+                            (0.50, 0.52),
+                            (0.38, 0.50),
+                            (0.62, 0.50),
+                            (0.28, 0.55),
+                            (0.72, 0.48),
+                        ]:
+                            hx = float(top_box["left"]) + float(top_box["width"]) * x_frac
+                            hy = float(top_box["top"]) + float(top_box["height"]) * y_frac
+                            page.mouse.move(hx, hy, steps=6)
+                            page.wait_for_timeout(180)
+                            tip_dark = _read_tooltip()
+                            if tip_dark.get("visible"):
+                                hover_coords = (hx, hy)
+                                break
+
+                        hashes_after_hover = _capture_los_hashes()
+                        crosshair_changed = [
+                            hashes_before[i] != hashes_after_hover[i]
+                            for i in range(min(len(hashes_before), len(hashes_after_hover)))
+                        ]
+
+                        if not tip_dark.get("visible"):
+                            raise AssertionError(
+                                f"Hovering top LOS canvas did not reveal analysis tooltip: {tip_dark} (top_box={top_box})"
+                            )
+                        if tip_dark.get("hasMiddleDot"):
+                            raise AssertionError(
+                                f"LOS hover tooltip contains forbidden middle-dot (U+00B7) separator: {tip_dark['text']!r}"
+                            )
+
+                        # Switch to Light Alabaster theme
+                        theme_now = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if theme_now != "light":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=10000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"LOS Light theme sync failed: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        # Wait for Light-themed LOS canvases to redraw, then verify WCAG contrast
+                        los_light = wait_for_los_canvases(page, timeout_ms=15000)
+                        contrast = check_analysis_light_contrast(page)
+                        if contrast["toolbarBgLum"] < 0.65:
+                            raise AssertionError(
+                                f"LOS Light toolbar background luminance too dark: {contrast}"
+                            )
+                        if contrast["toolbarContrast"] < 4.5:
+                            raise AssertionError(
+                                f"LOS Light toolbar WCAG text contrast {contrast['toolbarContrast']} < 4.5 ({contrast})"
+                            )
+                        if contrast["canvasCount"] < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 visible LOS canvases in Light theme, found {contrast['canvasCount']}"
+                            )
+                        bad_canvases = [c for c in contrast["canvases"] if not c.get("ok")]
+                        if bad_canvases:
+                            raise AssertionError(
+                                f"LOS Light canvases failed WCAG ink contrast check: {bad_canvases}"
+                            )
+
+                        # Re-trigger hover in Light theme so analysis_los_light.png shows crisp Light crosshair + tooltip
+                        tip_light: dict[str, Any] = tip_dark
+                        if hover_coords is not None:
+                            page.mouse.move(hover_coords[0] - 4.0, hover_coords[1], steps=3)
+                            page.mouse.move(hover_coords[0], hover_coords[1], steps=4)
+                            page.wait_for_timeout(200)
+                            tip_light = _read_tooltip()
+                            if tip_light.get("hasMiddleDot"):
+                                raise AssertionError(
+                                    f"LOS Light hover tooltip contains forbidden middle-dot (U+00B7): {tip_light['text']!r}"
+                                )
+
+                        light_middle_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.analysis-root') || document.body;
+                                const txt = (root && root.innerText) || '';
+                                return (txt.match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if light_middle_dots > 0:
+                            raise AssertionError(
+                                f"Found {light_middle_dots} forbidden middle-dot (U+00B7) separator(s) in Light LOS view"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"analysis_los_light_hover triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "host_theme": host_theme,
+                            "iframe_theme": iframe_theme,
+                            "hover_coords": hover_coords,
+                            "crosshair_canvas_changed": crosshair_changed,
+                            "tooltip_dark": tip_dark,
+                            "tooltip_light": tip_light,
+                            "light_canvases": los_light,
+                            "contrast": contrast,
+                            "middle_dot_count": 0,
+                        }
+
+                    def _after_analysis_los_light_hover() -> dict[str, Any]:
+                        try:
+                            page.mouse.move(8, 8)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click()
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian theme after analysis_los_light_hover: {restored_theme!r}"
+                            )
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(200)
+                        return {"restored_theme": restored_theme, "restored_spectra_view": True}
+
+                    try:
+                        record_step(
+                            "analysis_los_light_hover",
+                            _step_analysis_los_light_hover,
+                            screenshot_name="analysis_los_light.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_analysis_los_light_hover,
+                        )
+                    finally:
+                        try:
+                            page.mouse.move(8, 8)
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click()
+                                page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
                 finally:

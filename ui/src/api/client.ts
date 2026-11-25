@@ -6,6 +6,7 @@ import type {
   EngineMode,
   FieldId,
   IonSpectrum,
+  LosProfileSample,
   MultiLevelVolume,
   RayGeometry,
   RenderMode,
@@ -887,6 +888,7 @@ export interface CastSightlineResult {
   source: 'rust-local' | 'hf-cloud' | 'synthetic';
   provenance: string;
   hosted?: HostedSightlineMeta;
+  losProfile?: LosProfileSample[] | null;
 }
 
 interface AtomicLineData {
@@ -1869,6 +1871,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
     latencyMs: Math.max(0.4, performance.now() - t0),
     source: 'hf-cloud',
     provenance,
+    losProfile: null,
     hosted: {
       sid: entry.id,
       bKpc: Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0,
@@ -2035,11 +2038,33 @@ export async function castSightlineRay(params: {
       if (Array.isArray(json.spectra) && json.spectra.length > 0) {
         const spectra = mapRustSpectraPayload(json.spectra as Array<Record<string, unknown>>);
         const latencyMs = Number(json.total_ms ?? json.latency_ms ?? (performance.now() - t0));
+        const rawLos = Array.isArray(json.los_profile) ? (json.los_profile as Array<Record<string, unknown>>) : null;
+        const parsedLos: LosProfileSample[] = [];
+        if (rawLos) {
+          for (const item of rawLos) {
+            if (!item || typeof item !== 'object') continue;
+            const s_kpc = Number(item.s_kpc);
+            const log_nh = Number(item.log_nh);
+            const log_t = Number(item.log_t);
+            const log_z = Number(item.log_z);
+            const v_los_kms = Number(item.v_los_kms);
+            if (
+              Number.isFinite(s_kpc) &&
+              Number.isFinite(log_nh) &&
+              Number.isFinite(log_t) &&
+              Number.isFinite(log_z) &&
+              Number.isFinite(v_los_kms)
+            ) {
+              parsedLos.push({ s_kpc, log_nh, log_t, log_z, v_los_kms });
+            }
+          }
+        }
         return {
           spectra,
           latencyMs,
           source: 'rust-local',
           provenance: 'Live Rust SALSA + CLOUDY',
+          losProfile: parsedLos.length > 0 ? parsedLos : null,
         };
       }
     }

@@ -101,10 +101,157 @@ pub struct RayCellSample {
     pub ion_densities: [f64; NUM_IONS],
 }
 
+/// Maximum number of samples returned in [`RayCastResult::los_profile`].
+pub const MAX_LOS_SAMPLES: usize = 256;
+
+/// Compact 1D line-of-sight physical profile sample along a ray,
+/// with `s_kpc` centered at closest approach (`0.0`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LosSample {
+    pub s_kpc: f64,
+    pub log_nh: f64,
+    pub log_t: f64,
+    pub log_z: f64,
+    pub v_los_kms: f64,
+}
+
+/// Build a monotonically ordered 1D LOS physical profile centered at closest approach `s_ca_kpc`,
+/// cleanly downsampled to at most `max_samples` points while preserving global and local
+/// density (`log_nh`) and temperature (`log_t`) extrema.
+fn build_los_profile(
+    samples: &[RayCellSample],
+    s_ca_kpc: f64,
+    max_samples: usize,
+) -> Vec<LosSample> {
+    if samples.is_empty() || max_samples == 0 {
+        return Vec::new();
+    }
+
+    #[inline]
+    fn to_los_sample(sample: &RayCellSample, s_ca_kpc: f64) -> LosSample {
+        let s_kpc = sample.s_kpc - s_ca_kpc;
+        let log_nh = if sample.nh_cm3.is_finite() {
+            sample.nh_cm3.max(1e-30).log10()
+        } else {
+            -30.0
+        };
+        let log_t = if sample.temp_k.is_finite() {
+            sample.temp_k.max(1.0).log10()
+        } else {
+            0.0
+        };
+        let log_z = if sample.z_zsun.is_finite() {
+            sample.z_zsun.max(1e-10).log10()
+        } else {
+            -10.0
+        };
+        let v_los_kms = if sample.v_los_kms.is_finite() {
+            sample.v_los_kms
+        } else {
+            0.0
+        };
+        LosSample {
+            s_kpc,
+            log_nh,
+            log_t,
+            log_z,
+            v_los_kms,
+        }
+    }
+
+    let n = samples.len();
+    if n <= max_samples {
+        return samples.iter().map(|s| to_los_sample(s, s_ca_kpc)).collect();
+    }
+
+    // Reserve ray endpoints plus global density peak and temperature extrema
+    let mut idx_max_nh = 0usize;
+    let mut idx_min_t = 0usize;
+    let mut idx_max_t = 0usize;
+    for (i, s) in samples.iter().enumerate().skip(1) {
+        if s.nh_cm3 > samples[idx_max_nh].nh_cm3 {
+            idx_max_nh = i;
+        }
+        if s.temp_k < samples[idx_min_t].temp_k {
+            idx_min_t = i;
+        }
+        if s.temp_k > samples[idx_max_t].temp_k {
+            idx_max_t = i;
+        }
+    }
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(max_samples);
+    for idx in [0usize, n - 1, idx_max_nh, idx_min_t, idx_max_t] {
+        if !chosen.contains(&idx) && chosen.len() < max_samples {
+            chosen.push(idx);
+        }
+    }
+
+    let remaining = max_samples.saturating_sub(chosen.len());
+    let inner_start = 1usize;
+    let inner_end = n - 1;
+    let inner_len = inner_end.saturating_sub(inner_start);
+
+    if remaining >= 2 && inner_len > 0 {
+        let num_buckets = (remaining / 2).min(inner_len);
+        for b in 0..num_buckets {
+            let lo = inner_start + (b * inner_len) / num_buckets;
+            let hi = inner_start + ((b + 1) * inner_len) / num_buckets;
+            if lo >= hi {
+                continue;
+            }
+            let mut b_max_nh = lo;
+            let mut b_min_t = lo;
+            let mut b_max_t = lo;
+            let mut log_t_sum = 0.0_f64;
+            for (offset, s) in samples[lo..hi].iter().enumerate() {
+                let i = lo + offset;
+                if s.nh_cm3 > samples[b_max_nh].nh_cm3 {
+                    b_max_nh = i;
+                }
+                if s.temp_k < samples[b_min_t].temp_k {
+                    b_min_t = i;
+                }
+                if s.temp_k > samples[b_max_t].temp_k {
+                    b_max_t = i;
+                }
+                log_t_sum += s.temp_k.max(1.0).log10();
+            }
+            let mean_log_t = log_t_sum / ((hi - lo) as f64);
+            let dev_min = (mean_log_t - samples[b_min_t].temp_k.max(1.0).log10()).abs();
+            let dev_max = (samples[b_max_t].temp_k.max(1.0).log10() - mean_log_t).abs();
+            let b_ext_t = if dev_max >= dev_min { b_max_t } else { b_min_t };
+
+            chosen.push(b_max_nh);
+            if b_ext_t != b_max_nh {
+                chosen.push(b_ext_t);
+            } else {
+                let alt = if b_ext_t == b_min_t { b_max_t } else { b_min_t };
+                if alt != b_max_nh {
+                    chosen.push(alt);
+                }
+            }
+        }
+    } else if remaining == 1 && inner_len > 0 {
+        chosen.push(inner_start + inner_len / 2);
+    }
+
+    chosen.sort_unstable();
+    chosen.dedup();
+    debug_assert!(chosen.len() <= max_samples);
+
+    chosen
+        .into_iter()
+        .map(|i| to_los_sample(&samples[i], s_ca_kpc))
+        .collect()
+}
+
 /// Result of tracing a 3D ray through a native simulation snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RayCastResult {
     pub samples: Vec<RayCellSample>,
+    /// Compact 1D line-of-sight physical profile (<= 256 samples, `s_kpc` centered at closest approach `0.0`).
+    pub los_profile: Vec<LosSample>,
     /// Integrated column densities N_ion [cm^-2] for all 16 ions.
     pub column_densities_cm2: [f64; NUM_IONS],
     /// Total neutral+ionized hydrogen column density N_H [cm^-2].
@@ -127,6 +274,7 @@ impl SpatialIndex {
         if snapshot.is_empty() || spec.length_kpc <= 0.0 {
             return RayCastResult {
                 samples: Vec::new(),
+                los_profile: Vec::new(),
                 column_densities_cm2: [0.0; NUM_IONS],
                 total_nh_cm2: 0.0,
                 elapsed_ms: 0.0,
@@ -171,6 +319,18 @@ impl SpatialIndex {
             })
             .collect();
 
+        // Closest approach along the ray to the snapshot halo center
+        let center = snapshot.meta.center_kpc;
+        let s_ca_raw = (center[0] - spec.origin_kpc[0]) * dir[0]
+            + (center[1] - spec.origin_kpc[1]) * dir[1]
+            + (center[2] - spec.origin_kpc[2]) * dir[2];
+        let s_ca_kpc = if s_ca_raw.is_finite() {
+            s_ca_raw
+        } else {
+            0.5 * spec.length_kpc
+        };
+        let los_profile = build_los_profile(&samples, s_ca_kpc, MAX_LOS_SAMPLES);
+
         let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
         let mut total_nh_cm2 = 0.0_f64;
         for sample in &samples {
@@ -184,6 +344,7 @@ impl SpatialIndex {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         RayCastResult {
             samples,
+            los_profile,
             column_densities_cm2,
             total_nh_cm2,
             elapsed_ms,
@@ -586,5 +747,300 @@ mod tests {
         let fixed_res = index.cast_ray(&snap, &fixed_ray);
         let fixed_total_dl: f64 = fixed_res.samples.iter().map(|s| s.dl_kpc).sum();
         assert!((fixed_total_dl - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_los_profile_monotonic_s_kpc_and_closest_approach() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(50_000, 77);
+        snap.apply_eeos_cold_phase();
+        let index = SpatialIndex::build(&snap);
+
+        let ray = RaySpec {
+            origin_kpc: [35.0, -15.0, -200.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 400.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+        let res = index.cast_ray(&snap, &ray);
+        assert!(
+            !res.los_profile.is_empty(),
+            "LOS profile should be populated for a non-empty ray"
+        );
+        assert!(res.los_profile.len() <= MAX_LOS_SAMPLES);
+
+        // Monotonic strictly increasing s_kpc centered around closest approach 0.0
+        for pair in res.los_profile.windows(2) {
+            assert!(
+                pair[1].s_kpc > pair[0].s_kpc,
+                "los_profile s_kpc must be strictly monotonically increasing: {} <= {}",
+                pair[1].s_kpc,
+                pair[0].s_kpc
+            );
+        }
+        assert!(
+            res.los_profile.first().unwrap().s_kpc < 0.0
+                && res.los_profile.last().unwrap().s_kpc > 0.0,
+            "s_kpc should span negative to positive across closest approach 0.0 (got [{:.2}, {:.2}])",
+            res.los_profile.first().unwrap().s_kpc,
+            res.los_profile.last().unwrap().s_kpc
+        );
+
+        for sample in &res.los_profile {
+            assert!(sample.s_kpc.is_finite());
+            assert!(sample.log_nh.is_finite());
+            assert!(sample.log_t.is_finite());
+            assert!(sample.log_z.is_finite());
+            assert!(sample.v_los_kms.is_finite());
+        }
+    }
+
+    #[test]
+    fn test_los_profile_caps_at_256_and_preserves_extrema() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        // Construct a 600-cell 1D chain of Voronoi slabs along z in [-300, +300] kpc
+        // with an embedded extreme cold dense clump and an extreme hot shock.
+        let n = 600usize;
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        let mut vx = vec![0.0_f32; n];
+        let mut vy = vec![0.0_f32; n];
+        let mut vz = Vec::with_capacity(n);
+        let mut nh = Vec::with_capacity(n);
+        let mut temp = Vec::with_capacity(n);
+        let mut z_met = Vec::with_capacity(n);
+        let mut hsml = Vec::with_capacity(n);
+
+        let cold_clump_idx = 217usize;
+        let hot_shock_idx = 431usize;
+
+        for i in 0..n {
+            x.push(0.0_f32);
+            y.push(0.0_f32);
+            z.push(-299.5_f32 + i as f32);
+            hsml.push(0.5_f32);
+            if i == cold_clump_idx {
+                nh.push(5.0_f32);
+                temp.push(1.0e3_f32);
+                z_met.push(2.0_f32);
+                vz.push(-185.0_f32);
+            } else if i == hot_shock_idx {
+                nh.push(2.0e-5_f32);
+                temp.push(5.0e7_f32);
+                z_met.push(0.05_f32);
+                vz.push(320.0_f32);
+            } else {
+                nh.push(1.0e-4_f32 * (1.0 + 0.05 * ((i % 7) as f32)));
+                temp.push(1.5e6_f32 * (1.0 + 0.05 * ((i % 5) as f32)));
+                z_met.push(0.3_f32);
+                vz.push((i as f32 - 300.0) * 0.2);
+            }
+        }
+        vx[cold_clump_idx] = 0.0;
+        vy[cold_clump_idx] = 0.0;
+
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "long-600-cell-los".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 600.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 200.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            vx_kms: vx,
+            vy_kms: vy,
+            vz_kms: vz,
+            nh_cm3: nh,
+            temp_k: temp,
+            metallicity_zsun: z_met,
+            hsml_kpc: hsml,
+            mass_msun: vec![1.0e5; n],
+            x_hi: vec![0.0; n],
+            stars: None,
+        };
+
+        let index = SpatialIndex::build(&snap);
+        let ray = RaySpec {
+            origin_kpc: [0.0, 0.0, -300.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 600.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+
+        let res = index.cast_ray(&snap, &ray);
+        assert!(
+            res.samples.len() > MAX_LOS_SAMPLES,
+            "Test ray must intersect > 256 cells (got {})",
+            res.samples.len()
+        );
+        assert!(
+            res.los_profile.len() <= MAX_LOS_SAMPLES,
+            "los_profile length {} exceeded cap {}",
+            res.los_profile.len(),
+            MAX_LOS_SAMPLES
+        );
+        assert!(
+            res.los_profile.len() >= 200,
+            "Downsampled profile should retain high spatial fidelity (got {})",
+            res.los_profile.len()
+        );
+
+        // Monotonicity preserved after downsampling
+        for pair in res.los_profile.windows(2) {
+            assert!(pair[1].s_kpc > pair[0].s_kpc);
+        }
+
+        // Peak density (cold clump) and peak temperature (hot shock) must survive downsampling
+        let peak_nh = res
+            .los_profile
+            .iter()
+            .max_by(|a, b| a.log_nh.total_cmp(&b.log_nh))
+            .unwrap();
+        assert!((peak_nh.log_nh - 5.0_f64.log10()).abs() < 1e-5);
+        assert!((peak_nh.log_t - 3.0).abs() < 1e-5);
+        assert!((peak_nh.v_los_kms - (-185.0)).abs() < 1e-4);
+
+        let peak_t = res
+            .los_profile
+            .iter()
+            .max_by(|a, b| a.log_t.total_cmp(&b.log_t))
+            .unwrap();
+        assert!((peak_t.log_t - 5.0e7_f64.log10()).abs() < 1e-5);
+        assert!((peak_t.log_nh - 2.0e-5_f64.log10()).abs() < 1e-5);
+        assert!((peak_t.v_los_kms - 320.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_los_profile_matches_intersected_voronoi_cells_accurately() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        // 5 equal Voronoi slabs of width 20 kpc along z in [-50, +50] kpc,
+        // centered at z = -40, -20, 0, +20, +40 kpc with distinct physical properties.
+        let centers_z = [-40.0_f32, -20.0, 0.0, 20.0, 40.0];
+        let nh_vals = [1.0e-5_f32, 3.0e-3, 0.25, 1.5e-2, 4.0e-5];
+        let temp_vals = [3.0e6_f32, 2.0e5, 8.0e3, 6.0e4, 1.8e6];
+        let z_vals = [0.1_f32, 0.4, 1.5, 0.8, 0.05];
+        let vx_vals = [10.0_f32, -30.0, 50.0, 20.0, -15.0];
+        let vy_vals = [0.0_f32, 0.0, 0.0, 0.0, 0.0];
+        let vz_vals = [-120.0_f32, -45.0, 12.5, 95.0, 210.0];
+        let n = centers_z.len();
+
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "five-slab-voronoi".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 100.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 50.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: vec![0.0; n],
+            y_kpc: vec![0.0; n],
+            z_kpc: centers_z.to_vec(),
+            vx_kms: vx_vals.to_vec(),
+            vy_kms: vy_vals.to_vec(),
+            vz_kms: vz_vals.to_vec(),
+            nh_cm3: nh_vals.to_vec(),
+            temp_k: temp_vals.to_vec(),
+            metallicity_zsun: z_vals.to_vec(),
+            hsml_kpc: vec![10.0; n],
+            mass_msun: vec![1.0e6; n],
+            x_hi: vec![0.0; n],
+            stars: None,
+        };
+
+        let index = SpatialIndex::build(&snap);
+        let ray = RaySpec {
+            origin_kpc: [0.0, 0.0, -50.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: 100.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+
+        let res = index.cast_ray(&snap, &ray);
+        assert_eq!(res.samples.len(), n);
+        assert_eq!(res.los_profile.len(), n);
+
+        for (i, sample) in res.los_profile.iter().enumerate() {
+            assert!(
+                (sample.s_kpc - centers_z[i] as f64).abs() < 1e-4,
+                "slab {i} s_kpc mismatch: got {}, expected {}",
+                sample.s_kpc,
+                centers_z[i]
+            );
+            assert!(
+                (sample.log_nh - (nh_vals[i] as f64).log10()).abs() < 1e-5,
+                "slab {i} log_nh mismatch"
+            );
+            assert!(
+                (sample.log_t - (temp_vals[i] as f64).log10()).abs() < 1e-5,
+                "slab {i} log_t mismatch"
+            );
+            assert!(
+                (sample.log_z - (z_vals[i] as f64).log10()).abs() < 1e-5,
+                "slab {i} log_z mismatch"
+            );
+            assert!(
+                (sample.v_los_kms - vz_vals[i] as f64).abs() < 1e-5,
+                "slab {i} v_los_kms mismatch"
+            );
+        }
+
+        // Verify oblique direction projects 3D velocity onto unit ray direction (v · d_hat)
+        let diag_dir = [3.0_f64, 0.0, 4.0]; // norm = 5 -> unit = [0.6, 0.0, 0.8]
+        let diag_ray = RaySpec {
+            origin_kpc: [-30.0, 0.0, -40.0],
+            direction: diag_dir,
+            length_kpc: 100.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+        };
+        let diag_res = index.cast_ray(&snap, &diag_ray);
+        assert!(!diag_res.los_profile.is_empty());
+        // Center slab (z = 0, vx = 50, vz = 12.5) should have v_los = 0.6*50 + 0.8*12.5 = 40.0 km/s
+        let center_sample = diag_res
+            .los_profile
+            .iter()
+            .min_by(|a, b| a.s_kpc.abs().total_cmp(&b.s_kpc.abs()))
+            .unwrap();
+        assert!(
+            (center_sample.v_los_kms - 40.0).abs() < 1e-4,
+            "Oblique v_los_kms mismatch: got {}, expected 40.0",
+            center_sample.v_los_kms
+        );
+
+        // Zero-length ray returns empty los_profile cleanly
+        let empty_res = index.cast_ray(
+            &snap,
+            &RaySpec {
+                length_kpc: 0.0,
+                ..ray
+            },
+        );
+        assert!(empty_res.los_profile.is_empty());
     }
 }
