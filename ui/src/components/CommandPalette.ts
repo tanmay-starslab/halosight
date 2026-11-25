@@ -146,9 +146,11 @@ export class CommandPalette {
         </div>
         <div class="palette-results" data-slot="results"></div>
         <div class="palette-footer">
-          <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:12px;">
+          <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:8px;">
             <span>↑↓ Navigate</span>
+            <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>↵ Select</span>
+            <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>Esc Close</span>
           </span>
           <span class="mono palette-footer-meta" data-slot="meta"></span>
@@ -409,7 +411,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus',
-      '1 / 2 / 3 — Workspace Layout',
+      'Alt+1 / Alt+2 / Alt+3 — Workspace Layout',
       'layout split 3d spectra focus pane',
       20,
       () => {
@@ -471,7 +473,7 @@ export class CommandPalette {
         items,
         `CLOUDY c17.03 Emission / ${line.band}`,
         `${line.label} Surface Brightness`,
-        `SB_${line.id}  [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
+        `SB_${line.id} — [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
         `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
         14,
         () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
@@ -485,7 +487,7 @@ export class CommandPalette {
         items,
         `Objects / ${obj.scale}`,
         obj.name,
-        `${obj.suite}  ${obj.massLabel}  z=${obj.redshift.toFixed(1)}`,
+        `${obj.suite} / ${obj.massLabel} / z=${obj.redshift.toFixed(1)}`,
         `${obj.id} ${obj.rawId ?? ''} ${obj.name} ${obj.suite} ${obj.scale} ${obj.massLabel}`,
         objPrio,
         () => store.selectObject(obj),

@@ -782,6 +782,268 @@ pub fn ion_fraction_slice(ion_name: &str, z: f64) -> Option<CloudyIonSlice> {
     })
 }
 
+/// Exact CLOUDY c17.03 CIE & PIE ion-to-ion column-density ratio diagnostics
+/// (`log10(N_num / N_den)`) at fixed redshift `z` and assumed metallicity `log10(Z / Z_sun)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyIonRatio {
+    pub ion_num: String,
+    pub ion_den: String,
+    pub z: f64,
+    pub log_z_sun_assumed: f64,
+    pub cie_ratio_min: f64,
+    pub cie_ratio_max: f64,
+    pub cie_ratio_peak: f64,
+    pub cie_peak_log_t: f64,
+    pub pie_ratio_min: f64,
+    pub pie_ratio_max: f64,
+    pub pie_ratio_peak: f64,
+    pub pie_peak_log_nh: f64,
+}
+
+fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let idx = p.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = idx - lo as f64;
+    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+}
+
+/// Compute exact CLOUDY c17.03 CIE & PIE ion-to-ion ratio bands `log10(N_num / N_den)`
+/// from the embedded `cloudy_ions_16.bin` LUT and Asplund et al. (2009) solar abundances
+/// (scaling metal abundances linearly by `10^log_z_sun` relative to H).
+///
+/// Scans the exact `(log10 nH, log10 T)` plane at redshift `z`:
+/// - **CIE regime** (`log10 nH >= -2.5`, `log10 T >= 4.7`): records 10th–90th percentile spread,
+///   weighted peak ratio, and `cie_peak_log_t`.
+/// - **PIE regime** (`log10 nH <= -3.0`, `log10 T <= 4.7`): records 10th–90th percentile spread,
+///   weighted peak ratio, and `pie_peak_log_nh`.
+pub fn compute_cloudy_ion_ratio(
+    ion_num: &str,
+    ion_den: &str,
+    z: f64,
+    log_z_sun: f64,
+) -> Option<CloudyIonRatio> {
+    let num_id = IonId::from_name(ion_num)?;
+    let den_id = IonId::from_name(ion_den)?;
+    let num_spec = num_id.spec();
+    let den_spec = den_id.spec();
+    let num_idx = num_id.index();
+    let den_idx = den_id.index();
+    let is_identity = num_id == den_id;
+
+    let z_eff = if z.is_finite() {
+        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+    } else {
+        0.0
+    };
+    let log_z_eff = if log_z_sun.is_finite() {
+        log_z_sun.clamp(-4.0, 2.0)
+    } else {
+        -0.5
+    };
+
+    let round6 = |v: f64| {
+        let r = (v * 1_000_000.0).round() / 1_000_000.0;
+        if r == 0.0 { 0.0 } else { r }
+    };
+
+    let log_nh_axis: Vec<f64> = (0..NH_LEN)
+        .map(|i| round6(NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64)))
+        .collect();
+    let log_t_axis: Vec<f64> = (0..T_LEN)
+        .map(|i| round6(T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64)))
+        .collect();
+
+    let z_scale = 10.0_f64.powf(log_z_eff);
+    let abund_num = num_spec.solar_abundance * if num_spec.scales_with_z { z_scale } else { 1.0 };
+    let abund_den = den_spec.solar_abundance * if den_spec.scales_with_z { z_scale } else { 1.0 };
+    let log_abund_ratio = (abund_num / abund_den).log10();
+
+    struct RegimeCell {
+        f_num: f64,
+        f_den: f64,
+        coord: f64,
+    }
+
+    let mut cie_cells = Vec::new();
+    let mut pie_cells = Vec::new();
+
+    for &log_t in &log_t_axis {
+        let in_cie_t = log_t >= 4.7 - 1e-9;
+        let in_pie_t = log_t <= 4.7 + 1e-9;
+        for &log_nh in &log_nh_axis {
+            let in_cie = in_cie_t && log_nh >= -2.5 - 1e-9;
+            let in_pie = in_pie_t && log_nh <= -3.0 + 1e-9;
+            if !in_cie && !in_pie {
+                continue;
+            }
+            let coords = InterpCoords4D::from_log(log_nh, 0.0, log_t, z_eff);
+            let f_num = coords.eval_fraction(num_idx);
+            let f_den = if is_identity {
+                f_num
+            } else {
+                coords.eval_fraction(den_idx)
+            };
+            if in_cie {
+                cie_cells.push(RegimeCell {
+                    f_num,
+                    f_den,
+                    coord: log_t,
+                });
+            }
+            if in_pie {
+                pie_cells.push(RegimeCell {
+                    f_num,
+                    f_den,
+                    coord: log_nh,
+                });
+            }
+        }
+    }
+
+    let summarize_regime = |cells: &[RegimeCell], fallback_coord: f64| -> (f64, f64, f64, f64) {
+        // Tier 1: primary overlap where numerator is significant and denominator is non-negligible.
+        let mut selected: Vec<(f64, f64, f64)> = Vec::new(); // (ratio, score, coord)
+        for c in cells {
+            if c.f_num >= 0.02 && c.f_den >= 1e-5 {
+                let ratio = if is_identity {
+                    0.0
+                } else {
+                    ((c.f_num / c.f_den).log10() + log_abund_ratio).clamp(-8.0, 8.0)
+                };
+                selected.push((ratio, c.f_num, c.coord));
+            }
+        }
+
+        // Tier 2: around the peak of f_num when f_den is small (e.g., O VI / H I in hot CIE gas).
+        if selected.is_empty() {
+            let f_num_max = cells.iter().map(|c| c.f_num).fold(0.0_f64, f64::max);
+            if f_num_max > 0.0 {
+                let thresh = 0.25 * f_num_max;
+                for c in cells {
+                    if c.f_num >= thresh && c.f_den > 0.0 {
+                        let ratio = if is_identity {
+                            0.0
+                        } else {
+                            ((c.f_num / c.f_den).log10() + log_abund_ratio).clamp(-8.0, 8.0)
+                        };
+                        selected.push((ratio, c.f_num, c.coord));
+                    }
+                }
+            }
+        }
+
+        // Tier 3: joint overlap weighted by f_num * f_den when peaks are separated (e.g., H I / O VI).
+        if selected.is_empty() {
+            let max_prod = cells
+                .iter()
+                .map(|c| c.f_num * c.f_den)
+                .fold(0.0_f64, f64::max);
+            if max_prod > 0.0 {
+                let thresh = 0.05 * max_prod;
+                for c in cells {
+                    let prod = c.f_num * c.f_den;
+                    if prod >= thresh && c.f_num > 0.0 && c.f_den > 0.0 {
+                        let ratio = if is_identity {
+                            0.0
+                        } else {
+                            ((c.f_num / c.f_den).log10() + log_abund_ratio).clamp(-8.0, 8.0)
+                        };
+                        selected.push((ratio, prod, c.coord));
+                    }
+                }
+            }
+        }
+
+        if selected.is_empty() {
+            // Tier 4: completely disjoint regime fallback at f_num maximum.
+            let mut best_f = -1.0_f64;
+            let mut best_coord = fallback_coord;
+            for c in cells {
+                if c.f_num > best_f {
+                    best_f = c.f_num;
+                    best_coord = c.coord;
+                }
+            }
+            let r = if is_identity {
+                0.0
+            } else {
+                ((best_f.max(1e-12) / 1e-12).log10() + log_abund_ratio).clamp(-8.0, 8.0)
+            };
+            let r6 = round6(r);
+            return (r6, r6, r6, round6(best_coord));
+        }
+
+        let mut sorted_ratios: Vec<f64> = selected.iter().map(|s| s.0).collect();
+        sorted_ratios.sort_by(|a, b| a.total_cmp(b));
+        let p10 = sorted_percentile(&sorted_ratios, 0.10);
+        let p90 = sorted_percentile(&sorted_ratios, 0.90);
+
+        let max_score = selected.iter().map(|s| s.1).fold(0.0_f64, f64::max);
+        let score_thresh = 0.90 * max_score;
+        let mut w_sum = 0.0_f64;
+        let mut r_sum = 0.0_f64;
+        let mut x_sum = 0.0_f64;
+        for &(ratio, score, coord) in &selected {
+            if max_score > 0.0 && score >= score_thresh {
+                let w = (score / max_score).powi(4);
+                w_sum += w;
+                r_sum += w * ratio;
+                x_sum += w * coord;
+            }
+        }
+
+        let peak_ratio = if is_identity {
+            0.0
+        } else if w_sum > 0.0 {
+            (r_sum / w_sum).clamp(-8.0, 8.0)
+        } else {
+            sorted_percentile(&sorted_ratios, 0.50)
+        };
+        let peak_coord = if w_sum > 0.0 {
+            x_sum / w_sum
+        } else {
+            fallback_coord
+        };
+
+        let ratio_min = if is_identity { 0.0 } else { p10.min(peak_ratio) };
+        let ratio_max = if is_identity { 0.0 } else { p90.max(peak_ratio) };
+
+        (
+            round6(ratio_min),
+            round6(ratio_max),
+            round6(peak_ratio),
+            round6(peak_coord),
+        )
+    };
+
+    let (cie_ratio_min, cie_ratio_max, cie_ratio_peak, cie_peak_log_t) =
+        summarize_regime(&cie_cells, num_spec.log_t_cie.clamp(4.7, T_MAX));
+    let (pie_ratio_min, pie_ratio_max, pie_ratio_peak, pie_peak_log_nh) =
+        summarize_regime(&pie_cells, -4.5);
+
+    Some(CloudyIonRatio {
+        ion_num: num_spec.name.to_string(),
+        ion_den: den_spec.name.to_string(),
+        z: z_eff,
+        log_z_sun_assumed: round6(log_z_eff),
+        cie_ratio_min,
+        cie_ratio_max,
+        cie_ratio_peak,
+        cie_peak_log_t,
+        pie_ratio_min,
+        pie_ratio_max,
+        pie_ratio_peak,
+        pie_peak_log_nh,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -957,5 +1219,122 @@ mod tests {
         }
         assert!(ion_fraction_slice("UNKNOWN_ION", 0.0).is_none());
         assert!(ion_fraction_slice("", 0.0).is_none());
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_identity_zero_dex() {
+        let r = compute_cloudy_ion_ratio("OVI", "OVI", 0.0, -0.5).expect("OVI/OVI ratio");
+        assert_eq!(r.ion_num, "OVI");
+        assert_eq!(r.ion_den, "OVI");
+        assert_eq!(r.z, 0.0);
+        assert!((r.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
+        assert_eq!(r.cie_ratio_min, 0.0);
+        assert_eq!(r.cie_ratio_max, 0.0);
+        assert_eq!(r.cie_ratio_peak, 0.0);
+        assert_eq!(r.pie_ratio_min, 0.0);
+        assert_eq!(r.pie_ratio_max, 0.0);
+        assert_eq!(r.pie_ratio_peak, 0.0);
+        assert!(
+            (5.2..=5.7).contains(&r.cie_peak_log_t),
+            "OVI CIE peak log T = {:.3}, expected [5.2, 5.7]",
+            r.cie_peak_log_t
+        );
+        assert!(
+            (-7.0..=-3.0).contains(&r.pie_peak_log_nh),
+            "OVI PIE peak log nH = {:.3}, expected [-7.0, -3.0]",
+            r.pie_peak_log_nh
+        );
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_ovi_over_hi_scales_linearly_with_metallicity() {
+        let low_z = compute_cloudy_ion_ratio("OVI", "HI", 0.0, -1.0).expect("OVI/HI at -1.0");
+        let solar_z = compute_cloudy_ion_ratio("OVI", "HI", 0.0, 0.0).expect("OVI/HI at 0.0");
+
+        assert_eq!(low_z.ion_num, "OVI");
+        assert_eq!(low_z.ion_den, "HI");
+        assert!(low_z.cie_ratio_min <= low_z.cie_ratio_peak);
+        assert!(low_z.cie_ratio_peak <= low_z.cie_ratio_max);
+        assert!(low_z.pie_ratio_min <= low_z.pie_ratio_peak);
+        assert!(low_z.pie_ratio_peak <= low_z.pie_ratio_max);
+
+        for (label, a, b) in [
+            ("cie_ratio_min", low_z.cie_ratio_min, solar_z.cie_ratio_min),
+            ("cie_ratio_max", low_z.cie_ratio_max, solar_z.cie_ratio_max),
+            ("cie_ratio_peak", low_z.cie_ratio_peak, solar_z.cie_ratio_peak),
+            ("pie_ratio_min", low_z.pie_ratio_min, solar_z.pie_ratio_min),
+            ("pie_ratio_max", low_z.pie_ratio_max, solar_z.pie_ratio_max),
+            ("pie_ratio_peak", low_z.pie_ratio_peak, solar_z.pie_ratio_peak),
+        ] {
+            let delta = b - a;
+            assert!(
+                (delta - 1.0).abs() < 1e-4,
+                "OVI/HI {label} should scale by +1.0 dex when log_z_sun increases by +1.0: low={a:.6}, solar={b:.6}, delta={delta:.6}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_civ_over_siiv_metallicity_independent_cgm_range() {
+        let r_low = compute_cloudy_ion_ratio("CIV", "SiIV", 0.0, -1.0).expect("CIV/SiIV -1.0");
+        let r_mid = compute_cloudy_ion_ratio("CIV", "SiIV", 0.0, -0.5).expect("CIV/SiIV -0.5");
+        let r_sol = compute_cloudy_ion_ratio("CIV", "SiIV", 0.0, 0.0).expect("CIV/SiIV 0.0");
+
+        for (a, b) in [(&r_low, &r_mid), (&r_mid, &r_sol)] {
+            assert!((a.cie_ratio_min - b.cie_ratio_min).abs() < 1e-12);
+            assert!((a.cie_ratio_max - b.cie_ratio_max).abs() < 1e-12);
+            assert!((a.cie_ratio_peak - b.cie_ratio_peak).abs() < 1e-12);
+            assert!((a.pie_ratio_min - b.pie_ratio_min).abs() < 1e-12);
+            assert!((a.pie_ratio_max - b.pie_ratio_max).abs() < 1e-12);
+            assert!((a.pie_ratio_peak - b.pie_ratio_peak).abs() < 1e-12);
+        }
+
+        assert!(
+            (-1.5..=2.5).contains(&r_mid.cie_ratio_peak),
+            "CIV/SiIV CIE peak {:.3} outside realistic CGM range [-1.5, +2.5]",
+            r_mid.cie_ratio_peak
+        );
+        assert!(
+            (-1.5..=2.5).contains(&r_mid.pie_ratio_peak),
+            "CIV/SiIV PIE peak {:.3} outside realistic CGM range [-1.5, +2.5]",
+            r_mid.pie_ratio_peak
+        );
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_unknown_ion_returns_none() {
+        assert!(compute_cloudy_ion_ratio("UNKNOWN_ION", "HI", 0.0, -0.5).is_none());
+        assert!(compute_cloudy_ion_ratio("OVI", "UNKNOWN_ION", 0.0, -0.5).is_none());
+        assert!(compute_cloudy_ion_ratio("", "HI", 0.0, -0.5).is_none());
+        assert!(compute_cloudy_ion_ratio("OVI", "", 0.0, -0.5).is_none());
+    }
+
+    #[test]
+    fn test_cloudy_ion_ratio_alias_normalization_and_bounds() {
+        let canonical = compute_cloudy_ion_ratio("OVI", "HI", 0.0, -0.5).expect("canonical OVI/HI");
+        let aliased =
+            compute_cloudy_ion_ratio("O VI 1032", "H I 1216", 0.0, -0.5).expect("aliased OVI/HI");
+        assert_eq!(aliased.ion_num, "OVI");
+        assert_eq!(aliased.ion_den, "HI");
+        assert!((aliased.cie_ratio_peak - canonical.cie_ratio_peak).abs() < 1e-12);
+        assert!((aliased.pie_ratio_peak - canonical.pie_ratio_peak).abs() < 1e-12);
+
+        for (num, den) in [
+            ("MgII", "HI"),
+            ("HI", "OVI"),
+            ("OVII", "OVI"),
+            ("NV", "OVI"),
+        ] {
+            let r = compute_cloudy_ion_ratio(num, den, 1.0, -0.5)
+                .unwrap_or_else(|| panic!("expected valid ratio for {num}/{den}"));
+            assert!(r.cie_ratio_min.is_finite() && r.cie_ratio_max.is_finite());
+            assert!(r.pie_ratio_min.is_finite() && r.pie_ratio_max.is_finite());
+            assert!((-8.0..=8.0).contains(&r.cie_ratio_min));
+            assert!((-8.0..=8.0).contains(&r.cie_ratio_max));
+            assert!((-8.0..=8.0).contains(&r.pie_ratio_min));
+            assert!((-8.0..=8.0).contains(&r.pie_ratio_max));
+            assert!(r.cie_ratio_min <= r.cie_ratio_peak && r.cie_ratio_peak <= r.cie_ratio_max);
+            assert!(r.pie_ratio_min <= r.pie_ratio_peak && r.pie_ratio_peak <= r.pie_ratio_max);
+        }
     }
 }

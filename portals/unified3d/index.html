@@ -12,46 +12,43 @@
     --uiz: 1 !important;
     --vh: 1vh !important;
     --vw: 1vw !important;
-    --sans: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif !important;
-    --font-ui: var(--sans) !important;
-    --body: var(--sans) !important;
-    --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Segoe UI Mono', Menlo, Consolas, monospace !important;
-    --font-mono: var(--mono) !important;
+    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    --mono: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     color-scheme: dark;
-    --cgs-glass-bg: rgba(14, 14, 17, 0.80);
-    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.90);
+    --cgs-glass-bg: rgba(14, 14, 17, 0.78);
+    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.88);
     --cgs-glass-border: rgba(255, 255, 255, 0.12);
     --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.10);
     --cgs-glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.54);
     --cgs-ink: #f2f2f3;
     --cgs-muted: #a1a1aa;
-    --cgs-faint: #84848e;
+    --cgs-faint: #71717a;
     --cgs-gold: #d9a441;
     --cgs-gold-ink: #e8c373;
-    --cgs-gold-bg: rgba(217, 164, 65, 0.17);
-    --cgs-gold-border: rgba(217, 164, 65, 0.46);
+    --cgs-gold-bg: rgba(217, 164, 65, 0.16);
+    --cgs-gold-border: rgba(217, 164, 65, 0.42);
     --cgs-gold-glow: rgba(217, 164, 65, 0.24);
-    --cgs-focus-ring: rgba(217, 164, 65, 0.82);
+    --cgs-focus-ring: rgba(217, 164, 65, 0.78);
     --cgs-focus-soft: rgba(217, 164, 65, 0.24);
     --cgs-tf-well: rgba(6, 7, 11, 0.80);
     --cgs-tf-well-edge: rgba(255, 255, 255, 0.14);
   }
   :root[data-theme="light"] {
     color-scheme: light;
-    --cgs-glass-bg: rgba(250, 250, 248, 0.88);
-    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.95);
-    --cgs-glass-border: rgba(24, 24, 27, 0.14);
-    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --cgs-glass-bg: rgba(250, 250, 248, 0.86);
+    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.94);
+    --cgs-glass-border: rgba(24, 24, 27, 0.13);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --cgs-glass-shadow: 0 14px 36px rgba(24, 24, 27, 0.16);
     --cgs-ink: #18181b;
     --cgs-muted: #52525b;
-    --cgs-faint: #63636e;
+    --cgs-faint: #71717a;
     --cgs-gold: #b88420;
     --cgs-gold-ink: #8c6212;
     --cgs-gold-bg: rgba(184, 132, 32, 0.14);
-    --cgs-gold-border: rgba(184, 132, 32, 0.44);
+    --cgs-gold-border: rgba(184, 132, 32, 0.42);
     --cgs-gold-glow: rgba(184, 132, 32, 0.18);
-    --cgs-focus-ring: rgba(154, 101, 8, 0.82);
+    --cgs-focus-ring: rgba(154, 101, 8, 0.80);
     --cgs-focus-soft: rgba(154, 101, 8, 0.20);
     --cgs-tf-well: rgba(244, 244, 240, 0.92);
     --cgs-tf-well-edge: rgba(24, 24, 27, 0.16);
@@ -73,8 +70,7 @@
     background: #05070b;
     background-image: none !important;
     color: var(--cgs-ink);
-    font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
   }
   [data-theme="light"] body {
     background: #ecece8;
@@ -112,7 +108,7 @@
     height: 100%;
   }
 
-  /* ===== Unified Stage Overlay Positioning & Theme Sync (Jakob's Law — Left Rail + Right Scientific Overlays) ===== */
+  /* ===== Unified Stage Overlay Positioning & Theme Sync (Zero Overlap) ===== */
   #v3d-stage .v3d {
     --s-panel: #101014;
     --s-ink: var(--cgs-ink);
@@ -123,94 +119,111 @@
     --s-blur: blur(20px) saturate(165%);
     --s-edge: var(--cgs-glass-border);
     --s-hi: var(--cgs-glass-hi);
-    font-family: var(--sans);
   }
   [data-theme="light"] #v3d-stage .v3d {
     --s-panel: #fafaf8;
     --lib-line: #52525b;
   }
-  /* Scale bar anchored cleanly top-right so it never collides with the Left Tool Rail or Left Drawer */
+  /* Always keep scale bar at top-left above the vertical left tool rail */
   #v3d-stage .v3d-scale {
+    left: 12px !important;
     top: 12px !important;
-    right: 12px !important;
-    left: auto !important;
     bottom: auto !important;
+    right: auto !important;
     transform: none !important;
-    z-index: 8;
-    padding: 5px 10px;
-    font: 500 12px/1.25 var(--mono);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     font-variant-numeric: tabular-nums;
-    transition: opacity 180ms ease;
-  }
-  /* Status / LOD progress pill sits cleanly below top-right scale bar */
-  #v3d-stage .v3d-msg {
-    top: 52px !important;
-    right: 12px !important;
-    left: auto !important;
-    max-width: min(360px, calc(100% - 80px)) !important;
     z-index: 8;
-    padding: 5px 10px;
-    font: 500 12.5px/1.35 var(--sans);
-    transition: opacity 180ms ease;
+  }
+  /* Status / LOD progress pill sits cleanly to the right of the top-left scale bar */
+  #v3d-stage .v3d-msg {
+    left: 128px !important;
+    top: 12px !important;
+    right: auto !important;
+    max-width: min(440px, calc(100% - 296px)) !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    z-index: 8;
   }
   #v3d-stage .v3d-msg small {
-    font: 500 11.5px/1.3 var(--mono);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
   }
-  /* Colorbar legend anchored bottom-right with crisp 12px readable labels */
+  /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
   #v3d-stage .v3d-leg {
     bottom: 14px !important;
     right: 14px !important;
     left: auto !important;
-    width: min(304px, calc(100% - 178px)) !important;
-    max-width: calc(100% - 76px) !important;
-    padding: 7px 10px;
-    font: 500 12px/1.3 var(--mono);
+    width: min(296px, calc(100% - 88px)) !important;
+    max-width: calc(100% - 88px) !important;
+    padding: 6px 10px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     font-variant-numeric: tabular-nums;
     z-index: 10;
-    transition: opacity 180ms ease, width 180ms ease;
+    transition: opacity 180ms ease;
   }
   #v3d-stage .v3d-leg .ttl {
-    font: 600 12.5px/1.3 var(--sans);
-    color: var(--s-ink);
-    margin-bottom: 4px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    line-height: 1.2 !important;
+    margin-bottom: 3px !important;
   }
   #v3d-stage .v3d-leg .bar {
-    height: 10px;
-    border-radius: 3px;
+    height: 9px !important;
   }
   #v3d-stage .v3d-leg .ticks {
-    height: 16px;
-    font: 500 12px/1.2 var(--mono);
+    height: 15px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-variant-numeric: tabular-nums;
   }
   #v3d-stage .v3d-leg .ends,
   #v3d-stage .v3d-leg .off,
   #v3d-stage .v3d-leg .gd {
-    font: 500 12px/1.35 var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.25 !important;
   }
   #v3d-stage .v3d-leg .st {
-    font: 500 12px/1.35 var(--sans);
+    margin-top: 2px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.25 !important;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   #v3d-stage .v3d-leg .v3d-tag {
-    font: 600 11.5px/1.25 var(--sans);
-    padding: 1px 6px;
-    border-radius: 5px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.2 !important;
     background: var(--cgs-gold-bg);
     color: var(--cgs-gold-ink);
     border-color: var(--cgs-gold-border);
   }
-  /* Sightline legend sits cleanly right beside the left rail at bottom-left; fades when left drawer is open */
+  /* Sightline legend: stacked cleanly above bottom-right colorbar; stays visible with left drawer open except < 520px */
+  #v3d-stage .v3d-lines:not([hidden]) {
+    display: flex;
+  }
   #v3d-stage .v3d-lines {
-    left: 62px !important;
-    right: auto !important;
-    bottom: 14px !important;
+    right: 14px !important;
+    bottom: 118px !important;
+    left: auto !important;
     top: auto !important;
     z-index: 9;
     gap: 3px;
-    padding: 6px 9px;
-    font: 500 12px/1.3 var(--sans);
+    padding: 6px 10px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     transition: opacity 180ms ease;
   }
   #v3d-stage .v3d-lines > span {
@@ -220,7 +233,6 @@
     white-space: nowrap;
   }
   #v3d-stage .v3d-lines i {
-    width: 16px;
     margin-right: 0;
     border-radius: 1px;
   }
@@ -229,64 +241,48 @@
     outline: none !important;
     box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
   }
-  #unified3d-shell.drawer-open #v3d-stage .v3d-lines {
-    opacity: 0;
-    pointer-events: none;
+  /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
+  @media (min-width: 560px) and (max-width: 700px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      width: min(296px, calc(100% - 404px)) !important;
+    }
   }
-  /* Off-center pivot re-centre chip sits beside top-left rail (hidden unless user pans off-center) */
+  @media (max-width: 519px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-lines,
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+  /* Top-right stage controls (orbit, save, fullscreen) styled consistently in Dark & Light themes */
+  #v3d-stage .v3d-orb,
+  #v3d-stage .v3d-fsb,
   #v3d-stage .v3d-pv {
-    position: absolute;
-    top: 12px !important;
-    left: 62px !important;
-    right: auto !important;
     z-index: 12;
-    height: 32px;
-    padding: 0 12px 0 10px;
-    font: 500 12.5px/1 var(--sans);
     color: var(--cgs-ink);
     border-color: var(--cgs-glass-border);
     background: var(--cgs-glass-bg);
     box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.28);
   }
-  #unified3d-shell.drawer-open #v3d-stage .v3d-pv {
-    opacity: 0;
-    pointer-events: none;
+  #v3d-stage .v3d-orb[aria-pressed="true"],
+  #v3d-stage .v3d-fsb[aria-pressed="true"] {
+    border-color: var(--cgs-gold-border);
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cgs-glass-bg);
+    color: var(--cgs-gold-ink);
   }
-  /* Save view popover opens cleanly right beside the Left Tool Rail */
+  #v3d-stage .v3d-orb[aria-pressed="true"] svg {
+    color: var(--cgs-gold);
+  }
+  /* Save view popover clears top-right buttons and sits above drawer */
   #v3d-stage .v3d-save-pop {
     z-index: 55;
-    top: 12px !important;
-    left: 62px !important;
-    right: auto !important;
-    bottom: auto !important;
-    width: min(300px, calc(100% - 76px)) !important;
-    max-height: calc(100% - 26px);
-    overflow-y: auto;
-    border-radius: 14px;
+    top: 48px !important;
+    right: 10px !important;
     background: var(--cgs-glass-bg-strong);
     border-color: var(--cgs-glass-border);
     color: var(--cgs-ink);
     color-scheme: inherit;
-    font: 400 13px/1.45 var(--sans);
     box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
-  }
-  #v3d-stage .v3d-save-pop h3 {
-    font: 600 12.5px/1.2 var(--sans);
-    letter-spacing: 0.02em;
-    text-transform: none;
-    color: var(--cgs-ink);
-  }
-  #v3d-stage .v3d-save-pop .k {
-    font: 500 12px/1.3 var(--sans);
-    color: var(--cgs-muted);
-  }
-  #v3d-stage .v3d-save-pop .v3s-checks {
-    font: 400 12.5px/1.35 var(--sans);
-  }
-  #v3d-stage .v3d-save-pop .v3c-seg span,
-  #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
-    font-family: var(--sans);
-    font-size: 12.5px;
   }
   [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
     color: #18181b;
@@ -305,13 +301,12 @@
     z-index: 44 !important;
     background: var(--cgs-glass-bg-strong) !important;
     color: var(--cgs-ink) !important;
-    font-family: var(--sans) !important;
     box-shadow: inset 0 0 0 1px var(--cgs-glass-border), var(--cgs-glass-hi), var(--cgs-glass-shadow) !important;
     backdrop-filter: blur(22px) saturate(165%) !important;
     -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
   }
   #v3d-stage .v3d-hc {
-    top: 12px !important;
+    top: 10px !important;
     left: 50% !important;
     transform: translateX(-50%) !important;
   }
@@ -322,13 +317,13 @@
   }
   @media (max-width: 640px) {
     #v3d-stage .v3d-hc {
-      top: 12px !important;
-      left: 62px !important;
+      top: 50px !important;
+      left: 12px !important;
       transform: none !important;
     }
     #v3d-stage .v3d-hp {
-      top: 66px !important;
-      left: 62px !important;
+      top: 106px !important;
+      left: 12px !important;
       transform: none !important;
     }
   }
@@ -343,62 +338,63 @@
     color: #b91c1c;
   }
 
-  /* ===== Liquid-Glass Left-Anchored Slide-Over Controls Drawer (Blender / ParaView / CARTA Pattern) ===== */
+  /* ===== Liquid-Glass Floating Left-Docked Inspector Drawer (Jakob's Law) ===== */
   #v3d-controls-drawer {
     position: absolute;
-    left: 62px;
-    top: 12px;
-    bottom: 14px;
+    top: 56px;
+    left: 68px;
     right: auto;
-    width: min(328px, calc(100% - 76px));
+    bottom: 14px;
+    width: min(316px, calc(100% - 82px));
     z-index: 45;
     display: flex;
     flex-direction: column;
     border-radius: 14px;
     background: var(--cgs-glass-bg);
-    backdrop-filter: blur(24px) saturate(170%);
-    -webkit-backdrop-filter: blur(24px) saturate(170%);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
     border: 1px solid var(--cgs-glass-border);
     box-shadow:
       0 20px 52px rgba(0, 0, 0, 0.56),
       var(--cgs-glass-hi);
-    transform: translateX(-16px);
+    transform: translateX(calc(-100% - 36px));
     opacity: 0;
     pointer-events: none;
     transition:
-      transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
     overflow: clip;
-    font-family: var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
 
-    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards */
+    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards (zero AI blue/purple) */
     --ink: #f2f2f3;
-    --muted: #b0b0ba;
-    --faint: #84848e;
+    --muted: #a1a1aa;
+    --faint: #71717a;
     --accent: #d9a441;
     --accent-ink: #111114;
     --accent-ring: rgba(217, 164, 65, 0.55);
     --accent-glow: rgba(217, 164, 65, 0.28);
     --hl: rgba(217, 164, 65, 0.16);
-    --bline: rgba(255, 255, 255, 0.14);
+    --bline: rgba(255, 255, 255, 0.13);
     --gline: rgba(255, 255, 255, 0.11);
-    --mat-regular: rgba(24, 24, 28, 0.56);
-    --mat-thin: rgba(255, 255, 255, 0.06);
-    --mat-edge-c: rgba(255, 255, 255, 0.11);
+    --mat-regular: rgba(24, 24, 28, 0.52);
+    --mat-thin: rgba(255, 255, 255, 0.055);
+    --mat-edge-c: rgba(255, 255, 255, 0.10);
     --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --mat-shadow-s: 0 1px 2px rgba(0, 0, 0, 0.28);
     --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02));
     --mat-fill-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
     --mat-press: linear-gradient(180deg, rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.14));
     --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0));
-    --mat-well: rgba(9, 9, 11, 0.62);
+    --mat-well: rgba(9, 9, 11, 0.60);
     --mat-raised: rgba(34, 34, 39, 0.94);
-    --mat-tint: rgba(255, 255, 255, 0.05);
-    --cg-well: rgba(9, 9, 11, 0.62);
+    --mat-tint: rgba(255, 255, 255, 0.045);
+    --cg-well: rgba(9, 9, 11, 0.60);
     --cg-raised: rgba(34, 34, 39, 0.94);
-    --cg-tint: rgba(255, 255, 255, 0.05);
-    --cg-edge: rgba(255, 255, 255, 0.11);
-    --cg-thin: rgba(255, 255, 255, 0.06);
+    --cg-tint: rgba(255, 255, 255, 0.045);
+    --cg-edge: rgba(255, 255, 255, 0.10);
+    --cg-thin: rgba(255, 255, 255, 0.055);
     --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --cg-sheen: var(--mat-fill);
     --cg-sheen-h: var(--mat-fill-hover);
@@ -413,18 +409,18 @@
       var(--cgs-glass-hi);
     --ink: #18181b;
     --muted: #52525b;
-    --faint: #63636e;
+    --faint: #71717a;
     --accent: #b88420;
     --accent-ink: #ffffff;
     --accent-ring: rgba(184, 132, 32, 0.48);
     --accent-glow: rgba(184, 132, 32, 0.22);
     --hl: rgba(184, 132, 32, 0.14);
-    --bline: rgba(24, 24, 27, 0.16);
+    --bline: rgba(24, 24, 27, 0.15);
     --gline: rgba(24, 24, 27, 0.12);
-    --mat-regular: rgba(255, 255, 255, 0.72);
+    --mat-regular: rgba(255, 255, 255, 0.66);
     --mat-thin: rgba(24, 24, 27, 0.04);
-    --mat-edge-c: rgba(24, 24, 27, 0.12);
-    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --mat-edge-c: rgba(24, 24, 27, 0.11);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --mat-shadow-s: 0 1px 2px rgba(24, 24, 27, 0.08);
     --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.64));
     --mat-fill-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
@@ -432,45 +428,17 @@
     --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 55%, rgba(255, 255, 255, 0));
     --mat-well: rgba(24, 24, 27, 0.06);
     --mat-raised: rgba(255, 255, 255, 0.98);
-    --mat-tint: rgba(24, 24, 27, 0.04);
+    --mat-tint: rgba(24, 24, 27, 0.035);
     --cg-well: rgba(24, 24, 27, 0.06);
     --cg-raised: rgba(255, 255, 255, 0.98);
-    --cg-tint: rgba(24, 24, 27, 0.04);
-    --cg-edge: rgba(24, 24, 27, 0.12);
+    --cg-tint: rgba(24, 24, 27, 0.035);
+    --cg-edge: rgba(24, 24, 27, 0.11);
     --cg-thin: rgba(24, 24, 27, 0.04);
-    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --cg-sheen: var(--mat-fill);
     --cg-sheen-h: var(--mat-fill-hover);
     --cg-press: var(--mat-press);
     --cg-gloss: var(--mat-gloss);
-  }
-  /* Zero-overlap coordination placed AFTER #v3d-controls-drawer so media rules take full precedence */
-  @media (min-width: 680px) {
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      width: min(304px, calc(100% - 420px)) !important;
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg {
-      max-width: min(340px, calc(100% - 420px)) !important;
-    }
-  }
-  @media (min-width: 540px) and (max-width: 679px) {
-    #v3d-controls-drawer {
-      width: min(292px, calc(100% - 76px));
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      width: min(260px, calc(100% - 384px)) !important;
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg {
-      max-width: calc(100% - 384px) !important;
-    }
-  }
-  @media (max-width: 539px) {
-    #unified3d-shell.drawer-open #v3d-stage .v3d-scale,
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg,
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      opacity: 0;
-      pointer-events: none;
-    }
   }
   #v3d-controls-drawer.open {
     transform: translateX(0);
@@ -481,29 +449,35 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 9px 12px;
     border-bottom: 1px solid var(--cg-edge);
     flex-shrink: 0;
   }
   .drawer-title {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font: 600 13.5px/1.2 var(--sans);
+    gap: 7px;
+    font: 600 13.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     letter-spacing: -0.01em;
     color: var(--ink);
   }
+  .drawer-title-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent, #d9a441);
+  }
   .drawer-close-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
     display: grid;
     place-items: center;
     cursor: pointer;
-    font-size: 16px;
+    font-size: 14px;
     line-height: 1;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
@@ -546,67 +520,6 @@
     visibility: visible !important;
     display: flex !important;
     flex-direction: column !important;
-    font: 400 13px/1.45 var(--sans) !important;
-  }
-  #v3d-controls .v3c-card > h2 {
-    margin: 0 0 9px;
-    font: 600 12px/1.25 var(--sans) !important;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  #v3d-controls .v3c .k {
-    font: 500 12px/1.3 var(--sans) !important;
-    color: var(--muted);
-    margin: 3px 0 5px;
-  }
-  #v3d-controls .v3c-hint {
-    font: 500 11.5px/1.2 var(--sans) !important;
-    letter-spacing: 0.01em;
-  }
-  #v3d-controls .v3c-seg span {
-    height: 28px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-ions span {
-    height: 30px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-row {
-    grid-template-columns: 74px minmax(0, 1fr) 48px;
-    min-height: 28px;
-  }
-  #v3d-controls .v3c-row > label,
-  #v3d-controls .v3c-row > .lab {
-    font: 500 12.5px/1.25 var(--sans) !important;
-    color: var(--muted);
-  }
-  #v3d-controls .v3c-row output {
-    font: 500 12px/1.2 var(--mono) !important;
-    font-variant-numeric: tabular-nums;
-  }
-  #v3d-controls .v3c-speed label {
-    font: 500 12.5px/1.25 var(--sans) !important;
-  }
-  #v3d-controls .v3c-speed output {
-    font: 500 12px/1.2 var(--mono) !important;
-  }
-  #v3d-controls .v3c-row select {
-    height: 30px;
-    font: 400 12.5px/1.2 var(--sans) !important;
-  }
-  #v3d-controls .v3c-btn {
-    height: 32px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-sw {
-    font: 400 12.5px/1.35 var(--sans) !important;
-  }
-  #v3d-controls .v3c summary {
-    font: 500 12.5px/1.3 var(--sans) !important;
-  }
-  #v3d-controls .v3c-lod {
-    font: 400 12px/1.45 var(--mono) !important;
   }
   #v3d-controls::-webkit-scrollbar { width: 5px; height: 5px; }
   #v3d-controls::-webkit-scrollbar-track { background: transparent; }
@@ -642,6 +555,27 @@
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     min-width: 0;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
+  }
+  #v3d-controls .v3c-card > h2 {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.04em !important;
+  }
+  #v3d-controls .v3c-row,
+  #v3d-controls .v3c-row > label,
+  #v3d-controls .v3c-row output,
+  #v3d-controls .v3c-row select,
+  #v3d-controls .v3c-seg span,
+  #v3d-controls .v3c-ions span,
+  #v3d-controls .v3c-btn,
+  #v3d-controls .v3c-sw,
+  #v3d-controls .v3c-hint {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-variant-numeric: tabular-nums;
   }
   #v3d-controls .v3c-btns.presets {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
@@ -728,7 +662,7 @@
     gap: 6px;
     margin-top: 4px;
     padding: 0 2px;
-    font: 500 11.5px/1.2 var(--mono);
+    font: 500 12.5px/1.25 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     color: var(--faint);
   }
@@ -739,12 +673,12 @@
     white-space: nowrap;
   }
   #v3d-controls .v3tf .v3c-row {
-    grid-template-columns: 74px minmax(0, 1fr) 48px;
+    grid-template-columns: 74px minmax(0, 1fr) 50px;
     gap: 7px;
     min-height: 28px;
   }
   #v3d-controls .v3tf #v3-tf-g-row {
-    grid-template-columns: 64px minmax(0, 1fr) 62px;
+    grid-template-columns: 64px minmax(0, 1fr) 64px;
     gap: 6px;
   }
   #v3d-controls .v3tf-g {
@@ -755,7 +689,7 @@
     min-width: 0;
   }
   #v3d-controls .v3tf #v3-tf-g-o {
-    font-size: 11.5px;
+    font-size: 12.5px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -768,7 +702,7 @@
   }
   #v3d-controls .v3tf-bands input[type="color"] {
     width: 32px;
-    height: 30px;
+    height: 28px;
     padding: 2px;
     border-radius: 7px !important;
     border: 1px solid var(--cg-edge) !important;
@@ -781,8 +715,8 @@
     border-color: var(--cgs-gold-border) !important;
   }
   #v3d-controls .v3tf-bands .v3c-btn {
-    height: 30px;
-    font-size: 12px;
+    height: 28px;
+    font-size: 12.5px;
     font-weight: 500;
     border-radius: 7px;
     padding: 0 5px;
@@ -790,7 +724,7 @@
   }
   #v3d-controls .v3tf .v3c-sw {
     margin: 4px 0 2px;
-    padding: 6px 9px;
+    padding: 5px 8px;
     border-radius: 8px;
     background: var(--cg-tint);
     border: 1px solid var(--cg-edge);
@@ -876,8 +810,7 @@
   #v3d-controls input[type="checkbox"] {
     accent-color: var(--accent);
   }
-  .v3d-rail-btn:focus-visible,
-  #v3d-left-rail button:focus-visible,
+  .v3d-pill-btn:focus-visible,
   .drawer-close-btn:focus-visible,
   #v3d-stage .v3d-orb:focus-visible,
   #v3d-stage .v3d-fsb:focus-visible,
@@ -1017,7 +950,7 @@
       0 12px 32px rgba(0, 0, 0, 0.50),
       0 0 18px var(--parcel-glow);
     color: var(--cgs-ink);
-    font: 500 12px/1.2 var(--mono);
+    font: 500 12.5px/1.25 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     overflow: hidden;
@@ -1048,22 +981,15 @@
     box-shadow: 0 0 8px var(--parcel-accent);
   }
   .parcel-ion {
-    font-family: var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-weight: 600;
-    font-size: 12.5px;
+    font-size: 13px;
     color: var(--cgs-ink);
     letter-spacing: -0.01em;
   }
   .parcel-sep {
-    display: inline-block;
-    width: 1px;
-    height: 11px;
-    flex-shrink: 0;
-    background: var(--cgs-glass-border);
-    opacity: 0.9;
-  }
-  .parcel-sep[hidden] {
-    display: none !important;
+    color: var(--cgs-faint);
+    opacity: 0.85;
   }
   .parcel-vel {
     color: var(--cgs-gold-ink);
@@ -1180,174 +1106,103 @@
     }
   }
 
-  /* ===== Jakob's Law Left Vertical 3D Tool Rail (Blender / ParaView / ChimeraX / CARTA Pattern) ===== */
-  #v3d-left-rail {
+  /* ===== Liquid-Glass Vertical Left-Edge Tool Rail (Jakob's Law) ===== */
+  .v3d-float-pill {
     position: absolute;
+    top: 56px;
     left: 12px;
-    top: 12px;
+    bottom: auto;
+    right: auto;
+    transform: none;
     z-index: 50;
-    box-sizing: border-box;
-    width: 44px;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    gap: 3px;
-    padding: 3px;
-    border-radius: 13px;
+    align-items: stretch;
+    padding: 6px;
+    gap: 4px;
+    border-radius: 12px;
+    width: 48px;
+    box-sizing: border-box;
     background: var(--cgs-glass-bg);
     backdrop-filter: blur(22px) saturate(165%);
     -webkit-backdrop-filter: blur(22px) saturate(165%);
-    border: 1px solid var(--cgs-glass-border);
+    border: 0;
     box-shadow:
-      0 12px 32px rgba(0, 0, 0, 0.50),
+      inset 0 0 0 1px var(--cgs-glass-border),
+      0 12px 32px rgba(0, 0, 0, 0.52),
       var(--cgs-glass-hi);
-    pointer-events: auto;
+    transition: box-shadow 220ms ease;
   }
-  [data-theme="light"] #v3d-left-rail {
+  [data-theme="light"] .v3d-float-pill {
     box-shadow:
-      0 12px 28px rgba(24, 24, 27, 0.16),
+      inset 0 0 0 1px var(--cgs-glass-border),
+      0 10px 28px rgba(24, 24, 27, 0.15),
       var(--cgs-glass-hi);
   }
-  .v3d-rail-group {
-    display: flex;
-    flex-direction: column;
+  .v3d-pill-btn {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    margin: 0 auto;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #d4d4d8;
+    font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    display: inline-flex;
     align-items: center;
-    gap: 3px;
-    width: 100%;
-  }
-  .v3d-rail-group[hidden] {
-    display: none !important;
-  }
-  .v3d-rail-sep {
-    width: 22px;
-    height: 1px;
-    background: var(--cgs-glass-border);
-    margin: 2px 0;
-    flex-shrink: 0;
-  }
-  .v3d-rail-sep[hidden] {
-    display: none !important;
-  }
-  /* Uniform 36x36 icon tools for native & docked viewer3d.js buttons inside the left rail */
-  #v3d-left-rail .v3d-rail-btn,
-  #v3d-left-rail .v3d-orb,
-  #v3d-left-rail .v3d-fsb {
-    position: relative !important;
-    top: auto !important;
-    right: auto !important;
-    bottom: auto !important;
-    left: auto !important;
-    box-sizing: border-box !important;
-    width: 36px !important;
-    height: 36px !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    border-radius: 9px !important;
-    border: 1px solid transparent !important;
-    background: transparent !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-    color: #d4d4d8 !important;
-    font-family: var(--sans) !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    cursor: pointer !important;
+    justify-content: center;
+    box-sizing: border-box;
+    cursor: pointer;
     transition:
-      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
-      color 150ms ease,
-      border-color 150ms ease,
-      transform 110ms ease !important;
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease,
+      border-color 160ms ease,
+      transform 120ms ease;
   }
-  [data-theme="light"] #v3d-left-rail .v3d-rail-btn,
-  [data-theme="light"] #v3d-left-rail .v3d-orb,
-  [data-theme="light"] #v3d-left-rail .v3d-fsb {
-    color: #3f3f46 !important;
+  [data-theme="light"] .v3d-pill-btn {
+    color: #3f3f46;
   }
-  #v3d-left-rail .v3d-rail-btn svg,
-  #v3d-left-rail .v3d-orb svg,
-  #v3d-left-rail .v3d-fsb svg {
-    width: 16px !important;
-    height: 16px !important;
+  .v3d-pill-btn svg {
+    width: 17px;
+    height: 17px;
     flex-shrink: 0;
   }
-  /* Keep accessible label inside docked #v3-orbit visually compact so every rail icon is a crisp 36x36 target */
-  #v3d-left-rail .v3d-orb > span,
-  #v3d-left-rail .v3d-rail-sr {
+  .v3d-pill-btn > span {
     position: absolute;
     width: 1px;
     height: 1px;
     padding: 0;
     margin: -1px;
     overflow: hidden;
-    clip-path: inset(50%);
+    clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
   }
-  #v3d-left-rail .v3d-rail-btn:hover,
-  #v3d-left-rail .v3d-orb:hover,
-  #v3d-left-rail .v3d-fsb:hover {
-    background: rgba(255, 255, 255, 0.10) !important;
-    color: #f4f4f5 !important;
+  .v3d-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f4f4f5;
   }
-  [data-theme="light"] #v3d-left-rail .v3d-rail-btn:hover,
-  [data-theme="light"] #v3d-left-rail .v3d-orb:hover,
-  [data-theme="light"] #v3d-left-rail .v3d-fsb:hover {
-    background: rgba(24, 24, 27, 0.07) !important;
-    color: #18181b !important;
+  [data-theme="light"] .v3d-pill-btn:hover {
+    background: rgba(24, 24, 27, 0.06);
+    color: #18181b;
   }
-  #v3d-left-rail .v3d-rail-btn:active,
-  #v3d-left-rail .v3d-orb:active,
-  #v3d-left-rail .v3d-fsb:active {
-    transform: scale(0.95);
+  .v3d-pill-btn:active {
+    transform: scale(0.97);
   }
-  #v3d-left-rail .v3d-rail-btn.active,
-  #v3d-left-rail .v3d-rail-btn[aria-expanded="true"],
-  #v3d-left-rail .v3d-orb[aria-pressed="true"],
-  #v3d-left-rail .v3d-fsb[aria-pressed="true"],
-  #v3d-left-rail .v3d-fsb[aria-expanded="true"] {
-    background: var(--cgs-gold-bg) !important;
-    border-color: var(--cgs-gold-border) !important;
-    color: var(--cgs-gold-ink) !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+  .v3d-pill-btn.active {
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
-  #v3d-left-rail .v3d-orb[aria-pressed="true"] svg {
-    color: var(--cgs-gold-ink) !important;
-  }
-  /* Crisp right-pop frosted tooltips on hover/focus (neutralizes viewer3d.js .v3d-fsb::after hit-slop bleed) */
-  #v3d-left-rail button::after {
-    content: attr(data-label);
-    position: absolute !important;
-    inset: auto !important;
-    left: calc(100% + 10px) !important;
-    top: 50% !important;
-    transform: translate(-4px, -50%);
-    padding: 5px 9px;
-    border-radius: 8px;
-    background: var(--cgs-glass-bg-strong);
-    border: 1px solid var(--cgs-glass-border);
-    box-shadow: var(--cgs-glass-hi), 0 8px 22px rgba(0, 0, 0, 0.42);
-    color: var(--cgs-ink);
-    font: 500 12px/1.2 var(--sans);
-    white-space: nowrap;
-    pointer-events: none;
-    opacity: 0;
-    z-index: 60;
-    transition: opacity 130ms ease, transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  #v3d-left-rail button:not([data-label])::after {
-    display: none;
-  }
-  #v3d-left-rail button:hover::after,
-  #v3d-left-rail button:focus-visible::after {
-    opacity: 1;
-    transform: translate(0, -50%);
-  }
-  /* Suppress rail tooltips whenever the left drawer or save dialog occupies left: 62px */
-  #unified3d-shell.drawer-open #v3d-left-rail button::after,
-  #unified3d-shell.save-open #v3d-left-rail button::after {
-    opacity: 0 !important;
+  .v3d-pill-sep {
+    width: 22px;
+    height: 1px;
+    background: var(--cgs-glass-border);
+    margin: -1px auto;
+    flex-shrink: 0;
   }
 
   /* ===== Polite Frosted-Glass Status Toast (Hands-Free / Actions) ===== */
@@ -1357,8 +1212,8 @@
     top: 12px;
     transform: translate(-50%, -6px);
     z-index: 52;
-    max-width: min(340px, calc(100% - 200px));
-    padding: 7px 14px;
+    max-width: min(340px, calc(100% - 210px));
+    padding: 7px 13px;
     border-radius: 999px;
     background: var(--cgs-glass-bg-strong);
     backdrop-filter: blur(20px) saturate(165%);
@@ -1366,7 +1221,7 @@
     border: 1px solid var(--cgs-glass-border);
     box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
     color: var(--cgs-ink);
-    font: 500 12.5px/1.3 var(--sans);
+    font: 500 13px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     text-align: center;
     opacity: 0;
     pointer-events: none;
@@ -1383,29 +1238,29 @@
   .local-picker {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    font-size: 12.5px;
-    font-family: var(--sans);
+    gap: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
   }
   .local-picker-row {
     display: grid;
-    grid-template-columns: 74px minmax(0, 1fr) 44px;
+    grid-template-columns: 64px minmax(0, 1fr) 44px;
     align-items: center;
     gap: 6px;
   }
   .local-picker-row label {
-    font: 500 12.5px/1.2 var(--sans);
-    color: var(--muted, #b0b0ba);
+    font: 500 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--muted, #a1a1aa);
   }
   .local-picker-row output {
-    font: 500 12px/1.2 var(--mono);
+    font: 500 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     text-align: right;
     color: var(--ink, #f2f2f3);
   }
   .local-picker-note {
-    font: 400 12px/1.4 var(--sans);
-    color: var(--muted, #b0b0ba);
+    font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--faint, #71717a);
     margin-top: 2px;
   }
 </style>
@@ -1425,11 +1280,11 @@
       <div id="v3d-parcel-pill" role="status" aria-live="polite">
         <span class="parcel-dot"></span>
         <span class="parcel-ion"></span>
-        <span class="parcel-sep parcel-ion-sep" aria-hidden="true"></span>
+        <span class="parcel-sep parcel-ion-sep" aria-hidden="true">|</span>
         <span class="parcel-vel"></span>
-        <span class="parcel-sep parcel-logn-sep" aria-hidden="true"></span>
+        <span class="parcel-sep parcel-logn-sep" aria-hidden="true">|</span>
         <span class="parcel-logn"></span>
-        <span class="parcel-sep parcel-ew-sep" aria-hidden="true" hidden></span>
+        <span class="parcel-sep parcel-ew-sep" aria-hidden="true" hidden>|</span>
         <span class="parcel-ew" hidden></span>
       </div>
     </div>
@@ -1443,10 +1298,10 @@
     </div>
   </div>
 
-  <!-- Liquid-Glass Left-Anchored Slide-Over Controls Drawer (closed by default) -->
-  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
+  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
+  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true" inert>
     <div class="drawer-header">
-      <span class="drawer-title">3D Controls</span>
+      <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
     <div id="v3d-controls"></div>
@@ -1455,44 +1310,32 @@
   <!-- Polite Frosted-Glass Toast -->
   <div id="v3d-toast" role="status" aria-live="polite"></div>
 
-  <!-- Jakob's Law Frosted-Glass Left Vertical 3D Tool Rail (bottom center stays 100% unobstructed) -->
-  <div id="v3d-left-rail" class="v3d-left-rail" data-v3d-left-rail role="toolbar" aria-orientation="vertical" aria-label="3D viewport tools">
-    <!-- Group 1: Inspector -->
-    <div class="v3d-rail-group" id="v3d-rail-inspector" data-rail-group="inspector">
-      <button type="button" class="v3d-rail-btn" id="pill-controls" data-v3d-controls data-testid="v3d-btn-controls" data-label="3D Controls" aria-label="3D Controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-          <path d="M2 4h12M2 8h12M2 12h12"/>
-          <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
-          <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
-          <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
-        </svg>
-        <span class="v3d-rail-sr">Controls</span>
-      </button>
-    </div>
-
-    <span class="v3d-rail-sep" aria-hidden="true"></span>
-
-    <!-- Group 2: Navigation & Tracking (viewer3d.js #v3-orbit docks at top of this group) -->
-    <div class="v3d-rail-group" id="v3d-rail-nav" data-rail-group="navigation">
-      <button type="button" class="v3d-rail-btn" id="pill-handsfree" data-v3d-handsfree data-label="Hands-Free (H)" aria-label="Hands-Free Head and Hand Tracking" aria-pressed="false" title="Head &amp; Hand Tracking (H)">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
-        </svg>
-        <span class="v3d-rail-sr">Hands-Free</span>
-      </button>
-      <button type="button" class="v3d-rail-btn" id="pill-recenter" data-v3d-recenter data-label="Re-center (R)" aria-label="Re-center 3D Camera" title="Re-center 3D Camera (R)">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-          <circle cx="8" cy="8" r="4.5"/>
-          <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
-        </svg>
-        <span class="v3d-rail-sr">Re-center</span>
-      </button>
-    </div>
-
-    <span class="v3d-rail-sep" id="v3d-rail-sep-export" aria-hidden="true" hidden></span>
-
-    <!-- Group 3: Export & View (viewer3d.js #v3-save-stage & #v3-fs-stage dock cleanly here on mount) -->
-    <div class="v3d-rail-group" id="v3d-rail-export" data-rail-group="export" hidden></div>
+  <!-- Minimal Liquid-Glass Vertical Left Tool Rail -->
+  <div class="v3d-float-pill" role="toolbar" aria-label="3D viewport quick controls">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" title="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+      </svg>
+      <span>Controls</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" title="Hands-Free Head &amp; Hand Tracking (H)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" title="Re-center 3D Camera (R)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.5"/>
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
+      </svg>
+      <span>Re-center</span>
+    </button>
   </div>
 </div>
 
@@ -2004,10 +1847,9 @@ function updateParcelOverlayDOM() {
 
   const stageW = stageEl.clientWidth || 600;
   const stageH = stageEl.clientHeight || 400;
-  const drawerRightEdge = drawerOpen ? 62 + (drawer?.offsetWidth || 328) + 10 : 64;
-  const leftSafe = Math.min(drawerRightEdge, Math.max(64, stageW - 140));
-  const rightSafe = 16;
-  const topSafe = 54;
+  const leftSafe = drawerOpen ? Math.min(396, stageW * 0.62) : 68;
+  const rightSafe = 14;
+  const topSafe = 50;
   const bottomSafe = 18;
 
   let sx = stageW * 0.5;
@@ -2330,20 +2172,16 @@ function attachRayPicker() {
 }
 
 let drawerOpen = false;
+if (drawer) drawer.inert = true;
 function setDrawerOpen(open, { silent = false } = {}) {
   drawerOpen = !!open;
-  if (drawerOpen) {
-    // Close Save 3D View popover if open so it never collides with the left drawer at left: 62px
-    const savePop = document.getElementById("v3-save-pop");
-    const saveStageBtn = document.getElementById("v3-save-stage");
-    if (savePop && !savePop.hidden) {
-      savePop.hidden = true;
-      saveStageBtn?.setAttribute("aria-expanded", "false");
-      shell?.classList.remove("save-open");
-    }
-  }
+  const focusWasInsideDrawer = Boolean(drawer && drawer.contains(document.activeElement));
   drawer?.classList.toggle("open", drawerOpen);
   drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  if (drawer) drawer.inert = !drawerOpen;
+  if (!drawerOpen && focusWasInsideDrawer) {
+    pillControlsBtn?.focus?.({ preventScroll: true });
+  }
   shell?.classList.toggle("drawer-open", drawerOpen);
   pillControlsBtn?.classList.toggle("active", drawerOpen);
   pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
@@ -2799,15 +2637,100 @@ pillHandsFreeBtn?.addEventListener("click", () => {
   void triggerHandsFree();
 });
 
+function forwardKeyToParent(e) {
+  if (cancelled) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(
+      {
+        type: "cgs:keydown",
+        key: e.key,
+        code: e.code,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      },
+      "*",
+    );
+  }
+}
+
 window.addEventListener("keydown", (e) => {
   const tag = e.target?.tagName;
-  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
+  const typing =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    Boolean(e.target?.isContentEditable);
+
   if (e.key === "Escape" && drawerOpen) {
     setDrawerOpen(false);
     return;
   }
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "h" || e.key === "H") {
+
+  const lower = typeof e.key === "string" ? e.key.toLowerCase() : "";
+  const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
+
+  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b")) {
+    e.preventDefault();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (typing) return;
+
+  if (e.key === "Escape") {
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+    if (
+      e.code === "Digit1" ||
+      e.code === "Digit2" ||
+      e.code === "Digit3" ||
+      e.key === "1" ||
+      e.key === "2" ||
+      e.key === "3" ||
+      e.key === "ArrowLeft" ||
+      e.key === "ArrowRight"
+    ) {
+      e.preventDefault();
+      forwardKeyToParent(e);
+      return;
+    }
+    return;
+  }
+
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const isQuestion = e.key === "?" || (e.shiftKey && e.code === "Slash");
+  const isUnshiftedGlobal =
+    !e.shiftKey &&
+    (e.key === "\\" ||
+      e.code === "Backslash" ||
+      e.key === "[" ||
+      e.key === "]" ||
+      e.key === "1" ||
+      e.key === "2" ||
+      e.key === "3" ||
+      e.key === "0" ||
+      lower === "t" ||
+      lower === "e" ||
+      lower === "p" ||
+      lower === "v" ||
+      lower === "f" ||
+      lower === "r" ||
+      lower === "o" ||
+      lower === "l");
+
+  if (isQuestion || isUnshiftedGlobal) {
+    e.preventDefault();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (!e.shiftKey && lower === "h") {
     e.preventDefault();
     sfx("press");
     void triggerHandsFree();
@@ -2817,48 +2740,6 @@ window.addEventListener("keydown", (e) => {
 let headObserver = null;
 let orbitObserver = null;
 let tfVisObserver = null;
-let savePopObserver = null;
-let fsObserver = null;
-
-function dockStageToolsIntoLeftRail() {
-  const rail = document.getElementById("v3d-left-rail");
-  const navGroup = document.getElementById("v3d-rail-nav");
-  const exportGroup = document.getElementById("v3d-rail-export");
-  const exportSep = document.getElementById("v3d-rail-sep-export");
-  const v3dHost = root?.querySelector(".v3d");
-  if (!rail || !v3dHost) return;
-
-  // Move the left rail inside .v3d so viewer3d.js's scoped q() queries still find docked stage controls
-  // and so the left rail remains available in fullscreen mode as well.
-  if (rail.parentElement !== v3dHost) {
-    v3dHost.appendChild(rail);
-  }
-
-  const orbitBtn = document.getElementById("v3-orbit");
-  if (orbitBtn && navGroup) {
-    orbitBtn.dataset.label = orbitBtn.getAttribute("aria-pressed") === "true" ? "Stop Orbit" : "Auto-Orbit";
-    orbitBtn.setAttribute("title", "Auto-Orbit Camera");
-    navGroup.insertBefore(orbitBtn, navGroup.firstChild);
-  }
-
-  const saveStageBtn = document.getElementById("v3-save-stage");
-  const fsStageBtn = document.getElementById("v3-fs-stage");
-  let hasExport = false;
-  if (saveStageBtn && exportGroup) {
-    saveStageBtn.dataset.label = "Save 3D View";
-    saveStageBtn.setAttribute("title", "Save 3D figure or interactive snapshot");
-    exportGroup.appendChild(saveStageBtn);
-    hasExport = true;
-  }
-  if (fsStageBtn && exportGroup) {
-    fsStageBtn.dataset.label = fsStageBtn.getAttribute("aria-pressed") === "true" ? "Exit Fullscreen" : "Fullscreen (Shift+F)";
-    fsStageBtn.setAttribute("title", "Fullscreen (Shift+F)");
-    exportGroup.appendChild(fsStageBtn);
-    hasExport = true;
-  }
-  if (exportGroup) exportGroup.hidden = !hasExport;
-  if (exportSep) exportSep.hidden = !hasExport;
-}
 
 /* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
 let telemetryEnabled = false;
@@ -3052,7 +2933,6 @@ function bindViewerObservers() {
     const syncOrbit = () => {
       const active = orbitBtn.getAttribute("aria-pressed") === "true";
       orbitActiveNow = active;
-      orbitBtn.dataset.label = active ? "Stop Orbit" : "Auto-Orbit";
       syncOrbitTrackingLoop();
       postToParent({ type: "cgs-orbit-state", active });
     };
@@ -3060,18 +2940,6 @@ function bindViewerObservers() {
     orbitObserver?.disconnect();
     orbitObserver = new MutationObserver(syncOrbit);
     orbitObserver.observe(orbitBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
-  }
-
-  const fsStageBtn = document.getElementById("v3-fs-stage");
-  if (fsStageBtn) {
-    const syncFs = () => {
-      const active = fsStageBtn.getAttribute("aria-pressed") === "true";
-      fsStageBtn.dataset.label = active ? "Exit Fullscreen" : "Fullscreen (Shift+F)";
-    };
-    syncFs();
-    fsObserver?.disconnect();
-    fsObserver = new MutationObserver(syncFs);
-    fsObserver.observe(fsStageBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
   }
 
   // Redraw tfeditor canvas smoothly whenever Volume mode reveals #v3-tf inside the drawer
@@ -3093,21 +2961,11 @@ function bindViewerObservers() {
     }
   });
 
-  // Close drawer cleanly if stage save popover is opened so they never collide at left: 62px
+  // Close drawer cleanly if stage save popover is opened so they never collide
   const saveStageBtn = document.getElementById("v3-save-stage");
   saveStageBtn?.addEventListener("click", () => {
     if (drawerOpen) setDrawerOpen(false, { silent: true });
   });
-  const savePop = document.getElementById("v3-save-pop");
-  if (savePop) {
-    const syncSaveOpen = () => {
-      shell?.classList.toggle("save-open", !savePop.hidden);
-    };
-    syncSaveOpen();
-    savePopObserver?.disconnect();
-    savePopObserver = new MutationObserver(syncSaveOpen);
-    savePopObserver.observe(savePop, { attributes: true, attributeFilter: ["hidden"] });
-  }
 }
 
 function disposeStage() {
@@ -3124,8 +2982,6 @@ function disposeStage() {
   headObserver?.disconnect();
   orbitObserver?.disconnect();
   tfVisObserver?.disconnect();
-  savePopObserver?.disconnect();
-  fsObserver?.disconnect();
   disposeParcel3DLayer();
   try {
     viewer?.dispose?.();
@@ -3158,7 +3014,6 @@ app.loadHostedCatalog().finally(() => {
     }
     window.__unified3dViewer = v;
     captureHomeCameraPose(v);
-    dockStageToolsIntoLeftRail();
     attachRayPicker();
     bindViewerObservers();
     attachParcel3DLayer(v);
