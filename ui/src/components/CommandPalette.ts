@@ -86,6 +86,10 @@ export interface CommandPaletteActions {
   onTogglePerfHud?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
   onCopyLatexTable?: () => void;
+  onOpenShortcuts?: () => void;
+  onHistoryBack?: () => void;
+  onHistoryForward?: () => void;
+  onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
 }
 
 export class CommandPalette {
@@ -297,6 +301,51 @@ export class CommandPalette {
       'copy latex table kinematics ew dv90 aod tex paper spectra 12-ion',
       26,
       () => this.extraActions.onCopyLatexTable?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Keyboard Shortcuts (?)',
+      '? · Open frosted keyboard shortcuts reference overlay',
+      'keyboard shortcuts hotkeys keybindings help cheatsheet question mark ?',
+      27,
+      () => this.extraActions.onOpenShortcuts?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'History: Back',
+      'Alt+← · Restore previous galaxy, cosmic scale, or sightline',
+      'history back previous undo navigation alt left',
+      26,
+      () => this.extraActions.onHistoryBack?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'History: Forward',
+      'Alt+→ · Step forward in navigation history stack',
+      'history forward next redo navigation alt right',
+      25,
+      () => this.extraActions.onHistoryForward?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Observatory: Keck/HIRES (z=2)',
+      'Optical 3000–10000 Å · R 45,000 · Detectability at z_obs = 2.00',
+      'observatory preset keck hires optical redshift z=2 z2 detectability high-z',
+      26,
+      () => this.extraActions.onSelectObservatoryPreset?.('keck-hires', 2.0),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Observatory: HST/COS (z=0)',
+      'FUV 1135–1795 Å · R 18,000 · Detectability at z_obs = 0.00',
+      'observatory preset hst cos fuv uv redshift z=0 z0 detectability local',
+      26,
+      () => this.extraActions.onSelectObservatoryPreset?.('hst-cos', 0.0),
     );
     this.pushItem(
       items,

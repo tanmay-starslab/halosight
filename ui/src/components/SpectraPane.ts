@@ -25,6 +25,19 @@ import {
   getIonAtomicLine,
   type LatexKinematicsRow,
 } from '../lib/kinematics';
+import {
+  formatObservatoryWindow,
+  formatObservedWavelengthA,
+  getObservatoryState,
+  isInObservatoryBand,
+  OBSERVATORY_PRESETS,
+  observedWavelengthA,
+  setObservedRedshift,
+  setObservatoryPreset,
+  subscribeObservatory,
+  type ObservatoryPreset,
+  type ObservatoryState,
+} from '../lib/observatories';
 import { store } from '../state/store';
 import type {
   CosmicObject,
@@ -271,6 +284,266 @@ function readThemePalette(isLight: boolean): ThemePalette {
   };
 }
 
+const OBS_STYLES_ID = 'cgs-obs-controls-styles';
+
+function ensureObservatoryStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(OBS_STYLES_ID)) return;
+  const style = document.createElement('style');
+  style.id = OBS_STYLES_ID;
+  style.textContent = `
+    .obs-controls-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+      padding: 5px 10px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-glass);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .obs-controls-strip[hidden] {
+      display: none !important;
+    }
+    .obs-controls-left,
+    .obs-controls-right {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px 10px;
+      min-width: 0;
+    }
+    .obs-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .obs-field-label {
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+    .obs-select {
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-primary);
+      font-size: 10.5px;
+      font-weight: 500;
+      outline: none;
+      cursor: pointer;
+      transition: border-color 140ms var(--ease-flow), background-color 140ms ease;
+    }
+    .obs-select:hover,
+    .obs-select:focus-visible {
+      border-color: var(--border-strong);
+    }
+    .obs-redshift-range {
+      width: 112px !important;
+    }
+    .obs-redshift-val {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--accent-text);
+      min-width: 78px;
+      white-space: nowrap;
+    }
+    .obs-window-summary {
+      font-size: 10px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .obs-inband-count {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(74, 222, 128, 0.12);
+      border: 1px solid rgba(74, 222, 128, 0.40);
+      color: var(--emerald);
+      white-space: nowrap;
+    }
+    [data-theme='light'] .obs-inband-count {
+      background: rgba(21, 128, 61, 0.10);
+      border-color: rgba(21, 128, 61, 0.36);
+      color: #15803d;
+    }
+    .obs-inband-count.is-empty {
+      background: var(--bg-surface-2);
+      border-color: var(--border-hairline);
+      color: var(--text-muted);
+    }
+    .obs-popover-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .obs-popover-row .obs-select {
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+    .obs-popover-window {
+      font-size: 9.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .detect-ion-rail {
+      position: absolute;
+      top: 34px;
+      right: 10px;
+      bottom: 44px;
+      width: 236px;
+      display: flex;
+      flex-direction: column;
+      border-radius: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-hairline);
+      overflow: hidden;
+      z-index: 6;
+    }
+    .detect-ion-rail[hidden] {
+      display: none !important;
+    }
+    .detect-ion-rail-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 9px 5px;
+      border-bottom: 1px solid var(--border-hairline);
+      font-size: 9px;
+      font-weight: 600;
+      letter-spacing: 0.05em;
+      text-transform: uppercase;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }
+    .detect-ion-list {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 3px 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .obs-ion-row {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: background-color 110ms ease, border-color 110ms ease, opacity 120ms ease;
+    }
+    .obs-ion-row:hover {
+      background: var(--bg-hover);
+      opacity: 1;
+    }
+    .obs-ion-row.is-selected {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      opacity: 1;
+    }
+    .obs-ion-row.is-out {
+      opacity: 0.66;
+    }
+    .obs-ion-row.is-out:hover,
+    .obs-ion-row.is-out.is-selected {
+      opacity: 1;
+    }
+    .obs-ion-row-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      min-width: 0;
+    }
+    .obs-ion-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+    }
+    .obs-ion-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .obs-ion-name {
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .obs-ion-row.is-selected .obs-ion-name {
+      color: var(--accent-text);
+    }
+    .obs-ion-sig {
+      font-size: 9.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .obs-ion-row-bot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      padding-left: 11px;
+    }
+    .obs-ion-lam {
+      font-size: 9px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .obs-band-badge {
+      font-size: 8px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      padding: 1px 5px;
+      border-radius: 999px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      border: 1px solid transparent;
+    }
+    .obs-band-badge.is-in {
+      background: rgba(74, 222, 128, 0.14);
+      border-color: rgba(74, 222, 128, 0.45);
+      color: var(--emerald);
+    }
+    [data-theme='light'] .obs-band-badge.is-in {
+      background: rgba(21, 128, 61, 0.11);
+      border-color: rgba(21, 128, 61, 0.38);
+      color: #15803d;
+    }
+    .obs-band-badge.is-out {
+      background: var(--bg-surface-2);
+      border-color: var(--border-hairline);
+      color: var(--text-muted);
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 export class SpectraPane {
   readonly el: HTMLElement;
   private canvas!: HTMLCanvasElement;
@@ -307,6 +580,20 @@ export class SpectraPane {
   private abortCtrl: AbortController | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private unsubComparison!: () => void;
+  private unsubObservatory!: () => void;
+  private lastAppliedObsPresetId: string = getObservatoryState().presetId;
+  private obsControlsEl!: HTMLElement;
+  private obsPresetSelect!: HTMLSelectElement;
+  private obsRedshiftInput!: HTMLInputElement;
+  private obsRedshiftValEl!: HTMLElement;
+  private obsWindowEl!: HTMLElement;
+  private obsInBandCountEl!: HTMLElement;
+  private detectIonRailEl!: HTMLElement;
+  private detectIonListEl!: HTMLElement;
+  private spectraObsPresetSelect!: HTMLSelectElement;
+  private spectraObsRedshiftInput!: HTMLInputElement;
+  private spectraObsRedshiftValEl!: HTMLElement;
+  private spectraObsWindowEl!: HTMLElement;
   private hoverVel: number | null = null;
   private hoverIonIdx: number | null = null;
   private hoverDetectPt: { x: number; y: number } | null = null;
@@ -335,6 +622,7 @@ export class SpectraPane {
   private incInput!: HTMLInputElement;
 
   constructor() {
+    ensureObservatoryStyles();
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.zoomModal = new IonZoomModal();
@@ -346,6 +634,7 @@ export class SpectraPane {
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.render();
     this.syncControls(store.get());
+    this.syncObservatoryUi(getObservatoryState());
     this.syncProvenance(store.get());
     this.syncComparisonUi();
     this.syncAnalysisView(store.get());
@@ -353,6 +642,16 @@ export class SpectraPane {
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
       this.syncComparisonUi();
+      this.draw();
+    });
+    this.unsubObservatory = subscribeObservatory((obsState) => {
+      this.syncObservatoryUi(obsState);
+      if (obsState.presetId !== this.lastAppliedObsPresetId) {
+        this.lastAppliedObsPresetId = obsState.presetId;
+        this.applyObservatoryPresetToStore(obsState.preset);
+      }
+      this.syncInspector();
+      this.syncDetectabilityIonRail();
       this.draw();
     });
     window.addEventListener('message', this.onWindowMessageBound);
@@ -382,6 +681,7 @@ export class SpectraPane {
         this.syncProvenance(state);
         this.syncComparisonUi();
         this.syncInspector();
+        this.syncDetectabilityIonRail();
         this.syncAnalysisView(state);
         if (this.hoverVel === null) {
           this.syncSelectedHighlight();
@@ -765,6 +1065,7 @@ export class SpectraPane {
 
     this.syncProvenance(store.get());
     this.syncInspector();
+    this.syncDetectabilityIonRail();
     this.syncAnalysisView(store.get());
     this.syncSelectedHighlight();
     this.draw();
@@ -793,6 +1094,10 @@ export class SpectraPane {
   }
 
   private render(): void {
+    const obsOptionsHtml = OBSERVATORY_PRESETS.map(
+      (p) => `<option value="${p.id}">${p.name}</option>`,
+    ).join('');
+
     this.el.innerHTML = `
       <div class="spectra-toolbar">
         <div class="spectra-toolbar-row">
@@ -834,6 +1139,32 @@ export class SpectraPane {
                     <div class="spectra-popover-sub mono" data-slot="source-badge">Hosted Atlas · HF SSD</div>
                   </div>
                   <button type="button" class="icon-btn-flat" data-action="close-controls" title="Close (Esc)" aria-label="Close controls">×</button>
+                </div>
+
+                <div class="spectra-popover-section">
+                  <div class="field-group-label">Observatory &amp; Redshift</div>
+                  <div class="obs-popover-row">
+                    <select class="obs-select" data-spectra-obs-preset aria-label="Observatory preset">
+                      ${obsOptionsHtml}
+                    </select>
+                    <span class="mono obs-popover-window" data-spectra-obs-window>1135–1795 Å</span>
+                  </div>
+                  <label class="slider-control">
+                    <span class="slider-header">
+                      <span>Observed Redshift z<sub>obs</sub></span>
+                      <span class="slider-val mono" data-spectra-obs-redshift-val>z_obs = 0.00</span>
+                    </span>
+                    <input
+                      type="range"
+                      class="studio-range"
+                      min="0"
+                      max="3.5"
+                      step="0.05"
+                      value="0"
+                      data-spectra-obs-redshift
+                      aria-label="Observed redshift z_obs"
+                    />
+                  </label>
                 </div>
 
                 <div class="spectra-popover-section">
@@ -982,8 +1313,49 @@ export class SpectraPane {
         </div>
       </div>
 
+      <div class="obs-controls-strip" data-obs-controls hidden>
+        <div class="obs-controls-left">
+          <label class="obs-field">
+            <span class="obs-field-label">Observatory</span>
+            <select class="obs-select" data-obs-preset aria-label="Observatory preset">
+              ${obsOptionsHtml}
+            </select>
+          </label>
+          <label class="obs-field">
+            <span class="obs-field-label">Redshift</span>
+            <input
+              type="range"
+              class="studio-range obs-redshift-range"
+              min="0"
+              max="3.5"
+              step="0.05"
+              value="0"
+              data-obs-redshift
+              aria-label="Observed redshift z_obs"
+            />
+            <span class="mono obs-redshift-val" data-obs-redshift-val>z_obs = 0.00</span>
+          </label>
+        </div>
+        <div class="obs-controls-right">
+          <span class="mono obs-window-summary" data-obs-window>1135–1795 Å · R 18,000</span>
+          <span class="mono obs-inband-count" data-obs-inband-count>—</span>
+        </div>
+      </div>
+
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
         <canvas class="spectra-canvas" data-slot="canvas"></canvas>
+        <aside
+          class="detect-ion-rail"
+          data-obs-ion-rail
+          hidden
+          aria-label="Ion detectability and observatory band coverage"
+        >
+          <div class="detect-ion-rail-head">
+            <span>ION BAND &amp; Nσ</span>
+            <span class="mono" data-obs-rail-sub>λ_obs</span>
+          </div>
+          <div class="detect-ion-list" data-obs-ion-list></div>
+        </aside>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
       </div>
 
@@ -1023,6 +1395,19 @@ export class SpectraPane {
     this.controlsPopover = this.el.querySelector('[data-slot="controls-popover"]')!;
     this.copyLatexBtn = this.el.querySelector('[data-spectra-copy-latex]')!;
 
+    this.obsControlsEl = this.el.querySelector('[data-obs-controls]')!;
+    this.obsPresetSelect = this.el.querySelector('[data-obs-preset]')!;
+    this.obsRedshiftInput = this.el.querySelector('[data-obs-redshift]')!;
+    this.obsRedshiftValEl = this.el.querySelector('[data-obs-redshift-val]')!;
+    this.obsWindowEl = this.el.querySelector('[data-obs-window]')!;
+    this.obsInBandCountEl = this.el.querySelector('[data-obs-inband-count]')!;
+    this.detectIonRailEl = this.el.querySelector('[data-obs-ion-rail]')!;
+    this.detectIonListEl = this.el.querySelector('[data-obs-ion-list]')!;
+    this.spectraObsPresetSelect = this.el.querySelector('[data-spectra-obs-preset]')!;
+    this.spectraObsRedshiftInput = this.el.querySelector('[data-spectra-obs-redshift]')!;
+    this.spectraObsRedshiftValEl = this.el.querySelector('[data-spectra-obs-redshift-val]')!;
+    this.spectraObsWindowEl = this.el.querySelector('[data-spectra-obs-window]')!;
+
     this.rUvInput = this.el.querySelector('[data-slider="rUV"]')!;
     this.rEuvInput = this.el.querySelector('[data-slider="rEUV"]')!;
     this.rXrayInput = this.el.querySelector('[data-slider="rXray"]')!;
@@ -1033,6 +1418,148 @@ export class SpectraPane {
     this.incInput = this.el.querySelector('[data-slider="inclination"]')!;
 
     this.bindEvents();
+  }
+
+  private applyObservatoryPresetToStore(preset: ObservatoryPreset): void {
+    if (preset.studioBand === 'X-ray') {
+      store.updateSpectraControls({ rXray: preset.R, snr: preset.snr });
+    } else {
+      store.updateSpectraControls({ rUV: preset.R, snr: preset.snr });
+    }
+  }
+
+  private syncObservatoryUi(obsState: ObservatoryState): void {
+    const zText = `z_obs = ${obsState.zObs.toFixed(2)}`;
+    const zVal = String(obsState.zObs);
+
+    if (this.obsPresetSelect && this.obsPresetSelect.value !== obsState.presetId) {
+      this.obsPresetSelect.value = obsState.presetId;
+    }
+    if (this.spectraObsPresetSelect && this.spectraObsPresetSelect.value !== obsState.presetId) {
+      this.spectraObsPresetSelect.value = obsState.presetId;
+    }
+    if (this.obsRedshiftInput) {
+      this.obsRedshiftInput.value = zVal;
+      this.obsRedshiftInput.setAttribute('aria-valuetext', zText);
+    }
+    if (this.spectraObsRedshiftInput) {
+      this.spectraObsRedshiftInput.value = zVal;
+      this.spectraObsRedshiftInput.setAttribute('aria-valuetext', zText);
+    }
+    if (this.obsRedshiftValEl) {
+      this.obsRedshiftValEl.textContent = zText;
+    }
+    if (this.spectraObsRedshiftValEl) {
+      this.spectraObsRedshiftValEl.textContent = zText;
+    }
+    if (this.obsWindowEl) {
+      this.obsWindowEl.textContent = formatObservatoryWindow(obsState.preset, true);
+    }
+    if (this.spectraObsWindowEl) {
+      this.spectraObsWindowEl.textContent = formatObservatoryWindow(obsState.preset, false);
+    }
+  }
+
+  private syncDetectabilityIonRail(): void {
+    if (!this.detectIonListEl) return;
+    const obsState = getObservatoryState();
+    const visible = this.getVisibleSpectra();
+    const st = store.get();
+    const pal = readThemePalette(st.theme === 'light');
+
+    let inBandCount = 0;
+    const rowsHtml = visible
+      .map((spec) => {
+        const m = computeIonMetrics(spec, st);
+        const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
+        const inBand = isInObservatoryBand(lamObsA, obsState.preset);
+        if (inBand) inBandCount++;
+
+        const isSel = this.selectedIonId === spec.ionId;
+        const dotCol = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.detectWeak;
+        const sigCol = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
+        const sigStr = m.nSigma >= 20 ? `${Math.round(m.nSigma)}σ` : `${m.nSigma.toFixed(1)}σ`;
+        const lamObsStr = formatObservedWavelengthA(lamObsA);
+        const lamRestStr = formatObservedWavelengthA(spec.wavelengthA);
+        const lamDetail =
+          obsState.zObs > 0.001
+            ? `λ_obs <span data-obs-lambda>${lamObsStr} Å</span> · λ₀ ${lamRestStr}`
+            : `λ_obs <span data-obs-lambda>${lamObsStr} Å</span>`;
+        const badgeClass = inBand ? 'is-in' : 'is-out';
+        const badgeText = inBand ? 'IN BAND' : 'OUT OF BAND';
+
+        return `
+          <div
+            class="obs-ion-row ${inBand ? 'is-in' : 'is-out'}${isSel ? ' is-selected' : ''}"
+            data-obs-ion-row="${spec.ionId}"
+            data-obs-in-band="${inBand ? 'true' : 'false'}"
+            data-ion-id="${spec.ionId}"
+            role="button"
+            tabindex="0"
+            title="${spec.label}: λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
+          >
+            <div class="obs-ion-row-top">
+              <span class="obs-ion-name-wrap">
+                <span class="obs-ion-dot" style="background:${dotCol};"></span>
+                <span class="obs-ion-name">${spec.label}</span>
+              </span>
+              <span class="mono obs-ion-sig" style="color:${sigCol};">${sigStr}</span>
+            </div>
+            <div class="obs-ion-row-bot">
+              <span class="mono obs-ion-lam">${lamDetail}</span>
+              <span class="mono obs-band-badge ${badgeClass}" data-obs-band-badge>${badgeText}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.detectIonListEl.innerHTML = rowsHtml;
+
+    if (this.obsInBandCountEl) {
+      this.obsInBandCountEl.textContent = `${inBandCount}/${visible.length} in band`;
+      this.obsInBandCountEl.classList.toggle('is-empty', inBandCount === 0);
+    }
+
+    this.detectIonListEl.querySelectorAll<HTMLElement>('[data-obs-ion-row]').forEach((row) => {
+      const ionId = row.dataset.ionId;
+      if (!ionId) return;
+      row.addEventListener('click', () => {
+        const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
+        if (!spec) return;
+        uisfx.play('select');
+        this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
+        this.syncInspector();
+        this.syncDetectabilityIonRail();
+        this.syncSelectedHighlight();
+        this.draw();
+      });
+      row.addEventListener('dblclick', (e) => {
+        const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
+        if (!spec) return;
+        e.preventDefault();
+        this.openIonZoom(spec);
+      });
+      row.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          row.click();
+        }
+      });
+      row.addEventListener('pointerenter', () => {
+        const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
+        if (!spec) return;
+        const m = computeIonMetrics(spec, store.get());
+        const obs = getObservatoryState();
+        const lamObs = observedWavelengthA(spec.wavelengthA, obs.zObs);
+        const inB = isInObservatoryBand(lamObs, obs.preset);
+        this.hoverReadout.textContent = `${spec.label}  λ_obs=${formatObservedWavelengthA(lamObs)} Å  [${inB ? 'IN BAND' : 'OUT OF BAND'}]  ${m.nSigma.toFixed(1)}σ  EW=${spec.ewMilliA.toFixed(1)} mÅ`;
+        this.hoverReadout.classList.add('visible');
+      });
+      row.addEventListener('pointerleave', () => {
+        this.hoverReadout.classList.remove('visible');
+      });
+    });
   }
 
   private setControlsOpen(open: boolean): void {
@@ -1158,9 +1685,16 @@ export class SpectraPane {
     const st = store.get();
     const pal = readThemePalette(st.theme === 'light');
     const m = computeIonMetrics(spec, st);
+    const obsState = getObservatoryState();
+    const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
+    const inBand = isInObservatoryBand(lamObsA, obsState.preset);
     const bandCol =
       spec.band === 'UV' ? pal.bandUV : spec.band === 'EUV' ? pal.bandEUV : pal.bandXray;
     const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
+    const obsWaveHtml =
+      obsState.zObs > 0.001
+        ? `<span>λ<sub>obs</sub> <strong>${formatObservedWavelengthA(lamObsA)} Å</strong> <span style="opacity:0.78;">(z=${obsState.zObs.toFixed(2)}, ${inBand ? 'IN BAND' : 'OUT'})</span></span>`
+        : '';
     const ewStr = spec.ewMilliA >= 10 ? spec.ewMilliA.toFixed(1) : spec.ewMilliA.toFixed(2);
     const vCenStr = `${m.vCen >= 0 ? '+' : ''}${m.vCen.toFixed(1)}`;
     const sigColor = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
@@ -1219,6 +1753,7 @@ export class SpectraPane {
         <span class="inspector-sep" aria-hidden="true"></span>
         <span class="mono inspector-metrics">
           <span>λ <strong>${waveStr} Å</strong></span>
+          ${obsWaveHtml}
           <span>log₁₀ N <strong>${spec.logNTotal.toFixed(2)}</strong> cm⁻²</span>
           <span>EW <strong>${ewStr}</strong> mÅ</span>
           <span>b<sub>eff</sub> <strong>${m.bEff.toFixed(1)}</strong> km/s</span>
@@ -1259,6 +1794,7 @@ export class SpectraPane {
       e.stopPropagation();
       this.selectedIonId = null;
       this.syncInspector();
+      this.syncDetectabilityIonRail();
       this.syncSelectedHighlight();
       this.draw();
     });
@@ -1269,6 +1805,29 @@ export class SpectraPane {
   }
 
   private bindEvents(): void {
+    const handlePresetSelect = (presetId: string) => {
+      uisfx.play('select');
+      const prevId = getObservatoryState().presetId;
+      const next = setObservatoryPreset(presetId);
+      if (prevId === next.presetId) {
+        this.applyObservatoryPresetToStore(next.preset);
+      }
+    };
+
+    this.obsPresetSelect.addEventListener('change', () => {
+      handlePresetSelect(this.obsPresetSelect.value);
+    });
+    this.spectraObsPresetSelect.addEventListener('change', () => {
+      handlePresetSelect(this.spectraObsPresetSelect.value);
+    });
+
+    this.obsRedshiftInput.addEventListener('input', () => {
+      setObservedRedshift(Number(this.obsRedshiftInput.value));
+    });
+    this.spectraObsRedshiftInput.addEventListener('input', () => {
+      setObservedRedshift(Number(this.spectraObsRedshiftInput.value));
+    });
+
     this.rUvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rUV: logSliderToR(Number(this.rUvInput.value)) });
     });
@@ -1336,6 +1895,7 @@ export class SpectraPane {
         } else if (this.selectedIonId) {
           this.selectedIonId = null;
           this.syncInspector();
+          this.syncDetectabilityIonRail();
           this.syncSelectedHighlight();
           this.draw();
         }
@@ -1361,15 +1921,22 @@ export class SpectraPane {
           b.classList.toggle('active', b.dataset.view === this.viewMode);
         });
         const isAnalysis = this.viewMode === 'analysis';
+        const isDetectability = this.viewMode === 'detectability';
         this.el.querySelectorAll<HTMLElement>('[data-profile-only]').forEach((chip) => {
           chip.hidden = this.viewMode !== 'spectra';
         });
         this.bandFilterGroupEl.hidden = isAnalysis;
+        this.obsControlsEl.hidden = !isDetectability;
+        this.detectIonRailEl.hidden = !isDetectability;
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
         this.analysisView.setVisible(isAnalysis);
         this.syncComparisonUi();
         this.syncInspector();
+        if (isDetectability) {
+          this.syncObservatoryUi(getObservatoryState());
+          this.syncDetectabilityIonRail();
+        }
         if (isAnalysis) {
           this.syncAnalysisView(store.get());
           requestAnimationFrame(() => this.analysisView.resize());
@@ -1747,6 +2314,7 @@ export class SpectraPane {
       const latestState = store.get();
       this.syncControls(latestState);
       this.syncInspector();
+      this.syncDetectabilityIonRail();
       this.syncAnalysisView(latestState);
       if (this.hoverVel === null) {
         this.syncSelectedHighlight();
@@ -2192,11 +2760,24 @@ export class SpectraPane {
     st: StudioState,
   ): void {
     const c = st.spectraControls;
-    const showRail = w >= 520;
-    const railW = showRail ? (w >= 660 ? 174 : 138) : 0;
-    const railGap = showRail ? 10 : 0;
+    const obsState = getObservatoryState();
+    const showDomRail = w >= 420;
+    const railW = showDomRail
+      ? w >= 740
+        ? 236
+        : w >= 580
+          ? 208
+          : Math.max(168, Math.round(w * 0.36))
+      : 0;
+    const railGap = showDomRail ? 10 : 0;
+    if (this.detectIonRailEl) {
+      if (showDomRail) {
+        this.detectIonRailEl.style.width = `${railW}px`;
+      }
+      this.detectIonRailEl.style.display = showDomRail ? '' : 'none';
+    }
 
-    const pad = { top: 34, right: showRail ? railW + railGap + 12 : 68, bottom: 44, left: 54 };
+    const pad = { top: 34, right: showDomRail ? railW + railGap + 10 : 68, bottom: 44, left: 54 };
     const plotX = pad.left;
     const plotY = pad.top;
     const plotW = Math.max(120, w - pad.left - pad.right);
@@ -2237,7 +2818,7 @@ export class SpectraPane {
     ctx.fillStyle = pal.textPrimary;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `5σ Detectability Curves (S/N vs. R) · ${st.activeObject.name} · ${bHeader}`,
+      `5σ Detectability · ${obsState.preset.shortName} (z_obs=${obsState.zObs.toFixed(2)}) · ${st.activeObject.name} · ${bHeader}`,
       plotX,
       20,
     );
@@ -2302,12 +2883,15 @@ export class SpectraPane {
       const color = palList[bandCounters[spec.band] % palList.length];
       bandCounters[spec.band]++;
       const isFocused = this.selectedIonId === spec.ionId;
-      return { spec, metrics, color, isFocused };
+      const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
+      const inBand = isInObservatoryBand(lamObsA, obsState.preset);
+      return { spec, metrics, color, isFocused, inBand };
     });
 
     // Determine primary focused curve for detectable-region shading
     const focusedEntry =
       curveEntries.find((e) => e.isFocused) ??
+      curveEntries.find((e) => e.inBand) ??
       curveEntries.find((e) => e.spec.ionId === 'OVI_1032') ??
       curveEntries[0];
 
@@ -2359,14 +2943,15 @@ export class SpectraPane {
       ctx.globalAlpha = 1;
     }
 
-    // Draw all 5-sigma curves
+    // Draw all 5-sigma curves (solid for IN BAND under active observatory + z_obs, dashed/muted for OUT OF BAND)
     const curveLabels: Array<{ text: string; color: string; y: number; bold: boolean }> = [];
     for (const entry of curveEntries) {
-      const { spec, metrics, color, isFocused } = entry;
-      const dimmed = this.selectedIonId !== null && !isFocused;
+      const { spec, metrics, color, isFocused, inBand } = entry;
+      const dimmed = (this.selectedIonId !== null && !isFocused) || (!isFocused && !inBand);
       ctx.strokeStyle = color;
-      ctx.lineWidth = isFocused ? 2.4 : 1.5;
-      ctx.globalAlpha = dimmed ? 0.34 : 0.95;
+      ctx.lineWidth = isFocused ? 2.4 : inBand ? 1.65 : 1.2;
+      ctx.globalAlpha = isFocused ? 1 : dimmed ? 0.34 : 0.95;
+      ctx.setLineDash(inBand || isFocused ? [] : [5, 4]);
       ctx.beginPath();
       let labelY = plotY + plotH * 0.5;
       for (let i = 0; i < sampleRs.length; i++) {
@@ -2379,13 +2964,14 @@ export class SpectraPane {
         if (i === sampleRs.length - 1) labelY = py;
       }
       ctx.stroke();
+      ctx.setLineDash([]);
       ctx.globalAlpha = 1;
 
       curveLabels.push({
         text: spec.label.split(' ')[0],
         color,
         y: Math.max(plotY + 10, Math.min(plotY + plotH - 18, labelY)),
-        bold: isFocused,
+        bold: isFocused || inBand,
       });
     }
 
@@ -2456,7 +3042,13 @@ export class SpectraPane {
 
     // Current studio spectrograph operating point (live gold crosshair)
     const rCurrent =
-      c.bandFilter === 'EUV' ? c.rEUV : c.bandFilter === 'X-ray' ? c.rXray : c.rUV;
+      c.bandFilter === 'EUV'
+        ? c.rEUV
+        : c.bandFilter === 'X-ray'
+          ? c.rXray
+          : obsState.preset.studioBand === 'X-ray' && c.bandFilter === 'ALL'
+            ? c.rXray
+            : c.rUV;
     const ux = mapX(rCurrent);
     const uy = mapY(c.snr);
     ctx.save();
@@ -2480,7 +3072,7 @@ export class SpectraPane {
     ctx.stroke();
 
     ctx.font = '600 9px "JetBrains Mono", monospace';
-    const curTxt = `Current (${formatCompactR(rCurrent)}, S/N ${c.snr})`;
+    const curTxt = `${obsState.preset.shortName} (${formatCompactR(rCurrent)}, S/N ${c.snr})`;
     const curW = ctx.measureText(curTxt).width + 10;
     const curX = ux + 10 + curW > plotX + plotW ? ux - curW - 8 : ux + 9;
     const curY = Math.max(plotY + 8, Math.min(plotY + plotH - 28, uy - 8));
@@ -2515,8 +3107,8 @@ export class SpectraPane {
 
     ctx.restore(); // end plot clip
 
-    // De-overlapped curve end-tags on right margin when rail is hidden
-    if (!showRail) {
+    // De-overlapped curve end-tags on right margin when DOM rail is hidden
+    if (!showDomRail) {
       curveLabels.sort((a, b) => a.y - b.y);
       const minGap = 13;
       for (let i = 1; i < curveLabels.length; i++) {
@@ -2568,64 +3160,7 @@ export class SpectraPane {
     ctx.fillText('Min S/N per res. elem. (5σ)', 0, 0);
     ctx.restore();
 
-    // Right-hand Per-Ion N-sigma Detectability Rail (clickable to highlight curve + inspect)
     const railX = plotX + plotW + railGap;
-    const railRows: Array<{ spec: IonSpectrum; y: number; h: number }> = [];
-    if (showRail) {
-      ctx.fillStyle = pal.cardBg;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(railX, plotY, railW, plotH, 8);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.font = '600 9px Inter, sans-serif';
-      ctx.fillStyle = pal.textSecondary;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(railW >= 160 ? 'ION Nσ (CLICK TO FOCUS)' : 'ION Nσ (CLICK)', railX + 9, plotY + 16);
-
-      const listTop = plotY + 23;
-      const listH = Math.max(40, plotH - 29);
-      const rowH = listH / visible.length;
-
-      for (let i = 0; i < visible.length; i++) {
-        const spec = visible[i];
-        const m = computeIonMetrics(spec, st);
-        const ry = listTop + i * rowH;
-        const isSel = this.selectedIonId === spec.ionId;
-        railRows.push({ spec, y: ry, h: rowH });
-
-        if (isSel) {
-          ctx.fillStyle = pal.accentSoft;
-          ctx.beginPath();
-          ctx.roundRect(railX + 4, ry + 1, railW - 8, Math.max(10, rowH - 2), 4);
-          ctx.fill();
-        }
-
-        const dotCol = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.detectWeak;
-        const cy = ry + rowH * 0.5;
-        ctx.fillStyle = dotCol;
-        ctx.beginPath();
-        ctx.arc(railX + 12, cy, 2.8, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.font = `${isSel ? '700' : '500'} 9.5px Inter, sans-serif`;
-        ctx.fillStyle = isSel ? pal.accentText : pal.textPrimary;
-        ctx.textAlign = 'left';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(spec.label, railX + 20, cy);
-
-        // Mini bar + Nsigma text
-        const sigStr = m.nSigma >= 20 ? `${Math.round(m.nSigma)}σ` : `${m.nSigma.toFixed(1)}σ`;
-        ctx.font = '600 9px "JetBrains Mono", monospace';
-        ctx.fillStyle = m.nSigma >= 5 ? pal.detect5 : m.nSigma >= 3 ? pal.detect3 : pal.textMuted;
-        ctx.textAlign = 'right';
-        ctx.fillText(sigStr, railX + railW - 8, cy);
-      }
-    }
-
     this.lastDetectLayout = {
       plotX,
       plotY,
@@ -2637,13 +3172,14 @@ export class SpectraPane {
       snMax,
       railX,
       railW,
-      showRail,
-      railRows,
+      showRail: false,
+      railRows: [],
     };
   }
 
   destroy(): void {
     this.unsubComparison();
+    this.unsubObservatory();
     this.abortCtrl?.abort();
     this.cancelHoverHighlight();
     if (this.prefetchTimer !== null) {
