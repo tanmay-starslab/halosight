@@ -1,5 +1,6 @@
 import './styles/studio.css';
 import {
+  API_BASE,
   checkBackendHealth,
   formatPhysicalLength,
   getPhysicalRayBounds,
@@ -1406,12 +1407,69 @@ function bootstrap(): void {
     }
   }
 
+  let perfTelemetryTimer: number | null = null;
+  let perfTelemetryAbort: AbortController | null = null;
+
+  const pollServerTelemetryForHud = async () => {
+    if (!perfHud.isVisible()) return;
+    perfTelemetryAbort?.abort();
+    const controller = new AbortController();
+    perfTelemetryAbort = controller;
+    try {
+      const res = await fetch(`${API_BASE}/api/telemetry`, { signal: controller.signal });
+      if (!res.ok) return;
+      const tel = (await res.json()) as {
+        rss_mb?: number;
+        ram_used_mb?: number;
+        cpu_cores?: number;
+      };
+      const memMb =
+        typeof tel.rss_mb === 'number' && Number.isFinite(tel.rss_mb) && tel.rss_mb > 0
+          ? tel.rss_mb
+          : typeof tel.ram_used_mb === 'number' && Number.isFinite(tel.ram_used_mb)
+            ? tel.ram_used_mb
+            : null;
+      if (memMb !== null) {
+        perfHud.updateMemoryMb(memMb);
+      }
+      store.updateTelemetry({
+        connected: true,
+        cores:
+          typeof tel.cpu_cores === 'number' && Number.isFinite(tel.cpu_cores)
+            ? tel.cpu_cores
+            : store.get().telemetry.cores,
+        memoryMb: memMb ?? store.get().telemetry.memoryMb,
+      });
+    } catch {
+      // ignore offline or aborted telemetry requests
+    } finally {
+      if (perfTelemetryAbort === controller) {
+        perfTelemetryAbort = null;
+      }
+    }
+  };
+
   perfHud.updateMemoryMb(store.get().telemetry.memoryMb);
   perfHud.onVisibilityChange((visible) => {
     viewport.setTelemetrySubscribed(visible);
     if (perfToggleBtn) {
       perfToggleBtn.classList.toggle('active', visible);
       perfToggleBtn.setAttribute('aria-pressed', String(visible));
+    }
+    if (visible) {
+      void pollServerTelemetryForHud();
+      if (perfTelemetryTimer === null) {
+        perfTelemetryTimer = window.setInterval(() => {
+          void pollServerTelemetryForHud();
+        }, 10000);
+      }
+    } else {
+      if (perfTelemetryTimer !== null) {
+        window.clearInterval(perfTelemetryTimer);
+        perfTelemetryTimer = null;
+      }
+      perfTelemetryAbort?.abort();
+      perfTelemetryAbort = null;
     }
   });
   viewport.onTelemetry((data) => {
@@ -1746,6 +1804,47 @@ function bootstrap(): void {
       e.preventDefault();
       void copyShareableLink();
     }
+  });
+
+  // Forward 3D iframe keyboard shortcuts (cgs:keydown) into the unified host keydown pipeline
+  window.addEventListener('message', (ev: MessageEvent) => {
+    const data = ev.data as {
+      type?: unknown;
+      key?: unknown;
+      code?: unknown;
+      shiftKey?: unknown;
+      altKey?: unknown;
+      ctrlKey?: unknown;
+      metaKey?: unknown;
+    } | null;
+    if (!data || typeof data !== 'object' || data.type !== 'cgs:keydown') return;
+    if (
+      ev.origin &&
+      ev.origin !== 'null' &&
+      window.location.origin !== 'null' &&
+      ev.origin !== window.location.origin
+    ) {
+      return;
+    }
+    const iframe = viewport.el.querySelector<HTMLIFrameElement>('iframe');
+    if (iframe?.contentWindow && ev.source && ev.source !== iframe.contentWindow) {
+      return;
+    }
+    const key = typeof data.key === 'string' ? data.key : '';
+    const code = typeof data.code === 'string' ? data.code : '';
+    if (!key && !code) return;
+
+    const synthetic = new KeyboardEvent('keydown', {
+      key,
+      code,
+      shiftKey: Boolean(data.shiftKey),
+      altKey: Boolean(data.altKey),
+      ctrlKey: Boolean(data.ctrlKey),
+      metaKey: Boolean(data.metaKey),
+      bubbles: true,
+      cancelable: true,
+    });
+    document.body.dispatchEvent(synthetic);
   });
 
   installWindowHdf5DropOverlay(root, hdf5Modal, showToast);
