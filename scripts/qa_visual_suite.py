@@ -26,13 +26,15 @@ Chromium:
   - Wave 11 Aligned Velocity Stack view (`[data-spectra-view='stack']` -> non-blank & 0 overlaps -> grid restore)
   - Wave 11 Ion Zoom Caliper & Blink (`[data-zoom-next-ion]`, `[data-zoom-measure]` drag -> `[data-zoom-caliper-readout]` W_r)
   - Wave 11 MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
+  - Wave 13 Rust Telemetry Latency (`GET /api/telemetry` x10, HTTP 200, valid RSS field, median < 5.0 ms)
+  - Wave 13 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (39 steps total = 36 regression steps + 3 automated UX guardrails):
+Asserts (41 steps total = 38 regression steps + 3 automated UX guardrails):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -4826,6 +4828,231 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             page.set_viewport_size(orig_viewport)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 40 (Wave 13): /api/telemetry Latency Benchmark (10x GET -> HTTP 200, valid RSS, median < 5.0 ms)
+                    def _step_telemetry_latency_sub5ms() -> dict[str, Any]:
+                        samples = 10
+                        limit_ms = 5.0
+                        latencies_ms: list[float] = []
+                        last_payload: dict[str, Any] = {}
+                        last_rss: float | int | None = None
+
+                        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=5.0)
+                        try:
+                            for idx in range(samples):
+                                t0 = time.perf_counter()
+                                conn.request("GET", "/api/telemetry")
+                                resp = conn.getresponse()
+                                body = resp.read()
+                                dt_ms = (time.perf_counter() - t0) * 1000.0
+                                if resp.status != 200:
+                                    raise AssertionError(
+                                        f"GET /api/telemetry sample {idx + 1}/{samples} returned HTTP {resp.status}"
+                                    )
+                                payload = json.loads(body.decode("utf-8"))
+                                rss_val = (
+                                    payload.get("ram_used_mb")
+                                    if payload.get("ram_used_mb") is not None
+                                    else payload.get("process_rss_mb")
+                                )
+                                if (
+                                    not isinstance(rss_val, (int, float))
+                                    or isinstance(rss_val, bool)
+                                    or rss_val <= 0
+                                ):
+                                    raise AssertionError(
+                                        f"GET /api/telemetry sample {idx + 1}/{samples} missing valid RSS field "
+                                        f"(ram_used_mb / process_rss_mb): {payload}"
+                                    )
+                                latencies_ms.append(round(dt_ms, 3))
+                                last_payload = payload
+                                last_rss = rss_val
+                        finally:
+                            conn.close()
+
+                        median_ms = round(statistics.median(latencies_ms), 3)
+                        min_ms = round(min(latencies_ms), 3)
+                        max_ms = round(max(latencies_ms), 3)
+                        if median_ms >= limit_ms:
+                            raise AssertionError(
+                                f"GET /api/telemetry median latency {median_ms:.3f} ms >= {limit_ms:.1f} ms limit "
+                                f"(samples: {latencies_ms})"
+                            )
+
+                        return {
+                            "samples": samples,
+                            "latencies_ms": latencies_ms,
+                            "median_ms": median_ms,
+                            "min_ms": min_ms,
+                            "max_ms": max_ms,
+                            "limit_ms": limit_ms,
+                            "rss_mb": last_rss,
+                            "ram_used_mb": last_payload.get("ram_used_mb"),
+                            "process_rss_mb": last_payload.get("process_rss_mb"),
+                            "engine_mode": last_payload.get("engine_mode"),
+                        }
+
+                    record_step(
+                        "telemetry_latency_sub5ms",
+                        _step_telemetry_latency_sub5ms,
+                    )
+
+                    # Step 41 (Wave 13): 3D WebGL Canvas Focus -> Global Studio Shortcut Pass-Through
+                    #          (click 3D <canvas> -> 'v' toggles stack & back to grid -> '?' opens shortcuts modal -> 'Escape' closes)
+                    def _step_canvas_focus_shortcut_forward() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
+                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        if cur_scale != "CGM":
+                            select_scale("CGM")
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        grid_btn = page.locator("[data-spectra-view='grid']").first
+                        if grid_btn.count() > 0 and grid_btn.is_visible():
+                            if "active" not in (grid_btn.get_attribute("class") or ""):
+                                grid_btn.click()
+                                page.wait_for_timeout(250)
+
+                        frame = get_3d_frame(page, timeout_ms=15000)
+
+                        # Ensure the 3D controls drawer is closed so Escape targets the host shortcuts modal
+                        drawer_is_open = frame.evaluate(
+                            "() => Boolean(document.querySelector('#unified3d-shell.drawer-open'))"
+                        )
+                        if drawer_is_open:
+                            close_btn = frame.locator("#drawer-close").first
+                            if close_btn.count() > 0 and close_btn.is_visible():
+                                close_btn.click()
+                            else:
+                                frame.locator("#pill-controls").first.click()
+                            page.wait_for_timeout(250)
+
+                        # Click directly inside the 3D WebGL <canvas> to focus the 3D canvas inside the iframe
+                        canvas_loc = frame.locator("#v3d-root canvas").first
+                        canvas_loc.wait_for(state="visible", timeout=10000)
+                        cbox = canvas_loc.bounding_box()
+                        if not cbox or cbox["width"] < 60 or cbox["height"] < 60:
+                            raise AssertionError(f"3D WebGL canvas bounding box invalid: {cbox}")
+                        canvas_loc.click(position={"x": cbox["width"] * 0.5, "y": cbox["height"] * 0.5})
+                        page.wait_for_timeout(150)
+
+                        active_tag_after_click = frame.evaluate(
+                            "() => document.activeElement ? document.activeElement.tagName : ''"
+                        )
+                        if active_tag_after_click != "CANVAS":
+                            canvas_loc.focus()
+                            page.wait_for_timeout(100)
+                        canvas_focused = frame.evaluate(
+                            "() => Boolean(document.activeElement && document.activeElement.tagName === 'CANVAS')"
+                        )
+                        if not canvas_focused:
+                            raise AssertionError(
+                                f"Failed to focus 3D WebGL <canvas> inside iframe (activeElement={active_tag_after_click!r})"
+                            )
+
+                        # 1. Press 'v' while 3D canvas has focus -> Velocity Stack activates
+                        page.keyboard.press("v")
+                        page.wait_for_function(
+                            """() => {
+                                const btn = document.querySelector("[data-spectra-view='stack']");
+                                return Boolean(btn && (btn.classList.contains('active') || btn.getAttribute('aria-pressed') === 'true'));
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(200)
+
+                        # 2. Press 'v' again while 3D canvas has focus -> returns to Grid
+                        page.keyboard.press("v")
+                        page.wait_for_function(
+                            """() => {
+                                const btn = document.querySelector("[data-spectra-view='grid']");
+                                return Boolean(btn && (btn.classList.contains('active') || btn.getAttribute('aria-pressed') === 'true'));
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(200)
+
+                        # 3. Press '?' while 3D canvas still has focus -> [data-shortcuts-modal] opens
+                        canvas_focused_before_q = frame.evaluate(
+                            "() => Boolean(document.activeElement && document.activeElement.tagName === 'CANVAS')"
+                        )
+                        page.keyboard.press("?")
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-shortcuts-modal]');
+                                if (!el) return false;
+                                const cs = getComputedStyle(el);
+                                return (el.classList.contains('open') || el.getAttribute('aria-hidden') === 'false')
+                                    && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.5;
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(250)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"canvas_focus_shortcut_forward triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "active_tag_after_click": active_tag_after_click,
+                            "canvas_focused": canvas_focused,
+                            "canvas_focused_before_question": canvas_focused_before_q,
+                            "v_toggled_stack_and_grid": True,
+                            "question_opened_shortcuts_modal": True,
+                        }
+
+                    def _after_canvas_focus_shortcut_forward() -> dict[str, Any]:
+                        page.keyboard.press("Escape")
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-shortcuts-modal]');
+                                if (!el) return true;
+                                const cs = getComputedStyle(el);
+                                return el.getAttribute('aria-hidden') === 'true'
+                                    || !el.classList.contains('open')
+                                    || cs.display === 'none'
+                                    || cs.visibility === 'hidden'
+                                    || parseFloat(cs.opacity) < 0.05;
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(150)
+                        return {"closed_with_escape": True}
+
+                    try:
+                        record_step(
+                            "canvas_focus_shortcut_forward",
+                            _step_canvas_focus_shortcut_forward,
+                            screenshot_name="canvas_shortcut_forward.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_canvas_focus_shortcut_forward,
+                        )
+                    finally:
+                        try:
+                            _close_shortcuts_modal()
                         except Exception:  # noqa: BLE001
                             pass
                 finally:
