@@ -126,7 +126,7 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
   - **Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram with Exact CLOUDY c17.03 $f_{\mathrm{ion}}$ Contours (`Radial + Phase`):** Plots catalog sightline column densities vs. impact parameter $b$ with running median + 16th–84th percentile envelopes alongside the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10}(Z/Z_\odot)$ or Cold/Warm/Hot phase, sourced from live Rust Voronoi ray samples on Local HDF5 or multiphase Voigt loci on hosted objects). Overlaid with exact embedded CLOUDY c17.03 $f_{\mathrm{ion}}(n_{\mathrm{H}}, T, z)$ iso-contours fetched from **`GET /api/cloudy/ion-locus?ion=<ION>&z=<z>`** (`[data-cloudy-contour-toggle]`, returning `log_nh_axis`, `log_t_axis`, `grid`, `f_max`, `cie_peak_log_t`, and `pie_peak_log_nh`). Clicking any sightline dot immediately jumps the active 3D ray and 16-ion spectra to that sightline.
   - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Switches the Analysis grid into covering-fraction and multi-ion column-density diagnostic mode:
     - **Radial Covering Fraction $f_c(b;\, > N_{\mathrm{thresh}})$:** Bins sightlines radially by impact parameter $b$ and plots $f_c(b) = k/n$ with exact 68% ($1\sigma$, $z = 1.0$) Wilson score binomial confidence intervals and a live $\log_{10} N_{\mathrm{th}}$ threshold slider.
-    - **Ion-to-Ion Column Density Diagnostic (`Ion X` vs. `Ion Y`):** Plots $\log_{10} N(\mathrm{Ion\,Y})$ vs. $\log_{10} N(\mathrm{Ion\,X})$ across the object's sightline ensemble with reference ratio lines and interactive hover tooltips; clicking any sightline point jumps the active 3D sightline and 16-ion spectra directly to that ray.
+    - **Ion-to-Ion Column Density Diagnostic (`Ion X` vs. `Ion Y`) with Exact CLOUDY c17.03 CIE/PIE Ratio Bands (`GET /api/cloudy/ion-ratio`):** Plots $\log_{10} N(\mathrm{Ion\,Y})$ vs. $\log_{10} N(\mathrm{Ion\,X})$ across the object's sightline ensemble with exact CLOUDY c17.03 CIE & PIE ion-ratio bands computed by `cgs-core::ionization::compute_cloudy_ion_ratio` and served at **`GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0&log_z=-0.5`** (`[data-cloudy-ratio-toggle]`, using Asplund et al. 2009 solar abundances scaled by $10^{\log Z/Z_\odot}$ and returning `cie_ratio_min/max/peak`, `cie_peak_log_t`, `pie_ratio_min/max/peak`, `pie_peak_log_nh`); clicking any sightline point jumps the active 3D sightline and 16-ion spectra directly to that ray.
   - **1D Line-of-Sight Physical Profile Inspector (`[data-analysis-mode='los']`):** Plots stacked 1D physical gas profiles along the active sightline coordinate $s\,[\mathrm{kpc}]$ centered at closest approach ($s = 0$): hydrogen density $\log_{10} n_{\mathrm{H}}(s)$, temperature $\log_{10} T(s)$, metallicity $\log_{10}(Z/Z_\odot)(s)$, and line-of-sight velocity $v_{\mathrm{LOS}}(s)\,[\mathrm{km\,s^{-1}}]$ sourced from the Rust SALSA Voronoi `los_profile` trace (or hosted sightline profiles), with synchronized crosshairs and hover readouts across both canvases in Dark Obsidian and Light Alabaster themes.
   - **2× Retina PNG Export & Light Alabaster Parity:** One-click **Export PNG** saves publication-ready 2× Retina plots for whichever sub-view is active, with full high-contrast Dark Obsidian and Light Alabaster theme rendering.
   - **Multi-Galaxy Comparison Overlay:** Pin any active object as a **Reference** (`Pin as Reference`) in Analysis, then select a second galaxy in the Object Rail to compare its radial $N_{\mathrm{ion}}(b)$ profile and 16-ion absorption flux directly against the pinned reference overlay; clear the reference cleanly from either Analysis or Spectra.
@@ -150,9 +150,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 44-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 46-Step Automated Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 44-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 46-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -164,7 +164,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 44-step suite verifies:**
+**What the 46-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -199,7 +199,10 @@ Optional flags:
 11. Exercises **Ion Zoom Exact Voigt Curve of Growth (Steps 43–44)**:
     - `ion_zoom_curve_of_growth`: Verifies `GET /api/kinematics/cog?ion=HI&b=10,25,50` returns HTTP 200 JSON with 3 strictly monotonic curves, opens the Ion Zoom Modal on HI 1216, clicks `[data-zoom-view='cog']`, verifies the CoG canvas renders non-blank curves & markers with `0` middle dots and `0` overlaps (`ion_zoom_cog_dark.png`).
     - `ion_zoom_cog_light`: Toggles Light Alabaster theme, opens Ion Zoom Modal → `[data-zoom-view='cog']`, verifies WCAG card & canvas ink contrast, `0` middle dots, and `0` overlaps (`ion_zoom_cog_light.png`), then switches back to `[data-zoom-view='voigt']`, closes the modal, and restores Dark Obsidian cleanly.
-12. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **44 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+12. Exercises **Exact CLOUDY c17.03 CIE/PIE Ion-Ratio Bands & Accessibility / Keyboard Audit (Steps 45–46)**:
+    - `ion_ion_cloudy_ratio_band`: Verifies `GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0` returns HTTP 200 JSON with ordered CIE & PIE ratio bands, opens `Analysis` → `Covering & Ratios`, confirms `[data-cloudy-ratio-toggle]` is visible and active, verifies Ion–Ion canvas renders CLOUDY CIE/PIE bands with `0` middle dots & `0` overlaps in Dark Obsidian (`ion_ion_cloudy_ratio_dark.png`), and verifies Light Alabaster WCAG contrast & `0` overlaps (`ion_ion_cloudy_ratio_light.png`).
+    - `accessibility_keyboard_audit`: Audits all visible icon-only `<button>` elements across all workspace views for non-empty `aria-label` or `title`, verifies visible dialogs (`?` Shortcuts, `⌘K` Command Palette, Export modal) carry `role="dialog"` & `aria-modal="true"`, verifies `0` middle dots across all views + 3D iframe, and verifies clean keyboard `Tab` focus traversal (`a11y_keyboard_audit.png`).
+13. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **46 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 

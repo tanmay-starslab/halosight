@@ -57,6 +57,37 @@ const ION_OPTION_MAP = new Map<AnalysisIonKey, AnalysisIonOption>(
   ANALYSIS_IONS.map((opt) => [opt.key, opt]),
 );
 
+const ION_LOOKUP_NORMALIZED = new Map<string, AnalysisIonKey>();
+for (const opt of ANALYSIS_IONS) {
+  ION_LOOKUP_NORMALIZED.set(opt.key.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.ionId.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.label.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.label.replace(/\s+/g, '').toLowerCase(), opt.key);
+}
+ION_LOOKUP_NORMALIZED.set('lya', 'HI');
+ION_LOOKUP_NORMALIZED.set('lyalpha', 'HI');
+ION_LOOKUP_NORMALIZED.set('lyα', 'HI');
+
+function normalizeAnalysisIonKey(ionName: string): AnalysisIonKey | null {
+  const raw = String(ionName ?? '').trim();
+  if (!raw) return null;
+
+  const exact = ION_LOOKUP_NORMALIZED.get(raw.toLowerCase());
+  if (exact) return exact;
+
+  // Strip wavelength suffixes & separators (e.g. 'CIV 1548', 'C IV 1548 Å', 'Fe XVII 15.01', 'OVI_1032')
+  const withoutWave = raw
+    .replace(/[_/\-\s]+\d+(?:\.\d+)?(?:\s*[ÅAa])?$/, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  const byStem = ION_LOOKUP_NORMALIZED.get(withoutWave);
+  if (byStem) return byStem;
+
+  // Try first whitespace/underscore token (e.g. 'CIV 1548' -> 'CIV')
+  const firstToken = raw.split(/[\s_]+/)[0]?.toLowerCase() ?? '';
+  return ION_LOOKUP_NORMALIZED.get(firstToken) ?? null;
+}
+
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 
 const UI_SANS = '"SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI", "Helvetica Neue", "Liberation Sans", "Noto Sans", system-ui, sans-serif';
@@ -173,11 +204,60 @@ function ensureAnalysisStyles(): void {
       text-overflow: ellipsis;
       flex-shrink: 1;
     }
+    .analysis-root [data-slot="ray-count"] {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 1;
+    }
     .analysis-root .analysis-tooltip {
       font-family: ${UI_MONO};
       font-size: 11.5px;
       max-width: 320px;
       white-space: pre-line;
+    }
+    @container (max-width: 660px) {
+      .analysis-root .analysis-toolbar {
+        padding: 5px 8px;
+        gap: 5px;
+      }
+      .analysis-root .analysis-toolbar-row {
+        gap: 4px 5px;
+        overflow: hidden;
+      }
+      .analysis-root .analysis-toolbar-group {
+        gap: 4px;
+      }
+      .analysis-root .analysis-field {
+        gap: 3px;
+        font-size: 11px;
+      }
+      .analysis-root .analysis-select {
+        height: 24px;
+        max-width: 82px;
+        padding: 0 4px;
+        font-size: 11px;
+      }
+      .analysis-root .analysis-chip {
+        height: 24px;
+        padding: 0 6px;
+        font-size: 11px;
+      }
+      .analysis-root [data-slot="fc-thresh-slider"] {
+        width: 48px !important;
+      }
+      .analysis-root [data-slot="fc-thresh-val"] {
+        min-width: 24px !important;
+        font-size: 11px;
+      }
+      .analysis-root [data-slot="ray-count"] {
+        font-size: 11px;
+      }
+    }
+    @container (max-width: 530px) {
+      .analysis-root [data-slot="ray-count"] {
+        display: none;
+      }
     }
     @media (max-width: 1180px) {
       .analysis-root .analysis-toolbar {
@@ -468,6 +548,36 @@ interface CloudyIonLocusSlice {
   contours50: CloudyContourPolyline[];
 }
 
+export interface CloudyIonRatioResponse {
+  ion_num: string;
+  ion_den: string;
+  z: number;
+  log_z_sun_assumed: number;
+  cie_ratio_min: number | null;
+  cie_ratio_max: number | null;
+  cie_ratio_peak: number | null;
+  cie_peak_log_t: number | null;
+  pie_ratio_min: number | null;
+  pie_ratio_max: number | null;
+  pie_ratio_peak: number | null;
+  pie_peak_log_nh: number | null;
+}
+
+interface CloudyIonRatioBand {
+  ionNum: string;
+  ionDen: string;
+  z: number;
+  logZSunAssumed: number;
+  cieRatioMin: number | null;
+  cieRatioMax: number | null;
+  cieRatioPeak: number | null;
+  ciePeakLogT: number | null;
+  pieRatioMin: number | null;
+  pieRatioMax: number | null;
+  pieRatioPeak: number | null;
+  piePeakLogNh: number | null;
+}
+
 const CANONICAL_CLOUDY_IONS: ReadonlyMap<string, string> = new Map(
   [
     'HI',
@@ -507,6 +617,8 @@ const losSamplesCache = new Map<string, LosProfileSample[]>();
 const cloudyLocusCache = new Map<string, CloudyIonLocusSlice | null>();
 const cloudyLocusInFlight = new Map<string, Promise<CloudyIonLocusSlice | null>>();
 const cloudyBandCanvasCache = new Map<string, HTMLCanvasElement>();
+const cloudyRatioCache = new Map<string, CloudyIonRatioBand | null>();
+const cloudyRatioInFlight = new Map<string, Promise<CloudyIonRatioBand | null>>();
 
 function lruPut<K, V>(map: Map<K, V>, key: K, val: V, limit: number): void {
   map.delete(key);
@@ -915,6 +1027,192 @@ async function fetchCloudyIonLocusCached(
 
   cloudyLocusInFlight.set(cacheKey, task);
   return task;
+}
+
+function parseFiniteOpt(v: unknown): number | null {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseCloudyIonRatio(
+  raw: unknown,
+  fallbackNum: string,
+  fallbackDen: string,
+  fallbackZ: number,
+): CloudyIonRatioBand | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<CloudyIonRatioResponse>;
+  const ionNum = normalizeCloudyIonKey(
+    typeof obj.ion_num === 'string' && obj.ion_num.trim() ? obj.ion_num : fallbackNum,
+  );
+  const ionDen = normalizeCloudyIonKey(
+    typeof obj.ion_den === 'string' && obj.ion_den.trim() ? obj.ion_den : fallbackDen,
+  );
+  if (ionNum === ionDen) return null;
+
+  const z = typeof obj.z === 'number' && Number.isFinite(obj.z) ? obj.z : fallbackZ;
+  const rawLogZ = parseFiniteOpt(obj.log_z_sun_assumed);
+  const logZSunAssumed =
+    rawLogZ !== null ? rawLogZ : ionNum === 'HI' || ionDen === 'HI' ? Math.log10(0.3) : 0;
+
+  let cieMin = parseFiniteOpt(obj.cie_ratio_min);
+  let cieMax = parseFiniteOpt(obj.cie_ratio_max);
+  if (cieMin !== null && cieMax !== null && cieMin > cieMax) {
+    const tmp = cieMin;
+    cieMin = cieMax;
+    cieMax = tmp;
+  }
+  const ciePeak = parseFiniteOpt(obj.cie_ratio_peak);
+  const ciePeakLogT = parseFiniteOpt(obj.cie_peak_log_t);
+
+  let pieMin = parseFiniteOpt(obj.pie_ratio_min);
+  let pieMax = parseFiniteOpt(obj.pie_ratio_max);
+  if (pieMin !== null && pieMax !== null && pieMin > pieMax) {
+    const tmp = pieMin;
+    pieMin = pieMax;
+    pieMax = tmp;
+  }
+  const piePeak = parseFiniteOpt(obj.pie_ratio_peak);
+  const piePeakLogNh = parseFiniteOpt(obj.pie_peak_log_nh);
+
+  const hasCie = cieMin !== null || cieMax !== null || ciePeak !== null;
+  const hasPie = pieMin !== null || pieMax !== null || piePeak !== null;
+  if (!hasCie && !hasPie) return null;
+
+  return {
+    ionNum,
+    ionDen,
+    z,
+    logZSunAssumed,
+    cieRatioMin: cieMin,
+    cieRatioMax: cieMax,
+    cieRatioPeak: ciePeak,
+    ciePeakLogT,
+    pieRatioMin: pieMin,
+    pieRatioMax: pieMax,
+    pieRatioPeak: piePeak,
+    piePeakLogNh,
+  };
+}
+
+async function fetchCloudyIonRatioCached(
+  ionNumRaw: string,
+  ionDenRaw: string,
+  zRaw: number,
+  signal?: AbortSignal,
+): Promise<CloudyIonRatioBand | null> {
+  const normNum = normalizeCloudyIonKey(ionNumRaw);
+  const normDen = normalizeCloudyIonKey(ionDenRaw);
+  if (normNum === normDen) return null;
+
+  const zClean = Math.max(0, Number.isFinite(zRaw) ? zRaw : 0);
+  const zKey = zClean.toFixed(3);
+  const cacheKey = `${normNum}|${normDen}|${zKey}`;
+
+  if (cloudyRatioCache.has(cacheKey)) {
+    const hit = cloudyRatioCache.get(cacheKey) ?? null;
+    lruPut(cloudyRatioCache, cacheKey, hit, 128);
+    return hit;
+  }
+  const inflight = cloudyRatioInFlight.get(cacheKey);
+  if (inflight) return inflight;
+
+  const url = `${API_BASE}/api/cloudy/ion-ratio?ion_num=${encodeURIComponent(normNum)}&ion_den=${encodeURIComponent(normDen)}&z=${encodeURIComponent(zKey)}`;
+  const task = (async () => {
+    try {
+      const res = await fetch(url, { signal });
+      if (!res.ok) {
+        if (res.status === 400 || res.status === 404) {
+          lruPut(cloudyRatioCache, cacheKey, null, 128);
+        }
+        return null;
+      }
+      const json: unknown = await res.json();
+      const parsed = parseCloudyIonRatio(json, normNum, normDen, zClean);
+      lruPut(cloudyRatioCache, cacheKey, parsed, 128);
+      return parsed;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      return null;
+    } finally {
+      cloudyRatioInFlight.delete(cacheKey);
+    }
+  })();
+
+  cloudyRatioInFlight.set(cacheKey, task);
+  return task;
+}
+
+function clipPolygonHalfPlane(
+  poly: Array<[number, number]>,
+  evalFn: (x: number, y: number) => number,
+): Array<[number, number]> {
+  if (poly.length === 0) return [];
+  const out: Array<[number, number]> = [];
+  for (let i = 0; i < poly.length; i++) {
+    const a = poly[i];
+    const b = poly[(i + 1) % poly.length];
+    const fa = evalFn(a[0], a[1]);
+    const fb = evalFn(b[0], b[1]);
+    const inA = fa >= -1e-9;
+    const inB = fb >= -1e-9;
+    if (inA && inB) {
+      out.push(b);
+    } else if (inA && !inB) {
+      const denom = fa - fb;
+      if (Math.abs(denom) > 1e-12) {
+        const t = Math.max(0, Math.min(1, fa / denom));
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      }
+    } else if (!inA && inB) {
+      const denom = fa - fb;
+      if (Math.abs(denom) > 1e-12) {
+        const t = Math.max(0, Math.min(1, fa / denom));
+        out.push([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+      }
+      out.push(b);
+    }
+  }
+  return out;
+}
+
+function clipRatioBandToRect(
+  xMin: number,
+  xMax: number,
+  yMin: number,
+  yMax: number,
+  rMin: number,
+  rMax: number,
+): Array<[number, number]> {
+  const rect: Array<[number, number]> = [
+    [xMin, yMin],
+    [xMax, yMin],
+    [xMax, yMax],
+    [xMin, yMax],
+  ];
+  const afterLo = clipPolygonHalfPlane(rect, (x, y) => y - x - rMin);
+  return clipPolygonHalfPlane(afterLo, (x, y) => rMax - (y - x));
+}
+
+function formatCloudyRatioMetallicityTag(ratio: CloudyIonRatioBand): string {
+  const isMetalVsH =
+    (ratio.ionNum === 'HI' && ratio.ionDen !== 'HI') ||
+    (ratio.ionDen === 'HI' && ratio.ionNum !== 'HI');
+  if (!isMetalVsH && Math.abs(ratio.logZSunAssumed) < 0.04) {
+    return 'Z=Z☉';
+  }
+  if (Math.abs(ratio.logZSunAssumed - Math.log10(0.3)) < 0.06 || Math.abs(ratio.logZSunAssumed - -0.5) < 0.04) {
+    return 'Z=0.3Z☉';
+  }
+  if (Math.abs(ratio.logZSunAssumed) < 0.04) {
+    return 'Z=Z☉';
+  }
+  const lin = Math.pow(10, ratio.logZSunAssumed);
+  if (lin >= 0.05 && lin <= 3.0) {
+    return `Z=${Number(lin.toFixed(1))}Z☉`;
+  }
+  return `logZ=${ratio.logZSunAssumed.toFixed(1)}`;
 }
 
 function getCloudyBandCanvas(
@@ -1412,6 +1710,8 @@ export class AnalysisView {
   private phaseColorGroupEl!: HTMLElement;
   private cloudyContourToggleBtn!: HTMLButtonElement;
   private cloudyContourDotEl!: HTMLElement;
+  private cloudyRatioToggleBtn!: HTMLButtonElement;
+  private cloudyRatioDotEl!: HTMLElement;
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
@@ -1443,6 +1743,7 @@ export class AnalysisView {
   private fcThreshold: number = DEFAULT_FC_THRESH.OVI;
   private phaseColorMode: PhaseColorMode = 'metallicity';
   private showCloudyContours = true;
+  private showCloudyRatio = true;
   private isVisible = false;
 
   private lastUpdate: AnalysisViewUpdate | null = null;
@@ -1453,6 +1754,9 @@ export class AnalysisView {
   private cloudyAbort: AbortController | null = null;
   private activeCloudySlice: CloudyIonLocusSlice | null = null;
   private activeCloudySliceKey: string | null = null;
+  private cloudyRatioAbort: AbortController | null = null;
+  private activeCloudyRatio: CloudyIonRatioBand | null = null;
+  private activeCloudyRatioKey: string | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
   private radialPoints: RadialSightlinePoint[] = [];
@@ -1478,6 +1782,7 @@ export class AnalysisView {
   private hoveredIonIonIdx: number | null = null;
   private hoveredLosIdx: number | null = null;
   private lastLosHighlightSig = '';
+  private lastPhaseHighlightSig: string | null = null;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     ensureAnalysisStyles();
@@ -1552,6 +1857,76 @@ export class AnalysisView {
 
   clearReference(): void {
     clearPinnedRef();
+  }
+
+  /**
+   * Sync the active analysis ion from external views (e.g. Spectra selection or Ion Zoom).
+   * Gracefully normalizes strings like 'CIV 1548', 'CIV_1548', 'C IV', or 'CIV'.
+   */
+  setSelectedIon(ionName: string): boolean {
+    const next = normalizeAnalysisIonKey(ionName);
+    if (!next || !ION_OPTION_MAP.has(next)) return false;
+
+    if (this.selectedIon === next) {
+      if (this.ionSelect && this.ionSelect.value !== next) {
+        this.ionSelect.value = next;
+      }
+      return true;
+    }
+
+    this.selectedIon = next;
+    this.fcThreshold = this.fcThresholds.get(next) ?? DEFAULT_FC_THRESH[next];
+    if (this.ionSelect) {
+      this.ionSelect.value = next;
+    }
+    this.hoveredRadialIdx = null;
+    this.hoveredFcBinIdx = null;
+    this.hoveredIonIonIdx = null;
+    this.hideTooltip();
+    this.rebuildRadialPoints();
+    this.ensureCloudyLocusLoaded();
+    this.ensureCloudyRatioLoaded();
+    if (this.isVisible) {
+      this.draw();
+    }
+    return true;
+  }
+
+  private emitPhaseVelocityHighlight(parcel: PhaseParcelPoint): void {
+    const vLosKms = Number.isFinite(parcel.vLosKms) ? Number(parcel.vLosKms.toFixed(2)) : 0;
+    const sig = `${vLosKms}|${this.selectedIon}|${parcel.logT.toFixed(2)}|${parcel.logNh.toFixed(2)}`;
+    if (this.lastPhaseHighlightSig === sig) return;
+    this.lastPhaseHighlightSig = sig;
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          vLosKms,
+          v_kms: vLosKms,
+          active: true,
+          ion: this.selectedIon,
+          source: 'phase-diagram',
+          logT: Number(parcel.logT.toFixed(2)),
+          logNh: Number(parcel.logNh.toFixed(2)),
+          logZ: Number(parcel.logZ.toFixed(2)),
+        },
+      }),
+    );
+  }
+
+  private clearPhaseVelocityHighlight(): void {
+    if (this.lastPhaseHighlightSig === null) return;
+    this.lastPhaseHighlightSig = null;
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          vLosKms: null,
+          v_kms: null,
+          active: false,
+          clear: true,
+          source: 'phase-diagram',
+        },
+      }),
+    );
   }
 
   getActiveCatalogEntries(): HostedSightlineEntry[] {
@@ -1767,27 +2142,52 @@ export class AnalysisView {
   }
 
   private syncCloudyToggleUi(): void {
-    if (!this.cloudyContourToggleBtn || !this.cloudyContourDotEl) return;
     const isLight = this.lastUpdate?.state.theme === 'light';
-    const on = this.showCloudyContours;
-    this.cloudyContourToggleBtn.classList.toggle('active', on);
-    this.cloudyContourToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
-    if (on) {
-      this.cloudyContourToggleBtn.style.borderColor = isLight
-        ? 'rgba(2, 132, 199, 0.52)'
-        : 'rgba(56, 189, 248, 0.52)';
-      this.cloudyContourToggleBtn.style.background = isLight
-        ? 'rgba(2, 132, 199, 0.11)'
-        : 'rgba(56, 189, 248, 0.14)';
-      this.cloudyContourToggleBtn.style.color = isLight ? '#075985' : '#bae6fd';
-      this.cloudyContourDotEl.style.background = isLight ? '#0284c7' : '#38bdf8';
-      this.cloudyContourDotEl.style.opacity = '1';
-    } else {
-      this.cloudyContourToggleBtn.style.borderColor = '';
-      this.cloudyContourToggleBtn.style.background = '';
-      this.cloudyContourToggleBtn.style.color = '';
-      this.cloudyContourDotEl.style.background = 'var(--text-muted)';
-      this.cloudyContourDotEl.style.opacity = '0.45';
+    if (this.cloudyContourToggleBtn && this.cloudyContourDotEl) {
+      const on = this.showCloudyContours;
+      this.cloudyContourToggleBtn.classList.toggle('active', on);
+      this.cloudyContourToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      if (on) {
+        this.cloudyContourToggleBtn.style.borderColor = isLight
+          ? 'rgba(2, 132, 199, 0.52)'
+          : 'rgba(56, 189, 248, 0.52)';
+        this.cloudyContourToggleBtn.style.background = isLight
+          ? 'rgba(2, 132, 199, 0.11)'
+          : 'rgba(56, 189, 248, 0.14)';
+        this.cloudyContourToggleBtn.style.color = isLight ? '#075985' : '#bae6fd';
+        this.cloudyContourDotEl.style.background = isLight ? '#0284c7' : '#38bdf8';
+        this.cloudyContourDotEl.style.opacity = '1';
+      } else {
+        this.cloudyContourToggleBtn.style.borderColor = '';
+        this.cloudyContourToggleBtn.style.background = '';
+        this.cloudyContourToggleBtn.style.color = '';
+        this.cloudyContourDotEl.style.background = 'var(--text-muted)';
+        this.cloudyContourDotEl.style.opacity = '0.45';
+      }
+    }
+    if (this.cloudyRatioToggleBtn && this.cloudyRatioDotEl) {
+      const ratioOn = this.showCloudyRatio;
+      this.cloudyRatioToggleBtn.classList.toggle('active', ratioOn);
+      this.cloudyRatioToggleBtn.setAttribute('aria-pressed', ratioOn ? 'true' : 'false');
+      if (ratioOn) {
+        this.cloudyRatioToggleBtn.style.borderColor = isLight
+          ? 'rgba(15, 118, 110, 0.52)'
+          : 'rgba(45, 212, 191, 0.52)';
+        this.cloudyRatioToggleBtn.style.background = isLight
+          ? 'rgba(15, 118, 110, 0.11)'
+          : 'rgba(45, 212, 191, 0.13)';
+        this.cloudyRatioToggleBtn.style.color = isLight ? '#115e59' : '#ccfbf1';
+        this.cloudyRatioDotEl.style.background = isLight
+          ? 'linear-gradient(135deg, #c2410c 50%, #0f766e 50%)'
+          : 'linear-gradient(135deg, #fb923c 50%, #2dd4bf 50%)';
+        this.cloudyRatioDotEl.style.opacity = '1';
+      } else {
+        this.cloudyRatioToggleBtn.style.borderColor = '';
+        this.cloudyRatioToggleBtn.style.background = '';
+        this.cloudyRatioToggleBtn.style.color = '';
+        this.cloudyRatioDotEl.style.background = 'var(--text-muted)';
+        this.cloudyRatioDotEl.style.opacity = '0.45';
+      }
     }
   }
 
@@ -1834,6 +2234,7 @@ export class AnalysisView {
     } else {
       this.hoveredLosIdx = null;
       this.clearLosVelocityHighlight();
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
     }
   }
@@ -1857,12 +2258,14 @@ export class AnalysisView {
       this.hoveredIonIonIdx = null;
       this.hoveredLosIdx = null;
       this.clearLosVelocityHighlight();
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
     } else if (nextRayKey !== prevRayKey) {
       this.hoveredLosIdx = null;
       this.clearLosVelocityHighlight();
+      this.clearPhaseVelocityHighlight();
     }
 
     // Consume real SALSA Voronoi LOS profile if supplied in update payload
@@ -2040,12 +2443,12 @@ export class AnalysisView {
                   max="${initMax.toFixed(1)}"
                   step="0.1"
                   value="${this.fcThreshold.toFixed(1)}"
-                  style="width:74px;flex-shrink:0;"
+                  style="width:66px;flex-shrink:0;"
                 />
                 <span
                   class="mono"
                   data-slot="fc-thresh-val"
-                  style="min-width:30px;color:var(--accent-text);font-weight:600;text-align:right;"
+                  style="min-width:28px;color:var(--accent-text);font-weight:600;text-align:right;"
                 >${this.fcThreshold.toFixed(1)}</span>
               </label>
 
@@ -2060,6 +2463,17 @@ export class AnalysisView {
                   class="analysis-select mono"
                 >${optionsXHtml}</select>
               </label>
+
+              <button
+                type="button"
+                class="analysis-chip active mono"
+                data-cloudy-ratio-toggle
+                aria-pressed="true"
+                title="Toggle CLOUDY c17.03 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic"
+              >
+                <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
+                <span>CLOUDY Ratio</span>
+              </button>
             </div>
 
             <div
@@ -2123,6 +2537,8 @@ export class AnalysisView {
     this.phaseColorGroupEl = this.el.querySelector('[data-slot="phase-color-group"]')!;
     this.cloudyContourToggleBtn = this.el.querySelector('[data-cloudy-contour-toggle]')!;
     this.cloudyContourDotEl = this.el.querySelector('[data-slot="cloudy-contour-dot"]')!;
+    this.cloudyRatioToggleBtn = this.el.querySelector('[data-cloudy-ratio-toggle]')!;
+    this.cloudyRatioDotEl = this.el.querySelector('[data-slot="cloudy-ratio-dot"]')!;
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
@@ -2232,6 +2648,7 @@ export class AnalysisView {
         this.hoveredIonIonIdx = null;
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
+        this.clearPhaseVelocityHighlight();
         this.radialCanvas.style.cursor = 'default';
         this.phaseCanvas.style.cursor = 'default';
         this.hideTooltip();
@@ -2239,6 +2656,7 @@ export class AnalysisView {
         this.syncThresholdSliderBounds();
         if (mode === 'fc-ion') {
           this.rebuildIonIonPoints();
+          this.ensureCloudyRatioLoaded();
         } else if (mode === 'los') {
           this.rebuildLosProfile();
         }
@@ -2258,6 +2676,7 @@ export class AnalysisView {
         this.hideTooltip();
         this.rebuildRadialPoints();
         this.ensureCloudyLocusLoaded();
+        this.ensureCloudyRatioLoaded();
         this.draw();
       }
     });
@@ -2270,6 +2689,7 @@ export class AnalysisView {
         this.hoveredIonIonIdx = null;
         this.hideTooltip();
         this.rebuildIonIonPoints();
+        this.ensureCloudyRatioLoaded();
         this.draw();
       }
     });
@@ -2303,6 +2723,16 @@ export class AnalysisView {
       this.syncCloudyToggleUi();
       if (this.showCloudyContours) {
         this.ensureCloudyLocusLoaded();
+      }
+      this.draw();
+    });
+
+    this.cloudyRatioToggleBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.showCloudyRatio = !this.showCloudyRatio;
+      this.syncCloudyToggleUi();
+      if (this.showCloudyRatio) {
+        this.ensureCloudyRatioLoaded();
       }
       this.draw();
     });
@@ -2374,11 +2804,15 @@ export class AnalysisView {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
       }
+      this.clearPhaseVelocityHighlight();
       this.phaseCanvas.style.cursor = 'default';
       if (hadHover) {
         this.hideTooltip();
         this.draw();
       }
+    });
+    this.phaseCanvas.addEventListener('mouseleave', () => {
+      this.clearPhaseVelocityHighlight();
     });
     this.phaseCanvas.addEventListener('click', (e) => {
       if (this.analysisMode === 'fc-ion') {
@@ -2432,6 +2866,50 @@ export class AnalysisView {
       });
   }
 
+  private ensureCloudyRatioLoaded(): void {
+    if (!this.showCloudyRatio || !this.lastUpdate) return;
+    const normNum = normalizeCloudyIonKey(this.selectedIon);
+    const normDen = normalizeCloudyIonKey(this.selectedIonX);
+    if (normNum === normDen) {
+      this.cloudyRatioAbort?.abort();
+      this.activeCloudyRatio = null;
+      this.activeCloudyRatioKey = null;
+      return;
+    }
+    const z = this.getActiveRedshift();
+    const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
+    const reqKey = `${normNum}|${normDen}|${zKey}`;
+
+    if (cloudyRatioCache.has(reqKey)) {
+      this.activeCloudyRatio = cloudyRatioCache.get(reqKey) ?? null;
+      this.activeCloudyRatioKey = reqKey;
+      return;
+    }
+
+    if (this.activeCloudyRatioKey === reqKey && cloudyRatioInFlight.has(reqKey)) {
+      return;
+    }
+
+    this.activeCloudyRatio = null;
+    this.activeCloudyRatioKey = reqKey;
+    this.cloudyRatioAbort?.abort();
+    const ctrl = new AbortController();
+    this.cloudyRatioAbort = ctrl;
+
+    void fetchCloudyIonRatioCached(normNum, normDen, z, ctrl.signal)
+      .then((ratio) => {
+        if (ctrl.signal.aborted) return;
+        if (this.activeCloudyRatioKey !== reqKey) return;
+        this.activeCloudyRatio = ratio;
+        if (this.isVisible && this.analysisMode === 'fc-ion' && this.showCloudyRatio) {
+          this.draw();
+        }
+      })
+      .catch(() => {
+        // aborted or offline — fail silently without blocking Ion–Ion diagnostic
+      });
+  }
+
   private ensureDataLoaded(rayChanged = false): void {
     const u = this.lastUpdate;
     if (!u) return;
@@ -2450,6 +2928,7 @@ export class AnalysisView {
           this.activeCatalog = cat;
           this.rebuildRadialPoints();
           this.ensureCloudyLocusLoaded();
+          this.ensureCloudyRatioLoaded();
           this.draw();
         })
         .catch(() => {
@@ -2460,8 +2939,11 @@ export class AnalysisView {
       this.activeCatalogBaseUrl = null;
     }
 
-    // Fetch/cache exact CLOUDY c17.03 ionization locus for active ion & redshift
+    // Fetch/cache exact CLOUDY c17.03 ionization locus & ion-ratio bands for active ions & redshift
     this.ensureCloudyLocusLoaded();
+    if (this.analysisMode === 'fc-ion') {
+      this.ensureCloudyRatioLoaded();
+    }
 
     // For local HDF5 snapshots with live Rust server, fetch real Voronoi cell samples (nH, T, Z, v_los, s)
     const isLocal =
@@ -5569,6 +6051,103 @@ export class AnalysisView {
     ctx.setLineDash([]);
     ctx.restore();
 
+    // CLOUDY c17.03 theoretical CIE (amber/coral) and PIE (teal/cyan) diagonal ratio bands behind scatter
+    const cloudyRatio =
+      this.showCloudyRatio &&
+      this.selectedIon !== this.selectedIonX &&
+      this.activeCloudyRatio &&
+      this.activeCloudyRatio.ionNum === normalizeCloudyIonKey(this.selectedIon) &&
+      this.activeCloudyRatio.ionDen === normalizeCloudyIonKey(this.selectedIonX)
+        ? this.activeCloudyRatio
+        : null;
+
+    if (cloudyRatio) {
+      const cieFill = pal.isLight ? 'rgba(217, 70, 23, 0.11)' : 'rgba(251, 146, 60, 0.145)';
+      const cieEdge = pal.isLight ? 'rgba(194, 65, 12, 0.44)' : 'rgba(251, 146, 60, 0.44)';
+      const ciePeakStroke = pal.isLight ? '#c2410c' : '#fb923c';
+
+      const pieFill = pal.isLight ? 'rgba(13, 148, 136, 0.105)' : 'rgba(45, 212, 191, 0.135)';
+      const pieEdge = pal.isLight ? 'rgba(15, 118, 110, 0.44)' : 'rgba(45, 212, 191, 0.42)';
+      const piePeakStroke = pal.isLight ? '#0f766e' : '#2dd4bf';
+
+      const paintRatioBand = (
+        rMin: number | null,
+        rMax: number | null,
+        rPeak: number | null,
+        fill: string,
+        edge: string,
+        peakStroke: string,
+        peakDash: number[],
+      ): void => {
+        if (rMin !== null && rMax !== null && rMax > rMin + 1e-4) {
+          const poly = clipRatioBandToRect(xMin, xMax, yMin, yMax, rMin, rMax);
+          if (poly.length >= 3) {
+            ctx.save();
+            ctx.fillStyle = fill;
+            ctx.beginPath();
+            ctx.moveTo(mapX(poly[0][0]), mapY(poly[0][1]));
+            for (let k = 1; k < poly.length; k++) {
+              ctx.lineTo(mapX(poly[k][0]), mapY(poly[k][1]));
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+
+            for (const boundR of [rMin, rMax]) {
+              const bx0 = Math.max(xMin, yMin - boundR);
+              const bx1 = Math.min(xMax, yMax - boundR);
+              if (bx1 > bx0 + 0.02) {
+                ctx.save();
+                ctx.strokeStyle = edge;
+                ctx.lineWidth = 0.9;
+                ctx.beginPath();
+                ctx.moveTo(mapX(bx0), mapY(bx0 + boundR));
+                ctx.lineTo(mapX(bx1), mapY(bx1 + boundR));
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          }
+        }
+        if (rPeak !== null) {
+          const px0 = Math.max(xMin, yMin - rPeak);
+          const px1 = Math.min(xMax, yMax - rPeak);
+          if (px1 > px0 + 0.02) {
+            ctx.save();
+            ctx.strokeStyle = peakStroke;
+            ctx.lineWidth = 1.65;
+            ctx.setLineDash(peakDash);
+            ctx.beginPath();
+            ctx.moveTo(mapX(px0), mapY(px0 + rPeak));
+            ctx.lineTo(mapX(px1), mapY(px1 + rPeak));
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+          }
+        }
+      };
+
+      // Draw PIE (cool teal) then CIE (warm amber/coral) so both bands stay visually crisp
+      paintRatioBand(
+        cloudyRatio.pieRatioMin,
+        cloudyRatio.pieRatioMax,
+        cloudyRatio.pieRatioPeak,
+        pieFill,
+        pieEdge,
+        piePeakStroke,
+        [2.5, 3],
+      );
+      paintRatioBand(
+        cloudyRatio.cieRatioMin,
+        cloudyRatio.cieRatioMax,
+        cloudyRatio.cieRatioPeak,
+        cieFill,
+        cieEdge,
+        ciePeakStroke,
+        [6, 3.5],
+      );
+    }
+
     // Subtle horizontal N_thresh tie-in guide line linking to top covering-fraction slider
     const showFcThreshLine = this.fcThreshold > yMin + 0.08 && this.fcThreshold < yMax - 0.08;
     const fcThreshY = showFcThreshLine ? Math.round(mapY(this.fcThreshold)) + 0.5 : 0;
@@ -5616,7 +6195,130 @@ export class AnalysisView {
       ctx.restore();
     }
 
+    // Pre-compute non-overlapping CLOUDY c17.03 CIE/PIE legend badge placement (top-left vs bottom-right)
+    let activeTagRect: PlotRect | null = null;
+    if (activeScreen) {
+      const { sx, sy, item } = activeScreen;
+      const sign = item.logRatio >= 0 ? '+' : '';
+      const tag = `log Y/X ${sign}${item.logRatio.toFixed(2)}`;
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      const tw = ctx.measureText(tag).width + 10;
+      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
+      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 22, sy - 9.5));
+      activeTagRect = { x: tx, y: ty, w: tw, h: 19 };
+    }
+
+    let cloudyBadgeLayout: {
+      rect: PlotRect;
+      compactSingleRow: boolean;
+      headerText: string;
+      cieText: string | null;
+      pieText: string | null;
+    } | null = null;
+
+    if (cloudyRatio && plot.w >= 175 && plot.h >= 74) {
+      const fmtPeak = (v: number | null): string | null => {
+        if (v === null) return null;
+        return `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
+      };
+      const ciePeakStr = fmtPeak(cloudyRatio.cieRatioPeak);
+      const piePeakStr = fmtPeak(cloudyRatio.pieRatioPeak);
+      const cieText = ciePeakStr !== null ? `CIE ${ciePeakStr}` : null;
+      const pieText = piePeakStr !== null ? `PIE ${piePeakStr}` : null;
+
+      if (cieText !== null || pieText !== null) {
+        const zTag = formatCloudyRatioMetallicityTag(cloudyRatio);
+        const fullHeader = `CLOUDY c17.03  ${zTag}`;
+        const shortHeader = 'CLOUDY c17.03';
+        const compactSingleRow = plot.h < 108;
+
+        ctx.font = `600 11px ${UI_MONO}`;
+        const headerW = ctx.measureText(fullHeader).width;
+        const shortHeaderW = ctx.measureText(shortHeader).width;
+        ctx.font = `600 11.5px ${UI_MONO}`;
+        const swatchW = 16;
+        const cieItemW = cieText ? swatchW + ctx.measureText(cieText).width : 0;
+        const pieItemW = pieText ? swatchW + ctx.measureText(pieText).width : 0;
+        const row2Gap = cieText && pieText ? 10 : 0;
+        const row2W = cieItemW + row2Gap + pieItemW;
+
+        const maxAllowedW = plot.w - 14;
+        let headerText = fullHeader;
+        let bw: number;
+        let bh: number;
+
+        if (compactSingleRow) {
+          const singleFullW = shortHeaderW + 10 + row2W + 14;
+          bw = Math.min(maxAllowedW, Math.max(120, singleFullW));
+          bh = 22;
+          headerText = shortHeader;
+        } else {
+          const desiredW = Math.max(headerW, row2W) + 16;
+          if (desiredW > maxAllowedW) {
+            headerText = shortHeader;
+            bw = Math.min(maxAllowedW, Math.max(shortHeaderW, row2W) + 16);
+          } else {
+            bw = desiredW;
+          }
+          bh = 36;
+        }
+
+        const rectsOverlap = (a: PlotRect, b: PlotRect, pad = 2): boolean =>
+          a.x - pad < b.x + b.w &&
+          a.x + a.w + pad > b.x &&
+          a.y - pad < b.y + b.h &&
+          a.y + a.h + pad > b.y;
+
+        const nThRect: PlotRect | null = showFcThreshLine
+          ? { x: plot.x + plot.w - 78, y: fcThreshY - 20, w: 76, h: 20 }
+          : null;
+        const hintRect: PlotRect | null =
+          !isExport && plot.w >= 260 && plot.h >= 95
+            ? { x: plot.x + 6, y: plot.y + plot.h - 22, w: 280, h: 20 }
+            : null;
+
+        const scoreCorner = (cand: PlotRect, preferBonus: number): number => {
+          let score = preferBonus;
+          for (const sp of screenPts) {
+            if (
+              sp.sx >= cand.x - 5 &&
+              sp.sx <= cand.x + cand.w + 5 &&
+              sp.sy >= cand.y - 5 &&
+              sp.sy <= cand.y + cand.h + 5
+            ) {
+              score += sp.item.pt.isActive ? 250 : 12;
+            }
+          }
+          if (activeTagRect && rectsOverlap(cand, activeTagRect, 4)) score += 600;
+          if (nThRect && rectsOverlap(cand, nThRect, 4)) score += 900;
+          if (hintRect && rectsOverlap(cand, hintRect, 4)) score += 500;
+          return score;
+        };
+
+        const topLeftRect: PlotRect = { x: plot.x + 6, y: plot.y + 6, w: bw, h: bh };
+        const botRightRect: PlotRect = {
+          x: Math.max(plot.x + 6, plot.x + plot.w - bw - 6),
+          y: Math.max(plot.y + 6, plot.y + plot.h - bh - 6),
+          w: bw,
+          h: bh,
+        };
+
+        const tlScore = scoreCorner(topLeftRect, -1);
+        const brScore = scoreCorner(botRightRect, 0);
+        const chosenRect = brScore < tlScore ? botRightRect : topLeftRect;
+
+        cloudyBadgeLayout = {
+          rect: chosenRect,
+          compactSingleRow,
+          headerText,
+          cieText,
+          pieText,
+        };
+      }
+    }
+
     // Paint ratio labels with card-background halo so they stay crisp over scatter points
+    // Skip any decade guide label that would collide with the CLOUDY ratio legend badge
     if (ratioLabels.length > 0) {
       ctx.save();
       ctx.font = `600 11.5px ${UI_MONO}`;
@@ -5626,6 +6328,17 @@ export class AnalysisView {
       ctx.lineWidth = 3;
       ctx.strokeStyle = pal.cardBg;
       for (const lbl of ratioLabels) {
+        if (cloudyBadgeLayout) {
+          const r = cloudyBadgeLayout.rect;
+          if (
+            lbl.x >= r.x - 16 &&
+            lbl.x <= r.x + r.w + 16 &&
+            lbl.y >= r.y - 9 &&
+            lbl.y <= r.y + r.h + 9
+          ) {
+            continue;
+          }
+        }
         ctx.fillStyle = lbl.isPrimary ? pal.contourLabel : pal.textMuted;
         ctx.strokeText(lbl.text, lbl.x, lbl.y);
         ctx.fillText(lbl.text, lbl.x, lbl.y);
@@ -5730,6 +6443,89 @@ export class AnalysisView {
       ctx.textAlign = 'left';
       ctx.textBaseline = 'bottom';
       ctx.fillText('Click any sightline dot to jump 3D ray & spectra', plot.x + 8, plot.y + plot.h - 6);
+    }
+
+    // Paint non-overlapping CLOUDY c17.03 CIE & PIE legend badge with full Dark/Light WCAG contrast parity
+    if (cloudyBadgeLayout) {
+      const { rect: br, compactSingleRow, headerText, cieText, pieText } = cloudyBadgeLayout;
+      const cieFillSw = pal.isLight ? 'rgba(217, 70, 23, 0.24)' : 'rgba(251, 146, 60, 0.28)';
+      const cieStrokeSw = pal.isLight ? '#c2410c' : '#fb923c';
+      const cieTextCol = pal.isLight ? '#9a3412' : '#fdba74';
+      const pieFillSw = pal.isLight ? 'rgba(13, 148, 136, 0.24)' : 'rgba(45, 212, 191, 0.26)';
+      const pieStrokeSw = pal.isLight ? '#0f766e' : '#2dd4bf';
+      const pieTextCol = pal.isLight ? '#115e59' : '#5eead4';
+
+      ctx.save();
+      ctx.fillStyle = pal.isLight ? 'rgba(252, 252, 249, 0.95)' : 'rgba(13, 18, 28, 0.92)';
+      ctx.strokeStyle = pal.isLight ? 'rgba(17, 19, 24, 0.24)' : 'rgba(148, 163, 184, 0.36)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(br.x, br.y, br.w, br.h, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      const drawSwatchItem = (
+        xStart: number,
+        yMid: number,
+        label: string,
+        fillCol: string,
+        lineCol: string,
+        textCol: string,
+        dash: number[],
+      ): number => {
+        ctx.fillStyle = fillCol;
+        ctx.fillRect(xStart, yMid - 4.5, 11, 9);
+        ctx.save();
+        ctx.strokeStyle = lineCol;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash(dash);
+        ctx.beginPath();
+        ctx.moveTo(xStart, yMid);
+        ctx.lineTo(xStart + 11, yMid);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+
+        ctx.font = `600 11.5px ${UI_MONO}`;
+        ctx.fillStyle = textCol;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(label, xStart + 15, yMid + 0.5);
+        return xStart + 15 + ctx.measureText(label).width;
+      };
+
+      if (compactSingleRow) {
+        const yMid = br.y + br.h * 0.5;
+        let curX = br.x + 7;
+        ctx.font = `600 11px ${UI_MONO}`;
+        ctx.fillStyle = pal.isLight ? '#1e293b' : '#e2e8f0';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(headerText, curX, yMid + 0.5);
+        curX += ctx.measureText(headerText).width + 9;
+        if (cieText && curX + 40 < br.x + br.w) {
+          curX = drawSwatchItem(curX, yMid, cieText, cieFillSw, cieStrokeSw, cieTextCol, [4, 2]) + 9;
+        }
+        if (pieText && curX + 40 < br.x + br.w) {
+          drawSwatchItem(curX, yMid, pieText, pieFillSw, pieStrokeSw, pieTextCol, [2, 2]);
+        }
+      } else {
+        ctx.font = `600 11px ${UI_MONO}`;
+        ctx.fillStyle = pal.isLight ? '#1e293b' : '#e2e8f0';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(headerText, br.x + 8, br.y + 10.5);
+
+        let curX = br.x + 8;
+        const yRow2 = br.y + 25.5;
+        if (cieText) {
+          curX = drawSwatchItem(curX, yRow2, cieText, cieFillSw, cieStrokeSw, cieTextCol, [4, 2]) + 10;
+        }
+        if (pieText) {
+          drawSwatchItem(curX, yRow2, pieText, pieFillSw, pieStrokeSw, pieTextCol, [2, 2]);
+        }
+      }
+      ctx.restore();
     }
 
     ctx.restore(); // end ion-ion clip
@@ -6772,12 +7568,29 @@ export class AnalysisView {
       const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
       const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
       const sign = logRatio >= 0 ? '+' : '';
+      let cloudyTag = '';
+      if (this.showCloudyRatio && this.activeCloudyRatio) {
+        const cr = this.activeCloudyRatio;
+        const inCie =
+          cr.cieRatioMin !== null &&
+          cr.cieRatioMax !== null &&
+          logRatio >= cr.cieRatioMin &&
+          logRatio <= cr.cieRatioMax;
+        const inPie =
+          cr.pieRatioMin !== null &&
+          cr.pieRatioMax !== null &&
+          logRatio >= cr.pieRatioMin &&
+          logRatio <= cr.pieRatioMax;
+        if (inCie && inPie) cloudyTag = '  |  CLOUDY CIE/PIE';
+        else if (inCie) cloudyTag = '  |  CLOUDY CIE';
+        else if (inPie) cloudyTag = '  |  CLOUDY PIE';
+      }
       const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${this.selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${this.selectedIon}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}${activeTag}`,
+        `${rayLabel} (${pt.id})  |  b = ${bStr}  |  log N(${this.selectedIonX}) = ${logNX.toFixed(2)}  |  log N(${this.selectedIon}) = ${logNY.toFixed(2)}  |  log(Y/X) = ${sign}${logRatio.toFixed(2)}${cloudyTag}${activeTag}`,
       );
       if (changed) this.draw();
       return;
@@ -6835,6 +7648,7 @@ export class AnalysisView {
       const changed = this.hoveredRadialIdx !== rIdx || this.hoveredPhaseIdx !== null;
       this.hoveredRadialIdx = rIdx;
       this.hoveredPhaseIdx = null;
+      this.clearPhaseVelocityHighlight();
       this.radialCanvas.style.cursor = 'pointer';
 
       const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
@@ -6871,6 +7685,7 @@ export class AnalysisView {
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = pIdx;
       this.phaseCanvas.style.cursor = 'crosshair';
+      this.emitPhaseVelocityHighlight(parcel);
 
       const logP = parcel.logNh + parcel.logT;
       const tag = parcel.ionTag ? `${parcel.ionTag}  |  ` : '';
@@ -6883,11 +7698,12 @@ export class AnalysisView {
         const fVal = sampleCloudyGrid(this.activeCloudySlice, parcel.logNh, parcel.logT);
         cloudyDetail = `  |  f(${this.activeCloudySlice.ion}) = ${fVal >= 0.01 ? fVal.toFixed(2) : '<0.01'}`;
       }
+      const vSign = parcel.vLosKms >= 0 ? '+' : '';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}  |  ${modeDetail}  |  log P/k = ${logP.toFixed(1)}${cloudyDetail}`,
+        `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}  |  ${modeDetail}  |  log P/k = ${logP.toFixed(1)}  |  v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s${cloudyDetail}`,
       );
       if (changed) this.draw();
       return;
@@ -6896,6 +7712,7 @@ export class AnalysisView {
     if (this.hoveredPhaseIdx !== null) {
       this.hoveredPhaseIdx = null;
       this.phaseCanvas.style.cursor = 'default';
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.draw();
     }
@@ -7032,10 +7849,12 @@ export class AnalysisView {
 
   destroy(): void {
     this.clearLosVelocityHighlight();
+    this.clearPhaseVelocityHighlight();
     this.unsubComparison();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();
     this.cloudyAbort?.abort();
+    this.cloudyRatioAbort?.abort();
     this.resizeObserver.disconnect();
   }
 }

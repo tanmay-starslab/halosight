@@ -15,7 +15,9 @@ use axum::{
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
-    ionization::{ion_fraction_slice, CloudyIonSlice, ION_SPECS},
+    ionization::{
+        compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, ION_SPECS,
+    },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
@@ -230,6 +232,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
+        .route("/api/cloudy/ion-ratio", get(cloudy_ion_ratio_handler))
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
@@ -743,6 +746,31 @@ async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Respo
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudyIonRatioQuery {
+    ion_num: String,
+    ion_den: String,
+    #[serde(default)]
+    z: Option<f64>,
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<f64>,
+}
+
+async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Response {
+    let z = q.z.unwrap_or(0.0);
+    let log_z = q.log_z.unwrap_or(-0.5);
+    match compute_cloudy_ion_ratio(&q.ion_num, &q.ion_den, z, log_z) {
+        Some(ratio) => (StatusCode::OK, Json::<CloudyIonRatio>(ratio)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion in ratio '{}/{}'", q.ion_num, q.ion_den),
             })),
         )
             .into_response(),
@@ -5068,5 +5096,99 @@ mod tests {
         let body_b = resp_bad_b.into_body().collect().await.unwrap().to_bytes();
         let err_b: serde_json::Value = serde_json::from_slice(&body_b).unwrap();
         assert!(err_b["error"].as_str().unwrap_or("").contains("Invalid Doppler"));
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_ratio_valid_and_defaults() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-ratio-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Default z=0.0, log_z=-0.5 (0.3 Z_sun CGM) for OVI/HI
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let ratio: CloudyIonRatio = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ratio.ion_num, "OVI");
+        assert_eq!(ratio.ion_den, "HI");
+        assert_eq!(ratio.z, 0.0);
+        assert!((ratio.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
+        assert!(ratio.cie_ratio_min <= ratio.cie_ratio_peak);
+        assert!(ratio.cie_ratio_peak <= ratio.cie_ratio_max);
+        assert!(ratio.pie_ratio_min <= ratio.pie_ratio_peak);
+        assert!(ratio.pie_ratio_peak <= ratio.pie_ratio_max);
+        assert!(
+            (5.2..=5.7).contains(&ratio.cie_peak_log_t),
+            "expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {}",
+            ratio.cie_peak_log_t
+        );
+
+        // 2. Normalized aliases + explicit z and log_z for CIV / SiIV
+        let resp_civ = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=C%20IV%201548&ion_den=SiIV%201394&z=0.5&log_z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_civ.status(), StatusCode::OK);
+        let body_civ = resp_civ.into_body().collect().await.unwrap().to_bytes();
+        let civ_ratio: CloudyIonRatio = serde_json::from_slice(&body_civ).unwrap();
+        assert_eq!(civ_ratio.ion_num, "CIV");
+        assert_eq!(civ_ratio.ion_den, "SiIV");
+        assert!((civ_ratio.z - 0.5).abs() < 1e-12);
+        assert!((civ_ratio.log_z_sun_assumed - 0.0).abs() < 1e-12);
+        assert!((-1.5..=2.5).contains(&civ_ratio.cie_ratio_peak));
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_ratio_rejects_unknown_ion() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-ratio-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_bad_num = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=NotAnIon&ion_den=HI&z=0.0&log_z=-0.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_num.status(), StatusCode::BAD_REQUEST);
+        let body_n = resp_bad_num.into_body().collect().await.unwrap().to_bytes();
+        let err_n: serde_json::Value = serde_json::from_slice(&body_n).unwrap();
+        assert!(err_n["error"].as_str().unwrap_or("").contains("Unknown ion"));
+
+        let resp_bad_den = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=BogusIon&z=0.0&log_z=-0.5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_den.status(), StatusCode::BAD_REQUEST);
+        let body_d = resp_bad_den.into_body().collect().await.unwrap().to_bytes();
+        let err_d: serde_json::Value = serde_json::from_slice(&body_d).unwrap();
+        assert!(err_d["error"].as_str().unwrap_or("").contains("Unknown ion"));
     }
 }

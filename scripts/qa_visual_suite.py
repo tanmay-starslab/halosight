@@ -34,18 +34,20 @@ Chromium:
   - 1D LOS Light Alabaster theme + synchronized crosshair/tooltip hover (`0` middle dots in tooltip, WCAG ink contrast, 0 overlaps, clean Dark restore)
   - Ion Zoom Curve of Growth (`GET /api/kinematics/cog?ion=HI&b=10,25,50`, `[data-zoom-view='cog']`, non-blank curves & markers, 0 middle dots, 0 overlaps)
   - Ion Zoom Curve of Growth Light Alabaster theme (WCAG ink contrast, 0 overlaps, clean switch back to `[data-zoom-view='voigt']` & Dark Obsidian restore)
+  - Ion-Ion Exact CLOUDY c17.03 CIE/PIE Ratio Bands (`GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0`, `[data-cloudy-ratio-toggle]`, Dark & Light Alabaster contrast, 0 middle dots, 0 overlaps)
+  - Accessibility & Keyboard Tab Focus Audit (visible icon-only `<button>` `aria-label`/`title`, visible dialogs `role='dialog'` & `aria-modal='true'`, 0 middle dots across all views, clean keyboard `Tab` focus progression)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (44 steps total):
+Asserts (46 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
   - 0 overlapping header / colorbar / stage overlay / HUD bounding boxes
-  - 0 horizontal overflow on desktop (1440x900) and compact MacBook (1024x700) viewports
+  - 0 horizontal overflow on both desktop (1440x900) and compact MacBook (1024x700) viewports
   - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
 
 Writes a visual screenshot gallery (`index.html`, PNGs) and machine-readable
@@ -5923,6 +5925,618 @@ def run_suite(args: argparse.Namespace) -> int:
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
                                 page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                                 page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 45: Exact CLOUDY c17.03 CIE/PIE Ion-Ratio Bands on Ion-Ion Diagnostics
+                    #          (GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0 -> Analysis Covering & Ratios ->
+                    #           [data-cloudy-ratio-toggle] -> Dark + Light Alabaster contrast, 0 middle dots, 0 overlaps)
+                    def _step_ion_ion_cloudy_ratio_band() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0 returns HTTP 200 JSON
+                        ratio_url = (
+                            f"http://127.0.0.1:{args.port}"
+                            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0.0"
+                        )
+                        with urllib.request.urlopen(ratio_url, timeout=10.0) as resp:
+                            ratio_status = resp.status
+                            ratio_payload = json.loads(resp.read().decode("utf-8"))
+                        if ratio_status != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/ion-ratio returned HTTP {ratio_status}"
+                            )
+                        if ratio_payload.get("ion_num") != "OVI" or ratio_payload.get("ion_den") != "HI":
+                            raise AssertionError(
+                                f"Unexpected ion_num/ion_den in /api/cloudy/ion-ratio: {ratio_payload}"
+                            )
+                        log_z_assumed = float(ratio_payload.get("log_z_sun_assumed", 99.0))
+                        if abs(log_z_assumed - (-0.5)) > 1e-4:
+                            raise AssertionError(
+                                f"Expected default log_z_sun_assumed=-0.5, got {log_z_assumed}"
+                            )
+                        cie_min = float(ratio_payload["cie_ratio_min"])
+                        cie_peak = float(ratio_payload["cie_ratio_peak"])
+                        cie_max = float(ratio_payload["cie_ratio_max"])
+                        cie_log_t = float(ratio_payload["cie_peak_log_t"])
+                        pie_min = float(ratio_payload["pie_ratio_min"])
+                        pie_peak = float(ratio_payload["pie_ratio_peak"])
+                        pie_max = float(ratio_payload["pie_ratio_max"])
+                        pie_log_nh = float(ratio_payload["pie_peak_log_nh"])
+                        if not (cie_min <= cie_peak <= cie_max and pie_min <= pie_peak <= pie_max):
+                            raise AssertionError(
+                                f"Invalid CIE/PIE ratio band ordering: {ratio_payload}"
+                            )
+                        if not (5.2 <= cie_log_t <= 5.7):
+                            raise AssertionError(
+                                f"Expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {cie_log_t}"
+                            )
+                        if not (-7.0 <= pie_log_nh <= -3.0):
+                            raise AssertionError(
+                                f"Expected OVI/HI pie_peak_log_nh in [-7.0, -3.0], got {pie_log_nh}"
+                            )
+
+                        # 2. Ensure Dark Obsidian theme, Split layout, Analysis -> Covering & Ratios
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click()
+                            page.wait_for_timeout(350)
+
+                        fc_btn = page.locator(
+                            ".analysis-root button[data-analysis-mode='fc-ion'], "
+                            ".analysis-root button[data-analysis-mode*='fc' i], "
+                            ".analysis-root button:has-text('Covering'), "
+                            ".analysis-root button:has-text('Ion-Ion'), "
+                            ".analysis-root button:has-text('Ion–Ion')"
+                        ).first
+                        fc_btn.wait_for(state="visible", timeout=10000)
+                        fc_cls = fc_btn.get_attribute("class") or ""
+                        if "active" not in fc_cls and fc_btn.get_attribute("aria-pressed") != "true":
+                            fc_btn.click()
+                            page.wait_for_timeout(450)
+
+                        # 3. Verify [data-cloudy-ratio-toggle] is visible and active
+                        ratio_toggle = page.locator("[data-cloudy-ratio-toggle]").first
+                        ratio_toggle.wait_for(state="visible", timeout=10000)
+                        toggle_info = page.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-cloudy-ratio-toggle]');
+                                if (!el) return null;
+                                const isCheckbox = el instanceof HTMLInputElement && el.type === 'checkbox';
+                                const active = isCheckbox
+                                    ? el.checked
+                                    : (el.classList.contains('active')
+                                       || el.getAttribute('aria-pressed') === 'true'
+                                       || el.getAttribute('data-active') === 'true');
+                                return {
+                                    tag: el.tagName,
+                                    active,
+                                    className: el.className || '',
+                                    ariaPressed: el.getAttribute('aria-pressed'),
+                                    text: (el.textContent || '').trim(),
+                                };
+                            }"""
+                        )
+                        if not toggle_info or not toggle_info.get("active"):
+                            raise AssertionError(
+                                f"Expected [data-cloudy-ratio-toggle] to be active, got: {toggle_info}"
+                            )
+
+                        # 4. Wait for Ion-Ion canvas to render CLOUDY CIE/PIE ratio bands cleanly
+                        canvases_dark = wait_for_fc_ion_ion_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(450)
+
+                        dark_middle_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.analysis-root') || document.body;
+                                const txt = (root && root.innerText) || '';
+                                return (txt.match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if dark_middle_dots > 0:
+                            raise AssertionError(
+                                f"Found {dark_middle_dots} forbidden middle-dot (U+00B7) separator(s) in Dark Ion-Ion CLOUDY ratio view"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_ion_cloudy_ratio_band (dark) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_ion_ratio": {
+                                "status": ratio_status,
+                                "ion_num": ratio_payload.get("ion_num"),
+                                "ion_den": ratio_payload.get("ion_den"),
+                                "z": ratio_payload.get("z"),
+                                "log_z_sun_assumed": log_z_assumed,
+                                "cie_band": [round(cie_min, 3), round(cie_peak, 3), round(cie_max, 3)],
+                                "cie_peak_log_t": round(cie_log_t, 3),
+                                "pie_band": [round(pie_min, 3), round(pie_peak, 3), round(pie_max, 3)],
+                                "pie_peak_log_nh": round(pie_log_nh, 3),
+                            },
+                            "ratio_toggle": toggle_info,
+                            "ion_ion_canvas_dark": canvases_dark["ion_ion"],
+                            "middle_dot_count_dark": 0,
+                        }
+
+                    def _after_ion_ion_cloudy_ratio_band() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Switch to Light Alabaster theme and verify WCAG contrast + 0 overlaps + screenshot
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed in Ion-Ion CLOUDY ratio view: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        canvases_light = wait_for_fc_ion_ion_canvases(page, timeout_ms=15000)
+                        page.wait_for_timeout(350)
+
+                        contrast = check_analysis_light_contrast(page)
+                        if contrast["toolbarBgLum"] < 0.65:
+                            raise AssertionError(
+                                f"Ion-Ion Light toolbar background luminance too dark: {contrast}"
+                            )
+                        if contrast["toolbarContrast"] < 4.5:
+                            raise AssertionError(
+                                f"Ion-Ion Light toolbar WCAG contrast {contrast['toolbarContrast']} < 4.5 ({contrast})"
+                            )
+                        if contrast["canvasCount"] < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 visible canvases in Light Covering & Ratios view, found {contrast['canvasCount']}"
+                            )
+                        bad_canvases = [c for c in contrast["canvases"] if not c.get("ok")]
+                        if bad_canvases:
+                            raise AssertionError(
+                                f"Ion-Ion Light canvases failed WCAG ink contrast check: {bad_canvases}"
+                            )
+
+                        light_middle_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.analysis-root') || document.body;
+                                const txt = (root && root.innerText) || '';
+                                return (txt.match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if light_middle_dots > 0:
+                            raise AssertionError(
+                                f"Found {light_middle_dots} forbidden middle-dot (U+00B7) separator(s) in Light Ion-Ion CLOUDY ratio view"
+                            )
+
+                        light_overlaps = check_layout_overlaps(page, "ion_ion_cloudy_ratio_band_light")
+                        if light_overlaps:
+                            overlap_violations.extend(light_overlaps)
+                            raise AssertionError(
+                                f"Light Ion-Ion CLOUDY ratio view has {len(light_overlaps)} bounding-box overlap(s): {light_overlaps[:4]}"
+                            )
+
+                        light_shot = out_dir / "ion_ion_cloudy_ratio_light.png"
+                        page.screenshot(
+                            path=str(light_shot),
+                            full_page=False,
+                            animations="disabled",
+                            timeout=60000,
+                        )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_ion_cloudy_ratio_band (light) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        # Restore Dark Obsidian theme and Spectra tab cleanly
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian theme after ion_ion_cloudy_ratio_band: {restored_theme!r}"
+                            )
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(200)
+
+                        return {
+                            "light_screenshot": "ion_ion_cloudy_ratio_light.png",
+                            "ion_ion_canvas_light": canvases_light["ion_ion"],
+                            "light_contrast": contrast,
+                            "middle_dot_count_light": 0,
+                            "light_overlap_count": 0,
+                            "restored_theme": restored_theme,
+                        }
+
+                    try:
+                        record_step(
+                            "ion_ion_cloudy_ratio_band",
+                            _step_ion_ion_cloudy_ratio_band,
+                            screenshot_name="ion_ion_cloudy_ratio_dark.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_ion_ion_cloudy_ratio_band,
+                        )
+                    finally:
+                        try:
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                page.wait_for_timeout(250)
+                            spec_btn = page.locator("[data-view='spectra']").first
+                            if spec_btn.count() > 0 and spec_btn.is_visible():
+                                if "active" not in (spec_btn.get_attribute("class") or ""):
+                                    spec_btn.click()
+                                    page.wait_for_timeout(150)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 46: Accessibility & Keyboard Tab Focus Audit
+                    #          (visible icon-only <button> aria-label/title, visible dialogs role='dialog' & aria-modal='true',
+                    #           0 middle dots across all views, and clean keyboard Tab focusability)
+                    def _step_accessibility_keyboard_audit() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        def _audit_visible_icon_buttons(scope_label: str) -> dict[str, Any]:
+                            return page.evaluate(
+                                r"""(scope) => {
+                                    const buttons = Array.from(document.querySelectorAll('button'));
+                                    let visibleCount = 0;
+                                    let iconOnlyCount = 0;
+                                    const offending = [];
+                                    for (const btn of buttons) {
+                                        const cs = getComputedStyle(btn);
+                                        if (
+                                            btn.hidden ||
+                                            btn.closest('[hidden]') ||
+                                            btn.closest('[aria-hidden="true"]') ||
+                                            cs.display === 'none' ||
+                                            cs.visibility === 'hidden' ||
+                                            parseFloat(cs.opacity) < 0.05
+                                        ) {
+                                            continue;
+                                        }
+                                        const r = btn.getBoundingClientRect();
+                                        if (r.width < 4 || r.height < 4) continue;
+                                        visibleCount++;
+
+                                        const rawText = (btn.innerText || btn.textContent || '')
+                                            .replace(/[\u200B-\u200D\uFEFF\s]+/g, '')
+                                            .trim();
+                                        const hasWordText = /[A-Za-z0-9]/.test(rawText);
+                                        if (hasWordText) continue;
+
+                                        iconOnlyCount++;
+                                        const ariaLabel = (btn.getAttribute('aria-label') || '').trim();
+                                        const title = (btn.getAttribute('title') || '').trim();
+                                        const labelledById = (btn.getAttribute('aria-labelledby') || '').trim();
+                                        let labelledByText = '';
+                                        if (labelledById) {
+                                            for (const id of labelledById.split(/\s+/)) {
+                                                const ref = document.getElementById(id);
+                                                if (ref) labelledByText += (ref.textContent || '').trim();
+                                            }
+                                        }
+                                        if (!ariaLabel && !title && !labelledByText) {
+                                            offending.push({
+                                                scope,
+                                                id: btn.id || '',
+                                                className: (btn.className || '').slice(0, 64),
+                                                rawText: rawText.slice(0, 16),
+                                                outerHTML: btn.outerHTML.slice(0, 140),
+                                            });
+                                        }
+                                    }
+                                    return { scope, visibleCount, iconOnlyCount, offending };
+                                }""",
+                                scope_label,
+                            )
+
+                        def _scan_scope_middle_dots(target: Any, scope_label: str) -> list[dict[str, Any]]:
+                            return target.evaluate(
+                                r"""(scope) => {
+                                    const text = (document.body && document.body.innerText) || '';
+                                    const hits = [];
+                                    for (let i = 0; i < text.length; i++) {
+                                        if (text.charCodeAt(i) === 0x00B7) {
+                                            const s = Math.max(0, i - 24);
+                                            const e = Math.min(text.length, i + 24);
+                                            hits.push({
+                                                scope,
+                                                snippet: text.slice(s, e).replace(/\s+/g, ' ').trim(),
+                                            });
+                                            if (hits.length >= 12) break;
+                                        }
+                                    }
+                                    return hits;
+                                }""",
+                                scope_label,
+                            )
+
+                        def _audit_visible_dialogs(context_name: str) -> dict[str, Any]:
+                            return page.evaluate(
+                                r"""(ctx) => {
+                                    const isVisible = (el) => {
+                                        if (!el) return false;
+                                        const cs = getComputedStyle(el);
+                                        if (
+                                            el.hidden ||
+                                            el.closest('[hidden]') ||
+                                            cs.display === 'none' ||
+                                            cs.visibility === 'hidden' ||
+                                            parseFloat(cs.opacity) < 0.05
+                                        ) {
+                                            return false;
+                                        }
+                                        const r = el.getBoundingClientRect();
+                                        return r.width > 40 && r.height > 40;
+                                    };
+                                    const dialogs = Array.from(document.querySelectorAll('[role="dialog"]')).filter(isVisible);
+                                    const invalidDialogs = [];
+                                    for (const d of dialogs) {
+                                        if (d.getAttribute('aria-modal') !== 'true') {
+                                            invalidDialogs.push({
+                                                ctx,
+                                                className: (d.className || '').slice(0, 64),
+                                                role: d.getAttribute('role'),
+                                                ariaModal: d.getAttribute('aria-modal'),
+                                            });
+                                        }
+                                    }
+                                    // Also check known open modal backdrops contain a visible role=dialog + aria-modal=true
+                                    const openBackdrops = Array.from(
+                                        document.querySelectorAll(
+                                            '.modal-backdrop.open, .palette-backdrop.open, .help-backdrop.open, ' +
+                                            '.ion-zoom-backdrop.open, [data-shortcuts-modal].open'
+                                        )
+                                    ).filter(isVisible);
+                                    const missingRoleBackdrops = [];
+                                    for (const bd of openBackdrops) {
+                                        const hasValidDialog =
+                                            (bd.getAttribute('role') === 'dialog' && bd.getAttribute('aria-modal') === 'true') ||
+                                            Boolean(bd.querySelector('[role="dialog"][aria-modal="true"]'));
+                                        if (!hasValidDialog) {
+                                            missingRoleBackdrops.push({
+                                                ctx,
+                                                className: (bd.className || '').slice(0, 64),
+                                            });
+                                        }
+                                    }
+                                    return {
+                                        ctx,
+                                        visibleDialogCount: dialogs.length,
+                                        invalidDialogs,
+                                        missingRoleBackdrops,
+                                    };
+                                }""",
+                                context_name,
+                            )
+
+                        # 1. Audit icon-only buttons & 0 middle dots across all views
+                        icon_btn_violations: list[dict[str, Any]] = []
+                        icon_btn_totals: list[dict[str, Any]] = []
+                        middle_dot_hits: list[dict[str, Any]] = []
+
+                        for view_key, scope_name in [
+                            ("spectra", "host-spectra"),
+                            ("detectability", "host-detectability"),
+                            ("analysis", "host-analysis-radial-phase"),
+                        ]:
+                            btn = page.locator(f"[data-view='{view_key}']").first
+                            if btn.count() > 0 and btn.is_visible():
+                                btn.click()
+                                page.wait_for_timeout(280)
+                            res = _audit_visible_icon_buttons(scope_name)
+                            icon_btn_totals.append(
+                                {
+                                    "scope": scope_name,
+                                    "visible": res["visibleCount"],
+                                    "icon_only": res["iconOnlyCount"],
+                                }
+                            )
+                            icon_btn_violations.extend(res["offending"])
+                            middle_dot_hits.extend(_scan_scope_middle_dots(page, scope_name))
+
+                        # Also sweep Analysis sub-views (Covering & Ratios, LOS Profile)
+                        for mode_val, scope_name in [
+                            ("fc-ion", "host-analysis-fc-ion"),
+                            ("los", "host-analysis-los"),
+                        ]:
+                            mode_btn = page.locator(f".analysis-root [data-analysis-mode='{mode_val}']").first
+                            if mode_btn.count() > 0 and mode_btn.is_visible():
+                                mode_btn.click()
+                                page.wait_for_timeout(300)
+                                res = _audit_visible_icon_buttons(scope_name)
+                                icon_btn_totals.append(
+                                    {
+                                        "scope": scope_name,
+                                        "visible": res["visibleCount"],
+                                        "icon_only": res["iconOnlyCount"],
+                                    }
+                                )
+                                icon_btn_violations.extend(res["offending"])
+                                middle_dot_hits.extend(_scan_scope_middle_dots(page, scope_name))
+
+                        # Restore Spectra view & scan 3D iframe for middle dots
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            spec_btn.click()
+                            page.wait_for_timeout(220)
+
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        middle_dot_hits.extend(_scan_scope_middle_dots(frame, "iframe-3d"))
+
+                        if icon_btn_violations:
+                            raise AssertionError(
+                                f"Found {len(icon_btn_violations)} visible icon-only <button> element(s) missing aria-label/title: {icon_btn_violations[:8]}"
+                            )
+                        if middle_dot_hits:
+                            raise AssertionError(
+                                f"Found {len(middle_dot_hits)} forbidden middle-dot (U+00B7) separator(s) across views: {middle_dot_hits[:8]}"
+                            )
+
+                        # 2. Audit visible dialogs carry role='dialog' and aria-modal='true'
+                        dialog_audits: list[dict[str, Any]] = []
+
+                        # 2a. Keyboard Shortcuts modal via '?'
+                        page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
+                        page.keyboard.press("Shift+Slash")
+                        page.wait_for_timeout(250)
+                        sc_audit = _audit_visible_dialogs("shortcuts-modal")
+                        if sc_audit["visibleDialogCount"] < 1:
+                            # Fallback if Shift+Slash didn't trigger '?' in headless keymap
+                            page.keyboard.type("?")
+                            page.wait_for_timeout(250)
+                            sc_audit = _audit_visible_dialogs("shortcuts-modal")
+                        dialog_audits.append(sc_audit)
+                        if sc_audit["visibleDialogCount"] < 1 or sc_audit["invalidDialogs"] or sc_audit["missingRoleBackdrops"]:
+                            page.keyboard.press("Escape")
+                            raise AssertionError(
+                                f"Shortcuts dialog failed role='dialog' / aria-modal='true' audit: {sc_audit}"
+                            )
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(200)
+
+                        # 2b. Command Palette via Control+k
+                        page.keyboard.press("Control+k")
+                        page.wait_for_timeout(280)
+                        pal_audit = _audit_visible_dialogs("command-palette")
+                        dialog_audits.append(pal_audit)
+                        if pal_audit["visibleDialogCount"] < 1 or pal_audit["invalidDialogs"] or pal_audit["missingRoleBackdrops"]:
+                            page.keyboard.press("Escape")
+                            raise AssertionError(
+                                f"Command Palette failed role='dialog' / aria-modal='true' audit: {pal_audit}"
+                            )
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(200)
+
+                        # 2c. Export & Session modal via [data-open-export] if visible
+                        exp_trigger = page.locator("[data-open-export]").first
+                        if exp_trigger.count() > 0 and exp_trigger.is_visible():
+                            exp_trigger.click()
+                            page.wait_for_timeout(300)
+                            exp_audit = _audit_visible_dialogs("export-modal")
+                            dialog_audits.append(exp_audit)
+                            if exp_audit["visibleDialogCount"] < 1 or exp_audit["invalidDialogs"] or exp_audit["missingRoleBackdrops"]:
+                                page.keyboard.press("Escape")
+                                raise AssertionError(
+                                    f"Export modal failed role='dialog' / aria-modal='true' audit: {exp_audit}"
+                                )
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(200)
+
+                        # 3. Verify clean keyboard Tab focusability
+                        page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
+                        tab_stops: list[dict[str, Any]] = []
+                        distinct_keys: set[str] = set()
+                        for _ in range(8):
+                            page.keyboard.press("Tab")
+                            page.wait_for_timeout(60)
+                            focused = page.evaluate(
+                                """() => {
+                                    const el = document.activeElement;
+                                    if (!el || el === document.body || el === document.documentElement) {
+                                        return { tag: el ? el.tagName : 'NONE', visible: false, key: '' };
+                                    }
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    const visible = cs.display !== 'none' && cs.visibility !== 'hidden' && r.width >= 2 && r.height >= 2;
+                                    const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 40);
+                                    const key = `${el.tagName}:${el.id || ''}:${el.className || ''}:${label}`;
+                                    return {
+                                        tag: el.tagName,
+                                        role: el.getAttribute('role') || '',
+                                        label,
+                                        width: Math.round(r.width),
+                                        height: Math.round(r.height),
+                                        visible,
+                                        key,
+                                    };
+                                }"""
+                            )
+                            tab_stops.append(focused)
+                            if focused.get("visible") and focused.get("key"):
+                                distinct_keys.add(focused["key"])
+
+                        if len(distinct_keys) < 4:
+                            raise AssertionError(
+                                f"Keyboard Tab audit expected >= 4 distinct visible focusable elements, got {len(distinct_keys)}: {tab_stops}"
+                            )
+                        invisible_focus = [
+                            t for t in tab_stops if t.get("tag") not in ("BODY", "HTML", "NONE") and not t.get("visible")
+                        ]
+                        if invisible_focus:
+                            raise AssertionError(
+                                f"Keyboard Tab landed on invisible element(s): {invisible_focus}"
+                            )
+
+                        page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"accessibility_keyboard_audit triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "icon_button_scopes": icon_btn_totals,
+                            "icon_button_violations": 0,
+                            "dialog_audits": dialog_audits,
+                            "middle_dot_count": 0,
+                            "tab_distinct_focus_count": len(distinct_keys),
+                            "tab_sample": [
+                                {"tag": t.get("tag"), "label": t.get("label")}
+                                for t in tab_stops[:6]
+                            ],
+                        }
+
+                    try:
+                        record_step(
+                            "accessibility_keyboard_audit",
+                            _step_accessibility_keyboard_audit,
+                            screenshot_name="a11y_keyboard_audit.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                        )
+                    finally:
+                        try:
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(100)
+                            page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
                         except Exception:  # noqa: BLE001
                             pass
                 finally:
