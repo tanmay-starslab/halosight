@@ -381,14 +381,14 @@ export class HandsFreeController {
         };
         this.calSamples = [];
         this.rebase();
-        this.setStatus('Head tilt orbits · Lean/hand zooms', false);
+        this.setStatus('Head tilt orbits — Lean/hand zooms', false);
       }
       return;
     }
 
     const isHandGesture = motionEnergy / nPix > 1.8;
     if (this.modeEl) {
-      this.modeEl.textContent = isHandGesture ? 'Hand · Orbit/Zoom' : 'Head · Parallax';
+      this.modeEl.textContent = isHandGesture ? 'Hand — Orbit/Zoom' : 'Head — Parallax';
     }
 
     const sign = this.invert ? -1 : 1;

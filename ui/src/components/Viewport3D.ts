@@ -38,14 +38,17 @@ function ensureCameraPresetStyles(): void {
   style.textContent = `
 .cgs-cam-preset-pill {
   position: absolute;
-  top: 48px;
   left: 12px;
+  top: 200px;
   z-index: 15;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 3px;
-  border-radius: 999px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 48px;
+  box-sizing: border-box;
+  gap: 3px;
+  padding: 5px 4px;
+  border-radius: 12px;
   background: rgba(14, 14, 17, 0.78);
   backdrop-filter: blur(20px) saturate(165%);
   -webkit-backdrop-filter: blur(20px) saturate(165%);
@@ -66,14 +69,19 @@ function ensureCameraPresetStyles(): void {
 }
 .cgs-cam-preset-btn {
   appearance: none;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
+  height: 28px;
+  width: 100%;
+  padding: 0;
+  box-sizing: border-box;
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: #d4d4d8;
-  font: 500 10.5px/1 var(--font-sans, system-ui, -apple-system, sans-serif);
-  letter-spacing: 0.01em;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.005em;
   white-space: nowrap;
   cursor: pointer;
   display: inline-flex;
@@ -118,10 +126,10 @@ function ensureCameraPresetStyles(): void {
   outline-color: rgba(154, 101, 8, 0.80);
 }
 .cgs-cam-preset-sep {
-  width: 1px;
-  height: 11px;
+  width: 22px;
+  height: 1px;
   background: rgba(255, 255, 255, 0.12);
-  margin: 0 1px;
+  margin: 2px auto;
   flex-shrink: 0;
 }
 [data-theme="light"] .cgs-cam-preset-sep {
@@ -331,10 +339,10 @@ export class Viewport3D {
     pill.setAttribute('data-camera-preset-pill', '');
 
     const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
-      { preset: 'face-on', label: 'Face', title: 'Face-on view (disk normal) · 1' },
-      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (90° inclination) · 2' },
-      { preset: 'iso', label: 'Iso', title: 'Isometric 35°/45° view · 3' },
-      { preset: 'reset', label: 'Reset', title: 'Reset default home view · 0 / R', sepBefore: true },
+      { preset: 'face-on', label: 'Face', title: 'Face-on view (1)' },
+      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (2)' },
+      { preset: 'iso', label: 'Iso', title: 'Isometric view (3)' },
+      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 or R)', sepBefore: true },
     ];
 
     for (const spec of specs) {
@@ -375,9 +383,12 @@ export class Viewport3D {
 
   private updatePresetPillVisibility(): void {
     if (!this.presetPillEl) return;
-    const width = this.el.clientWidth || 0;
-    const hideForNarrowDrawer = this.drawerOpen && width > 0 && width < 540;
-    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForNarrowDrawer);
+    // Left-docked camera rail (left: 12px, width: 48px) always clears the left-docked
+    // controls drawer (left: 68px); hide only if viewport height cannot fit the vertical rail.
+    const height = this.el.clientHeight || 0;
+    const hideForTinyHeight = height > 0 && height < 340;
+    this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
+    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
   private scheduleReload(): void {

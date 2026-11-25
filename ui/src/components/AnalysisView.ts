@@ -88,6 +88,93 @@ const FC_THRESH_BASE_RANGE: Record<AnalysisIonKey, [number, number]> = {
   FeXVII: [11.5, 17.0],
 };
 
+const ANALYSIS_STYLE_ID = 'cgs-analysis-view-ux-styles';
+const HUMANIST_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+
+function ensureAnalysisViewStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(ANALYSIS_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = ANALYSIS_STYLE_ID;
+  style.textContent = `
+    .analysis-toolbar {
+      padding: 10px 14px;
+      gap: 8px 14px;
+      font-family: ${HUMANIST_SANS};
+    }
+    .analysis-toolbar-group {
+      gap: 8px;
+    }
+    .analysis-toolbar .segmented {
+      padding: 2px;
+      border-radius: 8px;
+    }
+    .analysis-toolbar .segmented-btn {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: ${HUMANIST_SANS};
+      letter-spacing: -0.005em;
+    }
+    .analysis-toolbar-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--text-secondary);
+      font-size: 13px;
+      font-weight: 500;
+      font-family: ${HUMANIST_SANS};
+      white-space: nowrap;
+    }
+    .analysis-toolbar select,
+    .analysis-select {
+      height: 30px;
+      padding: 0 10px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
+    }
+    .analysis-toolbar button:not(.segmented-btn),
+    .analysis-chip {
+      height: 30px;
+      padding: 0 11px;
+      border-radius: 7px;
+      font-size: 13px;
+      font-weight: 500;
+      gap: 6px;
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
+    }
+    .analysis-toolbar-meta {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
+    }
+    .analysis-thresh-val {
+      min-width: 34px;
+      font-size: 13px;
+      color: var(--accent-text);
+      font-weight: 600;
+      text-align: right;
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
+    }
+    .analysis-tooltip {
+      font-family: ${HUMANIST_SANS};
+      font-size: 12.5px;
+      line-height: 1.45;
+      padding: 8px 12px;
+      max-width: 380px;
+      font-variant-numeric: tabular-nums;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 export interface AnalysisViewUpdate {
   state: StudioState;
   spectra: IonSpectrum[];
@@ -111,6 +198,8 @@ interface AnalysisPalette {
   textPrimary: string;
   textSecondary: string;
   textMuted: string;
+  axisLabel: string;
+  tickText: string;
   gold: string;
   goldBright: string;
   goldGlow: string;
@@ -325,8 +414,10 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     borderStrong: css('--border-strong', isLight ? 'rgba(17,19,24,0.28)' : 'rgba(255,255,255,0.165)'),
     gridLine: css('--grid-line', isLight ? 'rgba(17,19,24,0.10)' : 'rgba(255,255,255,0.06)'),
     textPrimary: css('--text-primary', isLight ? '#111318' : '#f4f5f7'),
-    textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#b0b5c0'),
-    textMuted: css('--text-muted', isLight ? '#3f4450' : '#7f8696'),
+    textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#c0c6d2'),
+    textMuted: css('--text-muted', isLight ? '#3f4450' : '#9aa2b2'),
+    axisLabel: isLight ? '#1c2029' : '#e2e6ef',
+    tickText: isLight ? '#2d323e' : '#c5cbd8',
     gold: css('--gold', isLight ? '#9a6508' : '#dca843'),
     goldBright: isLight ? '#c27803' : '#fbbf24',
     goldGlow: isLight ? 'rgba(180, 114, 10, 0.30)' : 'rgba(251, 191, 36, 0.34)',
@@ -341,7 +432,7 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     bandStroke: isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.28)',
     contourStroke: isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(228, 228, 231, 0.24)',
     contourFill: isLight ? 'rgba(17, 19, 24, 0.03)' : 'rgba(255, 255, 255, 0.025)',
-    contourLabel: isLight ? 'rgba(44, 48, 58, 0.78)' : 'rgba(176, 181, 192, 0.78)',
+    contourLabel: isLight ? 'rgba(28, 32, 41, 0.88)' : 'rgba(210, 215, 226, 0.88)',
     isobarStroke: isLight ? 'rgba(17, 19, 24, 0.07)' : 'rgba(255, 255, 255, 0.055)',
     phaseCold: isLight ? '#0284c7' : '#38bdf8',
     phaseWarm: isLight ? '#d97706' : '#fbbf24',
@@ -393,9 +484,9 @@ function phaseColor(logT: number, pal: AnalysisPalette): string {
 }
 
 function phaseName(logT: number): string {
-  if (logT < 4.5) return 'Cold (<10⁴·⁵ K)';
-  if (logT <= 5.5) return 'Cool/Warm (10⁴·⁵–10⁵·⁵ K)';
-  return 'Hot (>10⁵·⁵ K)';
+  if (logT < 4.5) return 'Cold (<10^4.5 K)';
+  if (logT <= 5.5) return 'Cool/Warm (10^4.5–10^5.5 K)';
+  return 'Hot (>10^5.5 K)';
 }
 
 /**
@@ -623,6 +714,7 @@ export class AnalysisView {
 
   constructor(callbacks: AnalysisViewCallbacks) {
     this.callbacks = callbacks;
+    ensureAnalysisViewStyles();
     this.el = document.createElement('div');
     this.el.className = 'analysis-root';
 
@@ -737,7 +829,7 @@ export class AnalysisView {
         : 'rgba(56, 189, 248, 0.14)';
       this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
-      const rayPart = ref.rayLabel ? ` · ${ref.rayLabel}` : '';
+      const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
       this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
     } else {
       this.compareClearBtn.hidden = true;
@@ -836,21 +928,21 @@ export class AnalysisView {
       <div class="analysis-toolbar" data-slot="analysis-bar">
         <div class="analysis-toolbar-group">
           <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
-            <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile + T–nH Phase Diagram">Radial + Phase</button>
-            <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) + Multi-Ion Column Density Diagnostic">f<sub style="font-size:0.78em;vertical-align:-0.18em;line-height:0;">c</sub> + Ion-Ion</button>
+            <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile and T–nH Phase Diagram">Radial &amp; Phase</button>
+            <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(&gt;N_thresh) and Multi-Ion Column Density Diagnostic">Covering Fraction</button>
           </div>
 
-          <label style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;">
+          <label class="analysis-toolbar-label">
             <span data-slot="ion-label">Ion</span>
             <select
               data-slot="ion-select"
               aria-label="Primary analysis ion"
-              class="analysis-select mono"
+              class="analysis-select"
             >${optionsHtml}</select>
           </label>
 
           <span
-            class="analysis-toolbar-meta mono"
+            class="analysis-toolbar-meta"
             data-slot="ray-count"
           >Loading catalog…</span>
         </div>
@@ -871,22 +963,22 @@ export class AnalysisView {
             data-compare-pin
             title="Pin current galaxy &amp; sightline as comparison reference"
           >
-            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
             </svg>
             <span>Pin Ref</span>
           </button>
           <button
             type="button"
-            class="analysis-chip active mono"
+            class="analysis-chip active"
             data-compare-clear
             hidden
-            style="display:none;max-width:168px;"
+            style="display:none;max-width:210px;"
             title="Clear pinned comparison reference"
           >
-            <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
+            <span data-slot="compare-dot" aria-hidden="true" style="width:7px;height:7px;border-radius:50%;flex-shrink:0;"></span>
             <span data-slot="compare-pill-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Ref: —</span>
-            <span aria-hidden="true" style="opacity:0.85;font-weight:700;margin-left:1px;">×</span>
+            <span aria-hidden="true" style="opacity:0.85;font-weight:700;margin-left:2px;">×</span>
           </button>
           <button
             type="button"
@@ -894,7 +986,7 @@ export class AnalysisView {
             data-action="export-png"
             title="Export active Analysis plots as 2× Retina PNG"
           >
-            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/>
             </svg>
             <span>Export PNG</span>
@@ -908,10 +1000,10 @@ export class AnalysisView {
           style="display:none;flex-basis:100%;justify-content:space-between;"
         >
           <label
-            style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;"
+            class="analysis-toolbar-label"
             title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
           >
-            <span class="mono" style="font-size:10px;white-space:nowrap;">log₁₀ N<sub style="font-size:0.76em;vertical-align:-0.18em;line-height:0;">th</sub></span>
+            <span style="white-space:nowrap;">log₁₀ N<sub style="font-size:0.78em;vertical-align:-0.18em;line-height:0;">th</sub></span>
             <input
               type="range"
               class="studio-range"
@@ -921,24 +1013,23 @@ export class AnalysisView {
               max="${initMax.toFixed(1)}"
               step="0.1"
               value="${this.fcThreshold.toFixed(1)}"
-              style="width:88px;flex-shrink:0;"
+              style="width:104px;flex-shrink:0;"
             />
             <span
-              class="mono"
+              class="analysis-thresh-val"
               data-slot="fc-thresh-val"
-              style="min-width:28px;font-size:10px;color:var(--accent-text);font-weight:600;text-align:right;"
             >${this.fcThreshold.toFixed(1)}</span>
           </label>
 
           <label
-            style="display:inline-flex;align-items:center;gap:5px;color:var(--text-secondary);font-size:10.5px;font-weight:500;"
+            class="analysis-toolbar-label"
             title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
           >
             <span>Ion X</span>
             <select
               data-slot="ion-x-select"
               aria-label="Ion-Ion X-axis ion"
-              class="analysis-select mono"
+              class="analysis-select"
             >${optionsXHtml}</select>
           </label>
         </div>
@@ -965,7 +1056,7 @@ export class AnalysisView {
         </section>
         <div
           data-slot="analysis-tooltip"
-          class="analysis-tooltip mono"
+          class="analysis-tooltip"
           aria-hidden="true"
         ></div>
       </div>
@@ -1416,7 +1507,7 @@ export class AnalysisView {
 
       this.radialPoints = pts;
       this.radialIsEstimated = estimatedCount > pts.length * 0.5;
-      const suffix = this.radialIsEstimated ? ' · CLOUDY est.' : '';
+      const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
       this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
       this.syncThresholdSliderBounds();
       this.rebuildIonIonPoints();
@@ -2195,20 +2286,20 @@ export class AnalysisView {
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
 
-    const headerH = isExport ? 26 : 0;
+    const headerH = isExport ? 34 : 0;
     if (isExport) {
       const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
       const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
       const activePt = this.radialPoints.find((p) => p.isActive);
       const bounds = getPhysicalRayBounds(st.activeObject);
       const activeTxt = activePt
-        ? ` · Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
+        ? ` — Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
         : '';
       const modeTxt = isFc
         ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
         : ionOpt.label;
       const refTxt = this.pinnedRef
-        ? ` · vs Ref: ${formatShortCompareLabel(this.pinnedRef.label, this.pinnedRef.rayLabel, 18)}`
+        ? ` — vs Ref: ${formatShortCompareLabel(this.pinnedRef.label, this.pinnedRef.rayLabel, 18)}`
         : '';
       ctx.fillStyle = pal.cardBg;
       ctx.fillRect(0, 0, w, headerH);
@@ -2219,18 +2310,18 @@ export class AnalysisView {
       ctx.lineTo(w, headerH - 0.5);
       ctx.stroke();
 
-      ctx.font = '600 11px Inter, sans-serif';
+      ctx.font = `600 13.5px ${HUMANIST_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        `Cosmic Gas Studio · ${st.activeObject.name} (${st.activeObject.scale}) · ${modeTxt}${refTxt}${activeTxt}`,
-        12,
+        `Cosmic Gas Studio — ${st.activeObject.name} (${st.activeObject.scale}) — ${modeTxt}${refTxt}${activeTxt}`,
+        14,
         headerH / 2,
       );
       ctx.textAlign = 'right';
-      ctx.font = '500 9.5px "JetBrains Mono", monospace';
-      ctx.fillStyle = pal.textMuted;
-      ctx.fillText(u.lastProvenance, w - 12, headerH / 2);
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      ctx.fillStyle = pal.textSecondary;
+      ctx.fillText(u.lastProvenance, w - 14, headerH / 2);
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
     }
@@ -2298,10 +2389,10 @@ export class AnalysisView {
     }
 
     const plot: PlotRect = {
-      x: card.x + 52,
-      y: card.y + 24,
-      w: Math.max(60, card.w - 66),
-      h: Math.max(40, card.h - 56),
+      x: card.x + 64,
+      y: card.y + 34,
+      w: Math.max(60, card.w - 80),
+      h: Math.max(44, card.h - 76),
     };
 
     // Compute optional pinned reference radial median + IQR profile
@@ -2349,10 +2440,11 @@ export class AnalysisView {
     const mapY = (logN: number) => plot.y + (1 - (logN - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
 
     // Header title + non-overlapping compact top-right legend
-    const fullTitleStr = `Radial Column Density · log₁₀ N(${this.selectedIon}) vs. b`;
-    const midTitleStr = `Radial · log₁₀ N(${this.selectedIon}) vs. b`;
+    const fullTitleStr = `Radial Column Density — log₁₀ N(${this.selectedIon}) vs. b`;
+    const midTitleStr = `Radial — log₁₀ N(${this.selectedIon}) vs. b`;
     const shortTitleStr = `log₁₀ N(${this.selectedIon}) vs. b`;
-    const rightEdge = card.x + card.w - 12;
+    const rightEdge = card.x + card.w - 14;
+    const titleY = card.y + 21;
 
     if (hasRefOverlay && ref) {
       const actName14 = formatShortCompareLabel(obj.name, undefined, 13);
@@ -2368,13 +2460,13 @@ export class AnalysisView {
 
       let chosenTitle = shortTitleStr;
       let chosenLegend: { act: string; refLbl: string } | null = null;
-      const legendGap = 10;
+      const legendGap = 12;
 
       outer: for (const tCandidate of titleVariants) {
-        ctx.font = '600 10.5px Inter, sans-serif';
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
         const tw = ctx.measureText(tCandidate).width;
-        const availW = rightEdge - (plot.x + tw + 12);
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        const availW = rightEdge - (plot.x + tw + 14);
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         for (const lv of legendVariants) {
           const totalW = ctx.measureText(lv.act).width + legendGap + ctx.measureText(lv.refLbl).width;
           if (totalW <= availW) {
@@ -2385,45 +2477,86 @@ export class AnalysisView {
         }
       }
 
-      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(chosenTitle, plot.x, card.y + 15.5);
+      ctx.fillText(chosenTitle, plot.x, titleY);
 
       if (chosenLegend) {
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         ctx.textAlign = 'right';
         ctx.fillStyle = pal.compareText;
-        ctx.fillText(chosenLegend.refLbl, rightEdge, card.y + 15);
+        ctx.fillText(chosenLegend.refLbl, rightEdge, titleY);
         const wRef = ctx.measureText(chosenLegend.refLbl).width;
         ctx.fillStyle = pal.activeCompareText;
-        ctx.fillText(chosenLegend.act, rightEdge - wRef - legendGap, card.y + 15);
+        ctx.fillText(chosenLegend.act, rightEdge - wRef - legendGap, titleY);
         ctx.textAlign = 'left';
       }
     } else {
-      ctx.font = '600 10.5px Inter, sans-serif';
+      const titleVariants = [fullTitleStr, midTitleStr, shortTitleStr];
+      const activeLbl = '● Active Ray';
+      const medianLbl = '━ Median (16–84%)';
+      const legendGap = 14;
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      const wActive = ctx.measureText(activeLbl).width;
+      const wMedian = ctx.measureText(medianLbl).width;
+      const fullLegendW = wActive + legendGap + wMedian;
+
+      let chosenTitle = shortTitleStr;
+      let showFullLegend = false;
+      let showCompactLegend = false;
+      for (const tc of titleVariants) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        const tw = ctx.measureText(tc).width;
+        if (plot.x + tw + 16 + fullLegendW <= rightEdge) {
+          chosenTitle = tc;
+          showFullLegend = true;
+          break;
+        }
+      }
+      if (!showFullLegend) {
+        for (const tc of titleVariants) {
+          ctx.font = `600 13px ${HUMANIST_SANS}`;
+          const tw = ctx.measureText(tc).width;
+          if (plot.x + tw + 14 + wActive <= rightEdge) {
+            chosenTitle = tc;
+            showCompactLegend = true;
+            break;
+          }
+        }
+      }
+      if (!showFullLegend && !showCompactLegend) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        chosenTitle = plot.x + ctx.measureText(fullTitleStr).width <= rightEdge
+          ? fullTitleStr
+          : plot.x + ctx.measureText(midTitleStr).width <= rightEdge
+            ? midTitleStr
+            : shortTitleStr;
+      }
+
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(fullTitleStr, plot.x, card.y + 15.5);
+      ctx.fillText(chosenTitle, plot.x, titleY);
 
-      // Compact right legend inside card header
-      if (card.w >= 360) {
+      if (showFullLegend || showCompactLegend) {
         ctx.textAlign = 'right';
-        ctx.font = '500 9px "JetBrains Mono", monospace';
+        ctx.font = `500 12px ${HUMANIST_SANS}`;
         ctx.fillStyle = pal.accentText;
-        ctx.fillText('● Active Ray', rightEdge, card.y + 15);
-        const wActive = ctx.measureText('● Active Ray').width;
-        ctx.fillStyle = pal.medianStroke;
-        ctx.fillText('━ Median (16–84%)', rightEdge - wActive - 12, card.y + 15);
+        ctx.fillText(activeLbl, rightEdge, titleY);
+        if (showFullLegend) {
+          ctx.fillStyle = pal.medianStroke;
+          ctx.fillText(medianLbl, rightEdge - wActive - legendGap, titleY);
+        }
         ctx.textAlign = 'left';
       }
     }
 
     // Plot interior background & gridlines
-    const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
-    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+    const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 84))));
+    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 38))));
 
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
@@ -2471,10 +2604,10 @@ export class AnalysisView {
         ctx.lineTo(rx, plot.y + plot.h);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         ctx.fillStyle = pal.accentText;
-        ctx.textAlign = rx > plot.x + plot.w - 42 ? 'right' : 'left';
-        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 42 ? -4 : 4), plot.y + 11);
+        ctx.textAlign = rx > plot.x + plot.w - 54 ? 'right' : 'left';
+        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 54 ? -5 : 5), plot.y + 16);
         ctx.restore();
       }
     }
@@ -2670,64 +2803,68 @@ export class AnalysisView {
 
       // Compact active callout tag
       const tag = `logN ${pt.logN.toFixed(2)}`;
-      ctx.font = '600 8.5px "JetBrains Mono", monospace';
-      const tw = ctx.measureText(tag).width + 8;
-      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
-      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 19, sy - 7.5));
-      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.94)' : 'rgba(20,18,13,0.92)';
+      ctx.font = `600 12px ${HUMANIST_SANS}`;
+      const tw = ctx.measureText(tag).width + 12;
+      const th = 22;
+      const tx = sx + 12 + tw > plot.x + plot.w - 3 ? Math.max(plot.x + 3, sx - tw - 11) : sx + 11;
+      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - th - 4, sy - th * 0.5));
+      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.95)' : 'rgba(20,18,13,0.94)';
       ctx.strokeStyle = pal.gold;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(tx, ty, tw, 15, 4);
+      ctx.roundRect(tx, ty, tw, th, 5);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = pal.accentText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(tag, tx + 4, ty + 8);
+      ctx.fillText(tag, tx + 6, ty + th * 0.5 + 0.5);
       ctx.restore();
     }
 
     // Subtle "Click any dot to jump sightline" hint in bottom-left of plot if uncluttered
-    if (!isExport && plot.w >= 260 && plot.h >= 95) {
-      ctx.font = '500 8.5px Inter, sans-serif';
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('Click any sightline dot to jump 3D ray & spectra', plot.x + 7, plot.y + plot.h - 5);
+    if (!isExport && plot.w >= 340 && plot.h >= 120) {
+      const hint = 'Click any sightline dot to jump 3D ray & spectra';
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      if (ctx.measureText(hint).width <= plot.w - 16) {
+        ctx.fillStyle = pal.textSecondary;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(hint, plot.x + 8, plot.y + plot.h - 6);
+      }
     }
 
     ctx.restore(); // end radial clip
 
     // X-axis ticks & title
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'center';
     for (const xt of xTicks) {
       const gx = mapX(xt);
       if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 16);
     }
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 25);
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
+    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 35);
 
     // Y-axis ticks & rotated title
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const yt of yTicks) {
       const gy = mapY(yt);
       if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 6, gy);
+      ctx.fillText(formatTickValue(yt), plot.x - 8, gy);
     }
     ctx.save();
-    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.translate(card.x + 16, plot.y + plot.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
     ctx.textAlign = 'center';
     ctx.fillText(`log₁₀ N(${ionOpt.key}) [cm⁻²]`, 0, 0);
     ctx.restore();
@@ -2757,54 +2894,122 @@ export class AnalysisView {
       ctx.stroke();
     }
 
-    const showColorbar = this.phaseColorMode === 'metallicity' && card.w >= 320;
-    const cbWidth = showColorbar ? 42 : 0;
+    const showColorbar = this.phaseColorMode === 'metallicity' && card.w >= 340;
+    const cbWidth = showColorbar ? 60 : 0;
 
     const plot: PlotRect = {
-      x: card.x + 52,
-      y: card.y + 24,
-      w: Math.max(60, card.w - 66 - cbWidth),
-      h: Math.max(40, card.h - 56),
+      x: card.x + 64,
+      y: card.y + 34,
+      w: Math.max(60, card.w - 80 - cbWidth),
+      h: Math.max(44, card.h - 76),
     };
 
     const mapX = (logNh: number) => plot.x + ((logNh - xMin) / (xMax - xMin)) * plot.w;
     const mapY = (logT: number) => plot.y + (1 - (logT - yMin) / (yMax - yMin)) * plot.h;
 
-    // Header title + phase/source legend
-    ctx.font = '600 10.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textPrimary;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
+    // Header title + non-overlapping phase/source legend
     const srcTag = this.phaseFromRustSamples ? 'Voronoi Cells' : 'Multiphase Locus';
-    ctx.fillText(`Sightline T–nH Phase Diagram · ${srcTag}`, plot.x, card.y + 15.5);
+    const fullPhaseTitle = `Sightline T–nH Phase Diagram — ${srcTag}`;
+    const shortPhaseTitle = `T–nH Phase Diagram — ${srcTag}`;
+    const miniPhaseTitle = 'T–nH Phase Diagram';
+    const rightEdge = card.x + card.w - 14;
+    const titleY = card.y + 21;
 
-    if (this.phaseColorMode === 'phase' && card.w >= 380) {
-      const rightEdge = card.x + card.w - 12;
-      ctx.font = '500 9px "JetBrains Mono", monospace';
-      ctx.textAlign = 'right';
+    if (this.phaseColorMode === 'phase') {
       const hotLbl = '● Hot >5.5';
       const warmLbl = '● Warm 4.5–5.5';
       const coldLbl = '● Cold <4.5';
-      ctx.fillStyle = pal.phaseHot;
-      ctx.fillText(hotLbl, rightEdge, card.y + 15);
+      const gap = 12;
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
       const wHot = ctx.measureText(hotLbl).width;
-      ctx.fillStyle = pal.phaseWarm;
-      ctx.fillText(warmLbl, rightEdge - wHot - 10, card.y + 15);
       const wWarm = ctx.measureText(warmLbl).width;
-      ctx.fillStyle = pal.phaseCold;
-      ctx.fillText(coldLbl, rightEdge - wHot - wWarm - 20, card.y + 15);
+      const wCold = ctx.measureText(coldLbl).width;
+      const fullLegW = wHot + wWarm + wCold + gap * 2;
+
+      const candidates = [fullPhaseTitle, shortPhaseTitle, miniPhaseTitle];
+      let chosenTitle = miniPhaseTitle;
+      let showLegend = false;
+      for (const tc of candidates) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        if (plot.x + ctx.measureText(tc).width + 16 + fullLegW <= rightEdge) {
+          chosenTitle = tc;
+          showLegend = true;
+          break;
+        }
+      }
+      if (!showLegend) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        chosenTitle = plot.x + ctx.measureText(fullPhaseTitle).width <= rightEdge
+          ? fullPhaseTitle
+          : plot.x + ctx.measureText(shortPhaseTitle).width <= rightEdge
+            ? shortPhaseTitle
+            : miniPhaseTitle;
+      }
+
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
+      ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
-    } else if (this.phaseColorMode === 'metallicity' && card.w >= 390) {
-      ctx.font = '500 9px "JetBrains Mono", monospace';
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'right';
-      ctx.fillText('◆ Voigt comps · Colored by log₁₀(Z/Z☉)', card.x + card.w - 12, card.y + 15);
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(chosenTitle, plot.x, titleY);
+
+      if (showLegend) {
+        ctx.font = `500 12px ${HUMANIST_SANS}`;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = pal.phaseHot;
+        ctx.fillText(hotLbl, rightEdge, titleY);
+        ctx.fillStyle = pal.phaseWarm;
+        ctx.fillText(warmLbl, rightEdge - wHot - gap, titleY);
+        ctx.fillStyle = pal.phaseCold;
+        ctx.fillText(coldLbl, rightEdge - wHot - wWarm - gap * 2, titleY);
+        ctx.textAlign = 'left';
+      }
+    } else {
+      const legFull = '◆ Voigt comps — Colored by log₁₀(Z/Z☉)';
+      const legShort = '◆ Voigt comps, log₁₀(Z/Z☉)';
+      const legVariants = [legFull, legShort];
+      const candidates = [fullPhaseTitle, shortPhaseTitle, miniPhaseTitle];
+
+      let chosenTitle = miniPhaseTitle;
+      let chosenLeg: string | null = null;
+      outerPhase: for (const tc of candidates) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        const tw = ctx.measureText(tc).width;
+        ctx.font = `500 12px ${HUMANIST_SANS}`;
+        for (const lv of legVariants) {
+          if (plot.x + tw + 16 + ctx.measureText(lv).width <= rightEdge) {
+            chosenTitle = tc;
+            chosenLeg = lv;
+            break outerPhase;
+          }
+        }
+      }
+      if (!chosenLeg) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        chosenTitle = plot.x + ctx.measureText(fullPhaseTitle).width <= rightEdge
+          ? fullPhaseTitle
+          : plot.x + ctx.measureText(shortPhaseTitle).width <= rightEdge
+            ? shortPhaseTitle
+            : miniPhaseTitle;
+      }
+
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
+      ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(chosenTitle, plot.x, titleY);
+
+      if (chosenLeg) {
+        ctx.font = `500 12px ${HUMANIST_SANS}`;
+        ctx.fillStyle = pal.textSecondary;
+        ctx.textAlign = 'right';
+        ctx.fillText(chosenLeg, rightEdge, titleY);
+        ctx.textAlign = 'left';
+      }
     }
 
     // Gridlines
-    const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 68))));
-    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+    const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 82))));
+    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 38))));
 
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
@@ -2974,16 +3179,19 @@ export class AnalysisView {
     // Draw contour labels on top with subtle halo so they stay legible over dense parcel clusters
     if (contourLabels.length > 0) {
       ctx.save();
-      ctx.font = '600 8.5px Inter, sans-serif';
+      ctx.font = `600 12px ${HUMANIST_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineJoin = 'round';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3.5;
       ctx.strokeStyle = pal.cardBg;
       ctx.fillStyle = pal.contourLabel;
       for (const lbl of contourLabels) {
-        ctx.strokeText(lbl.text, lbl.x, lbl.y);
-        ctx.fillText(lbl.text, lbl.x, lbl.y);
+        const halfW = ctx.measureText(lbl.text).width * 0.5 + 6;
+        const clampedX = Math.max(plot.x + halfW, Math.min(plot.x + plot.w - halfW, lbl.x));
+        const clampedY = Math.max(plot.y + 14, Math.min(plot.y + plot.h - 12, lbl.y));
+        ctx.strokeText(lbl.text, clampedX, clampedY);
+        ctx.fillText(lbl.text, clampedX, clampedY);
       }
       ctx.restore();
     }
@@ -2992,10 +3200,10 @@ export class AnalysisView {
 
     // Metallicity Colorbar on right edge of phase plot
     if (showColorbar) {
-      const cbX = plot.x + plot.w + 9;
-      const cbW = 8;
-      const cbY = plot.y + 4;
-      const cbH = Math.max(24, plot.h - 8);
+      const cbX = plot.x + plot.w + 10;
+      const cbW = 9;
+      const cbY = plot.y + 6;
+      const cbH = Math.max(28, plot.h - 12);
       const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
       for (let i = 0; i <= 8; i++) {
         const frac = i / 8;
@@ -3009,44 +3217,44 @@ export class AnalysisView {
       ctx.fill();
       ctx.stroke();
 
-      ctx.font = '500 8px "JetBrains Mono", monospace';
-      ctx.fillStyle = pal.textMuted;
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      ctx.fillStyle = pal.tickText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText('+0.3', cbX + cbW + 3, cbY + 3);
-      ctx.fillText('-1.1', cbX + cbW + 3, cbY + cbH * 0.5);
-      ctx.fillText('-2.5', cbX + cbW + 3, cbY + cbH - 3);
+      ctx.fillText('+0.3', cbX + cbW + 5, cbY + 4);
+      ctx.fillText('-1.1', cbX + cbW + 5, cbY + cbH * 0.5);
+      ctx.fillText('-2.5', cbX + cbW + 5, cbY + cbH - 4);
     }
 
     // X-axis ticks & title
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'center';
     for (const xt of xTicks) {
       const gx = mapX(xt);
       if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 16);
     }
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText('Hydrogen Density  log₁₀ nH  [cm⁻³]', plot.x + plot.w / 2, plot.y + plot.h + 25);
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
+    ctx.fillText('Hydrogen Density  log₁₀ nH  [cm⁻³]', plot.x + plot.w / 2, plot.y + plot.h + 35);
 
     // Y-axis ticks & rotated title
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const yt of yTicks) {
       const gy = mapY(yt);
       if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 6, gy);
+      ctx.fillText(formatTickValue(yt), plot.x - 8, gy);
     }
     ctx.save();
-    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.translate(card.x + 16, plot.y + plot.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
     ctx.textAlign = 'center';
     ctx.fillText('Temperature  log₁₀ T  [K]', 0, 0);
     ctx.restore();
@@ -3078,10 +3286,10 @@ export class AnalysisView {
     }
 
     const plot: PlotRect = {
-      x: card.x + 52,
-      y: card.y + 26,
-      w: Math.max(60, card.w - 66),
-      h: Math.max(40, card.h - 58),
+      x: card.x + 64,
+      y: card.y + 34,
+      w: Math.max(60, card.w - 80),
+      h: Math.max(44, card.h - 76),
     };
 
     // Compute optional pinned reference covering fraction with the exact same N_th slider and ionY
@@ -3115,12 +3323,13 @@ export class AnalysisView {
     const mapY = (fc: number) => plot.y + yPad + (1 - Math.max(0, Math.min(1, fc))) * (plot.h - yPad * 2);
 
     // Header title + top-right legend / overall f_c pill (zero overlap guaranteed)
-    const titleStr = `Radial Covering Fraction · f_c(${ionOpt.key} > 10^${this.fcThreshold.toFixed(1)} cm⁻²)`;
-    const compactTitleStr = `Covering Fraction · f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
+    const titleStr = `Radial Covering Fraction — f_c(${ionOpt.key} > 10^${this.fcThreshold.toFixed(1)} cm⁻²)`;
+    const compactTitleStr = `Covering Fraction — f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
     const miniTitleStr = `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
+    const titleY = card.y + 21;
+    const rightEdge = card.x + card.w - 14;
 
     if (hasRefOverlay && ref && refFcData) {
-      const rightEdge = card.x + card.w - 10;
       const refShort = formatShortCompareLabel(ref.label, undefined, 10);
       const legendPairs: Array<{ act: string; refLbl: string }> = [
         { act: `━ Active ${overallFc.toFixed(2)}`, refLbl: `┅ Ref ${refShort} ${refFcData.overallFc.toFixed(2)}` },
@@ -3128,17 +3337,17 @@ export class AnalysisView {
         { act: '━ Active', refLbl: '┅ Ref' },
       ];
       const titleCandidates = [titleStr, compactTitleStr, miniTitleStr];
-      const sepGap = 10;
+      const sepGap = 12;
 
       let chosenTitle = miniTitleStr;
       let chosenPair: { act: string; refLbl: string } | null = null;
       outerFc: for (const tc of titleCandidates) {
-        ctx.font = '600 10.5px Inter, sans-serif';
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
         const tw = ctx.measureText(tc).width;
-        const availW = rightEdge - (plot.x + tw + 12);
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        const availW = rightEdge - (plot.x + tw + 14);
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         for (const lp of legendPairs) {
-          const pillW = ctx.measureText(lp.act).width + sepGap + ctx.measureText(lp.refLbl).width + 14;
+          const pillW = ctx.measureText(lp.act).width + sepGap + ctx.measureText(lp.refLbl).width + 18;
           if (pillW <= availW) {
             chosenTitle = tc;
             chosenPair = lp;
@@ -3147,76 +3356,102 @@ export class AnalysisView {
         }
       }
 
-      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      ctx.fillText(chosenTitle, plot.x, card.y + 16);
+      ctx.fillText(chosenTitle, plot.x, titleY);
 
       if (chosenPair) {
         ctx.save();
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         const wAct = ctx.measureText(chosenPair.act).width;
         const wRef = ctx.measureText(chosenPair.refLbl).width;
-        const bw = wAct + sepGap + wRef + 14;
-        const bh = 16;
+        const bw = wAct + sepGap + wRef + 18;
+        const bh = 22;
         const bx = rightEdge - bw;
-        const by = card.y + 4.5;
+        const by = card.y + 6;
         ctx.fillStyle = pal.isLight ? 'rgba(244, 244, 238, 0.94)' : 'rgba(22, 24, 30, 0.92)';
         ctx.strokeStyle = pal.borderStrong;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(bx, by, bw, bh, 5);
+        ctx.roundRect(bx, by, bw, bh, 6);
         ctx.fill();
         ctx.stroke();
 
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
         ctx.fillStyle = pal.activeCompareText;
-        ctx.fillText(chosenPair.act, bx + 7, by + bh * 0.5 + 0.5);
+        ctx.fillText(chosenPair.act, bx + 9, by + bh * 0.5 + 0.5);
         ctx.fillStyle = pal.compareText;
-        ctx.fillText(chosenPair.refLbl, bx + 7 + wAct + sepGap, by + bh * 0.5 + 0.5);
+        ctx.fillText(chosenPair.refLbl, bx + 9 + wAct + sepGap, by + bh * 0.5 + 0.5);
         ctx.restore();
       }
     } else {
-      ctx.font = '600 10.5px Inter, sans-serif';
+      const plusErr = Math.max(0, overallHi - overallFc);
+      const minusErr = Math.max(0, overallFc - overallLo);
+      const badgeFull = `Overall f_c = ${overallFc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}), ${overallK}/${overallN}`;
+      const badgeCompact = `f_c = ${overallFc.toFixed(2)} (${overallK}/${overallN})`;
+      const titleCandidates = [titleStr, compactTitleStr, miniTitleStr];
+      const badgeCandidates = overallN > 0 ? [badgeFull, badgeCompact] : [];
+
+      let chosenTitle = miniTitleStr;
+      let chosenBadge: string | null = null;
+      if (badgeCandidates.length > 0) {
+        outerFcSingle: for (const tc of titleCandidates) {
+          ctx.font = `600 13px ${HUMANIST_SANS}`;
+          const tw = ctx.measureText(tc).width;
+          const availW = rightEdge - (plot.x + tw + 14);
+          ctx.font = `600 12px ${HUMANIST_SANS}`;
+          for (const bc of badgeCandidates) {
+            if (ctx.measureText(bc).width + 18 <= availW) {
+              chosenTitle = tc;
+              chosenBadge = bc;
+              break outerFcSingle;
+            }
+          }
+        }
+      }
+      if (!chosenBadge) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        chosenTitle = plot.x + ctx.measureText(titleStr).width <= rightEdge
+          ? titleStr
+          : plot.x + ctx.measureText(compactTitleStr).width <= rightEdge
+            ? compactTitleStr
+            : miniTitleStr;
+      }
+
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
       ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'alphabetic';
-      const useTitle = card.w >= 430 ? titleStr : compactTitleStr;
-      ctx.fillText(useTitle, plot.x, card.y + 16);
+      ctx.fillText(chosenTitle, plot.x, titleY);
 
       // Integrated overall f_c pill badge in top-right header
-      if (overallN > 0) {
-        const plusErr = Math.max(0, overallHi - overallFc);
-        const minusErr = Math.max(0, overallFc - overallLo);
-        const badgeText =
-          card.w >= 470
-            ? `Overall f_c = ${overallFc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${overallK}/${overallN}`
-            : `f_c = ${overallFc.toFixed(2)} (${overallK}/${overallN})`;
+      if (chosenBadge) {
         ctx.save();
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
-        const bw = ctx.measureText(badgeText).width + 12;
-        const bh = 16;
-        const bx = card.x + card.w - 10 - bw;
-        const by = card.y + 4.5;
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
+        const bw = ctx.measureText(chosenBadge).width + 16;
+        const bh = 22;
+        const bx = rightEdge - bw;
+        const by = card.y + 6;
         ctx.fillStyle = pal.accentSoft;
         ctx.strokeStyle = pal.accentBorder;
         ctx.lineWidth = 1;
         ctx.beginPath();
-        ctx.roundRect(bx, by, bw, bh, 5);
+        ctx.roundRect(bx, by, bw, bh, 6);
         ctx.fill();
         ctx.stroke();
         ctx.fillStyle = pal.accentText;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+        ctx.fillText(chosenBadge, bx + bw * 0.5, by + bh * 0.5 + 0.5);
         ctx.restore();
       }
     }
 
     // Gridlines
-    const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 70))));
+    const xTicks = niceTicks(bMin, bMax, Math.min(7, Math.max(4, Math.floor(plot.w / 84))));
     const yTicks = [0, 0.25, 0.5, 0.75, 1.0];
 
     ctx.strokeStyle = pal.gridLine;
@@ -3259,11 +3494,11 @@ export class AnalysisView {
     ctx.lineTo(plot.x + plot.w, yHalf);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.font = '600 8px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
-    ctx.fillText('f_c = 0.5', plot.x + plot.w - 6, yHalf - 3);
+    ctx.fillText('f_c = 0.5', plot.x + plot.w - 8, yHalf - 4);
     ctx.restore();
 
     // Subtle R_200c vertical reference marker when within range
@@ -3283,11 +3518,11 @@ export class AnalysisView {
         ctx.lineTo(rx, plot.y + plot.h);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.font = `600 12px ${HUMANIST_SANS}`;
         ctx.fillStyle = pal.accentText;
-        ctx.textAlign = rx > plot.x + plot.w - 42 ? 'right' : 'left';
+        ctx.textAlign = rx > plot.x + plot.w - 54 ? 'right' : 'left';
         ctx.textBaseline = 'alphabetic';
-        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 42 ? -4 : 4), plot.y + 11);
+        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 54 ? -5 : 5), plot.y + 16);
         ctx.restore();
       }
     }
@@ -3471,13 +3706,13 @@ export class AnalysisView {
         ctx.stroke();
 
         // Subtle k/n sample count label above/below marker on sufficiently wide plots
-        if (plot.w >= 340 && sb.sxHi - sb.sxLo >= 28) {
-          ctx.font = '500 7.5px "JetBrains Mono", monospace';
-          ctx.fillStyle = isHov ? pal.accentText : pal.textMuted;
+        if (plot.w >= 360 && sb.sxHi - sb.sxLo >= 42) {
+          ctx.font = `500 12px ${HUMANIST_SANS}`;
+          ctx.fillStyle = isHov ? pal.accentText : pal.tickText;
           ctx.textAlign = 'center';
-          const putBelow = sb.syHi < plot.y + 15;
+          const putBelow = sb.syHi < plot.y + 20;
           ctx.textBaseline = putBelow ? 'top' : 'bottom';
-          const ly = putBelow ? Math.min(plot.y + plot.h - 11, sb.syLo + 4) : Math.max(plot.y + 11, sb.syHi - 3);
+          const ly = putBelow ? Math.min(plot.y + plot.h - 16, sb.syLo + 5) : Math.max(plot.y + 16, sb.syHi - 4);
           ctx.fillText(`${sb.bin.k}/${sb.bin.n}`, sb.sxMid, ly);
         }
         ctx.restore();
@@ -3485,12 +3720,15 @@ export class AnalysisView {
     }
 
     // Subtle footer hint inside plot
-    if (!isExport && plot.w >= 260 && plot.h >= 95) {
-      ctx.font = '500 8px "JetBrains Mono", monospace';
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('68% Wilson score binomial CI · Drag log₁₀ N_th slider to probe', plot.x + 7, plot.y + plot.h - 4);
+    if (!isExport && plot.w >= 360 && plot.h >= 120) {
+      const hint = '68% Wilson score binomial CI — Drag log₁₀ N_th slider to probe';
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      if (ctx.measureText(hint).width <= plot.w - 16) {
+        ctx.fillStyle = pal.textSecondary;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(hint, plot.x + 8, plot.y + plot.h - 6);
+      }
     }
 
     ctx.restore(); // end covering fraction clip
@@ -3519,32 +3757,32 @@ export class AnalysisView {
 
     // X-axis ticks & title
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'center';
     for (const xt of xTicks) {
       const gx = mapX(xt);
       if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 16);
     }
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 25);
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
+    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 35);
 
     // Y-axis ticks & rotated title
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const yt of yTicks) {
       const gy = mapY(yt);
-      ctx.fillText(yt.toFixed(2), plot.x - 6, gy);
+      ctx.fillText(yt.toFixed(2), plot.x - 8, gy);
     }
     ctx.save();
-    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.translate(card.x + 16, plot.y + plot.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
     ctx.textAlign = 'center';
     ctx.fillText('Covering Fraction  f_c', 0, 0);
     ctx.restore();
@@ -3586,14 +3824,14 @@ export class AnalysisView {
       ctx.stroke();
     }
 
-    const showColorbar = card.w >= 320;
-    const cbWidth = showColorbar ? 46 : 0;
+    const showColorbar = card.w >= 340;
+    const cbWidth = showColorbar ? 60 : 0;
 
     const plot: PlotRect = {
-      x: card.x + 52,
-      y: card.y + 24,
-      w: Math.max(60, card.w - 66 - cbWidth),
-      h: Math.max(40, card.h - 56),
+      x: card.x + 64,
+      y: card.y + 34,
+      w: Math.max(60, card.w - 80 - cbWidth),
+      h: Math.max(44, card.h - 76),
     };
 
     // Determine data ranges
@@ -3637,33 +3875,67 @@ export class AnalysisView {
     const mapX = (v: number) => plot.x + ((v - xMin) / Math.max(1e-9, xMax - xMin)) * plot.w;
     const mapY = (v: number) => plot.y + (1 - (v - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
 
-    // Header title + compact inline legend
-    ctx.font = '600 10.5px Inter, sans-serif';
+    // Header title + non-overlapping inline legend
+    const fullIonTitle = `Ion–Ion Diagnostic — log₁₀ N(${ionYOpt.key}) vs. log₁₀ N(${ionXOpt.key})`;
+    const shortIonTitle = `log₁₀ N(${ionYOpt.key}) vs. log₁₀ N(${ionXOpt.key})`;
+    const rightEdge = card.x + card.w - 14;
+    const titleY = card.y + 21;
+    const actLbl = '● Active Ray';
+    const colorLbl = `Colored by b [${bounds.unit}]`;
+    const legendGap = 14;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    const wAct = ctx.measureText(actLbl).width;
+    const wCol = ctx.measureText(colorLbl).width;
+    const fullLegW = wAct + legendGap + wCol;
+
+    const titleCandidates = [fullIonTitle, shortIonTitle];
+    let chosenTitle = shortIonTitle;
+    let showFullLegend = false;
+    let showCompactLegend = false;
+    for (const tc of titleCandidates) {
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
+      if (plot.x + ctx.measureText(tc).width + 16 + fullLegW <= rightEdge) {
+        chosenTitle = tc;
+        showFullLegend = true;
+        break;
+      }
+    }
+    if (!showFullLegend) {
+      for (const tc of titleCandidates) {
+        ctx.font = `600 13px ${HUMANIST_SANS}`;
+        if (plot.x + ctx.measureText(tc).width + 14 + wAct <= rightEdge) {
+          chosenTitle = tc;
+          showCompactLegend = true;
+          break;
+        }
+      }
+    }
+    if (!showFullLegend && !showCompactLegend) {
+      ctx.font = `600 13px ${HUMANIST_SANS}`;
+      chosenTitle = plot.x + ctx.measureText(fullIonTitle).width <= rightEdge ? fullIonTitle : shortIonTitle;
+    }
+
+    ctx.font = `600 13px ${HUMANIST_SANS}`;
     ctx.fillStyle = pal.textPrimary;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'alphabetic';
-    ctx.fillText(
-      `Ion–Ion Diagnostic · log₁₀ N(${ionYOpt.key}) vs. log₁₀ N(${ionXOpt.key})`,
-      plot.x,
-      card.y + 15.5,
-    );
+    ctx.fillText(chosenTitle, plot.x, titleY);
 
-    if (card.w >= 390) {
-      const rightEdge = card.x + card.w - 12;
-      ctx.font = '500 9px "JetBrains Mono", monospace';
+    if (showFullLegend || showCompactLegend) {
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
       ctx.textAlign = 'right';
       ctx.fillStyle = pal.accentText;
-      const actLbl = '● Active Ray';
-      ctx.fillText(actLbl, rightEdge, card.y + 15);
-      const wAct = ctx.measureText(actLbl).width;
-      ctx.fillStyle = pal.textMuted;
-      ctx.fillText(`Colored by b [${bounds.unit}]`, rightEdge - wAct - 12, card.y + 15);
+      ctx.fillText(actLbl, rightEdge, titleY);
+      if (showFullLegend) {
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(colorLbl, rightEdge - wAct - legendGap, titleY);
+      }
       ctx.textAlign = 'left';
     }
 
     // Gridlines
-    const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 68))));
-    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+    const xTicks = niceTicks(xMin, xMax, Math.min(7, Math.max(4, Math.floor(plot.w / 82))));
+    const yTicks = niceTicks(yMin, yMax, Math.min(6, Math.max(3, Math.floor(plot.h / 38))));
 
     ctx.strokeStyle = pal.gridLine;
     ctx.lineWidth = 1;
@@ -3791,14 +4063,14 @@ export class AnalysisView {
     // Paint ratio labels with card-background halo so they stay crisp over scatter points
     if (ratioLabels.length > 0) {
       ctx.save();
-      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.font = `600 12px ${HUMANIST_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.lineJoin = 'round';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3.5;
       ctx.strokeStyle = pal.cardBg;
       for (const lbl of ratioLabels) {
-        ctx.fillStyle = lbl.isPrimary ? pal.contourLabel : pal.textMuted;
+        ctx.fillStyle = lbl.isPrimary ? pal.contourLabel : pal.tickText;
         ctx.strokeText(lbl.text, lbl.x, lbl.y);
         ctx.fillText(lbl.text, lbl.x, lbl.y);
       }
@@ -3808,16 +4080,16 @@ export class AnalysisView {
     // Paint N_th label over scatter with a crisp card-background halo on the right side
     if (showFcThreshLine) {
       ctx.save();
-      ctx.font = '600 8px "JetBrains Mono", monospace';
+      ctx.font = `600 12px ${HUMANIST_SANS}`;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'bottom';
       ctx.lineJoin = 'round';
-      ctx.lineWidth = 3;
+      ctx.lineWidth = 3.5;
       ctx.strokeStyle = pal.cardBg;
       ctx.fillStyle = pal.accentText;
       const lbl = `N_th ${this.fcThreshold.toFixed(1)}`;
-      ctx.strokeText(lbl, plot.x + plot.w - 6, fcThreshY - 2);
-      ctx.fillText(lbl, plot.x + plot.w - 6, fcThreshY - 2);
+      ctx.strokeText(lbl, plot.x + plot.w - 8, fcThreshY - 3);
+      ctx.fillText(lbl, plot.x + plot.w - 8, fcThreshY - 3);
       ctx.restore();
     }
 
@@ -3877,41 +4149,45 @@ export class AnalysisView {
 
       const sign = item.logRatio >= 0 ? '+' : '';
       const tag = `log Y/X ${sign}${item.logRatio.toFixed(2)}`;
-      ctx.font = '600 8.5px "JetBrains Mono", monospace';
-      const tw = ctx.measureText(tag).width + 8;
-      const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
-      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - 19, sy - 7.5));
-      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.94)' : 'rgba(20,18,13,0.92)';
+      ctx.font = `600 12px ${HUMANIST_SANS}`;
+      const tw = ctx.measureText(tag).width + 12;
+      const th = 22;
+      const tx = sx + 12 + tw > plot.x + plot.w - 3 ? Math.max(plot.x + 3, sx - tw - 11) : sx + 11;
+      const ty = Math.max(plot.y + 4, Math.min(plot.y + plot.h - th - 4, sy - th * 0.5));
+      ctx.fillStyle = pal.isLight ? 'rgba(252,250,242,0.95)' : 'rgba(20,18,13,0.94)';
       ctx.strokeStyle = pal.gold;
       ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.roundRect(tx, ty, tw, 15, 4);
+      ctx.roundRect(tx, ty, tw, th, 5);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = pal.accentText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(tag, tx + 4, ty + 8);
+      ctx.fillText(tag, tx + 6, ty + th * 0.5 + 0.5);
       ctx.restore();
     }
 
     // Subtle click-to-jump hint
-    if (!isExport && plot.w >= 260 && plot.h >= 95) {
-      ctx.font = '500 8.5px Inter, sans-serif';
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('Click any sightline dot to jump 3D ray & spectra', plot.x + 7, plot.y + plot.h - 5);
+    if (!isExport && plot.w >= 340 && plot.h >= 120) {
+      const hint = 'Click any sightline dot to jump 3D ray & spectra';
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      if (ctx.measureText(hint).width <= plot.w - 16) {
+        ctx.fillStyle = pal.textSecondary;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(hint, plot.x + 8, plot.y + plot.h - 6);
+      }
     }
 
     ctx.restore(); // end ion-ion clip
 
     // Impact parameter b colorbar on right edge
     if (showColorbar) {
-      const cbX = plot.x + plot.w + 9;
-      const cbW = 8;
-      const cbY = plot.y + 4;
-      const cbH = Math.max(24, plot.h - 8);
+      const cbX = plot.x + plot.w + 10;
+      const cbW = 9;
+      const cbY = plot.y + 6;
+      const cbH = Math.max(28, plot.h - 12);
       const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
       for (let i = 0; i <= 8; i++) {
         const frac = i / 8;
@@ -3925,44 +4201,44 @@ export class AnalysisView {
       ctx.fill();
       ctx.stroke();
 
-      ctx.font = '500 8px "JetBrains Mono", monospace';
-      ctx.fillStyle = pal.textMuted;
+      ctx.font = `500 12px ${HUMANIST_SANS}`;
+      ctx.fillStyle = pal.tickText;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(formatTickValue(bMax), cbX + cbW + 3, cbY + 3);
-      ctx.fillText(formatTickValue(bMax * 0.5), cbX + cbW + 3, cbY + cbH * 0.5);
-      ctx.fillText('0', cbX + cbW + 3, cbY + cbH - 3);
+      ctx.fillText(formatTickValue(bMax), cbX + cbW + 5, cbY + 4);
+      ctx.fillText(formatTickValue(bMax * 0.5), cbX + cbW + 5, cbY + cbH * 0.5);
+      ctx.fillText('0', cbX + cbW + 5, cbY + cbH - 4);
     }
 
     // X-axis ticks & title
     ctx.textBaseline = 'alphabetic';
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'center';
     for (const xt of xTicks) {
       const gx = mapX(xt);
       if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
-      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 12);
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 16);
     }
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`log₁₀ N(${ionXOpt.key})  [cm⁻²]`, plot.x + plot.w / 2, plot.y + plot.h + 25);
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
+    ctx.fillText(`log₁₀ N(${ionXOpt.key})  [cm⁻²]`, plot.x + plot.w / 2, plot.y + plot.h + 35);
 
     // Y-axis ticks & rotated title
-    ctx.font = '500 9px "JetBrains Mono", monospace';
-    ctx.fillStyle = pal.textMuted;
+    ctx.font = `500 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.tickText;
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (const yt of yTicks) {
       const gy = mapY(yt);
       if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
-      ctx.fillText(formatTickValue(yt), plot.x - 6, gy);
+      ctx.fillText(formatTickValue(yt), plot.x - 8, gy);
     }
     ctx.save();
-    ctx.translate(card.x + 14, plot.y + plot.h / 2);
+    ctx.translate(card.x + 16, plot.y + plot.h / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.font = '600 9.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `600 12px ${HUMANIST_SANS}`;
+    ctx.fillStyle = pal.axisLabel;
     ctx.textAlign = 'center';
     ctx.fillText(`log₁₀ N(${ionYOpt.key})  [cm⁻²]`, 0, 0);
     ctx.restore();
@@ -4101,7 +4377,7 @@ export class AnalysisView {
         this.radialCanvas,
         hit.sxMid,
         hit.syFc,
-        `Annulus #${bIdx + 1} · b = ${bLoStr}–${bHiStr} · f_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${bin.k}/${bin.n} > 10^${this.fcThreshold.toFixed(1)}`,
+        `Annulus #${bIdx + 1} — b = ${bLoStr}–${bHiStr}, f_c = ${bin.fc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}), ${bin.k}/${bin.n} > 10^${this.fcThreshold.toFixed(1)}`,
       );
       if (changed) this.draw();
       return;
@@ -4132,12 +4408,12 @@ export class AnalysisView {
       const bStr = formatPhysicalLength(pt.bPhys, this.ionIonCache.unit, false);
       const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
       const sign = logRatio >= 0 ? '+' : '';
-      const activeTag = pt.isActive ? ' · ACTIVE' : ' · Click to jump';
+      const activeTag = pt.isActive ? ' — ACTIVE' : ' — Click to jump';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id}) · b = ${bStr} · log N(${this.selectedIonX}) = ${logNX.toFixed(2)} · log N(${this.selectedIon}) = ${logNY.toFixed(2)} · log(Y/X) = ${sign}${logRatio.toFixed(2)}${activeTag}`,
+        `${rayLabel} (${pt.id}) — b = ${bStr}, log N(${this.selectedIonX}) = ${logNX.toFixed(2)}, log N(${this.selectedIon}) = ${logNY.toFixed(2)}, log(Y/X) = ${sign}${logRatio.toFixed(2)}${activeTag}`,
       );
       if (changed) this.draw();
       return;
@@ -4176,7 +4452,7 @@ export class AnalysisView {
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id}) · b = ${bStr} · log N(${this.selectedIonX}) = ${logNX.toFixed(2)} · log N(${this.selectedIon}) = ${logNY.toFixed(2)} · log(Y/X) = ${sign}${logRatio.toFixed(2)} · ACTIVE`,
+        `${rayLabel} (${pt.id}) — b = ${bStr}, log N(${this.selectedIonX}) = ${logNX.toFixed(2)}, log N(${this.selectedIon}) = ${logNY.toFixed(2)}, log(Y/X) = ${sign}${logRatio.toFixed(2)} — ACTIVE`,
       );
     }
     this.draw();
@@ -4199,12 +4475,12 @@ export class AnalysisView {
 
       const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
       const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
-      const activeTag = pt.isActive ? ' · ACTIVE' : ' · Click to jump';
+      const activeTag = pt.isActive ? ' — ACTIVE' : ' — Click to jump';
       this.showTooltip(
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id}) · b = ${bStr} · log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
+        `${rayLabel} (${pt.id}) — b = ${bStr}, log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
       );
       if (changed) this.draw();
       return;
@@ -4233,7 +4509,7 @@ export class AnalysisView {
       this.phaseCanvas.style.cursor = 'crosshair';
 
       const logP = parcel.logNh + parcel.logT;
-      const tag = parcel.ionTag ? `${parcel.ionTag} · ` : '';
+      const tag = parcel.ionTag ? `${parcel.ionTag} — ` : '';
       const modeDetail =
         this.phaseColorMode === 'metallicity'
           ? `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`
@@ -4242,7 +4518,7 @@ export class AnalysisView {
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${tag}log nH = ${parcel.logNh.toFixed(2)} · log T = ${parcel.logT.toFixed(2)} · ${modeDetail} · log P/k = ${logP.toFixed(1)}`,
+        `${tag}log nH = ${parcel.logNh.toFixed(2)}, log T = ${parcel.logT.toFixed(2)}, ${modeDetail}, log P/k = ${logP.toFixed(1)}`,
       );
       if (changed) this.draw();
       return;
@@ -4280,7 +4556,7 @@ export class AnalysisView {
         this.radialCanvas,
         hit.sx,
         hit.sy,
-        `${rayLabel} (${pt.id}) · b = ${bStr} · log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)} · ACTIVE`,
+        `${rayLabel} (${pt.id}) — b = ${bStr}, log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)} — ACTIVE`,
       );
     }
     this.draw();

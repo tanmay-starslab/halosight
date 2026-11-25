@@ -60,6 +60,26 @@ export interface TopHeaderActions {
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
 
+let topHeaderStylesInjected = false;
+function ensureTopHeaderStyles(): void {
+  if (topHeaderStylesInjected || typeof document === 'undefined') return;
+  topHeaderStylesInjected = true;
+  if (document.getElementById('cgs-topheader-ux-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-topheader-ux-styles';
+  style.textContent = `
+    .header-breadcrumb .crumb-sep:empty {
+      display: inline-block;
+      width: 1px;
+      height: 12px;
+      background: var(--border-strong);
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
@@ -70,6 +90,7 @@ export class TopHeader {
   private actions: TopHeaderActions;
 
   constructor(actions: TopHeaderActions) {
+    ensureTopHeaderStyles();
     this.actions = actions;
     this.el = document.createElement('header');
     this.el.className = 'top-header';
@@ -247,7 +268,7 @@ export class TopHeader {
 
       <button
         type="button"
-        class="header-breadcrumb mono"
+        class="header-breadcrumb"
         data-slot="breadcrumb"
         data-action="open-palette"
         title="Search 901 Objects, Scales, Fields &amp; Commands (⌘K)"
@@ -534,16 +555,18 @@ export class TopHeader {
 
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ HF SSD';
+    this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
         <span class="crumb-scale">${obj.scale}</span>
-        <span class="crumb-sep">·</span>
-        <span class="crumb-name">${obj.name}</span>
-        <span class="crumb-sep">·</span>
-        <span class="crumb-src">${sourceBadge}</span>
+        <span class="crumb-sep" aria-hidden="true"></span>
+        <span class="crumb-name">${obj.name}</span>${
+          isLocal
+            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">Local HDF5</span>`
+            : ''
+        }
       </span>
-      <span class="kbd crumb-kbd">⌘K</span>
+      <kbd class="kbd crumb-kbd">⌘K</kbd>
     `;
 
     if (this.themeBtn) {

@@ -100,7 +100,7 @@ export function formatShortCompareLabel(
   const base = cleanName || label.trim() || 'Ref';
   const combined =
     rayLabel && rayLabel.trim().length > 0 && base.length + rayLabel.length + 3 <= maxLen
-      ? `${base} · ${rayLabel.trim()}`
+      ? `${base} / ${rayLabel.trim()}`
       : base;
   if (combined.length <= maxLen) return combined;
   return `${combined.slice(0, Math.max(4, maxLen - 1)).trimEnd()}…`;

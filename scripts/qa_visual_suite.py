@@ -29,13 +29,16 @@ Chromium:
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (33 steps total):
+Asserts (36 steps total = 33 regression steps + 3 automated UX guardrails):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
   - 0 overlapping header / colorbar / stage overlay / HUD bounding boxes
   - 0 horizontal overflow on desktop (1440x900) and compact MacBook (1024x700) viewports
   - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
+  - UX Guardrail `zero_middle_dots`: 0 `·` (U+00B7) or `•` (U+2022) separators in visible host & 3D iframe text
+  - UX Guardrail `left_3d_controls` (Jakob's Law): 3D tool rail & controls drawer docked on LEFT edge of 3D stage
+  - UX Guardrail `typography_scale`: body fontSize >= 13.0 px and primary sidebar/tab buttons >= 12.5 px
 
 Writes a visual screenshot gallery (`index.html`, PNGs) and machine-readable
 `report.json` to `--out-dir`.
@@ -1177,6 +1180,265 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
     return violations
 
 
+def check_zero_middle_dots(page: Page) -> dict[str, Any]:
+    """UX Guardrail: Fail if ANY `·` (U+00B7) or `•` (U+2022) appears in visible host or 3D iframe text."""
+    scan_js = r"""() => {
+        const re = /[\u00b7\u2022]/;
+        const text = (document.body && document.body.innerText) || '';
+        const offendingLines = text
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && re.test(line));
+        const offendingNodes = [];
+        if (document.body) {
+            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            let node;
+            while ((node = walker.nextNode())) {
+                const val = node.nodeValue || '';
+                if (!re.test(val)) continue;
+                const el = node.parentElement;
+                if (!el) continue;
+                const cs = getComputedStyle(el);
+                if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) {
+                    continue;
+                }
+                const r = el.getBoundingClientRect();
+                if (r.width < 1 || r.height < 1) continue;
+                offendingNodes.push({
+                    tag: el.tagName.toLowerCase(),
+                    id: el.id || '',
+                    className: String(el.className || '').slice(0, 64),
+                    text: val.trim().slice(0, 140),
+                });
+                if (offendingNodes.length >= 25) break;
+            }
+        }
+        return {
+            scannedChars: text.length,
+            hasDots: re.test(text),
+            offendingLines: offendingLines.slice(0, 25),
+            offendingNodes,
+        };
+    }"""
+
+    host_res = page.evaluate(scan_js)
+    iframe_res: dict[str, Any] = {
+        "present": False,
+        "scannedChars": 0,
+        "hasDots": False,
+        "offendingLines": [],
+        "offendingNodes": [],
+    }
+    iframe_handle = page.locator("iframe.local3d-iframe").first.element_handle()
+    if iframe_handle is not None:
+        frame = iframe_handle.content_frame()
+        if frame is not None:
+            iframe_res = frame.evaluate(scan_js)
+            iframe_res["present"] = True
+
+    if host_res["hasDots"] or iframe_res.get("hasDots"):
+        raise AssertionError(
+            "UX Guardrail `zero_middle_dots` FAILED — found forbidden '·' (U+00B7) or '•' (U+2022) "
+            f"in visible UI text: host_lines={host_res['offendingLines'][:5]}, "
+            f"host_nodes={host_res['offendingNodes'][:5]}, "
+            f"iframe_lines={iframe_res.get('offendingLines', [])[:5]}, "
+            f"iframe_nodes={iframe_res.get('offendingNodes', [])[:5]}"
+        )
+    return {
+        "host_scanned_chars": host_res["scannedChars"],
+        "iframe_present": iframe_res.get("present", False),
+        "iframe_scanned_chars": iframe_res.get("scannedChars", 0),
+        "offending_count": 0,
+    }
+
+
+def check_left_3d_controls(page: Page, timeout_ms: int = 15000) -> dict[str, Any]:
+    """UX Guardrail (Jakob's Law): Verify 3D tool rail & Controls drawer are docked on the LEFT edge."""
+    frame = get_3d_frame(page, timeout_ms=timeout_ms)
+
+    # Ensure drawer starts closed so we measure the docked left rail cleanly first
+    if frame.locator("#v3d-controls-drawer.open").count() > 0:
+        close_btn = frame.locator("#pill-close-drawer").first
+        if close_btn.count() > 0 and close_btn.is_visible():
+            close_btn.click()
+        else:
+            frame.locator("#pill-controls").first.click()
+        page.wait_for_timeout(300)
+
+    rail_metrics = frame.evaluate(
+        """() => {
+            const stage = document.getElementById('v3d-stage') || document.body;
+            const stageRect = stage.getBoundingClientRect();
+            const pill = document.querySelector('.v3d-float-pill') || document.getElementById('pill-controls');
+            const btn = document.getElementById('pill-controls') || pill;
+            if (!pill || !btn) {
+                return { found: false };
+            }
+            const pr = pill.getBoundingClientRect();
+            const br = btn.getBoundingClientRect();
+            const rel = (r) => ({
+                left: +(r.left - stageRect.left).toFixed(1),
+                top: +(r.top - stageRect.top).toFixed(1),
+                right: +(r.right - stageRect.left).toFixed(1),
+                bottom: +(r.bottom - stageRect.top).toFixed(1),
+                width: +r.width.toFixed(1),
+                height: +r.height.toFixed(1),
+            });
+            return {
+                found: true,
+                stageRect: {
+                    width: +stageRect.width.toFixed(1),
+                    height: +stageRect.height.toFixed(1),
+                },
+                pillRect: rel(pr),
+                controlsBtnRect: rel(br),
+            };
+        }"""
+    )
+
+    if not rail_metrics or not rail_metrics.get("found"):
+        raise AssertionError("UX Guardrail `left_3d_controls` FAILED — #pill-controls / .v3d-float-pill not found")
+
+    stage_w = float(rail_metrics["stageRect"]["width"])
+    stage_h = float(rail_metrics["stageRect"]["height"])
+    pill_r = rail_metrics["pillRect"]
+    btn_r = rail_metrics["controlsBtnRect"]
+    left_limit = stage_w * 0.25
+    bottom_limit = stage_h - 40.0
+
+    if pill_r["left"] >= left_limit or btn_r["left"] >= left_limit:
+        raise AssertionError(
+            f"UX Guardrail `left_3d_controls` FAILED — 3D tool rail not docked on LEFT side "
+            f"(pill.left={pill_r['left']}, btn.left={btn_r['left']} must be < {left_limit:.1f}; stage={rail_metrics['stageRect']})"
+        )
+    if pill_r["bottom"] >= bottom_limit or btn_r["bottom"] >= bottom_limit:
+        raise AssertionError(
+            f"UX Guardrail `left_3d_controls` FAILED — 3D tool rail is sitting at the bottom edge "
+            f"(pill.bottom={pill_r['bottom']}, btn.bottom={btn_r['bottom']} must be < {bottom_limit:.1f}; stage={rail_metrics['stageRect']})"
+        )
+
+    # Open #v3d-controls-drawer and verify it opens on the LEFT half
+    frame.locator("#pill-controls").first.click()
+    drawer = frame.locator("#v3d-controls-drawer.open")
+    drawer.wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_timeout(350)
+
+    drawer_metrics = frame.evaluate(
+        """() => {
+            const stage = document.getElementById('v3d-stage') || document.body;
+            const stageRect = stage.getBoundingClientRect();
+            const d = document.querySelector('#v3d-controls-drawer.open') || document.getElementById('v3d-controls-drawer');
+            if (!d) return { found: false };
+            const r = d.getBoundingClientRect();
+            return {
+                found: true,
+                stageRect: {
+                    width: +stageRect.width.toFixed(1),
+                    height: +stageRect.height.toFixed(1),
+                },
+                drawerRect: {
+                    left: +(r.left - stageRect.left).toFixed(1),
+                    top: +(r.top - stageRect.top).toFixed(1),
+                    right: +(r.right - stageRect.left).toFixed(1),
+                    bottom: +(r.bottom - stageRect.top).toFixed(1),
+                    width: +r.width.toFixed(1),
+                    height: +r.height.toFixed(1),
+                },
+            };
+        }"""
+    )
+
+    if not drawer_metrics or not drawer_metrics.get("found"):
+        raise AssertionError("UX Guardrail `left_3d_controls` FAILED — #v3d-controls-drawer did not open")
+
+    drawer_r = drawer_metrics["drawerRect"]
+    drawer_left_limit = float(drawer_metrics["stageRect"]["width"]) * 0.35
+    if drawer_r["left"] >= drawer_left_limit or drawer_r["width"] < 120:
+        raise AssertionError(
+            f"UX Guardrail `left_3d_controls` FAILED — #v3d-controls-drawer did not open on LEFT half "
+            f"(drawer.left={drawer_r['left']} must be < {drawer_left_limit:.1f}, width={drawer_r['width']}; "
+            f"stage={drawer_metrics['stageRect']})"
+        )
+
+    return {
+        "stage": rail_metrics["stageRect"],
+        "pill_rect": pill_r,
+        "controls_btn_rect": btn_r,
+        "drawer_rect": drawer_r,
+        "left_limit_px": round(left_limit, 1),
+        "bottom_limit_px": round(bottom_limit, 1),
+        "drawer_left_limit_px": round(drawer_left_limit, 1),
+    }
+
+
+def check_typography_scale(page: Page) -> dict[str, Any]:
+    """UX Guardrail: Verify document.body fontSize >= 13.0 px and primary sidebar/tab buttons >= 12.5 px."""
+    metrics = page.evaluate(
+        """() => {
+            const bodyFontPx = parseFloat(getComputedStyle(document.body).fontSize) || 0;
+            const groups = [
+                ['sidebar_scale_pills', '.scale-rail .rail-scale-pill'],
+                ['header_layout_tabs', '.top-header .segmented-btn'],
+                ['header_menu_triggers', '.top-header .menu-trigger'],
+                ['spectra_view_tabs', '.spectra-toolbar [data-view], .spectra-root [data-view]'],
+            ];
+            const samples = [];
+            const violations = [];
+            for (const [groupName, sel] of groups) {
+                for (const el of document.querySelectorAll(sel)) {
+                    const cs = getComputedStyle(el);
+                    if (
+                        el.hidden ||
+                        el.closest('[hidden]') ||
+                        cs.display === 'none' ||
+                        cs.visibility === 'hidden' ||
+                        parseFloat(cs.opacity) < 0.05
+                    ) {
+                        continue;
+                    }
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) continue;
+                    const px = parseFloat(cs.fontSize) || 0;
+                    const item = {
+                        group: groupName,
+                        text: (el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 32),
+                        fontSizePx: +px.toFixed(2),
+                    };
+                    samples.push(item);
+                    if (px < 12.5) {
+                        violations.push(item);
+                    }
+                }
+            }
+            const minButtonPx = samples.length
+                ? Math.min(...samples.map((s) => s.fontSizePx))
+                : 0;
+            return {
+                bodyFontPx: +bodyFontPx.toFixed(2),
+                checkedButtons: samples.length,
+                minButtonPx: +minButtonPx.toFixed(2),
+                violations,
+                samples: samples.slice(0, 20),
+            };
+        }"""
+    )
+
+    if metrics["bodyFontPx"] < 13.0:
+        raise AssertionError(
+            f"UX Guardrail `typography_scale` FAILED — document.body fontSize {metrics['bodyFontPx']} px < 13.0 px"
+        )
+    if metrics["checkedButtons"] < 4:
+        raise AssertionError(
+            f"UX Guardrail `typography_scale` FAILED — expected >= 4 primary sidebar/tab buttons, found {metrics['checkedButtons']}"
+        )
+    if metrics["violations"]:
+        raise AssertionError(
+            "UX Guardrail `typography_scale` FAILED — primary sidebar/tab buttons below 12.5 px: "
+            f"{metrics['violations']}"
+        )
+    return metrics
+
+
 def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
     """Generate a self-contained visual regression gallery HTML page in `out_dir`."""
     passed = report["summary"]["all_passed"]
@@ -1202,7 +1464,7 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
             <article class="card">
               <div class="card-head">
                 <span class="name">{html.escape(step["name"])}</span>
-                <span class="pill" style="background:{col}">{html.escape(st.upper())} · {step["duration_ms"]:.0f} ms</span>
+                <span class="pill" style="background:{col}">{html.escape(st.upper())} — {step["duration_ms"]:.0f} ms</span>
               </div>
               {img_html}
               {err_html}
@@ -1553,7 +1815,11 @@ def run_suite(args: argparse.Namespace) -> int:
                 page.on("response", _on_response)
 
                 def select_scale(scale_id: str) -> dict[str, Any]:
-                    btn = page.locator(f".rail-scale-pill:has(.scale-badge:text-is('{scale_id}'))").first
+                    btn = page.locator(
+                        f".rail-scale-pill[data-scale='{scale_id}'], "
+                        f".rail-scale-pill:has(.scale-badge:text-is('{scale_id}')), "
+                        f".rail-scale-pill:has-text('{scale_id}')"
+                    ).first
                     btn.wait_for(state="visible")
                     is_active = "active" in (btn.get_attribute("class") or "")
                     if not is_active:
@@ -1597,6 +1863,47 @@ def run_suite(args: argparse.Namespace) -> int:
                         screenshot_name="01_cgm_dark.png",
                         page_ref=page,
                         check_overlaps=True,
+                    )
+
+                    # UX Guardrail 1: Zero Middle Dots (U+00B7 / U+2022) in visible host & 3D iframe text
+                    record_step(
+                        "zero_middle_dots",
+                        lambda: check_zero_middle_dots(page),
+                        page_ref=page,
+                    )
+
+                    # UX Guardrail 2: Left-Edge 3D Controls & Left-Half Controls Drawer (Jakob's Law)
+                    def _after_left_3d_controls() -> dict[str, Any]:
+                        try:
+                            fr = get_3d_frame(page, timeout_ms=8000)
+                            if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                                close_btn = fr.locator("#pill-close-drawer").first
+                                if close_btn.count() > 0 and close_btn.is_visible():
+                                    close_btn.click()
+                                else:
+                                    fr.locator("#pill-controls").first.click()
+                                page.wait_for_timeout(300)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"drawer_reset_closed": True}
+
+                    try:
+                        record_step(
+                            "left_3d_controls",
+                            lambda: check_left_3d_controls(page, timeout_ms=int(args.timeout * 1000)),
+                            screenshot_name="02_left_3d_controls.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_left_3d_controls,
+                        )
+                    finally:
+                        _after_left_3d_controls()
+
+                    # UX Guardrail 3: Readable Typography Scale (body >= 13.0px, primary sidebar/tab buttons >= 12.5px)
+                    record_step(
+                        "typography_scale",
+                        lambda: check_typography_scale(page),
+                        page_ref=page,
                     )
 
                     # Step 3: Open 3D Controls Drawer (already on CGM — no redundant reload)
@@ -1662,7 +1969,11 @@ def run_suite(args: argparse.Namespace) -> int:
                     try:
                         fr = get_3d_frame(page, timeout_ms=8000)
                         if fr.locator("#v3d-controls-drawer.open").count() > 0:
-                            fr.locator("#pill-close-drawer").click()
+                            close_btn = fr.locator("#pill-close-drawer").first
+                            if close_btn.count() > 0 and close_btn.is_visible():
+                                close_btn.click()
+                            else:
+                                fr.locator("#pill-controls").first.click()
                             page.wait_for_timeout(300)
                     except Exception:  # noqa: BLE001
                         pass
@@ -1675,7 +1986,10 @@ def run_suite(args: argparse.Namespace) -> int:
                         if "active" not in (det_btn.get_attribute("class") or ""):
                             raise AssertionError("Detectability button did not become active")
                         hidden_chips = page.evaluate(
-                            "() => Array.from(document.querySelectorAll('[data-profile-only]')).every(el => el.hidden)"
+                            """() => Array.from(document.querySelectorAll('[data-profile-only]')).every((el) => {
+                                const cs = getComputedStyle(el);
+                                return el.hidden || Boolean(el.closest('[hidden]')) || cs.display === 'none' || cs.visibility === 'hidden';
+                            })"""
                         )
                         if not hidden_chips:
                             raise AssertionError("Profile-only chips should be hidden in Detectability mode")
@@ -1961,7 +2275,11 @@ def run_suite(args: argparse.Namespace) -> int:
                             page.wait_for_timeout(200)
 
                         saved_pill = page.locator(
-                            ".scale-rail .suite-pill-saved, .scale-rail .suite-pill:has-text('Saved')"
+                            ".scale-rail [data-action='toggle-saved'], "
+                            ".scale-rail [data-slot='saved-btn'], "
+                            ".scale-rail .rail-saved-btn, "
+                            ".scale-rail .suite-pill-saved, "
+                            ".scale-rail button:has-text('Saved')"
                         ).first
                         saved_pill.wait_for(state="visible", timeout=5000)
                         saved_pill.click()
@@ -1980,7 +2298,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         }
 
                     def _after_favorites_bookmark() -> dict[str, Any]:
-                        # Unbookmark the item and restore All filter
+                        # Unbookmark the item and restore All / unfiltered catalog view
                         saved_item = page.locator(".scale-rail .rail-object-list .object-item").first
                         if saved_item.count() > 0:
                             saved_item.hover()
@@ -1990,9 +2308,41 @@ def run_suite(args: argparse.Namespace) -> int:
                             if fav_btn.count() > 0 and fav_btn.get_attribute("aria-pressed") == "true":
                                 fav_btn.click()
                                 page.wait_for_timeout(150)
+
                         all_pill = page.locator(".scale-rail .suite-pill:text-is('All')").first
-                        all_pill.click()
-                        page.wait_for_timeout(200)
+                        if all_pill.count() > 0 and all_pill.is_visible():
+                            all_pill.click()
+                            page.wait_for_timeout(200)
+                        else:
+                            saved_btn = page.locator(
+                                ".scale-rail [data-action='toggle-saved'], "
+                                ".scale-rail [data-slot='saved-btn'], "
+                                ".scale-rail .rail-saved-btn, "
+                                ".scale-rail .suite-pill-saved, "
+                                ".scale-rail button:has-text('Saved')"
+                            ).first
+                            if saved_btn.count() > 0 and saved_btn.is_visible():
+                                cls = saved_btn.get_attribute("class") or ""
+                                pressed = saved_btn.get_attribute("aria-pressed") or ""
+                                if "active" in cls or pressed == "true":
+                                    saved_btn.click()
+                                    page.wait_for_timeout(200)
+                            suite_sel = page.locator(
+                                ".scale-rail [data-slot='suite-select'], "
+                                ".scale-rail select.rail-suite-select, "
+                                ".scale-rail select[aria-label*='suite' i]"
+                            ).first
+                            if suite_sel.count() > 0 and suite_sel.is_visible():
+                                opts = suite_sel.evaluate(
+                                    "el => Array.from(el.options).map(o => o.value)"
+                                )
+                                if "ALL" in opts:
+                                    suite_sel.select_option("ALL")
+                                    page.wait_for_timeout(200)
+                                elif opts:
+                                    suite_sel.select_option(opts[0])
+                                    page.wait_for_timeout(200)
+
                         restored_count = page.locator(".scale-rail .rail-object-list .object-item").count()
                         if restored_count <= 1:
                             raise AssertionError(
@@ -2683,9 +3033,17 @@ def run_suite(args: argparse.Namespace) -> int:
                             dialog.locator("[data-action='submit-path']").click()
                             # 2M-cell HDF5 KD-tree ingest can take a few seconds
                             dialog.wait_for(state="hidden", timeout=max(45000, int(args.timeout * 1000)))
-                            page.locator(
-                                ".header-breadcrumb .crumb-src:has-text('Rust Local HDF5')"
-                            ).wait_for(state="visible", timeout=15000)
+                            page.wait_for_function(
+                                """() => {
+                                    const crumb = document.querySelector('.header-breadcrumb');
+                                    if (crumb && crumb.getAttribute('data-source') === 'rust-local') return true;
+                                    const src = document.querySelector('.header-breadcrumb .crumb-src');
+                                    if (src && /local\\s*hdf5/i.test(src.textContent || '')) return true;
+                                    const sb = document.querySelector('.status-bar [data-slot="snapshot"]');
+                                    return Boolean(sb && /local\\s*hdf5/i.test(sb.textContent || ''));
+                                }""",
+                                timeout=15000,
+                            )
                             frame = get_3d_frame(page, timeout_ms=max(45000, int(args.timeout * 1000)))
                             wait_for_spectra_canvas(page, timeout_ms=20000)
                             try:
@@ -2743,7 +3101,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             ".header-breadcrumb .crumb-scale:text-is('ICM')"
                         ).wait_for(state="visible", timeout=15000)
                         icm_pill = page.locator(
-                            ".rail-scale-pill:has(.scale-badge:text-is('ICM'))"
+                            ".rail-scale-pill[data-scale='ICM'], "
+                            ".rail-scale-pill:has(.scale-badge:text-is('ICM')), "
+                            ".rail-scale-pill:has-text('ICM')"
                         ).first
                         icm_pill.wait_for(state="visible", timeout=10000)
                         if "active" not in (icm_pill.get_attribute("class") or ""):
@@ -3971,7 +4331,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             select_scale("CGM")
 
                         def _read_active_title() -> str:
-                            obj_el = page.locator(".header-breadcrumb .crumb-obj").first
+                            obj_el = page.locator(
+                                ".header-breadcrumb .crumb-name, .header-breadcrumb .crumb-obj"
+                            ).first
                             if obj_el.count() > 0:
                                 txt = (obj_el.inner_text() or "").strip()
                                 if txt:
@@ -4005,7 +4367,10 @@ def run_suite(args: argparse.Namespace) -> int:
                         chosen_item.click()
                         page.wait_for_function(
                             """(prev) => {
-                                const el = document.querySelector('.header-breadcrumb .crumb-obj') || document.querySelector('.header-breadcrumb');
+                                const el =
+                                    document.querySelector('.header-breadcrumb .crumb-name') ||
+                                    document.querySelector('.header-breadcrumb .crumb-obj') ||
+                                    document.querySelector('.header-breadcrumb');
                                 const cur = (el?.innerText || '').trim();
                                 return Boolean(cur && cur !== prev);
                             }""",
@@ -4027,7 +4392,10 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.keyboard.press("Alt+ArrowLeft")
                         page.wait_for_function(
                             """(expected) => {
-                                const el = document.querySelector('.header-breadcrumb .crumb-obj') || document.querySelector('.header-breadcrumb');
+                                const el =
+                                    document.querySelector('.header-breadcrumb .crumb-name') ||
+                                    document.querySelector('.header-breadcrumb .crumb-obj') ||
+                                    document.querySelector('.header-breadcrumb');
                                 const cur = (el?.innerText || '').trim();
                                 return cur === expected;
                             }""",
@@ -4093,6 +4461,12 @@ def run_suite(args: argparse.Namespace) -> int:
         and bool(ssd_metrics.get("passed"))
     )
 
+    guardrail_names = ("zero_middle_dots", "left_3d_controls", "typography_scale")
+    ux_guardrails = {
+        g: next((s.status for s in steps if s.name == g), "missing")
+        for g in guardrail_names
+    }
+
     report = {
         "summary": {
             "all_passed": all_passed,
@@ -4104,6 +4478,7 @@ def run_suite(args: argparse.Namespace) -> int:
             "page_errors": len(page_errors),
             "http_errors": len(http_errors),
             "overlap_violations": len(overlap_violations),
+            "ux_guardrails": ux_guardrails,
             "ssd_cache_median_ms": ssd_metrics.get("median_ms"),
             "ssd_cache_limit_ms": args.ssd_limit_ms,
         },

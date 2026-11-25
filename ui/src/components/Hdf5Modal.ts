@@ -466,7 +466,7 @@ export class Hdf5Modal {
     const parts: string[] = [];
     if (dirCount > 0) parts.push(`${dirCount} ${dirCount === 1 ? 'folder' : 'folders'}`);
     if (hdf5Count > 0) parts.push(`${hdf5Count} HDF5`);
-    this.fsCountEl.textContent = parts.length > 0 ? parts.join(' · ') : '0 items';
+    this.fsCountEl.textContent = parts.length > 0 ? parts.join(', ') : '0 items';
 
     this.fsEntriesEl.innerHTML = '';
     if (entries.length === 0) {

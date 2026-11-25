@@ -25,6 +25,8 @@ export interface ExportModalOptions {
 }
 
 const STYLE_ELEMENT_ID = 'cgs-export-modal-styles';
+const HUMANIST_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
 const FIGURE_BASE_W = 1400;
 const FIGURE_BASE_H = 820;
 
@@ -187,6 +189,7 @@ function ensureExportModalStyles(): void {
       border-radius: 14px;
       box-shadow: var(--shadow-modal);
       color: var(--text-primary);
+      font-family: ${HUMANIST_SANS};
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -198,8 +201,8 @@ function ensureExportModalStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 12px 16px;
+      gap: 14px;
+      padding: 14px 18px;
       border-bottom: 1px solid var(--border-hairline);
       flex-shrink: 0;
     }
@@ -213,16 +216,18 @@ function ensureExportModalStyles(): void {
       min-width: 0;
     }
     .export-title {
-      font-size: 13.5px;
+      font-size: 15px;
       font-weight: 600;
       letter-spacing: -0.015em;
       color: var(--text-primary);
-      line-height: 1.2;
+      line-height: 1.25;
     }
     .export-subtitle {
-      font-size: 11px;
-      color: var(--text-muted);
-      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
+      margin-top: 3px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -230,23 +235,24 @@ function ensureExportModalStyles(): void {
     .export-header-right {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       flex-shrink: 0;
     }
     .export-mode-seg {
       display: inline-flex;
       align-items: center;
       padding: 2px;
-      border-radius: 7px;
+      border-radius: 8px;
       background: var(--bg-canvas);
       border: 1px solid var(--border-hairline);
     }
     .export-mode-btn {
-      height: 24px;
-      padding: 0 11px;
-      border-radius: 5px;
-      font-size: 11.5px;
+      height: 28px;
+      padding: 0 13px;
+      border-radius: 6px;
+      font-size: 13px;
       font-weight: 500;
+      font-family: ${HUMANIST_SANS};
       color: var(--text-muted);
       white-space: nowrap;
     }
@@ -266,40 +272,52 @@ function ensureExportModalStyles(): void {
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 14px 16px 16px;
+      padding: 16px 18px 18px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
     .export-panel {
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 14px;
     }
     .export-toolbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 10px;
+      gap: 12px;
       flex-wrap: wrap;
+    }
+    .export-toolbar .segmented-btn {
+      height: 28px;
+      padding: 0 12px;
+      font-size: 13px;
+      font-family: ${HUMANIST_SANS};
+    }
+    .export-toolbar .mini-pill-btn {
+      height: 30px;
+      padding: 0 12px;
+      font-size: 13px;
+      font-family: ${HUMANIST_SANS};
     }
     .export-control-group {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 14px;
       flex-wrap: wrap;
     }
     .export-field {
       display: inline-flex;
       align-items: center;
-      gap: 7px;
+      gap: 8px;
     }
     .export-field-label {
-      font-size: 10.5px;
+      font-size: 12px;
       font-weight: 600;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.03em;
       text-transform: uppercase;
-      color: var(--text-muted);
+      color: var(--text-secondary);
     }
     .export-preview-frame {
       position: relative;
@@ -327,7 +345,8 @@ function ensureExportModalStyles(): void {
       justify-content: center;
       background: color-mix(in srgb, var(--bg-canvas) 68%, transparent);
       backdrop-filter: blur(4px);
-      font-size: 11.5px;
+      font-size: 13px;
+      font-family: ${HUMANIST_SANS};
       color: var(--text-secondary);
       opacity: 0;
       pointer-events: none;
@@ -340,23 +359,30 @@ function ensureExportModalStyles(): void {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
+      gap: 14px;
       flex-wrap: wrap;
-      padding: 10px 16px;
+      padding: 12px 18px;
       border-top: 1px solid var(--border-hairline);
       background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
       flex-shrink: 0;
     }
+    .export-footer-bar .mini-pill-btn,
+    .export-footer-bar .primary-btn {
+      font-size: 13px;
+      font-family: ${HUMANIST_SANS};
+    }
     .export-footer-left {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 10px;
       flex-wrap: wrap;
       min-width: 0;
     }
     .export-meta-line {
-      font-size: 11px;
-      color: var(--text-muted);
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -386,8 +412,8 @@ function ensureExportModalStyles(): void {
       display: flex;
       align-items: baseline;
       justify-content: space-between;
-      gap: 10px;
-      padding: 9px 12px;
+      gap: 12px;
+      padding: 11px 14px;
       border-bottom: 1px solid var(--border-hairline);
       border-right: 1px solid var(--border-hairline);
       min-width: 0;
@@ -399,15 +425,17 @@ function ensureExportModalStyles(): void {
       border-bottom: none;
     }
     .export-summary-key {
-      font-size: 10.5px;
+      font-size: 12px;
       font-weight: 500;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.04em;
       color: var(--text-muted);
       flex-shrink: 0;
     }
     .export-summary-val {
-      font-size: 11.5px;
+      font-size: 13px;
+      font-family: ${HUMANIST_SANS};
+      font-variant-numeric: tabular-nums;
       color: var(--text-primary);
       text-align: right;
       overflow: hidden;
@@ -424,13 +452,14 @@ function ensureExportModalStyles(): void {
       padding-top: 4px;
     }
     .export-session-note {
-      font-size: 11px;
-      color: var(--text-muted);
-      line-height: 1.45;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.5;
     }
     .export-status {
-      font-size: 11px;
-      min-height: 16px;
+      font-size: 12.5px;
+      font-family: ${HUMANIST_SANS};
+      min-height: 18px;
       color: var(--text-secondary);
     }
     .export-status.is-ok {
@@ -499,7 +528,7 @@ export class ExportModal {
           <div class="export-header-left">
             <div class="export-title-wrap">
               <div id="cgs-export-modal-title" class="export-title">Export Studio</div>
-              <div class="export-subtitle mono" data-slot="subtitle">Publication Figure &amp; Research Session</div>
+              <div class="export-subtitle" data-slot="subtitle">Publication Figure &amp; Research Session</div>
             </div>
           </div>
           <div class="export-header-right">
@@ -591,13 +620,13 @@ export class ExportModal {
                 data-export-preview
                 aria-label="Publication figure live preview"
               ></canvas>
-              <div class="export-preview-overlay mono" data-slot="preview-overlay">
+              <div class="export-preview-overlay" data-slot="preview-overlay">
                 Capturing WebGL2 stage &amp; plots…
               </div>
             </div>
 
-            <div class="export-meta-line mono" data-slot="figure-meta">
-              2800 × 1640 px · 300 DPI · Dark Observatory
+            <div class="export-meta-line" data-slot="figure-meta">
+              2800 × 1640 px — 300 DPI — Dark Observatory
             </div>
           </section>
 
@@ -639,8 +668,8 @@ export class ExportModal {
               data-session-save
               title="Download reproducible .cgs-session.json workspace snapshot"
             >Save Session (.json)</button>
-            <span class="export-status mono" data-export-status role="status" aria-live="polite"></span>
-            <span class="export-status mono" data-session-status role="status" aria-live="polite" hidden></span>
+            <span class="export-status" data-export-status role="status" aria-live="polite"></span>
+            <span class="export-status" data-session-status role="status" aria-live="polite" hidden></span>
           </div>
           <div class="export-actions">
             <button
@@ -916,7 +945,7 @@ export class ExportModal {
 
   private updateHeaderSubtitle(ctx: ExportContext): void {
     const bStr = formatKpc(ctx.bKpc);
-    this.subtitleEl.textContent = `${ctx.scale} · ${ctx.galaxyLabel} · b = ${bStr} kpc`;
+    this.subtitleEl.textContent = `${ctx.scale} — ${ctx.galaxyLabel}, b = ${bStr} kpc`;
   }
 
   private updateFigureMetaLine(): void {
@@ -924,7 +953,7 @@ export class ExportModal {
     const outH = FIGURE_BASE_H * this.resolution;
     const dpi = this.resolution === 3 ? 450 : 300;
     const themeLabel = this.figureTheme === 'light' ? 'Light Journal Paper' : 'Dark Observatory';
-    this.figureMetaEl.textContent = `${outW} × ${outH} px · ${dpi} DPI · ${themeLabel}`;
+    this.figureMetaEl.textContent = `${outW} × ${outH} px — ${dpi} DPI — ${themeLabel}`;
   }
 
   private setFigureStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
@@ -1066,25 +1095,25 @@ export class ExportModal {
           pageBg: '#ffffff',
           panelBg: '#ffffff',
           stageBg: '#06080d',
-          border: 'rgba(17, 19, 24, 0.20)',
-          rule: 'rgba(17, 19, 24, 0.14)',
+          border: 'rgba(17, 19, 24, 0.22)',
+          rule: 'rgba(17, 19, 24, 0.16)',
           ink: '#111318',
-          inkMuted: '#4b505d',
+          inkMuted: '#323743',
           accent: '#8c5a08',
-          badgeBg: 'rgba(154, 101, 8, 0.08)',
-          badgeBorder: 'rgba(154, 101, 8, 0.34)',
+          badgeBg: 'rgba(154, 101, 8, 0.09)',
+          badgeBorder: 'rgba(154, 101, 8, 0.38)',
         }
       : {
           pageBg: '#07090e',
           panelBg: '#0b0e16',
           stageBg: '#05070b',
-          border: 'rgba(255, 255, 255, 0.14)',
-          rule: 'rgba(255, 255, 255, 0.10)',
+          border: 'rgba(255, 255, 255, 0.16)',
+          rule: 'rgba(255, 255, 255, 0.12)',
           ink: '#f4f5f7',
-          inkMuted: '#9aa1b0',
-          accent: '#e8c373',
-          badgeBg: 'rgba(217, 164, 65, 0.14)',
-          badgeBorder: 'rgba(217, 164, 65, 0.40)',
+          inkMuted: '#bec5d4',
+          accent: '#f0cb78',
+          badgeBg: 'rgba(217, 164, 65, 0.15)',
+          badgeBorder: 'rgba(217, 164, 65, 0.44)',
         };
 
     // Full page backdrop
@@ -1092,8 +1121,8 @@ export class ExportModal {
     g.fillRect(0, 0, W, H);
 
     const padX = 24;
-    const headerH = 66;
-    const footerH = 44;
+    const headerH = 72;
+    const footerH = 46;
     const bodyTop = headerH + 10;
     const bodyBottom = H - footerH - 10;
     const bodyH = bodyBottom - bodyTop;
@@ -1109,39 +1138,39 @@ export class ExportModal {
 
     // ===== Header Banner =====
     g.fillStyle = pal.ink;
-    g.font = '600 18px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = `600 19px ${HUMANIST_SANS}`;
     g.textBaseline = 'alphabetic';
     g.textAlign = 'left';
-    const headline = `Cosmic Gas Studio · ${ctx.scale} · ${ctx.galaxyLabel}`;
-    g.fillText(headline, padX, 29);
+    const headline = `Cosmic Gas Studio — ${ctx.scale} / ${ctx.galaxyLabel}`;
+    g.fillText(headline, padX, 31);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 11.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    const subline = `${ctx.suite}  ·  z = ${zStr}  ·  b = ${bStr} kpc (${bFrac} R200c)  ·  R200c = ${rVirStr} kpc`;
-    g.fillText(subline, padX, 50);
+    g.font = `500 12.5px ${HUMANIST_SANS}`;
+    const subline = `${ctx.suite}  —  z = ${zStr},  b = ${bStr} kpc (${bFrac} R200c),  R200c = ${rVirStr} kpc`;
+    g.fillText(subline, padX, 54);
 
     // Header right publication tag
-    const rightTag = 'CLOUDY c17.03 · FG11 UVB';
-    g.font = '600 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
-    const tagW = g.measureText(rightTag).width + 18;
+    const rightTag = 'CLOUDY c17.03 / FG11 UVB';
+    g.font = `600 12px ${HUMANIST_SANS}`;
+    const tagW = g.measureText(rightTag).width + 20;
     const tagX = W - padX - tagW;
-    const tagY = 14;
+    const tagY = 12;
     g.fillStyle = pal.badgeBg;
     g.strokeStyle = pal.badgeBorder;
     g.lineWidth = 1;
-    this.roundRectPath(g, tagX, tagY, tagW, 22, 5);
+    this.roundRectPath(g, tagX, tagY, tagW, 24, 6);
     g.fill();
     g.stroke();
     g.fillStyle = pal.accent;
     g.textAlign = 'center';
     g.textBaseline = 'middle';
-    g.fillText(rightTag, tagX + tagW / 2, tagY + 11.5);
+    g.fillText(rightTag, tagX + tagW / 2, tagY + 12.5);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = `500 12px ${HUMANIST_SANS}`;
     g.textAlign = 'right';
     g.textBaseline = 'alphabetic';
-    g.fillText(formatActiveTabTitle(ctx.activeTab), W - padX, 50);
+    g.fillText(formatActiveTabTitle(ctx.activeTab), W - padX, 54);
 
     // Header hairline rule
     g.strokeStyle = pal.rule;
@@ -1157,7 +1186,7 @@ export class ExportModal {
     const rightW = innerW - gap - leftW;
     const leftX = padX;
     const rightX = leftX + leftW + gap;
-    const labelStripH = 26;
+    const labelStripH = 30;
 
     // Panel (a): 3D Render
     this.drawPanelFrame(g, leftX, bodyTop, leftW, bodyH, pal.panelBg, pal.border);
@@ -1167,7 +1196,7 @@ export class ExportModal {
       bodyTop,
       leftW,
       labelStripH,
-      `(a) 3D Volumetric Stage · ${ctx.scale}`,
+      `(a) 3D Volumetric Stage — ${ctx.scale}`,
       `b = ${bStr} kpc`,
       pal,
     );
@@ -1184,8 +1213,8 @@ export class ExportModal {
     if (img3d && img3d.naturalWidth > 0 && img3d.naturalHeight > 0) {
       this.drawImageContain(g, img3d, stageX, stageY, stageW, stageH);
     } else {
-      g.fillStyle = '#9aa1b0';
-      g.font = '500 12px "JetBrains Mono", ui-monospace, monospace';
+      g.fillStyle = '#bec5d4';
+      g.font = `500 13px ${HUMANIST_SANS}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText('3D WebGL2 render unavailable — click Refresh Capture', stageX + stageW / 2, stageY + stageH / 2);
@@ -1219,7 +1248,7 @@ export class ExportModal {
 
     if (validRight.length === 0) {
       g.fillStyle = pal.inkMuted;
-      g.font = '500 12px "JetBrains Mono", ui-monospace, monospace';
+      g.font = `500 13px ${HUMANIST_SANS}`;
       g.textAlign = 'center';
       g.textBaseline = 'middle';
       g.fillText('No active spectral or analysis canvas to composite', plotX + plotW / 2, plotY + plotH / 2);
@@ -1268,9 +1297,9 @@ export class ExportModal {
     g.lineTo(W - padX, footerTop);
     g.stroke();
 
-    const bannerText = `Cosmic Gas Studio · ${ctx.scale} · ${ctx.galaxyLabel} · b = ${bStr} kpc · CLOUDY c17.03`;
+    const bannerText = `Cosmic Gas Studio — ${ctx.scale}, ${ctx.galaxyLabel}, b = ${bStr} kpc — CLOUDY c17.03`;
     g.fillStyle = pal.ink;
-    g.font = '500 11.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    g.font = `500 12.5px ${HUMANIST_SANS}`;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
     g.fillText(bannerText, padX, footerTop + footerH / 2 + 1);
@@ -1278,9 +1307,9 @@ export class ExportModal {
     const outW = FIGURE_BASE_W * this.resolution;
     const outH = FIGURE_BASE_H * this.resolution;
     const today = new Date().toISOString().slice(0, 10);
-    const metaRight = `${this.resolution}× (${outW}×${outH}) · ${isLight ? 'Journal Light' : 'Observatory Dark'} · ${today}`;
+    const metaRight = `${this.resolution}× (${outW}×${outH}) — ${isLight ? 'Journal Light' : 'Observatory Dark'} — ${today}`;
     g.fillStyle = pal.inkMuted;
-    g.font = '500 10.5px "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace';
+    g.font = `500 12px ${HUMANIST_SANS}`;
     g.textAlign = 'right';
     g.fillText(metaRight, W - padX, footerTop + footerH / 2 + 1);
 
@@ -1340,15 +1369,15 @@ export class ExportModal {
     g.stroke();
 
     g.fillStyle = pal.ink;
-    g.font = '600 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    g.font = `600 13px ${HUMANIST_SANS}`;
     g.textAlign = 'left';
     g.textBaseline = 'middle';
-    g.fillText(leftLabel, x + 10, y + h / 2 + 0.5);
+    g.fillText(leftLabel, x + 12, y + h / 2 + 0.5);
 
     g.fillStyle = pal.inkMuted;
-    g.font = '500 10.5px "JetBrains Mono", ui-monospace, monospace';
+    g.font = `500 12px ${HUMANIST_SANS}`;
     g.textAlign = 'right';
-    g.fillText(rightLabel, x + w - 10, y + h / 2 + 0.5);
+    g.fillText(rightLabel, x + w - 12, y + h / 2 + 0.5);
   }
 
   private drawImageContain(
@@ -1426,7 +1455,7 @@ export class ExportModal {
       if (Number.isFinite(Number(ray.inclinationDeg))) {
         parts.push(`i ${Math.round(Number(ray.inclinationDeg))}°`);
       }
-      sightlineStr = parts.join(' · ');
+      sightlineStr = parts.join(', ');
     }
 
     const pinnedRaw =
@@ -1482,7 +1511,7 @@ export class ExportModal {
       k.className = 'export-summary-key';
       k.textContent = row.key;
       const v = document.createElement('span');
-      v.className = 'export-summary-val mono';
+      v.className = 'export-summary-val';
       v.textContent = row.val;
       v.title = row.val;
       el.append(k, v);

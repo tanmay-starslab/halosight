@@ -529,8 +529,12 @@ export class HelpModal {
           <span class="${badgeClass}" aria-hidden="true"></span>
           <span style="font-size:12.5px;font-weight:500;color:var(--text-primary);">${escapeHtml(statusLine)}</span>
         </div>
-        <div class="mono" style="font-size:11px;color:var(--text-muted);margin-top:5px;">
-          Current: v${escapeHtml(res.current_version)} · Latest: v${escapeHtml(res.latest_version)} · ${escapeHtml(res.platform)}/${escapeHtml(res.arch)}
+        <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-top:5px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span>Current: v${escapeHtml(res.current_version)}</span>
+          <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
+          <span>Latest: v${escapeHtml(res.latest_version)}</span>
+          <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
+          <span>${escapeHtml(res.platform)}/${escapeHtml(res.arch)}</span>
         </div>
         ${res.notes ? `<div class="update-notes">${escapeHtml(res.notes.slice(0, 600))}</div>` : ''}
       </div>

@@ -139,11 +139,11 @@ export function formatObservedWavelengthA(lambdaA: number): string {
   return lambdaA.toFixed(2);
 }
 
-/** Format the active observatory window summary, e.g. `1135–1795 Å · R 18,000`. */
+/** Format the active observatory window summary, e.g. `1135–1795 Å — R 18,000`. */
 export function formatObservatoryWindow(preset: ObservatoryPreset, includeR = true): string {
   const fmtBound = (v: number) => (v < 100 ? v.toFixed(1) : String(Math.round(v)));
   const span = `${fmtBound(preset.lambdaMinA)}–${fmtBound(preset.lambdaMaxA)} Å`;
-  return includeR ? `${span} · R ${preset.R.toLocaleString('en-US')}` : span;
+  return includeR ? `${span} — R ${preset.R.toLocaleString('en-US')}` : span;
 }
 
 export interface ObservatoryState {

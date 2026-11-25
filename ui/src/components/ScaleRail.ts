@@ -5,9 +5,19 @@ import { uisfx } from '../utils/uisfx';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 const SAVED_SUITE_FILTER = 'SAVED';
+const FAVORITES_DATA_SUITE = '__favorites__';
 
-const STAR_OUTLINE_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
-const STAR_FILLED_SVG = `<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_OUTLINE_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_FILLED_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 function readSavedFavorites(): Set<string> {
   try {
@@ -40,16 +50,19 @@ function shortSuiteLabel(suite: string): string {
   if (suite.startsWith('TIGRESS / PRFM')) return 'TIGRESS-SB';
   if (suite.startsWith('McCourt-Gronke')) return 'McCourt';
   if (suite.startsWith('CAMELS')) return 'CAMELS';
-  return suite.length > 13 ? `${suite.slice(0, 12)}…` : suite;
+  return suite.length > 18 ? `${suite.slice(0, 17)}…` : suite;
+}
+
+function isFavoritesFilter(value: string): boolean {
+  return value === SAVED_SUITE_FILTER || value === FAVORITES_DATA_SUITE;
 }
 
 export class ScaleRail {
   readonly el: HTMLElement;
-  private atlasTitleEl!: HTMLElement;
+  private atlasCountEl!: HTMLElement;
   private scalesWrap!: HTMLElement;
-  private suitesWrap!: HTMLElement;
-  private suitesOuterEl!: HTMLElement;
-  private suitesNextBtn!: HTMLButtonElement;
+  private suiteSelect!: HTMLSelectElement;
+  private savedToggleBtn!: HTMLButtonElement;
   private objectListEl!: HTMLElement;
   private objectCountEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
@@ -60,6 +73,7 @@ export class ScaleRail {
   private lastListKey = '';
   private lastViewKey = '';
   private lastScalesKey = '';
+  private lastSuitesKey = '';
   private lastScale: ScaleId | null = null;
 
   constructor() {
@@ -94,33 +108,26 @@ export class ScaleRail {
   private render(): void {
     this.el.innerHTML = `
       <div class="rail-top">
-        <span class="rail-section-title rail-hide-collapsed" data-slot="atlas-title">Atlas · 901 Objects</span>
-        <button class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Toggle Object Sidebar">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <div class="rail-title-group rail-hide-collapsed" data-slot="atlas-title">
+          <span class="rail-title">Atlas</span>
+          <span class="rail-count" data-slot="atlas-count">901 objects</span>
+        </div>
+        <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Toggle Object Sidebar">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
       </div>
 
       <div class="rail-top-actions rail-hide-collapsed">
-        <button class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5/.h5 snapshot into Rust SALSA + CLOUDY">
-          <span>+ Open Local HDF5</span>
-          <span class="mono rail-rust-tag">Rust</span>
+        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5 or .h5 snapshot">
+          + Open Local HDF5
         </button>
       </div>
 
-      <div class="rail-scale-pills" data-slot="scales"></div>
+      <div class="rail-scale-pills" data-slot="scales" role="group" aria-label="Cosmic scales"></div>
 
       <div class="rail-objects-wrap rail-hide-collapsed">
-        <div class="rail-objects-header">
-          <span class="mono" data-slot="object-count">507 of 507 galaxies</span>
-          <select class="rail-sort-select" data-slot="sort-select" aria-label="Sort objects">
-            <option value="default">Default</option>
-            <option value="mass-desc">Mass ↓</option>
-            <option value="name-asc">Name</option>
-          </select>
-        </div>
-
         <input
           type="search"
           class="studio-input"
@@ -129,20 +136,43 @@ export class ScaleRail {
           aria-label="Filter objects"
         />
 
-        <div class="rail-suite-pills-wrap" data-slot="suite-pills-wrap">
-          <div class="rail-suite-pills" data-slot="suite-pills" title="Scroll horizontally to browse simulation suites"></div>
-          <button type="button" class="rail-suite-scroll-btn" data-action="scroll-suites" title="More simulation suites" aria-label="Scroll simulation suites right">›</button>
+        <div class="rail-filter-bar" data-slot="filter-bar">
+          <select
+            class="rail-select"
+            data-suite-filter
+            data-slot="suite-select"
+            aria-label="Filter by simulation suite"
+          >
+            <option value="ALL">All Suites</option>
+          </select>
+          <button
+            type="button"
+            class="rail-saved-btn suite-pill-saved"
+            data-favorites-toggle
+            data-suite="${FAVORITES_DATA_SUITE}"
+            data-slot="favorites-toggle"
+            aria-pressed="false"
+            title="Show bookmarked objects across all scales"
+          >★ Saved (0)</button>
+        </div>
+
+        <div class="rail-objects-header">
+          <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
+          <select class="rail-sort-select" data-slot="sort-select" aria-label="Sort objects">
+            <option value="default">Default</option>
+            <option value="mass-desc">Mass ↓</option>
+            <option value="name-asc">Name</option>
+          </select>
         </div>
 
         <div class="rail-object-list" data-slot="object-list"></div>
       </div>
     `;
 
-    this.atlasTitleEl = this.el.querySelector('[data-slot="atlas-title"]')!;
+    this.atlasCountEl = this.el.querySelector('[data-slot="atlas-count"]')!;
     this.scalesWrap = this.el.querySelector('[data-slot="scales"]')!;
-    this.suitesOuterEl = this.el.querySelector('[data-slot="suite-pills-wrap"]')!;
-    this.suitesWrap = this.el.querySelector('[data-slot="suite-pills"]')!;
-    this.suitesNextBtn = this.el.querySelector('[data-action="scroll-suites"]')!;
+    this.suiteSelect = this.el.querySelector('[data-suite-filter]')!;
+    this.savedToggleBtn = this.el.querySelector('[data-favorites-toggle]')!;
     this.objectListEl = this.el.querySelector('[data-slot="object-list"]')!;
     this.objectCountEl = this.el.querySelector('[data-slot="object-count"]')!;
     this.searchInput = this.el.querySelector('[data-slot="object-search"]')!;
@@ -162,42 +192,22 @@ export class ScaleRail {
       store.patch({ sortBy: this.sortSelect.value as CatalogSortId });
     });
 
+    this.suiteSelect.addEventListener('change', () => {
+      uisfx.play('select');
+      store.patch({ suiteFilter: this.suiteSelect.value });
+    });
+
+    this.savedToggleBtn.addEventListener('click', () => {
+      const current = store.get();
+      const nextFilter = isFavoritesFilter(current.suiteFilter) ? 'ALL' : SAVED_SUITE_FILTER;
+      uisfx.play('select');
+      store.patch({ suiteFilter: nextFilter });
+    });
+
     this.el.querySelector('[data-action="open-hdf5-modal"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
     });
-
-    this.suitesWrap.addEventListener(
-      'wheel',
-      (e) => {
-        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-          this.suitesWrap.scrollLeft += e.deltaY;
-          e.preventDefault();
-          this.updateSuiteOverflow();
-        }
-      },
-      { passive: false },
-    );
-    this.suitesWrap.addEventListener('scroll', () => this.updateSuiteOverflow(), { passive: true });
-    this.suitesNextBtn.addEventListener('click', () => {
-      const remaining = this.suitesWrap.scrollWidth - this.suitesWrap.clientWidth - this.suitesWrap.scrollLeft;
-      if (remaining <= 6) {
-        this.suitesWrap.scrollTo({ left: 0, behavior: 'smooth' });
-      } else {
-        this.suitesWrap.scrollBy({ left: 110, behavior: 'smooth' });
-      }
-    });
-  }
-
-  private updateSuiteOverflow(): void {
-    const el = this.suitesWrap;
-    if (!el || !this.suitesOuterEl) return;
-    const hasOverflow = el.scrollWidth - el.clientWidth > 4;
-    const atEnd = el.scrollLeft + el.clientWidth >= el.scrollWidth - 4;
-    const atStart = el.scrollLeft <= 4;
-    this.suitesOuterEl.classList.toggle('has-overflow-right', hasOverflow && !atEnd);
-    this.suitesOuterEl.classList.toggle('has-overflow-left', hasOverflow && !atStart);
-    this.suitesNextBtn.hidden = !hasOverflow || atEnd;
   }
 
   private sync(state: StudioState): void {
@@ -210,11 +220,11 @@ export class ScaleRail {
     }
 
     const totalObjects = CATALOG_OBJECTS.length + state.nativeSnapshots.length;
-    if (this.atlasTitleEl) {
-      this.atlasTitleEl.textContent = `Atlas · ${totalObjects} Objects`;
+    if (this.atlasCountEl) {
+      this.atlasCountEl.textContent = `${totalObjects} ${totalObjects === 1 ? 'object' : 'objects'}`;
     }
 
-    // 4 compact scale pills: dynamic count includes loaded Local HDF5 snapshots (only re-render on real change)
+    // 4-column scale switcher: dynamic count includes loaded Local HDF5 snapshots
     const scalesKey = `${state.activeScale}|${state.railCollapsed}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
     if (scalesKey !== this.lastScalesKey) {
       this.lastScalesKey = scalesKey;
@@ -223,16 +233,20 @@ export class ScaleRail {
         const meta = SCALES[scaleId];
         const nativeCount = state.nativeSnapshots.filter((o) => o.scale === scaleId).length;
         const scaleCount = meta.objectCount + nativeCount;
+        const isActive = state.activeScale === scaleId;
         const btn = document.createElement('button');
-        btn.className = `rail-scale-pill${state.activeScale === scaleId ? ' active' : ''}`;
-        btn.title = `${meta.id} — ${meta.rangeLabel} (${meta.statsLabel})`;
+        btn.type = 'button';
+        btn.className = `rail-scale-pill${isActive ? ' active' : ''}`;
+        btn.dataset.scale = scaleId;
+        btn.setAttribute('aria-pressed', String(isActive));
+        btn.title = `${meta.name} (${meta.rangeLabel})`;
 
         if (state.railCollapsed) {
-          btn.innerHTML = `<span class="scale-badge" style="font-size:10px;">${meta.id}</span>`;
+          btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
         } else {
           btn.innerHTML = `
             <span class="scale-badge">${meta.id}</span>
-            <span class="rail-scale-count mono">${scaleCount}</span>
+            <span class="rail-scale-count">${scaleCount}</span>
           `;
         }
 
@@ -247,7 +261,7 @@ export class ScaleRail {
     const allForScale = allObjects.filter((obj) => obj.scale === state.activeScale);
     const savedAll = allObjects.filter((obj) => this.favorites.has(obj.id));
     const savedCount = savedAll.length;
-    const isSavedMode = state.suiteFilter === SAVED_SUITE_FILTER;
+    const isSavedMode = isFavoritesFilter(state.suiteFilter);
 
     const suiteCounts = new Map<string, number>();
     for (const obj of allForScale) {
@@ -266,38 +280,42 @@ export class ScaleRail {
     this.lastListKey = listKey;
     this.lastViewKey = viewKey;
 
-    const pillsFrag = document.createDocumentFragment();
-    const makePill = (label: string, value: string, extraClass = '', title?: string) => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = `suite-pill${extraClass ? ` ${extraClass}` : ''}${state.suiteFilter === value ? ' active' : ''}`;
-      btn.textContent = label;
-      btn.title = title ?? (value === 'ALL' ? 'Show all simulation suites' : `Filter by ${value}`);
-      btn.addEventListener('click', () => {
-        uisfx.play('select');
-        store.patch({ suiteFilter: value });
-      });
-      return btn;
-    };
-    pillsFrag.appendChild(makePill('All', 'ALL'));
-    pillsFrag.appendChild(
-      makePill(
-        `★ Saved (${savedCount})`,
-        SAVED_SUITE_FILTER,
-        `suite-pill-saved${savedCount > 0 ? ' has-saved' : ''}`,
-        `Show ${savedCount} bookmarked objects across all scales`,
-      ),
-    );
-    for (const s of suiteKeys) {
-      pillsFrag.appendChild(makePill(shortSuiteLabel(s), s));
+    // Sync native Suite <select> without clobbering options unnecessarily
+    const suitesKey = `${state.activeScale}|${suiteKeys.join(',')}`;
+    if (suitesKey !== this.lastSuitesKey) {
+      this.lastSuitesKey = suitesKey;
+      const optionsFrag = document.createDocumentFragment();
+      const allOpt = document.createElement('option');
+      allOpt.value = 'ALL';
+      allOpt.textContent = 'All Suites';
+      optionsFrag.appendChild(allOpt);
+      for (const s of suiteKeys) {
+        const opt = document.createElement('option');
+        opt.value = s;
+        opt.textContent = shortSuiteLabel(s);
+        optionsFrag.appendChild(opt);
+      }
+      this.suiteSelect.innerHTML = '';
+      this.suiteSelect.appendChild(optionsFrag);
     }
-    this.suitesWrap.innerHTML = '';
-    this.suitesWrap.appendChild(pillsFrag);
-    requestAnimationFrame(() => this.updateSuiteOverflow());
-    const activePill = this.suitesWrap.querySelector<HTMLElement>('.suite-pill.active');
-    if (activePill) {
-      activePill.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
+
+    const selectTargetValue =
+      isSavedMode || (state.suiteFilter !== 'ALL' && !suiteKeys.includes(state.suiteFilter))
+        ? 'ALL'
+        : state.suiteFilter;
+    if (this.suiteSelect.value !== selectTargetValue) {
+      this.suiteSelect.value = selectTargetValue;
     }
+    this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
+
+    // Sync Saved toggle button
+    this.savedToggleBtn.textContent = `★ Saved (${savedCount})`;
+    this.savedToggleBtn.classList.toggle('active', isSavedMode);
+    this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
+    this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
+    this.savedToggleBtn.title = isSavedMode
+      ? 'Return to all objects in this scale'
+      : `Show ${savedCount} bookmarked objects across all scales`;
 
     const q = state.searchQuery.trim().toLowerCase();
     const sourcePool = isSavedMode ? savedAll : allForScale;
@@ -329,7 +347,9 @@ export class ScaleRail {
     if (isSavedMode) {
       this.objectCountEl.textContent = q
         ? `${filtered.length} of ${savedCount} saved`
-        : `${savedCount} saved · ${allObjects.length} atlas`;
+        : `${savedCount} saved`;
+    } else if (filtered.length === allForScale.length) {
+      this.objectCountEl.textContent = `${allForScale.length} ${scaleMeta.pluralNoun}`;
     } else {
       this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
     }
@@ -354,25 +374,28 @@ export class ScaleRail {
         item.tabIndex = 0;
         item.dataset.objectId = obj.id;
 
-        const metaLeft = isSavedMode
-          ? `${obj.scale} · ${obj.suite} · z=${obj.redshift.toFixed(1)}`
-          : `${obj.suite} · z=${obj.redshift.toFixed(1)}`;
+        const safeName = escapeHtml(obj.name);
+        const safeSuite = escapeHtml(obj.suite);
+        const safeMass = escapeHtml(obj.massLabel);
+        const scaleTag = isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
 
         item.innerHTML = `
           <div class="object-item-head">
-            <div class="object-name">${isLocal ? '⬡ ' : ''}${obj.name}</div>
+            <span class="obj-name">${isLocal ? '⬡ ' : ''}${safeName}</span>
             <button
               type="button"
               class="rail-fav-btn${isFav ? ' is-fav' : ''}"
               data-action="toggle-fav"
               aria-pressed="${isFav}"
-              aria-label="${isFav ? `Remove ${obj.name} from saved objects` : `Save ${obj.name} to favorites`}"
+              aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
               title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
             >${isFav ? STAR_FILLED_SVG : STAR_OUTLINE_SVG}</button>
           </div>
-          <div class="object-meta">
-            <span>${metaLeft}</span>
-            <span class="mono">${obj.massLabel}</span>
+          <div class="object-meta obj-meta">
+            ${scaleTag}
+            <span class="obj-suite" title="${safeSuite}">${safeSuite}</span>
+            <span class="obj-z">z = ${obj.redshift.toFixed(1)}</span>
+            <span class="obj-mass">${safeMass}</span>
           </div>
         `;
 
