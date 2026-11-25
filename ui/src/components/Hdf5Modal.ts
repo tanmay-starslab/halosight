@@ -68,14 +68,12 @@ function ensureBrowserStyles(): void {
       min-width: 0;
     }
     .hdf5-fs-title {
-      font-size: 11px;
+      font-size: 12.5px;
       font-weight: 600;
-      letter-spacing: 0.03em;
-      text-transform: uppercase;
-      color: var(--text-secondary);
+      color: var(--text-primary);
     }
     .hdf5-fs-count {
-      font-size: 10px;
+      font-size: 12px;
       color: var(--text-muted);
     }
     .hdf5-fs-toolbar {
@@ -85,10 +83,10 @@ function ensureBrowserStyles(): void {
       flex-wrap: wrap;
     }
     .hdf5-fs-pill {
-      height: 22px;
-      padding: 0 8px;
-      border-radius: 5px;
-      font-size: 10.5px;
+      height: 26px;
+      padding: 0 9px;
+      border-radius: 6px;
+      font-size: 12px;
       font-weight: 500;
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
@@ -111,9 +109,9 @@ function ensureBrowserStyles(): void {
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 5px 10px;
+      padding: 6px 10px;
       border-bottom: 1px solid var(--border-hairline);
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--text-muted);
       background: var(--bg-canvas);
     }
@@ -134,7 +132,7 @@ function ensureBrowserStyles(): void {
       padding: 4px;
       display: flex;
       flex-direction: column;
-      gap: 1px;
+      gap: 2px;
     }
     .hdf5-fs-row {
       width: 100%;
@@ -142,10 +140,10 @@ function ensureBrowserStyles(): void {
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-      padding: 6px 8px;
+      padding: 7px 9px;
       border-radius: 6px;
       text-align: left;
-      font-size: 11.5px;
+      font-size: 13px;
       color: var(--text-primary);
       border: 1px solid transparent;
     }
@@ -181,13 +179,13 @@ function ensureBrowserStyles(): void {
       align-items: center;
       gap: 6px;
       flex-shrink: 0;
-      font-size: 10.5px;
+      font-size: 12px;
       color: var(--text-muted);
     }
     .hdf5-fs-size-badge {
-      padding: 1px 6px;
+      padding: 2px 7px;
       border-radius: 999px;
-      font-size: 10px;
+      font-size: 11.5px;
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
@@ -195,7 +193,7 @@ function ensureBrowserStyles(): void {
     .hdf5-fs-empty {
       padding: 22px 12px;
       text-align: center;
-      font-size: 11.5px;
+      font-size: 12.5px;
       color: var(--text-muted);
     }
   `;
@@ -241,8 +239,8 @@ export class Hdf5Modal {
       <div class="palette-card" style="width:min(620px, calc(100vw - 32px));max-height:calc(100vh - 14vh);overflow-y:auto;padding:16px;gap:10px;" role="dialog" aria-modal="true" aria-label="Open Native HDF5">
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div>
-            <div style="font-size:14px;font-weight:600;color:var(--text-primary);">Open Local HDF5 Simulation</div>
-            <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">
+            <div style="font-size:15px;font-weight:600;color:var(--text-primary);">Open Local HDF5 Simulation</div>
+            <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">
               Streams Voronoi / SPH / AMR gas cells into Rust KD-tree via <span class="mono">POST /api/snapshot/open</span>
             </div>
           </div>
@@ -250,8 +248,8 @@ export class Hdf5Modal {
         </div>
 
         <div class="hdf5-dropzone" style="padding:12px 14px;" data-slot="dropzone">
-          <div style="font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop an .hdf5 / .h5 snapshot file here</div>
-          <div style="font-size:11px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, EAGLE, SIMBA, Auriga, Enzo/FOGGIE, Athena++</div>
+          <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop an .hdf5 / .h5 snapshot file here</div>
+          <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, EAGLE, SIMBA, Auriga, Enzo/FOGGIE, Athena++</div>
         </div>
 
         <div style="display:flex;gap:6px;">
@@ -466,7 +464,7 @@ export class Hdf5Modal {
     const parts: string[] = [];
     if (dirCount > 0) parts.push(`${dirCount} ${dirCount === 1 ? 'folder' : 'folders'}`);
     if (hdf5Count > 0) parts.push(`${hdf5Count} HDF5`);
-    this.fsCountEl.textContent = parts.length > 0 ? parts.join(' · ') : '0 items';
+    this.fsCountEl.textContent = parts.length > 0 ? parts.join(', ') : '0 items';
 
     this.fsEntriesEl.innerHTML = '';
     if (entries.length === 0) {
