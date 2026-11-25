@@ -1985,9 +1985,19 @@ vec3 starAt(vec3 p, int l) {`)
   q("#v3-ctl-toggle").addEventListener("click", () => setPanel(ctlBox.hidden));
 
   /* ---- keyboard on the canvas ---- */
+  const STUDIO_PASSTHROUGH_KEYS = new Set(["v", "t", "e", "p", "f", "[", "]", "\\"]);
   canvas.addEventListener("keydown", ev => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || docked !== "full") return;     // fix-ui FE-07: Cmd/Ctrl/Alt shortcuts stay the browser's
-    const k = ev.key, tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
+    const k = ev.key;
+    let isEmbedded = false;
+    try { isEmbedded = window.self !== window.top; } catch { isEmbedded = true; }
+    if (isEmbedded) {
+      const kl = typeof k === "string" ? k.toLowerCase() : "";
+      if (k === "?" || (ev.shiftKey && ev.code === "Slash")) return;
+      if (!ev.shiftKey && (STUDIO_PASSTHROUGH_KEYS.has(kl) || ev.code === "Backslash")) return;
+      if (k === "Escape" && !viewer.picking) return;
+    }
+    const tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
     const right = new T.Vector3().crossVectors(off, camera.up).normalize();
     if (k === "ArrowLeft") rot(camera.up, -5); else if (k === "ArrowRight") rot(camera.up, 5);
     else if (k === "ArrowUp") { rot(right, -5); } else if (k === "ArrowDown") rot(right, 5);

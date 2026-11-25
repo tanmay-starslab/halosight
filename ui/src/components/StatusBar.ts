@@ -3,6 +3,71 @@ import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { GITHUB_REPO_URL } from './TopHeader';
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function renderSegments(parts: readonly string[]): string {
+  return parts
+    .map((part, idx) => {
+      const cls = idx === parts.length - 1 ? 'sb-seg sb-seg-truncate' : 'sb-seg';
+      return `<span class="${cls}">${escapeHtml(part)}</span>`;
+    })
+    .join('<span class="status-sep sb-sep" aria-hidden="true"></span>');
+}
+
+let statusBarStylesInjected = false;
+function ensureStatusBarStyles(): void {
+  if (statusBarStylesInjected || typeof document === 'undefined') return;
+  statusBarStylesInjected = true;
+  if (document.getElementById('cgs-statusbar-ux-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-statusbar-ux-styles';
+  style.textContent = `
+    .status-bar {
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .status-bar .status-link-btn {
+      font-size: 12px;
+    }
+    .status-bar .sb-sep {
+      display: inline-block;
+      width: 1px;
+      height: 11px;
+      background: var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .status-bar .sb-inline-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .status-bar .sb-seg {
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .status-bar .sb-seg-truncate {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 1;
+      min-width: 0;
+    }
+    @media (max-width: 1120px) {
+      .status-bar,
+      .status-bar .status-link-btn {
+        font-size: 11px;
+      }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
 export class StatusBar {
   readonly el: HTMLElement;
   private dotEl!: HTMLElement;
@@ -14,6 +79,7 @@ export class StatusBar {
   private engineEl!: HTMLElement;
 
   constructor() {
+    ensureStatusBarStyles();
     this.el = document.createElement('footer');
     this.el.className = 'status-bar';
     this.render();
@@ -26,32 +92,33 @@ export class StatusBar {
       <div class="status-group status-group-left">
         <span class="status-item status-snapshot-item">
           <span class="status-dot" data-slot="engine-dot"></span>
-          <span class="status-val status-snapshot-val" data-slot="snapshot"></span>
+          <span class="status-val status-snapshot-val sb-inline-group" data-slot="snapshot"></span>
         </span>
-        <span class="status-sep" aria-hidden="true"></span>
-        <span class="status-item mono">
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <span class="status-item">
+          <span>Cells:</span>
           <span class="status-val" data-slot="cells"></span>
         </span>
-        <span class="status-sep" aria-hidden="true"></span>
-        <span class="status-item mono">
-          <span>Ray</span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <span class="status-item">
+          <span>Ray:</span>
           <span class="status-val" data-slot="ray-lat"></span>
         </span>
-        <span class="status-sep" aria-hidden="true"></span>
-        <span class="status-item mono">
-          <span>Vox</span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <span class="status-item">
+          <span>Vox:</span>
           <span class="status-val" data-slot="vox-lat"></span>
         </span>
-        <span class="status-sep" aria-hidden="true"></span>
-        <span class="status-item mono">
-          <span>Mem</span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
+        <span class="status-item">
+          <span>Mem:</span>
           <span class="status-val" data-slot="mem"></span>
         </span>
       </div>
 
       <div class="status-group">
-        <span class="status-item mono" data-slot="engine-label"></span>
-        <span class="status-sep" aria-hidden="true"></span>
+        <span class="status-item sb-inline-group" data-slot="engine-label"></span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
         <a
           class="status-link-btn"
           href="${GITHUB_REPO_URL}"
@@ -63,7 +130,7 @@ export class StatusBar {
         >
           GitHub ↗
         </a>
-        <span class="status-sep" aria-hidden="true"></span>
+        <span class="status-sep sb-sep" aria-hidden="true"></span>
         <button class="status-link-btn" data-action="open-credits" title="Simulation Data Credits &amp; BibTeX Citations">
           Data Credits
         </button>
@@ -96,28 +163,26 @@ export class StatusBar {
     this.dotEl.classList.toggle('connected', t.connected);
 
     if (!isLocal) {
-      const snapLabel = `[${obj.scale}] ${obj.name}`;
-      this.snapshotEl.textContent = snapLabel;
-      this.snapshotEl.title = `${snapLabel} (256³ × 5 LOD SSD Proxy)`;
+      this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name, 'HF SSD Proxy']);
+      this.snapshotEl.title = `${obj.scale} — ${obj.name} (256³ × 5 LOD, HF SSD Proxy)`;
       this.cellsEl.textContent = '256³ × 5 LOD';
       this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
       this.voxLatEl.textContent = '< 2 ms SSD';
       this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
       this.engineEl.innerHTML = t.connected
-        ? `<span>Local SSD Proxy</span><span class="status-sep" aria-hidden="true"></span><span>${t.cores} cores</span>`
-        : `<span>Hosted Atlas</span><span class="status-sep" aria-hidden="true"></span><span>901 objects</span>`;
+        ? renderSegments(['Local SSD HF Proxy', `${t.cores} cores`])
+        : renderSegments(['Hosted Atlas', '901 objects']);
       return;
     }
 
-    const localLabel = `[Local HDF5] ${t.snapshotLabel}`;
-    this.snapshotEl.textContent = localLabel;
-    this.snapshotEl.title = localLabel;
-    this.cellsEl.textContent = `${t.activeCells.toLocaleString()} cells`;
+    this.snapshotEl.innerHTML = renderSegments(['Local HDF5', t.snapshotLabel]);
+    this.snapshotEl.title = `Local HDF5 — ${t.snapshotLabel}`;
+    this.cellsEl.textContent = t.activeCells.toLocaleString();
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;
     this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;
     this.engineEl.innerHTML = t.connected
-      ? `<span>Rust SALSA + CLOUDY c17.03</span><span class="status-sep" aria-hidden="true"></span><span>${t.cores} cores</span>`
-      : `<span>Local Preview</span><span class="status-sep" aria-hidden="true"></span><span>901 objects</span>`;
+      ? renderSegments(['Rust SALSA + CLOUDY c17.03', `${t.cores} cores`])
+      : renderSegments(['Local Preview', '901 objects']);
   }
 }
