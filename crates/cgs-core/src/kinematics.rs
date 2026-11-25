@@ -1,4 +1,5 @@
-//! Observational Absorption-Line Kinematics & Apparent Optical Depth (AOD) Engine.
+//! Observational Absorption-Line Kinematics, Apparent Optical Depth (AOD),
+//! and Exact Voigt Curve-of-Growth (CoG) Engine.
 //!
 //! Computes standard observational absorption-line diagnostics directly from a
 //! continuum-normalized spectrum $(v\,[\mathrm{km\,s^{-1}}],\, F(v))$:
@@ -10,9 +11,15 @@
 //! - Apparent-optical-depth-weighted velocity centroid $v_{\mathrm{cen}}\,[\mathrm{km\,s^{-1}}]$,
 //! - Velocity spread $\Delta v_{90} = v_{95} - v_{05}\,[\mathrm{km\,s^{-1}}]$ enclosing
 //!   5%–95% of the integrated apparent optical depth (Prochaska & Wolfe 1997),
-//! - Line saturation indicator (`min F < 0.05`).
+//! - Line saturation indicator (`min F < 0.05`),
+//! - Exact Voigt Curve-of-Growth $W_r(\log_{10} N, b)$ integrating $1 - e^{-\tau(v)}$
+//!   across linear, flat-saturated, and wide Lorentzian damping wings using the exact
+//!   FP64 Faddeeva/Voigt function $H(a, u)$ and atomic constants for all 16 ions.
 
+use crate::ionization::IonId;
+use crate::voigt::faddeeva_voigt_h;
 use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
 
 /// Exact speed of light in vacuum [km/s].
 pub const C_KMS: f64 = 299_792.458;
@@ -20,6 +27,45 @@ pub const C_KMS: f64 = 299_792.458;
 /// Savage & Sembach (1991) apparent optical depth conversion constant:
 /// $m_e c / (\pi e^2) \times 10^{13} = 3.76846 \times 10^{14}\;\mathrm{cm}^{-2}\,(\mathrm{km\,s^{-1}}\,\text{\AA})^{-1}$.
 pub const AOD_CONST: f64 = 3.76846e14;
+
+/// Classical Voigt absorption cross-section prefactor: $\sqrt{\pi} e^2 / (m_e c)\;[\mathrm{cm^2\,s^{-1}}]$.
+const SQRT_PI_E2_OVER_MEC: f64 = 0.01497358506;
+
+/// Default minimum $\log_{10}(N / \mathrm{cm}^{-2})$ for Curve-of-Growth grids.
+pub const COG_LOG_N_MIN: f64 = 11.5;
+
+/// Default maximum $\log_{10}(N / \mathrm{cm}^{-2})$ for Curve-of-Growth grids.
+pub const COG_LOG_N_MAX: f64 = 21.5;
+
+/// Number of uniformly spaced $\log_{10} N$ points in [`compute_cog_curves`] (`1/6` dex spacing).
+pub const COG_GRID_POINTS: usize = 61;
+
+/// Default Doppler parameters $b$ [km/s] used when no $b$ values are supplied.
+pub const DEFAULT_COG_B_KMS: [f64; 3] = [10.0, 25.0, 50.0];
+
+/// 8-point Gauss-Legendre quadrature nodes on `[-1, 1]`.
+const GL8_NODES: [f64; 8] = [
+    -0.960_289_856_497_536_3,
+    -0.796_666_477_413_626_7,
+    -0.525_532_409_916_329,
+    -0.183_434_642_495_649_8,
+    0.183_434_642_495_649_8,
+    0.525_532_409_916_329,
+    0.796_666_477_413_626_7,
+    0.960_289_856_497_536_3,
+];
+
+/// 8-point Gauss-Legendre quadrature weights on `[-1, 1]`.
+const GL8_WEIGHTS: [f64; 8] = [
+    0.101_228_536_290_376_26,
+    0.222_381_034_453_374_47,
+    0.313_706_645_877_887_3,
+    0.362_683_783_378_362,
+    0.362_683_783_378_362,
+    0.313_706_645_877_887_3,
+    0.222_381_034_453_374_47,
+    0.101_228_536_290_376_26,
+];
 
 /// Minimum normalized flux floor used when computing apparent optical depth $\tau_a = -\ln F$.
 const FLUX_TAU_FLOOR: f64 = 1e-4;
@@ -212,10 +258,244 @@ pub fn compute_kinematics(
     }
 }
 
+/// Single Doppler-parameter Curve of Growth ($W_r$ and $\log_{10} W_r$ vs. $\log_{10} N$).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CogCurve {
+    /// Doppler broadening parameter $b$ [km/s].
+    pub b_kms: f64,
+    /// Rest-frame equivalent width $W_r$ [mÅ] evaluated along `log_n_grid`.
+    pub ew_ma: Vec<f64>,
+    /// $\log_{10}(W_r / \mathrm{m\AA})$ evaluated along `log_n_grid`.
+    pub log_ew_ma: Vec<f64>,
+}
+
+/// Exact Voigt Curve-of-Growth response for a single resonance transition across multiple $b$ values.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CogResponse {
+    /// Canonical ion identifier (e.g., `"HI"`, `"OVI"`, `"MgII"`).
+    pub ion: String,
+    /// Rest-frame transition wavelength $\lambda_0$ [Å].
+    pub lambda0_a: f64,
+    /// Dimensionless oscillator strength $f_{\mathrm{osc}}$.
+    pub f_osc: f64,
+    /// Natural radiative damping constant $\Gamma$ [s^-1].
+    pub gamma_s: f64,
+    /// Monotonic grid of $\log_{10}(N / \mathrm{cm}^{-2})$ values spanning `[11.5, 21.5]`.
+    pub log_n_grid: Vec<f64>,
+    /// Curve-of-Growth series for each requested Doppler parameter $b$ [km/s].
+    pub curves: Vec<CogCurve>,
+}
+
+/// Evaluate exact FP64 Voigt function $H(a, u)$ for $u \ge 0$, using [`faddeeva_voigt_h`]
+/// across the Doppler core and intermediate wings, and its exact 3-term asymptotic Faddeeva
+/// Lorentzian expansion in the extreme far damping wings ($u > 50$ and $u > 15 a$) to avoid
+/// floating-point cancellation at $u \sim 10^4\text{--}10^6$.
+#[inline]
+fn voigt_h_exact(a: f64, u: f64) -> f64 {
+    if a > 0.0 && u > 50.0 && u > 15.0 * a {
+        let u2 = u * u;
+        let a2 = a * a;
+        let r2 = u2 + a2;
+        let inv_r2 = 1.0 / r2;
+        let inv_r4 = inv_r2 * inv_r2;
+        let term1 = 1.0;
+        let term2 = 0.5 * (3.0 * u2 - a2) * inv_r4;
+        let term3 = 0.75 * (5.0 * u2 * u2 - 10.0 * u2 * a2 + a2 * a2) * (inv_r4 * inv_r4);
+        (a / (PI.sqrt() * r2)) * (term1 + term2 + term3)
+    } else {
+        faddeeva_voigt_h(a, u)
+    }
+}
+
+/// Evaluate the exact Voigt Curve-of-Growth rest-frame equivalent width $W_r\,[\mathrm{m\AA}]$
+/// for a single absorption component by integrating $1 - \exp(-\tau(v))$ over velocity.
+///
+/// Uses composite 8-point Gauss-Legendre quadrature across two seamlessly joined domains in
+/// dimensionless velocity $u = v / b$:
+/// 1. Linear Doppler-core + knee grid on $[0, u_{\mathrm{core}}]$ resolving steep saturated edges,
+/// 2. Logarithmic wing grid on $[u_{\mathrm{core}}, u_{\max}]$ with
+///    $v_{\max} = b \cdot u_{\max} \ge \max(20\,b,\;\text{damping\_wing\_span})$ capturing
+///    arbitrarily wide DLA Lorentzian damping wings (even at $\log_{10} N = 21.5$),
+/// 3. Plus the exact analytic Lorentzian far-wing tail beyond $u_{\max}$.
+///
+/// # Arguments
+/// * `log_n` - $\log_{10}(N / \mathrm{cm}^{-2})$ column density.
+/// * `b_kms` - Doppler broadening parameter $b$ [km/s].
+/// * `lambda0_a` - Rest-frame transition wavelength $\lambda_0$ [Å].
+/// * `f_osc` - Dimensionless oscillator strength $f_{\mathrm{osc}}$.
+/// * `gamma_s` - Natural radiative damping constant $\Gamma$ [s^-1].
+pub fn curve_of_growth_ew_ma(
+    log_n: f64,
+    b_kms: f64,
+    lambda0_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+) -> f64 {
+    if !log_n.is_finite()
+        || !b_kms.is_finite()
+        || !lambda0_a.is_finite()
+        || !f_osc.is_finite()
+        || !gamma_s.is_finite()
+        || b_kms <= 0.0
+        || lambda0_a <= 0.0
+        || f_osc <= 0.0
+        || gamma_s < 0.0
+    {
+        return 0.0;
+    }
+
+    let n_col = 10.0_f64.powf(log_n);
+    if !n_col.is_finite() || n_col <= 0.0 {
+        return 0.0;
+    }
+
+    let lambda_cm = lambda0_a * 1e-8;
+    let b_cms = b_kms * 1e5;
+    let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+    let tau_0 = (SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_col) / b_cms;
+    if !tau_0.is_finite() || tau_0 <= 0.0 {
+        return 0.0;
+    }
+
+    let inv_sqrt_pi = 1.0 / PI.sqrt();
+    // Characteristic Lorentzian wing radius u_d where tau(u_d) ~ (u_d / u)^2 = 1
+    let u_d_sq = tau_0 * a_damp * inv_sqrt_pi;
+    let u_d = u_d_sq.max(0.0).sqrt();
+
+    // Gaussian saturation shoulder u_gauss = sqrt(ln(tau_0)) for tau_0 > 1
+    let u_gauss = if tau_0 > 1.0 { tau_0.ln().sqrt() } else { 0.0 };
+    let u_core = (u_gauss + 6.0).max(10.0);
+
+    // Ensure velocity span v_max = b * u_max >= max(25 * b, 200 * b * a, 200 * b * u_d)
+    let damping_wing_u = (200.0 * u_d).max(200.0 * a_damp);
+    let u_max = 25.0_f64.max(damping_wing_u).max(2.0 * u_core);
+
+    let absorb_at = |u: f64| -> f64 {
+        let tau = tau_0 * voigt_h_exact(a_damp, u);
+        if tau <= 0.0 {
+            0.0
+        } else if tau >= 700.0 {
+            1.0
+        } else {
+            -((-tau).exp_m1())
+        }
+    };
+
+    // 1. Core + saturated knee: composite 8-pt Gauss-Legendre on [0, u_core] (16 panels)
+    const CORE_PANELS: usize = 16;
+    let core_du = u_core / (CORE_PANELS as f64);
+    let mut half_integral = 0.0_f64;
+    for p in 0..CORE_PANELS {
+        let x0 = (p as f64) * core_du;
+        let mid = x0 + 0.5 * core_du;
+        let half = 0.5 * core_du;
+        let mut panel_sum = 0.0_f64;
+        for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
+            let u = mid + half * node;
+            panel_sum += weight * absorb_at(u);
+        }
+        half_integral += half * panel_sum;
+    }
+
+    // 2. Logarithmic damping-wing grid on [u_core, u_max] via t = ln(u), du = u dt (16 panels)
+    const WING_PANELS: usize = 16;
+    let t0 = u_core.ln();
+    let t1 = u_max.ln();
+    if t1 > t0 {
+        let wing_dt = (t1 - t0) / (WING_PANELS as f64);
+        for p in 0..WING_PANELS {
+            let ta = t0 + (p as f64) * wing_dt;
+            let mid = ta + 0.5 * wing_dt;
+            let half = 0.5 * wing_dt;
+            let mut panel_sum = 0.0_f64;
+            for (&node, &weight) in GL8_NODES.iter().zip(GL8_WEIGHTS.iter()) {
+                let u = (mid + half * node).exp();
+                panel_sum += weight * u * absorb_at(u);
+            }
+            half_integral += half * panel_sum;
+        }
+    }
+
+    // 3. Exact analytic far-wing Lorentzian tail beyond u_max (where tau(u) ~ u_d^2 / u^2 << 1)
+    if a_damp > 0.0 && u_d_sq > 0.0 {
+        let tau_edge = u_d_sq / (u_max * u_max);
+        let tail = (u_d_sq / u_max) * (1.0 - tau_edge / 6.0).max(0.0);
+        half_integral += tail;
+    }
+
+    // Convert symmetric integral 2 * b_kms * integral_0^inf (1 - exp(-tau)) du into W_r [mÅ]
+    let ew_ma = 1000.0 * (lambda0_a / C_KMS) * (2.0 * b_kms * half_integral);
+    if ew_ma.is_finite() && ew_ma > 0.0 {
+        ew_ma
+    } else {
+        0.0
+    }
+}
+
+/// Compute exact Voigt Curves of Growth across $\log_{10} N \in [11.5, 21.5]$ (`61` points)
+/// for any of the 16 canonical Cosmic Gas Studio ions and a slice of Doppler parameters $b$ [km/s].
+///
+/// Accepts flexible ion keys (e.g. `"HI"`, `"HI 1216"`, `"OVI"`, `"OVI 1032"`, `"O VI"`,
+/// `"MgII 2796"`), returning `None` for unrecognized ions. If `b_values_kms` contains no
+/// positive finite values, defaults to `[10.0, 25.0, 50.0]` km/s.
+pub fn compute_cog_curves(ion_key: &str, b_values_kms: &[f64]) -> Option<CogResponse> {
+    let ion = IonId::from_name(ion_key)?;
+    let spec = ion.spec();
+
+    let mut valid_b: Vec<f64> = b_values_kms
+        .iter()
+        .copied()
+        .filter(|b| b.is_finite() && *b > 0.0)
+        .collect();
+    if valid_b.is_empty() {
+        valid_b.extend_from_slice(&DEFAULT_COG_B_KMS);
+    }
+
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    let step = (COG_LOG_N_MAX - COG_LOG_N_MIN) / ((COG_GRID_POINTS - 1) as f64);
+    let log_n_grid: Vec<f64> = (0..COG_GRID_POINTS)
+        .map(|i| round6(COG_LOG_N_MIN + (i as f64) * step))
+        .collect();
+
+    let curves: Vec<CogCurve> = valid_b
+        .into_iter()
+        .map(|b_kms| {
+            let mut ew_ma = Vec::with_capacity(COG_GRID_POINTS);
+            let mut log_ew_ma = Vec::with_capacity(COG_GRID_POINTS);
+            for &log_n in &log_n_grid {
+                let ew = curve_of_growth_ew_ma(
+                    log_n,
+                    b_kms,
+                    spec.lambda_a,
+                    spec.f_osc,
+                    spec.gamma_s,
+                );
+                ew_ma.push(ew);
+                log_ew_ma.push(ew.max(1e-12).log10());
+            }
+            CogCurve {
+                b_kms,
+                ew_ma,
+                log_ew_ma,
+            }
+        })
+        .collect();
+
+    Some(CogResponse {
+        ion: spec.name.to_string(),
+        lambda0_a: spec.lambda_a,
+        f_osc: spec.f_osc,
+        gamma_s: spec.gamma_s,
+        log_n_grid,
+        curves,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::{PI, SQRT_2};
+    use crate::ionization::ALL_IONS;
+    use std::f64::consts::SQRT_2;
 
     fn uniform_grid(v_min: f64, v_max: f64, step: f64) -> Vec<f64> {
         let n = (((v_max - v_min) / step).round() as usize) + 1;
@@ -470,5 +750,210 @@ mod tests {
         assert_eq!(kin.dv90_kms, 0.0);
         assert_eq!(kin.log_n_aod, 0.0);
         assert!(!kin.saturated);
+    }
+
+    #[test]
+    fn test_cog_linear_optically_thin_limit() {
+        // HI Ly-alpha at log N = 12.0 (b = 25, 50 km/s) and log N = 11.0 (all b) is optically thin:
+        // W_r [mA] = 8.8528e-21 * N * f * lambda0^2 * 1e3 within < 1.5%.
+        let spec = IonId::HI.spec();
+        let log_n = 12.0;
+        let n_col = 10.0_f64.powf(log_n);
+        let ew_analytic_ma = 8.8528e-21 * n_col * spec.f_osc * spec.lambda_a * spec.lambda_a * 1e3;
+
+        for b_kms in [25.0, 50.0] {
+            let ew_num =
+                curve_of_growth_ew_ma(log_n, b_kms, spec.lambda_a, spec.f_osc, spec.gamma_s);
+            let rel_err = ((ew_num - ew_analytic_ma) / ew_analytic_ma).abs();
+            assert!(
+                rel_err < 0.015,
+                "HI Lya linear CoG mismatch at logN=12.0, b={b_kms}: got {ew_num:.6} mA, expected {ew_analytic_ma:.6} mA (rel_err={:.4}%)",
+                rel_err * 100.0
+            );
+        }
+
+        // At log N = 11.0 even narrow b = 10 km/s has tau_0 = 0.0076 and matches linear limit within < 0.5%
+        let n_thin = 10.0_f64.powf(11.0);
+        let ew_thin_analytic =
+            8.8528e-21 * n_thin * spec.f_osc * spec.lambda_a * spec.lambda_a * 1e3;
+        let ew_thin_b10 =
+            curve_of_growth_ew_ma(11.0, 10.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let thin_rel_err = ((ew_thin_b10 - ew_thin_analytic) / ew_thin_analytic).abs();
+        assert!(
+            thin_rel_err < 0.005,
+            "HI Lya optically thin limit at logN=11.0, b=10 mismatch: got {ew_thin_b10:.6} mA, expected {ew_thin_analytic:.6} mA (rel_err={:.4}%)",
+            thin_rel_err * 100.0
+        );
+
+        // Also check an X-ray transition with large damping parameter (Fe XVII 15.01 A)
+        let fe = IonId::FeXVII.spec();
+        let ew_fe_analytic = 8.8528e-21 * n_col * fe.f_osc * fe.lambda_a * fe.lambda_a * 1e3;
+        let ew_fe_num = curve_of_growth_ew_ma(log_n, 25.0, fe.lambda_a, fe.f_osc, fe.gamma_s);
+        let fe_rel_err = ((ew_fe_num - ew_fe_analytic) / ew_fe_analytic).abs();
+        assert!(
+            fe_rel_err < 0.015,
+            "FeXVII linear CoG mismatch: got {ew_fe_num:.6} mA, expected {ew_fe_analytic:.6} mA (rel_err={:.4}%)",
+            fe_rel_err * 100.0
+        );
+    }
+
+    #[test]
+    fn test_cog_flat_saturated_limit_b_scaling() {
+        // On the flat saturated portion (log N = 15.5 for HI Lya), W_r scales ~ linearly with b:
+        // W_r(b=50) / W_r(b=10) must exceed 3x, and b=25 must lie strictly between them.
+        let spec = IonId::HI.spec();
+        let log_n = 15.5;
+        let ew_b10 = curve_of_growth_ew_ma(log_n, 10.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ew_b25 = curve_of_growth_ew_ma(log_n, 25.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ew_b50 = curve_of_growth_ew_ma(log_n, 50.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+
+        let ratio_50_10 = ew_b50 / ew_b10;
+        assert!(
+            ratio_50_10 > 3.0 && ratio_50_10 < 5.5,
+            "Flat saturated CoG W_r(b=50)/W_r(b=10) = {ratio_50_10:.3} (ew10={ew_b10:.2}, ew50={ew_b50:.2}), expected > 3.0"
+        );
+        assert!(
+            ew_b10 < ew_b25 && ew_b25 < ew_b50,
+            "Expected ew(b=10) < ew(b=25) < ew(b=50), got {ew_b10:.2}, {ew_b25:.2}, {ew_b50:.2}"
+        );
+    }
+
+    #[test]
+    fn test_cog_damping_wing_sqrt_limit() {
+        // DLA HI Ly-alpha damping wing regime: W_r proportional to sqrt(N) and independent of b.
+        // Between log N = 20.5 and 21.5 (10x column), W_r(21.5)/W_r(20.5) must match sqrt(10) = 3.1623 within < 3%.
+        let spec = IonId::HI.spec();
+        let sqrt_10 = 10.0_f64.sqrt();
+
+        let ew_205_b25 =
+            curve_of_growth_ew_ma(20.5, 25.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ew_215_b25 =
+            curve_of_growth_ew_ma(21.5, 25.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ratio = ew_215_b25 / ew_205_b25;
+        let rel_err = ((ratio - sqrt_10) / sqrt_10).abs();
+        assert!(
+            rel_err < 0.03,
+            "Damping wing ratio W_r(21.5)/W_r(20.5) = {ratio:.4}, expected sqrt(10) = {sqrt_10:.4} (rel_err={:.3}%)",
+            rel_err * 100.0
+        );
+
+        // Also check analytic damping-wing formula: W_r = (lambda0^2 / c) * sqrt(e^2/(m_e c^2) * N * f * Gamma) * ...
+        // Equivalently, in the damping regime W_r becomes independent of Doppler parameter b (< 1% diff b=10 vs b=50)
+        let ew_215_b10 =
+            curve_of_growth_ew_ma(21.5, 10.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let ew_215_b50 =
+            curve_of_growth_ew_ma(21.5, 50.0, spec.lambda_a, spec.f_osc, spec.gamma_s);
+        let b_rel_diff = ((ew_215_b50 - ew_215_b10) / ew_215_b25).abs();
+        assert!(
+            b_rel_diff < 0.01,
+            "Damping wing should be nearly b-independent at log N=21.5: b10={ew_215_b10:.2}, b50={ew_215_b50:.2} (diff={:.3}%)",
+            b_rel_diff * 100.0
+        );
+    }
+
+    #[test]
+    fn test_cog_strict_monotonicity_in_log_n_and_b() {
+        let resp = compute_cog_curves("OVI", &[8.0, 15.0, 25.0, 45.0, 80.0])
+            .expect("OVI CoG curves");
+        assert_eq!(resp.log_n_grid.len(), COG_GRID_POINTS);
+        assert_eq!(resp.curves.len(), 5);
+
+        // Strict monotonicity in log_n for every b curve
+        for curve in &resp.curves {
+            assert_eq!(curve.ew_ma.len(), resp.log_n_grid.len());
+            assert_eq!(curve.log_ew_ma.len(), resp.log_n_grid.len());
+            for i in 1..curve.ew_ma.len() {
+                assert!(
+                    curve.ew_ma[i] > curve.ew_ma[i - 1],
+                    "Non-monotonic EW in log_n for b={} at idx {}: {} <= {}",
+                    curve.b_kms,
+                    i,
+                    curve.ew_ma[i],
+                    curve.ew_ma[i - 1]
+                );
+                assert!(
+                    curve.log_ew_ma[i] > curve.log_ew_ma[i - 1],
+                    "Non-monotonic log_ew_ma for b={} at idx {}",
+                    curve.b_kms,
+                    i
+                );
+            }
+        }
+
+        // Strict monotonicity in b_kms at every fixed log_n where saturation is active (log N in [13.5, 19.5])
+        // and non-decreasing everywhere across the entire [11.5, 21.5] range
+        for (i, &log_n) in resp.log_n_grid.iter().enumerate() {
+            for k in 1..resp.curves.len() {
+                let prev = resp.curves[k - 1].ew_ma[i];
+                let curr = resp.curves[k].ew_ma[i];
+                if (13.5..=19.5).contains(&log_n) {
+                    assert!(
+                        curr > prev,
+                        "Expected strict monotonicity in b at log_n={log_n}: b={} ({curr}) <= b={} ({prev})",
+                        resp.curves[k].b_kms,
+                        resp.curves[k - 1].b_kms
+                    );
+                } else {
+                    assert!(
+                        curr >= prev * (1.0 - 1e-10),
+                        "Expected non-decreasing EW in b at log_n={log_n}: b={} ({curr}) < b={} ({prev})",
+                        resp.curves[k].b_kms,
+                        resp.curves[k - 1].b_kms
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_cog_curves_all_16_ions_and_normalization() {
+        // Every one of the 16 canonical ions must produce valid, finite 61-point CoG curves
+        for ion in ALL_IONS {
+            let spec = ion.spec();
+            let resp = compute_cog_curves(spec.label, &[10.0, 25.0, 50.0])
+                .unwrap_or_else(|| panic!("expected valid CoG curves for {}", spec.label));
+            assert_eq!(resp.ion, spec.name);
+            assert_eq!(resp.lambda0_a, spec.lambda_a);
+            assert_eq!(resp.f_osc, spec.f_osc);
+            assert_eq!(resp.gamma_s, spec.gamma_s);
+            assert_eq!(resp.log_n_grid.len(), COG_GRID_POINTS);
+            assert!((resp.log_n_grid[0] - COG_LOG_N_MIN).abs() < 1e-9);
+            assert!((*resp.log_n_grid.last().unwrap() - COG_LOG_N_MAX).abs() < 1e-9);
+            assert_eq!(resp.curves.len(), 3);
+            for curve in &resp.curves {
+                assert!(curve.ew_ma.iter().all(|v| v.is_finite() && *v > 0.0));
+                assert!(curve.log_ew_ma.iter().all(|v| v.is_finite()));
+            }
+        }
+
+        // Alias normalization checks + empty b fallback + unknown ion returns None
+        let hi_alias = compute_cog_curves("HI 1216", &[]).expect("HI 1216");
+        assert_eq!(hi_alias.ion, "HI");
+        assert_eq!(hi_alias.curves.len(), 3);
+        assert_eq!(hi_alias.curves[0].b_kms, 10.0);
+        assert_eq!(hi_alias.curves[1].b_kms, 25.0);
+        assert_eq!(hi_alias.curves[2].b_kms, 50.0);
+
+        let mg_alias = compute_cog_curves("MgII 2796", &[15.0]).expect("MgII 2796");
+        assert_eq!(mg_alias.ion, "MgII");
+        assert_eq!(mg_alias.curves.len(), 1);
+
+        assert!(compute_cog_curves("UnknownIon999", &[25.0]).is_none());
+        assert!(compute_cog_curves("", &[25.0]).is_none());
+    }
+
+    #[test]
+    fn test_cog_degenerate_inputs_and_pure_gaussian_limit() {
+        // Invalid inputs return 0.0 safely without NaN/Inf
+        assert_eq!(curve_of_growth_ew_ma(14.0, 0.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(14.0, -10.0, 1215.67, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(14.0, 20.0, 0.0, 0.4164, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(14.0, 20.0, 1215.67, 0.0, 6.265e8), 0.0);
+        assert_eq!(curve_of_growth_ew_ma(f64::NAN, 20.0, 1215.67, 0.4164, 6.265e8), 0.0);
+
+        // Pure Gaussian limit (gamma_s = 0) at optically thin log N = 11.0 matches linear formula
+        let ew_gauss = curve_of_growth_ew_ma(11.0, 20.0, 1215.6701, 0.4164, 0.0);
+        let ew_analytic = 8.8528e-21 * 1e11 * 0.4164 * 1215.6701_f64.powi(2) * 1e3;
+        assert!(((ew_gauss - ew_analytic) / ew_analytic).abs() < 0.005);
     }
 }

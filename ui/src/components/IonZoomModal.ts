@@ -1,4 +1,5 @@
 import {
+  API_BASE,
   formatPhysicalLength,
   getPhysicalRayBounds,
   unitToKpcFactor,
@@ -152,6 +153,340 @@ interface ZoomPalette {
   dv90Text: string;
   bandColor: Record<SpectralBand, string>;
   compColors: string[];
+  cogTrackColors: [string, string, string];
+  cogRegimeFills: [string, string, string];
+  cogRegimeText: [string, string, string];
+  cogDiamondFill: string;
+  cogDiamondStroke: string;
+  cogTooltipBg: string;
+}
+
+export type IonZoomViewMode = 'voigt' | 'cog';
+
+const COG_B_VALUES: readonly [number, number, number] = [10, 25, 50];
+
+interface CogTrack {
+  bKms: number;
+  logN: Float64Array;
+  ewMa: Float64Array;
+  logEwMa: Float64Array;
+}
+
+interface CogDataset {
+  ionKey: string;
+  lambda0A: number;
+  fOsc: number;
+  gammaS: number;
+  tracks: CogTrack[];
+  source: 'rust' | 'ts-fallback';
+}
+
+interface CogCompPoint {
+  idx: number;
+  index: number;
+  sx: number;
+  sy: number;
+  logN: number;
+  ewMa: number;
+  logEw: number;
+  bDoppler: number;
+  vCenter: number;
+  color: string;
+  isLowerLimit: boolean;
+}
+
+interface CogTotalPoint {
+  sx: number;
+  sy: number;
+  logN: number;
+  ewMa: number;
+  logEw: number;
+  ewErrMa: number;
+  bEff: number;
+}
+
+interface CogCanvasLayout {
+  w: number;
+  h: number;
+  plotX: number;
+  plotY: number;
+  plotW: number;
+  plotH: number;
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+  linearEndLogN: number;
+  dampStartLogN: number;
+  totalPt: CogTotalPoint | null;
+  compPts: CogCompPoint[];
+}
+
+type CogHoverState =
+  | {
+      kind: 'comp';
+      comp: CogCompPoint;
+      sx: number;
+      sy: number;
+    }
+  | {
+      kind: 'total';
+      total: CogTotalPoint;
+      sx: number;
+      sy: number;
+    }
+  | {
+      kind: 'track';
+      trackIdx: number;
+      bKms: number;
+      logN: number;
+      ewMa: number;
+      logEw: number;
+      regime: string;
+      sx: number;
+      sy: number;
+    };
+
+const cogDatasetCache = new Map<string, CogDataset>();
+const cogInFlight = new Map<string, Promise<CogDataset>>();
+
+function getCanonicalIonKey(spec: IonSpectrum): string {
+  const exact = IONS_16.find((ion) => ion.id === spec.ionId);
+  if (exact) return exact.ion;
+  const raw = (spec.label.split(/[\s_-]+/)[0] || spec.ionId.split(/[\s_-]+/)[0] || 'OVI').trim();
+  const byIon = IONS_16.find((ion) => ion.ion.toLowerCase() === raw.toLowerCase());
+  return byIon ? byIon.ion : raw || 'OVI';
+}
+
+/**
+ * Exact Voigt Curve-of-Growth rest-frame equivalent width W_r [mÅ] for a single
+ * transition (lambda0, f_osc, gamma) at column density 10^logN [cm^-2] and
+ * Doppler parameter bKms [km/s], integrating 2 * b * (lambda0 / c) * int_0^inf (1 - exp(-tau(x))) dx
+ * with our Weideman (1994) N=32 Faddeeva Voigt function H(x, a).
+ */
+function computeVoigtCogEwMa(atom: AtomicParams, logN: number, bKms: number): number {
+  const b = Math.max(1.0, bKms);
+  const lamCm = atom.lam0A * 1e-8;
+  const kTau = (SIGMA0 * atom.fOsc * lamCm) / (SQPI * 1e5);
+  const a0 = (atom.gammaS * lamCm) / (4 * Math.PI * 1e5);
+  const tau0 = (kTau * Math.pow(10, logN)) / b;
+  const a = a0 / b;
+  const wingC = tau0 * a * ISQPI;
+
+  const absorb = (tau: number): number => {
+    if (tau <= 0) return 0;
+    if (tau < 1e-5) return tau * (1 - 0.5 * tau);
+    if (tau > 60) return 1;
+    return 1 - Math.exp(-tau);
+  };
+
+  // Core integral x in [0, 10] via 64-point midpoint rule
+  const xSplit = 10.0;
+  const nCore = 64;
+  const dxCore = xSplit / nCore;
+  let integral = 0;
+  for (let i = 0; i < nCore; i++) {
+    const x = (i + 0.5) * dxCore;
+    integral += absorb(tau0 * voigtH(x, a)) * dxCore;
+  }
+
+  // Wing integral x in [10, xMax] on logarithmic grid (exact through damping wings)
+  const xMax = Math.max(500.0, 120.0 * Math.sqrt(Math.max(1.0, wingC)));
+  const uMax = Math.log(xMax / xSplit);
+  const nWing = 112;
+  const du = uMax / nWing;
+  for (let i = 0; i < nWing; i++) {
+    const x = xSplit * Math.exp((i + 0.5) * du);
+    integral += absorb(tau0 * voigtH(x, a)) * x * du;
+  }
+
+  // Analytic Lorentzian far-wing tail beyond xMax: int_{xMax}^inf (wingC / x^2) dx = wingC / xMax
+  integral += wingC / xMax;
+
+  const ewMa = ((2.0 * b * atom.lam0A) / C_KMS) * 1000.0 * integral;
+  return Math.max(1e-6, ewMa);
+}
+
+function buildFallbackCogDataset(ionKey: string, atom: AtomicParams): CogDataset {
+  const nPts = 89; // log10 N from 10.5 to 21.5 in 0.125 dex steps
+  const logNMin = 10.5;
+  const step = 0.125;
+  const tracks: CogTrack[] = COG_B_VALUES.map((bKms) => {
+    const logN = new Float64Array(nPts);
+    const ewMa = new Float64Array(nPts);
+    const logEwMa = new Float64Array(nPts);
+    for (let i = 0; i < nPts; i++) {
+      const ln = logNMin + i * step;
+      const ew = computeVoigtCogEwMa(atom, ln, bKms);
+      logN[i] = ln;
+      ewMa[i] = ew;
+      logEwMa[i] = Math.log10(Math.max(1e-6, ew));
+    }
+    return { bKms, logN, ewMa, logEwMa };
+  });
+
+  return {
+    ionKey,
+    lambda0A: atom.lam0A,
+    fOsc: atom.fOsc,
+    gammaS: atom.gammaS,
+    tracks,
+    source: 'ts-fallback',
+  };
+}
+
+function parseCogApiResponse(raw: unknown, ionKey: string, atom: AtomicParams): CogDataset | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const rawTracks = (obj.tracks ?? obj.curves ?? obj.series) as unknown;
+  if (!Array.isArray(rawTracks) || rawTracks.length === 0) return null;
+
+  const sharedLogN = (obj.log_n ?? obj.log_n_grid ?? obj.logN ?? obj.log_n_cm2) as unknown;
+  const sharedLogNArr = Array.isArray(sharedLogN) ? sharedLogN.map(Number) : null;
+
+  const parsed: CogTrack[] = [];
+  for (const item of rawTracks) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const bVal = Number(rec.b_kms ?? rec.bKms ?? rec.b ?? rec.b_doppler);
+    if (!Number.isFinite(bVal) || bVal <= 0) continue;
+
+    let lnList: number[] = [];
+    let ewList: number[] = [];
+    let logEwList: number[] | null = null;
+
+    if (Array.isArray(rec.points) && rec.points.length >= 2) {
+      for (const p of rec.points) {
+        if (!p || typeof p !== 'object') continue;
+        const pr = p as Record<string, unknown>;
+        const ln = Number(pr.log_n ?? pr.logN ?? pr.log_n_cm2);
+        const ewRaw = pr.ew_ma ?? pr.w_r_ma ?? pr.wr_ma ?? pr.ewMa ?? pr.wrMa ?? pr.w_ma;
+        const logEwRaw = pr.log_ew_ma ?? pr.log_w_r_ma ?? pr.log_wr_ma ?? pr.logEwMa ?? pr.logWrMa;
+        let ew = ewRaw !== undefined ? Number(ewRaw) : NaN;
+        if (!Number.isFinite(ew) && logEwRaw !== undefined) {
+          const le = Number(logEwRaw);
+          if (Number.isFinite(le)) ew = Math.pow(10, le);
+        }
+        if (Number.isFinite(ln) && Number.isFinite(ew) && ew > 0) {
+          lnList.push(ln);
+          ewList.push(ew);
+        }
+      }
+    } else {
+      const localLogN = (rec.log_n ?? rec.logN ?? rec.log_n_cm2) as unknown;
+      const xArr = Array.isArray(localLogN) ? localLogN.map(Number) : sharedLogNArr;
+      const ewArrRaw = (rec.ew_ma ?? rec.w_r_ma ?? rec.wr_ma ?? rec.ewMa ?? rec.wrMa ?? rec.w_ma) as unknown;
+      const logEwArrRaw = (rec.log_ew_ma ?? rec.log_w_r_ma ?? rec.log_wr_ma ?? rec.logEwMa ?? rec.logWrMa) as unknown;
+      if (xArr && Array.isArray(ewArrRaw) && ewArrRaw.length === xArr.length) {
+        lnList = xArr;
+        ewList = ewArrRaw.map(Number);
+        if (Array.isArray(logEwArrRaw) && logEwArrRaw.length === xArr.length) {
+          logEwList = logEwArrRaw.map(Number);
+        }
+      } else if (xArr && Array.isArray(logEwArrRaw) && logEwArrRaw.length === xArr.length) {
+        lnList = xArr;
+        logEwList = logEwArrRaw.map(Number);
+        ewList = logEwList.map((le) => Math.pow(10, le));
+      }
+    }
+
+    if (lnList.length < 4) continue;
+    const validIdx: number[] = [];
+    for (let i = 0; i < lnList.length; i++) {
+      if (Number.isFinite(lnList[i]) && Number.isFinite(ewList[i]) && ewList[i] > 0) {
+        validIdx.push(i);
+      }
+    }
+    if (validIdx.length < 4) continue;
+    validIdx.sort((i, j) => lnList[i] - lnList[j]);
+
+    const logN = new Float64Array(validIdx.length);
+    const ewMa = new Float64Array(validIdx.length);
+    const logEwMa = new Float64Array(validIdx.length);
+    for (let k = 0; k < validIdx.length; k++) {
+      const i = validIdx[k];
+      logN[k] = lnList[i];
+      ewMa[k] = ewList[i];
+      const le = logEwList && Number.isFinite(logEwList[i]) ? logEwList[i] : Math.log10(Math.max(1e-6, ewList[i]));
+      logEwMa[k] = le;
+    }
+    parsed.push({ bKms: bVal, logN, ewMa, logEwMa });
+  }
+
+  if (parsed.length === 0) return null;
+  parsed.sort((a, b) => a.bKms - b.bKms);
+
+  const lam = Number(obj.lambda0_a ?? obj.lambda_a ?? obj.wavelength_a);
+  const fOsc = Number(obj.f_osc ?? obj.fOsc);
+  const gammaS = Number(obj.gamma_s ?? obj.gamma ?? obj.gammaS);
+  return {
+    ionKey,
+    lambda0A: Number.isFinite(lam) && lam > 0 ? lam : atom.lam0A,
+    fOsc: Number.isFinite(fOsc) && fOsc > 0 ? fOsc : atom.fOsc,
+    gammaS: Number.isFinite(gammaS) && gammaS > 0 ? gammaS : atom.gammaS,
+    tracks: parsed,
+    source: 'rust',
+  };
+}
+
+function interpolateCogTrack(track: CogTrack, targetLogN: number): { ewMa: number; logEw: number } | null {
+  const n = track.logN.length;
+  if (n < 2) return null;
+  if (targetLogN < track.logN[0] || targetLogN > track.logN[n - 1]) return null;
+  let lo = 0;
+  let hi = n - 2;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (track.logN[mid + 1] < targetLogN) lo = mid + 1;
+    else hi = mid;
+  }
+  const span = track.logN[lo + 1] - track.logN[lo];
+  const frac = span > 1e-12 ? Math.max(0, Math.min(1, (targetLogN - track.logN[lo]) / span)) : 0;
+  const logEw = track.logEwMa[lo] + frac * (track.logEwMa[lo + 1] - track.logEwMa[lo]);
+  return { ewMa: Math.pow(10, logEw), logEw };
+}
+
+function fetchCogDataset(ionKey: string, atom: AtomicParams): Promise<CogDataset> {
+  const cached = cogDatasetCache.get(ionKey);
+  if (cached && cached.source === 'rust') {
+    return Promise.resolve(cached);
+  }
+  const pending = cogInFlight.get(ionKey);
+  if (pending) return pending;
+
+  const url = `${API_BASE}/api/kinematics/cog?ion=${encodeURIComponent(ionKey)}&b=${COG_B_VALUES.join(',')}`;
+  const req = (async (): Promise<CogDataset> => {
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 3500);
+      const resp = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      window.clearTimeout(timer);
+      if (resp.ok) {
+        const json: unknown = await resp.json();
+        const parsed = parseCogApiResponse(json, ionKey, atom);
+        if (parsed) {
+          cogDatasetCache.set(ionKey, parsed);
+          return parsed;
+        }
+      }
+    } catch {
+      // Offline or endpoint unavailable -> fall back cleanly to exact TS Voigt integrator
+    } finally {
+      cogInFlight.delete(ionKey);
+    }
+    const existing = cogDatasetCache.get(ionKey);
+    if (existing) return existing;
+    const fb = buildFallbackCogDataset(ionKey, atom);
+    cogDatasetCache.set(ionKey, fb);
+    return fb;
+  })();
+
+  cogInFlight.set(ionKey, req);
+  return req;
 }
 
 export interface IonVoigtRefitPayload {
@@ -373,6 +708,15 @@ function ensureZoomStyles(): void {
       padding: 0 9px;
       font-size: 11.5px;
       line-height: 1;
+    }
+    .ion-zoom-card [data-zoom-view] {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+    .ion-zoom-card [data-zoom-view].active {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      border: 1px solid var(--accent-border);
     }
     .ion-zoom-toggles .toggle-chip {
       height: 25px;
@@ -645,6 +989,18 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     compColors: isLight
       ? ['#0284c7', '#db2777', '#7c3aed', '#0d9488', '#ea580c', '#2563eb', '#65a30d', '#be123c']
       : ['#38bdf8', '#fb7185', '#c084fc', '#2dd4bf', '#fb923c', '#60a5fa', '#a3e635', '#f472b6'],
+    cogTrackColors: isLight
+      ? ['#0369a1', '#047857', '#6d28d9']
+      : ['#38bdf8', '#34d399', '#c084fc'],
+    cogRegimeFills: isLight
+      ? ['rgba(3, 105, 161, 0.048)', 'rgba(180, 83, 9, 0.052)', 'rgba(109, 40, 217, 0.048)']
+      : ['rgba(56, 189, 248, 0.055)', 'rgba(245, 158, 11, 0.052)', 'rgba(192, 132, 252, 0.055)'],
+    cogRegimeText: isLight
+      ? ['#0369a1', '#9a6508', '#6d28d9']
+      : ['#7dd3fc', '#f0cb78', '#d8b4fe'],
+    cogDiamondFill: isLight ? '#b45309' : '#f0b94b',
+    cogDiamondStroke: isLight ? '#ffffff' : '#090a0d',
+    cogTooltipBg: isLight ? 'rgba(255, 255, 252, 0.96)' : 'rgba(14, 16, 23, 0.94)',
   };
 }
 
@@ -1133,6 +1489,7 @@ export class IonZoomModal {
   private fitSourceBadge = 'Catalog Fit';
 
   private xAxisMode: 'vel' | 'wave' = 'vel';
+  private viewMode: IonZoomViewMode = 'voigt';
   private copyResetTimer: number | null = null;
 
   private showObs = true;
@@ -1146,6 +1503,11 @@ export class IonZoomModal {
   private dragStartX: number | null = null;
   private dragCurX: number | null = null;
   private lastLayout: CanvasLayout | null = null;
+
+  private cogDataset: CogDataset | null = null;
+  private cogFetchToken = 0;
+  private lastCogLayout: CogCanvasLayout | null = null;
+  private cogHover: CogHoverState | null = null;
 
   private ro: ResizeObserver | null = null;
   private unsubscribeStore: () => void;
@@ -1251,14 +1613,18 @@ export class IonZoomModal {
           <div class="mono ion-zoom-metrics" data-slot="metrics"></div>
           <div class="ion-zoom-toggles">
             <span class="mono ion-zoom-status-pill" data-slot="status-pill">Catalog Fit</span>
-            <div class="segmented" role="group" aria-label="X-axis coordinate">
+            <div class="segmented" role="group" aria-label="Ion zoom view mode">
+              <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
+              <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
+            </div>
+            <div class="segmented" role="group" aria-label="X-axis coordinate" data-voigt-only>
               <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">v [km/s]</button>
               <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">λ<sub>rest</sub> [Å]</button>
             </div>
-            <button type="button" class="toggle-chip active" data-layer="obs" title="Toggle observed steps-mid histogram">Obs</button>
-            <button type="button" class="toggle-chip active" data-layer="intrinsic" title="Toggle unconvolved intrinsic profile">Intrinsic</button>
-            <button type="button" class="toggle-chip active" data-layer="model" title="Toggle composite Voigt model">Voigt</button>
-            <button type="button" class="toggle-chip active" data-layer="components" title="Toggle dashed individual components">Comps</button>
+            <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only title="Toggle observed steps-mid histogram">Obs</button>
+            <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only title="Toggle unconvolved intrinsic profile">Intrinsic</button>
+            <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only title="Toggle composite Voigt model">Voigt</button>
+            <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only title="Toggle dashed individual components">Comps</button>
           </div>
         </div>
 
@@ -1340,6 +1706,15 @@ export class IonZoomModal {
       void this.copyLatexRow();
     });
 
+    this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode: IonZoomViewMode = btn.dataset.zoomView === 'cog' ? 'cog' : 'voigt';
+        if (this.viewMode === mode) return;
+        uisfx.play('select');
+        this.setViewMode(mode);
+      });
+    });
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-xaxis]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.zoomXaxis === 'wave' ? 'wave' : 'vel';
@@ -1398,8 +1773,9 @@ export class IonZoomModal {
       });
     });
 
-    // Interactive velocity crosshair + drag-zoom
+    // Interactive velocity crosshair + drag-zoom (Voigt mode) and CoG point/curve inspection
     this.canvas.addEventListener('pointerdown', (e) => {
+      if (this.viewMode === 'cog') return;
       if (e.button !== 0 || !this.lastLayout) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -1413,10 +1789,17 @@ export class IonZoomModal {
     });
 
     this.canvas.addEventListener('pointermove', (e) => {
-      if (!this.lastLayout || !this.context) return;
+      if (!this.context) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
+
+      if (this.viewMode === 'cog') {
+        this.handleCogPointerMove(x, y);
+        return;
+      }
+
+      if (!this.lastLayout) return;
       const l = this.lastLayout;
 
       if (this.dragStartX !== null) {
@@ -1471,6 +1854,15 @@ export class IonZoomModal {
     this.canvas.addEventListener('pointercancel', () => finishDrag());
 
     this.canvas.addEventListener('pointerleave', () => {
+      if (this.viewMode === 'cog') {
+        const hadHover = this.cogHover !== null || this.hoveredCompIdx !== null;
+        this.cogHover = null;
+        this.hoveredCompIdx = null;
+        this.syncTableRowHighlight();
+        this.hudEl.classList.remove('visible');
+        if (hadHover) this.draw();
+        return;
+      }
       if (this.dragStartX !== null) return;
       this.hoverVel = null;
       this.hudEl.classList.remove('visible');
@@ -1478,6 +1870,7 @@ export class IonZoomModal {
     });
 
     this.canvas.addEventListener('dblclick', () => {
+      if (this.viewMode === 'cog') return;
       if (this.zoomRange !== null) {
         this.zoomRange = null;
         this.resetZoomBtn.hidden = true;
@@ -1489,6 +1882,7 @@ export class IonZoomModal {
     this.canvas.addEventListener(
       'wheel',
       (e) => {
+        if (this.viewMode === 'cog') return;
         if (!this.lastLayout || !this.context) return;
         e.preventDefault();
         const rect = this.canvas.getBoundingClientRect();
@@ -1543,6 +1937,9 @@ export class IonZoomModal {
       document.body.appendChild(this.el);
     }
     this.context = ctx;
+    this.viewMode = 'voigt';
+    this.cogHover = null;
+    this.lastCogLayout = null;
     this.zoomRange = null;
     this.resetZoomBtn.hidden = true;
     this.hoverVel = null;
@@ -1555,6 +1952,7 @@ export class IonZoomModal {
           ? 'Voigt Model'
           : 'LSF Profile';
 
+    this.syncViewModeChrome();
     this.rebuildDecompositionFromContext();
     this.syncHeaderAndTable();
 
@@ -1578,6 +1976,8 @@ export class IonZoomModal {
     if (!sameIon) {
       this.zoomRange = null;
       this.resetZoomBtn.hidden = true;
+      this.cogHover = null;
+      this.cogDataset = null;
     }
     this.fitSourceBadge =
       ctx.detailComponents && ctx.detailComponents.length > 0
@@ -1587,6 +1987,9 @@ export class IonZoomModal {
           : 'LSF Profile';
     this.rebuildDecompositionFromContext();
     this.syncHeaderAndTable();
+    if (this.viewMode === 'cog') {
+      this.ensureCogDataForActiveIon();
+    }
     this.draw();
   }
 
@@ -1597,8 +2000,189 @@ export class IonZoomModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.hoverVel = null;
     this.hoveredCompIdx = null;
+    this.cogHover = null;
     this.hudEl.classList.remove('visible');
     uisfx.play('popover-close');
+  }
+
+  private setViewMode(mode: IonZoomViewMode): void {
+    this.viewMode = mode;
+    this.hoverVel = null;
+    this.cogHover = null;
+    this.hoveredCompIdx = null;
+    this.hudEl.classList.remove('visible');
+    this.syncTableRowHighlight();
+    this.syncViewModeChrome();
+    if (mode === 'cog') {
+      this.ensureCogDataForActiveIon();
+    }
+    this.syncHeaderAndTable();
+    this.draw();
+  }
+
+  private syncViewModeChrome(): void {
+    const isCog = this.viewMode === 'cog';
+    this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((b) => {
+      const active = b.dataset.zoomView === this.viewMode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
+    });
+    this.el.querySelectorAll<HTMLElement>('[data-voigt-only]').forEach((el) => {
+      el.hidden = isCog;
+    });
+    this.resetZoomBtn.hidden = isCog || this.zoomRange === null;
+  }
+
+  private ensureCogDataForActiveIon(): void {
+    if (!this.context) return;
+    const { spec } = this.context;
+    const ionKey = getCanonicalIonKey(spec);
+    const atom = getAtomicParams(spec);
+
+    const cached = cogDatasetCache.get(ionKey);
+    if (cached) {
+      this.cogDataset = cached;
+      if (cached.source === 'rust') return;
+    } else {
+      // Immediate fast numerical fallback so Curve of Growth draws with zero blank frames
+      const fallback = buildFallbackCogDataset(ionKey, atom);
+      cogDatasetCache.set(ionKey, fallback);
+      this.cogDataset = fallback;
+    }
+
+    const token = ++this.cogFetchToken;
+    void fetchCogDataset(ionKey, atom).then((dataset) => {
+      if (token !== this.cogFetchToken || !this.openState || !this.context) return;
+      if (getCanonicalIonKey(this.context.spec) !== ionKey) return;
+      this.cogDataset = dataset;
+      if (this.viewMode === 'cog') {
+        this.draw();
+      }
+    });
+  }
+
+  private syncTableRowHighlight(): void {
+    this.tableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-comp-idx]').forEach((tr) => {
+      const idx = Number(tr.dataset.compIdx);
+      tr.classList.toggle('is-hovered', this.hoveredCompIdx === idx);
+    });
+  }
+
+  private handleCogPointerMove(x: number, y: number): void {
+    const layout = this.lastCogLayout;
+    const dataset = this.cogDataset;
+    if (!layout || !dataset || dataset.tracks.length === 0) return;
+
+    const inPlot =
+      x >= layout.plotX &&
+      x <= layout.plotX + layout.plotW &&
+      y >= layout.plotY &&
+      y <= layout.plotY + layout.plotH;
+
+    if (!inPlot) {
+      const had = this.cogHover !== null || this.hoveredCompIdx !== null;
+      this.cogHover = null;
+      this.hoveredCompIdx = null;
+      this.syncTableRowHighlight();
+      if (had) this.draw();
+      return;
+    }
+
+    // 1. Check proximity to individual Voigt component circles first
+    let bestComp: CogCompPoint | null = null;
+    let bestCompD2 = 16 * 16;
+    for (const cp of layout.compPts) {
+      const dx = cp.sx - x;
+      const dy = cp.sy - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestCompD2) {
+        bestCompD2 = d2;
+        bestComp = cp;
+      }
+    }
+
+    // 2. Check proximity to total gold diamond marker
+    let hitTotal = false;
+    if (layout.totalPt) {
+      const dx = layout.totalPt.sx - x;
+      const dy = layout.totalPt.sy - y;
+      const totalD2 = dx * dx + dy * dy;
+      if (totalD2 <= 18 * 18 && (!bestComp || totalD2 < bestCompD2)) {
+        hitTotal = true;
+      }
+    }
+
+    if (hitTotal && layout.totalPt) {
+      this.hoveredCompIdx = null;
+      this.syncTableRowHighlight();
+      this.cogHover = {
+        kind: 'total',
+        total: layout.totalPt,
+        sx: layout.totalPt.sx,
+        sy: layout.totalPt.sy,
+      };
+      this.draw();
+      return;
+    }
+
+    if (bestComp) {
+      this.hoveredCompIdx = bestComp.idx;
+      this.syncTableRowHighlight();
+      this.cogHover = {
+        kind: 'comp',
+        comp: bestComp,
+        sx: bestComp.sx,
+        sy: bestComp.sy,
+      };
+      this.draw();
+      return;
+    }
+
+    // 3. Snap to nearest Curve-of-Growth track at cursor log10 N
+    this.hoveredCompIdx = null;
+    this.syncTableRowHighlight();
+    const fracX = (x - layout.plotX) / Math.max(1, layout.plotW);
+    const cursorLogN = layout.xMin + fracX * (layout.xMax - layout.xMin);
+    const mapY = (logEw: number) =>
+      layout.plotY + (1 - (logEw - layout.yMin) / Math.max(1e-6, layout.yMax - layout.yMin)) * layout.plotH;
+
+    let bestTrackIdx = -1;
+    let bestDy = Infinity;
+    let bestSample: { ewMa: number; logEw: number; sy: number } | null = null;
+    for (let ti = 0; ti < dataset.tracks.length; ti++) {
+      const sample = interpolateCogTrack(dataset.tracks[ti], cursorLogN);
+      if (!sample) continue;
+      const sy = mapY(sample.logEw);
+      const dy = Math.abs(sy - y);
+      if (dy < bestDy) {
+        bestDy = dy;
+        bestTrackIdx = ti;
+        bestSample = { ...sample, sy };
+      }
+    }
+
+    if (bestTrackIdx >= 0 && bestSample) {
+      const regime =
+        cursorLogN < layout.linearEndLogN
+          ? 'Linear'
+          : cursorLogN < layout.dampStartLogN
+            ? 'Flat / Saturated'
+            : 'Damping Wing';
+      this.cogHover = {
+        kind: 'track',
+        trackIdx: bestTrackIdx,
+        bKms: dataset.tracks[bestTrackIdx].bKms,
+        logN: cursorLogN,
+        ewMa: bestSample.ewMa,
+        logEw: bestSample.logEw,
+        regime,
+        sx: x,
+        sy: Math.max(layout.plotY + 2, Math.min(layout.plotY + layout.plotH - 2, bestSample.sy)),
+      };
+    } else {
+      this.cogHover = null;
+    }
+    this.draw();
   }
 
   dispose(): void {
@@ -1943,9 +2527,13 @@ export class IonZoomModal {
     }
 
     this.tableMetaEl.textContent =
-      this.decomposed.length > 0
-        ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row to highlight, drag or scroll plot to zoom`
-        : 'Drag or scroll plot to zoom — double-click plot to reset';
+      this.viewMode === 'cog'
+        ? this.decomposed.length > 0
+          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row, component circle, or CoG track to inspect`
+          : 'Hover Curve of Growth tracks to inspect exact (log10 N, W_r, b)'
+        : this.decomposed.length > 0
+          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row to highlight, drag or scroll plot to zoom`
+          : 'Drag or scroll plot to zoom — double-click plot to reset';
 
     if (this.decomposed.length === 0) {
       this.tableBodyEl.innerHTML = `
@@ -2099,7 +2687,944 @@ export class IonZoomModal {
     const w = this.canvasWrap.clientWidth;
     const h = this.canvasWrap.clientHeight;
     if (w <= 0 || h <= 0) return;
+    if (this.viewMode === 'cog') {
+      if (!this.cogDataset || this.cogDataset.ionKey !== getCanonicalIonKey(this.context.spec)) {
+        this.ensureCogDataForActiveIon();
+      }
+      this.lastCogLayout = this.renderCogFigure(this.ctx, w, h, { forExport: false });
+      return;
+    }
     this.lastLayout = this.renderFigure(this.ctx, w, h, { forExport: false });
+  }
+
+  private computeEffectiveB(): number {
+    let sumN = 0;
+    let sumNv = 0;
+    for (const c of this.decomposed) {
+      const ln = c.isLowerLimit && c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN;
+      const nVal = Math.pow(10, ln);
+      if (Number.isFinite(nVal) && nVal > 0) {
+        sumN += nVal;
+        sumNv += nVal * c.vCenter;
+      }
+    }
+    if (!(sumN > 0)) return 0;
+    const vMean = sumNv / sumN;
+    let sumVar = 0;
+    for (const c of this.decomposed) {
+      const ln = c.isLowerLimit && c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN;
+      const nVal = Math.pow(10, ln);
+      if (Number.isFinite(nVal) && nVal > 0) {
+        const dv = c.vCenter - vMean;
+        sumVar += nVal * (c.bDoppler * c.bDoppler + 2 * dv * dv);
+      }
+    }
+    return Math.sqrt(Math.max(4, sumVar / sumN));
+  }
+
+  private renderCogFigure(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    opts: { forExport: boolean },
+  ): CogCanvasLayout {
+    const context = this.context!;
+    const { spec, state } = context;
+    const pal = readZoomPalette(store.get().theme === 'light');
+    const atom = getAtomicParams(spec);
+    const ionKey = getCanonicalIonKey(spec);
+    const dataset =
+      this.cogDataset && this.cogDataset.ionKey === ionKey
+        ? this.cogDataset
+        : buildFallbackCogDataset(ionKey, atom);
+
+    const tracks = dataset.tracks;
+    const midTrack = tracks[Math.min(1, tracks.length - 1)] ?? tracks[0];
+
+    // 1. Identify physical Linear -> Flat/Saturated -> Damping Wing regime transitions from middle track slope
+    let linearEndLogN = 13.5;
+    let dampStartLogN = 17.5;
+    if (midTrack && midTrack.logN.length >= 6) {
+      const n = midTrack.logN.length;
+      const slopes = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        const i0 = Math.max(0, i - 1);
+        const i1 = Math.min(n - 1, i + 1);
+        const dx = midTrack.logN[i1] - midTrack.logN[i0];
+        slopes[i] = dx > 1e-9 ? (midTrack.logEwMa[i1] - midTrack.logEwMa[i0]) / dx : 0;
+      }
+
+      let foundLinearEnd = -1;
+      for (let i = 1; i < n - 1; i++) {
+        if (slopes[i] < 0.72) {
+          foundLinearEnd = i;
+          linearEndLogN = midTrack.logN[i];
+          break;
+        }
+      }
+
+      if (foundLinearEnd >= 0) {
+        // Find minimum slope in the flat/saturated shelf, then find where slope rises into damping wings
+        let minSlope = slopes[foundLinearEnd];
+        let minIdx = foundLinearEnd;
+        for (let i = foundLinearEnd; i < n - 1; i++) {
+          if (slopes[i] < minSlope) {
+            minSlope = slopes[i];
+            minIdx = i;
+          }
+          if (slopes[i] > minSlope + 0.14 && slopes[i] >= 0.34) {
+            dampStartLogN = midTrack.logN[i];
+            break;
+          }
+        }
+        if (dampStartLogN <= linearEndLogN + 0.25) {
+          dampStartLogN = midTrack.logN[Math.min(n - 1, minIdx + 8)];
+        }
+      }
+    }
+
+    // 2. Gather measured total and individual component coordinates
+    const totalEwMa =
+      Number.isFinite(this.activeEwMilliA) && this.activeEwMilliA > 1e-4
+        ? this.activeEwMilliA
+        : this.activeKinematics && this.activeKinematics.ewMa > 1e-4
+          ? this.activeKinematics.ewMa
+          : 0;
+    const hasTotal =
+      Number.isFinite(this.activeLogNTotal) && this.activeLogNTotal > 0 && totalEwMa > 1e-4;
+    const totalLogEw = hasTotal ? Math.log10(totalEwMa) : 0;
+    const totalEwErrMa = this.activeKinematics?.ewErrMa ?? 0;
+
+    const validComps: Array<{
+      idx: number;
+      index: number;
+      logN: number;
+      ewMa: number;
+      logEw: number;
+      bDoppler: number;
+      vCenter: number;
+      color: string;
+      isLowerLimit: boolean;
+    }> = [];
+    for (let ci = 0; ci < this.decomposed.length; ci++) {
+      const c = this.decomposed[ci];
+      const ln = c.isLowerLimit && c.logNLo !== null ? Math.min(c.logN, c.logNLo) : c.logN;
+      if (Number.isFinite(ln) && ln > 0 && Number.isFinite(c.ewMilliA) && c.ewMilliA > 1e-4) {
+        validComps.push({
+          idx: ci,
+          index: c.index,
+          logN: ln,
+          ewMa: c.ewMilliA,
+          logEw: Math.log10(c.ewMilliA),
+          bDoppler: c.bDoppler,
+          vCenter: c.vCenter,
+          color: pal.compColors[ci % pal.compColors.length],
+          isLowerLimit: c.isLowerLimit,
+        });
+      }
+    }
+
+    // 3. Determine clean publication X and Y framing covering all 3 regimes + active measurements
+    const trackMinX = midTrack ? midTrack.logN[0] : 10.5;
+    const trackMaxX = midTrack ? midTrack.logN[midTrack.logN.length - 1] : 21.5;
+
+    let xMin = Math.max(trackMinX, Math.floor((linearEndLogN - 2.3) * 2) / 2);
+    let xMax = Math.min(trackMaxX, Math.ceil((dampStartLogN + 2.2) * 2) / 2);
+    if (xMax - xMin < 6.5) {
+      const cx = 0.5 * (xMin + xMax);
+      xMin = Math.max(trackMinX, Math.floor((cx - 3.5) * 2) / 2);
+      xMax = Math.min(trackMaxX, Math.ceil((cx + 3.5) * 2) / 2);
+    }
+    if (hasTotal) {
+      xMin = Math.min(xMin, Math.floor((this.activeLogNTotal - 0.8) * 2) / 2);
+      xMax = Math.max(xMax, Math.ceil((this.activeLogNTotal + 0.8) * 2) / 2);
+    }
+    for (const c of validComps) {
+      xMin = Math.min(xMin, Math.floor((c.logN - 0.7) * 2) / 2);
+      xMax = Math.max(xMax, Math.ceil((c.logN + 0.7) * 2) / 2);
+    }
+    xMin = Math.max(9.5, xMin);
+    xMax = Math.min(22.0, xMax);
+
+    let dataYMin = Infinity;
+    let dataYMax = -Infinity;
+    for (const tr of tracks) {
+      for (let i = 0; i < tr.logN.length; i++) {
+        if (tr.logN[i] < xMin - 0.15 || tr.logN[i] > xMax + 0.15) continue;
+        if (tr.logEwMa[i] < dataYMin) dataYMin = tr.logEwMa[i];
+        if (tr.logEwMa[i] > dataYMax) dataYMax = tr.logEwMa[i];
+      }
+    }
+    if (hasTotal) {
+      const hiEw = Math.log10(Math.max(1e-5, totalEwMa + totalEwErrMa));
+      const loEw = Math.log10(Math.max(1e-5, Math.max(totalEwMa * 0.25, totalEwMa - totalEwErrMa)));
+      dataYMin = Math.min(dataYMin, loEw);
+      dataYMax = Math.max(dataYMax, hiEw);
+    }
+    for (const c of validComps) {
+      dataYMin = Math.min(dataYMin, c.logEw);
+      dataYMax = Math.max(dataYMax, c.logEw);
+    }
+    if (!Number.isFinite(dataYMin) || !Number.isFinite(dataYMax)) {
+      dataYMin = -0.5;
+      dataYMax = 3.5;
+    }
+
+    // Reserve comfortable top headroom (+0.48 dex) so top regime badges NEVER touch curves
+    const yMin = Math.floor((dataYMin - 0.25) * 2) / 2;
+    const yMax = Math.ceil((dataYMax + 0.48) * 2) / 2;
+
+    const topHeaderH = opts.forExport ? 42 : 0;
+    const footerH = opts.forExport ? 26 : 0;
+    const pad = { top: 14 + topHeaderH, right: 56, bottom: 46 + footerH, left: 64 };
+    const plotX = pad.left;
+    const plotY = pad.top;
+    const plotW = Math.max(140, w - pad.left - pad.right);
+    const plotH = Math.max(140, h - pad.top - pad.bottom);
+
+    const mapX = (ln: number) => plotX + ((ln - xMin) / Math.max(1e-6, xMax - xMin)) * plotW;
+    const mapY = (le: number) => plotY + (1 - (le - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+
+    // Clear full canvas
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.canvasBg;
+    ctx.fillRect(0, 0, w, h);
+
+    // Optional publication header/footer for 2x Retina PNG export
+    if (opts.forExport) {
+      const waveStr = spec.wavelengthA >= 100 ? spec.wavelengthA.toFixed(2) : spec.wavelengthA.toFixed(3);
+      const cleanSource = (context.sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
+      ctx.fillStyle = pal.bandColor[spec.band];
+      ctx.beginPath();
+      ctx.arc(plotX + 5, 22, 4, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.font = `600 14px ${UI_SANS}`;
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`${spec.label} Curve of Growth  (λ ${waveStr} Å, f = ${atom.fOsc.toFixed(4)})`, plotX + 15, 22);
+
+      ctx.font = `500 12px ${UI_MONO}`;
+      ctx.fillStyle = pal.textSecondary;
+      ctx.textAlign = 'right';
+      ctx.fillText(
+        `${state.activeObject.name}   ${this.formatImpactForContext()}   R=${this.activeR.toLocaleString()}   S/N=${state.spectraControls.snr}`,
+        plotX + plotW,
+        22,
+      );
+
+      ctx.font = `500 11.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.fillText(
+        `log10 N = ${this.activeLogNTotal.toFixed(2)} cm^-2   W_r = ${totalEwMa.toFixed(1)} mA   Comps = ${validComps.length}   Tracks: b = 10, 25, 50 km/s`,
+        plotX,
+        h - 11,
+      );
+      ctx.textAlign = 'right';
+      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
+    }
+
+    // Main plot card background
+    ctx.fillStyle = pal.panelBg;
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(plotX, plotY, plotW, plotH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(plotX + 1, plotY + 1, plotW - 2, plotH - 2, 7);
+    ctx.clip();
+
+    // 4. Subtle shaded regime vertical bands (Linear | Flat / Saturated | Damping Wing)
+    const xLinEnd = Math.max(plotX, Math.min(plotX + plotW, mapX(linearEndLogN)));
+    const xDampStart = Math.max(xLinEnd, Math.min(plotX + plotW, mapX(dampStartLogN)));
+
+    const regimeBands: Array<{ x0: number; x1: number; label: string; shortLabel: string; fill: string; text: string }> = [
+      {
+        x0: plotX,
+        x1: xLinEnd,
+        label: 'Linear',
+        shortLabel: 'Linear',
+        fill: pal.cogRegimeFills[0],
+        text: pal.cogRegimeText[0],
+      },
+      {
+        x0: xLinEnd,
+        x1: xDampStart,
+        label: 'Flat / Saturated',
+        shortLabel: 'Flat / Sat',
+        fill: pal.cogRegimeFills[1],
+        text: pal.cogRegimeText[1],
+      },
+      {
+        x0: xDampStart,
+        x1: plotX + plotW,
+        label: 'Damping Wing',
+        shortLabel: 'Damping',
+        fill: pal.cogRegimeFills[2],
+        text: pal.cogRegimeText[2],
+      },
+    ];
+
+    for (const band of regimeBands) {
+      if (band.x1 - band.x0 > 2) {
+        ctx.fillStyle = band.fill;
+        ctx.fillRect(band.x0, plotY, band.x1 - band.x0, plotH);
+      }
+    }
+
+    // Subtle dashed vertical regime boundary dividers
+    ctx.save();
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    if (xLinEnd > plotX + 6 && xLinEnd < plotX + plotW - 6) {
+      const gx = Math.round(xLinEnd) + 0.5;
+      ctx.moveTo(gx, plotY);
+      ctx.lineTo(gx, plotY + plotH);
+    }
+    if (xDampStart > xLinEnd + 6 && xDampStart < plotX + plotW - 6) {
+      const gx = Math.round(xDampStart) + 0.5;
+      ctx.moveTo(gx, plotY);
+      ctx.lineTo(gx, plotY + plotH);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 5. Coordinate gridlines
+    const xTickStep = xMax - xMin > 9 ? 2 : 1;
+    const xTicks: number[] = [];
+    for (let tx = Math.ceil(xMin / xTickStep) * xTickStep; tx <= xMax + 1e-6; tx += xTickStep) {
+      xTicks.push(Math.round(tx * 10) / 10);
+    }
+    const ySpan = yMax - yMin;
+    const yTickStep = ySpan <= 3.2 ? 0.5 : 1.0;
+    const yTicks: number[] = [];
+    for (let ty = Math.ceil(yMin / yTickStep) * yTickStep; ty <= yMax + 1e-6; ty += yTickStep) {
+      yTicks.push(Math.round(ty * 10) / 10);
+    }
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const tx of xTicks) {
+      const gx = Math.round(mapX(tx)) + 0.5;
+      ctx.moveTo(gx, plotY);
+      ctx.lineTo(gx, plotY + plotH);
+    }
+    for (const ty of yTicks) {
+      const gy = Math.round(mapY(ty)) + 0.5;
+      ctx.moveTo(plotX, gy);
+      ctx.lineTo(plotX + plotW, gy);
+    }
+    ctx.stroke();
+
+    // Top-strip regime annotation pills (curve-free zone reserved by top headroom)
+    ctx.save();
+    ctx.font = `600 11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const band of regimeBands) {
+      const bw = band.x1 - band.x0;
+      if (bw < 46) continue;
+      const fullW = ctx.measureText(band.label).width + 16;
+      const shortW = ctx.measureText(band.shortLabel).width + 14;
+      const text = bw >= fullW + 8 ? band.label : bw >= shortW + 6 ? band.shortLabel : null;
+      if (!text) continue;
+      const pillW = ctx.measureText(text).width + 14;
+      const pillH = 20;
+      const midX = Math.max(
+        band.x0 + pillW * 0.5 + 4,
+        Math.min(band.x1 - pillW * 0.5 - 4, 0.5 * (band.x0 + band.x1)),
+      );
+      const pillY = plotY + 8;
+
+      ctx.fillStyle = pal.isLight ? 'rgba(255,255,255,0.82)' : 'rgba(13,15,22,0.78)';
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(midX - pillW * 0.5, pillY, pillW, pillH, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = band.text;
+      ctx.fillText(text, midX, pillY + pillH * 0.5 + 0.5);
+    }
+    ctx.restore();
+
+    // 6. Plot the 3 smooth Curve-of-Growth tracks (b = 10, 25, 50 km/s)
+    const hoveredTrackIdx = this.cogHover?.kind === 'track' ? this.cogHover.trackIdx : -1;
+    for (let ti = 0; ti < tracks.length; ti++) {
+      const tr = tracks[ti];
+      const col = pal.cogTrackColors[ti % pal.cogTrackColors.length];
+      const isHi = hoveredTrackIdx === ti;
+      const isDim = hoveredTrackIdx >= 0 && !isHi;
+
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = isDim ? 0.38 : 0.96;
+      ctx.lineWidth = isHi ? 2.8 : 2.1;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < tr.logN.length; i++) {
+        const ln = tr.logN[i];
+        if (ln < xMin - 0.5 || ln > xMax + 0.5) continue;
+        const sx = mapX(ln);
+        const sy = mapY(tr.logEwMa[i]);
+        if (!started) {
+          ctx.moveTo(sx, sy);
+          started = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
+      }
+      if (started) ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7. Compute legend box, component positions, and total callout rect BEFORE placing inline curve labels
+    const legRowH = 17;
+    const legW = 166;
+    const legH = 12 + (tracks.length + 2) * legRowH;
+    const legX = plotX + plotW - legW - 10;
+    const legY = plotY + plotH - legH - 10;
+
+    const compPts: CogCompPoint[] = [];
+    for (const c of validComps) {
+      const sx = mapX(c.logN);
+      const sy = mapY(c.logEw);
+      compPts.push({ ...c, sx, sy });
+    }
+
+    let totalPt: CogTotalPoint | null = null;
+    let totalCalloutRect: { x: number; y: number; w: number; h: number; text: string; padX: number } | null = null;
+    if (hasTotal) {
+      const sx = mapX(this.activeLogNTotal);
+      const sy = mapY(totalLogEw);
+      const bEff = this.computeEffectiveB();
+      totalPt = {
+        sx,
+        sy,
+        logN: this.activeLogNTotal,
+        ewMa: totalEwMa,
+        logEw: totalLogEw,
+        ewErrMa: totalEwErrMa,
+        bEff,
+      };
+      const ewFmt = totalEwMa >= 10 ? totalEwMa.toFixed(1) : totalEwMa.toFixed(2);
+      const calloutText = `Total: logN ${this.activeLogNTotal.toFixed(2)}, W_r ${ewFmt} mÅ`;
+      ctx.save();
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      const padX = 9;
+      const boxW = Math.ceil(ctx.measureText(calloutText).width) + padX * 2;
+      const boxH = 24;
+      ctx.restore();
+
+      const overlapsLegend = (bx: number, by: number): boolean =>
+        bx < legX + legW + 6 && bx + boxW > legX - 6 && by < legY + legH + 6 && by + boxH > legY - 6;
+
+      const candidates: Array<{ bx: number; by: number }> = [
+        { bx: sx - boxW - 18, by: sy - boxH - 12 },
+        { bx: sx + 18, by: sy - boxH - 12 },
+        { bx: sx + 18, by: sy + 14 },
+        { bx: sx - boxW - 18, by: sy + 14 },
+      ];
+      let chosen = candidates[0];
+      for (const cand of candidates) {
+        const inBounds =
+          cand.bx >= plotX + 8 &&
+          cand.bx + boxW <= plotX + plotW - 8 &&
+          cand.by >= plotY + 32 &&
+          cand.by + boxH <= plotY + plotH - 8;
+        if (inBounds && !overlapsLegend(cand.bx, cand.by)) {
+          chosen = cand;
+          break;
+        }
+      }
+      const bx = Math.max(plotX + 8, Math.min(plotX + plotW - boxW - 8, chosen.bx));
+      let by = Math.max(plotY + 32, Math.min(plotY + plotH - boxH - 8, chosen.by));
+      if (overlapsLegend(bx, by)) {
+        by = Math.max(plotY + 32, legY - boxH - 10);
+      }
+      totalCalloutRect = { x: bx, y: by, w: boxW, h: boxH, text: calloutText, padX };
+    }
+
+    // Inline direct curve labels: collision-aware placement across the flat/saturated zone
+    // avoiding all component circles (+ saturation arrows), total diamond, callout box, and legend
+    if (tracks.length > 0 && plotW >= 240) {
+      type Rect = { x: number; y: number; w: number; h: number };
+      const obstacles: Rect[] = [
+        { x: legX - 6, y: legY - 6, w: legW + 12, h: legH + 12 },
+      ];
+      for (const cp of compPts) {
+        const rightPad = cp.isLowerLimit ? 24 : 13;
+        obstacles.push({ x: cp.sx - 13, y: cp.sy - 13, w: 13 + rightPad, h: 26 });
+      }
+      if (totalPt) {
+        obstacles.push({ x: totalPt.sx - 18, y: totalPt.sy - 18, w: 36, h: 36 });
+      }
+      if (totalCalloutRect) {
+        obstacles.push({
+          x: totalCalloutRect.x - 6,
+          y: totalCalloutRect.y - 6,
+          w: totalCalloutRect.w + 12,
+          h: totalCalloutRect.h + 12,
+        });
+      }
+
+      const rectOverlapArea = (a: Rect, b: Rect): number => {
+        const ox = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
+        const oy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+        return ox * oy;
+      };
+
+      ctx.save();
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      const flatSpan = Math.max(1.2, dampStartLogN - linearEndLogN);
+      const fracCandidates = [0.34, 0.44, 0.25, 0.54, 0.64, 0.74, 0.18, 0.82];
+      const padH = 5;
+      const pillH = 15;
+
+      type PlacedLabel = { x: number; y: number; w: number; h: number; text: string; color: string };
+      let bestPlacement: PlacedLabel[] | null = null;
+      let bestScore = Number.POSITIVE_INFINITY;
+
+      for (const frac of fracCandidates) {
+        const candLogN = Math.max(
+          xMin + 0.6,
+          Math.min(xMax - 1.3, linearEndLogN + flatSpan * frac),
+        );
+        const anchorX = mapX(candLogN);
+        const rawItems: Array<{ y: number; text: string; color: string; tw: number }> = [];
+        for (let ti = 0; ti < tracks.length; ti++) {
+          const tr = tracks[ti];
+          const sample = interpolateCogTrack(tr, candLogN);
+          if (!sample) continue;
+          const text = `b = ${tr.bKms} km/s`;
+          rawItems.push({
+            y: mapY(sample.logEw),
+            text,
+            color: pal.cogTrackColors[ti % pal.cogTrackColors.length],
+            tw: ctx.measureText(text).width,
+          });
+        }
+        if (rawItems.length === 0) continue;
+
+        // Sort top-to-bottom on screen (highest b at top, lowest b at bottom)
+        rawItems.sort((a, b) => a.y - b.y);
+        const spread = rawItems.length >= 2 ? rawItems[rawItems.length - 1].y - rawItems[0].y : 30;
+        if (spread < 20) continue;
+
+        // Offset top label cleanly above the top curve, bottom label cleanly below the bottom curve
+        const placed: PlacedLabel[] = rawItems.map((item, idx) => {
+          let cy = item.y;
+          if (rawItems.length >= 2 && idx === 0) cy = item.y - 12;
+          else if (rawItems.length >= 2 && idx === rawItems.length - 1) cy = item.y + 13;
+          const w = Math.ceil(item.tw) + padH * 2;
+          const lx = Math.max(plotX + 8, Math.min(plotX + plotW - w - 8, anchorX - w * 0.5));
+          const ly = Math.max(plotY + 34, Math.min(plotY + plotH - pillH - 10, cy - pillH * 0.5));
+          return { x: lx, y: ly, w, h: pillH, text: item.text, color: item.color };
+        });
+
+        // Guarantee vertical separation between adjacent pills
+        const minGap = 3;
+        for (let i = 1; i < placed.length; i++) {
+          const prevBottom = placed[i - 1].y + placed[i - 1].h + minGap;
+          if (placed[i].y < prevBottom) {
+            placed[i].y = Math.min(plotY + plotH - placed[i].h - 8, prevBottom);
+          }
+        }
+
+        // Score collisions against all data obstacles; strongly reward wide track separation
+        let collisionArea = 0;
+        for (const p of placed) {
+          for (const obs of obstacles) {
+            collisionArea += rectOverlapArea(p, obs);
+          }
+        }
+        const score = collisionArea * 10 - spread * 0.25 + Math.abs(frac - 0.36) * 6;
+        if (score < bestScore) {
+          bestScore = score;
+          bestPlacement = placed;
+        }
+      }
+
+      if (bestPlacement) {
+        const pillBg = pal.isLight ? 'rgba(253, 252, 248, 0.90)' : 'rgba(13, 15, 22, 0.86)';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (const lbl of bestPlacement) {
+          ctx.fillStyle = pillBg;
+          ctx.beginPath();
+          ctx.roundRect(lbl.x, lbl.y, lbl.w, lbl.h, 4);
+          ctx.fill();
+          ctx.fillStyle = lbl.color;
+          ctx.fillText(lbl.text, lbl.x + lbl.w * 0.5, lbl.y + lbl.h * 0.5 + 0.5);
+        }
+      }
+      ctx.restore();
+    }
+
+    // 8. Plot individual Voigt component points as numbered colored circles
+    for (const cp of compPts) {
+      const isHi = this.hoveredCompIdx === cp.idx;
+      const isDim = this.hoveredCompIdx !== null && !isHi;
+      const radius = isHi ? 9.5 : 7.5;
+
+      ctx.save();
+      ctx.globalAlpha = isDim ? 0.35 : 1.0;
+
+      if (isHi) {
+        ctx.strokeStyle = cp.color;
+        ctx.lineWidth = 2;
+        ctx.globalAlpha = 0.45;
+        ctx.beginPath();
+        ctx.arc(cp.sx, cp.sy, radius + 4.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
+      }
+
+      // Saturation lower-limit rightward arrow if saturated
+      if (cp.isLowerLimit) {
+        ctx.strokeStyle = cp.color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(cp.sx + radius + 1, cp.sy);
+        ctx.lineTo(cp.sx + radius + 11, cp.sy);
+        ctx.moveTo(cp.sx + radius + 7.5, cp.sy - 3);
+        ctx.lineTo(cp.sx + radius + 11, cp.sy);
+        ctx.lineTo(cp.sx + radius + 7.5, cp.sy + 3);
+        ctx.stroke();
+      }
+
+      ctx.fillStyle = cp.color;
+      ctx.strokeStyle = pal.panelBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(cp.sx, cp.sy, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Crisp centered component index number
+      ctx.font = `700 ${isHi ? 10.5 : 9.5}px ${UI_MONO}`;
+      ctx.fillStyle = pal.isLight ? '#ffffff' : '#090a0d';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(cp.index), cp.sx, cp.sy + 0.5);
+      ctx.restore();
+    }
+
+    // 9. Plot active sightline measured total (log10 N, log10 W_r) as gold diamond + ±sigma_Wr error bar + callout
+    if (totalPt && totalCalloutRect) {
+      const { sx, sy } = totalPt;
+      const isTotalHi = this.cogHover?.kind === 'total';
+      ctx.save();
+
+      // Vertical ±sigma_Wr error bar
+      if (totalEwErrMa > 0) {
+        const yErrTop = Math.max(plotY + 30, mapY(Math.log10(totalEwMa + totalEwErrMa)));
+        const lowerEw = totalEwMa - totalEwErrMa;
+        const yErrBot = Math.min(
+          plotY + plotH - 8,
+          mapY(Math.log10(Math.max(totalEwMa * 0.18, lowerEw))),
+        );
+        ctx.strokeStyle = pal.cogDiamondFill;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(sx, yErrTop);
+        ctx.lineTo(sx, yErrBot);
+        ctx.moveTo(sx - 4.5, yErrTop);
+        ctx.lineTo(sx + 4.5, yErrTop);
+        ctx.moveTo(sx - 4.5, yErrBot);
+        ctx.lineTo(sx + 4.5, yErrBot);
+        ctx.stroke();
+      }
+
+      // Soft ambient halo ring behind diamond
+      ctx.strokeStyle = pal.cogDiamondFill;
+      ctx.globalAlpha = isTotalHi ? 0.65 : 0.32;
+      ctx.lineWidth = isTotalHi ? 2.5 : 1.6;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isTotalHi ? 14.5 : 12.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
+
+      // Bold gold diamond marker
+      const r = isTotalHi ? 10.5 : 9.0;
+      ctx.fillStyle = pal.cogDiamondFill;
+      ctx.strokeStyle = pal.cogDiamondStroke;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - r);
+      ctx.lineTo(sx + r, sy);
+      ctx.lineTo(sx, sy + r);
+      ctx.lineTo(sx - r, sy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Leader line from diamond to nearest callout corner/edge
+      const { x: bx, y: by, w: boxW, h: boxH, text: calloutText, padX } = totalCalloutRect;
+      const anchorX = Math.max(bx, Math.min(bx + boxW, sx));
+      const anchorY = Math.max(by, Math.min(by + boxH, sy));
+      ctx.strokeStyle = pal.cogDiamondFill;
+      ctx.lineWidth = 1.25;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(anchorX, anchorY);
+      ctx.stroke();
+      ctx.globalAlpha = 1.0;
+
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.cogTooltipBg;
+      ctx.strokeStyle = pal.accentBorder;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, boxW, boxH, 6);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(calloutText, bx + padX, by + boxH * 0.5 + 0.5);
+      ctx.restore();
+    }
+
+    // 10. Draw compact bottom-right Legend (always curve-free)
+    if (plotW >= 240 && plotH >= 145) {
+      ctx.save();
+      ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.92)' : 'rgba(12,14,20,0.88)';
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(legX, legY, legW, legH, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      let rowY = legY + 13;
+      const swatchX = legX + 10;
+      const textX = legX + 32;
+      ctx.font = `500 11px ${UI_MONO}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+
+      for (let ti = 0; ti < tracks.length; ti++) {
+        const col = pal.cogTrackColors[ti % pal.cogTrackColors.length];
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        ctx.moveTo(swatchX, rowY);
+        ctx.lineTo(swatchX + 15, rowY);
+        ctx.stroke();
+        ctx.fillStyle = pal.textSecondary;
+        ctx.fillText(`b = ${tracks[ti].bKms} km/s`, textX, rowY + 0.5);
+        rowY += legRowH;
+      }
+
+      // Total diamond row
+      const dCx = swatchX + 7.5;
+      ctx.fillStyle = pal.cogDiamondFill;
+      ctx.strokeStyle = pal.cogDiamondStroke;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(dCx, rowY - 5);
+      ctx.lineTo(dCx + 5, rowY);
+      ctx.lineTo(dCx, rowY + 5);
+      ctx.lineTo(dCx - 5, rowY);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.accentText;
+      ctx.fillText('Total Sightline', textX, rowY + 0.5);
+      rowY += legRowH;
+
+      // Component circle row
+      ctx.fillStyle = pal.compColors[0];
+      ctx.strokeStyle = pal.panelBg;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.arc(dCx, rowY, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.textSecondary;
+      ctx.fillText(`Voigt Comps (${compPts.length})`, textX, rowY + 0.5);
+      ctx.restore();
+    }
+
+    // 11. Interactive hover highlight & clamped floating tooltip (never overflows plot edges!)
+    if (!opts.forExport && this.cogHover) {
+      const h = this.cogHover;
+      ctx.save();
+
+      if (h.kind === 'track') {
+        const col = pal.cogTrackColors[h.trackIdx % pal.cogTrackColors.length];
+        ctx.strokeStyle = pal.accentBorder;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(h.sx, plotY + 28);
+        ctx.lineTo(h.sx, plotY + plotH);
+        ctx.moveTo(plotX, h.sy);
+        ctx.lineTo(plotX + plotW, h.sy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = col;
+        ctx.strokeStyle = pal.panelBg;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(h.sx, h.sy, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      const fmtEw = (val: number) =>
+        val >= 100 ? val.toFixed(1) : val >= 1 ? val.toFixed(2) : val.toFixed(3);
+
+      let line1 = '';
+      let line2 = '';
+      let accentCol = pal.accentText;
+      if (h.kind === 'comp') {
+        const vSign = h.comp.vCenter >= 0 ? '+' : '';
+        line1 = `Comp #${h.comp.index}  log10 N = ${h.comp.logN.toFixed(2)}  b = ${h.comp.bDoppler.toFixed(1)} km/s`;
+        line2 = `W_r = ${fmtEw(h.comp.ewMa)} mÅ  v_cen = ${vSign}${h.comp.vCenter.toFixed(1)} km/s`;
+        accentCol = h.comp.color;
+      } else if (h.kind === 'total') {
+        const errPart = h.total.ewErrMa > 0 ? ` ± ${fmtEw(h.total.ewErrMa)}` : '';
+        const bPart = h.total.bEff > 0 ? `  b_eff = ${h.total.bEff.toFixed(1)} km/s` : '';
+        line1 = `Total Sightline  log10 N = ${h.total.logN.toFixed(2)}${bPart}`;
+        line2 = `W_r = ${fmtEw(h.total.ewMa)}${errPart} mÅ`;
+        accentCol = pal.accentText;
+      } else {
+        line1 = `b = ${h.bKms} km/s  (${h.regime})`;
+        line2 = `log10 N = ${h.logN.toFixed(2)}  W_r = ${fmtEw(h.ewMa)} mÅ`;
+        accentCol = pal.cogTrackColors[h.trackIdx % pal.cogTrackColors.length];
+      }
+
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      const w1 = ctx.measureText(line1).width;
+      ctx.font = `500 11.5px ${UI_MONO}`;
+      const w2 = ctx.measureText(line2).width;
+      const tipPadX = 10;
+      const tipPadY = 7;
+      const tipW = Math.min(plotW - 16, Math.ceil(Math.max(w1, w2)) + tipPadX * 2);
+      const tipH = 38;
+
+      const prefX = h.sx + 14 + tipW <= plotX + plotW - 8 ? h.sx + 14 : h.sx - tipW - 14;
+      const tipX = Math.max(plotX + 8, Math.min(plotX + plotW - tipW - 8, prefX));
+      const prefY = h.sy - tipH - 12 >= plotY + 32 ? h.sy - tipH - 12 : h.sy + 14;
+      const tipY = Math.max(plotY + 32, Math.min(plotY + plotH - tipH - 8, prefY));
+
+      ctx.fillStyle = pal.cogTooltipBg;
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.roundRect(tipX, tipY, tipW, tipH, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      ctx.fillStyle = accentCol;
+      ctx.fillText(line1, tipX + tipPadX, tipY + tipPadY);
+
+      ctx.font = `500 11.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.textPrimary;
+      ctx.fillText(line2, tipX + tipPadX, tipY + tipPadY + 15);
+      ctx.restore();
+    }
+
+    ctx.restore(); // end plot clip
+
+    // 12. Left Y-axis ticks & title: log10 W_r [mÅ]
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const ty of yTicks) {
+      const gy = mapY(ty);
+      if (gy < plotY + 2 || gy > plotY + plotH - 2) continue;
+      ctx.fillText(Number.isInteger(ty) ? ty.toFixed(0) : ty.toFixed(1), plotX - 8, gy);
+    }
+
+    ctx.save();
+    ctx.translate(16, plotY + plotH / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('log₁₀ W_r  [mÅ]', 0, 0);
+    ctx.restore();
+
+    // Right Y-axis physical W_r reference labels on integer decades (0.1 mÅ, 1 mÅ, 10 mÅ, 100 mÅ, 1 Å, 10 Å)
+    ctx.font = `500 10.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (let dec = Math.ceil(yMin); dec <= Math.floor(yMax); dec++) {
+      const gy = mapY(dec);
+      if (gy < plotY + 6 || gy > plotY + plotH - 6) continue;
+      const ewVal = Math.pow(10, dec);
+      const physLbl =
+        ewVal >= 1000
+          ? `${(ewVal / 1000).toFixed(0)} Å`
+          : ewVal >= 1
+            ? `${ewVal.toFixed(0)} mÅ`
+            : `${ewVal.toFixed(1)} mÅ`;
+      ctx.fillText(physLbl, plotX + plotW + 7, gy);
+    }
+
+    // X-axis ticks & title: log10 N [cm^-2]
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const tx of xTicks) {
+      const gx = mapX(tx);
+      if (gx < plotX + 10 || gx > plotX + plotW - 10) continue;
+      ctx.fillText(Number.isInteger(tx) ? tx.toFixed(0) : tx.toFixed(1), gx, plotY + plotH + 7);
+    }
+
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText('log₁₀ N  [cm⁻²]', plotX + plotW / 2, plotY + plotH + 24);
+
+    ctx.restore();
+
+    return {
+      w,
+      h,
+      plotX,
+      plotY,
+      plotW,
+      plotH,
+      xMin,
+      xMax,
+      yMin,
+      yMax,
+      linearEndLogN,
+      dampStartLogN,
+      totalPt,
+      compPts,
+    };
   }
 
   private renderFigure(
@@ -2799,14 +4324,19 @@ export class IonZoomModal {
     if (!offCtx) return;
 
     offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.renderFigure(offCtx, logicalW, logicalH, { forExport: true });
+    if (this.viewMode === 'cog') {
+      this.renderCogFigure(offCtx, logicalW, logicalH, { forExport: true });
+    } else {
+      this.renderFigure(offCtx, logicalW, logicalH, { forExport: true });
+    }
 
     const safeObj = this.context.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeIon = this.context.spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const suffix = this.viewMode === 'cog' ? 'cog' : 'voigt';
     const url = offscreen.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `cosmic-gas-studio_${safeObj}_${safeIon}_voigt_2x.png`;
+    a.download = `cosmic-gas-studio_${safeObj}_${safeIon}_${suffix}_2x.png`;
     a.style.display = 'none';
     document.body.appendChild(a);
     a.click();
