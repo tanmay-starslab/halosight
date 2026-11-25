@@ -21,6 +21,7 @@ pub mod emissivity;
 pub mod ionization;
 pub mod kinematics;
 pub mod raycast;
+pub mod roi;
 pub mod snapshot;
 pub mod voigt;
 pub mod volume;
@@ -42,6 +43,11 @@ pub use kinematics::{
     DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use roi::{
+    cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
+    compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
+    sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

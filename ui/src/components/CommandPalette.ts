@@ -85,6 +85,9 @@ export interface CommandPaletteActions {
   onOpenExport?: () => void;
   onTogglePerfHud?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
+  onToggleRoiProbe?: () => void;
+  onToggleProjection?: () => void;
+  onResetDepthSlab?: () => void;
   onCopyLatexTable?: () => void;
   onOpenShortcuts?: () => void;
   onHistoryBack?: () => void;
@@ -298,6 +301,33 @@ export class CommandPalette {
       'camera preset reset home recenter 3d stage 0 r',
       26,
       () => this.extraActions.onCameraPreset?.('reset'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      '3D ROI Probe: Histograms & n×n 16-Ion Bundle',
+      'B / Alt+Drag — Interactive 2D/3D ROI histograms and 16-ion sightline bundle',
+      'roi probe box selection histogram bundle 16-ion covering fraction thor b',
+      27,
+      () => this.extraActions.onToggleRoiProbe?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Ortho / Perspective Camera',
+      'Switch 3D viewport between zero-parallax Orthographic & Perspective projection',
+      'projection ortho orthographic perspective camera fov thor parallel',
+      26,
+      () => this.extraActions.onToggleProjection?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Reset 3D Depth Slab',
+      'Restore full [0.00, 1.00] 3D line-of-sight depth slab bounds',
+      'depth slab clip slice near far bounds reset thor projection',
+      25,
+      () => this.extraActions.onResetDepthSlab?.(),
     );
     this.pushItem(
       items,
