@@ -29,6 +29,7 @@ Cosmic Gas Studio unifies all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM*
 All hosted 901 catalog objects stream real 5-level $256^3$ volumetric cubes, sightline catalogs (`catalog.json`), TNGS v1/v2 sightline binaries (`s/<sid>.bin`), and Voigt component tables (`components.json`) from `https://huggingface.co/datasets/tanmay-starslab/...` transparently through the embedded Rust `cgs-server` local SSD cache proxy:
 
 - **Unified SSD Cache Proxy (`GET /api/hf-cache?url=...` & `GET /api/hf/{scale}/{path}`)**: Validates that upstream URLs match `https://huggingface.co/datasets/tanmay-starslab/`, blocks path traversal, fetches each cube or sightline spectrum once from Hugging Face, persists it atomically under `~/.cache/cosmic-gas-studio/hf/`, and serves all repeat requests directly from local SSD with header `X-CGS-Cache: HIT` in **`< 2 ms`** (continuously asserted `< 10 ms` by `scripts/qa_visual_suite.py`).
+- **Live SSD Cache Diagnostics (`GET /api/stats`)**: Reports real-time SSD cache file count (`cache_files`), total disk footprint in MB (`cache_mb`), per-top-level-directory breakdown (`scales`), engine `core_version`, and `process_rss_mb` (returning `0` files / `0.0` MB cleanly if the cache directory does not exist yet).
 - **Real Hosted Sightline Catalog & TNGS Binary Decoder (`GET /api/hosted/catalog` & `GET /api/hosted/spectrum`)**: Decodes raw or gzip-wrapped `s/<sid>.bin` TNGS v1/v2 sightline binaries byte-for-byte with `fit.js::decodeTNGS`, annotates Voigt component limit flags (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`), and caches every fetched object across all 901 catalog galaxies, clusters, ISM boxes, and IGM volumes on local SSD. Local HDF5 snapshots compute exact on-the-fly spectra directly from the in-memory Rust KD-tree via `POST /api/ray/cast`.
 
 ---
@@ -118,7 +119,8 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 
 - **15 Physical Fields:** Base (`nH`, `T`, `Z`), TEMET Thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 7 Ion Densities (`HI`, `MgII`, `CIV`, `OVI`, `NeVIII`, `OVII`, `OVIII`).
 - **16-Ion Voigt Absorption Spectra, Observational Kinematics & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
-  - **Observational Kinematics (`cgs-core::kinematics` & Ion Zoom Modal):** Both the native Rust engine (`compute_kinematics` returned on every ion in `POST /api/ray/cast` and `POST /api/spectrum` under `kinematics`) and the Ion Zoom Modal compute rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (`AOD_CONST = 3.76846e14`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $v_{\mathrm{cen}}$, and saturation status (`min F < 0.05`). Inside the Ion Zoom Modal, toggle the x-axis between $v\,[\mathrm{km\,s^{-1}}]$ and $\lambda_{\mathrm{rest}}\,[\text{\AA}]$ (`[data-zoom-xaxis='wave']`) and click **Copy LaTeX** (`[data-zoom-copy-latex]`) to copy a publication-ready LaTeX summary table.
+  - **Observational Kinematics (`cgs-core::kinematics`, `cgs-cli --latex` & Ion Zoom Modal):** Both the native Rust engine (`compute_kinematics` returned on every ion in `POST /api/ray/cast`, `POST /api/spectrum`, and `cgs raycast --latex`) and the Ion Zoom Modal compute rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (`AOD_CONST = 3.76846e14`, marking saturated lines with `>`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $\bar{v}$, and saturation status (`min F < 0.05`). Inside the Ion Zoom Modal, toggle the x-axis between $v\,[\mathrm{km\,s^{-1}}]$ and $\lambda_{\mathrm{rest}}\,[\text{\AA}]$ (`[data-zoom-xaxis='wave']`) and click **Copy LaTeX** (`[data-zoom-copy-latex]`) to copy a publication-ready LaTeX summary table, or run `cgs raycast --snapshot demo-cgm --latex` from the CLI.
+  - **Observatory Presets & Redshift $z_{\mathrm{obs}}$ Simulation:** Inside the **Detectability** and **Spectra** views, select a real spectrograph preset (`[data-obs-preset]`, e.g., `hst-cos`, `keck-hires`, `vlt-uves`, `xrism`, `athena-xifu`) and dial observed redshift $z_{\mathrm{obs}}$ (`[data-obs-redshift]`, readout `[data-obs-redshift-val]`) to shift $\lambda_{\mathrm{obs}} = (1 + z_{\mathrm{obs}})\lambda_0$, update resolving power $R$, and highlight live in-band optical/UV/X-ray coverage badges.
 - **Analysis Tab — Radial + Phase & Covering Fraction $f_c(b)$ + Ion-Ion Diagnostics:**
   - **Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram (`Radial + Phase`):** Plots catalog sightline column densities vs. impact parameter $b$ with running median + 16th–84th percentile envelopes alongside the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10}(Z/Z_\odot)$ or Cold/Warm/Hot phase, sourced from live Rust Voronoi ray samples on Local HDF5 or multiphase Voigt loci on hosted objects). Clicking any sightline dot immediately jumps the active 3D ray and 16-ion spectra to that sightline.
   - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Switches the Analysis grid into covering-fraction and multi-ion column-density diagnostic mode:
@@ -146,9 +148,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 30-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 33-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
-Run the end-to-end 30-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 33-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -160,7 +162,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 30-step suite verifies:**
+**What the 33-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -177,15 +179,23 @@ Optional flags:
    - `ion_zoom_kinematics`: Opens Ion Zoom modal in CGM Spectra, verifies `[data-zoom-kinematics]` displays non-empty `W_r` and `Δv` values, switches x-axis to `λ_rest [Å]` via `[data-zoom-xaxis='wave']`, clicks `[data-zoom-copy-latex]` and verifies `Copied` feedback (`ion_zoom_kinematics.png`), then closes cleanly.
    - `camera_presets_3d`: Clicks `[data-camera-preset='edge-on']` and `[data-camera-preset='face-on']` on the 3D stage, verifies the WebGL2 3D canvas remains non-blank with `0` errors and `0` overlaps (`camera_presets_3d.png`), then clicks `[data-camera-preset='reset']`.
    - `light_theme_ion_zoom`: Switches to Light Alabaster theme, opens Ion Zoom modal, verifies WCAG card contrast ($\ge 4.5:1$), light-canvas ink contrast, and `0` overlaps (`light_theme_ion_zoom.png`), then closes modal and restores Dark Obsidian theme.
-8. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 30 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+8. Exercises **Observatory Presets & Redshift $z$, Keyboard Shortcuts Overlay, Live `/api/stats` & Navigation History**:
+   - `observatory_redshift_sim`: Opens `Detectability`, selects `keck-hires` in `[data-obs-preset]`, sets `[data-obs-redshift]` to `2.0`, verifies `[data-obs-redshift-val]` displays `2.00` and optical in-band badges render with `0` overlaps (`observatory_redshift_sim.png`), then resets to `hst-cos` / `0.00` and returns to `Spectra`.
+   - `keyboard_shortcuts_overlay`: Presses `?` with body focus, verifies `[data-shortcuts-modal]` opens visibly with crisp layout and `0` overlaps (`keyboard_shortcuts_overlay.png`), and closes via `Escape`.
+   - `history_nav_restore`: Verifies `GET /api/stats` returns HTTP 200 JSON containing `cache_files` and `core_version`, switches to a second CGM galaxy, presses `Alt+ArrowLeft`, and confirms the prior halo restores cleanly with `0` console/page/HTTP errors (`history_nav_restore.png`).
+9. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 33 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
-## 9. Keyboard Shortcuts
+## 9. Keyboard Shortcuts & Navigation History
+
+Press **`?`** anywhere (outside text inputs) to toggle the frosted-glass **Keyboard Shortcuts** overlay (`[data-shortcuts-modal]`), and use **`Alt+←`** / **`Alt+→`** to step backward and forward through your visited object history.
 
 | Shortcut | Action |
 | --- | --- |
+| `?` | Toggle Keyboard Shortcuts Overlay |
 | `⌘K` / `Ctrl+K` | Open Command Palette |
+| `Alt+←` / `Alt+→` | Navigate Object History Back / Forward |
 | `[` | Toggle Left Object Rail |
 | `1` / `2` / `3` | Split / 3D Focus / Spectra Focus |
 | `O` | Toggle Hands-Free Auto-Orbit |

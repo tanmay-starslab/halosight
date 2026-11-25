@@ -46,9 +46,11 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
   - Selecting or dragging a 3D sightline ray (`impactB`, `azimuthDeg`, `inclinationDeg`) — or **`Shift+Click`** directly on the 3D stage to aim a live quasar sightline through any gas structure — immediately syncs (`cgs-ray-selected` / `cgs-sync-ray`) to update the absorption spectra and multi-facility **Detectability** diagram (`XRISM`, `Athena X-IFU`, `LEM`, `COS`, `MagAO-X`, `HWO`, `E-ELT`).
   - Smooth **3D Camera Presets** (`Face`, `Edge`, `Iso`, `Reset` — shortcuts `F`, `E`, `R`) provide instant reproducible viewing geometries with animated spherical interpolation.
   - Hovering across any velocity pixel $v_{\mathrm{LOS}}$ or pinning a Voigt component dispatches `cgs:highlight-velocity` → `cgs-highlight-velocity` to render a linked 3D ray-parcel callout marker & sightline emphasis directly in WebGL2; clicking any ion card opens the docked bottom Voigt inspector ($\log_{10} N$, $\mathrm{EW}$, $b_{\mathrm{eff}}$, $v_{\mathrm{cen}}$, $N\sigma$) with zero plot occlusion.
-- **Observational Kinematics Engine (`cgs-core::kinematics` & Ion Zoom Modal)**:
-  - Pure-Rust `cgs-core::kinematics::compute_kinematics` (wired into `POST /api/ray/cast` and `POST /api/spectrum` as per-ion `kinematics`) and the **Ion Zoom Modal** compute exact rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (Savage & Sembach 1991), $\Delta v_{90} = v_{95} - v_{05}$, centroid $v_{\mathrm{cen}}$, and saturation flagging (`min F < 0.05`).
-  - Toggle the Ion Zoom x-axis between velocity $v\,[\mathrm{km\,s^{-1}}]$ and rest-frame wavelength $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, and copy publication-ready **LaTeX** absorption summary tables in one click (in both Dark Obsidian and Light Alabaster themes).
+- **Observational Kinematics Engine (`cgs-core::kinematics`, `cgs-cli --latex` & Ion Zoom Modal)**:
+  - Pure-Rust `cgs-core::kinematics::compute_kinematics` (wired into `POST /api/ray/cast`, `POST /api/spectrum`, and `cgs raycast --latex`) and the **Ion Zoom Modal** compute exact rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (Savage & Sembach 1991, flagging saturated lines with `>`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $\bar{v}$, and saturation flagging (`min F < 0.05`).
+  - Toggle the Ion Zoom x-axis between velocity $v\,[\mathrm{km\,s^{-1}}]$ and rest-frame wavelength $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, copy publication-ready **LaTeX** absorption summary tables in one click (or generate them headlessly via `cgs raycast --snapshot demo-cgm --latex`), and simulate **Observatory Presets & Observed Redshift $z_{\mathrm{obs}}$** (`HST/COS`, `Keck/HIRES`, `VLT/UVES`, `XRISM`, `Athena X-IFU`, etc.) inside **Detectability** and **Spectra** with live in-band wavelength coverage badges.
+- **Navigation History (`Alt+←` / `Alt+→`), `?` Keyboard Shortcuts Overlay & Live Cache Diagnostics (`GET /api/stats`)**:
+  - Back/forward object navigation history (`Alt+ArrowLeft` / `Alt+ArrowRight`) cleanly restores previously visited halos/clusters, paired with a frosted-glass **`?` Keyboard Shortcuts** overlay (`[data-shortcuts-modal]`, dismissible via `Esc`) and live SSD cache diagnostics via **`GET /api/stats`** (`cache_files`, `cache_mb`, per-directory `scales`, `core_version`, `process_rss_mb`).
 - **Quantitative Analysis Suite (Radial $N_{\mathrm{ion}}(b)$, $T$–$n_{\mathrm{H}}$ Phase, Covering Fraction $f_c(b)$, Ion-Ion Diagnostics & Multi-Galaxy Comparison)**:
   - **Radial + Phase:** Interactive radial column-density profiles $N_{\mathrm{ion}}(b)$ (with running median & 16th–84th percentile bands) paired with the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10} Z/Z_\odot$ or thermal phase) and click-to-jump sightline navigation.
   - **Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics (`f_c + Ion-Ion`):** Radial covering fraction $f_c(b;\, > N_{\mathrm{thresh}})$ with exact 68% ($1\sigma$) Wilson score binomial confidence intervals and a live $\log_{10} N_{\mathrm{th}}$ threshold slider, paired with an interactive multi-ion `Ion X` vs. `Ion Y` column-density scatter diagnostic (click any dot to jump directly to that sightline in 3D & Spectra) plus 2× Retina PNG export in both Dark Obsidian and Light Alabaster themes.
@@ -62,8 +64,8 @@ xattr -cr "/Applications/Cosmic Gas Studio.app"
   - Draggable 3D/Spectra split divider (`30%–72%`, double-click or `Home`/`0`/`Enter` to reset to `50/50`, `←`/`→` keyboard stepping) persists automatically across sessions in `localStorage` (`cgs_split_ratio_v1`).
   - Full-window `.hdf5` / `.h5` drag-and-drop overlay accepts local AREPO, GIZMO/FIRE-2, EAGLE, SIMBA, Enzo/FOGGIE, and Athena++ snapshots anywhere on the workspace (with native Rust direct-load in desktop builds and browser-safe prefilled file-browser fallback on the web).
   - Compact responsive header, colorbar, and floating-pill layout verified overlap-free with zero horizontal overflow at **`1024 × 700`** MacBook viewports.
-- **30-Step Automated Playwright Visual Regression & SSD Cache Suite (`scripts/qa_visual_suite.py`)**:
-  - Timeout-guarded, zero-leak 30-step Playwright suite verifying SSD repeat-hit latency (`< 10 ms`), all 4 scales (`CGM`, `ISM`, `ICM`, `IGM`), Local HDF5 (`cutout_slim_R400_sub488530.hdf5`), Dark & Light themes, 3D Controls Drawer, CLOUDY Emission SB, Detectability, Ion Zoom modal, Sightline Scrubber, Favorites Bookmark, HDF5 File Browser, Radial + Phase & click-to-jump, **`f_c + Ion-Ion` Covering Fraction & Ion-Ion Diagnostics + click-to-jump**, **Light Alabaster Analysis contrast**, URL hash deep-link restore (`#scale=ICM&layout=split`), **`1024 × 700` compact MacBook overlap & overflow check** (with automatic `1440 × 900` restore), **Multi-Galaxy Comparison overlay (`compare_overlay`)**, **Publication Figure Export & `.cgs-session.json` modal (`export_session_modal`)**, **GPU/FPS Perf HUD toggle (`perf_hud_toggle`)**, **Ion Zoom Kinematics (`ion_zoom_kinematics`: $W_r$, $\Delta v_{90}$, $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, Copy LaTeX)**, **3D Camera Presets (`camera_presets_3d`: `edge-on`, `face-on`, `reset`)**, **Light Alabaster Ion Zoom contrast (`light_theme_ion_zoom`)**, `⌘K` Command Palette, HelpModal + Data Credits, Updater, `0` console/page/HTTP `>= 400` errors, and `0` overlapping header/colorbar/pill/HUD bounding boxes.
+- **33-Step Automated Playwright Visual Regression & SSD Cache Suite (`scripts/qa_visual_suite.py`)**:
+  - Timeout-guarded, zero-leak 33-step Playwright suite verifying SSD repeat-hit latency (`< 10 ms`), all 4 scales (`CGM`, `ISM`, `ICM`, `IGM`), Local HDF5 (`cutout_slim_R400_sub488530.hdf5`), Dark & Light themes, 3D Controls Drawer, CLOUDY Emission SB, Detectability, Ion Zoom modal, Sightline Scrubber, Favorites Bookmark, HDF5 File Browser, Radial + Phase & click-to-jump, **`f_c + Ion-Ion` Covering Fraction & Ion-Ion Diagnostics + click-to-jump**, **Light Alabaster Analysis contrast**, URL hash deep-link restore (`#scale=ICM&layout=split`), **`1024 × 700` compact MacBook overlap & overflow check** (with automatic `1440 × 900` restore), **Multi-Galaxy Comparison overlay (`compare_overlay`)**, **Publication Figure Export & `.cgs-session.json` modal (`export_session_modal`)**, **GPU/FPS Perf HUD toggle (`perf_hud_toggle`)**, **Ion Zoom Kinematics (`ion_zoom_kinematics`: $W_r$, $\Delta v_{90}$, $\lambda_{\mathrm{rest}}\,[\text{\AA}]$, Copy LaTeX)**, **3D Camera Presets (`camera_presets_3d`: `edge-on`, `face-on`, `reset`)**, **Light Alabaster Ion Zoom contrast (`light_theme_ion_zoom`)**, **Observatory Presets & Redshift $z$ Simulation (`observatory_redshift_sim`: Keck/HIRES at $z = 2.00$)**, **`?` Keyboard Shortcuts Overlay (`keyboard_shortcuts_overlay`)**, **Live `GET /api/stats` & Navigation History Restore (`history_nav_restore`: `Alt+ArrowLeft`)**, `⌘K` Command Palette, HelpModal + Data Credits, Updater, `0` console/page/HTTP `>= 400` errors, and `0` overlapping header/colorbar/pill/HUD bounding boxes.
 - **Repository Language Hygiene (`.gitattributes`)**:
   - Marks synced web-portal assets (`portals/** linguist-vendored`) so GitHub's language statistics accurately reflect Cosmic Gas Studio's first-party **Rust (~9.8k lines) + TypeScript (~7.3k lines)** codebase.
 
@@ -100,13 +102,13 @@ cosmic-gas-studio/
 │   ├── cgs-core/                 # Pure-Rust physics engine: SALSA Voronoi raycaster, 16-ion CIE+PIE,
 │   │                             # FP64 Faddeeva/Voigt synthesizer, observational kinematics (W_r/dv90/AOD),
 │   │                             # N^3 TEMET/SB voxelizer, CGS1/NPZ/HDF5 loader + eEOS, 4-scale Atlas registry
-│   ├── cgs-server/               # Axum 0.8 + Tokio HTTP/WebSocket server, /api/local-viz/,
+│   ├── cgs-server/               # Axum 0.8 + Tokio HTTP/WebSocket server, /api/stats, /api/local-viz/,
 │   │                             # local SSD /api/hf-cache proxy, and static UI serving
-│   └── cgs-cli/                  # Native CLI (`cgs`) for headless ray-casting, voxelizing & serving
+│   └── cgs-cli/                  # Native CLI (`cgs`) for headless ray-casting (`--latex`/`--json`), voxelizing & serving
 ├── portals/                      # Synced scale-matched WebGL2 engines + unified3d/ stage (vendored)
 ├── scripts/
 │   ├── hdf5_mmap_bridge.py       # Zero-copy CGS1 binary HDF5 bridge (AREPO/GIZMO/SIMBA/EAGLE)
-│   ├── qa_visual_suite.py        # 30-step Automated Playwright visual regression + SSD cache benchmark
+│   ├── qa_visual_suite.py        # 33-step Automated Playwright visual regression + SSD cache benchmark
 │   ├── benchmark_salsa_accuracy.py
 │   └── sync_portals.sh
 ├── ui/                           # Vite 6 + TypeScript unified single-workspace Studio UI
@@ -180,15 +182,22 @@ Open `http://127.0.0.1:8790/` in your browser. To preload a local HDF5 snapshot 
 CGS_SNAPSHOT=/path/to/cutout_sub488530.hdf5 ./target/release/cgs-server
 ```
 
-### 4. Run the 30-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+### 4. Run the 33-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
 ```
 
-This boots `cgs-server` on `--port` (with guaranteed `try/finally` process-group teardown), verifies SSD cache repeat-hit latency `< 10 ms`, exercises all **30 steps** — all 4 cosmic scales (`CGM`, `ISM`, `ICM`, `IGM`), `Local HDF5` (`cutout_slim_R400_sub488530.hdf5` when present), Dark & Light themes, `3D Controls Drawer`, `CLOUDY Emission SB`, `Detectability`, `Ion Zoom Modal`, `Sightline Scrubber`, `Favorites Bookmark`, `HDF5 File Browser`, `Analysis Radial + Phase` + click-to-jump, **`Analysis f_c + Ion-Ion` (Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics + click-to-jump)**, **`Analysis Light Alabaster` contrast**, `URL Hash Deep-Link Restore`, **`1024 × 700` compact MacBook layout & zero-overflow check** (restoring `1440 × 900`), **`Multi-Galaxy Comparison Overlay` (`compare_overlay`)**, **`Publication Figure Export & .cgs-session.json Modal` (`export_session_modal`)**, **`GPU/FPS Performance HUD Toggle` (`perf_hud_toggle`)**, **`Ion Zoom Kinematics` (`ion_zoom_kinematics`)**, **`3D Camera Presets` (`camera_presets_3d`)**, **`Light Alabaster Ion Zoom` (`light_theme_ion_zoom`)**, `⌘K Command Palette`, `HelpModal + Data Credits`, and `Updater` — asserts `0` console/page/HTTP `>= 400` errors and `0` overlapping header/colorbar/pill/HUD bounding boxes, and writes a visual gallery (`qa-gallery/index.html`) + `qa-gallery/report.json`.
+This boots `cgs-server` on `--port` (with guaranteed `try/finally` process-group teardown), verifies SSD cache repeat-hit latency `< 10 ms`, exercises all **33 steps** — all 4 cosmic scales (`CGM`, `ISM`, `ICM`, `IGM`), `Local HDF5` (`cutout_slim_R400_sub488530.hdf5` when present), Dark & Light themes, `3D Controls Drawer`, `CLOUDY Emission SB`, `Detectability`, `Ion Zoom Modal`, `Sightline Scrubber`, `Favorites Bookmark`, `HDF5 File Browser`, `Analysis Radial + Phase` + click-to-jump, **`Analysis f_c + Ion-Ion` (Covering Fraction $f_c(b)$ & Ion-Ion Diagnostics + click-to-jump)**, **`Analysis Light Alabaster` contrast**, `URL Hash Deep-Link Restore`, **`1024 × 700` compact MacBook layout & zero-overflow check** (restoring `1440 × 900`), **`Multi-Galaxy Comparison Overlay` (`compare_overlay`)**, **`Publication Figure Export & .cgs-session.json Modal` (`export_session_modal`)**, **`GPU/FPS Performance HUD Toggle` (`perf_hud_toggle`)**, **`Ion Zoom Kinematics` (`ion_zoom_kinematics`)**, **`3D Camera Presets` (`camera_presets_3d`)**, **`Light Alabaster Ion Zoom` (`light_theme_ion_zoom`)**, **`Observatory Presets & Redshift z Simulation` (`observatory_redshift_sim`)**, **`Keyboard Shortcuts Overlay` (`keyboard_shortcuts_overlay`)**, **`Live /api/stats & History Navigation Restore` (`history_nav_restore`)**, `⌘K Command Palette`, `HelpModal + Data Credits`, and `Updater` — asserts `0` console/page/HTTP `>= 400` errors and `0` overlapping header/colorbar/pill/HUD bounding boxes, and writes a visual gallery (`qa-gallery/index.html`) + `qa-gallery/report.json`.
 
-### 5. Build the Native Desktop App (Tauri 2.0)
+### 5. Headless CLI Ray-Casting & Publication LaTeX Tables (`cgs-cli`)
+
+```bash
+# Cast a 3D sightline and emit a publication-ready LaTeX kinematics tabular
+./target/release/cgs raycast --snapshot demo-cgm --origin 25,0,-200 --direction 0,0,1 --length 400 --latex
+```
+
+### 6. Build the Native Desktop App (Tauri 2.0)
 
 ```bash
 # Ensure ui/dist is built first, then build the Tauri desktop bundle
@@ -204,6 +213,7 @@ cargo tauri build
 | :--- | :---: | :--- |
 | `/api/health` | `GET` | Engine health & version (`cgs-core-rust`) |
 | `/api/telemetry` | `GET` | Live CPU cores, process RSS RAM, active snapshot metadata, KD-tree / ray / voxel latency |
+| `/api/stats` | `GET` | Live SSD cache diagnostics (`cache_files`, `cache_mb`, per-subdirectory `scales`, `core_version`, `process_rss_mb`) |
 | `/ws/telemetry` | `WS` | 1 Hz streaming telemetry updates |
 | `/api/catalogs` | `GET` | 4-scale Atlas registry (`ISM`, `CGM`, `ICM`, `IGM`) + synthetic presets |
 | `/api/ions` | `GET` | Atomic constants for all 16 UV / EUV / X-ray absorption ions |

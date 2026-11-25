@@ -24,7 +24,7 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{
@@ -227,6 +227,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/health", get(health_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
+        .route("/api/stats", get(stats_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -516,6 +517,111 @@ fn collect_telemetry(state: &AppState) -> TelemetryResponse {
 
 async fn telemetry_handler(State(state): State<AppState>) -> Json<TelemetryResponse> {
     Json(collect_telemetry(&state))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatsResponse {
+    pub cache_dir: String,
+    pub cache_files: u64,
+    pub cache_mb: f64,
+    pub scales: BTreeMap<String, u64>,
+    pub core_version: String,
+    pub process_rss_mb: Option<f64>,
+}
+
+fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
+    let mut files = 0_u64;
+    let mut bytes = 0_u64;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                files += 1;
+                if let Ok(meta) = entry.metadata() {
+                    bytes += meta.len();
+                }
+            }
+        }
+    }
+
+    (files, bytes)
+}
+
+fn current_process_rss_mb() -> Option<f64> {
+    let pid = sysinfo::get_current_pid().ok()?;
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+    let mem_bytes = sys.process(pid)?.memory();
+    Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0)
+}
+
+pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
+    let mut total_files = 0_u64;
+    let mut total_bytes = 0_u64;
+    let mut scales = BTreeMap::new();
+
+    if cache_root.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(cache_root) {
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    let key = entry.file_name().to_string_lossy().into_owned();
+                    let (dir_files, dir_bytes) = walk_dir_stats(&entry.path());
+                    total_files += dir_files;
+                    total_bytes += dir_bytes;
+                    scales.insert(key, dir_files);
+                } else if ft.is_file() {
+                    total_files += 1;
+                    if let Ok(meta) = entry.metadata() {
+                        total_bytes += meta.len();
+                    }
+                }
+            }
+        }
+    }
+
+    let cache_mb = (total_bytes as f64) / (1024.0 * 1024.0);
+
+    StatsResponse {
+        cache_dir: cache_root.to_string_lossy().into_owned(),
+        cache_files: total_files,
+        cache_mb,
+        scales,
+        core_version: env!("CARGO_PKG_VERSION").to_string(),
+        process_rss_mb: current_process_rss_mb(),
+    }
+}
+
+async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
+    let cache_root = state.cache.root().to_path_buf();
+    let stats = tokio::task::spawn_blocking(move || collect_cache_stats(&cache_root))
+        .await
+        .unwrap_or_else(|_| StatsResponse {
+            cache_dir: state.cache.root().to_string_lossy().into_owned(),
+            cache_files: 0,
+            cache_mb: 0.0,
+            scales: BTreeMap::new(),
+            core_version: env!("CARGO_PKG_VERSION").to_string(),
+            process_rss_mb: None,
+        });
+    Json(stats)
 }
 
 async fn ws_telemetry_handler(
@@ -4436,5 +4542,87 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_missing_cache_dir() {
+        let missing_dir = std::env::temp_dir().join(format!(
+            "cgs-server-stats-nonexistent-{}-{}",
+            std::process::id(),
+            987654321
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+
+        let app = build_router(AppState::new("ui/dist", &missing_dir));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stats.cache_files, 0);
+        assert_eq!(stats.cache_mb, 0.0);
+        assert!(stats.scales.is_empty());
+        assert_eq!(stats.core_version, env!("CARGO_PKG_VERSION"));
+        if let Some(rss) = stats.process_rss_mb {
+            assert!(rss >= 0.0 && rss.is_finite());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_populated_cache_dir() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-stats-populated-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("cgm/nested")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("hf/icm-atlas")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("ism")).unwrap();
+
+        std::fs::write(tmp_cache.join("cgm/a.bin"), vec![1_u8; 2048]).unwrap();
+        std::fs::write(tmp_cache.join("cgm/nested/b.bin"), vec![2_u8; 4096]).unwrap();
+        std::fs::write(tmp_cache.join("hf/icm-atlas/c.bin"), vec![3_u8; 8192]).unwrap();
+        // Also place a root-level file to ensure total file/byte accounting includes it safely
+        std::fs::write(tmp_cache.join("index.json"), vec![b'x'; 1024]).unwrap();
+
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
+        let expected_bytes = 2048_u64 + 4096 + 8192 + 1024;
+        let expected_mb = (expected_bytes as f64) / (1024.0 * 1024.0);
+
+        assert_eq!(stats.cache_files, 4);
+        assert!(
+            (stats.cache_mb - expected_mb).abs() < 1e-12,
+            "cache_mb mismatch: got {}, expected {}",
+            stats.cache_mb,
+            expected_mb
+        );
+        assert_eq!(stats.scales.get("cgm"), Some(&2));
+        assert_eq!(stats.scales.get("hf"), Some(&1));
+        assert_eq!(stats.scales.get("ism"), Some(&0));
+        assert_eq!(stats.core_version, env!("CARGO_PKG_VERSION"));
+        assert!(stats.process_rss_mb.unwrap_or(0.0) > 0.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 }

@@ -4216,6 +4216,428 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* ===== Wave 8: Observatory Presets, Redshift z_obs Simulator & Keyboard Shortcuts Modal ===== */
+
+.spectra-root .obs-controls-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.spectra-root .obs-controls-left,
+.spectra-root .obs-controls-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.spectra-root .obs-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.spectra-root .obs-field-label {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-select {
+  height: 24px;
+  max-width: 196px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition:
+    border-color 140ms var(--ease-flow),
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.spectra-root .obs-select:hover {
+  border-color: var(--border-strong);
+}
+
+.spectra-root .obs-select:focus-visible,
+.spectra-root .obs-redshift-range:focus-visible,
+.spectra-root .obs-ion-row:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
+}
+
+.spectra-root .obs-redshift-range {
+  width: 108px !important;
+  flex-shrink: 0;
+}
+
+.spectra-root .obs-redshift-val {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-text);
+  min-width: 78px;
+  white-space: nowrap;
+}
+
+.spectra-root .obs-window-summary {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-inband-count {
+  font-size: 10px;
+  font-weight: 650;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(74, 222, 128, 0.13);
+  border: 1px solid rgba(74, 222, 128, 0.44);
+  color: var(--emerald);
+  white-space: nowrap;
+}
+
+.spectra-root .obs-inband-count.is-empty {
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+}
+
+.spectra-root .obs-popover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.spectra-root .obs-popover-row .obs-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+.spectra-root .obs-popover-window {
+  font-size: 9.5px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.spectra-root .detect-ion-rail {
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-float), var(--glass-specular);
+}
+
+.spectra-root .detect-ion-rail-head {
+  background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
+  color: var(--text-secondary);
+}
+
+.spectra-root .obs-ion-row {
+  border-radius: 6px;
+}
+
+.spectra-root .obs-ion-row.is-out {
+  opacity: 0.72;
+}
+
+.spectra-root .obs-ion-row.is-out:hover,
+.spectra-root .obs-ion-row.is-out.is-selected {
+  opacity: 1;
+}
+
+.spectra-root .obs-band-badge.is-in {
+  background: rgba(74, 222, 128, 0.15);
+  border-color: rgba(74, 222, 128, 0.46);
+  color: var(--emerald);
+}
+
+.spectra-root .obs-band-badge.is-out {
+  background: var(--bg-surface-2);
+  border-color: var(--border-hairline);
+  color: var(--text-muted);
+}
+
+/* Light Alabaster Glass Parity — Observatory & Redshift Simulator */
+[data-theme='light'] .spectra-root .obs-controls-strip {
+  background: rgba(252, 252, 249, 0.94);
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .spectra-root .obs-field-label {
+  color: #4f5561;
+}
+
+[data-theme='light'] .spectra-root .obs-select {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.20);
+  color: #111318;
+}
+
+[data-theme='light'] .spectra-root .obs-select:hover {
+  border-color: rgba(17, 19, 24, 0.36);
+}
+
+[data-theme='light'] .spectra-root .obs-redshift-val {
+  color: #7c4f04;
+}
+
+[data-theme='light'] .spectra-root .obs-window-summary,
+[data-theme='light'] .spectra-root .obs-popover-window {
+  background: rgba(17, 19, 24, 0.055);
+  border-color: rgba(17, 19, 24, 0.15);
+  color: #2f343f;
+}
+
+[data-theme='light'] .spectra-root .obs-inband-count,
+[data-theme='light'] .spectra-root .obs-band-badge.is-in {
+  background: rgba(21, 128, 61, 0.12);
+  border-color: rgba(21, 128, 61, 0.42);
+  color: #14532d;
+}
+
+[data-theme='light'] .spectra-root .obs-inband-count.is-empty,
+[data-theme='light'] .spectra-root .obs-band-badge.is-out {
+  background: rgba(17, 19, 24, 0.055);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #4f5561;
+}
+
+[data-theme='light'] .spectra-root .detect-ion-rail {
+  background: rgba(255, 255, 253, 0.95);
+  border-color: rgba(17, 19, 24, 0.18);
+  box-shadow: 0 10px 24px rgba(15, 18, 26, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+[data-theme='light'] .spectra-root .detect-ion-rail-head {
+  background: rgba(244, 244, 238, 0.94);
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+  color: #3b404c;
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-selected {
+  background: rgba(154, 101, 8, 0.12);
+  border-color: rgba(154, 101, 8, 0.44);
+}
+
+[data-theme='light'] .spectra-root .obs-ion-row.is-selected .obs-ion-name {
+  color: #5c3b00;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-pill {
+  background: rgba(154, 101, 8, 0.12);
+  border-color: rgba(154, 101, 8, 0.42);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-status.is-in {
+  background: rgba(21, 128, 61, 0.12);
+  border-color: rgba(21, 128, 61, 0.42);
+  color: #14532d;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-obs-status.is-out {
+  background: rgba(17, 19, 24, 0.06);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: #4f5561;
+}
+
+/* Frosted Liquid-Glass Keyboard Shortcuts Modal (#shortcuts-modal) */
+#shortcuts-modal.shortcuts-modal-backdrop {
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+#shortcuts-modal .shortcuts-card {
+  width: min(700px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+}
+
+#shortcuts-modal .shortcuts-header {
+  padding: 13px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+#shortcuts-modal .shortcuts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+#shortcuts-modal .shortcuts-group {
+  background: color-mix(in srgb, var(--bg-surface) 64%, transparent);
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  padding: 11px 13px;
+}
+
+#shortcuts-modal .shortcuts-desc {
+  color: var(--text-secondary);
+}
+
+#shortcuts-modal .shortcuts-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 21px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-primary);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.045) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-bottom-color: rgba(255, 255, 255, 0.28);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+#shortcuts-modal button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+/* Light Alabaster Glass Parity — Keyboard Shortcuts Modal */
+[data-theme='light'] #shortcuts-modal .shortcuts-card {
+  background: rgba(255, 255, 253, 0.96);
+  border-color: rgba(17, 19, 24, 0.22);
+  box-shadow:
+    0 24px 64px rgba(15, 18, 26, 0.20),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  color: #111318;
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-header {
+  border-bottom-color: rgba(17, 19, 24, 0.13);
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-group {
+  background: rgba(246, 246, 241, 0.86);
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-group-title {
+  color: #7c4f04;
+  border-bottom-color: rgba(17, 19, 24, 0.12);
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-desc {
+  color: #2c313c;
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-kbd {
+  color: #111318;
+  background: linear-gradient(180deg, #ffffff 0%, #edece5 100%);
+  border: 1px solid rgba(17, 19, 24, 0.20);
+  border-bottom-color: rgba(17, 19, 24, 0.34);
+  box-shadow: 0 1px 0 rgba(17, 19, 24, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] #shortcuts-modal .shortcuts-footer {
+  background: rgba(247, 247, 242, 0.94);
+  border-top-color: rgba(17, 19, 24, 0.13);
+  color: #4f5561;
+}
+
+/* Compact 1024×700 Viewport Responsiveness for Wave 8 Controls */
+@media (max-width: 1180px) {
+  .spectra-root .obs-controls-strip {
+    padding: 4px 8px;
+    gap: 4px 8px;
+    font-size: 10px;
+  }
+
+  .spectra-root .obs-controls-left,
+  .spectra-root .obs-controls-right {
+    gap: 4px 6px;
+  }
+
+  .spectra-root .obs-select {
+    height: 21px;
+    max-width: 150px;
+    padding: 0 6px;
+    font-size: 10px;
+  }
+
+  .spectra-root .obs-redshift-range {
+    width: 82px !important;
+  }
+
+  .spectra-root .obs-redshift-val {
+    font-size: 10px;
+    min-width: 70px;
+  }
+
+  .spectra-root .obs-window-summary,
+  .spectra-root .obs-inband-count {
+    font-size: 9.5px;
+    padding: 1.5px 6px;
+  }
+
+  #shortcuts-modal .shortcuts-card {
+    width: min(660px, calc(100vw - 24px));
+    max-height: calc(100vh - 28px);
+  }
+
+  #shortcuts-modal .shortcuts-body {
+    padding: 10px 12px 12px;
+  }
+
+  #shortcuts-modal .shortcuts-grid {
+    gap: 9px;
+  }
+
+  #shortcuts-modal .shortcuts-group {
+    padding: 9px 10px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
   .split-pane,
@@ -4228,6 +4650,7 @@ input[type='range'].studio-range:focus-visible {
   .modal-backdrop.open .palette-card,
   .modal-backdrop.open .help-card,
   .modal-backdrop.open .export-card,
+  .modal-backdrop.open .shortcuts-card,
   .palette-backdrop.open,
   .ion-zoom-backdrop,
   .ion-zoom-card,
@@ -4238,7 +4661,8 @@ input[type='range'].studio-range:focus-visible {
   .cgs-dnd-card,
   .perf-hud,
   .cgs-cam-preset-pill,
-  .cgs-cam-preset-btn {
+  .cgs-cam-preset-btn,
+  .obs-ion-row {
     animation: none !important;
     transition-duration: 1ms !important;
   }

@@ -11,6 +11,7 @@ import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { PerfHud } from './components/PerfHud';
 import { ScaleRail } from './components/ScaleRail';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
@@ -18,11 +19,18 @@ import { TopHeader } from './components/TopHeader';
 import { Viewport3D, type CameraPreset, type RayPickResult } from './components/Viewport3D';
 import { CATALOG_OBJECTS } from './data/catalog';
 import {
+  formatObservatoryWindow,
+  getObservatoryPreset,
+  setObservedRedshift,
+  setObservatoryPreset,
+} from './lib/observatories';
+import {
   clearPinnedRef,
   getPinnedRef,
   setPinnedRef,
   type PinnedComparisonRef,
 } from './state/comparison';
+import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { store } from './state/store';
 import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode } from './types';
 import { uisfx } from './utils/uisfx';
@@ -825,7 +833,19 @@ function bootstrap(): void {
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
+  const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
+  const history = new NavigationHistory(50);
+
+  // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
+  {
+    const initialSt = store.get();
+    history.push({
+      scale: initialSt.activeScale,
+      galaxyId: initialSt.activeObject.id,
+      label: initialSt.activeObject.name,
+    });
+  }
 
   const getExportContext = (): ExportContext => {
     const st = store.get();
@@ -1016,8 +1036,94 @@ function bootstrap(): void {
   });
 
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
+    shortcutsModal.close({ silent: true });
     store.closeAllModals();
     exportModal.open(mode);
+  };
+
+  const toggleShortcutsModal = () => {
+    if (shortcutsModal.isOpen()) {
+      shortcutsModal.close();
+      return;
+    }
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    shortcutsModal.open();
+  };
+
+  const restoreHistoryEntry = async (
+    entry: NavHistoryEntry,
+    direction: 'back' | 'forward',
+  ): Promise<void> => {
+    await history.runWithoutRecording(async () => {
+      const st = store.get();
+      const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+      const targetObj =
+        allObjs.find((o) => o.id === entry.galaxyId) ??
+        allObjs.find((o) => o.scale === entry.scale) ??
+        null;
+      if (targetObj && targetObj.id !== st.activeObject.id) {
+        store.selectObject(targetObj);
+      } else if (entry.scale !== st.activeScale) {
+        jumpToScale(entry.scale);
+      }
+      if (typeof entry.sightlineIdx === 'number' && Number.isFinite(entry.sightlineIdx)) {
+        spectra.selectHostedSightline({ index: entry.sightlineIdx }, { dispatchEvent: false });
+      }
+    });
+    uisfx.play('select');
+    const activeName = entry.label ?? store.get().activeObject.name;
+    const sightlineTag =
+      typeof entry.sightlineIdx === 'number' ? ` · Ray #${entry.sightlineIdx + 1}` : '';
+    showToast(
+      direction === 'back' ? 'History Back' : 'History Forward',
+      `${entry.scale} · ${activeName}${sightlineTag}`,
+    );
+  };
+
+  const navigateHistoryBack = () => {
+    const entry = history.back();
+    if (!entry) {
+      uisfx.play('click');
+      showToast('At start of navigation history');
+      return;
+    }
+    void restoreHistoryEntry(entry, 'back');
+  };
+
+  const navigateHistoryForward = () => {
+    const entry = history.forward();
+    if (!entry) {
+      uisfx.play('click');
+      showToast('At latest navigation entry');
+      return;
+    }
+    void restoreHistoryEntry(entry, 'forward');
+  };
+
+  const toggleCurrentFavorite = () => {
+    const obj = store.get().activeObject;
+    const favs = readFavoriteIds();
+    const exists = favs.includes(obj.id);
+    const next = exists ? favs.filter((id) => id !== obj.id) : [...favs, obj.id];
+    writeFavoriteIds(next);
+    uisfx.play(exists ? 'toggle-off' : 'toggle-on');
+    showToast(exists ? 'Removed from Saved' : 'Bookmarked favorite halo', obj.name);
+  };
+
+  const selectObservatoryPresetAndView = (presetId: string, zObs: number) => {
+    const preset = getObservatoryPreset(presetId);
+    setObservatoryPreset(preset.id);
+    setObservedRedshift(zObs);
+    if (store.get().layoutMode === '3d') {
+      store.patch({ layoutMode: 'split' });
+    }
+    setActiveRightTab(spectra.el, 'detectability');
+    uisfx.play('select');
+    showToast(
+      `Observatory: ${preset.shortName}`,
+      `z_obs = ${zObs.toFixed(2)} · ${formatObservatoryWindow(preset, false)}`,
+    );
   };
 
   const pinComparisonReference = () => {
@@ -1165,6 +1271,10 @@ function bootstrap(): void {
       onTogglePerfHud: togglePerfHud,
       onCameraPreset: applyCameraPreset,
       onCopyLatexTable: copy12IonLatexTable,
+      onOpenShortcuts: toggleShortcutsModal,
+      onHistoryBack: navigateHistoryBack,
+      onHistoryForward: navigateHistoryForward,
+      onSelectObservatoryPreset: selectObservatoryPresetAndView,
     },
   );
 
@@ -1246,6 +1356,29 @@ function bootstrap(): void {
     }
   }
 
+  // Inject Keyboard Shortcuts (?) item into Help dropdown
+  const helpMenu = header.el.querySelector<HTMLElement>('[data-dropdown="help"]');
+  if (helpMenu && !helpMenu.querySelector('[data-action="open-shortcuts"]')) {
+    const shortcutsBtn = document.createElement('button');
+    shortcutsBtn.type = 'button';
+    shortcutsBtn.className = 'menu-option';
+    shortcutsBtn.setAttribute('role', 'menuitem');
+    shortcutsBtn.dataset.action = 'open-shortcuts';
+    shortcutsBtn.innerHTML = `
+      <span>Keyboard Shortcuts</span>
+      <span class="menu-kbd">?</span>
+    `;
+    shortcutsBtn.addEventListener('click', () => {
+      toggleShortcutsModal();
+    });
+    const firstDivider = helpMenu.querySelector('.menu-divider');
+    if (firstDivider) {
+      helpMenu.insertBefore(shortcutsBtn, firstDivider);
+    } else {
+      helpMenu.appendChild(shortcutsBtn);
+    }
+  }
+
   // Inject subtle Perf HUD toggle button into StatusBar right group next to engine/cores readout
   let perfToggleBtn: HTMLButtonElement | null = null;
   const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group:last-child');
@@ -1296,6 +1429,7 @@ function bootstrap(): void {
     helpModal.el,
     helpModal.updateEl,
     exportModal.el,
+    shortcutsModal.el,
     perfHud.el,
   );
 
@@ -1310,19 +1444,43 @@ function bootstrap(): void {
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
   });
+  window.addEventListener('cgs:select-sightline', (ev) => {
+    if (history.isNavigating()) return;
+    const detail = (ev as CustomEvent<{ index?: number; objectId?: string } | null>).detail;
+    const idx = detail?.index;
+    if (typeof idx !== 'number' || !Number.isFinite(idx)) return;
+    const cur = store.get();
+    if (detail?.objectId && detail.objectId !== cur.activeObject.id) return;
+    history.push({
+      scale: cur.activeScale,
+      galaxyId: cur.activeObject.id,
+      sightlineIdx: Math.trunc(idx),
+      label: cur.activeObject.name,
+    });
+  });
 
   store.subscribe((state, changed) => {
     if (changed.has('railCollapsed') || changed.has('layoutMode')) {
       window.setTimeout(handleResize, 165);
     }
+    if (changed.has('activeObject') || changed.has('activeScale')) {
+      history.push({
+        scale: state.activeScale,
+        galaxyId: state.activeObject.id,
+        label: state.activeObject.name,
+      });
+    }
     if (changed.has('telemetry')) {
       perfHud.updateMemoryMb(state.telemetry.memoryMb);
     }
     if (
-      exportModal.isOpen() &&
-      (state.paletteOpen || state.hdf5ModalOpen || state.helpModalOpen || state.updateModalOpen)
+      state.paletteOpen ||
+      state.hdf5ModalOpen ||
+      state.helpModalOpen ||
+      state.updateModalOpen
     ) {
-      exportModal.close({ silent: true });
+      if (exportModal.isOpen()) exportModal.close({ silent: true });
+      if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
     }
   });
 
@@ -1417,6 +1575,7 @@ function bootstrap(): void {
       e.preventDefault();
       const next = !store.get().paletteOpen;
       exportModal.close({ silent: true });
+      shortcutsModal.close({ silent: true });
       store.closeAllModals();
       store.patch({ paletteOpen: next });
       return;
@@ -1437,12 +1596,17 @@ function bootstrap(): void {
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
       e.preventDefault();
       exportModal.close({ silent: true });
+      shortcutsModal.close({ silent: true });
       store.closeAllModals();
       store.patch({ hdf5ModalOpen: true });
       return;
     }
 
     if (e.key === 'Escape') {
+      if (shortcutsModal.isOpen()) {
+        shortcutsModal.close();
+        return;
+      }
       if (exportModal.isOpen()) {
         exportModal.close();
         return;
@@ -1456,6 +1620,23 @@ function bootstrap(): void {
     }
 
     const st = store.get();
+    const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
+    const isQuestionKey = noCommandMods && (e.key === '?' || (e.shiftKey && e.code === 'Slash'));
+    if (isQuestionKey && !isInput) {
+      const otherModalOpen =
+        st.paletteOpen ||
+        st.hdf5ModalOpen ||
+        st.helpModalOpen ||
+        st.updateModalOpen ||
+        exportModal.isOpen() ||
+        getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
+      if (shortcutsModal.isOpen() || !otherModalOpen) {
+        e.preventDefault();
+        toggleShortcutsModal();
+        return;
+      }
+    }
+
     const hasOpenOverlay = getOpenModalBackdrops().length > 0;
     if (
       isInput ||
@@ -1463,9 +1644,23 @@ function bootstrap(): void {
       st.hdf5ModalOpen ||
       st.helpModalOpen ||
       st.updateModalOpen ||
+      exportModal.isOpen() ||
+      shortcutsModal.isOpen() ||
       hasOpenOverlay ||
       Boolean(target?.closest('[role="dialog"]'))
     ) {
+      return;
+    }
+
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowLeft') {
+      e.preventDefault();
+      navigateHistoryBack();
+      return;
+    }
+
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowRight') {
+      e.preventDefault();
+      navigateHistoryForward();
       return;
     }
 
@@ -1481,6 +1676,24 @@ function bootstrap(): void {
       window.dispatchEvent(
         new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
       );
+    } else if (noModifiers && !e.shiftKey && (e.key === '[' || e.key === ']')) {
+      e.preventDefault();
+      const delta: -1 | 1 = e.key === '[' ? -1 : 1;
+      window.dispatchEvent(
+        new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+      );
+    } else if (noModifiers && e.shiftKey && (e.code === 'Digit1' || e.key === '!' || e.key === '1')) {
+      e.preventDefault();
+      jumpToScale('ISM');
+    } else if (noModifiers && e.shiftKey && (e.code === 'Digit2' || e.key === '@' || e.key === '2')) {
+      e.preventDefault();
+      jumpToScale('CGM');
+    } else if (noModifiers && e.shiftKey && (e.code === 'Digit3' || e.key === '#' || e.key === '3')) {
+      e.preventDefault();
+      jumpToScale('ICM');
+    } else if (noModifiers && e.shiftKey && (e.code === 'Digit4' || e.key === '$' || e.key === '4')) {
+      e.preventDefault();
+      jumpToScale('IGM');
     } else if (noModifiers && !e.shiftKey && e.key === '1') {
       e.preventDefault();
       applyCameraPreset('face-on');
@@ -1493,22 +1706,33 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && e.key === '0') {
       e.preventDefault();
       applyCameraPreset('reset');
-    } else if (noModifiers && e.key === '[') {
-      uisfx.play('click');
-      store.patch({ railCollapsed: !st.railCollapsed });
-    } else if (noModifiers && e.key.toLowerCase() === 't') {
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 't') {
+      e.preventDefault();
       uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
-    } else if (noModifiers && e.key.toLowerCase() === 'o') {
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      toggleCurrentFavorite();
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      if (getPinnedRef()) {
+        clearComparisonReference();
+      } else {
+        pinComparisonReference();
+      }
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      openExportStudio('figure');
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'o') {
       uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
-    } else if (noModifiers && e.key.toLowerCase() === 'h') {
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'h') {
       uisfx.play('click');
       viewport.toggleHandsFree();
-    } else if (noModifiers && e.key.toLowerCase() === 'r') {
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'r') {
       uisfx.play('click');
       viewport.recenterCamera();
-    } else if (noModifiers && e.key.toLowerCase() === 'l') {
+    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'l') {
       e.preventDefault();
       void copyShareableLink();
     }

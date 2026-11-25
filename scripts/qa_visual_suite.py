@@ -20,13 +20,16 @@ Chromium:
   - Ion Zoom Kinematics (W_r, Δv_90, N_AOD, λ_rest [Å] x-axis toggle, LaTeX table copy)
   - 3D Camera Presets (edge-on, face-on, reset) with non-blank WebGL canvas & 0 overlaps
   - Light Alabaster theme Ion Zoom modal high-contrast & 0-overlap verification
+  - Observatory Presets & Redshift z simulation (Detectability -> Keck/HIRES -> z=2.0 -> in-band badges -> reset)
+  - Keyboard Shortcuts overlay (`?` -> `[data-shortcuts-modal]` -> `Esc`)
+  - Live SSD cache diagnostics (`GET /api/stats`) & Navigation History restore (`Alt+ArrowLeft`)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (30 steps total):
+Asserts (33 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -3594,6 +3597,479 @@ def run_suite(args: argparse.Namespace) -> int:
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 31: Observatory Presets & Redshift z Simulation
+                    #          (Detectability -> keck-hires -> z=2.0 -> verify 2.00 & optical in-band badges -> reset)
+                    def _reset_observatory_to_default() -> dict[str, Any]:
+                        preset_el = page.locator("[data-obs-preset]").first
+                        if preset_el.count() > 0 and preset_el.is_visible():
+                            preset_el.select_option("hst-cos")
+                            page.wait_for_timeout(150)
+                        z_el = page.locator("[data-obs-redshift]").first
+                        if z_el.count() > 0 and z_el.is_visible():
+                            z_el.evaluate(
+                                """(el) => {
+                                    el.value = '0';
+                                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                                    el.dispatchEvent(new Event('change', { bubbles: true }));
+                                }"""
+                            )
+                            page.wait_for_timeout(200)
+                        z_val_text = ""
+                        z_val_el = page.locator("[data-obs-redshift-val]").first
+                        if z_val_el.count() > 0:
+                            z_val_text = (z_val_el.inner_text() or "").strip()
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+                        return {"reset_preset": "hst-cos", "reset_z_text": z_val_text, "returned_to_spectra": True}
+
+                    def _step_observatory_redshift_sim() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        det_btn = page.locator("[data-view='detectability']").first
+                        det_btn.wait_for(state="visible", timeout=10000)
+                        det_btn.click()
+                        page.wait_for_timeout(450)
+
+                        preset_el = page.locator("[data-obs-preset]").first
+                        preset_el.wait_for(state="visible", timeout=10000)
+                        preset_el.select_option("keck-hires")
+                        page.wait_for_timeout(200)
+
+                        z_el = page.locator("[data-obs-redshift]").first
+                        z_el.wait_for(state="visible", timeout=10000)
+                        z_el.evaluate(
+                            """(el) => {
+                                el.value = '2.0';
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                            }"""
+                        )
+
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-obs-redshift-val]');
+                                return Boolean(el && /2\\.00/.test(el.textContent || ''));
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(350)
+
+                        obs_info = page.evaluate(
+                            r"""() => {
+                                const preset = document.querySelector('[data-obs-preset]');
+                                const zVal = document.querySelector('[data-obs-redshift-val]');
+                                const winEl = document.querySelector('[data-obs-window]');
+                                const countEl = document.querySelector('[data-obs-inband-count]');
+                                const ionList = document.querySelector('[data-obs-ion-list]');
+                                const controls = document.querySelector('[data-obs-controls]');
+
+                                const zText = (zVal?.textContent || '').trim();
+                                const winText = (winEl?.textContent || '').trim();
+                                const countText = (countEl?.textContent || '').trim();
+                                const numMatch = countText.match(/(\d+)/);
+                                const parsedCount = numMatch ? Number(numMatch[1]) : 0;
+
+                                const badgeSelectors = [
+                                    "[data-obs-ion-list] [data-obs-in-band='true']",
+                                    "[data-obs-ion-list] [data-in-band='true']",
+                                    "[data-obs-ion-list] .in-band",
+                                    "[data-obs-ion-list] .is-in-band",
+                                    "[data-obs-ion-rail] [data-obs-in-band='true']",
+                                    "[data-obs-controls] [data-obs-in-band='true']",
+                                ];
+                                const seen = new Set();
+                                const visibleBadges = [];
+                                for (const sel of badgeSelectors) {
+                                    for (const el of document.querySelectorAll(sel)) {
+                                        if (seen.has(el)) continue;
+                                        seen.add(el);
+                                        const cs = getComputedStyle(el);
+                                        const r = el.getBoundingClientRect();
+                                        if (!el.hidden && !el.closest('[hidden]') && cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 1 && r.height > 1) {
+                                            visibleBadges.push((el.textContent || '').trim());
+                                        }
+                                    }
+                                }
+
+                                // Check internal overlap inside [data-obs-controls] left/right groups
+                                let stripOverlap = false;
+                                if (controls) {
+                                    const left = controls.querySelector('.obs-controls-left');
+                                    const right = controls.querySelector('.obs-controls-right');
+                                    if (left && right) {
+                                        const lr = left.getBoundingClientRect();
+                                        const rr = right.getBoundingClientRect();
+                                        const ow = Math.min(lr.right, rr.right) - Math.max(lr.left, rr.left);
+                                        const oh = Math.min(lr.bottom, rr.bottom) - Math.max(lr.top, rr.top);
+                                        stripOverlap = ow > 2 && oh > 2;
+                                    }
+                                }
+
+                                return {
+                                    presetValue: preset ? preset.value : null,
+                                    zText,
+                                    windowText: winText,
+                                    inBandCountText: countText,
+                                    parsedInBandCount: parsedCount,
+                                    visibleInBandBadges: visibleBadges.length,
+                                    sampleBadges: visibleBadges.slice(0, 6),
+                                    ionListChildren: ionList ? ionList.children.length : 0,
+                                    stripOverlap,
+                                };
+                            }"""
+                        )
+
+                        if obs_info["presetValue"] != "keck-hires":
+                            raise AssertionError(
+                                f"Expected [data-obs-preset] value 'keck-hires', got {obs_info['presetValue']!r}"
+                            )
+                        if "2.00" not in obs_info["zText"]:
+                            raise AssertionError(
+                                f"Expected [data-obs-redshift-val] to show '2.00', got {obs_info['zText']!r}"
+                            )
+                        has_optical_inband = (
+                            obs_info["visibleInBandBadges"] > 0
+                            or obs_info["parsedInBandCount"] > 0
+                        )
+                        if not has_optical_inband:
+                            raise AssertionError(
+                                f"Expected optical in-band badges for Keck/HIRES at z=2.00, got: {obs_info}"
+                            )
+                        if obs_info["stripOverlap"]:
+                            raise AssertionError(
+                                f"Observatory controls strip left/right groups overlapped: {obs_info}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"observatory_redshift_sim triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return obs_info
+
+                    try:
+                        record_step(
+                            "observatory_redshift_sim",
+                            _step_observatory_redshift_sim,
+                            screenshot_name="observatory_redshift_sim.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_reset_observatory_to_default,
+                        )
+                    finally:
+                        try:
+                            _reset_observatory_to_default()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 32: Keyboard Shortcuts Overlay (`?` -> [data-shortcuts-modal] -> 0 overlaps -> Escape)
+                    def _close_shortcuts_modal() -> dict[str, Any]:
+                        modal = page.locator("[data-shortcuts-modal]").first
+                        if modal.count() > 0 and modal.is_visible():
+                            page.keyboard.press("Escape")
+                            page.wait_for_function(
+                                """() => {
+                                    const el = document.querySelector('[data-shortcuts-modal]');
+                                    if (!el) return true;
+                                    const cs = getComputedStyle(el);
+                                    return !el.classList.contains('open') || cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05;
+                                }""",
+                                timeout=5000,
+                            )
+                            page.wait_for_timeout(200)
+                        return {"closed_with_escape": True}
+
+                    def _step_keyboard_shortcuts_overlay() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure document.body is focused (not an input/select/textarea)
+                        page.evaluate(
+                            """() => {
+                                if (document.activeElement instanceof HTMLElement) {
+                                    document.activeElement.blur();
+                                }
+                                document.body.focus();
+                            }"""
+                        )
+                        page.wait_for_timeout(150)
+
+                        opened_via = "keyboard_question_mark"
+                        page.keyboard.press("?")
+                        page.wait_for_timeout(350)
+
+                        modal = page.locator("[data-shortcuts-modal]").first
+                        is_open = modal.count() > 0 and page.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-shortcuts-modal]');
+                                if (!el) return false;
+                                const cs = getComputedStyle(el);
+                                return (el.classList.contains('open') || el.getAttribute('aria-hidden') === 'false')
+                                    && cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.5;
+                            }"""
+                        )
+                        if not is_open:
+                            trigger = page.locator(
+                                "[data-action='open-shortcuts'], [data-open-shortcuts], button[aria-label*='shortcut' i]"
+                            ).first
+                            if trigger.count() > 0 and trigger.is_visible():
+                                trigger.click()
+                                opened_via = "trigger_click"
+                                page.wait_for_timeout(350)
+
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-shortcuts-modal]');
+                                if (!el) return false;
+                                const cs = getComputedStyle(el);
+                                return cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.5;
+                            }""",
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(250)
+
+                        layout_info = page.evaluate(
+                            """() => {
+                                const modal = document.querySelector('[data-shortcuts-modal]');
+                                if (!modal) return null;
+                                const card = modal.querySelector('[data-shortcuts-dialog], .shortcuts-card') || modal;
+                                const cr = card.getBoundingClientRect();
+                                const groups = Array.from(card.querySelectorAll('[data-shortcuts-group], .shortcuts-group'));
+                                const rows = Array.from(card.querySelectorAll('[data-shortcut-row], .shortcuts-row'));
+
+                                const tol = 1.5;
+                                const intersect = (a, b) => {
+                                    const w = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                                    const h = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                                    return w > tol && h > tol;
+                                };
+
+                                let groupOverlaps = 0;
+                                const gBoxes = groups.map((g) => g.getBoundingClientRect());
+                                for (let i = 0; i < gBoxes.length; i++) {
+                                    for (let j = i + 1; j < gBoxes.length; j++) {
+                                        if (intersect(gBoxes[i], gBoxes[j])) groupOverlaps++;
+                                    }
+                                }
+
+                                let rowOverlaps = 0;
+                                for (const g of groups) {
+                                    const rBoxes = Array.from(g.querySelectorAll('[data-shortcut-row], .shortcuts-row')).map((r) => r.getBoundingClientRect());
+                                    for (let i = 0; i < rBoxes.length; i++) {
+                                        for (let j = i + 1; j < rBoxes.length; j++) {
+                                            if (intersect(rBoxes[i], rBoxes[j])) rowOverlaps++;
+                                        }
+                                    }
+                                }
+
+                                const inViewport = (
+                                    cr.left >= -2 &&
+                                    cr.top >= -2 &&
+                                    cr.right <= window.innerWidth + 2 &&
+                                    cr.bottom <= window.innerHeight + 2 &&
+                                    cr.width > 240 &&
+                                    cr.height > 140
+                                );
+
+                                return {
+                                    cardRect: {
+                                        left: +cr.left.toFixed(1),
+                                        top: +cr.top.toFixed(1),
+                                        width: +cr.width.toFixed(1),
+                                        height: +cr.height.toFixed(1),
+                                    },
+                                    groupCount: groups.length,
+                                    rowCount: rows.length,
+                                    groupOverlaps,
+                                    rowOverlaps,
+                                    inViewport,
+                                };
+                            }"""
+                        )
+
+                        if not layout_info or not layout_info["inViewport"]:
+                            raise AssertionError(
+                                f"[data-shortcuts-modal] not visibly laid out within viewport: {layout_info}"
+                            )
+                        if layout_info["groupOverlaps"] > 0 or layout_info["rowOverlaps"] > 0:
+                            raise AssertionError(
+                                f"[data-shortcuts-modal] has internal layout overlaps: {layout_info}"
+                            )
+                        if layout_info["rowCount"] < 4:
+                            raise AssertionError(
+                                f"[data-shortcuts-modal] rendered too few shortcut rows: {layout_info}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"keyboard_shortcuts_overlay triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {"opened_via": opened_via, **layout_info}
+
+                    try:
+                        record_step(
+                            "keyboard_shortcuts_overlay",
+                            _step_keyboard_shortcuts_overlay,
+                            screenshot_name="keyboard_shortcuts_overlay.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_close_shortcuts_modal,
+                        )
+                    finally:
+                        try:
+                            _close_shortcuts_modal()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 33: Live /api/stats Cache Diagnostics & History Navigation Restore (Alt+ArrowLeft)
+                    def _step_history_nav_restore() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/stats returns HTTP 200 JSON with cache_files & core_version
+                        stats_url = f"http://127.0.0.1:{args.port}/api/stats"
+                        with urllib.request.urlopen(stats_url, timeout=10.0) as resp:
+                            stats_status = resp.status
+                            stats_payload = json.loads(resp.read().decode("utf-8"))
+                        if stats_status != 200:
+                            raise AssertionError(f"GET /api/stats returned HTTP {stats_status}")
+                        if not isinstance(stats_payload.get("cache_files"), int) or stats_payload["cache_files"] < 0:
+                            raise AssertionError(f"GET /api/stats missing valid integer cache_files: {stats_payload}")
+                        if not isinstance(stats_payload.get("core_version"), str) or not stats_payload["core_version"].strip():
+                            raise AssertionError(f"GET /api/stats missing valid core_version: {stats_payload}")
+                        if not isinstance(stats_payload.get("scales"), dict):
+                            raise AssertionError(f"GET /api/stats missing scales map: {stats_payload}")
+
+                        # 2. Ensure CGM scale is active and left object rail is expanded
+                        rail_el = page.locator(".scale-rail").first
+                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
+                            rail_el.locator("[data-action='collapse']").click()
+                            page.wait_for_timeout(250)
+
+                        crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
+                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        if cur_scale != "CGM":
+                            select_scale("CGM")
+
+                        def _read_active_title() -> str:
+                            obj_el = page.locator(".header-breadcrumb .crumb-obj").first
+                            if obj_el.count() > 0:
+                                txt = (obj_el.inner_text() or "").strip()
+                                if txt:
+                                    return txt
+                            return (page.locator(".header-breadcrumb").first.inner_text() or "").strip()
+
+                        initial_title = _read_active_title()
+                        if not initial_title:
+                            raise AssertionError("Could not read initial CGM galaxy title from breadcrumb")
+
+                        # 3. Switch to another CGM galaxy in the sidebar
+                        galaxy_items = page.locator(
+                            ".scale-rail .galaxy-item, .scale-rail .rail-object-list .object-item"
+                        )
+                        item_count = galaxy_items.count()
+                        if item_count < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 CGM galaxies in sidebar for history nav test, found {item_count}"
+                            )
+                        chosen_item = None
+                        for idx in range(min(item_count, 8)):
+                            cand = galaxy_items.nth(idx)
+                            cls = cand.get_attribute("class") or ""
+                            cand_title = (cand.inner_text() or "").strip().splitlines()[0].strip()
+                            if "active" not in cls and cand_title and cand_title != initial_title:
+                                chosen_item = cand
+                                break
+                        if chosen_item is None:
+                            chosen_item = galaxy_items.nth(1)
+
+                        chosen_item.click()
+                        page.wait_for_function(
+                            """(prev) => {
+                                const el = document.querySelector('.header-breadcrumb .crumb-obj') || document.querySelector('.header-breadcrumb');
+                                const cur = (el?.innerText || '').trim();
+                                return Boolean(cur && cur !== prev);
+                            }""",
+                            arg=initial_title,
+                            timeout=10000,
+                        )
+                        page.wait_for_timeout(450)
+                        switched_title = _read_active_title()
+
+                        # 4. Press Alt+ArrowLeft and verify active galaxy restores to prior halo cleanly
+                        page.evaluate(
+                            """() => {
+                                if (document.activeElement instanceof HTMLElement) {
+                                    document.activeElement.blur();
+                                }
+                                document.body.focus();
+                            }"""
+                        )
+                        page.keyboard.press("Alt+ArrowLeft")
+                        page.wait_for_function(
+                            """(expected) => {
+                                const el = document.querySelector('.header-breadcrumb .crumb-obj') || document.querySelector('.header-breadcrumb');
+                                const cur = (el?.innerText || '').trim();
+                                return cur === expected;
+                            }""",
+                            arg=initial_title,
+                            timeout=10000,
+                        )
+                        page.wait_for_timeout(450)
+                        restored_title = _read_active_title()
+
+                        if restored_title != initial_title:
+                            raise AssertionError(
+                                f"Alt+ArrowLeft failed to restore prior halo: expected {initial_title!r}, got {restored_title!r}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"history_nav_restore triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_stats": {
+                                "status": stats_status,
+                                "cache_files": stats_payload["cache_files"],
+                                "cache_mb": round(float(stats_payload.get("cache_mb", 0.0)), 3),
+                                "core_version": stats_payload["core_version"],
+                                "scales": stats_payload["scales"],
+                            },
+                            "initial_galaxy": initial_title,
+                            "switched_galaxy": switched_title,
+                            "restored_galaxy": restored_title,
+                        }
+
+                    record_step(
+                        "history_nav_restore",
+                        _step_history_nav_restore,
+                        screenshot_name="history_nav_restore.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
                 finally:
                     context.close()
                     browser.close()

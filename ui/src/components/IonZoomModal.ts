@@ -15,6 +15,13 @@ import {
   velocityToRestWavelength,
   type KinematicsResult,
 } from '../lib/kinematics';
+import {
+  formatObservedWavelengthA,
+  getObservatoryState,
+  isInObservatoryBand,
+  observedWavelengthA,
+  subscribeObservatory,
+} from '../lib/observatories';
 import { store } from '../state/store';
 import type { IonSpectrum, SpectralBand, StudioState, VoigtComponent } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -260,6 +267,44 @@ function ensureZoomStyles(): void {
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
+    }
+    .ion-zoom-obs-pill {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      white-space: nowrap;
+    }
+    .ion-zoom-obs-pill[hidden],
+    .ion-zoom-obs-status[hidden] {
+      display: none;
+    }
+    .ion-zoom-obs-status {
+      font-size: 9.5px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      padding: 1.5px 6px;
+      border-radius: 999px;
+      white-space: nowrap;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      color: var(--text-muted);
+    }
+    .ion-zoom-obs-status.is-in {
+      background: rgba(74, 222, 128, 0.13);
+      border-color: rgba(74, 222, 128, 0.44);
+      color: var(--emerald);
+    }
+    [data-theme='light'] .ion-zoom-obs-status.is-in {
+      background: rgba(21, 128, 61, 0.11);
+      border-color: rgba(21, 128, 61, 0.38);
+      color: #15803d;
+    }
+    .ion-zoom-obs-status.is-out {
+      opacity: 0.78;
     }
     .ion-zoom-sub {
       font-size: 11px;
@@ -1030,6 +1075,8 @@ export class IonZoomModal {
   private titleDotEl!: HTMLElement;
   private titleLabelEl!: HTMLElement;
   private bandPillEl!: HTMLElement;
+  private obsWavePillEl!: HTMLElement;
+  private obsStatusPillEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
   private metricsEl!: HTMLElement;
   private kinematicsEl!: HTMLElement;
@@ -1075,6 +1122,7 @@ export class IonZoomModal {
 
   private ro: ResizeObserver | null = null;
   private unsubscribeStore: () => void;
+  private unsubscribeObservatory: () => void;
   private onKeyDownBound: (e: KeyboardEvent) => void;
 
   constructor() {
@@ -1094,6 +1142,11 @@ export class IonZoomModal {
         this.syncHeaderAndTable();
         this.draw();
       }
+    });
+
+    this.unsubscribeObservatory = subscribeObservatory(() => {
+      if (!this.openState || !this.context) return;
+      this.syncHeaderAndTable();
     });
   }
 
@@ -1116,6 +1169,8 @@ export class IonZoomModal {
               <span class="ion-zoom-dot" data-slot="dot"></span>
               <span data-slot="title-label">Ion Profile</span>
               <span class="mono ion-zoom-band-pill" data-slot="band-pill">UV</span>
+              <span class="mono ion-zoom-obs-pill" data-zoom-obs-wavelength hidden></span>
+              <span class="mono ion-zoom-obs-status" data-zoom-obs-status></span>
             </span>
             <span class="mono ion-zoom-sub" data-slot="subtitle"></span>
           </div>
@@ -1216,6 +1271,8 @@ export class IonZoomModal {
     this.titleDotEl = this.el.querySelector('[data-slot="dot"]')!;
     this.titleLabelEl = this.el.querySelector('[data-slot="title-label"]')!;
     this.bandPillEl = this.el.querySelector('[data-slot="band-pill"]')!;
+    this.obsWavePillEl = this.el.querySelector('[data-zoom-obs-wavelength]')!;
+    this.obsStatusPillEl = this.el.querySelector('[data-zoom-obs-status]')!;
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.metricsEl = this.el.querySelector('[data-slot="metrics"]')!;
     this.kinematicsEl = this.el.querySelector('[data-zoom-kinematics]')!;
@@ -1518,6 +1575,7 @@ export class IonZoomModal {
   dispose(): void {
     window.removeEventListener('keydown', this.onKeyDownBound);
     this.unsubscribeStore();
+    this.unsubscribeObservatory();
     if (this.copyResetTimer !== null) {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
@@ -1794,6 +1852,24 @@ export class IonZoomModal {
     this.titleDotEl.style.background = bandCol;
     this.titleLabelEl.textContent = spec.label;
     this.bandPillEl.textContent = `${spec.band} · λ ${waveStr} Å`;
+
+    const obsState = getObservatoryState();
+    const lamObsA = observedWavelengthA(spec.wavelengthA, obsState.zObs);
+    const inBand = isInObservatoryBand(lamObsA, obsState.preset);
+    if (obsState.zObs > 0.001) {
+      this.obsWavePillEl.hidden = false;
+      this.obsWavePillEl.textContent = `λ_obs ${formatObservedWavelengthA(lamObsA)} Å (z=${obsState.zObs.toFixed(2)})`;
+    } else {
+      this.obsWavePillEl.hidden = true;
+      this.obsWavePillEl.textContent = '';
+    }
+    this.obsStatusPillEl.hidden = false;
+    this.obsStatusPillEl.textContent = `${obsState.preset.shortName} · ${inBand ? 'IN BAND' : 'OUT OF BAND'}`;
+    this.obsStatusPillEl.setAttribute('data-obs-in-band', String(inBand));
+    this.obsStatusPillEl.classList.toggle('is-in', inBand);
+    this.obsStatusPillEl.classList.toggle('is-out', !inBand);
+    this.obsStatusPillEl.title = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
+
     this.subtitleEl.textContent = `${state.activeObject.name} · ${this.formatImpactForContext()} · ${sourceLabel}`;
     this.statusPillEl.textContent = this.fitSourceBadge;
 
