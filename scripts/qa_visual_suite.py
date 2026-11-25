@@ -32,13 +32,15 @@ Chromium:
   - Compact 1024x700 CGM Spectra toolbar vertical budget guard (`.spectra-header` / `.spectra-toolbar` `<= 128px`, spectra canvas container `>= 420px`, 0 overlaps, 0 horizontal overflow)
   - 1D Line-of-Sight Physical Profile Inspector (`[data-analysis-mode='los']`, dual LOS canvases non-blank, 0 middle dots, crisp 2-row toolbar, 0 overlaps)
   - 1D LOS Light Alabaster theme + synchronized crosshair/tooltip hover (`0` middle dots in tooltip, WCAG ink contrast, 0 overlaps, clean Dark restore)
+  - Ion Zoom Curve of Growth (`GET /api/kinematics/cog?ion=HI&b=10,25,50`, `[data-zoom-view='cog']`, non-blank curves & markers, 0 middle dots, 0 overlaps)
+  - Ion Zoom Curve of Growth Light Alabaster theme (WCAG ink contrast, 0 overlaps, clean switch back to `[data-zoom-view='voigt']` & Dark Obsidian restore)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (42 steps total):
+Asserts (44 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -5543,6 +5545,383 @@ def run_suite(args: argparse.Namespace) -> int:
                             page.mouse.move(8, 8)
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
                                 page.locator("[data-action='toggle-theme']").first.click()
+                                page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 43: Ion Zoom Curve of Growth (GET /api/kinematics/cog?ion=HI&b=10,25,50 -> HI 1216 -> [data-zoom-view='cog'])
+                    def _capture_ion_zoom_canvas_hash() -> int:
+                        return int(
+                            page.evaluate(
+                                """() => {
+                                    const c = document.querySelector('.ion-zoom-canvas, .ion-zoom-card canvas');
+                                    if (!c || !(c instanceof HTMLCanvasElement) || c.width <= 0 || c.height <= 0) return 0;
+                                    const ctx = c.getContext('2d');
+                                    if (!ctx) return 0;
+                                    const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                                    let h = 2166136261 >>> 0;
+                                    const step = Math.max(4, Math.floor(d.length / 4096) * 4);
+                                    for (let i = 0; i < d.length; i += step) {
+                                        h ^= d[i] ^ (d[i + 1] << 1) ^ (d[i + 2] << 2);
+                                        h = Math.imul(h, 16777619) >>> 0;
+                                    }
+                                    return h;
+                                }"""
+                            )
+                            or 0
+                        )
+
+                    def _step_ion_zoom_curve_of_growth() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/kinematics/cog?ion=HI&b=10,25,50 returns HTTP 200 JSON with 3 valid curves
+                        cog_url = f"http://127.0.0.1:{args.port}/api/kinematics/cog?ion=HI&b=10,25,50"
+                        with urllib.request.urlopen(cog_url, timeout=10.0) as resp:
+                            cog_status = resp.status
+                            cog_payload = json.loads(resp.read().decode("utf-8"))
+                        if cog_status != 200:
+                            raise AssertionError(f"GET /api/kinematics/cog returned HTTP {cog_status}")
+                        if cog_payload.get("ion") != "HI":
+                            raise AssertionError(f"Expected ion='HI' from /api/kinematics/cog, got {cog_payload.get('ion')!r}")
+                        log_n_grid = cog_payload.get("log_n_grid") or []
+                        curves = cog_payload.get("curves") or []
+                        if len(log_n_grid) < 20:
+                            raise AssertionError(f"Expected >= 20 log_n_grid points, got {len(log_n_grid)}")
+                        if len(curves) != 3:
+                            raise AssertionError(f"Expected 3 CoG curves for b=10,25,50, got {len(curves)}")
+                        b_vals = [float(c.get("b_kms", 0.0)) for c in curves]
+                        if b_vals != [10.0, 25.0, 50.0]:
+                            raise AssertionError(f"Expected b_kms=[10, 25, 50], got {b_vals}")
+                        for c in curves:
+                            ew = c.get("ew_ma") or []
+                            log_ew = c.get("log_ew_ma") or []
+                            if len(ew) != len(log_n_grid) or len(log_ew) != len(log_n_grid):
+                                raise AssertionError(f"CoG curve length mismatch for b={c.get('b_kms')}: {len(ew)}/{len(log_ew)} vs {len(log_n_grid)}")
+                            if any(ew[i] <= ew[i - 1] for i in range(1, len(ew))):
+                                raise AssertionError(f"CoG curve ew_ma not strictly monotonic for b={c.get('b_kms')}")
+
+                        # 2. Ensure Dark Obsidian theme, open Ion Zoom Modal on HI 1216
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        trigger = _open_ion_zoom_for_cgm()
+                        modal = page.locator(zoom_modal_selector).first
+                        modal_title = (modal.locator(".ion-zoom-title").first.inner_text() or "").strip()
+
+                        wait_for_canvas_non_blank(
+                            page, ".ion-zoom-canvas, .ion-zoom-card canvas", timeout_ms=10000
+                        )
+                        voigt_canvas_hash = _capture_ion_zoom_canvas_hash()
+
+                        # 3. Click [data-zoom-view='cog'] and verify active state + non-blank CoG canvas render
+                        cog_btn = modal.locator("[data-zoom-view='cog']").first
+                        if cog_btn.count() == 0:
+                            cog_btn = page.locator("[data-zoom-view='cog']").first
+                        cog_btn.wait_for(state="visible", timeout=10000)
+                        cog_btn.click()
+                        page.wait_for_timeout(450)
+
+                        cog_active = page.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-zoom-view='cog']");
+                                if (!b) return false;
+                                return b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true';
+                            }"""
+                        )
+                        if not cog_active:
+                            raise AssertionError("Expected [data-zoom-view='cog'] to become active after click")
+
+                        cog_canvas_info = wait_for_canvas_non_blank(
+                            page,
+                            ".ion-zoom-canvas, .ion-zoom-card canvas",
+                            timeout_ms=15000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=40,
+                        )
+                        page.wait_for_timeout(250)
+                        cog_canvas_hash = _capture_ion_zoom_canvas_hash()
+                        if cog_canvas_hash == voigt_canvas_hash:
+                            raise AssertionError(
+                                "Ion Zoom canvas pixels did not change after switching to [data-zoom-view='cog']"
+                            )
+
+                        # 4. Verify 0 middle dots (U+00B7) in modal & host visible text
+                        middle_dots = page.evaluate(
+                            r"""() => {
+                                const modal = document.querySelector('.ion-zoom-backdrop.open .ion-zoom-card, .ion-zoom-card');
+                                const text = ((modal && modal.innerText) || (document.body && document.body.innerText) || '');
+                                const hits = [];
+                                for (let i = 0; i < text.length; i++) {
+                                    if (text.charCodeAt(i) === 0x00B7) {
+                                        const s = Math.max(0, i - 24);
+                                        const e = Math.min(text.length, i + 24);
+                                        hits.push(text.slice(s, e).replace(/\s+/g, ' ').trim());
+                                        if (hits.length >= 12) break;
+                                    }
+                                }
+                                return hits;
+                            }"""
+                        )
+                        if middle_dots:
+                            raise AssertionError(
+                                f"Found {len(middle_dots)} forbidden middle-dot (U+00B7) separator(s) in Ion Zoom CoG view: {middle_dots}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_zoom_curve_of_growth triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_cog": {
+                                "status": cog_status,
+                                "ion": cog_payload.get("ion"),
+                                "lambda0_a": cog_payload.get("lambda0_a"),
+                                "grid_points": len(log_n_grid),
+                                "b_values_kms": b_vals,
+                            },
+                            "trigger": trigger,
+                            "modal_title": modal_title,
+                            "cog_view_active": cog_active,
+                            "canvas_changed": cog_canvas_hash != voigt_canvas_hash,
+                            "cog_canvas": cog_canvas_info,
+                            "middle_dot_count": 0,
+                        }
+
+                    def _after_ion_zoom_curve_of_growth() -> dict[str, Any]:
+                        voigt_btn = page.locator("[data-zoom-view='voigt']").first
+                        if voigt_btn.count() > 0 and voigt_btn.is_visible():
+                            voigt_btn.click()
+                            page.wait_for_timeout(150)
+                        _close_ion_zoom_modal()
+                        return {"modal_closed": True}
+
+                    try:
+                        record_step(
+                            "ion_zoom_curve_of_growth",
+                            _step_ion_zoom_curve_of_growth,
+                            screenshot_name="ion_zoom_cog_dark.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_ion_zoom_curve_of_growth,
+                        )
+                    finally:
+                        try:
+                            _after_ion_zoom_curve_of_growth()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 44: Ion Zoom Curve of Growth Light Alabaster Theme Contrast & Clean Restore
+                    def _step_ion_zoom_cog_light() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Switch to Light Alabaster theme and verify sync across host & 3D iframe
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(500)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed before Ion Zoom CoG: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        # 2. Open Ion Zoom Modal on HI 1216 -> click [data-zoom-view='cog']
+                        trigger = _open_ion_zoom_for_cgm()
+                        modal = page.locator(zoom_modal_selector).first
+
+                        cog_btn = modal.locator("[data-zoom-view='cog']").first
+                        if cog_btn.count() == 0:
+                            cog_btn = page.locator("[data-zoom-view='cog']").first
+                        cog_btn.wait_for(state="visible", timeout=10000)
+                        cog_btn.click()
+                        page.wait_for_timeout(450)
+
+                        cog_active = page.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-zoom-view='cog']");
+                                if (!b) return false;
+                                return b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true';
+                            }"""
+                        )
+                        if not cog_active:
+                            raise AssertionError("Expected [data-zoom-view='cog'] to become active in Light theme")
+
+                        wait_for_canvas_non_blank(
+                            page,
+                            ".ion-zoom-canvas, .ion-zoom-card canvas",
+                            timeout_ms=15000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=40,
+                        )
+                        page.wait_for_timeout(200)
+
+                        # 3. Verify WCAG card contrast, Light CoG canvas ink contrast, and 0 middle dots
+                        contrast = page.evaluate(
+                            r"""() => {
+                                const parseRgb = (str) => {
+                                    const m = String(str || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                                    if (!m) return null;
+                                    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+                                };
+                                const relLum = (r, g, b) => {
+                                    const lin = (v) => {
+                                        const s = v / 255;
+                                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                                    };
+                                    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+                                };
+                                const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                                const resolveOpaqueBg = (el) => {
+                                    let cur = el;
+                                    while (cur) {
+                                        const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                                        if (rgb && rgb.a > 0.5) return rgb;
+                                        cur = cur.parentElement;
+                                    }
+                                    return { r: 245, g: 245, b: 240, a: 1 };
+                                };
+
+                                const card = document.querySelector('.ion-zoom-backdrop.open .ion-zoom-card, .ion-zoom-card');
+                                if (!card) return { ok: false, reason: 'no-modal-card' };
+                                const bg = resolveOpaqueBg(card);
+                                const fg = parseRgb(getComputedStyle(card).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                const cardBgLum = relLum(bg.r, bg.g, bg.b);
+                                const cardFgLum = relLum(fg.r, fg.g, fg.b);
+                                const cardContrast = contrastRatio(cardBgLum, cardFgLum);
+
+                                const canvas = card.querySelector('canvas');
+                                let canvasCheck = { ok: false, reason: 'no-canvas' };
+                                if (canvas && canvas.width > 0 && canvas.height > 0) {
+                                    const ctx = canvas.getContext('2d');
+                                    if (ctx) {
+                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
+                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
+                                        const lums = [];
+                                        const colors = new Set();
+                                        let darkInkPixels = 0;
+                                        for (let y = 0; y < canvas.height; y += stepY) {
+                                            for (let x = 0; x < canvas.width; x += stepX) {
+                                                const off = (y * canvas.width + x) * 4;
+                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                                if (pa < 20) continue;
+                                                const lum = relLum(pr, pg, pb);
+                                                lums.push(lum);
+                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                                if (lum < 0.45) darkInkPixels++;
+                                            }
+                                        }
+                                        lums.sort((a, b) => a - b);
+                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
+                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
+                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
+                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
+                                        canvasCheck = {
+                                            medianLum: +medianLum.toFixed(3),
+                                            p90Lum: +p90Lum.toFixed(3),
+                                            p01Lum: +p01Lum.toFixed(3),
+                                            inkContrast: +inkContrast.toFixed(2),
+                                            darkInkPixels,
+                                            uniqueColors: colors.size,
+                                            ok: medianLum > 0.55 && p90Lum > 0.65 && darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 4,
+                                        };
+                                    }
+                                }
+
+                                const cardText = (card.innerText || '');
+                                const middleDotCount = (cardText.match(/\u00b7/g) || []).length;
+
+                                return {
+                                    cardBgLum: +cardBgLum.toFixed(3),
+                                    cardFgLum: +cardFgLum.toFixed(3),
+                                    cardContrast: +cardContrast.toFixed(2),
+                                    canvas: canvasCheck,
+                                    middleDotCount,
+                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && canvasCheck.ok && middleDotCount === 0,
+                                };
+                            }"""
+                        )
+                        if not contrast.get("ok"):
+                            raise AssertionError(
+                                f"Light Alabaster Ion Zoom CoG failed WCAG ink contrast / middle-dot check: {contrast}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_zoom_cog_light triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "trigger": trigger,
+                            "host_theme": host_theme,
+                            "iframe_theme": iframe_theme,
+                            "cog_view_active": cog_active,
+                            "contrast": contrast,
+                        }
+
+                    def _after_ion_zoom_cog_light() -> dict[str, Any]:
+                        voigt_restored = False
+                        voigt_btn = page.locator("[data-zoom-view='voigt']").first
+                        if voigt_btn.count() > 0 and voigt_btn.is_visible():
+                            voigt_btn.click()
+                            page.wait_for_timeout(200)
+                            voigt_restored = bool(
+                                page.evaluate(
+                                    """() => {
+                                        const b = document.querySelector("[data-zoom-view='voigt']");
+                                        return Boolean(b && (b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true'));
+                                    }"""
+                                )
+                            )
+                        _close_ion_zoom_modal()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian theme after ion_zoom_cog_light: {restored_theme!r}"
+                            )
+                        return {
+                            "voigt_view_restored": voigt_restored,
+                            "modal_closed": True,
+                            "restored_theme": restored_theme,
+                        }
+
+                    try:
+                        record_step(
+                            "ion_zoom_cog_light",
+                            _step_ion_zoom_cog_light,
+                            screenshot_name="ion_zoom_cog_light.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_ion_zoom_cog_light,
+                        )
+                    finally:
+                        try:
+                            voigt_btn = page.locator("[data-zoom-view='voigt']").first
+                            if voigt_btn.count() > 0 and voigt_btn.is_visible():
+                                voigt_btn.click()
+                                page.wait_for_timeout(120)
+                            _close_ion_zoom_modal()
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass

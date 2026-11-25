@@ -162,13 +162,6 @@ function ensureAnalysisStyles(): void {
       background: var(--accent-soft);
       color: var(--accent-text);
     }
-    .analysis-root .analysis-los-badge-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      background: currentColor;
-    }
     .analysis-root [data-slot="los-controls"] {
       min-width: 0;
       flex: 1 1 auto;
@@ -2080,7 +2073,6 @@ export class AnalysisView {
                 data-slot="los-source-badge"
                 title="1D Line-of-Sight profile provenance"
               >
-                <span class="analysis-los-badge-dot" aria-hidden="true"></span>
                 <span data-slot="los-source-text">Multiphase Sightline Profile</span>
               </span>
               <span
@@ -6659,13 +6651,15 @@ export class AnalysisView {
           : sample.s_kpc.toFixed(1);
       const zSign = sample.log_z >= 0 ? '+' : '';
       const vSign = sample.v_los_kms > 0 ? '+' : '';
-      const cloudSuffix = sample.ionTag ? `  |  ${sample.ionTag}` : '';
+      const cloudTag = sample.ionTag ? ` [${sample.ionTag}]` : '';
+      const losPlotRect = isTop ? this.losStateCache?.rect : this.losKinCache?.rect;
 
       this.showTooltip(
         canvasEl,
         sx,
         sy,
-        `s = ${sSign}${sFmt} kpc  |  v_los = ${vSign}${Math.round(sample.v_los_kms)} km/s${cloudSuffix}\nlog n_H = ${sample.log_nh.toFixed(2)}  |  log T = ${sample.log_t.toFixed(2)}  |  log Z = ${zSign}${sample.log_z.toFixed(2)}`,
+        `s=${sSign}${sFmt} kpc  v=${vSign}${Math.round(sample.v_los_kms)} km/s${cloudTag}\nlog nH=${sample.log_nh.toFixed(2)}  log T=${sample.log_t.toFixed(2)}  log Z=${zSign}${sample.log_z.toFixed(2)}`,
+        losPlotRect,
       );
       this.emitLosVelocityHighlight(sample);
       if (changed) this.draw();
@@ -6938,23 +6932,58 @@ export class AnalysisView {
     this.callbacks.onSelectSightline(pt);
   }
 
-  private showTooltip(canvasEl: HTMLCanvasElement, sx: number, sy: number, text: string): void {
+  private showTooltip(
+    canvasEl: HTMLCanvasElement,
+    sx: number,
+    sy: number,
+    text: string,
+    clampRect?: PlotRect,
+  ): void {
     const gridRect = this.gridEl.getBoundingClientRect();
     const canvasRect = canvasEl.getBoundingClientRect();
-    const gx = canvasRect.left - gridRect.left + sx;
-    const gy = canvasRect.top - gridRect.top + sy;
+    const offsetX = canvasRect.left - gridRect.left;
+    const offsetY = canvasRect.top - gridRect.top;
+    const gx = offsetX + sx;
+    const gy = offsetY + sy;
+
+    if (clampRect) {
+      const innerMaxW = Math.max(140, Math.floor(clampRect.w - 16));
+      this.tooltipEl.style.maxWidth = `${Math.min(320, innerMaxW)}px`;
+    } else {
+      this.tooltipEl.style.maxWidth = '';
+    }
 
     this.tooltipEl.textContent = text;
     this.tooltipEl.classList.add('visible');
     this.tooltipEl.setAttribute('aria-hidden', 'false');
     const wrapW = this.gridEl.clientWidth;
     const wrapH = this.gridEl.clientHeight;
-    const ttW = this.tooltipEl.offsetWidth || 240;
-    const ttH = this.tooltipEl.offsetHeight || 28;
-    const left = Math.max(8, Math.min(wrapW - ttW - 8, gx + 12));
-    const top = gy - ttH - 10 >= 6 ? gy - ttH - 10 : Math.min(wrapH - ttH - 8, gy + 14);
-    this.tooltipEl.style.left = `${Math.round(left)}px`;
-    this.tooltipEl.style.top = `${Math.round(top)}px`;
+    const tipW = this.tooltipEl.offsetWidth || 240;
+    const tipH = this.tooltipEl.offsetHeight || 28;
+
+    let tipX: number;
+    let tipY: number;
+    if (clampRect) {
+      const plotLeft = offsetX + clampRect.x;
+      const plotRight = plotLeft + clampRect.w;
+      const plotTop = offsetY + clampRect.y;
+      const plotBottom = plotTop + clampRect.h;
+      const preferredX = gx + 12 + tipW <= plotRight - 8 ? gx + 12 : gx - tipW - 12;
+      const minX = plotLeft + 8;
+      const maxX = Math.max(minX, plotRight - tipW - 8);
+      tipX = Math.max(minX, Math.min(maxX, preferredX));
+
+      const preferredY = gy - tipH - 10 >= plotTop + 4 ? gy - tipH - 10 : gy + 12;
+      const minY = Math.max(6, plotTop + 4);
+      const maxY = Math.max(minY, Math.min(wrapH - tipH - 8, plotBottom - tipH - 4));
+      tipY = Math.max(minY, Math.min(maxY, preferredY));
+    } else {
+      tipX = Math.max(8, Math.min(wrapW - tipW - 8, gx + 12));
+      tipY = gy - tipH - 10 >= 6 ? gy - tipH - 10 : Math.min(wrapH - tipH - 8, gy + 14);
+    }
+
+    this.tooltipEl.style.left = `${Math.round(tipX)}px`;
+    this.tooltipEl.style.top = `${Math.round(tipY)}px`;
   }
 
   private hideTooltip(): void {

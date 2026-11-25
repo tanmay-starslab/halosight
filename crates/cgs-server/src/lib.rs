@@ -16,7 +16,7 @@ use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     ionization::{ion_fraction_slice, CloudyIonSlice, ION_SPECS},
-    kinematics::{compute_kinematics, SpectrumKinematics},
+    kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
@@ -230,6 +230,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
+        .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -738,6 +739,65 @@ async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Respo
     let z = q.z.unwrap_or(0.0);
     match ion_fraction_slice(&q.ion, z) {
         Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct KinematicsCogQuery {
+    ion: String,
+    #[serde(default)]
+    b: Option<String>,
+}
+
+async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) -> Response {
+    let b_values: Vec<f64> = match q.b.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        None => vec![10.0, 25.0, 50.0],
+        Some(raw) => {
+            let mut parsed = Vec::new();
+            for token in raw.split(',') {
+                let tok = token.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                match tok.parse::<f64>() {
+                    Ok(v) if v.is_finite() && v > 0.0 && v <= 1000.0 => {
+                        if parsed.len() < 12 {
+                            parsed.push(v);
+                        }
+                    }
+                    _ => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("Invalid Doppler parameter b token '{tok}'"),
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            if parsed.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "Parameter 'b' must contain at least one positive finite value (km/s)",
+                    })),
+                )
+                    .into_response();
+            }
+            parsed
+        }
+    };
+
+    match compute_cog_curves(&q.ion, &b_values) {
+        Some(cog) => (StatusCode::OK, Json::<CogResponse>(cog)).into_response(),
         None => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
@@ -4892,5 +4952,121 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
         let _ = std::fs::remove_dir_all(&external_dir);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_cog_valid_and_normalized_ions() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-kinematics-cog-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Standard OVI query with explicit b=10,25,50
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=OVI&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let cog: CogResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cog.ion, "OVI");
+        assert!((cog.lambda0_a - 1031.9261).abs() < 1e-4);
+        assert!((cog.f_osc - 0.1325).abs() < 1e-4);
+        assert!(cog.gamma_s > 1e8);
+        assert_eq!(cog.log_n_grid.len(), 61);
+        assert_eq!(cog.curves.len(), 3);
+        assert_eq!(
+            cog.curves.iter().map(|c| c.b_kms).collect::<Vec<_>>(),
+            vec![10.0, 25.0, 50.0]
+        );
+        for curve in &cog.curves {
+            assert_eq!(curve.ew_ma.len(), cog.log_n_grid.len());
+            assert_eq!(curve.log_ew_ma.len(), cog.log_n_grid.len());
+            for i in 1..curve.ew_ma.len() {
+                assert!(curve.ew_ma[i] > curve.ew_ma[i - 1]);
+                assert!(curve.log_ew_ma[i].is_finite());
+            }
+        }
+
+        // 2. Normalized ion aliases ("HI 1216" -> "HI", "MgII 2796" -> "MgII" with default b)
+        let resp_hi = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=HI%201216&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hi.status(), StatusCode::OK);
+        let hi_body = resp_hi.into_body().collect().await.unwrap().to_bytes();
+        let hi_cog: CogResponse = serde_json::from_slice(&hi_body).unwrap();
+        assert_eq!(hi_cog.ion, "HI");
+        assert_eq!(hi_cog.curves.len(), 3);
+        // Verify DLA damping wing sqrt(10) scaling on grid indices 54 (20.5) vs 60 (21.5)
+        let ew_205 = hi_cog.curves[1].ew_ma[54];
+        let ew_215 = hi_cog.curves[1].ew_ma[60];
+        assert!(((ew_215 / ew_205) - 10.0_f64.sqrt()).abs() / 10.0_f64.sqrt() < 0.03);
+
+        let resp_mg = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=MgII%202796")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_mg.status(), StatusCode::OK);
+        let mg_body = resp_mg.into_body().collect().await.unwrap().to_bytes();
+        let mg_cog: CogResponse = serde_json::from_slice(&mg_body).unwrap();
+        assert_eq!(mg_cog.ion, "MgII");
+        assert_eq!(mg_cog.curves.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_cog_rejects_unknown_ion_and_invalid_b() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-kinematics-cog-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_unknown = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=NotAnIon&b=10,25,50")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unknown.status(), StatusCode::BAD_REQUEST);
+        let body_u = resp_unknown.into_body().collect().await.unwrap().to_bytes();
+        let err_u: serde_json::Value = serde_json::from_slice(&body_u).unwrap();
+        assert!(err_u["error"].as_str().unwrap_or("").contains("Unknown ion"));
+
+        let resp_bad_b = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/kinematics/cog?ion=OVI&b=-5,abc")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_b.status(), StatusCode::BAD_REQUEST);
+        let body_b = resp_bad_b.into_body().collect().await.unwrap().to_bytes();
+        let err_b: serde_json::Value = serde_json::from_slice(&body_b).unwrap();
+        assert!(err_b["error"].as_str().unwrap_or("").contains("Invalid Doppler"));
     }
 }

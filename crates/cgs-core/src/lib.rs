@@ -8,7 +8,8 @@
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
 //! - [`kinematics`]: Observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
-//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag).
+//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag) and
+//!   exact Voigt Curve-of-Growth solver (`curve_of_growth_ew_ma`, `compute_cog_curves`).
 //! - [`emissivity`]: Scientifically exact CLOUDY c17.03 12-line volume emissivity & surface
 //!   brightness engine (`Ha_6563` through `FeXXV_1.85`).
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
@@ -35,7 +36,11 @@ pub use ionization::{
     ion_number_density, log10_ion_fraction, CloudyIonSlice, IonId, IonSpec, ALL_IONS,
     CLOUDY_ION_PROVENANCE,
 };
-pub use kinematics::{compute_kinematics, SpectrumKinematics, AOD_CONST, C_KMS};
+pub use kinematics::{
+    compute_cog_curves, compute_kinematics, curve_of_growth_ew_ma, CogCurve, CogResponse,
+    SpectrumKinematics, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN, C_KMS,
+    DEFAULT_COG_B_KMS,
+};
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
