@@ -73,7 +73,7 @@ function ensureAnalysisStyles(): void {
       flex-direction: column;
       align-items: stretch;
       gap: 6px;
-      padding: 6px 12px;
+      padding: 6px 10px;
       font-family: ${UI_SANS};
       font-size: 12.5px;
     }
@@ -82,7 +82,7 @@ function ensureAnalysisStyles(): void {
       align-items: center;
       justify-content: space-between;
       flex-wrap: nowrap;
-      gap: 6px 8px;
+      gap: 5px 6px;
       min-width: 0;
     }
     .analysis-root .analysis-toolbar-row.is-secondary {
@@ -97,15 +97,15 @@ function ensureAnalysisStyles(): void {
       min-width: 0;
     }
     .analysis-root .analysis-toolbar .segmented {
-      height: 28px;
+      height: 27px;
       padding: 2px;
       border-radius: 7px;
       flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
-      height: 22px;
-      padding: 0 8px;
-      font-size: 12px;
+      height: 21px;
+      padding: 0 7px;
+      font-size: 11.5px;
       font-weight: 500;
       border-radius: 5px;
       white-space: nowrap;
@@ -113,24 +113,24 @@ function ensureAnalysisStyles(): void {
     .analysis-root .analysis-field {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       color: var(--text-secondary);
-      font-size: 12px;
+      font-size: 11.5px;
       font-weight: 500;
       white-space: nowrap;
       flex-shrink: 0;
     }
     .analysis-root .analysis-select {
-      height: 27px;
-      max-width: 114px;
-      padding: 0 6px;
-      font-size: 12px;
+      height: 26px;
+      max-width: 102px;
+      padding: 0 5px;
+      font-size: 11.5px;
       border-radius: 6px;
     }
     .analysis-root .analysis-chip {
-      height: 27px;
-      padding: 0 8px;
-      font-size: 12px;
+      height: 26px;
+      padding: 0 7px;
+      font-size: 11.5px;
       border-radius: 7px;
       gap: 4px;
       flex-shrink: 0;
@@ -141,10 +141,50 @@ function ensureAnalysisStyles(): void {
       white-space: nowrap;
       flex-shrink: 0;
     }
+    .analysis-root .analysis-los-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      flex-shrink: 0;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+    }
+    .analysis-root .analysis-los-badge.is-salsa {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .analysis-root .analysis-los-badge-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: currentColor;
+    }
+    .analysis-root [data-slot="los-controls"] {
+      min-width: 0;
+      flex: 1 1 auto;
+      overflow: hidden;
+    }
+    .analysis-root [data-slot="los-ray-meta"] {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      flex-shrink: 1;
+    }
     .analysis-root .analysis-tooltip {
       font-family: ${UI_MONO};
-      font-size: 12px;
-      max-width: 360px;
+      font-size: 11.5px;
+      max-width: 320px;
+      white-space: pre-line;
     }
     @media (max-width: 1180px) {
       .analysis-root .analysis-toolbar {
@@ -158,14 +198,37 @@ function ensureAnalysisStyles(): void {
       .analysis-root .analysis-chip,
       .analysis-root .analysis-select {
         font-size: 11.5px;
-        padding: 0 7px;
+        padding: 0 6px;
       }
     }
   `;
   document.head.appendChild(style);
 }
 
-export type AnalysisSubMode = 'radial-phase' | 'fc-ion';
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los';
+
+export interface LosProfileSample {
+  s_kpc: number;
+  log_nh: number;
+  log_t: number;
+  log_z: number;
+  v_los_kms: number;
+  dl_kpc?: number;
+  ionTag?: string;
+  isCloudPeak?: boolean;
+}
+
+export interface LosVelocityHighlightDetail {
+  active: boolean;
+  clear?: boolean;
+  v_kms?: number;
+  s_kpc?: number;
+  t?: number;
+  ion?: string | null;
+  log_nh?: number;
+  log_t?: number;
+  log_z?: number;
+}
 
 /** Physically sensible default log10(N_thresh / cm^-2) detection thresholds per ion. */
 const DEFAULT_FC_THRESH: Record<AnalysisIonKey, number> = {
@@ -200,10 +263,18 @@ export interface AnalysisViewUpdate {
   activeHosted: HostedSightlineMeta | null;
   lastSource: 'rust-local' | 'hf-cloud' | 'synthetic';
   lastProvenance: string;
+  losProfile?: Array<{
+    s_kpc: number;
+    log_nh: number;
+    log_t: number;
+    log_z: number;
+    v_los_kms: number;
+  }> | null;
 }
 
 export interface AnalysisViewCallbacks {
   onSelectSightline: (point: RadialSightlinePoint) => void;
+  onHighlightVelocity?: (detail: LosVelocityHighlightDetail) => void;
 }
 
 interface AnalysisPalette {
@@ -245,6 +316,20 @@ interface AnalysisPalette {
   activeCompareBandFill: string;
   activeCompareBandStroke: string;
   activeCompareText: string;
+  losNhLine: string;
+  losNhFill: string;
+  losNhText: string;
+  losTLine: string;
+  losTText: string;
+  losCoolBandFill: string;
+  losCoolBandStroke: string;
+  losCoolBandText: string;
+  losWarmBandFill: string;
+  losWarmBandStroke: string;
+  losWarmBandText: string;
+  losRefLine: string;
+  losRefText: string;
+  losCrosshair: string;
 }
 
 interface PlotRect {
@@ -328,6 +413,26 @@ interface IonIonPlotCache {
   screenPts: Array<{ item: IonIonPoint; sx: number; sy: number }>;
 }
 
+interface LosStatePlotCache {
+  rect: PlotRect;
+  sMin: number;
+  sMax: number;
+  nhMin: number;
+  nhMax: number;
+  tMin: number;
+  tMax: number;
+  screenPts: Array<{ sample: LosProfileSample; sx: number; syNh: number; syT: number }>;
+}
+
+interface LosKinPlotCache {
+  rect: PlotRect;
+  sMin: number;
+  sMax: number;
+  vMin: number;
+  vMax: number;
+  screenPts: Array<{ sample: LosProfileSample; sx: number; syV: number }>;
+}
+
 interface RawRayCellSample {
   s_kpc?: number;
   dl_kpc?: number;
@@ -335,6 +440,9 @@ interface RawRayCellSample {
   nh_cm3?: number;
   temp_k?: number;
   z_zsun?: number;
+  log_nh?: number;
+  log_t?: number;
+  log_z?: number;
 }
 
 export interface CloudyIonLocusResponse {
@@ -402,6 +510,7 @@ export function normalizeCloudyIonKey(raw: string): string {
 const catalogCache = new Map<string, HostedCatalog | null>();
 const catalogInFlight = new Map<string, Promise<HostedCatalog | null>>();
 const raySamplesCache = new Map<string, PhaseParcelPoint[]>();
+const losSamplesCache = new Map<string, LosProfileSample[]>();
 const cloudyLocusCache = new Map<string, CloudyIonLocusSlice | null>();
 const cloudyLocusInFlight = new Map<string, Promise<CloudyIonLocusSlice | null>>();
 const cloudyBandCanvasCache = new Map<string, HTMLCanvasElement>();
@@ -1017,6 +1126,20 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     activeCompareBandFill: isLight ? 'rgba(154, 101, 8, 0.13)' : 'rgba(251, 191, 36, 0.14)',
     activeCompareBandStroke: isLight ? 'rgba(154, 101, 8, 0.36)' : 'rgba(251, 191, 36, 0.36)',
     activeCompareText: isLight ? '#784900' : '#fbbf24',
+    losNhLine: isLight ? '#b45309' : '#f59e0b',
+    losNhFill: isLight ? 'rgba(180, 83, 9, 0.09)' : 'rgba(245, 158, 11, 0.10)',
+    losNhText: isLight ? '#92400e' : '#fbbf24',
+    losTLine: isLight ? '#0e7490' : '#22d3ee',
+    losTText: isLight ? '#155e75' : '#67e8f9',
+    losCoolBandFill: isLight ? 'rgba(14, 116, 144, 0.075)' : 'rgba(56, 189, 248, 0.085)',
+    losCoolBandStroke: isLight ? 'rgba(14, 116, 144, 0.36)' : 'rgba(56, 189, 248, 0.34)',
+    losCoolBandText: isLight ? '#155e75' : '#7dd3fc',
+    losWarmBandFill: isLight ? 'rgba(180, 83, 9, 0.07)' : 'rgba(251, 191, 36, 0.075)',
+    losWarmBandStroke: isLight ? 'rgba(180, 83, 9, 0.36)' : 'rgba(251, 191, 36, 0.34)',
+    losWarmBandText: isLight ? '#92400e' : '#fcd34d',
+    losRefLine: isLight ? 'rgba(30, 41, 59, 0.44)' : 'rgba(226, 232, 240, 0.42)',
+    losRefText: isLight ? '#334155' : '#cbd5e1',
+    losCrosshair: isLight ? 'rgba(154, 101, 8, 0.85)' : 'rgba(251, 191, 36, 0.88)',
   };
 }
 
@@ -1209,8 +1332,64 @@ async function fetchCatalogCached(
   return task;
 }
 
+function normalizeLosProfileSamples(
+  raw: Array<{
+    s_kpc: number;
+    log_nh: number;
+    log_t: number;
+    log_z: number;
+    v_los_kms: number;
+    dl_kpc?: number;
+    ionTag?: string;
+    isCloudPeak?: boolean;
+  }> | null | undefined,
+): LosProfileSample[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const clean: LosProfileSample[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const s = Number(item.s_kpc);
+    const logNh = Number(item.log_nh);
+    const logT = Number(item.log_t);
+    const logZ = Number(item.log_z);
+    const vLos = Number(item.v_los_kms);
+    if (
+      !Number.isFinite(s) ||
+      !Number.isFinite(logNh) ||
+      !Number.isFinite(logT) ||
+      !Number.isFinite(logZ) ||
+      !Number.isFinite(vLos)
+    ) {
+      continue;
+    }
+    clean.push({
+      s_kpc: s,
+      log_nh: Math.max(-9.0, Math.min(5.0, logNh)),
+      log_t: Math.max(1.5, Math.min(9.0, logT)),
+      log_z: Math.max(-3.2, Math.min(0.8, logZ)),
+      v_los_kms: vLos,
+      dl_kpc: Number.isFinite(Number(item.dl_kpc)) ? Math.max(1e-4, Number(item.dl_kpc)) : undefined,
+      ionTag: typeof item.ionTag === 'string' ? item.ionTag : undefined,
+      isCloudPeak: Boolean(item.isCloudPeak),
+    });
+  }
+  if (clean.length === 0) return [];
+  clean.sort((a, b) => a.s_kpc - b.s_kpc);
+
+  // If raw coordinates are strictly non-negative [0, L], center around closest approach s = 0
+  const sFirst = clean[0].s_kpc;
+  const sLast = clean[clean.length - 1].s_kpc;
+  if (sFirst >= -1e-6 && sLast > 1e-3 && sLast - sFirst > 1e-3) {
+    const mid = 0.5 * (sFirst + sLast);
+    for (const pt of clean) {
+      pt.s_kpc -= mid;
+    }
+  }
+  return clean;
+}
+
 /**
- * Interactive Analysis View with dual diagnostic sub-modes:
+ * Interactive Analysis View with three diagnostic sub-modes:
  *  1) Radial + Phase:
  *     - Top 50%: Interactive Radial Column Density Profile (log10 N_ion vs Impact Parameter b)
  *                with running median + 16–84th percentile shaded band, active sightline glow,
@@ -1224,10 +1403,16 @@ async function fetchCatalogCached(
  *     - Bottom 50%: Clickable Ion-to-Ion Column Density Diagnostic (log10 N_Y vs log10 N_X)
  *                   colored by impact parameter b with constant-ratio guides (0.1x, 1x, 10x),
  *                   glowing active sightline marker, and click-to-jump navigation.
+ *  3) LOS Profile:
+ *     - Top 50%: 1D Physical Gas State along the sightline (log10 n_H left Y, log10 T right Y
+ *                vs. Path Length s [kpc]) with s = 0 closest-approach marker and T phase bands.
+ *     - Bottom 50%: 1D Line-of-Sight Kinematics (v_los [km/s] vs. s [kpc]) colored by
+ *                   metallicity log10(Z/Zsun) with colorbar and v = 0 systemic reference line.
  *  - 1-Click 2x Retina PNG export for whichever sub-mode is active.
  */
 export class AnalysisView {
   readonly el: HTMLElement;
+  private ionFieldEl!: HTMLElement;
   private ionLabelEl!: HTMLElement;
   private ionSelect!: HTMLSelectElement;
   private ionXSelect!: HTMLSelectElement;
@@ -1237,6 +1422,10 @@ export class AnalysisView {
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
+  private losControlsGroupEl!: HTMLElement;
+  private losSourceBadgeEl!: HTMLElement;
+  private losSourceTextEl!: HTMLElement;
+  private losRayMetaEl!: HTMLElement;
   private countPillEl!: HTMLElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -1278,16 +1467,24 @@ export class AnalysisView {
   private ionIonPoints: IonIonPoint[] = [];
   private phaseParcels: PhaseParcelPoint[] = [];
   private phaseFromRustSamples = false;
+  private losSamples: LosProfileSample[] = [];
+  private externalLosSamples: LosProfileSample[] | null = null;
+  private externalLosRaySig: string | null = null;
+  private losFromSalsa = false;
   private optimisticSid: string | null = null;
 
   private radialCache: RadialPlotCache | null = null;
   private phaseCache: PhasePlotCache | null = null;
   private fcCache: CoveringFractionPlotCache | null = null;
   private ionIonCache: IonIonPlotCache | null = null;
+  private losStateCache: LosStatePlotCache | null = null;
+  private losKinCache: LosKinPlotCache | null = null;
   private hoveredRadialIdx: number | null = null;
   private hoveredPhaseIdx: number | null = null;
   private hoveredFcBinIdx: number | null = null;
   private hoveredIonIonIdx: number | null = null;
+  private hoveredLosIdx: number | null = null;
+  private lastLosHighlightSig = '';
 
   constructor(callbacks: AnalysisViewCallbacks) {
     ensureAnalysisStyles();
@@ -1601,6 +1798,39 @@ export class AnalysisView {
     }
   }
 
+  /**
+   * Inject real Rust SALSA Voronoi 1D line-of-sight profile samples directly
+   * from an active raycast response (or pass null/empty to revert to derived multiphase profile).
+   */
+  setLosProfile(
+    samples: Array<{
+      s_kpc: number;
+      log_nh: number;
+      log_t: number;
+      log_z: number;
+      v_los_kms: number;
+    }> | null,
+  ): void {
+    const normalized = normalizeLosProfileSamples(samples);
+    if (normalized.length > 0) {
+      this.externalLosSamples = normalized;
+      this.externalLosRaySig = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : null;
+      this.losSamples = normalized;
+      this.losFromSalsa = true;
+    } else {
+      this.externalLosSamples = null;
+      this.externalLosRaySig = null;
+      this.losFromSalsa = false;
+      this.rebuildLosProfile();
+    }
+    this.hoveredLosIdx = null;
+    this.clearLosVelocityHighlight();
+    this.syncLosToolbarMeta();
+    if (this.isVisible && this.analysisMode === 'los') {
+      this.draw();
+    }
+  }
+
   setVisible(visible: boolean): void {
     this.isVisible = visible;
     this.el.hidden = !visible;
@@ -1609,6 +1839,8 @@ export class AnalysisView {
       this.rebuildPlotsData();
       requestAnimationFrame(() => this.resize());
     } else {
+      this.hoveredLosIdx = null;
+      this.clearLosVelocityHighlight();
       this.hideTooltip();
     }
   }
@@ -1617,6 +1849,7 @@ export class AnalysisView {
     const prevObjId = this.lastUpdate?.state.activeObject.id ?? null;
     const prevRayKey = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : '';
     this.lastUpdate = payload;
+    const nextRayKey = this.buildRaySig(payload);
 
     // Clear optimistic highlight once hosted sightline syncs
     if (this.optimisticSid && payload.activeHosted?.sid === this.optimisticSid) {
@@ -1629,12 +1862,37 @@ export class AnalysisView {
       this.hoveredPhaseIdx = null;
       this.hoveredFcBinIdx = null;
       this.hoveredIonIonIdx = null;
+      this.hoveredLosIdx = null;
+      this.clearLosVelocityHighlight();
       this.hideTooltip();
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
+    } else if (nextRayKey !== prevRayKey) {
+      this.hoveredLosIdx = null;
+      this.clearLosVelocityHighlight();
     }
 
-    const nextRayKey = this.buildRaySig(payload);
+    // Consume real SALSA Voronoi LOS profile if supplied in update payload
+    if (payload.losProfile !== undefined) {
+      const normalized = normalizeLosProfileSamples(payload.losProfile);
+      if (normalized.length > 0) {
+        this.externalLosSamples = normalized;
+        this.externalLosRaySig = nextRayKey;
+        this.losSamples = normalized;
+        this.losFromSalsa = true;
+      } else {
+        this.externalLosSamples = null;
+        this.externalLosRaySig = null;
+        this.losFromSalsa = false;
+      }
+    } else if (nextRayKey !== prevRayKey) {
+      if (this.externalLosRaySig !== nextRayKey) {
+        this.externalLosSamples = null;
+        this.externalLosRaySig = null;
+      }
+      this.losFromSalsa = false;
+    }
+
     this.syncComparisonUi();
     this.syncCloudyToggleUi();
     if (this.isVisible) {
@@ -1696,15 +1954,8 @@ export class AnalysisView {
             <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
               <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile and T–nH Phase Diagram">Radial &amp; Phase</button>
               <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) and Multi-Ion Ratios">Covering &amp; Ratios</button>
+              <button type="button" class="segmented-btn" data-analysis-mode="los" title="1D Line-of-Sight Physical Gas State (n_H, T) and Kinematics (v_los, Z)">LOS Profile</button>
             </div>
-            <label class="analysis-field" title="Primary analysis ion">
-              <span data-slot="ion-label" hidden>Ion</span>
-              <select
-                data-slot="ion-select"
-                aria-label="Primary analysis ion"
-                class="analysis-select mono"
-              >${optionsHtml}</select>
-            </label>
           </div>
 
           <div class="analysis-toolbar-group">
@@ -1724,7 +1975,7 @@ export class AnalysisView {
               class="analysis-chip active mono"
               data-compare-clear
               hidden
-              style="display:none;max-width:150px;"
+              style="display:none;max-width:104px;"
               title="Clear pinned comparison reference"
             >
               <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
@@ -1735,18 +1986,27 @@ export class AnalysisView {
               type="button"
               class="analysis-chip"
               data-action="export-png"
+              aria-label="Export PNG"
               title="Export active Analysis plots as 2× Retina PNG"
             >
               <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/>
               </svg>
-              <span>Export PNG</span>
+              <span>PNG</span>
             </button>
           </div>
         </div>
 
         <div class="analysis-toolbar-row is-secondary">
           <div class="analysis-toolbar-group">
+            <label class="analysis-field" data-slot="ion-field" title="Primary analysis ion">
+              <span data-slot="ion-label" hidden>Ion</span>
+              <select
+                data-slot="ion-select"
+                aria-label="Primary analysis ion"
+                class="analysis-select mono"
+              >${optionsHtml}</select>
+            </label>
             <div
               class="segmented"
               role="group"
@@ -1787,12 +2047,12 @@ export class AnalysisView {
                   max="${initMax.toFixed(1)}"
                   step="0.1"
                   value="${this.fcThreshold.toFixed(1)}"
-                  style="width:98px;flex-shrink:0;"
+                  style="width:74px;flex-shrink:0;"
                 />
                 <span
                   class="mono"
                   data-slot="fc-thresh-val"
-                  style="min-width:34px;color:var(--accent-text);font-weight:600;text-align:right;"
+                  style="min-width:30px;color:var(--accent-text);font-weight:600;text-align:right;"
                 >${this.fcThreshold.toFixed(1)}</span>
               </label>
 
@@ -1800,13 +2060,33 @@ export class AnalysisView {
                 class="analysis-field"
                 title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
               >
-                <span>Ion X</span>
+                <span>X</span>
                 <select
                   data-slot="ion-x-select"
                   aria-label="Ion-Ion X-axis ion"
                   class="analysis-select mono"
                 >${optionsXHtml}</select>
               </label>
+            </div>
+
+            <div
+              class="analysis-toolbar-group"
+              data-slot="los-controls"
+              hidden
+              style="display:none;"
+            >
+              <span
+                class="analysis-los-badge mono"
+                data-slot="los-source-badge"
+                title="1D Line-of-Sight profile provenance"
+              >
+                <span class="analysis-los-badge-dot" aria-hidden="true"></span>
+                <span data-slot="los-source-text">Multiphase Sightline Profile</span>
+              </span>
+              <span
+                class="analysis-toolbar-meta mono"
+                data-slot="los-ray-meta"
+              ></span>
             </div>
           </div>
 
@@ -1844,6 +2124,7 @@ export class AnalysisView {
       </div>
     `;
 
+    this.ionFieldEl = this.el.querySelector('[data-slot="ion-field"]')!;
     this.ionLabelEl = this.el.querySelector('[data-slot="ion-label"]')!;
     this.ionSelect = this.el.querySelector('[data-slot="ion-select"]')!;
     this.ionXSelect = this.el.querySelector('[data-slot="ion-x-select"]')!;
@@ -1853,6 +2134,10 @@ export class AnalysisView {
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
+    this.losControlsGroupEl = this.el.querySelector('[data-slot="los-controls"]')!;
+    this.losSourceBadgeEl = this.el.querySelector('[data-slot="los-source-badge"]')!;
+    this.losSourceTextEl = this.el.querySelector('[data-slot="los-source-text"]')!;
+    this.losRayMetaEl = this.el.querySelector('[data-slot="los-ray-meta"]')!;
     this.countPillEl = this.el.querySelector('[data-slot="ray-count"]')!;
     this.comparePinBtn = this.el.querySelector('[data-compare-pin]')!;
     this.compareClearBtn = this.el.querySelector('[data-compare-clear]')!;
@@ -1868,28 +2153,53 @@ export class AnalysisView {
 
   private syncToolbarForMode(): void {
     const isFc = this.analysisMode === 'fc-ion';
+    const isLos = this.analysisMode === 'los';
+    const isRadial = this.analysisMode === 'radial-phase';
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
     });
+    this.ionFieldEl.hidden = isLos;
+    this.ionFieldEl.style.display = isLos ? 'none' : 'inline-flex';
     this.ionLabelEl.textContent = isFc ? 'Y' : '';
     this.ionLabelEl.hidden = !isFc;
+
     this.fcControlsGroupEl.hidden = !isFc;
     this.fcControlsGroupEl.style.display = isFc ? 'inline-flex' : 'none';
-    this.phaseColorGroupEl.hidden = isFc;
-    this.phaseColorGroupEl.style.display = isFc ? 'none' : 'inline-flex';
-    this.cloudyContourToggleBtn.hidden = isFc;
-    this.cloudyContourToggleBtn.style.display = isFc ? 'none' : 'inline-flex';
+    this.phaseColorGroupEl.hidden = !isRadial;
+    this.phaseColorGroupEl.style.display = isRadial ? 'inline-flex' : 'none';
+    this.cloudyContourToggleBtn.hidden = !isRadial;
+    this.cloudyContourToggleBtn.style.display = isRadial ? 'inline-flex' : 'none';
+    this.losControlsGroupEl.hidden = !isLos;
+    this.losControlsGroupEl.style.display = isLos ? 'inline-flex' : 'none';
 
-    this.radialCanvas.dataset.chart = isFc ? 'covering-fraction' : 'radial-profile';
+    this.radialCanvas.dataset.chart = isLos
+      ? 'los-physical-state'
+      : isFc
+        ? 'covering-fraction'
+        : 'radial-profile';
     this.radialCanvas.setAttribute(
       'aria-label',
-      isFc ? 'Radial Covering Fraction f_c(b; > N_thresh)' : 'Radial N_ion(b) Profile',
+      isLos
+        ? '1D Sightline Gas State (log n_H and log T vs. Path Length s)'
+        : isFc
+          ? 'Radial Covering Fraction f_c(b; > N_thresh)'
+          : 'Radial N_ion(b) Profile',
     );
-    this.phaseCanvas.dataset.chart = isFc ? 'ion-ion-diagnostic' : 'phase-diagram';
+    this.phaseCanvas.dataset.chart = isLos
+      ? 'los-kinematics'
+      : isFc
+        ? 'ion-ion-diagnostic'
+        : 'phase-diagram';
     this.phaseCanvas.setAttribute(
       'aria-label',
-      isFc ? 'Ion-to-Ion Column Density Diagnostic' : 'Sightline T-n_H Phase Diagram',
+      isLos
+        ? '1D Sightline Kinematics (v_los vs. Path Length s colored by Metallicity)'
+        : isFc
+          ? 'Ion-to-Ion Column Density Diagnostic'
+          : 'Sightline T-n_H Phase Diagram',
     );
+    this.syncLosToolbarMeta();
   }
 
   private syncThresholdSliderBounds(): void {
@@ -1918,7 +2228,9 @@ export class AnalysisView {
   private bindEvents(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode: AnalysisSubMode = btn.dataset.analysisMode === 'fc-ion' ? 'fc-ion' : 'radial-phase';
+        const rawMode = btn.dataset.analysisMode;
+        const mode: AnalysisSubMode =
+          rawMode === 'fc-ion' ? 'fc-ion' : rawMode === 'los' ? 'los' : 'radial-phase';
         if (mode === this.analysisMode) return;
         uisfx.play('select');
         this.analysisMode = mode;
@@ -1926,6 +2238,8 @@ export class AnalysisView {
         this.hoveredPhaseIdx = null;
         this.hoveredFcBinIdx = null;
         this.hoveredIonIonIdx = null;
+        this.hoveredLosIdx = null;
+        this.clearLosVelocityHighlight();
         this.radialCanvas.style.cursor = 'default';
         this.phaseCanvas.style.cursor = 'default';
         this.hideTooltip();
@@ -1933,6 +2247,8 @@ export class AnalysisView {
         this.syncThresholdSliderBounds();
         if (mode === 'fc-ion') {
           this.rebuildIonIonPoints();
+        } else if (mode === 'los') {
+          this.rebuildLosProfile();
         }
         requestAnimationFrame(() => this.resize());
       });
@@ -2015,16 +2331,25 @@ export class AnalysisView {
     });
 
     this.radialCanvas.addEventListener('pointermove', (e) => {
-      if (this.analysisMode === 'fc-ion') {
+      if (this.analysisMode === 'los') {
+        this.handleLosPointerMove(e, this.radialCanvas);
+      } else if (this.analysisMode === 'fc-ion') {
         this.handleFcPointerMove(e);
       } else {
         this.handleRadialPointerMove(e);
       }
     });
     this.radialCanvas.addEventListener('pointerleave', () => {
-      const hadHover = this.hoveredRadialIdx !== null || this.hoveredFcBinIdx !== null;
+      const hadHover =
+        this.hoveredRadialIdx !== null ||
+        this.hoveredFcBinIdx !== null ||
+        this.hoveredLosIdx !== null;
       this.hoveredRadialIdx = null;
       this.hoveredFcBinIdx = null;
+      if (this.hoveredLosIdx !== null) {
+        this.hoveredLosIdx = null;
+        this.clearLosVelocityHighlight();
+      }
       this.radialCanvas.style.cursor = 'default';
       if (hadHover) {
         this.hideTooltip();
@@ -2038,16 +2363,25 @@ export class AnalysisView {
     });
 
     this.phaseCanvas.addEventListener('pointermove', (e) => {
-      if (this.analysisMode === 'fc-ion') {
+      if (this.analysisMode === 'los') {
+        this.handleLosPointerMove(e, this.phaseCanvas);
+      } else if (this.analysisMode === 'fc-ion') {
         this.handleIonIonPointerMove(e);
       } else {
         this.handlePhasePointerMove(e);
       }
     });
     this.phaseCanvas.addEventListener('pointerleave', () => {
-      const hadHover = this.hoveredPhaseIdx !== null || this.hoveredIonIonIdx !== null;
+      const hadHover =
+        this.hoveredPhaseIdx !== null ||
+        this.hoveredIonIonIdx !== null ||
+        this.hoveredLosIdx !== null;
       this.hoveredPhaseIdx = null;
       this.hoveredIonIonIdx = null;
+      if (this.hoveredLosIdx !== null) {
+        this.hoveredLosIdx = null;
+        this.clearLosVelocityHighlight();
+      }
       this.phaseCanvas.style.cursor = 'default';
       if (hadHover) {
         this.hideTooltip();
@@ -2137,24 +2471,33 @@ export class AnalysisView {
     // Fetch/cache exact CLOUDY c17.03 ionization locus for active ion & redshift
     this.ensureCloudyLocusLoaded();
 
-    // For local HDF5 snapshots with live Rust server, fetch real Voronoi cell samples (nH, T, Z)
+    // For local HDF5 snapshots with live Rust server, fetch real Voronoi cell samples (nH, T, Z, v_los, s)
     const isLocal =
       u.state.engineMode === 'rust-local' ||
       Boolean(obj.hdf5Path) ||
       obj.id.startsWith('native-');
-    if (isLocal && (rayChanged || !this.phaseFromRustSamples)) {
+    if (isLocal && (rayChanged || !this.phaseFromRustSamples || (!this.losFromSalsa && !this.externalLosSamples))) {
       void this.fetchRustRaySamples(u);
     } else if (!isLocal) {
       this.phaseFromRustSamples = false;
+      if (!this.externalLosSamples) {
+        this.losFromSalsa = false;
+      }
     }
   }
 
   private async fetchRustRaySamples(u: AnalysisViewUpdate): Promise<void> {
     const sig = this.buildRaySig(u);
-    const cached = raySamplesCache.get(sig);
-    if (cached) {
-      this.phaseParcels = cached;
+    const cachedPhase = raySamplesCache.get(sig);
+    const cachedLos = losSamplesCache.get(sig);
+    if (cachedPhase && cachedLos) {
+      this.phaseParcels = cachedPhase;
       this.phaseFromRustSamples = true;
+      if (!this.externalLosSamples) {
+        this.losSamples = cachedLos;
+        this.losFromSalsa = true;
+      }
+      this.syncLosToolbarMeta();
       this.draw();
       return;
     }
@@ -2215,31 +2558,91 @@ export class AnalysisView {
         signal: ctrl.signal,
       });
       if (!res.ok || ctrl.signal.aborted) return;
-      const json = (await res.json()) as { samples?: RawRayCellSample[] };
-      if (!Array.isArray(json.samples) || json.samples.length === 0) return;
+      const json = (await res.json()) as {
+        samples?: RawRayCellSample[];
+        los_profile?: Array<{
+          s_kpc: number;
+          log_nh: number;
+          log_t: number;
+          log_z: number;
+          v_los_kms: number;
+        }>;
+      };
 
-      const parsed: PhaseParcelPoint[] = [];
-      for (const s of json.samples) {
-        const nh = Number(s.nh_cm3);
-        const temp = Number(s.temp_k);
-        if (!(nh > 0) || !(temp > 0) || !Number.isFinite(nh) || !Number.isFinite(temp)) continue;
-        const zRaw = Number(s.z_zsun);
-        const logZ = Number.isFinite(zRaw) && zRaw > 0 ? Math.max(-3.0, Math.min(0.8, Math.log10(zRaw))) : -1.0;
-        const dlKpc = Number.isFinite(Number(s.dl_kpc)) ? Math.max(1e-4, Number(s.dl_kpc)) : 0.5;
-        const vLosKms = Number.isFinite(Number(s.v_los_kms)) ? Number(s.v_los_kms) : 0;
-        parsed.push({
-          logNh: Math.log10(nh),
-          logT: Math.log10(temp),
-          logZ,
-          dlKpc,
-          vLosKms,
-          weight: Math.min(1, Math.max(0.15, Math.log10(dlKpc + 1) * 0.7)),
-        });
+      const parsedPhase: PhaseParcelPoint[] = [];
+      const parsedLosFromSamples: LosProfileSample[] = [];
+      if (Array.isArray(json.samples) && json.samples.length > 0) {
+        const totalN = json.samples.length;
+        for (let idx = 0; idx < totalN; idx++) {
+          const s = json.samples[idx];
+          const nh = Number(s.nh_cm3);
+          const temp = Number(s.temp_k);
+          const hasLinear = nh > 0 && temp > 0 && Number.isFinite(nh) && Number.isFinite(temp);
+          const logNh = hasLinear
+            ? Math.log10(nh)
+            : Number.isFinite(Number(s.log_nh))
+              ? Number(s.log_nh)
+              : NaN;
+          const logT = hasLinear
+            ? Math.log10(temp)
+            : Number.isFinite(Number(s.log_t))
+              ? Number(s.log_t)
+              : NaN;
+          if (!Number.isFinite(logNh) || !Number.isFinite(logT)) continue;
+
+          const zRaw = Number(s.z_zsun);
+          const logZ =
+            Number.isFinite(Number(s.log_z))
+              ? Math.max(-3.0, Math.min(0.8, Number(s.log_z)))
+              : Number.isFinite(zRaw) && zRaw > 0
+                ? Math.max(-3.0, Math.min(0.8, Math.log10(zRaw)))
+                : -1.0;
+          const dlKpc = Number.isFinite(Number(s.dl_kpc)) ? Math.max(1e-4, Number(s.dl_kpc)) : 0.5;
+          const vLosKms = Number.isFinite(Number(s.v_los_kms)) ? Number(s.v_los_kms) : 0;
+          const rawS = Number(s.s_kpc);
+          const sCentered = Number.isFinite(rawS)
+            ? rawS - halfLenKpc
+            : -halfLenKpc + (idx / Math.max(1, totalN - 1)) * (halfLenKpc * 2);
+
+          parsedPhase.push({
+            logNh,
+            logT,
+            logZ,
+            dlKpc,
+            vLosKms,
+            weight: Math.min(1, Math.max(0.15, Math.log10(dlKpc + 1) * 0.7)),
+          });
+          parsedLosFromSamples.push({
+            s_kpc: sCentered,
+            log_nh: logNh,
+            log_t: logT,
+            log_z: logZ,
+            v_los_kms: vLosKms,
+            dl_kpc: dlKpc,
+          });
+        }
       }
-      if (parsed.length > 0 && !ctrl.signal.aborted) {
-        lruPut(raySamplesCache, sig, parsed, 24);
-        this.phaseParcels = parsed;
-        this.phaseFromRustSamples = true;
+
+      const explicitLos = normalizeLosProfileSamples(json.los_profile);
+      const finalLos =
+        explicitLos.length > 0
+          ? explicitLos
+          : parsedLosFromSamples.sort((a, b) => a.s_kpc - b.s_kpc);
+
+      if ((parsedPhase.length > 0 || finalLos.length > 0) && !ctrl.signal.aborted) {
+        if (parsedPhase.length > 0) {
+          lruPut(raySamplesCache, sig, parsedPhase, 24);
+          this.phaseParcels = parsedPhase;
+          this.phaseFromRustSamples = true;
+        }
+        if (finalLos.length > 0) {
+          lruPut(losSamplesCache, sig, finalLos, 24);
+          if (!this.externalLosSamples) {
+            this.losSamples = finalLos;
+            this.losFromSalsa = true;
+          }
+        }
+        this.syncLosToolbarMeta();
         this.draw();
       }
     } catch {
@@ -2252,6 +2655,301 @@ export class AnalysisView {
     if (!this.phaseFromRustSamples) {
       this.rebuildSynthesizedPhaseParcels();
     }
+    this.rebuildLosProfile();
+    this.syncLosToolbarMeta();
+  }
+
+  private syncLosToolbarMeta(): void {
+    if (!this.losSourceBadgeEl || !this.losSourceTextEl || !this.losRayMetaEl) return;
+    const u = this.lastUpdate;
+    const isSalsa = this.losFromSalsa;
+    this.losSourceBadgeEl.classList.toggle('is-salsa', isSalsa);
+    this.losSourceTextEl.textContent = isSalsa
+      ? 'SALSA Voronoi LOS Trace'
+      : 'Multiphase Sightline Profile';
+
+    if (u) {
+      const obj = u.state.activeObject;
+      const bounds = getPhysicalRayBounds(obj);
+      const bPhys = Math.max(0, Math.min(bounds.maxImpact, u.state.ray.impactB * bounds.halfBox));
+      const bKpc =
+        u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
+          ? u.activeHosted.bKpc
+          : bPhys * bounds.toKpc;
+      const bLabel =
+        bounds.unit === 'kpc'
+          ? `b = ${bKpc >= 100 ? Math.round(bKpc) : bKpc.toFixed(1)} kpc`
+          : `b = ${formatPhysicalLength(bPhys, bounds.unit, true)}`;
+      this.losRayMetaEl.textContent = bLabel;
+      this.losRayMetaEl.title = u.activeHosted?.sid
+        ? `Sightline ${u.activeHosted.sid} (${bLabel})`
+        : bLabel;
+    } else {
+      this.losRayMetaEl.textContent = '';
+    }
+
+    if (this.analysisMode === 'los' && this.countPillEl) {
+      const n = this.losSamples.length;
+      this.countPillEl.textContent = isSalsa
+        ? `${n} Voronoi cells`
+        : `${n} LOS samples`;
+    } else if (this.analysisMode !== 'los' && this.countPillEl && this.radialPoints.length > 0) {
+      if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
+        const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
+        this.countPillEl.textContent = `${this.radialPoints.length} sightlines${suffix}`;
+      } else {
+        const nMulti = Math.max(0, this.radialPoints.length - 1);
+        this.countPillEl.textContent = `${nMulti} multi-ray samples`;
+      }
+    }
+  }
+
+  private rebuildLosProfile(): void {
+    if (this.externalLosSamples && this.externalLosSamples.length > 0) {
+      this.losSamples = this.externalLosSamples;
+      this.losFromSalsa = true;
+      return;
+    }
+    if (this.losFromSalsa && this.losSamples.length > 0) {
+      return;
+    }
+    this.rebuildSynthesizedLosProfile();
+  }
+
+  private rebuildSynthesizedLosProfile(): void {
+    const u = this.lastUpdate;
+    if (!u) {
+      this.losSamples = [];
+      return;
+    }
+
+    const { activeObject: obj, ray } = u.state;
+    const bounds = getPhysicalRayBounds(obj);
+    const toKpc = unitToKpcFactor(bounds.unit);
+    const halfBoxKpc = Math.max(0.01, bounds.halfBox * toKpc);
+    const bKpc =
+      u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
+        ? Math.max(0, u.activeHosted.bKpc)
+        : Math.max(0, ray.impactB * halfBoxKpc);
+    const r200Kpc =
+      (this.activeCatalog?.galaxy?.R200c_kpc && this.activeCatalog.galaxy.R200c_kpc > 0
+        ? this.activeCatalog.galaxy.R200c_kpc
+        : null) ??
+      (obj.r200c && obj.r200c > 0 ? obj.r200c : halfBoxKpc);
+    const rRayKpc = Math.max(halfBoxKpc * 1.05, bKpc * 1.35, 0.02);
+    const bNorm = Math.max(0.02, Math.min(2.0, bKpc / Math.max(1e-4, r200Kpc)));
+
+    const seedStr = `${obj.id}|${u.activeHosted?.sid ?? 'custom'}|${bKpc.toFixed(2)}|${Math.round(ray.azimuthDeg)}|${Math.round(ray.inclinationDeg)}|los-v1`;
+    const rng = mulberry32(hashSeed(seedStr));
+
+    // Scale-dependent ambient virial halo parameters (beta-model density + virial T + metallicity gradient)
+    const baseLogP =
+      obj.scale === 'ISM'
+        ? 3.85 - 0.65 * bNorm
+        : obj.scale === 'ICM'
+          ? 4.45 - 1.35 * Math.min(1.4, bNorm)
+          : obj.scale === 'IGM'
+            ? 0.45 - 0.45 * Math.min(1.4, bNorm)
+            : 2.35 - 1.25 * Math.min(1.4, bNorm);
+
+    const baseLogTvir =
+      obj.scale === 'ISM'
+        ? 5.35
+        : obj.scale === 'ICM'
+          ? 7.55
+          : obj.scale === 'IGM'
+            ? 5.65
+            : obj.m200c && obj.m200c > 0
+              ? Math.max(5.55, Math.min(7.25, 6.08 + 0.64 * (Math.log10(obj.m200c) - 12.0)))
+              : 6.12;
+
+    const vScale =
+      obj.scale === 'ICM' ? 420 : obj.scale === 'ISM' ? 28 : obj.scale === 'IGM' ? 120 : 145;
+    const radVelAmp = (rng() > 0.45 ? -1 : 1) * (0.28 + rng() * 0.34) * vScale;
+    const rotShearAmp = (rng() - 0.5) * 0.45 * vScale;
+    const turbPhase1 = rng() * Math.PI * 2;
+    const turbPhase2 = rng() * Math.PI * 2;
+    const turbPhase3 = rng() * Math.PI * 2;
+
+    // Collect distinct multiphase cloud structures from the active sightline's real Voigt components
+    interface CloudStruct {
+      sCenter: number;
+      sigmaS: number;
+      targetLogNh: number;
+      targetLogT: number;
+      targetLogZ: number;
+      vCenter: number;
+      weight: number;
+      ionTag: string;
+    }
+
+    const rawClouds: Array<{
+      vCenter: number;
+      logN: number;
+      bDoppler: number;
+      logTpeak: number;
+      ionShort: string;
+      priority: number;
+    }> = [];
+
+    for (const spec of u.spectra) {
+      if (!(spec.logNTotal > 10.8) && spec.components.length === 0) continue;
+      const meta = ION_META_BY_ID.get(spec.ionId);
+      const logTpeak = meta?.logTpeak ?? 5.0;
+      const ionShort = spec.label.split(' ')[0];
+      const comps =
+        spec.components.length > 0
+          ? spec.components.slice(0, 5)
+          : [{ vCenter: 0, logN: spec.logNTotal, bDoppler: 24 }];
+      for (const comp of comps) {
+        if (!(comp.logN > 10.6)) continue;
+        // Favor lower-T dense clouds slightly for crisp multiphase contrast alongside warm-hot OVI/CIV
+        const priority = comp.logN + (logTpeak <= 4.5 ? 1.5 : logTpeak <= 5.6 ? 0.9 : 0.2);
+        rawClouds.push({
+          vCenter: comp.vCenter,
+          logN: comp.logN,
+          bDoppler: comp.bDoppler,
+          logTpeak,
+          ionShort,
+          priority,
+        });
+      }
+    }
+
+    rawClouds.sort((a, b) => b.priority - a.priority);
+
+    // Deduplicate overlapping co-spatial velocity components across ions so each physical cloud is crisp
+    const clouds: CloudStruct[] = [];
+    for (const rc of rawClouds) {
+      if (clouds.length >= 9) break;
+      const isDup = clouds.some(
+        (existing) =>
+          Math.abs(existing.vCenter - rc.vCenter) < 18 &&
+          Math.abs(existing.targetLogT - rc.logTpeak) < 0.45,
+      );
+      if (isDup) continue;
+
+      const cRng = mulberry32(
+        hashSeed(`${seedStr}|${rc.ionShort}|${rc.vCenter.toFixed(1)}|${rc.logN.toFixed(2)}`),
+      );
+      // Map cloud along sightline biased toward inner halo (near s = 0) and correlated with v_los
+      const vFrac = Math.max(-0.78, Math.min(0.78, rc.vCenter / Math.max(80, vScale * 1.45)));
+      const radialSpread = 0.22 + cRng() * 0.52;
+      const sFrac = Math.max(
+        -0.84,
+        Math.min(0.84, vFrac * 0.55 + (cRng() * 2 - 1) * radialSpread * 0.65),
+      );
+      const sCenter = sFrac * rRayKpc;
+
+      const isCool = rc.logTpeak <= 4.55;
+      const isWarm = rc.logTpeak > 4.55 && rc.logTpeak <= 5.65;
+      const sigmaFrac = isCool
+        ? 0.026 + cRng() * 0.022
+        : isWarm
+          ? 0.048 + cRng() * 0.036
+          : 0.085 + cRng() * 0.055;
+      const sigmaS = sigmaFrac * rRayKpc;
+
+      const bFactor = Math.max(
+        -0.22,
+        Math.min(0.28, Math.log10(Math.max(8, rc.bDoppler) / 26) * 0.4),
+      );
+      const targetLogT = Math.max(3.75, Math.min(7.8, rc.logTpeak + bFactor));
+      const r3dCloud = Math.hypot(bKpc, sCenter);
+      const xCloud = Math.max(0.08, r3dCloud / Math.max(1e-4, r200Kpc));
+      const localLogP = baseLogP - 0.85 * Math.log10(Math.max(0.18, xCloud / Math.max(0.12, bNorm)));
+      const colBoost = Math.max(-0.25, Math.min(0.85, (rc.logN - 13.8) * 0.16));
+      const targetLogNh = Math.max(
+        -6.2,
+        Math.min(1.8, localLogP - targetLogT + colBoost + (isCool ? 0.35 : 0.1)),
+      );
+      const metalBoost = rc.ionShort === 'HI' ? -0.15 : 0.32;
+      const targetLogZ = Math.max(
+        -2.4,
+        Math.min(0.32, -0.35 - 0.5 * Math.min(1.5, xCloud) + metalBoost + (cRng() - 0.5) * 0.25),
+      );
+
+      clouds.push({
+        sCenter,
+        sigmaS,
+        targetLogNh,
+        targetLogT,
+        targetLogZ,
+        vCenter: rc.vCenter,
+        weight: Math.max(0.55, Math.min(0.98, 0.62 + (rc.logN - 12.0) * 0.07)),
+        ionTag: `${rc.ionShort} (logN ${rc.logN.toFixed(1)})`,
+      });
+    }
+
+    const nPts = 220;
+    const samples: LosProfileSample[] = [];
+    for (let i = 0; i < nPts; i++) {
+      const uFrac = i / (nPts - 1);
+      const sNorm = uFrac * 2 - 1; // [-1, +1]
+      const sKpc = sNorm * rRayKpc;
+      const r3d = Math.hypot(bKpc, sKpc);
+      const xR = Math.max(0.05, r3d / Math.max(1e-4, r200Kpc));
+
+      // Smooth radial ambient halo baseline
+      const coreTerm = Math.log10(1 + (xR / 0.22) * (xR / 0.22));
+      const nhScaleZero =
+        obj.scale === 'ISM'
+          ? -0.85
+          : obj.scale === 'ICM'
+            ? -2.35
+            : obj.scale === 'IGM'
+              ? -4.85
+              : -3.15;
+      const nhSlope = obj.scale === 'ICM' ? 1.15 : obj.scale === 'ISM' ? 0.95 : 1.35;
+      const turb =
+        0.11 * Math.sin(sNorm * 7.5 + turbPhase1) +
+        0.065 * Math.sin(sNorm * 16.3 + turbPhase2) +
+        0.035 * Math.cos(sNorm * 29.1 + turbPhase3);
+
+      let logNh = nhScaleZero - nhSlope * coreTerm + turb * 1.15;
+      let logT = baseLogTvir - 0.28 * Math.log10(Math.max(0.18, xR)) - turb * 0.55;
+      let logZ = -0.42 - 0.78 * Math.min(1.65, xR) + turb * 0.65;
+
+      // Coherent background radial + shear kinematics
+      const radProj = sKpc / Math.max(1e-4, r3d);
+      let vLos =
+        radVelAmp * radProj * Math.min(1.0, 0.35 + 0.65 * Math.exp(-xR * 0.35)) +
+        rotShearAmp * Math.exp(-xR * 0.9) +
+        (0.16 * vScale) * Math.sin(sNorm * 5.2 + turbPhase2) +
+        (0.08 * vScale) * Math.cos(sNorm * 12.8 + turbPhase3);
+
+      // Blend multiphase absorber cloud profiles smoothly into the ambient halo
+      let bestCloudW = 0;
+      let bestCloudTag: string | undefined;
+      for (const cl of clouds) {
+        const ds = (sKpc - cl.sCenter) / Math.max(1e-4, cl.sigmaS);
+        if (Math.abs(ds) > 4.2) continue;
+        const g = Math.exp(-0.5 * ds * ds);
+        const blend = Math.max(0, Math.min(0.96, g * cl.weight));
+        logNh = logNh + (cl.targetLogNh - logNh) * blend;
+        logT = logT + (cl.targetLogT - logT) * blend;
+        logZ = logZ + (cl.targetLogZ - logZ) * (blend * 0.88);
+        vLos = vLos + (cl.vCenter - vLos) * Math.min(0.95, g * 0.92);
+        if (g > 0.88 && blend > bestCloudW) {
+          bestCloudW = blend;
+          bestCloudTag = cl.ionTag;
+        }
+      }
+
+      samples.push({
+        s_kpc: sKpc,
+        log_nh: Math.max(-7.4, Math.min(2.6, logNh)),
+        log_t: Math.max(3.4, Math.min(8.4, logT)),
+        log_z: Math.max(-2.6, Math.min(0.35, logZ)),
+        v_los_kms: vLos,
+        dl_kpc: (rRayKpc * 2) / nPts,
+        ionTag: bestCloudTag,
+        isCloudPeak: bestCloudW > 0.55,
+      });
+    }
+
+    this.losSamples = samples;
+    this.losFromSalsa = false;
   }
 
   private getActiveSpectrumLogN(ionKey: AnalysisIonKey): number | null {
@@ -2354,8 +3052,10 @@ export class AnalysisView {
 
       this.radialPoints = pts;
       this.radialIsEstimated = estimatedCount > pts.length * 0.5;
-      const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-      this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+      if (this.analysisMode !== 'los') {
+        const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
+        this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+      }
       this.syncThresholdSliderBounds();
       this.rebuildIonIonPoints();
       return;
@@ -2446,7 +3146,9 @@ export class AnalysisView {
 
     this.radialPoints = pts;
     this.radialIsEstimated = false;
-    this.countPillEl.textContent = `${nSample} multi-ray samples`;
+    if (this.analysisMode !== 'los') {
+      this.countPillEl.textContent = `${nSample} multi-ray samples`;
+    }
     this.syncThresholdSliderBounds();
     this.rebuildIonIonPoints();
   }
@@ -3049,6 +3751,7 @@ export class AnalysisView {
     const st = u.state;
     const pal = readAnalysisPalette(st.theme === 'light');
     const isFc = this.analysisMode === 'fc-ion';
+    const isLos = this.analysisMode === 'los';
 
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
@@ -3059,7 +3762,16 @@ export class AnalysisView {
       this.radialCtx.fillRect(0, 0, rw, rh);
       this.radialCtx.textBaseline = 'alphabetic';
       this.radialCtx.textAlign = 'left';
-      if (isFc) {
+      if (isLos) {
+        this.losStateCache = this.drawLosPhysicalState(
+          this.radialCtx,
+          { x: 0, y: 0, w: rw, h: rh },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else if (isFc) {
         this.fcCache = this.drawCoveringFraction(
           this.radialCtx,
           { x: 0, y: 0, w: rw, h: rh },
@@ -3090,7 +3802,16 @@ export class AnalysisView {
       this.phaseCtx.fillRect(0, 0, pw, ph);
       this.phaseCtx.textBaseline = 'alphabetic';
       this.phaseCtx.textAlign = 'left';
-      if (isFc) {
+      if (isLos) {
+        this.losKinCache = this.drawLosKinematics(
+          this.phaseCtx,
+          { x: 0, y: 0, w: pw, h: ph },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else if (isFc) {
         this.ionIonCache = this.drawIonIonDiagnostic(
           this.phaseCtx,
           { x: 0, y: 0, w: pw, h: ph },
@@ -3125,6 +3846,7 @@ export class AnalysisView {
     const st = u.state;
     const pal = readAnalysisPalette(st.theme === 'light');
     const isFc = this.analysisMode === 'fc-ion';
+    const isLos = this.analysisMode === 'los';
 
     ctx.save();
     ctx.clearRect(0, 0, w, h);
@@ -3139,13 +3861,21 @@ export class AnalysisView {
       const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
       const activePt = this.radialPoints.find((p) => p.isActive);
       const bounds = getPhysicalRayBounds(st.activeObject);
-      const activeTxt = activePt
-        ? `   Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
-        : '';
-      const modeTxt = isFc
-        ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
-        : ionOpt.label;
-      const refTxt = this.pinnedRef
+      const bPhys = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
+      const losSrcLabel = this.losFromSalsa
+        ? 'SALSA Voronoi LOS Trace'
+        : 'Multiphase Sightline Profile';
+      const activeTxt = isLos
+        ? `   ${u.activeHosted?.sid ? `${u.activeHosted.sid} ` : ''}(b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`
+        : activePt
+          ? `   Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
+          : '';
+      const modeTxt = isLos
+        ? `1D LOS Profile (${losSrcLabel})`
+        : isFc
+          ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
+          : ionOpt.label;
+      const refTxt = !isLos && this.pinnedRef
         ? `   vs Ref: ${formatShortCompareLabel(this.pinnedRef.label, this.pinnedRef.rayLabel, 18)}`
         : '';
       const cleanProv = (u.lastProvenance || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
@@ -3193,7 +3923,14 @@ export class AnalysisView {
       h: botCardH,
     };
 
-    if (isFc) {
+    if (isLos) {
+      const stateLayout = this.drawLosPhysicalState(ctx, topCard, pal, st, isExport, true);
+      const kinLayout = this.drawLosKinematics(ctx, botCard, pal, st, isExport, true);
+      if (!isExport) {
+        this.losStateCache = stateLayout;
+        this.losKinCache = kinLayout;
+      }
+    } else if (isFc) {
       const fcLayout = this.drawCoveringFraction(ctx, topCard, pal, st, isExport, true);
       const ionIonLayout = this.drawIonIonDiagnostic(ctx, botCard, pal, st, isExport, true);
       if (!isExport) {
@@ -5069,6 +5806,703 @@ export class AnalysisView {
     return { rect: plot, xMin, xMax, yMin, yMax, bMin, bMax, unit: bounds.unit, screenPts };
   }
 
+  private getLosPathBounds(): { sMin: number; sMax: number } {
+    if (this.losSamples.length >= 2) {
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const s of this.losSamples) {
+        if (s.s_kpc < lo) lo = s.s_kpc;
+        if (s.s_kpc > hi) hi = s.s_kpc;
+      }
+      if (Number.isFinite(lo) && Number.isFinite(hi) && hi > lo + 1e-6) {
+        return { sMin: lo, sMax: hi };
+      }
+    }
+    const obj = this.lastUpdate?.state.activeObject;
+    if (obj) {
+      const bounds = getPhysicalRayBounds(obj);
+      const halfKpc = Math.max(0.05, bounds.halfBox * bounds.toKpc * 1.05);
+      return { sMin: -halfKpc, sMax: halfKpc };
+    }
+    return { sMin: -200, sMax: 200 };
+  }
+
+  private drawLosPhysicalState(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): LosStatePlotCache {
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Shared horizontal plot geometry with bottom kinematics panel so s=0 & hover crosshair align pixel-for-pixel
+    const plot: PlotRect = {
+      x: card.x + 60,
+      y: card.y + 30,
+      w: Math.max(60, card.w - 122),
+      h: Math.max(40, card.h - 68),
+    };
+
+    const { sMin, sMax } = this.getLosPathBounds();
+
+    // Auto-scale log10 n_H and log10 T cleanly with physical margins
+    let dataNhMin = Infinity;
+    let dataNhMax = -Infinity;
+    let dataTMin = Infinity;
+    let dataTMax = -Infinity;
+    for (const pt of this.losSamples) {
+      if (pt.log_nh < dataNhMin) dataNhMin = pt.log_nh;
+      if (pt.log_nh > dataNhMax) dataNhMax = pt.log_nh;
+      if (pt.log_t < dataTMin) dataTMin = pt.log_t;
+      if (pt.log_t > dataTMax) dataTMax = pt.log_t;
+    }
+    if (!Number.isFinite(dataNhMin) || !Number.isFinite(dataNhMax)) {
+      dataNhMin = -5.5;
+      dataNhMax = -1.5;
+    }
+    if (!Number.isFinite(dataTMin) || !Number.isFinite(dataTMax)) {
+      dataTMin = 3.8;
+      dataTMax = 6.8;
+    }
+
+    let nhMin = Math.floor((dataNhMin - 0.35) * 2) / 2;
+    let nhMax = Math.ceil((dataNhMax + 0.45) * 2) / 2;
+    if (nhMax - nhMin < 2.2) {
+      const mid = (nhMin + nhMax) * 0.5;
+      nhMin = Math.floor((mid - 1.2) * 2) / 2;
+      nhMax = Math.ceil((mid + 1.2) * 2) / 2;
+    }
+
+    // Keep 10^4 K and 10^5.5 K reference bands visible when physically relevant
+    let tMin = Math.min(3.75, Math.floor((dataTMin - 0.25) * 2) / 2);
+    let tMax = Math.max(6.2, Math.ceil((dataTMax + 0.35) * 2) / 2);
+    if (tMax - tMin < 2.4) {
+      const mid = (tMin + tMax) * 0.5;
+      tMin = Math.floor((mid - 1.3) * 2) / 2;
+      tMax = Math.ceil((mid + 1.3) * 2) / 2;
+    }
+
+    const mapX = (s: number) => plot.x + ((s - sMin) / Math.max(1e-9, sMax - sMin)) * plot.w;
+    const mapNh = (v: number) => plot.y + (1 - (v - nhMin) / Math.max(1e-9, nhMax - nhMin)) * plot.h;
+    const mapT = (v: number) => plot.y + (1 - (v - tMin) / Math.max(1e-9, tMax - tMin)) * plot.h;
+
+    // Header title + non-overlapping dual-curve inline legend
+    const srcLabel = this.losFromSalsa ? 'SALSA Voronoi LOS Trace' : 'Multiphase Sightline Profile';
+    const fullTitle = `1D Gas State — ${srcLabel}`;
+    const midTitle = `1D Gas State — ${this.losFromSalsa ? 'SALSA Trace' : 'Multiphase Profile'}`;
+    const shortTitle = '1D Sightline Gas State';
+    const rightEdge = card.x + card.w - 12;
+
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    const nhLeg = '━ log₁₀ n_H';
+    const tLeg = '━ log₁₀ T';
+    const wNhLeg = ctx.measureText(nhLeg).width;
+    const wTLeg = ctx.measureText(tLeg).width;
+    const legendW = wNhLeg + 12 + wTLeg;
+
+    let chosenTitle = shortTitle;
+    let showLegend = false;
+    for (const cand of [fullTitle, midTitle, shortTitle]) {
+      ctx.font = `600 13.5px ${UI_SANS}`;
+      const tw = ctx.measureText(cand).width;
+      if (plot.x + tw + 14 + legendW <= rightEdge) {
+        chosenTitle = cand;
+        showLegend = true;
+        break;
+      }
+    }
+    if (!showLegend) {
+      ctx.font = `600 13.5px ${UI_SANS}`;
+      chosenTitle =
+        plot.x + ctx.measureText(midTitle).width + 8 <= rightEdge ? midTitle : shortTitle;
+    }
+
+    ctx.font = `600 13.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(chosenTitle, plot.x, card.y + 19);
+
+    if (showLegend) {
+      ctx.font = `600 11.5px ${UI_MONO}`;
+      ctx.textAlign = 'right';
+      ctx.fillStyle = pal.losTText;
+      ctx.fillText(tLeg, rightEdge, card.y + 18.5);
+      ctx.fillStyle = pal.losNhText;
+      ctx.fillText(nhLeg, rightEdge - wTLeg - 12, card.y + 18.5);
+      ctx.textAlign = 'left';
+    }
+
+    // Gridlines (X + left n_H ticks)
+    const xTicks = niceTicks(sMin, sMax, Math.min(7, Math.max(4, Math.floor(plot.w / 76))));
+    const nhTicks = niceTicks(nhMin, nhMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+    const tTicks = niceTicks(tMin, tMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const xt of xTicks) {
+      const gx = Math.round(mapX(xt)) + 0.5;
+      if (gx >= plot.x && gx <= plot.x + plot.w) {
+        ctx.moveTo(gx, plot.y);
+        ctx.lineTo(gx, plot.y + plot.h);
+      }
+    }
+    for (const yt of nhTicks) {
+      const gy = Math.round(mapNh(yt)) + 0.5;
+      if (gy >= plot.y && gy <= plot.y + plot.h) {
+        ctx.moveTo(plot.x, gy);
+        ctx.lineTo(plot.x + plot.w, gy);
+      }
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+    ctx.clip();
+
+    // Subtle horizontal temperature reference bands: T = 10^4 K (Cool) and 10^5.5 K (Warm-Hot)
+    const tempBands: Array<{
+      lo: number;
+      hi: number;
+      mid: number;
+      label: string;
+      fill: string;
+      stroke: string;
+      text: string;
+    }> = [
+      {
+        lo: 3.85,
+        hi: 4.22,
+        mid: 4.0,
+        label: '10⁴ K Cool',
+        fill: pal.losCoolBandFill,
+        stroke: pal.losCoolBandStroke,
+        text: pal.losCoolBandText,
+      },
+      {
+        lo: 5.32,
+        hi: 5.68,
+        mid: 5.5,
+        label: '10⁵.⁵ K Warm–Hot',
+        fill: pal.losWarmBandFill,
+        stroke: pal.losWarmBandStroke,
+        text: pal.losWarmBandText,
+      },
+    ];
+
+    for (const band of tempBands) {
+      if (band.hi < tMin || band.lo > tMax) continue;
+      const yTop = Math.max(plot.y, mapT(band.hi));
+      const yBot = Math.min(plot.y + plot.h, mapT(band.lo));
+      if (yBot > yTop + 1) {
+        ctx.fillStyle = band.fill;
+        ctx.fillRect(plot.x, yTop, plot.w, yBot - yTop);
+      }
+      const yMid = Math.round(mapT(band.mid)) + 0.5;
+      if (yMid > plot.y + 4 && yMid < plot.y + plot.h - 4) {
+        ctx.save();
+        ctx.strokeStyle = band.stroke;
+        ctx.lineWidth = 0.9;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(plot.x, yMid);
+        ctx.lineTo(plot.x + plot.w, yMid);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.font = `600 10.5px ${UI_MONO}`;
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'bottom';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = pal.cardBg;
+        ctx.fillStyle = band.text;
+        ctx.strokeText(band.label, plot.x + plot.w - 6, yMid - 2);
+        ctx.fillText(band.label, plot.x + plot.w - 6, yMid - 2);
+        ctx.restore();
+      }
+    }
+
+    // Vertical s = 0 closest-approach dashed marker
+    if (sMin < 0 && sMax > 0) {
+      const sx0 = Math.round(mapX(0)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = pal.losRefLine;
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx0, plot.y);
+      ctx.lineTo(sx0, plot.y + plot.h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const bounds = getPhysicalRayBounds(st.activeObject);
+      const hostedBKpc = this.lastUpdate?.activeHosted?.bKpc;
+      const bPhys =
+        typeof hostedBKpc === 'number' && Number.isFinite(hostedBKpc) && bounds.toKpc > 0
+          ? hostedBKpc / bounds.toKpc
+          : Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
+      const bTag = `s = 0 (b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`;
+      ctx.font = `600 11px ${UI_MONO}`;
+      ctx.textAlign = sx0 + 130 > plot.x + plot.w ? 'right' : 'left';
+      ctx.textBaseline = 'top';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.fillStyle = pal.losRefText;
+      const tx = sx0 + (sx0 + 130 > plot.x + plot.w ? -6 : 6);
+      ctx.strokeText(bTag, tx, plot.y + 5);
+      ctx.fillText(bTag, tx, plot.y + 5);
+      ctx.restore();
+    }
+
+    const screenPts: LosStatePlotCache['screenPts'] = [];
+    for (const sample of this.losSamples) {
+      screenPts.push({
+        sample,
+        sx: mapX(sample.s_kpc),
+        syNh: mapNh(sample.log_nh),
+        syT: mapT(sample.log_t),
+      });
+    }
+
+    if (screenPts.length >= 2) {
+      // Subtle translucent area fill beneath log10 n_H curve
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(screenPts[0].sx, plot.y + plot.h);
+      for (const pt of screenPts) {
+        ctx.lineTo(pt.sx, pt.syNh);
+      }
+      ctx.lineTo(screenPts[screenPts.length - 1].sx, plot.y + plot.h);
+      ctx.closePath();
+      ctx.fillStyle = pal.losNhFill;
+      ctx.fill();
+      ctx.restore();
+
+      // Solid amber/gold log10 n_H curve
+      ctx.save();
+      ctx.strokeStyle = pal.losNhLine;
+      ctx.lineWidth = 2.0;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < screenPts.length; i++) {
+        const pt = screenPts[i];
+        if (i === 0) ctx.moveTo(pt.sx, pt.syNh);
+        else ctx.lineTo(pt.sx, pt.syNh);
+      }
+      ctx.stroke();
+      ctx.restore();
+
+      // Crisp cyan/teal log10 T curve
+      ctx.save();
+      ctx.strokeStyle = pal.losTLine;
+      ctx.lineWidth = 2.0;
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < screenPts.length; i++) {
+        const pt = screenPts[i];
+        if (i === 0) ctx.moveTo(pt.sx, pt.syT);
+        else ctx.lineTo(pt.sx, pt.syT);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Synchronized vertical hover crosshair + dual curve readout dots
+    if (!isExport && this.hoveredLosIdx !== null && screenPts[this.hoveredLosIdx]) {
+      const h = screenPts[this.hoveredLosIdx];
+      ctx.save();
+      ctx.strokeStyle = pal.losCrosshair;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(h.sx, plot.y);
+      ctx.lineTo(h.sx, plot.y + plot.h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Highlight dot on log n_H curve
+      ctx.fillStyle = pal.losNhLine;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(h.sx, h.syNh, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Highlight dot on log T curve
+      ctx.fillStyle = pal.losTLine;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(h.sx, h.syT, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    ctx.restore(); // end LOS state clip
+
+    // X-axis ticks & title
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const xt of xTicks) {
+      const gx = mapX(xt);
+      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
+    }
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText('Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32);
+
+    // Left Y-axis ticks & rotated title (log10 n_H in amber/gold)
+    ctx.font = `600 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.losNhText;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const yt of nhTicks) {
+      const gy = mapNh(yt);
+      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
+      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
+    }
+    ctx.save();
+    ctx.translate(card.x + 15, plot.y + plot.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.losNhText;
+    ctx.textAlign = 'center';
+    ctx.fillText('log₁₀ n_H  [cm⁻³]', 0, 0);
+    ctx.restore();
+
+    // Right Y-axis ticks & rotated title (log10 T in cyan/teal)
+    ctx.font = `600 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.losTText;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    for (const yt of tTicks) {
+      const gy = mapT(yt);
+      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
+      ctx.fillText(formatTickValue(yt), plot.x + plot.w + 7, gy);
+    }
+    ctx.save();
+    ctx.translate(card.x + card.w - 14, plot.y + plot.h / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.font = `600 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.losTText;
+    ctx.textAlign = 'center';
+    ctx.fillText('log₁₀ T  [K]', 0, 0);
+    ctx.restore();
+
+    return { rect: plot, sMin, sMax, nhMin, nhMax, tMin, tMax, screenPts };
+  }
+
+  private drawLosKinematics(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): LosKinPlotCache {
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Exact same horizontal plot bounds as drawLosPhysicalState so crosshairs align pixel-for-pixel
+    const plot: PlotRect = {
+      x: card.x + 60,
+      y: card.y + 30,
+      w: Math.max(60, card.w - 122),
+      h: Math.max(40, card.h - 68),
+    };
+
+    const { sMin, sMax } = this.getLosPathBounds();
+
+    // Symmetric velocity bounds around v = 0 km/s
+    let maxAbsV = 0;
+    for (const pt of this.losSamples) {
+      const av = Math.abs(pt.v_los_kms);
+      if (av > maxAbsV) maxAbsV = av;
+    }
+    const minWindow = Math.min(220, Math.max(80, st.spectraControls.velWindow * 0.45));
+    const rawVLim = Math.max(minWindow, maxAbsV * 1.18);
+    const vStep = rawVLim > 400 ? 100 : rawVLim > 180 ? 50 : 25;
+    const vLim = Math.ceil(rawVLim / vStep) * vStep;
+    const vMin = -vLim;
+    const vMax = vLim;
+
+    const mapX = (s: number) => plot.x + ((s - sMin) / Math.max(1e-9, sMax - sMin)) * plot.w;
+    const mapV = (v: number) => plot.y + (1 - (v - vMin) / Math.max(1e-9, vMax - vMin)) * plot.h;
+
+    // Header title + colorbar caption
+    const fullTitle = '1D Sightline Kinematics — v_los(s) Colored by Metallicity';
+    const compactTitle = '1D Kinematics — v_los(s) by log₁₀(Z/Z☉)';
+    const rightEdge = card.x + card.w - 12;
+
+    ctx.font = `600 13.5px ${UI_SANS}`;
+    const useTitle =
+      plot.x + ctx.measureText(fullTitle).width + 90 <= rightEdge ? fullTitle : compactTitle;
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(useTitle, plot.x, card.y + 19);
+
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    const cbCaption = 'log₁₀(Z/Z☉)';
+    if (plot.x + ctx.measureText(useTitle).width + 20 + ctx.measureText(cbCaption).width <= rightEdge) {
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'right';
+      ctx.fillText(cbCaption, rightEdge, card.y + 18.5);
+      ctx.textAlign = 'left';
+    }
+
+    // Gridlines
+    const xTicks = niceTicks(sMin, sMax, Math.min(7, Math.max(4, Math.floor(plot.w / 76))));
+    const yTicks = niceTicks(vMin, vMax, Math.min(6, Math.max(3, Math.floor(plot.h / 34))));
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const xt of xTicks) {
+      const gx = Math.round(mapX(xt)) + 0.5;
+      if (gx >= plot.x && gx <= plot.x + plot.w) {
+        ctx.moveTo(gx, plot.y);
+        ctx.lineTo(gx, plot.y + plot.h);
+      }
+    }
+    for (const yt of yTicks) {
+      const gy = Math.round(mapV(yt)) + 0.5;
+      if (gy >= plot.y && gy <= plot.y + plot.h) {
+        ctx.moveTo(plot.x, gy);
+        ctx.lineTo(plot.x + plot.w, gy);
+      }
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.strokeRect(plot.x + 0.5, plot.y + 0.5, plot.w - 1, plot.h - 1);
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+    ctx.clip();
+
+    // Horizontal v = 0 km/s systemic reference line
+    const yZero = Math.round(mapV(0)) + 0.5;
+    if (yZero > plot.y + 3 && yZero < plot.y + plot.h - 3) {
+      ctx.save();
+      ctx.strokeStyle = pal.losRefLine;
+      ctx.lineWidth = 1.15;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(plot.x, yZero);
+      ctx.lineTo(plot.x + plot.w, yZero);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.fillStyle = pal.losRefText;
+      ctx.strokeText('v = 0 km/s', plot.x + plot.w - 6, yZero - 3);
+      ctx.fillText('v = 0 km/s', plot.x + plot.w - 6, yZero - 3);
+      ctx.restore();
+    }
+
+    // Vertical s = 0 closest-approach dashed marker (aligned with top canvas)
+    if (sMin < 0 && sMax > 0) {
+      const sx0 = Math.round(mapX(0)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = pal.losRefLine;
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(sx0, plot.y);
+      ctx.lineTo(sx0, plot.y + plot.h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    const screenPts: LosKinPlotCache['screenPts'] = [];
+    for (const sample of this.losSamples) {
+      screenPts.push({
+        sample,
+        sx: mapX(sample.s_kpc),
+        syV: mapV(sample.v_los_kms),
+      });
+    }
+
+    // Draw metallicity-colored curve segment-by-segment
+    if (screenPts.length >= 2) {
+      ctx.save();
+      ctx.lineWidth = 2.3;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (let i = 0; i < screenPts.length - 1; i++) {
+        const a = screenPts[i];
+        const b = screenPts[i + 1];
+        const avgZ = 0.5 * (a.sample.log_z + b.sample.log_z);
+        ctx.strokeStyle = metallicityColor(avgZ, pal.isLight);
+        ctx.beginPath();
+        ctx.moveTo(a.sx, a.syV);
+        ctx.lineTo(b.sx, b.syV);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      // Subtle sample markers along the curve so metallicity variations pop cleanly
+      const stride = Math.max(1, Math.floor(screenPts.length / 56));
+      for (let i = 0; i < screenPts.length; i++) {
+        const pt = screenPts[i];
+        const isPeak = Boolean(pt.sample.isCloudPeak);
+        if (!isPeak && i % stride !== 0) continue;
+        const col = metallicityColor(pt.sample.log_z, pal.isLight);
+        ctx.save();
+        ctx.fillStyle = col;
+        ctx.strokeStyle = pal.cardBg;
+        ctx.lineWidth = isPeak ? 1.35 : 0.85;
+        ctx.beginPath();
+        ctx.arc(pt.sx, pt.syV, isPeak ? 3.5 : 2.3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    // Synchronized vertical hover crosshair + glowing metallicity parcel marker
+    if (!isExport && this.hoveredLosIdx !== null && screenPts[this.hoveredLosIdx]) {
+      const h = screenPts[this.hoveredLosIdx];
+      const col = metallicityColor(h.sample.log_z, pal.isLight);
+      ctx.save();
+      ctx.strokeStyle = pal.losCrosshair;
+      ctx.lineWidth = 1.25;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(h.sx, plot.y);
+      ctx.lineTo(h.sx, plot.y + plot.h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Outer highlight ring
+      ctx.strokeStyle = pal.goldBright;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(h.sx, h.syV, 7.2, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = col;
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(h.sx, h.syV, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Subtle interactive hint when uncluttered
+    if (!isExport && plot.w >= 260 && plot.h >= 95) {
+      ctx.font = `500 11.5px ${UI_SANS}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('Hover along sightline to pulse matching 3D gas parcel', plot.x + 8, plot.y + plot.h - 6);
+    }
+
+    ctx.restore(); // end kinematics clip
+
+    // Metallicity Colorbar in the right gutter
+    const cbX = plot.x + plot.w + 10;
+    const cbW = 8;
+    const cbY = plot.y + 4;
+    const cbH = Math.max(24, plot.h - 8);
+    const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
+    for (let i = 0; i <= 8; i++) {
+      const frac = i / 8;
+      grad.addColorStop(frac, metallicityColor(-2.5 + frac * 2.8, pal.isLight));
+    }
+    ctx.fillStyle = grad;
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 0.8;
+    ctx.beginPath();
+    ctx.roundRect(cbX, cbY, cbW, cbH, 3);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.font = `500 11px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('+0.3', cbX + cbW + 4, cbY + 5);
+    ctx.fillText('-1.1', cbX + cbW + 4, cbY + cbH * 0.5);
+    ctx.fillText('-2.5', cbX + cbW + 4, cbY + cbH - 5);
+
+    // X-axis ticks & title
+    ctx.textBaseline = 'alphabetic';
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const xt of xTicks) {
+      const gx = mapX(xt);
+      if (gx < plot.x - 2 || gx > plot.x + plot.w + 2) continue;
+      ctx.fillText(formatTickValue(xt), gx, plot.y + plot.h + 15);
+    }
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText('Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32);
+
+    // Left Y-axis ticks & rotated title
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const yt of yTicks) {
+      const gy = mapV(yt);
+      if (gy < plot.y - 2 || gy > plot.y + plot.h + 2) continue;
+      ctx.fillText(formatTickValue(yt), plot.x - 7, gy);
+    }
+    ctx.save();
+    ctx.translate(card.x + 15, plot.y + plot.h / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.fillText('v_los  [km s⁻¹]', 0, 0);
+    ctx.restore();
+
+    return { rect: plot, sMin, sMax, vMin, vMax, screenPts };
+  }
+
   private findNearestRadial(x: number, y: number, maxRadius = 14): number | null {
     const rc = this.radialCache;
     if (!rc) return null;
@@ -5176,6 +6610,119 @@ export class AnalysisView {
       }
     }
     return bestIdx;
+  }
+
+  private findNearestLosIndex(canvasEl: HTMLCanvasElement, x: number, y: number): number | null {
+    const isTop = canvasEl === this.radialCanvas;
+    const cache = isTop ? this.losStateCache : this.losKinCache;
+    if (!cache || cache.screenPts.length === 0) return null;
+    const r = cache.rect;
+    if (x < r.x - 6 || x > r.x + r.w + 6 || y < r.y - 6 || y > r.y + r.h + 6) {
+      return null;
+    }
+    let bestIdx = 0;
+    let bestDx = Infinity;
+    for (let i = 0; i < cache.screenPts.length; i++) {
+      const dx = Math.abs(cache.screenPts[i].sx - x);
+      if (dx < bestDx) {
+        bestDx = dx;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private handleLosPointerMove(e: PointerEvent, canvasEl: HTMLCanvasElement): void {
+    const rect = canvasEl.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const idx = this.findNearestLosIndex(canvasEl, x, y);
+    if (idx !== null && this.losSamples[idx]) {
+      const sample = this.losSamples[idx];
+      const changed = this.hoveredLosIdx !== idx;
+      this.hoveredLosIdx = idx;
+      canvasEl.style.cursor = 'crosshair';
+
+      const isTop = canvasEl === this.radialCanvas;
+      const sx = isTop
+        ? (this.losStateCache?.screenPts[idx]?.sx ?? x)
+        : (this.losKinCache?.screenPts[idx]?.sx ?? x);
+      const sy = isTop
+        ? (this.losStateCache?.screenPts[idx]?.syNh ?? y)
+        : (this.losKinCache?.screenPts[idx]?.syV ?? y);
+
+      const sSign = sample.s_kpc >= 0 ? '+' : '';
+      const sFmt =
+        Math.abs(sample.s_kpc) < 1 && Math.abs(sample.s_kpc) > 0
+          ? sample.s_kpc.toFixed(2)
+          : sample.s_kpc.toFixed(1);
+      const zSign = sample.log_z >= 0 ? '+' : '';
+      const vSign = sample.v_los_kms > 0 ? '+' : '';
+      const cloudSuffix = sample.ionTag ? `  |  ${sample.ionTag}` : '';
+
+      this.showTooltip(
+        canvasEl,
+        sx,
+        sy,
+        `s = ${sSign}${sFmt} kpc  |  v_los = ${vSign}${Math.round(sample.v_los_kms)} km/s${cloudSuffix}\nlog n_H = ${sample.log_nh.toFixed(2)}  |  log T = ${sample.log_t.toFixed(2)}  |  log Z = ${zSign}${sample.log_z.toFixed(2)}`,
+      );
+      this.emitLosVelocityHighlight(sample);
+      if (changed) this.draw();
+      return;
+    }
+
+    if (this.hoveredLosIdx !== null) {
+      this.hoveredLosIdx = null;
+      canvasEl.style.cursor = 'default';
+      this.hideTooltip();
+      this.clearLosVelocityHighlight();
+      this.draw();
+    }
+  }
+
+  private emitLosVelocityHighlight(sample: LosProfileSample): void {
+    const { sMin, sMax } = this.getLosPathBounds();
+    const tNorm = Math.max(0, Math.min(1, (sample.s_kpc - sMin) / Math.max(1e-9, sMax - sMin)));
+    const velWindow = this.lastUpdate?.state.spectraControls.velWindow ?? 500;
+    const vRounded = Number(sample.v_los_kms.toFixed(2));
+    const sig = `${sample.s_kpc.toFixed(2)}|${vRounded.toFixed(1)}|${tNorm.toFixed(3)}|${velWindow}`;
+    if (sig === this.lastLosHighlightSig) return;
+    this.lastLosHighlightSig = sig;
+
+    const detail: LosVelocityHighlightDetail = {
+      active: true,
+      v_kms: vRounded,
+      s_kpc: Number(sample.s_kpc.toFixed(3)),
+      t: Number(tNorm.toFixed(4)),
+      ion: sample.ionTag ?? `LOS s=${sample.s_kpc >= 0 ? '+' : ''}${sample.s_kpc.toFixed(1)} kpc`,
+      log_nh: Number(sample.log_nh.toFixed(3)),
+      log_t: Number(sample.log_t.toFixed(3)),
+      log_z: Number(sample.log_z.toFixed(3)),
+    };
+
+    this.callbacks.onHighlightVelocity?.(detail);
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          ...detail,
+          s: detail.t,
+          velWindow,
+        },
+      }),
+    );
+  }
+
+  private clearLosVelocityHighlight(): void {
+    if (this.lastLosHighlightSig === '' || this.lastLosHighlightSig === 'clear') return;
+    this.lastLosHighlightSig = 'clear';
+    const detail: LosVelocityHighlightDetail = { active: false, clear: true };
+    this.callbacks.onHighlightVelocity?.(detail);
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail,
+      }),
+    );
   }
 
   private handleFcPointerMove(e: PointerEvent): void {
@@ -5434,9 +6981,11 @@ export class AnalysisView {
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =
-      this.analysisMode === 'fc-ion'
-        ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
-        : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
+      this.analysisMode === 'los'
+        ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
+        : this.analysisMode === 'fc-ion'
+          ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
+          : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
 
     off.toBlob((blob) => {
       if (!blob) return;
@@ -5453,6 +7002,7 @@ export class AnalysisView {
   }
 
   destroy(): void {
+    this.clearLosVelocityHighlight();
     this.unsubComparison();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();

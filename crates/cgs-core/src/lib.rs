@@ -36,7 +36,7 @@ pub use ionization::{
     CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{compute_kinematics, SpectrumKinematics, AOD_CONST, C_KMS};
-pub use raycast::{RayCastResult, RayCellSample, RaySpec, SpatialIndex};
+pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

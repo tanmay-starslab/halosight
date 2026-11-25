@@ -122,6 +122,19 @@ export type SpectralBand = 'UV' | 'EUV' | 'X-ray';
 
 export type SpectraViewMode = 'spectra' | 'detectability' | 'analysis';
 
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los';
+
+export interface LosProfileSample {
+  s_kpc: number;
+  log_nh: number;
+  log_t: number;
+  log_z: number;
+  v_los_kms: number;
+  dl_kpc?: number;
+  ionTag?: string;
+  isCloudPeak?: boolean;
+}
+
 export type AnalysisIonKey =
   | 'HI'
   | 'MgII'

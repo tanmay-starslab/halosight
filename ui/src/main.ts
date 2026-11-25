@@ -1464,6 +1464,15 @@ function bootstrap(): void {
     if (changed.has('railCollapsed') || changed.has('layoutMode')) {
       window.setTimeout(handleResize, 165);
     }
+    if (changed.has('activeObject') || changed.has('engineMode')) {
+      const isLocal =
+        state.engineMode === 'rust-local' ||
+        Boolean(state.activeObject.hdf5Path) ||
+        state.activeObject.id.startsWith('native-');
+      if (!isLocal) {
+        spectra.getAnalysisView().setLosProfile(null);
+      }
+    }
     if (changed.has('activeObject') || changed.has('activeScale')) {
       history.push({
         scale: state.activeScale,

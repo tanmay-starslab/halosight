@@ -17,7 +17,7 @@ use cgs_core::{
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     ionization::{ion_fraction_slice, CloudyIonSlice, ION_SPECS},
     kinematics::{compute_kinematics, SpectrumKinematics},
-    raycast::{RayCastResult, RaySpec, SpatialIndex},
+    raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     snapshot::{GasSnapshot, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
@@ -949,6 +949,7 @@ pub struct RayCastApiResponse {
     pub column_densities_cm2: [f64; 16],
     pub num_cells_intersected: usize,
     pub samples: Vec<cgs_core::RayCellSample>,
+    pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
 }
 
@@ -1043,6 +1044,7 @@ async fn ray_cast_handler(
             } else {
                 Vec::new()
             },
+            los_profile: rc.los_profile,
             spectra,
         }
     })
@@ -1138,6 +1140,7 @@ pub struct SpectrumApiResponse {
     pub column_densities_cm2: [f64; 16],
     pub num_cells_intersected: usize,
     pub samples: Vec<cgs_core::RayCellSample>,
+    pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
 }
 
@@ -1315,6 +1318,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             } else {
                 Vec::new()
             },
+            los_profile: rc.los_profile,
             spectra,
         }
     })
@@ -3442,6 +3446,24 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let rc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let los_arr = rc["los_profile"]
+            .as_array()
+            .expect("/api/ray/cast response must include los_profile array");
+        assert!(!los_arr.is_empty(), "los_profile must be non-empty");
+        assert!(
+            los_arr.len() <= 256,
+            "los_profile must be capped at <= 256 samples"
+        );
+        let mut prev_s = f64::NEG_INFINITY;
+        for item in los_arr {
+            let s = item["s_kpc"].as_f64().unwrap();
+            assert!(s > prev_s, "los_profile s_kpc must be strictly increasing");
+            prev_s = s;
+            assert!(item["log_nh"].as_f64().is_some());
+            assert!(item["log_t"].as_f64().is_some());
+            assert!(item["log_z"].as_f64().is_some());
+            assert!(item["v_los_kms"].as_f64().is_some());
+        }
         let spectra_arr = rc["spectra"].as_array().unwrap();
         assert_eq!(spectra_arr.len(), 16);
         for spec in spectra_arr {

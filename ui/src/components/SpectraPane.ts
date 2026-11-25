@@ -42,6 +42,7 @@ import { store } from '../state/store';
 import type {
   CosmicObject,
   IonSpectrum,
+  LosProfileSample,
   RadialSightlinePoint,
   SpectralBand,
   SpectraViewMode,
@@ -923,6 +924,7 @@ export class SpectraPane {
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
   private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
+  private lastLosProfile: LosProfileSample[] | null = null;
   private sourceBadgeEl!: HTMLElement;
   private provenanceBarEl!: HTMLElement;
   private provenanceBadgeEl!: HTMLElement;
@@ -1032,6 +1034,17 @@ export class SpectraPane {
         changed.has('activeObject') ||
         changed.has('engineMode') ||
         nextKey !== this.lastCastKey;
+
+      if (changed.has('activeObject') || changed.has('engineMode')) {
+        const isLocal =
+          state.engineMode === 'rust-local' ||
+          Boolean(state.activeObject.hdf5Path) ||
+          state.activeObject.id.startsWith('native-');
+        this.lastLosProfile = null;
+        if (!isLocal || changed.has('activeObject')) {
+          this.analysisView.setLosProfile(null);
+        }
+      }
 
       if (changed.has('activeObject')) {
         this.activeHosted = null;
@@ -1263,6 +1276,7 @@ export class SpectraPane {
       activeHosted: this.activeHosted,
       lastSource: this.lastSource,
       lastProvenance: this.lastProvenance,
+      losProfile: this.lastLosProfile,
     });
   }
 
@@ -2689,6 +2703,11 @@ export class SpectraPane {
       this.lastSource = res.source;
       this.lastProvenance = res.provenance;
       this.activeHosted = res.hosted ?? null;
+      this.lastLosProfile =
+        res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
+          ? res.losProfile
+          : null;
+      this.analysisView.setLosProfile(this.lastLosProfile);
       store.updateTelemetry({ rayLatencyMs: res.latencyMs });
       const latestState = store.get();
       this.syncControls(latestState);
