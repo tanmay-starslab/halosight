@@ -10,9 +10,10 @@ Cosmic Gas Studio unifies all 4 cosmic scales (**ISM**, **CGM**, **ICM**, **IGM*
 
 - **Collapsible Left Object Rail (`[`)**: Browse all 901 real simulated objects across `ISM (6)`, `CGM (507)`, `ICM (382)`, and `IGM (6)` alongside dynamically loaded Local HDF5 snapshots, with live search, scrollable simulation-suite filter pills, and sorting (`Default`, `Mass ↓`, `Name`).
 - **Unified 3D Volumetric Stage (`/portals/unified3d/index.html`)**: Mounts the exact scale-matched `viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` + `headctl.js` + `temet.js` + `cloudy_emissivity.js` WebGL2 ray-marching engine inside the Studio split-pane. Rapid scale/object switches use monotonic `load_id` tracking, outgoing `cgs-cancel-load` WebGL context disposal, and 55 ms switch coalescing for zero race conditions or context leaks.
-- **Minimal Floating Bottom Pill & Slide-Over 3D Controls Drawer**: The 3D viewport stays uncluttered by default with a centered liquid-glass pill (**Controls**, **Hands-Free**, **Re-center**). Opening **Controls** slides in the glass drawer exposing all 6 `viewer3d.js` control cards (Fields, Sightlines, Render Mode & 12 CLOUDY c17.03 Emission Lines, Transfer Function Editor, Stars & 5 Dust Laws, Camera & Guides) with zero colorbar or header collisions.
-- **Synchronized 16-Ion Spectra, Detectability & Quantitative Analysis Pane**: Runs alongside the 3D stage in Split (`1`), 3D Focus (`2`), or Spectra Focus (`3`) layout with a draggable vertical divider whose split ratio (`30%–72%`, default `50/50`) persists across sessions in `localStorage` (`cgs_split_ratio_v1`, double-click or press `Home`/`0`/`Enter` on the separator to reset, `←`/`→` for keyboard resizing). Offers the 16-panel velocity absorption grid (**Spectra**), the multi-facility $R$–$\mathrm{S/N}$ **Detectability** diagram (XRISM, Athena X-IFU, LEM, COS, MagAO-X, HWO, E-ELT) with docked Voigt inspector & Single-Ion Zoom modal, and the **Analysis** tab (**Radial + Phase** and **$f_c$ + Ion-Ion** diagnostics).
-- **Atomic Obsidian Dark & Warm Alabaster Light Themes (`T`)**: Synchronizes CSS tokens across the host shell, Spectra & Analysis canvases, and embedded 3D stage/drawer in a single atomic paint, with responsive compact layout polish down to **`1024 × 700`** MacBook screens.
+- **Jakob's Law Left-Edge 3D Tool Rail & Slide-Over Controls Drawer (Wave 10):** Following native creative-studio ergonomics, the 3D tool rail (**Controls**, **Hands-Free**, **Re-center**) docks vertically on the **left edge** of the 3D stage and opens a left-anchored slide-over liquid-glass drawer exposing all 6 `viewer3d.js` control cards (Fields, Sightlines, Render Mode & 12 CLOUDY c17.03 Emission Lines, Transfer Function Editor, Stars & 5 Dust Laws, Camera & Guides) with zero colorbar or header collisions.
+- **Native Humanist Typography & Zero-Middle-Dot Visual Polish (Wave 10):** Uses native humanist sans-serif typography (`-apple-system`, SF Pro Text, Segoe UI) with `tabular-nums` alignment, minimum `13 px` body scale (`>= 12.5 px` primary controls), and clean typographic hierarchy with zero `·`/`•` separator noise.
+- **Synchronized 16-Ion Spectra, Aligned Velocity Stack, Detectability & Quantitative Analysis Pane:** Runs alongside the 3D stage in Split (`1`), 3D Focus (`2`), or Spectra Focus (`3`) layout with a draggable vertical divider whose split ratio (`30%–72%`, default `50/50`) persists across sessions in `localStorage` (`cgs_split_ratio_v1`, double-click or press `Home`/`0`/`Enter` on the separator to reset, `←`/`→` for keyboard resizing). Offers the 16-panel velocity absorption **Grid** (`[data-spectra-view='grid']`, adaptive 3-column readability at `1280 × 800`), the vertically aligned multi-ion **Velocity Stack** (`[data-spectra-view='stack']`), the multi-facility $R$–$\mathrm{S/N}$ **Detectability** diagram (XRISM, Athena X-IFU, LEM, COS, MagAO-X, HWO, E-ELT) with docked Voigt inspector & Single-Ion Zoom modal, and the **Analysis** tab (**Radial + Phase** and **$f_c$ + Ion-Ion** diagnostics).
+- **Atomic Obsidian Dark & Warm Alabaster Light Themes (`T`):** Synchronizes CSS tokens across the host shell, Spectra & Analysis canvases, and embedded 3D stage/drawer in a single atomic paint, verified overlap-free at **`1440 × 900`**, MacBook 13" **`1280 × 800`**, and compact **`1024 × 700`** screens.
 
 | Scale / Source | Objects | Engine & Features |
 | --- | --- | --- |
@@ -34,12 +35,13 @@ All hosted 901 catalog objects stream real 5-level $256^3$ volumetric cubes, sig
 
 ---
 
-## 1c. Bidirectional 3D-to-Velocity Linking
+## 1c. 3-Way Glue Brushing ($T$–$n_{\mathrm{H}}$ ↔ 3D ↔ Spectra) & Ion Sync
 
-The unified 3D volumetric stage and 16-ion Spectra pane stay tightly coupled in both directions:
+The unified 3D volumetric stage, 16-ion Spectra pane, and Analysis diagnostics stay coupled across all three views in real time:
 
-- **3D Sightline Selection → Live 16-Ion Spectra**: Clicking any sightline in the 3D viewport or adjusting impact parameter $b$, azimuth $\phi$, or inclination $\theta$ (in either the 3D stage ray picker or the Spectra **Instrument & Sightline Ray** popover) exchanges `cgs-ray-selected` / `cgs-sync-ray` messages across the stage bridge to immediately re-aim the 3D quasar beam and update all absorption-line panels and Detectability curves.
-- **Velocity Crosshair → 3D Ray-Parcel Callout Marker**: Hovering across any velocity pixel $v_{\mathrm{LOS}}$ or pinning a Voigt component in the Spectra pane dispatches `cgs:highlight-velocity` events bridged by `Viewport3D.ts` into `cgs-highlight-velocity` postMessages to `/portals/unified3d/index.html`, placing a live linked 3D ray-parcel callout marker & sightline emphasis directly along the active ray in WebGL2 while synchronizing the velocity crosshair across all visible ions. Clicking any ion card (or any row in the Detectability ion rail) opens the docked bottom Voigt inspector reporting $\lambda$, $\log_{10} N$, $\mathrm{EW}$, $b_{\mathrm{eff}}$, $v_{\mathrm{cen}}$, and $N\sigma$ detection significance without obscuring the plots.
+- **3D Sightline Selection → Live 16-Ion Spectra & Analysis:** Clicking any sightline in the 3D viewport, **`Shift+Click`** aiming, or adjusting impact parameter $b$, azimuth $\phi$, or inclination $\theta$ exchanges `cgs-ray-selected` / `cgs-sync-ray` messages across the stage bridge to immediately re-aim the 3D quasar beam and update all absorption-line panels, Detectability curves, and Analysis plots.
+- **Spectra Velocity Crosshair → 3D Ray-Parcel Callout Marker:** Hovering across any velocity pixel $v_{\mathrm{LOS}}$ or pinning a Voigt component in the Spectra pane dispatches `cgs:highlight-velocity` events bridged by `Viewport3D.ts` into `cgs-highlight-velocity` postMessages to `/portals/unified3d/index.html`, placing a live linked 3D ray-parcel callout marker & sightline emphasis directly along the active ray in WebGL2 while synchronizing the velocity crosshair across all visible ions. Clicking any ion card opens the docked bottom Voigt inspector ($\lambda$, $\log_{10} N$, $\mathrm{EW}$, $b_{\mathrm{eff}}$, $v_{\mathrm{cen}}$, $N\sigma$) and syncs the active ion into Analysis via `AnalysisView.setSelectedIon()`.
+- **$T$–$n_{\mathrm{H}}$ Phase Diagram Hover → Live 3D Parcel Illumination:** Hovering any cold, warm, or hot gas parcel in the Analysis $T$–$n_{\mathrm{H}}$ Phase Diagram dispatches `cgs:highlight-velocity` (`{ vLosKms, ion, source: 'phase-diagram' }`, clearing with `{ vLosKms: null }` on pointer/mouse leave) so that exact parcel illuminates along the 3D sightline in real time.
 
 ---
 
@@ -118,8 +120,9 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 ## 6. TEMET Thermodynamics, 16-Ion Voigt Spectra & Analysis Diagnostics
 
 - **15 Physical Fields:** Base (`nH`, `T`, `Z`), TEMET Thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), and 7 Ion Densities (`HI`, `MgII`, `CIV`, `OVI`, `NeVIII`, `OVII`, `OVIII`).
-- **16-Ion Voigt Absorption Spectra, Observational Kinematics & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
-  - **Observational Kinematics (`cgs-core::kinematics`, `cgs-cli --latex` & Ion Zoom Modal):** Both the native Rust engine (`compute_kinematics` returned on every ion in `POST /api/ray/cast`, `POST /api/spectrum`, and `cgs raycast --latex`) and the Ion Zoom Modal compute rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (`AOD_CONST = 3.76846e14`, marking saturated lines with `>`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $\bar{v}$, and saturation status (`min F < 0.05`). Inside the Ion Zoom Modal, toggle the x-axis between $v\,[\mathrm{km\,s^{-1}}]$ and $\lambda_{\mathrm{rest}}\,[\text{\AA}]$ (`[data-zoom-xaxis='wave']`) and click **Copy LaTeX** (`[data-zoom-copy-latex]`) to copy a publication-ready LaTeX summary table, or run `cgs raycast --snapshot demo-cgm --latex` from the CLI.
+- **16-Ion Voigt Absorption Spectra, Aligned Velocity Stack, Caliper Kinematics & Detectability:** UV, EUV, and X-ray absorption transitions with adjustable resolving power $R$ (`300–150,000`), photon noise `S/N` (`2–100`), scale-aware velocity window, synchronized velocity crosshair, docked ion Voigt inspector, Single-Ion Voigt Zoom Modal (Flux + $O-C$ residuals + component table), hosted Sightline Scrubber, multi-facility `Detectability` plot, and 1-click CSV export (`File → Export Spectrum (CSV)`).
+  - **Aligned Velocity Stack View (Wave 11):** Toggle Spectra between the 16-panel **Grid** (`[data-spectra-view='grid']`) and the vertically aligned multi-ion **Velocity Stack** (`[data-spectra-view='stack']`) sharing a single aligned $v_{\mathrm{LOS}}$ axis to compare low-, intermediate-, and high-ion kinematic components directly across velocity space.
+  - **Observational Kinematics, `Shift+Drag` EW/AOD Caliper & Ion Blinking (`cgs-core::kinematics`, `cgs-cli --latex` & Ion Zoom Modal):** Both the native Rust engine (`compute_kinematics` returned on every ion in `POST /api/ray/cast`, `POST /api/spectrum`, and `cgs raycast --latex`) and the Ion Zoom Modal compute rest-frame equivalent width $W_r \pm \sigma(W_r)\,[\mathrm{m\AA}]$, apparent optical depth column density $\log_{10} N_{\mathrm{AOD}}$ (`AOD_CONST = 3.76846e14`, marking saturated lines with `>`), $\Delta v_{90} = v_{95} - v_{05}$, centroid $\bar{v}$, and saturation status (`min F < 0.05`). Inside the Ion Zoom Modal, blink across ions while preserving the active zoom window (`[data-zoom-prev-ion]` / `[data-zoom-next-ion]`), toggle Measure mode (`[data-zoom-measure]`) or **`Shift+Drag`** across the flux plot to measure custom-window $W_r$ and $\log_{10} N_{\mathrm{AOD}}$ in `[data-zoom-caliper-readout]`, switch the x-axis between $v\,[\mathrm{km\,s^{-1}}]$ and $\lambda_{\mathrm{rest}}\,[\text{\AA}]$ (`[data-zoom-xaxis='wave']`), and click **Copy LaTeX** (`[data-zoom-copy-latex]`) to copy a publication-ready LaTeX summary table.
   - **Observatory Presets & Redshift $z_{\mathrm{obs}}$ Simulation:** Inside the **Detectability** and **Spectra** views, select a real spectrograph preset (`[data-obs-preset]`, e.g., `hst-cos`, `keck-hires`, `vlt-uves`, `xrism`, `athena-xifu`) and dial observed redshift $z_{\mathrm{obs}}$ (`[data-obs-redshift]`, readout `[data-obs-redshift-val]`) to shift $\lambda_{\mathrm{obs}} = (1 + z_{\mathrm{obs}})\lambda_0$, update resolving power $R$, and highlight live in-band optical/UV/X-ray coverage badges.
 - **Analysis Tab — Radial + Phase & Covering Fraction $f_c(b)$ + Ion-Ion Diagnostics:**
   - **Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram (`Radial + Phase`):** Plots catalog sightline column densities vs. impact parameter $b$ with running median + 16th–84th percentile envelopes alongside the sightline $T$–$n_{\mathrm{H}}$ phase diagram (colored by $\log_{10}(Z/Z_\odot)$ or Cold/Warm/Hot phase, sourced from live Rust Voronoi ray samples on Local HDF5 or multiphase Voigt loci on hosted objects). Clicking any sightline dot immediately jumps the active 3D ray and 16-ion spectra to that sightline.
@@ -148,9 +151,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 33-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 39-Step Automated Playwright Visual Regression, UX Guardrail & SSD Cache QA Suite
 
-Run the end-to-end 33-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 39-step visual regression suite (36 regression checks + 3 automated UX guardrails) and SSD cache benchmark with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -159,35 +162,27 @@ python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
 Optional flags:
 - `--hdf5 /path/to/cutout_slim_R400_sub488530.hdf5` — explicitly provide the TNG50-1 HDF5 cutout (auto-discovered if present; gracefully skipped if absent)
 - `--ssd-limit-ms 10.0` — repeat-hit SSD cache latency assertion threshold (default `< 10 ms`)
-- `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
+- `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after `1024 × 700` and `1280 × 800` viewport checks)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 33-step suite verifies:**
+**What the 39-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
-3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
-4. Exercises the full **Analysis** suite:
-   - `analysis_phase_radial` & `radial_click_jump`: Radial $N_{\mathrm{ion}}(b)$ Profile & $T$–$n_{\mathrm{H}}$ Phase Diagram canvases render non-empty and click-to-jump updates the active sightline cleanly.
-   - `analysis_fc_ion_ion`: Switches to the **`f_c + Ion-Ion`** sub-view, verifies both **Covering Fraction $f_c(b)$** and **Ion-Ion Diagnostics** canvases render non-empty, and verifies click-to-jump works with `0` errors (`analysis_fc_ion_ion.png`).
-   - `analysis_light_theme`: Toggles **Light Alabaster** theme while in `Analysis`, asserts crisp WCAG text contrast ($\ge 4.5:1$) and light-canvas foreground ink contrast with `0` errors (`analysis_light_theme.png`), then restores Dark Obsidian + Spectra view.
-5. Exercises **`compact_1024x700`**: Resizes headless Chromium to **`1024 × 700`** in Dark Split view, asserts **`0` header/colorbar/pill bounding-box overlaps** and **`0` horizontal overflow**, captures `compact_1024x700.png`, and restores **`1440 × 900`**.
-6. Exercises **Multi-Galaxy Comparison, Publication Figure Export / Sessions & Performance HUD**:
-   - `compare_overlay`: Pins the current CGM galaxy as Reference (`[data-compare-pin]`), switches to a second CGM galaxy in the sidebar, verifies `[data-compare-clear]` pill and Radial reference overlay (`compare_overlay.png`), switches to Spectra to verify `0` overlap with reference flux overlay, and clears Reference cleanly.
-   - `export_session_modal`: Opens Publication Figure Export & Session modal (`[data-open-export]`), verifies `[data-export-preview]` canvas renders non-blank pixels, toggles **Light Journal Paper** (`[data-export-theme='light']`), verifies `[data-session-save]` & `[data-session-load-input]` (`export_session_modal.png`), and closes via `Esc`.
-   - `perf_hud_toggle`: Toggles `[data-toggle-perf-hud]` in the status bar, verifies `#perf-hud` is visible with live FPS/renderer telemetry and `0` bounding-box overlaps (`perf_hud_toggle.png`), then toggles off cleanly.
-7. Exercises **Observational Kinematics, 3D Camera Presets & Light Ion Zoom**:
-   - `ion_zoom_kinematics`: Opens Ion Zoom modal in CGM Spectra, verifies `[data-zoom-kinematics]` displays non-empty `W_r` and `Δv` values, switches x-axis to `λ_rest [Å]` via `[data-zoom-xaxis='wave']`, clicks `[data-zoom-copy-latex]` and verifies `Copied` feedback (`ion_zoom_kinematics.png`), then closes cleanly.
-   - `camera_presets_3d`: Clicks `[data-camera-preset='edge-on']` and `[data-camera-preset='face-on']` on the 3D stage, verifies the WebGL2 3D canvas remains non-blank with `0` errors and `0` overlaps (`camera_presets_3d.png`), then clicks `[data-camera-preset='reset']`.
-   - `light_theme_ion_zoom`: Switches to Light Alabaster theme, opens Ion Zoom modal, verifies WCAG card contrast ($\ge 4.5:1$), light-canvas ink contrast, and `0` overlaps (`light_theme_ion_zoom.png`), then closes modal and restores Dark Obsidian theme.
-8. Exercises **Observatory Presets & Redshift $z$, Keyboard Shortcuts Overlay, Live `/api/stats` & Navigation History**:
-   - `observatory_redshift_sim`: Opens `Detectability`, selects `keck-hires` in `[data-obs-preset]`, sets `[data-obs-redshift]` to `2.0`, verifies `[data-obs-redshift-val]` displays `2.00` and optical in-band badges render with `0` overlaps (`observatory_redshift_sim.png`), then resets to `hst-cos` / `0.00` and returns to `Spectra`.
-   - `keyboard_shortcuts_overlay`: Presses `?` with body focus, verifies `[data-shortcuts-modal]` opens visibly with crisp layout and `0` overlaps (`keyboard_shortcuts_overlay.png`), and closes via `Escape`.
-   - `history_nav_restore`: Verifies `GET /api/stats` returns HTTP 200 JSON containing `cache_files` and `core_version`, switches to a second CGM galaxy, presses `Alt+ArrowLeft`, and confirms the prior halo restores cleanly with `0` console/page/HTTP errors (`history_nav_restore.png`).
-9. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 33 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+3. Enforces **3 automated Wave 10 UX guardrails**:
+   - `zero_middle_dots`: `0` occurrences of `·` (U+00B7) or `•` (U+2022) in visible host & 3D iframe text.
+   - `left_3d_controls` (Jakob's Law): 3D tool rail and Controls Drawer docked cleanly on the left edge of the 3D stage.
+   - `typography_scale`: `document.body` font size $\ge 13.0\,\mathrm{px}$ and primary sidebar/tab buttons $\ge 12.5\,\mathrm{px}$.
+4. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal** (via header button or Help/File menu), **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
+5. Exercises the full **Analysis** suite (`analysis_phase_radial`, `radial_click_jump`, `analysis_fc_ion_ion`, `analysis_light_theme`), **`compact_1024x700`**, **Multi-Galaxy Comparison (`compare_overlay`)**, **Publication Figure Export & `.cgs-session.json` (`export_session_modal`)**, **GPU/FPS Perf HUD (`perf_hud_toggle`)**, **Ion Zoom Kinematics (`ion_zoom_kinematics`)**, **3D Camera Presets (`camera_presets_3d`)**, **Light Alabaster Ion Zoom (`light_theme_ion_zoom`)**, **Observatory Presets & Redshift $z$ (`observatory_redshift_sim`)**, **`?` Keyboard Shortcuts Overlay (`keyboard_shortcuts_overlay`)**, and **Live `/api/stats` & Navigation History Restore (`history_nav_restore`)**.
+6. Exercises **3 Wave 11 spectroscopy & ergonomics checks**:
+   - `velocity_stack_view`: Switches CGM Spectra to `[data-spectra-view='stack']`, verifies non-blank aligned multi-ion stack canvas and `0` overlaps (`velocity_stack_view.png`), then restores `[data-spectra-view='grid']`.
+   - `ion_zoom_caliper_blink`: Opens Ion Zoom on `HI 1216`, clicks `[data-zoom-next-ion]` to confirm zoom-preserving ion blinking, activates `[data-zoom-measure]` and drags across the flux canvas to verify non-empty `W_r` in `[data-zoom-caliper-readout]` with `0` overlaps (`ion_zoom_caliper.png`), then closes via `Escape`.
+   - `macbook13_1280x800`: Resizes to **`1280 × 800`**, verifies `0` bounding-box overlaps, `0 px` horizontal overflow, and clean 3-column Spectra readability (`macbook13_1280x800.png`), then restores `1440 × 900`.
+7. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 39 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
-## 9. Keyboard Shortcuts & Navigation History
+## 9. Unified Keyboard Shortcuts & Navigation History
 
 Press **`?`** anywhere (outside text inputs) to toggle the frosted-glass **Keyboard Shortcuts** overlay (`[data-shortcuts-modal]`), and use **`Alt+←`** / **`Alt+→`** to step backward and forward through your visited object history.
 
@@ -198,9 +193,11 @@ Press **`?`** anywhere (outside text inputs) to toggle the frosted-glass **Keybo
 | `Alt+←` / `Alt+→` | Navigate Object History Back / Forward |
 | `[` | Toggle Left Object Rail |
 | `1` / `2` / `3` | Split / 3D Focus / Spectra Focus |
+| `F` / `E` / `R` | 3D Camera Face-On / Edge-On / Re-center |
+| `Shift+Click` (3D) | Aim Live Quasar Sightline at Impact Parameter |
+| `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ & $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` | Toggle Hands-Free Auto-Orbit |
 | `H` | Toggle Hands-Free Webcam Head & Hand Tracking |
-| `R` | Re-center 3D Camera & Zoom |
 | `Space` | Re-cast 16-Ion Sightline Ray |
 | `T` | Toggle Dark / Light Theme |
 | `Esc` | Close Open Modal / Drawer |

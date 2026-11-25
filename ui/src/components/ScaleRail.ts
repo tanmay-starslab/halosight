@@ -75,6 +75,7 @@ export class ScaleRail {
   private lastScalesKey = '';
   private lastSuitesKey = '';
   private lastScale: ScaleId | null = null;
+  private pendingFocusObjectId: string | null = null;
 
   constructor() {
     this.favorites = readSavedFavorites();
@@ -112,7 +113,7 @@ export class ScaleRail {
           <span class="rail-title">Atlas</span>
           <span class="rail-count" data-slot="atlas-count">901 objects</span>
         </div>
-        <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Rail ([)" aria-label="Toggle Object Sidebar">
+        <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
             <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -120,7 +121,7 @@ export class ScaleRail {
       </div>
 
       <div class="rail-top-actions rail-hide-collapsed">
-        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5-modal" title="Load a local .hdf5 or .h5 snapshot">
+        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5" title="Load a local .hdf5 or .h5 snapshot">
           + Open Local HDF5
         </button>
       </div>
@@ -165,7 +166,7 @@ export class ScaleRail {
           </select>
         </div>
 
-        <div class="rail-object-list" data-slot="object-list"></div>
+        <div class="rail-object-list" data-slot="object-list" role="listbox" aria-label="Catalog objects"></div>
       </div>
     `;
 
@@ -204,7 +205,7 @@ export class ScaleRail {
       store.patch({ suiteFilter: nextFilter });
     });
 
-    this.el.querySelector('[data-action="open-hdf5-modal"]')?.addEventListener('click', () => {
+    this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
     });
@@ -354,6 +355,10 @@ export class ScaleRail {
       this.objectCountEl.textContent = `${filtered.length} of ${allForScale.length} ${scaleMeta.pluralNoun}`;
     }
 
+    const hadFocusInList = this.objectListEl.contains(document.activeElement);
+    const activeFilteredIdx = filtered.findIndex((o) => o.id === state.activeObject.id);
+    const rovingIdx = activeFilteredIdx >= 0 ? activeFilteredIdx : 0;
+
     const frag = document.createDocumentFragment();
     if (filtered.length === 0) {
       const empty = document.createElement('div');
@@ -365,13 +370,17 @@ export class ScaleRail {
         : 'No matching objects.';
       frag.appendChild(empty);
     } else {
-      for (const obj of filtered) {
+      for (let idx = 0; idx < filtered.length; idx++) {
+        const obj = filtered[idx];
         const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
         const isFav = this.favorites.has(obj.id);
+        const isActive = state.activeObject.id === obj.id;
+        const isRovingTarget = idx === rovingIdx;
         const item = document.createElement('div');
-        item.className = `object-item${state.activeObject.id === obj.id ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
-        item.setAttribute('role', 'button');
-        item.tabIndex = 0;
+        item.className = `object-item${isActive ? ' active' : ''}${isFav ? ' is-fav' : ''}`;
+        item.setAttribute('role', 'option');
+        item.setAttribute('aria-selected', String(isActive));
+        item.tabIndex = isRovingTarget ? 0 : -1;
         item.dataset.objectId = obj.id;
 
         const safeName = escapeHtml(obj.name);
@@ -386,6 +395,7 @@ export class ScaleRail {
               type="button"
               class="rail-fav-btn${isFav ? ' is-fav' : ''}"
               data-action="toggle-fav"
+              tabindex="-1"
               aria-pressed="${isFav}"
               aria-label="${isFav ? `Remove ${safeName} from saved objects` : `Save ${safeName} to favorites`}"
               title="${isFav ? 'Remove from Saved' : 'Bookmark to Saved'}"
@@ -411,8 +421,33 @@ export class ScaleRail {
         });
         item.addEventListener('keydown', (e) => {
           if (e.target !== item) return;
+          if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+            e.preventDefault();
+            let nextIdx = idx;
+            if (e.key === 'ArrowDown') nextIdx = Math.min(filtered.length - 1, idx + 1);
+            else if (e.key === 'ArrowUp') nextIdx = Math.max(0, idx - 1);
+            else if (e.key === 'Home') nextIdx = 0;
+            else if (e.key === 'End') nextIdx = filtered.length - 1;
+            const nextObj = filtered[nextIdx];
+            if (!nextObj) return;
+            if (nextObj.id === store.get().activeObject.id) {
+              const options = this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]');
+              options.forEach((opt, i) => {
+                opt.tabIndex = i === nextIdx ? 0 : -1;
+              });
+              const nextEl = options[nextIdx];
+              nextEl?.focus();
+              nextEl?.scrollIntoView({ block: 'nearest' });
+              return;
+            }
+            this.pendingFocusObjectId = nextObj.id;
+            uisfx.play('select');
+            store.selectObject(nextObj);
+            return;
+          }
           if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
+            this.pendingFocusObjectId = obj.id;
             uisfx.play('select');
             store.selectObject(obj);
           }
@@ -423,6 +458,20 @@ export class ScaleRail {
     this.objectListEl.innerHTML = '';
     this.objectListEl.appendChild(frag);
     this.objectListEl.scrollTop = prevScrollTop;
+
+    const focusTargetId = this.pendingFocusObjectId ?? (hadFocusInList ? state.activeObject.id : null);
+    this.pendingFocusObjectId = null;
+    if (focusTargetId) {
+      const options = Array.from(this.objectListEl.querySelectorAll<HTMLElement>('[role="option"]'));
+      const targetEl =
+        options.find((opt) => opt.dataset.objectId === focusTargetId) ??
+        options.find((opt) => opt.tabIndex === 0) ??
+        null;
+      if (targetEl) {
+        targetEl.focus({ preventScroll: true });
+        targetEl.scrollIntoView({ block: 'nearest' });
+      }
+    }
     if (this.lastScale !== null && this.lastScale !== state.activeScale) {
       this.objectListEl.classList.remove('scale-enter');
       void this.objectListEl.offsetWidth;

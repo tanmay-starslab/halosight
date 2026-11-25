@@ -57,6 +57,37 @@ const ION_OPTION_MAP = new Map<AnalysisIonKey, AnalysisIonOption>(
   ANALYSIS_IONS.map((opt) => [opt.key, opt]),
 );
 
+const ION_LOOKUP_NORMALIZED = new Map<string, AnalysisIonKey>();
+for (const opt of ANALYSIS_IONS) {
+  ION_LOOKUP_NORMALIZED.set(opt.key.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.ionId.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.label.toLowerCase(), opt.key);
+  ION_LOOKUP_NORMALIZED.set(opt.label.replace(/\s+/g, '').toLowerCase(), opt.key);
+}
+ION_LOOKUP_NORMALIZED.set('lya', 'HI');
+ION_LOOKUP_NORMALIZED.set('lyalpha', 'HI');
+ION_LOOKUP_NORMALIZED.set('lyα', 'HI');
+
+function normalizeAnalysisIonKey(ionName: string): AnalysisIonKey | null {
+  const raw = String(ionName ?? '').trim();
+  if (!raw) return null;
+
+  const exact = ION_LOOKUP_NORMALIZED.get(raw.toLowerCase());
+  if (exact) return exact;
+
+  // Strip wavelength suffixes & separators (e.g. 'CIV 1548', 'C IV 1548 Å', 'Fe XVII 15.01', 'OVI_1032')
+  const withoutWave = raw
+    .replace(/[_/\-\s]+\d+(?:\.\d+)?(?:\s*[ÅAa])?$/, '')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+  const byStem = ION_LOOKUP_NORMALIZED.get(withoutWave);
+  if (byStem) return byStem;
+
+  // Try first whitespace/underscore token (e.g. 'CIV 1548' -> 'CIV')
+  const firstToken = raw.split(/[\s_]+/)[0]?.toLowerCase() ?? '';
+  return ION_LOOKUP_NORMALIZED.get(firstToken) ?? null;
+}
+
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 
 export type AnalysisSubMode = 'radial-phase' | 'fc-ion';
@@ -711,6 +742,7 @@ export class AnalysisView {
   private hoveredPhaseIdx: number | null = null;
   private hoveredFcBinIdx: number | null = null;
   private hoveredIonIonIdx: number | null = null;
+  private lastPhaseHighlightSig: string | null = null;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     this.callbacks = callbacks;
@@ -786,6 +818,74 @@ export class AnalysisView {
     clearPinnedRef();
   }
 
+  /**
+   * Sync the active analysis ion from external views (e.g. Spectra selection or Ion Zoom).
+   * Gracefully normalizes strings like 'CIV 1548', 'CIV_1548', 'C IV', or 'CIV'.
+   */
+  setSelectedIon(ionName: string): boolean {
+    const next = normalizeAnalysisIonKey(ionName);
+    if (!next || !ION_OPTION_MAP.has(next)) return false;
+
+    if (this.selectedIon === next) {
+      if (this.ionSelect && this.ionSelect.value !== next) {
+        this.ionSelect.value = next;
+      }
+      return true;
+    }
+
+    this.selectedIon = next;
+    this.fcThreshold = this.fcThresholds.get(next) ?? DEFAULT_FC_THRESH[next];
+    if (this.ionSelect) {
+      this.ionSelect.value = next;
+    }
+    this.hoveredRadialIdx = null;
+    this.hoveredFcBinIdx = null;
+    this.hoveredIonIonIdx = null;
+    this.hideTooltip();
+    this.rebuildRadialPoints();
+    if (this.isVisible) {
+      this.draw();
+    }
+    return true;
+  }
+
+  private emitPhaseVelocityHighlight(parcel: PhaseParcelPoint): void {
+    const vLosKms = Number.isFinite(parcel.vLosKms) ? Number(parcel.vLosKms.toFixed(2)) : 0;
+    const sig = `${vLosKms}|${this.selectedIon}|${parcel.logT.toFixed(2)}|${parcel.logNh.toFixed(2)}`;
+    if (this.lastPhaseHighlightSig === sig) return;
+    this.lastPhaseHighlightSig = sig;
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          vLosKms,
+          v_kms: vLosKms,
+          active: true,
+          ion: this.selectedIon,
+          source: 'phase-diagram',
+          logT: Number(parcel.logT.toFixed(2)),
+          logNh: Number(parcel.logNh.toFixed(2)),
+          logZ: Number(parcel.logZ.toFixed(2)),
+        },
+      }),
+    );
+  }
+
+  private clearPhaseVelocityHighlight(): void {
+    if (this.lastPhaseHighlightSig === null) return;
+    this.lastPhaseHighlightSig = null;
+    window.dispatchEvent(
+      new CustomEvent('cgs:highlight-velocity', {
+        detail: {
+          vLosKms: null,
+          v_kms: null,
+          active: false,
+          clear: true,
+          source: 'phase-diagram',
+        },
+      }),
+    );
+  }
+
   getActiveCatalogEntries(): HostedSightlineEntry[] {
     return this.activeCatalog ? [...this.activeCatalog.entries] : [];
   }
@@ -845,6 +945,7 @@ export class AnalysisView {
       this.rebuildPlotsData();
       requestAnimationFrame(() => this.resize());
     } else {
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
     }
   }
@@ -865,6 +966,7 @@ export class AnalysisView {
       this.hoveredPhaseIdx = null;
       this.hoveredFcBinIdx = null;
       this.hoveredIonIonIdx = null;
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
@@ -1139,6 +1241,7 @@ export class AnalysisView {
         this.hoveredPhaseIdx = null;
         this.hoveredFcBinIdx = null;
         this.hoveredIonIonIdx = null;
+        this.clearPhaseVelocityHighlight();
         this.radialCanvas.style.cursor = 'default';
         this.phaseCanvas.style.cursor = 'default';
         this.hideTooltip();
@@ -1251,10 +1354,14 @@ export class AnalysisView {
       this.hoveredPhaseIdx = null;
       this.hoveredIonIonIdx = null;
       this.phaseCanvas.style.cursor = 'default';
+      this.clearPhaseVelocityHighlight();
       if (hadHover) {
         this.hideTooltip();
         this.draw();
       }
+    });
+    this.phaseCanvas.addEventListener('mouseleave', () => {
+      this.clearPhaseVelocityHighlight();
     });
     this.phaseCanvas.addEventListener('click', (e) => {
       if (this.analysisMode === 'fc-ion') {
@@ -4471,6 +4578,7 @@ export class AnalysisView {
       const changed = this.hoveredRadialIdx !== rIdx || this.hoveredPhaseIdx !== null;
       this.hoveredRadialIdx = rIdx;
       this.hoveredPhaseIdx = null;
+      this.clearPhaseVelocityHighlight();
       this.radialCanvas.style.cursor = 'pointer';
 
       const bStr = formatPhysicalLength(pt.bPhys, this.radialCache.unit, false);
@@ -4507,6 +4615,7 @@ export class AnalysisView {
       this.hoveredRadialIdx = null;
       this.hoveredPhaseIdx = pIdx;
       this.phaseCanvas.style.cursor = 'crosshair';
+      this.emitPhaseVelocityHighlight(parcel);
 
       const logP = parcel.logNh + parcel.logT;
       const tag = parcel.ionTag ? `${parcel.ionTag} — ` : '';
@@ -4514,11 +4623,12 @@ export class AnalysisView {
         this.phaseColorMode === 'metallicity'
           ? `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`
           : phaseName(parcel.logT);
+      const vSign = parcel.vLosKms >= 0 ? '+' : '';
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${tag}log nH = ${parcel.logNh.toFixed(2)}, log T = ${parcel.logT.toFixed(2)}, ${modeDetail}, log P/k = ${logP.toFixed(1)}`,
+        `${tag}log nH = ${parcel.logNh.toFixed(2)}, log T = ${parcel.logT.toFixed(2)}, ${modeDetail}, log P/k = ${logP.toFixed(1)}, v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s`,
       );
       if (changed) this.draw();
       return;
@@ -4527,6 +4637,7 @@ export class AnalysisView {
     if (this.hoveredPhaseIdx !== null) {
       this.hoveredPhaseIdx = null;
       this.phaseCanvas.style.cursor = 'default';
+      this.clearPhaseVelocityHighlight();
       this.hideTooltip();
       this.draw();
     }
@@ -4625,6 +4736,7 @@ export class AnalysisView {
   }
 
   destroy(): void {
+    this.clearPhaseVelocityHighlight();
     this.unsubComparison();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();

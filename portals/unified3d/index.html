@@ -141,7 +141,10 @@
     left: 128px !important;
     top: 12px !important;
     right: auto !important;
-    max-width: min(440px, calc(100% - 260px)) !important;
+    max-width: min(440px, calc(100% - 296px)) !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
     font-size: 12.5px !important;
     z-index: 8;
@@ -149,6 +152,9 @@
   #v3d-stage .v3d-msg small {
     font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
     font-size: 12.5px !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
   }
   /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
   #v3d-stage .v3d-leg {
@@ -1293,7 +1299,7 @@
   </div>
 
   <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
-  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
+  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true" inert>
     <div class="drawer-header">
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
@@ -2166,10 +2172,16 @@ function attachRayPicker() {
 }
 
 let drawerOpen = false;
+if (drawer) drawer.inert = true;
 function setDrawerOpen(open, { silent = false } = {}) {
   drawerOpen = !!open;
+  const focusWasInsideDrawer = Boolean(drawer && drawer.contains(document.activeElement));
   drawer?.classList.toggle("open", drawerOpen);
   drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  if (drawer) drawer.inert = !drawerOpen;
+  if (!drawerOpen && focusWasInsideDrawer) {
+    pillControlsBtn?.focus?.({ preventScroll: true });
+  }
   shell?.classList.toggle("drawer-open", drawerOpen);
   pillControlsBtn?.classList.toggle("active", drawerOpen);
   pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
@@ -2625,15 +2637,100 @@ pillHandsFreeBtn?.addEventListener("click", () => {
   void triggerHandsFree();
 });
 
+function forwardKeyToParent(e) {
+  if (cancelled) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(
+      {
+        type: "cgs:keydown",
+        key: e.key,
+        code: e.code,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      },
+      "*",
+    );
+  }
+}
+
 window.addEventListener("keydown", (e) => {
   const tag = e.target?.tagName;
-  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
+  const typing =
+    tag === "INPUT" ||
+    tag === "TEXTAREA" ||
+    tag === "SELECT" ||
+    Boolean(e.target?.isContentEditable);
+
   if (e.key === "Escape" && drawerOpen) {
     setDrawerOpen(false);
     return;
   }
-  if (typing || e.ctrlKey || e.metaKey || e.altKey) return;
-  if (e.key === "h" || e.key === "H") {
+
+  const lower = typeof e.key === "string" ? e.key.toLowerCase() : "";
+  const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
+
+  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b")) {
+    e.preventDefault();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (typing) return;
+
+  if (e.key === "Escape") {
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+    if (
+      e.code === "Digit1" ||
+      e.code === "Digit2" ||
+      e.code === "Digit3" ||
+      e.key === "1" ||
+      e.key === "2" ||
+      e.key === "3" ||
+      e.key === "ArrowLeft" ||
+      e.key === "ArrowRight"
+    ) {
+      e.preventDefault();
+      forwardKeyToParent(e);
+      return;
+    }
+    return;
+  }
+
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const isQuestion = e.key === "?" || (e.shiftKey && e.code === "Slash");
+  const isUnshiftedGlobal =
+    !e.shiftKey &&
+    (e.key === "\\" ||
+      e.code === "Backslash" ||
+      e.key === "[" ||
+      e.key === "]" ||
+      e.key === "1" ||
+      e.key === "2" ||
+      e.key === "3" ||
+      e.key === "0" ||
+      lower === "t" ||
+      lower === "e" ||
+      lower === "p" ||
+      lower === "v" ||
+      lower === "f" ||
+      lower === "r" ||
+      lower === "o" ||
+      lower === "l");
+
+  if (isQuestion || isUnshiftedGlobal) {
+    e.preventDefault();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (!e.shiftKey && lower === "h") {
     e.preventDefault();
     sfx("press");
     void triggerHandsFree();

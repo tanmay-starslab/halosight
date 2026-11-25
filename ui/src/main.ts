@@ -801,7 +801,11 @@ function bootstrap(): void {
 
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
-  const spectra = new SpectraPane();
+  const spectra = new SpectraPane({
+    onIonFocusChange: (ionId) => {
+      spectra.getAnalysisView().setSelectedIon(ionId);
+    },
+  });
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -1285,7 +1289,7 @@ function bootstrap(): void {
     exportBtn.type = 'button';
     exportBtn.className = 'icon-btn';
     exportBtn.dataset.openExport = 'true';
-    exportBtn.title = 'Export Figure & Session (⌘⇧E)';
+    exportBtn.title = 'Export Figure & Session (E or ⌘⇧E)';
     exportBtn.setAttribute('aria-label', 'Export Figure & Session');
     exportBtn.innerHTML = EXPORT_ICON_SVG;
     exportBtn.addEventListener('click', () => {
@@ -1444,6 +1448,14 @@ function bootstrap(): void {
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
   });
+  window.addEventListener('cgs:ion-selected', (ev) => {
+    const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
+      .detail;
+    const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
+    if (typeof ionCandidate === 'string' && ionCandidate.trim().length > 0) {
+      spectra.getAnalysisView().setSelectedIon(ionCandidate);
+    }
+  });
   window.addEventListener('cgs:select-sightline', (ev) => {
     if (history.isNavigating()) return;
     const detail = (ev as CustomEvent<{ index?: number; objectId?: string } | null>).detail;
@@ -1563,15 +1575,29 @@ function bootstrap(): void {
     }
   }
 
-  window.addEventListener('keydown', (e) => {
-    const target = e.target as HTMLElement | null;
-    const isInput =
-      target?.tagName === 'INPUT' ||
-      target?.tagName === 'TEXTAREA' ||
-      target?.tagName === 'SELECT' ||
-      target?.isContentEditable;
+  interface ShortcutKeyInput {
+    key: string;
+    code: string;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    target: HTMLElement | null;
+    fromIframe: boolean;
+    preventDefault: () => void;
+  }
 
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
+    const target = e.target;
+    const isInput =
+      !e.fromIframe &&
+      (target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        Boolean(target?.isContentEditable));
+    const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'k') {
       e.preventDefault();
       const next = !store.get().paletteOpen;
       exportModal.close({ silent: true });
@@ -1581,19 +1607,28 @@ function bootstrap(): void {
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'b') {
+      if (!isInput) {
+        e.preventDefault();
+        uisfx.play('click');
+        store.patch({ railCollapsed: !store.get().railCollapsed });
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 's') {
       e.preventDefault();
       openExportStudio('session');
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
       e.preventDefault();
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
@@ -1610,6 +1645,15 @@ function bootstrap(): void {
       if (exportModal.isOpen()) {
         exportModal.close();
         return;
+      }
+      if (e.fromIframe) {
+        const zoomClose = document.querySelector<HTMLButtonElement>(
+          '.ion-zoom-backdrop.open [data-action="close"]',
+        );
+        if (zoomClose) {
+          zoomClose.click();
+          return;
+        }
       }
       const st = store.get();
       if (st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
@@ -1647,29 +1691,53 @@ function bootstrap(): void {
       exportModal.isOpen() ||
       shortcutsModal.isOpen() ||
       hasOpenOverlay ||
-      Boolean(target?.closest('[role="dialog"]'))
+      Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
     }
 
-    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowLeft') {
-      e.preventDefault();
-      navigateHistoryBack();
-      return;
-    }
-
-    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowRight') {
-      e.preventDefault();
-      navigateHistoryForward();
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        navigateHistoryBack();
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        navigateHistoryForward();
+        return;
+      }
+      if (e.code === 'Digit1' || e.key === '1') {
+        e.preventDefault();
+        if (st.layoutMode !== 'split') uisfx.play('select');
+        store.patch({ layoutMode: 'split' });
+        return;
+      }
+      if (e.code === 'Digit2' || e.key === '2') {
+        e.preventDefault();
+        if (st.layoutMode !== '3d') uisfx.play('select');
+        store.patch({ layoutMode: '3d' });
+        return;
+      }
+      if (e.code === 'Digit3' || e.key === '3') {
+        e.preventDefault();
+        if (st.layoutMode !== 'spectra') uisfx.play('select');
+        store.patch({ layoutMode: 'spectra' });
+        return;
+      }
       return;
     }
 
     const noModifiers = !e.metaKey && !e.ctrlKey && !e.altKey;
 
-    if (e.code === 'Space') {
+    if (e.code === 'Space' && noModifiers && !e.shiftKey) {
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
+    } else if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
+      e.preventDefault();
+      uisfx.play('click');
+      store.patch({ railCollapsed: !st.railCollapsed });
     } else if (noModifiers && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
@@ -1694,48 +1762,98 @@ function bootstrap(): void {
     } else if (noModifiers && e.shiftKey && (e.code === 'Digit4' || e.key === '$' || e.key === '4')) {
       e.preventDefault();
       jumpToScale('IGM');
-    } else if (noModifiers && !e.shiftKey && e.key === '1') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '1' || e.code === 'Digit1')) {
       e.preventDefault();
       applyCameraPreset('face-on');
-    } else if (noModifiers && !e.shiftKey && e.key === '2') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '2' || e.code === 'Digit2')) {
       e.preventDefault();
       applyCameraPreset('edge-on');
-    } else if (noModifiers && !e.shiftKey && e.key === '3') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '3' || e.code === 'Digit3')) {
       e.preventDefault();
       applyCameraPreset('iso');
-    } else if (noModifiers && !e.shiftKey && e.key === '0') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '0' || e.code === 'Digit0')) {
       e.preventDefault();
       applyCameraPreset('reset');
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 't') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'v') {
+      if (st.layoutMode !== '3d' && getActiveRightTab(spectra.el) === 'spectra') {
+        e.preventDefault();
+        const nextMode = spectra.toggleSpectraViewMode();
+        showToast(
+          nextMode === 'stack' ? 'Aligned Velocity Stack' : 'Multi-Ion Spectra Grid',
+          'Press V to switch',
+        );
+      }
+    } else if (noModifiers && !e.shiftKey && lowerKey === 't') {
       e.preventDefault();
       uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'f') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'f') {
       e.preventDefault();
       toggleCurrentFavorite();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'p') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'p') {
       e.preventDefault();
       if (getPinnedRef()) {
         clearComparisonReference();
       } else {
         pinComparisonReference();
       }
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'e') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'o') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'o') {
       uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'h') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'h') {
       uisfx.play('click');
       viewport.toggleHandsFree();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'r') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'r') {
       uisfx.play('click');
       viewport.recenterCamera();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'l') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
       e.preventDefault();
       void copyShareableLink();
     }
+  };
+
+  window.addEventListener('keydown', (e) => {
+    handleGlobalShortcut({
+      key: e.key,
+      code: e.code,
+      metaKey: e.metaKey,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      target: e.target as HTMLElement | null,
+      fromIframe: false,
+      preventDefault: () => e.preventDefault(),
+    });
+  });
+
+  window.addEventListener('message', (ev: MessageEvent) => {
+    const data = ev.data as
+      | {
+          type?: unknown;
+          key?: unknown;
+          code?: unknown;
+          metaKey?: unknown;
+          ctrlKey?: unknown;
+          altKey?: unknown;
+          shiftKey?: unknown;
+        }
+      | null
+      | undefined;
+    if (!data || data.type !== 'cgs:keydown' || typeof data.key !== 'string') return;
+    handleGlobalShortcut({
+      key: data.key,
+      code: typeof data.code === 'string' ? data.code : '',
+      metaKey: Boolean(data.metaKey),
+      ctrlKey: Boolean(data.ctrlKey),
+      altKey: Boolean(data.altKey),
+      shiftKey: Boolean(data.shiftKey),
+      target: null,
+      fromIframe: true,
+      preventDefault: () => {},
+    });
   });
 
   installWindowHdf5DropOverlay(root, hdf5Modal, showToast);

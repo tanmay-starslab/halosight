@@ -4,21 +4,22 @@
   --font-ui: var(--font-sans);
   --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   --bg-canvas: #090a0d;
-  --bg-surface: rgba(14, 15, 20, 0.86);
+  --bg-chrome: rgba(15, 16, 21, 0.96);
+  --bg-surface: rgba(14, 15, 20, 0.94);
   --bg-surface-solid: #111216;
-  --bg-surface-2: rgba(26, 28, 36, 0.90);
+  --bg-surface-2: rgba(26, 28, 36, 0.94);
   --bg-hover: rgba(255, 255, 255, 0.065);
   --bg-active: rgba(255, 255, 255, 0.115);
-  --bg-glass: rgba(13, 15, 21, 0.76);
-  --bg-glass-strong: rgba(15, 17, 24, 0.88);
-  --glass-blur: blur(22px) saturate(170%);
-  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.115), inset 0 0 0 0.5px rgba(255, 255, 255, 0.04);
+  --bg-glass: rgba(13, 15, 21, 0.78);
+  --bg-glass-strong: rgba(15, 17, 24, 0.86);
+  --glass-blur: blur(24px) saturate(175%);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.125), inset 0 0 0 0.5px rgba(255, 255, 255, 0.045);
   --ease-flow: cubic-bezier(0.22, 1, 0.36, 1);
   --border-hairline: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.175);
+  --border-strong: rgba(255, 255, 255, 0.18);
   --text-primary: #f4f5f7;
-  --text-secondary: #bcc2ce;
-  --text-muted: #939aa9;
+  --text-secondary: #c0c6d2;
+  --text-muted: #9299a8;
   --accent: #e4e4e7;
   --accent-soft: rgba(217, 164, 65, 0.15);
   --accent-border: rgba(217, 164, 65, 0.46);
@@ -27,8 +28,8 @@
   --emerald: #4ade80;
   --focus-ring: rgba(220, 168, 67, 0.78);
   --focus-ring-soft: rgba(220, 168, 67, 0.22);
-  --shadow-float: 0 14px 36px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.115);
-  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.78), 0 2px 10px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.13);
+  --shadow-float: 0 16px 40px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.125);
+  --shadow-modal: 0 28px 72px rgba(0, 0, 0, 0.80), 0 2px 10px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
   --modal-scrim: rgba(6, 7, 10, 0.64);
   --canvas-bg: #07080b;
   --grid-line: rgba(255, 255, 255, 0.065);
@@ -36,14 +37,15 @@
 
 [data-theme='light'] {
   --bg-canvas: #f3f3ef;
-  --bg-surface: rgba(252, 252, 249, 0.88);
+  --bg-chrome: rgba(250, 250, 247, 0.96);
+  --bg-surface: rgba(250, 250, 247, 0.96);
   --bg-surface-solid: #fcfcf9;
   --bg-surface-2: rgba(233, 233, 226, 0.94);
   --bg-hover: rgba(17, 19, 24, 0.055);
   --bg-active: rgba(17, 19, 24, 0.105);
-  --bg-glass: rgba(252, 252, 249, 0.82);
-  --bg-glass-strong: rgba(255, 255, 253, 0.92);
-  --glass-blur: blur(22px) saturate(170%);
+  --bg-glass: rgba(252, 252, 249, 0.80);
+  --bg-glass-strong: rgba(255, 255, 253, 0.88);
+  --glass-blur: blur(24px) saturate(175%);
   --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.96), inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
   --ease-flow: cubic-bezier(0.22, 1, 0.36, 1);
   --border-hairline: rgba(17, 19, 24, 0.13);
@@ -59,7 +61,7 @@
   --emerald: #15803d;
   --focus-ring: rgba(154, 101, 8, 0.80);
   --focus-ring-soft: rgba(154, 101, 8, 0.18);
-  --shadow-float: 0 12px 30px rgba(15, 18, 26, 0.12), 0 1px 3px rgba(15, 18, 26, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  --shadow-float: 0 14px 34px rgba(15, 18, 26, 0.14), 0 1px 3px rgba(15, 18, 26, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.96);
   --shadow-modal: 0 26px 68px rgba(15, 18, 26, 0.22), 0 2px 8px rgba(15, 18, 26, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.98);
   --modal-scrim: rgba(20, 22, 28, 0.36);
   --canvas-bg: #ebebe5;
@@ -143,19 +145,18 @@ button {
   overflow: hidden;
 }
 
-/* ===== Top Header (44px Native Frosted Glass) ===== */
+/* ===== Top Header (44px Tier-1 Native Docked Chrome) ===== */
 .top-header {
   height: 44px;
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
   padding: 0 12px;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-bottom: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   z-index: 40;
 }
 
@@ -304,11 +305,14 @@ button {
 
 /* Center Command Palette Pill */
 .palette-trigger {
+  justify-self: center;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  width: clamp(220px, 24vw, 350px);
+  width: 100%;
+  max-width: 420px;
+  min-width: 0;
   height: 30px;
   padding: 0 10px;
   border-radius: 7px;
@@ -455,12 +459,10 @@ button {
 }
 
 .icon-btn.muted {
-  opacity: 0.58;
   color: var(--text-muted);
 }
 
 .icon-btn.muted:hover {
-  opacity: 1;
   color: var(--text-primary);
 }
 
@@ -492,17 +494,16 @@ button {
   color: #ffffff;
 }
 
-/* ===== Left Collapsible Atlas Sidebar (268px Native Pro Navigation) ===== */
+/* ===== Left Collapsible Atlas Sidebar (268px Tier-1 Native Docked Chrome) ===== */
 .scale-rail {
   width: 268px;
   flex-shrink: 0;
   display: flex;
   flex-direction: column;
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-right: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   transition: width 260ms var(--ease-flow);
   overflow: hidden;
   z-index: 20;
@@ -732,7 +733,7 @@ button {
 }
 
 .rail-select.is-saved-mode {
-  opacity: 0.65;
+  color: var(--text-muted);
 }
 
 .rail-saved-btn {
@@ -1071,7 +1072,7 @@ button {
 }
 
 .split-divider {
-  width: 5px;
+  width: 9px;
   flex-shrink: 0;
   cursor: col-resize;
   position: relative;
@@ -1084,7 +1085,7 @@ button {
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 2px;
+  left: 4px;
   width: 1px;
   background: var(--border-hairline);
   transition: background-color 160ms var(--ease-flow), width 160ms var(--ease-flow);
@@ -1094,7 +1095,7 @@ button {
 .split-divider.dragging::after {
   background: var(--gold);
   width: 2px;
-  left: 1.5px;
+  left: 3.5px;
 }
 
 .split-divider.hidden {
@@ -1464,11 +1465,10 @@ button {
 
 .spectra-toolbar {
   padding: 8px 12px;
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-bottom: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1573,7 +1573,7 @@ button {
 
 .spectra-pill-caret {
   font-size: 11px;
-  opacity: 0.72;
+  color: var(--text-muted);
   transition: transform 180ms var(--ease-flow);
 }
 
@@ -1897,18 +1897,17 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   opacity: 1;
 }
 
-/* ===== Bottom Status Bar (30px Native Frosted Glass) ===== */
+/* ===== Bottom Status Bar (30px Tier-1 Native Docked Chrome) ===== */
 .status-bar {
   height: 30px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   padding: 0 12px;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-top: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   font-size: 12px;
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
@@ -2369,18 +2368,21 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 /* ===== Unified Single-Workspace Interactive Breadcrumb & Sidebar Controls ===== */
 .header-breadcrumb {
+  justify-self: center;
   display: inline-flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   height: 30px;
+  width: 100%;
+  max-width: 420px;
+  min-width: 0;
   font-size: 13px;
   color: var(--text-secondary);
   background: var(--bg-hover);
   border: 1px solid var(--border-hairline);
   border-radius: 8px;
   padding: 0 8px 0 12px;
-  max-width: min(40vw, 440px);
   box-shadow: var(--glass-specular);
   transition: background-color 180ms var(--ease-flow), border-color 180ms var(--ease-flow), color 160ms ease;
 }
@@ -2442,7 +2444,7 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 
 .rail-rust-tag {
   font-size: 12px;
-  opacity: 0.88;
+  color: var(--text-secondary);
 }
 
 .rail-local-hdf5-btn {
@@ -2692,8 +2694,8 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 .hf-mini-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 6px;
   display: grid;
   place-items: center;
@@ -2834,7 +2836,7 @@ input[type='range'].studio-range:focus-visible {
 .split-divider:focus-visible::after {
   background: var(--gold);
   width: 2px;
-  left: 1.5px;
+  left: 3.5px;
 }
 
 /* ===== Wave 3: Favorites Bookmarking, Sightline Scrubber, Voigt Ion Zoom Modal & HDF5 Browser ===== */
@@ -2854,8 +2856,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .rail-fav-btn {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border-radius: 5px;
   display: inline-grid;
   place-items: center;
@@ -2920,19 +2922,18 @@ input[type='range'].studio-range:focus-visible {
   color: var(--text-muted);
 }
 
-/* Native Frosted Sightline Scrubber Pill (Obsidian & Alabaster Glass) */
+/* Native Docked Sightline Scrubber Pill */
 .studio-shell .sightline-scrubber {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   height: 28px;
-  padding: 2px 8px 2px 4px;
+  padding: 2px 8px 2px 3px;
   border-radius: 8px;
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-canvas);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   color: var(--text-secondary);
   font-size: 12px;
   white-space: nowrap;
@@ -2949,8 +2950,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .studio-shell .sightline-scrubber button {
-  min-width: 22px;
-  height: 22px;
+  min-width: 24px;
+  height: 24px;
   padding: 0 5px;
   border-radius: 5px;
   display: inline-flex;
@@ -3031,8 +3032,8 @@ input[type='range'].studio-range:focus-visible {
   justify-content: center;
   padding: 18px;
   background: var(--modal-scrim);
-  backdrop-filter: blur(12px) saturate(150%);
-  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
 }
 
 .ion-zoom-backdrop.open {
@@ -3101,9 +3102,10 @@ input[type='range'].studio-range:focus-visible {
   position: relative;
   display: flex;
   flex-direction: column;
-  background: var(--bg-canvas);
+  background: var(--canvas-bg);
   color: var(--text-primary);
   overflow: hidden;
+  container-type: inline-size;
 }
 
 .analysis-root[hidden] {
@@ -3120,11 +3122,10 @@ input[type='range'].studio-range:focus-visible {
   flex-shrink: 0;
   position: relative;
   z-index: 22;
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border-bottom: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
 }
 
 .analysis-toolbar-group {
@@ -3224,7 +3225,14 @@ input[type='range'].studio-range:focus-visible {
   grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   gap: 8px;
   padding: 8px;
-  background: var(--bg-canvas);
+  background: var(--canvas-bg);
+}
+
+@container (min-width: 960px) {
+  .analysis-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
 }
 
 .analysis-panel {
@@ -3234,11 +3242,10 @@ input[type='range'].studio-range:focus-visible {
   display: flex;
   flex-direction: column;
   border-radius: 10px;
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   border: 1px solid var(--border-hairline);
-  box-shadow: var(--glass-specular);
   overflow: hidden;
 }
 
@@ -3332,9 +3339,9 @@ input[type='range'].studio-range:focus-visible {
   color: var(--text-muted);
 }
 
-/* Light Alabaster Glass refinements for Analysis View */
+/* Light Alabaster Tier-1 Docked Chrome refinements for Analysis View */
 [data-theme='light'] .analysis-toolbar {
-  background: rgba(255, 255, 253, 0.90);
+  background: var(--bg-chrome);
   border-bottom-color: rgba(17, 19, 24, 0.14);
 }
 
@@ -3360,9 +3367,9 @@ input[type='range'].studio-range:focus-visible {
 }
 
 [data-theme='light'] .analysis-panel {
-  background: rgba(255, 255, 253, 0.88);
+  background: var(--bg-chrome);
   border-color: rgba(17, 19, 24, 0.15);
-  box-shadow: 0 2px 10px rgba(15, 18, 26, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.96);
+  box-shadow: 0 1px 4px rgba(15, 18, 26, 0.05);
 }
 
 [data-theme='light'] .analysis-panel-head {
@@ -4130,8 +4137,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .perf-hud-close {
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   margin-left: 1px;
   border-radius: 999px;
   display: grid;
@@ -4451,9 +4458,9 @@ input[type='range'].studio-range:focus-visible {
   gap: 6px 12px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-glass);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--bg-chrome);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   font-size: 12.5px;
   color: var(--text-secondary);
   flex-shrink: 0;
@@ -4599,12 +4606,12 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .spectra-root .obs-ion-row.is-out {
-  opacity: 0.72;
+  color: var(--text-muted);
 }
 
 .spectra-root .obs-ion-row.is-out:hover,
 .spectra-root .obs-ion-row.is-out.is-selected {
-  opacity: 1;
+  color: var(--text-primary);
 }
 
 .spectra-root .obs-band-badge.is-in {
@@ -4861,6 +4868,227 @@ input[type='range'].studio-range:focus-visible {
 
   #shortcuts-modal .shortcuts-group {
     padding: 9px 10px;
+  }
+}
+
+/* ===== Wave 11: 3-Tier HIG Material Polish, Velocity Stack Toggle, EW Caliper & Ion Blinking ===== */
+
+/* Tier 0 Solid Matte Plot/Canvas Wells */
+.spectra-canvas-wrap,
+.spectra-canvas,
+.analysis-canvas {
+  background: var(--canvas-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* Tier 2 Floating Liquid-Glass Modals & HUDs (24px blur + specular rim + deep shadow) */
+.menu-dropdown,
+.spectra-controls-popover,
+.palette-card,
+.ion-zoom-card,
+#perf-hud,
+.cgs-toast {
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+}
+
+.ion-zoom-card {
+  background: var(--bg-glass-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card {
+  background: rgba(255, 255, 253, 0.90);
+  border-color: rgba(17, 19, 24, 0.22);
+  box-shadow: var(--shadow-modal);
+}
+
+/* Aligned Velocity Stack Segmented Toggle (Grid | Stack, hotkey V) */
+.spectra-root .spectra-layout-toggle {
+  flex-shrink: 0;
+}
+
+.spectra-root .spectra-layout-toggle [data-spectra-view] {
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.spectra-root .spectra-layout-toggle [data-spectra-view]:hover {
+  color: var(--text-primary);
+}
+
+.spectra-root .spectra-layout-toggle [data-spectra-view].active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--glass-specular);
+}
+
+[data-theme='light'] .spectra-root .spectra-layout-toggle {
+  background: rgba(235, 235, 229, 0.94);
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .spectra-root .spectra-layout-toggle [data-spectra-view] {
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .spectra-root .spectra-layout-toggle [data-spectra-view].active {
+  background: #ffffff;
+  color: #5c3b00;
+  border-color: rgba(154, 101, 8, 0.46);
+  box-shadow: 0 1px 2px rgba(15, 18, 26, 0.10);
+}
+
+/* Ion Zoom Blinking Controls (< / >) with Fitts >= 24px hit targets */
+.ion-zoom-card .ion-zoom-blink-group {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-canvas);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ion-zoom-card [data-zoom-prev-ion],
+.ion-zoom-card [data-zoom-next-ion] {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text-secondary);
+  transition: background-color 140ms var(--ease-flow), color 140ms ease;
+}
+
+.ion-zoom-card [data-zoom-prev-ion]:hover:not(:disabled),
+.ion-zoom-card [data-zoom-next-ion]:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-blink-group {
+  background: rgba(244, 244, 238, 0.96);
+  border-color: rgba(17, 19, 24, 0.18);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-prev-ion],
+[data-theme='light'] .ion-zoom-card [data-zoom-next-ion] {
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-prev-ion]:hover:not(:disabled),
+[data-theme='light'] .ion-zoom-card [data-zoom-next-ion]:hover:not(:disabled) {
+  background: rgba(17, 19, 24, 0.08);
+  color: var(--text-primary);
+}
+
+/* Ion Zoom Measure Chip & EW/AOD Caliper Readout Bar */
+.ion-zoom-card [data-zoom-measure] {
+  min-height: 24px;
+  padding: 0 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ion-zoom-card [data-zoom-measure]:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.ion-zoom-card [data-zoom-measure].active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  box-shadow: var(--glass-specular);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-measure] {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-measure].active {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.50);
+  color: #5c3b00;
+}
+
+.ion-zoom-card [data-zoom-caliper-readout] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--accent-border);
+  background: rgba(220, 168, 67, 0.10);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.ion-zoom-card [data-zoom-caliper-readout][hidden] {
+  display: none !important;
+}
+
+.ion-zoom-card [data-zoom-copy-caliper],
+.ion-zoom-card [data-zoom-clear-caliper] {
+  min-height: 24px;
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+}
+
+[data-theme='light'] .ion-zoom-card [data-zoom-caliper-readout] {
+  background: rgba(154, 101, 8, 0.09);
+  border-bottom-color: rgba(154, 101, 8, 0.34);
+  color: #111318;
+}
+
+[data-theme='light'] .ion-zoom-card .ion-zoom-caliper-tag {
+  background: rgba(154, 101, 8, 0.16);
+  border-color: rgba(154, 101, 8, 0.42);
+  color: #5c3b00;
+}
+
+/* MacBook 13" (1280×800) Spectra Toolbar Row-1 Breathing Room so Sightline Scrubber Never Clips */
+@media (max-width: 1360px) {
+  .spectra-toolbar {
+    padding: 7px 10px;
+  }
+
+  .studio-shell .spectra-view-tabs .segmented-btn {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12.5px;
+  }
+
+  .studio-shell .sightline-scrubber {
+    gap: 2px;
+    padding: 2px 6px 2px 2px;
+    font-size: 11.5px;
+  }
+
+  .studio-shell .sightline-scrubber > span:not(.v-sep),
+  .studio-shell .sightline-scrubber-b {
+    font-size: 11.5px;
+    padding: 0 3px;
   }
 }
 

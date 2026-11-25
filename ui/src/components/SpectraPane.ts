@@ -110,14 +110,43 @@ interface FacilitySpec {
 }
 
 const FACILITIES: FacilitySpec[] = [
-  { id: 'xrism', label: 'XRISM', band: 'X-ray', r: 1200, snr: 18, shape: 'square', labelDx: 0, labelDy: -14 },
-  { id: 'athena', label: 'Athena X-IFU', band: 'X-ray', r: 2500, snr: 45, shape: 'diamond', labelDx: 0, labelDy: -15 },
-  { id: 'lem', label: 'LEM', band: 'X-ray', r: 4000, snr: 28, shape: 'triangle', labelDx: 0, labelDy: 17 },
-  { id: 'cos', label: 'COS', band: 'UV', r: 18000, snr: 20, shape: 'circle', labelDx: 0, labelDy: 17 },
-  { id: 'magaox', label: 'MagAO-X', band: 'UV', r: 35000, snr: 35, shape: 'triangle', labelDx: 0, labelDy: -14 },
-  { id: 'hwo', label: 'HWO', band: 'UV', r: 60000, snr: 55, shape: 'diamond', labelDx: 0, labelDy: -15 },
-  { id: 'eelt', label: 'E-ELT', band: 'UV', r: 100000, snr: 85, shape: 'square', labelDx: -6, labelDy: -15 },
+  { id: 'xrism', label: 'XRISM', band: 'X-ray', r: 1200, snr: 18, shape: 'square', labelDx: 0, labelDy: -18 },
+  { id: 'athena', label: 'Athena X-IFU', band: 'X-ray', r: 2500, snr: 45, shape: 'diamond', labelDx: 0, labelDy: -18 },
+  { id: 'lem', label: 'LEM', band: 'X-ray', r: 4000, snr: 28, shape: 'triangle', labelDx: 0, labelDy: 19 },
+  { id: 'cos', label: 'COS', band: 'UV', r: 18000, snr: 20, shape: 'circle', labelDx: 0, labelDy: 19 },
+  { id: 'magaox', label: 'MagAO-X', band: 'UV', r: 35000, snr: 35, shape: 'triangle', labelDx: -16, labelDy: 20 },
+  { id: 'hwo', label: 'HWO', band: 'UV', r: 60000, snr: 55, shape: 'diamond', labelDx: 0, labelDy: -18 },
+  { id: 'eelt', label: 'E-ELT', band: 'UV', r: 100000, snr: 85, shape: 'square', labelDx: -6, labelDy: -18 },
 ];
+
+const IONIZATION_ENERGY_ORDER: ReadonlyArray<string> = [
+  'HI',
+  'MgII',
+  'SiII',
+  'CII',
+  'SiIII',
+  'CIII',
+  'SiIV',
+  'CIV',
+  'NV',
+  'OVI',
+  'NeVIII',
+  'OVII',
+  'OVIII',
+  'MgX',
+  'FeXVII',
+  'FeXXV',
+];
+
+const IONIZATION_ENERGY_RANK = new Map<string, number>(
+  IONIZATION_ENERGY_ORDER.map((ion, idx) => [ion.toLowerCase(), idx]),
+);
+
+export type SpectraLayoutMode = 'grid' | 'stack';
+
+export interface SpectraPaneOptions {
+  onIonFocusChange?: (ionId: string) => void;
+}
 
 interface GridLayout {
   cols: number;
@@ -125,6 +154,22 @@ interface GridLayout {
   pad: { top: number; right: number; bottom: number; left: number };
   cellW: number;
   cellH: number;
+}
+
+interface StackLayout {
+  cardX: number;
+  cardY: number;
+  cardW: number;
+  cardH: number;
+  headerH: number;
+  leftGutterW: number;
+  rightGutterW: number;
+  plotX: number;
+  plotW: number;
+  stackTop: number;
+  stackH: number;
+  stripH: number;
+  count: number;
 }
 
 interface DetectabilityLayout {
@@ -620,27 +665,42 @@ function ensureObservatoryStyles(): void {
       display: none !important;
     }
     .spectra-footer-left {
-      display: inline-flex;
+      display: flex;
       align-items: center;
       gap: 8px;
+      flex: 1 1 auto;
       min-width: 0;
+      max-width: 100%;
       overflow: hidden;
     }
     .spectra-footer-provenance {
       font-weight: 500;
       color: var(--text-secondary);
       white-space: nowrap;
-      flex-shrink: 0;
+      flex: 0 1 auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
     }
     .spectra-footer-detail {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
+      display: block;
+      flex: 1 1 auto;
       color: var(--text-muted);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       min-width: 0;
+    }
+    .spectra-footer-detail .v-sep {
+      margin: 0 6px;
+      vertical-align: -2px;
+    }
+    .spectra-layout-toggle {
+      flex-shrink: 0;
+    }
+    .spectra-layout-toggle .segmented-btn {
+      padding: 0 8px;
+      font-size: 11.5px;
     }
     .spectra-hover-readout {
       display: inline-flex;
@@ -697,6 +757,12 @@ function ensureObservatoryStyles(): void {
       transition: background-color 110ms ease, border-color 110ms ease, opacity 120ms ease;
     }
     .obs-ion-row:hover {
+      background: var(--bg-hover);
+      opacity: 1;
+    }
+    .obs-ion-row:focus-visible {
+      outline: 1.5px solid var(--gold);
+      outline-offset: -1.5px;
       background: var(--bg-hover);
       opacity: 1;
     }
@@ -829,6 +895,7 @@ function ensureObservatoryStyles(): void {
 
 export class SpectraPane {
   readonly el: HTMLElement;
+  onIonFocusChange?: (ionId: string) => void;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
@@ -837,8 +904,10 @@ export class SpectraPane {
 
   private spectra: IonSpectrum[] = [];
   private viewMode: SpectraViewMode = 'spectra';
+  private spectraLayoutMode: SpectraLayoutMode = 'grid';
   private analysisView!: AnalysisView;
   private bandFilterGroupEl!: HTMLElement;
+  private spectraLayoutGroupEl!: HTMLElement;
   private spectraContextRowEl!: HTMLElement;
   private provenanceFooterEl!: HTMLElement;
   private lastSource: 'rust-local' | 'hf-cloud' | 'synthetic' = 'hf-cloud';
@@ -893,6 +962,9 @@ export class SpectraPane {
   private onWindowMessageBound: (ev: MessageEvent) => void;
   private onSelectSightlineBound: (ev: Event) => void;
   private onStepSightlineBound: (ev: Event) => void;
+  private onWindowClickBound: () => void;
+  private onWindowKeyDownBound: (ev: KeyboardEvent) => void;
+  private onZoomStepIonBound: (ev: Event) => void;
   private zoomModal: IonZoomModal;
   private zoomIonId: string | null = null;
   private prefetchedUrls = new Set<string>();
@@ -908,8 +980,9 @@ export class SpectraPane {
   private azInput!: HTMLInputElement;
   private incInput!: HTMLInputElement;
 
-  constructor() {
+  constructor(opts?: SpectraPaneOptions) {
     ensureObservatoryStyles();
+    this.onIonFocusChange = opts?.onIonFocusChange;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.zoomModal = new IonZoomModal();
@@ -919,6 +992,22 @@ export class SpectraPane {
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
     this.onSelectSightlineBound = (ev: Event) => this.handleSelectSightlineEvent(ev);
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
+    this.onWindowClickBound = () => {
+      if (this.controlsOpen) this.setControlsOpen(false);
+    };
+    this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
+    this.onZoomStepIonBound = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ ionId?: string } | null>).detail;
+      const ionId = detail?.ionId;
+      if (!ionId) return;
+      this.selectedIonId = ionId;
+      this.zoomIonId = ionId;
+      this.notifyIonFocusChange(ionId);
+      this.syncInspector();
+      this.syncDetectabilityIonSelection();
+      this.syncSelectedHighlight();
+      this.draw();
+    };
     this.render();
     this.syncControls(store.get());
     this.syncObservatoryUi(getObservatoryState());
@@ -944,6 +1033,7 @@ export class SpectraPane {
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
     window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
+    window.addEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
     void this.castRay();
 
     store.subscribe((state, changed) => {
@@ -980,6 +1070,86 @@ export class SpectraPane {
 
   getAnalysisView(): AnalysisView {
     return this.analysisView;
+  }
+
+  getSpectraViewMode(): SpectraLayoutMode {
+    return this.spectraLayoutMode;
+  }
+
+  setSpectraViewMode(mode: SpectraLayoutMode): void {
+    const next: SpectraLayoutMode = mode === 'stack' ? 'stack' : 'grid';
+    this.spectraLayoutMode = next;
+    this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
+      const isActive = btn.dataset.spectraView === next;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
+    });
+    this.hoverIonIdx = null;
+    this.hoverVel = null;
+    this.hoverReadout?.classList.remove('visible');
+    if (this.viewMode === 'spectra') {
+      this.draw();
+    }
+  }
+
+  toggleSpectraViewMode(): SpectraLayoutMode {
+    const next: SpectraLayoutMode = this.spectraLayoutMode === 'stack' ? 'grid' : 'stack';
+    uisfx.play('select');
+    this.setSpectraViewMode(next);
+    return next;
+  }
+
+  private getIonSpeciesKey(spec: IonSpectrum): string {
+    const idPrefix = (spec.ionId || '').split('_')[0].replace(/\s+/g, '');
+    if (IONIZATION_ENERGY_RANK.has(idPrefix.toLowerCase())) return idPrefix;
+    const lblPrefix = (spec.label || '').replace(/\s+\d+(?:\.\d+)?\s*Å?$/, '').replace(/\s+/g, '');
+    if (IONIZATION_ENERGY_RANK.has(lblPrefix.toLowerCase())) return lblPrefix;
+    return idPrefix || lblPrefix;
+  }
+
+  private getStackOrderedSpectra(visible: IonSpectrum[]): IonSpectrum[] {
+    return visible
+      .map((spec, origIdx) => ({
+        spec,
+        origIdx,
+        rank: IONIZATION_ENERGY_RANK.get(this.getIonSpeciesKey(spec).toLowerCase()) ?? 999,
+      }))
+      .sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.origIdx - b.origIdx))
+      .map((entry) => entry.spec);
+  }
+
+  private notifyIonFocusChange(ionId: string | null): void {
+    if (!ionId) return;
+    const spec = this.spectra.find((s) => s.ionId === ionId) ?? null;
+    const ionKey = spec ? this.getIonSpeciesKey(spec) : ionId.split('_')[0];
+    this.analysisView?.setSelectedIon(ionId);
+    this.onIonFocusChange?.(ionId);
+    window.dispatchEvent(
+      new CustomEvent('cgs:ion-selected', {
+        detail: {
+          ionId,
+          ionKey,
+          label: spec?.label ?? ionId,
+          band: spec?.band ?? null,
+        },
+      }),
+    );
+  }
+
+  private handleWindowKeyDown(e: KeyboardEvent): void {
+    if (this.zoomModal.isOpen()) return;
+    if (e.key === 'Escape') {
+      if (this.controlsOpen) {
+        this.setControlsOpen(false);
+      } else if (this.selectedIonId) {
+        this.selectedIonId = null;
+        this.syncInspector();
+        this.syncDetectabilityIonSelection();
+        this.syncSelectedHighlight();
+        this.draw();
+      }
+      return;
+    }
   }
 
   getCurrentSpectrumSnapshot(): PinnedComparisonRef {
@@ -1294,16 +1464,26 @@ export class SpectraPane {
     }, 110);
   }
 
+  private getZoomIonList(): IonSpectrum[] {
+    const visible = this.getVisibleSpectra();
+    const ordered =
+      this.spectraLayoutMode === 'stack' ? this.getStackOrderedSpectra(visible) : visible;
+    return ordered.length > 0 ? ordered : this.spectra;
+  }
+
   openIonZoom(spec: IonSpectrum): void {
     this.selectedIonId = spec.ionId;
     this.zoomIonId = spec.ionId;
+    this.notifyIonFocusChange(spec.ionId);
     this.syncInspector();
+    this.syncDetectabilityIonSelection();
     this.syncSelectedHighlight();
     this.draw();
 
     const st = store.get();
     this.zoomModal.open({
       spec,
+      ionList: this.getZoomIonList(),
       hostedMeta: this.activeHosted,
       detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
       state: st,
@@ -1444,6 +1624,11 @@ export class SpectraPane {
               <button class="segmented-btn" data-band="UV">UV</button>
               <button class="segmented-btn" data-band="EUV">EUV</button>
               <button class="segmented-btn" data-band="X-ray">X-ray</button>
+            </div>
+
+            <div class="segmented spectra-layout-toggle" role="group" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
+              <button type="button" class="segmented-btn active" data-spectra-view="grid" aria-pressed="true" title="Multi-panel grid view (V)">Grid</button>
+              <button type="button" class="segmented-btn" data-spectra-view="stack" aria-pressed="false" title="Aligned multi-ion velocity stack (V)">Stack</button>
             </div>
 
             <div class="spectra-popover-anchor">
@@ -1685,6 +1870,7 @@ export class SpectraPane {
     this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
+    this.spectraLayoutGroupEl = this.el.querySelector('[data-slot="spectra-layout-group"]')!;
     this.spectraContextRowEl = this.el.querySelector('[data-slot="spectra-context-row"]')!;
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
     this.analysisView.el.style.position = 'absolute';
@@ -1761,8 +1947,24 @@ export class SpectraPane {
     }
   }
 
+  private syncDetectabilityIonSelection(): void {
+    if (!this.detectIonListEl) return;
+    this.detectIonListEl.querySelectorAll<HTMLElement>('[data-obs-ion-row]').forEach((row) => {
+      const isSel = row.dataset.ionId === this.selectedIonId;
+      row.classList.toggle('is-selected', isSel);
+      row.setAttribute('aria-pressed', String(isSel));
+    });
+  }
+
   private syncDetectabilityIonRail(): void {
     if (!this.detectIonListEl) return;
+    const activeEl = document.activeElement as HTMLElement | null;
+    const focusedIonId =
+      activeEl && this.detectIonListEl.contains(activeEl)
+        ? activeEl.closest<HTMLElement>('[data-obs-ion-row]')?.dataset.obsIonRow ?? null
+        : null;
+    const prevScrollTop = this.detectIonListEl.scrollTop;
+
     const obsState = getObservatoryState();
     const visible = this.getVisibleSpectra();
     const st = store.get();
@@ -1797,6 +1999,7 @@ export class SpectraPane {
             data-ion-id="${spec.ionId}"
             role="button"
             tabindex="0"
+            aria-pressed="${isSel ? 'true' : 'false'}"
             title="${spec.label}: λ_obs = ${lamObsStr} Å (${badgeText} for ${obsState.preset.name}), ${m.nSigma.toFixed(1)}σ — click to focus, double-click to zoom"
           >
             <div class="obs-ion-row-top">
@@ -1822,18 +2025,24 @@ export class SpectraPane {
       this.obsInBandCountEl.classList.toggle('is-empty', inBandCount === 0);
     }
 
+    let restoredRow: HTMLElement | null = null;
     this.detectIonListEl.querySelectorAll<HTMLElement>('[data-obs-ion-row]').forEach((row) => {
       const ionId = row.dataset.ionId;
       if (!ionId) return;
+      if (focusedIonId && row.dataset.obsIonRow === focusedIonId) {
+        restoredRow = row;
+      }
       row.addEventListener('click', () => {
         const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
         if (!spec) return;
         uisfx.play('select');
         this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
+        this.notifyIonFocusChange(this.selectedIonId);
         this.syncInspector();
-        this.syncDetectabilityIonRail();
+        this.syncDetectabilityIonSelection();
         this.syncSelectedHighlight();
         this.draw();
+        row.focus({ preventScroll: true });
       });
       row.addEventListener('dblclick', (e) => {
         const spec = this.getVisibleSpectra().find((s) => s.ionId === ionId);
@@ -1861,6 +2070,11 @@ export class SpectraPane {
         this.hoverReadout.classList.remove('visible');
       });
     });
+
+    this.detectIonListEl.scrollTop = prevScrollTop;
+    if (restoredRow) {
+      (restoredRow as HTMLElement).focus({ preventScroll: true });
+    }
   }
 
   private setControlsOpen(open: boolean): void {
@@ -1874,12 +2088,66 @@ export class SpectraPane {
   }
 
   private computeGridLayout(w: number, h: number, count: number): GridLayout {
-    const cols = count <= 4 ? 1 : count <= 8 ? 2 : w < 420 ? 2 : w < 680 ? 3 : 4;
+    const cols = count <= 4 ? 1 : count <= 8 ? 2 : w < 460 ? 2 : w < 680 ? 3 : 4;
     const rows = Math.max(1, Math.ceil(count / cols));
     const pad = { top: 10, right: 12, bottom: 28, left: 40 };
     const cellW = (w - pad.left - pad.right) / cols;
     const cellH = (h - pad.top - pad.bottom) / rows;
     return { cols, rows, pad, cellW, cellH };
+  }
+
+  private computeStackLayout(w: number, h: number, count: number): StackLayout {
+    const cardX = 10;
+    const cardY = 8;
+    const bottomAxisH = 36;
+    const cardW = Math.max(180, w - 20);
+    const cardH = Math.max(60, h - cardY - bottomAxisH);
+    const headerH = cardH >= 190 ? 20 : 0;
+    const leftGutterW = cardW >= 500 ? 96 : cardW >= 390 ? 84 : 68;
+    const rightGutterW = cardW >= 500 ? 82 : cardW >= 390 ? 70 : 54;
+    const plotX = cardX + leftGutterW;
+    const plotW = Math.max(80, cardW - leftGutterW - rightGutterW);
+    const stackTop = cardY + headerH;
+    const stackH = Math.max(30, cardH - headerH);
+    const stripH = stackH / Math.max(1, count);
+    return {
+      cardX,
+      cardY,
+      cardW,
+      cardH,
+      headerH,
+      leftGutterW,
+      rightGutterW,
+      plotX,
+      plotW,
+      stackTop,
+      stackH,
+      stripH,
+      count,
+    };
+  }
+
+  private hitTestStackRow(
+    x: number,
+    y: number,
+    rectW: number,
+    rectH: number,
+    ordered: IonSpectrum[],
+  ): { idx: number; layout: StackLayout; inPlot: boolean } | null {
+    if (ordered.length === 0) return null;
+    const layout = this.computeStackLayout(rectW, rectH, ordered.length);
+    if (
+      x < layout.cardX ||
+      x > layout.cardX + layout.cardW ||
+      y < layout.stackTop ||
+      y > layout.stackTop + layout.stackH
+    ) {
+      return null;
+    }
+    const idx = Math.floor((y - layout.stackTop) / layout.stripH);
+    if (idx < 0 || idx >= ordered.length) return null;
+    const inPlot = x >= layout.plotX && x <= layout.plotX + layout.plotW;
+    return { idx, layout, inPlot };
   }
 
   private hitTestSpectraCell(
@@ -2095,7 +2363,7 @@ export class SpectraPane {
       e.stopPropagation();
       this.selectedIonId = null;
       this.syncInspector();
-      this.syncDetectabilityIonRail();
+      this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
       this.draw();
     });
@@ -2185,23 +2453,8 @@ export class SpectraPane {
       this.setControlsOpen(false);
     });
     this.controlsPopover.addEventListener('click', (e) => e.stopPropagation());
-    window.addEventListener('click', () => {
-      if (this.controlsOpen) this.setControlsOpen(false);
-    });
-    window.addEventListener('keydown', (e) => {
-      if (this.zoomModal.isOpen()) return;
-      if (e.key === 'Escape') {
-        if (this.controlsOpen) {
-          this.setControlsOpen(false);
-        } else if (this.selectedIonId) {
-          this.selectedIonId = null;
-          this.syncInspector();
-          this.syncDetectabilityIonRail();
-          this.syncSelectedHighlight();
-          this.draw();
-        }
-      }
-    });
+    window.addEventListener('click', this.onWindowClickBound);
+    window.addEventListener('keydown', this.onWindowKeyDownBound);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -2229,6 +2482,9 @@ export class SpectraPane {
         }
         this.spectraContextRowEl.hidden = !isSpectra;
         this.bandFilterGroupEl.hidden = !isSpectra;
+        if (this.spectraLayoutGroupEl) {
+          this.spectraLayoutGroupEl.hidden = !isSpectra;
+        }
         this.obsControlsEl.hidden = !isDetectability;
         this.detectIonRailEl.hidden = !isDetectability;
         this.provenanceFooterEl.hidden = isAnalysis;
@@ -2257,6 +2513,14 @@ export class SpectraPane {
       });
     });
 
+    this.el.querySelectorAll<HTMLButtonElement>('[data-spectra-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next: SpectraLayoutMode = btn.dataset.spectraView === 'stack' ? 'stack' : 'grid';
+        if (next !== this.spectraLayoutMode) uisfx.play('select');
+        this.setSpectraViewMode(next);
+      });
+    });
+
     this.el.querySelector('[data-toggle="intrinsic"]')?.addEventListener('click', () => {
       const next = !store.get().spectraControls.showIntrinsic;
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -2280,7 +2544,7 @@ export class SpectraPane {
       void this.copyLatexTable();
     });
 
-    // Click-to-inspect ion subplot (both Spectra grid & Detectability ion rail)
+    // Click-to-inspect ion subplot (Grid) or click-to-zoom ion strip (Stack) & Detectability ion rail
     this.canvas.addEventListener('click', (e) => {
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -2295,7 +2559,9 @@ export class SpectraPane {
           if (hit) {
             uisfx.play('select');
             this.selectedIonId = this.selectedIonId === hit.spec.ionId ? null : hit.spec.ionId;
+            this.notifyIonFocusChange(this.selectedIonId);
             this.syncInspector();
+            this.syncDetectabilityIonSelection();
             this.syncSelectedHighlight();
             this.draw();
             return;
@@ -2304,12 +2570,24 @@ export class SpectraPane {
         return;
       }
 
+      if (this.spectraLayoutMode === 'stack') {
+        const ordered = this.getStackOrderedSpectra(visible);
+        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
+        if (!hit) return;
+        const spec = ordered[hit.idx];
+        uisfx.play('select');
+        this.openIonZoom(spec);
+        return;
+      }
+
       const hit = this.hitTestSpectraCell(x, y, rect.width, rect.height, visible);
       if (!hit) return;
       const spec = visible[hit.idx];
       uisfx.play('select');
       this.selectedIonId = this.selectedIonId === spec.ionId ? null : spec.ionId;
+      this.notifyIonFocusChange(this.selectedIonId);
       this.syncInspector();
+      this.syncDetectabilityIonSelection();
       this.syncSelectedHighlight();
       this.draw();
     });
@@ -2330,6 +2608,17 @@ export class SpectraPane {
             e.preventDefault();
             this.openIonZoom(hit.spec);
           }
+        }
+        return;
+      }
+
+      if (this.spectraLayoutMode === 'stack') {
+        const ordered = this.getStackOrderedSpectra(visible);
+        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
+        if (!hit) return;
+        e.preventDefault();
+        if (!this.zoomModal.isOpen()) {
+          this.openIonZoom(ordered[hit.idx]);
         }
         return;
       }
@@ -2385,6 +2674,54 @@ export class SpectraPane {
           this.hoverDetectPt = null;
           this.hoverReadout.classList.remove('visible');
           this.draw();
+        }
+        return;
+      }
+
+      if (this.spectraLayoutMode === 'stack') {
+        const ordered = this.getStackOrderedSpectra(visible);
+        const hit = this.hitTestStackRow(x, y, rect.width, rect.height, ordered);
+        if (hit) {
+          this.canvas.style.cursor = 'pointer';
+          const { idx, layout, inPlot } = hit;
+          const vWin = store.get().spectraControls.velWindow;
+          const spec = ordered[idx];
+          this.hoverIonIdx = idx;
+
+          if (inPlot) {
+            const localX = (x - layout.plotX) / Math.max(1, layout.plotW);
+            this.hoverVel = Math.max(-vWin, Math.min(vWin, (localX * 2 - 1) * vWin));
+            const pix = Math.max(
+              0,
+              Math.min(
+                spec.velocity.length - 1,
+                Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1)),
+              ),
+            );
+            const flux = spec.voigtFit[pix] ?? 1;
+            const refMatch = this.findMatchingRefSpectrum(spec);
+            const deltaTxt =
+              refMatch && Number.isFinite(spec.logNTotal) && Number.isFinite(refMatch.logNTotal)
+                ? `  ΔlogN=${spec.logNTotal - refMatch.logNTotal >= 0 ? '+' : ''}${(spec.logNTotal - refMatch.logNTotal).toFixed(2)}`
+                : '';
+            this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+            this.hoverReadout.classList.add('visible');
+            this.scheduleHoverHighlight(spec, this.hoverVel);
+          } else {
+            this.hoverVel = null;
+            this.hoverReadout.textContent = `${spec.label}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ  (click to zoom)`;
+            this.hoverReadout.classList.add('visible');
+            this.syncSelectedHighlight();
+          }
+          this.draw();
+        } else {
+          const hadHover = this.hoverVel !== null || this.hoverIonIdx !== null;
+          this.hoverVel = null;
+          this.hoverIonIdx = null;
+          this.canvas.style.cursor = 'default';
+          this.hoverReadout.classList.remove('visible');
+          this.syncSelectedHighlight();
+          if (hadHover) this.draw();
         }
         return;
       }
@@ -2464,7 +2801,7 @@ export class SpectraPane {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
         const compTxt =
           this.activeHosted.totalComponents > 0
-            ? `${this.activeHosted.totalComponents} Voigt comps`
+            ? `${this.activeHosted.totalComponents} comps`
             : `${this.spectra.length} ions`;
         this.provenanceDetailEl.innerHTML = `<span>${this.activeHosted.sid}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span><span class="v-sep" aria-hidden="true"></span><span>${compTxt}</span>`;
         this.provenanceDetailEl.title = `Sightline ${this.activeHosted.sid} (${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus})`;
@@ -2640,14 +2977,18 @@ export class SpectraPane {
       if (this.zoomModal.isOpen() && this.zoomIonId) {
         const refreshed = this.spectra.find((s) => s.ionId === this.zoomIonId);
         if (refreshed) {
-          this.zoomModal.update({
-            spec: refreshed,
-            hostedMeta: this.activeHosted,
-            detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
-            state: latestState,
-            sourceLabel: this.lastProvenance,
-            onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
-          });
+          this.zoomModal.update(
+            {
+              spec: refreshed,
+              ionList: this.getZoomIonList(),
+              hostedMeta: this.activeHosted,
+              detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
+              state: latestState,
+              sourceLabel: this.lastProvenance,
+              onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
+            },
+            { preserveView: true },
+          );
         }
       }
       this.draw();
@@ -2804,6 +3145,13 @@ export class SpectraPane {
     if (this.viewMode === 'detectability') {
       ctx.save();
       this.drawDetectability(ctx, w, h, visible, pal, st);
+      ctx.restore();
+      return;
+    }
+
+    if (this.spectraLayoutMode === 'stack') {
+      ctx.save();
+      this.drawVelocityStack(ctx, w, h, this.getStackOrderedSpectra(visible), pal, st);
       ctx.restore();
       return;
     }
@@ -3073,6 +3421,429 @@ export class SpectraPane {
     }
   }
 
+  private drawVelocityStack(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    ordered: IonSpectrum[],
+    pal: ThemePalette,
+    st: StudioState,
+  ): void {
+    const c = st.spectraControls;
+    const vWin = c.velWindow;
+    const layout = this.computeStackLayout(w, h, ordered.length);
+    const {
+      cardX,
+      cardY,
+      cardW,
+      cardH,
+      headerH,
+      leftGutterW,
+      rightGutterW,
+      plotX,
+      plotW,
+      stackTop,
+      stackH,
+      stripH,
+    } = layout;
+
+    const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
+    const bandColor = (band: SpectralBand): string =>
+      band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
+
+    // Outer aligned stack card
+    ctx.fillStyle = pal.cardBg;
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(cardX, cardY, cardW, cardH, 7);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clip all interior stack elements cleanly to card frame
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(cardX + 0.5, cardY + 0.5, cardW - 1, cardH - 1, 6.5);
+    ctx.clip();
+
+    // Compact column header bar
+    if (headerH > 0) {
+      ctx.fillStyle = pal.surface2;
+      ctx.fillRect(cardX, cardY, cardW, headerH);
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const hdrY = Math.round(stackTop) - 0.5;
+      ctx.moveTo(cardX, hdrY);
+      ctx.lineTo(cardX + cardW, hdrY);
+      ctx.stroke();
+
+      ctx.font = `600 10px ${UI_FONT}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textBaseline = 'middle';
+      const hdrMidY = cardY + headerH * 0.5 + 0.5;
+      ctx.textAlign = 'left';
+      ctx.fillText(leftGutterW >= 88 ? 'Ion (low → high)' : 'Ion', cardX + 9, hdrMidY);
+      ctx.textAlign = 'center';
+      ctx.fillText(plotW >= 200 ? 'Aligned Velocity Stack (click strip to zoom)' : 'Velocity Stack', plotX + plotW * 0.5, hdrMidY);
+      ctx.textAlign = 'right';
+      ctx.fillText('log N', cardX + cardW - 9, hdrMidY);
+    }
+
+    // Continuous vertical gutter hairlines
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    const leftSepX = Math.round(plotX) - 0.5;
+    const rightSepX = Math.round(plotX + plotW) + 0.5;
+    ctx.moveTo(leftSepX, stackTop);
+    ctx.lineTo(leftSepX, stackTop + stackH);
+    ctx.moveTo(rightSepX, stackTop);
+    ctx.lineTo(rightSepX, stackTop + stackH);
+    ctx.stroke();
+
+    // Shared velocity grid ticks across every strip
+    const halfV = Math.round(vWin * 0.5);
+    const vTicks = plotW >= 260 ? [-vWin, -halfV, 0, halfV, vWin] : [-vWin, 0, vWin];
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const vt of vTicks) {
+      if (vt === -vWin || vt === vWin || vt === 0) continue;
+      const gx = Math.round(mapX(vt)) + 0.5;
+      ctx.moveTo(gx, stackTop);
+      ctx.lineTo(gx, stackTop + stackH);
+    }
+    ctx.stroke();
+
+    // Shared continuous v = 0 reference line
+    ctx.save();
+    const xZero = Math.round(mapX(0)) + 0.5;
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.globalAlpha = pal.isLight ? 0.52 : 0.44;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(xZero, stackTop);
+    ctx.lineTo(xZero, stackTop + stackH);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    const lblFontSize = stripH >= 36 ? 11.5 : stripH >= 27 ? 10.5 : 9.5;
+    const badgeFontSize = stripH >= 36 ? 10.5 : stripH >= 27 ? 10 : 9;
+    const badgeH = Math.max(14, Math.min(18, stripH - 6));
+
+    // Render each aligned ion strip ordered by ionization energy
+    for (let idx = 0; idx < ordered.length; idx++) {
+      const spec = ordered[idx];
+      const y0 = stackTop + idx * stripH;
+      const yMid = y0 + stripH * 0.5;
+      const isSelected = this.selectedIonId === spec.ionId;
+      const isHovered = this.hoverIonIdx === idx;
+
+      if (isSelected) {
+        ctx.fillStyle = pal.cardBgSelected;
+        ctx.fillRect(cardX, y0, cardW, stripH);
+        ctx.fillStyle = pal.gold;
+        ctx.fillRect(cardX, y0, 2.5, stripH);
+      } else if (isHovered) {
+        ctx.save();
+        ctx.fillStyle = pal.accentSoft;
+        ctx.globalAlpha = 0.65;
+        ctx.fillRect(cardX, y0, cardW, stripH);
+        ctx.restore();
+      }
+
+      // Crisp hairline strip separator
+      if (idx > 0) {
+        ctx.strokeStyle = pal.borderHairline;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const sepY = Math.round(y0) + 0.5;
+        ctx.moveTo(cardX, sepY);
+        ctx.lineTo(cardX + cardW, sepY);
+        ctx.stroke();
+      }
+
+      const vPad = Math.max(2, Math.min(4.5, stripH * 0.12));
+      const pyTop = y0 + vPad;
+      const pyH = Math.max(6, stripH - vPad * 2);
+      const mapY = (f: number) => pyTop + (1 - Math.max(-0.08, Math.min(1.16, f)) / 1.16) * pyH;
+
+      // Subtle continuum (F = 1.0) & zero-flux (F = 0.0) hairlines inside plot region
+      ctx.save();
+      ctx.strokeStyle = pal.gridLine;
+      ctx.globalAlpha = 0.72;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      const y1Line = Math.round(mapY(1.0)) + 0.5;
+      ctx.moveTo(plotX, y1Line);
+      ctx.lineTo(plotX + plotW, y1Line);
+      ctx.stroke();
+      ctx.restore();
+
+      // Clipped spectral traces inside strip plot area
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(plotX, y0 + 1, plotW, Math.max(2, stripH - 2));
+      ctx.clip();
+
+      // 0) Pinned reference sightline overlay
+      const refSpec = this.findMatchingRefSpectrum(spec);
+      if (refSpec && refSpec.velocity.length > 1) {
+        const refFlux =
+          refSpec.intrinsic.length === refSpec.velocity.length
+            ? refSpec.intrinsic
+            : refSpec.voigtFit.length === refSpec.velocity.length
+              ? refSpec.voigtFit
+              : null;
+        if (refFlux) {
+          ctx.strokeStyle = pal.isLight
+            ? 'rgba(3, 105, 161, 0.68)'
+            : 'rgba(56, 189, 248, 0.72)';
+          ctx.lineWidth = 1.15;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          for (let i = 0; i < refSpec.velocity.length; i++) {
+            const px = mapX(refSpec.velocity[i]);
+            const py = mapY(refFlux[i]);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+
+      // 1) Noisy spectrum
+      if (c.showNoise && spec.noisy.length > 1) {
+        ctx.strokeStyle = pal.noiseStroke;
+        ctx.lineWidth = 0.95;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.noisy[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // 2) Intrinsic profile
+      if (c.showIntrinsic && spec.intrinsic.length > 1) {
+        ctx.strokeStyle = pal.intrinsicStroke;
+        ctx.lineWidth = 1.05;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.intrinsic[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // 3) Voigt fit
+      if (c.showVoigtFit && spec.voigtFit.length > 1) {
+        ctx.strokeStyle = pal.voigtStroke;
+        ctx.lineWidth = isSelected || isHovered ? 1.85 : 1.45;
+        ctx.beginPath();
+        for (let i = 0; i < spec.velocity.length; i++) {
+          const px = mapX(spec.velocity[i]);
+          const py = mapY(spec.voigtFit[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+
+      // Subtle Voigt component velocity ticks along top of strip
+      if (spec.components.length > 0 && (isSelected || isHovered || this.activeHosted !== null)) {
+        const yTickTop = y0 + 2;
+        const yTickBot = Math.min(mapY(1.02), y0 + Math.max(5, stripH * 0.18));
+        const detailComps = this.activeHosted?.componentsByIonId[spec.ionId];
+        ctx.strokeStyle = pal.gold;
+        ctx.globalAlpha = isSelected || isHovered ? 0.95 : 0.48;
+        ctx.lineWidth = isSelected ? 1.25 : 0.95;
+        for (let ci = 0; ci < spec.components.length; ci++) {
+          const comp = spec.components[ci];
+          if (comp.vCenter < -vWin || comp.vCenter > vWin) continue;
+          const cx = mapX(comp.vCenter);
+          const isLim = Boolean(detailComps?.[ci]?.isLowerLimit);
+          ctx.beginPath();
+          if (isLim) ctx.setLineDash([2, 1.5]);
+          else ctx.setLineDash([]);
+          ctx.moveTo(cx, yTickTop);
+          ctx.lineTo(cx, yTickBot);
+          ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
+      }
+      ctx.restore();
+
+      // Left-aligned ion label + band dot
+      ctx.fillStyle = bandColor(spec.band);
+      ctx.beginPath();
+      ctx.arc(cardX + 10, yMid, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+
+      const labelX = cardX + 17;
+      const maxLblW = Math.max(26, leftGutterW - 22);
+      ctx.font = `600 ${lblFontSize}px ${UI_FONT}`;
+      let leftText = spec.label;
+      if (ctx.measureText(leftText).width > maxLblW) {
+        const strippedDec = leftText.replace(/\.\d+$/, '');
+        const speciesOnly = leftText.replace(/\s+\d+(?:\.\d+)?$/, '');
+        leftText = ctx.measureText(strippedDec).width <= maxLblW ? strippedDec : speciesOnly;
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(labelX, y0 + 1, maxLblW, stripH - 2);
+      ctx.clip();
+      ctx.fillStyle = isSelected ? pal.accentText : pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(leftText, labelX, yMid + 0.5);
+      ctx.restore();
+
+      // Right-aligned log N badge
+      ctx.font = `500 ${badgeFontSize}px ${UI_FONT}`;
+      const fullBadge = `log N ${spec.logNTotal.toFixed(1)}`;
+      const medBadge = `N ${spec.logNTotal.toFixed(1)}`;
+      const shortBadge = spec.logNTotal.toFixed(1);
+      const availBadgeW = Math.max(24, rightGutterW - 12);
+      let badgeTxt = fullBadge;
+      if (ctx.measureText(badgeTxt).width + 10 > availBadgeW) {
+        badgeTxt = ctx.measureText(medBadge).width + 10 <= availBadgeW ? medBadge : shortBadge;
+      }
+      const badgeW = Math.min(availBadgeW, ctx.measureText(badgeTxt).width + 10);
+      const badgeX = cardX + cardW - 6 - badgeW;
+      const badgeY = yMid - badgeH * 0.5;
+
+      ctx.fillStyle = isSelected ? pal.accentSoft : pal.surface2;
+      ctx.strokeStyle = isSelected ? pal.accentBorder : pal.borderHairline;
+      ctx.lineWidth = 0.85;
+      ctx.beginPath();
+      ctx.roundRect(badgeX, badgeY, badgeW, badgeH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(badgeTxt, badgeX + badgeW - 5, yMid + 0.5);
+    }
+
+    // ONE continuous full-height gold vertical crosshair spanning every ion simultaneously
+    if (this.hoverVel !== null) {
+      const hx = mapX(this.hoverVel);
+      ctx.save();
+      ctx.strokeStyle = pal.gold;
+      ctx.globalAlpha = pal.isLight ? 0.16 : 0.2;
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.moveTo(hx, stackTop);
+      ctx.lineTo(hx, stackTop + stackH);
+      ctx.stroke();
+
+      ctx.globalAlpha = 0.96;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(hx, stackTop);
+      ctx.lineTo(hx, stackTop + stackH);
+      ctx.stroke();
+
+      // Highlight trace intersections at hoverVel on every strip
+      for (let idx = 0; idx < ordered.length; idx++) {
+        const spec = ordered[idx];
+        if (spec.velocity.length < 2) continue;
+        const y0 = stackTop + idx * stripH;
+        const vPad = Math.max(2, Math.min(4.5, stripH * 0.12));
+        const pyTop = y0 + vPad;
+        const pyH = Math.max(6, stripH - vPad * 2);
+        const mapY = (f: number) => pyTop + (1 - Math.max(-0.08, Math.min(1.16, f)) / 1.16) * pyH;
+        const pix = Math.max(
+          0,
+          Math.min(
+            spec.velocity.length - 1,
+            Math.round(((this.hoverVel + vWin) / (2 * vWin)) * (spec.velocity.length - 1)),
+          ),
+        );
+        const trace =
+          c.showVoigtFit && spec.voigtFit.length === spec.velocity.length
+            ? spec.voigtFit
+            : spec.intrinsic.length === spec.velocity.length
+              ? spec.intrinsic
+              : spec.noisy;
+        const py = mapY(trace[pix] ?? 1);
+        const isRowHovered = this.hoverIonIdx === idx;
+        ctx.fillStyle = pal.gold;
+        ctx.globalAlpha = isRowHovered ? 1 : 0.72;
+        ctx.beginPath();
+        ctx.arc(hx, py, isRowHovered ? 3.2 : 2, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore(); // end card clip
+
+    // ONE continuous shared velocity x-axis along the bottom
+    const axisY = cardY + cardH;
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const vt of vTicks) {
+      const tx = Math.round(mapX(vt)) + 0.5;
+      ctx.moveTo(tx, axisY);
+      ctx.lineTo(tx, axisY + 4);
+    }
+    ctx.stroke();
+
+    ctx.font = `500 11px ${UI_FONT}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textBaseline = 'alphabetic';
+    const tickLabelY = axisY + 15;
+    for (const vt of vTicks) {
+      const tx = mapX(vt);
+      const lbl = vt > 0 ? `+${vt}` : String(vt);
+      ctx.textAlign = vt === -vWin ? 'left' : vt === vWin ? 'right' : 'center';
+      ctx.fillText(lbl, tx, tickLabelY);
+    }
+
+    ctx.font = `600 11px ${UI_FONT}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    ctx.fillText('Velocity (km/s)', plotX + plotW * 0.5, axisY + 30);
+
+    // Live velocity pill on the shared x-axis when hovering
+    if (this.hoverVel !== null) {
+      const hx = mapX(this.hoverVel);
+      const vTxt = `${this.hoverVel >= 0 ? '+' : ''}${Math.round(this.hoverVel)} km/s`;
+      ctx.font = `600 10.5px ${UI_FONT}`;
+      const pillW = ctx.measureText(vTxt).width + 12;
+      const pillH = 17;
+      const pillX = Math.max(plotX, Math.min(plotX + plotW - pillW, hx - pillW * 0.5));
+      const pillY = axisY + 2;
+
+      ctx.fillStyle = pal.isLight ? '#fcfaf2' : '#1b170e';
+      ctx.strokeStyle = pal.gold;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(pillX, pillY, pillW, pillH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(vTxt, pillX + pillW * 0.5, pillY + pillH * 0.5 + 0.5);
+    }
+  }
+
   private drawDetectability(
     ctx: CanvasRenderingContext2D,
     w: number,
@@ -3320,10 +4091,24 @@ export class SpectraPane {
       });
     }
 
+    // Pre-compute current studio spectrograph operating point so facility labels never cover the gold crosshair dot
+    const rCurrent =
+      c.bandFilter === 'EUV'
+        ? c.rEUV
+        : c.bandFilter === 'X-ray'
+          ? c.rXray
+          : obsState.preset.studioBand === 'X-ray' && c.bandFilter === 'ALL'
+            ? c.rXray
+            : c.rUV;
+    const ux = mapX(rCurrent);
+    const uy = mapY(c.snr);
+
     // Draw all 7 observatory markers with de-overlapped humanist pill labels
     const placedPills: Array<{ x0: number; y0: number; x1: number; y1: number }> = [];
     const pillOverlaps = (x0: number, y0: number, x1: number, y1: number) =>
       placedPills.some((r) => x0 < r.x1 + 4 && x1 > r.x0 - 4 && y0 < r.y1 + 3 && y1 > r.y0 - 3);
+    const overlapsOperatingDot = (x0: number, y0: number, x1: number, y1: number) =>
+      x0 < ux + 12 && x1 > ux - 12 && y0 < uy + 12 && y1 > uy - 12;
 
     const facFontSize = plotW >= 340 ? 12 : 11.5;
     for (const fac of FACILITIES) {
@@ -3367,18 +4152,39 @@ export class SpectraPane {
       ctx.fill();
       ctx.stroke();
 
-      // High-contrast pill label for facility name with vertical collision avoidance
+      // High-contrast pill label for facility name with collision avoidance (pills + operating crosshair dot)
       ctx.font = `600 ${facFontSize}px ${UI_FONT}`;
       const tw = ctx.measureText(fac.label).width;
       const pillW = tw + 12;
       const pillH = 20;
-      const lx = Math.max(plotX + pillW / 2 + 6, Math.min(plotX + plotW - pillW / 2 - 6, fx + (fac.labelDx ?? 0)));
-      const baseDy = fac.labelDy ? (fac.labelDy < 0 ? -18 : 19) : -18;
-      const candidates = [baseDy, -baseDy, baseDy - 23, baseDy + 23, -baseDy - 23, -baseDy + 23];
-      let ly = Math.max(plotY + pillH / 2 + 6, Math.min(plotY + plotH - pillH / 2 - 26, fy + baseDy));
-      for (const dy of candidates) {
-        const tryY = Math.max(plotY + pillH / 2 + 6, Math.min(plotY + plotH - pillH / 2 - 26, fy + dy));
-        if (!pillOverlaps(lx - pillW / 2, tryY - pillH / 2, lx + pillW / 2, tryY + pillH / 2)) {
+      const clampLx = (cx: number) =>
+        Math.max(plotX + pillW / 2 + 6, Math.min(plotX + plotW - pillW / 2 - 6, cx));
+      const clampLy = (cy: number) =>
+        Math.max(plotY + pillH / 2 + 6, Math.min(plotY + plotH - pillH / 2 - 26, cy));
+      const baseDx = fac.labelDx ?? 0;
+      const baseDy = fac.labelDy ?? -18;
+      const candidateOffsets: Array<[number, number]> = [
+        [baseDx, baseDy],
+        [baseDx - 16, baseDy + (baseDy >= 0 ? 4 : -4)],
+        [baseDx, -baseDy],
+        [baseDx, baseDy + 24],
+        [baseDx, baseDy - 24],
+        [baseDx - 24, baseDy + 20],
+        [baseDx + 24, baseDy + 20],
+        [baseDx, -baseDy - 23],
+        [baseDx, -baseDy + 23],
+      ];
+      let lx = clampLx(fx + baseDx);
+      let ly = clampLy(fy + baseDy);
+      for (const [dx, dy] of candidateOffsets) {
+        const tryX = clampLx(fx + dx);
+        const tryY = clampLy(fy + dy);
+        const bx0 = tryX - pillW / 2;
+        const by0 = tryY - pillH / 2;
+        const bx1 = tryX + pillW / 2;
+        const by1 = tryY + pillH / 2;
+        if (!pillOverlaps(bx0, by0, bx1, by1) && !overlapsOperatingDot(bx0, by0, bx1, by1)) {
+          lx = tryX;
           ly = tryY;
           break;
         }
@@ -3401,16 +4207,6 @@ export class SpectraPane {
     }
 
     // Current studio spectrograph operating point (live gold crosshair)
-    const rCurrent =
-      c.bandFilter === 'EUV'
-        ? c.rEUV
-        : c.bandFilter === 'X-ray'
-          ? c.rXray
-          : obsState.preset.studioBand === 'X-ray' && c.bandFilter === 'ALL'
-            ? c.rXray
-            : c.rUV;
-    const ux = mapX(rCurrent);
-    const uy = mapY(c.snr);
     ctx.save();
     ctx.strokeStyle = pal.gold;
     ctx.lineWidth = 1.2;
@@ -3572,6 +4368,9 @@ export class SpectraPane {
     window.removeEventListener('message', this.onWindowMessageBound);
     window.removeEventListener('cgs:select-sightline', this.onSelectSightlineBound);
     window.removeEventListener('cgs:step-sightline', this.onStepSightlineBound);
+    window.removeEventListener('cgs:zoom-step-ion', this.onZoomStepIonBound);
+    window.removeEventListener('click', this.onWindowClickBound);
+    window.removeEventListener('keydown', this.onWindowKeyDownBound);
     this.analysisView.destroy();
   }
 }

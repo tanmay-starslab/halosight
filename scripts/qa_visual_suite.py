@@ -23,18 +23,21 @@ Chromium:
   - Observatory Presets & Redshift z simulation (Detectability -> Keck/HIRES -> z=2.0 -> in-band badges -> reset)
   - Keyboard Shortcuts overlay (`?` -> `[data-shortcuts-modal]` -> `Esc`)
   - Live SSD cache diagnostics (`GET /api/stats`) & Navigation History restore (`Alt+ArrowLeft`)
+  - Wave 11 Aligned Velocity Stack view (`[data-spectra-view='stack']` -> non-blank & 0 overlaps -> grid restore)
+  - Wave 11 Ion Zoom Caliper & Blink (`[data-zoom-next-ion]`, `[data-zoom-measure]` drag -> `[data-zoom-caliper-readout]` W_r)
+  - Wave 11 MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (36 steps total = 33 regression steps + 3 automated UX guardrails):
+Asserts (39 steps total = 36 regression steps + 3 automated UX guardrails):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
   - 0 overlapping header / colorbar / stage overlay / HUD bounding boxes
-  - 0 horizontal overflow on desktop (1440x900) and compact MacBook (1024x700) viewports
+  - 0 horizontal overflow on desktop (1440x900), MacBook 13" (1280x800), and compact MacBook (1024x700) viewports
   - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
   - UX Guardrail `zero_middle_dots`: 0 `·` (U+00B7) or `•` (U+2022) separators in visible host & 3D iframe text
   - UX Guardrail `left_3d_controls` (Jakob's Law): 3D tool rail & controls drawer docked on LEFT edge of 3D stage
@@ -1660,7 +1663,12 @@ def run_suite(args: argparse.Namespace) -> int:
             shot_file: str | None = None
             if screenshot_name and page_ref is not None:
                 shot_path = out_dir / screenshot_name
-                page_ref.screenshot(path=str(shot_path), full_page=False, animations="disabled")
+                page_ref.screenshot(
+                    path=str(shot_path),
+                    full_page=False,
+                    animations="disabled",
+                    timeout=25000,
+                )
                 shot_file = screenshot_name
             if after_screenshot is not None:
                 extra = after_screenshot()
@@ -1675,13 +1683,18 @@ def run_suite(args: argparse.Namespace) -> int:
                     details=details,
                 )
             )
-            print(f"  [PASS] {name} ({steps[-1].duration_ms:.0f} ms)")
+            print(f"  [PASS] {name} ({steps[-1].duration_ms:.0f} ms)", flush=True)
         except Exception as exc:  # noqa: BLE001
             shot_file = None
             if screenshot_name and page_ref is not None:
                 try:
                     fail_name = f"FAIL_{screenshot_name}"
-                    page_ref.screenshot(path=str(out_dir / fail_name), full_page=False, animations="disabled")
+                    page_ref.screenshot(
+                        path=str(out_dir / fail_name),
+                        full_page=False,
+                        animations="disabled",
+                        timeout=15000,
+                    )
                     shot_file = fail_name
                 except Exception:  # noqa: BLE001
                     pass
@@ -1784,7 +1797,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             }
                         })();"""
                     )
-                context.set_default_timeout(int(args.timeout * 1000))
+                context.set_default_timeout(min(int(args.timeout * 1000), 25000))
                 page = context.new_page()
 
                 def _on_console(msg: Any) -> None:
@@ -2082,19 +2095,45 @@ def run_suite(args: argparse.Namespace) -> int:
                     page.locator("[data-action='close-help']").click()
                     page.wait_for_timeout(200)
 
-                    # Step 10: Updater Modal
+                    # Step 10: Updater Modal (supports header pill/icon button OR Help/File menu item)
                     def _step_updater() -> dict[str, Any]:
-                        page.locator("[data-action='open-update']").click()
+                        opened_via = "header_button"
+                        header_btn = page.locator("[data-action='open-update']").first
+                        if header_btn.count() > 0 and header_btn.is_visible():
+                            header_btn.click()
+                        else:
+                            help_trigger = page.locator("[data-menu='help']").first
+                            file_trigger = page.locator("[data-menu='file']").first
+                            help_cmd = page.locator("[data-dropdown='help'] [data-cmd='check-updates']").first
+                            file_cmd = page.locator("[data-dropdown='file'] [data-cmd='check-updates']").first
+                            if help_trigger.count() > 0 and help_trigger.is_visible() and help_cmd.count() > 0:
+                                help_trigger.click()
+                                help_cmd.wait_for(state="visible", timeout=5000)
+                                help_cmd.click()
+                                opened_via = "help_menu"
+                            elif file_trigger.count() > 0 and file_trigger.is_visible() and file_cmd.count() > 0:
+                                file_trigger.click()
+                                file_cmd.wait_for(state="visible", timeout=5000)
+                                file_cmd.click()
+                                opened_via = "file_menu"
+                            else:
+                                raise AssertionError(
+                                    "Could not locate Updater trigger in TopHeader ([data-action='open-update']) "
+                                    "or Help/File menus ([data-cmd='check-updates'])"
+                                )
                         dialog = page.locator(
                             "[role='dialog'][aria-label='Check for Updates'], "
                             "[role='dialog'][aria-labelledby='cgs-update-title']"
                         ).first
-                        dialog.wait_for(state="visible")
+                        dialog.wait_for(state="visible", timeout=10000)
                         box = dialog.locator(".update-status-box")
                         box.wait_for(state="visible", timeout=15000)
                         status_txt = box.inner_text().strip()
                         page.wait_for_timeout(200)
-                        return {"update_status": status_txt.splitlines()[0] if status_txt else ""}
+                        return {
+                            "opened_via": opened_via,
+                            "update_status": status_txt.splitlines()[0] if status_txt else "",
+                        }
 
                     record_step(
                         "updater_modal",
@@ -2102,7 +2141,11 @@ def run_suite(args: argparse.Namespace) -> int:
                         screenshot_name="09_updater_modal.png",
                         page_ref=page,
                     )
-                    page.locator("[data-action='close-update']").click()
+                    close_upd = page.locator("[data-action='close-update']").first
+                    if close_upd.count() > 0 and close_upd.is_visible():
+                        close_upd.click()
+                    else:
+                        page.keyboard.press("Escape")
                     page.wait_for_timeout(200)
 
                     # Step 10b: Click-to-Inspect Ion Subplot -> Linked 3D Parcel Highlight (before leaving CGM)
@@ -3591,12 +3634,12 @@ def run_suite(args: argparse.Namespace) -> int:
                         ).first
                         trigger = "dblclick"
                         if expand_btn.count() > 0 and expand_btn.is_visible():
-                            expand_btn.click()
+                            expand_btn.click(timeout=25000)
                             trigger = "expand_button"
                         else:
-                            canvas.dblclick(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18})
+                            canvas.dblclick(position={"x": box["width"] * 0.18, "y": box["height"] * 0.18}, timeout=25000)
 
-                        page.locator(zoom_modal_selector).first.wait_for(state="visible", timeout=10000)
+                        page.locator(zoom_modal_selector).first.wait_for(state="visible", timeout=15000)
                         page.wait_for_timeout(300)
                         return trigger
 
@@ -3604,11 +3647,11 @@ def run_suite(args: argparse.Namespace) -> int:
                         modal = page.locator(zoom_modal_selector).first
                         if modal.count() > 0 and modal.is_visible():
                             page.keyboard.press("Escape")
-                            modal.wait_for(state="hidden", timeout=5000)
+                            modal.wait_for(state="hidden", timeout=10000)
                             page.wait_for_timeout(200)
                         close_insp = page.locator("[data-action='close-inspector']")
                         if close_insp.count() > 0 and close_insp.first.is_visible():
-                            close_insp.first.click()
+                            close_insp.first.click(timeout=10000)
                             page.wait_for_timeout(150)
 
                     # Step 28: Ion Zoom Kinematics (W_r, Δv_90, λ_rest [Å] x-axis toggle, Copy LaTeX)
@@ -3808,7 +3851,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").click()
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -3929,7 +3972,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _after_light_theme_ion_zoom() -> dict[str, Any]:
                         _close_ion_zoom_modal()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -4438,6 +4481,353 @@ def run_suite(args: argparse.Namespace) -> int:
                         page_ref=page,
                         check_overlaps=True,
                     )
+
+                    # Step 34 (Wave 11): Aligned Velocity Stack View
+                    #          (CGM Spectra -> [data-spectra-view='stack'] -> non-blank & 0 overlaps -> restore grid)
+                    def _restore_spectra_grid() -> dict[str, Any]:
+                        grid_btn = page.locator("[data-spectra-view='grid']").first
+                        if grid_btn.count() > 0 and grid_btn.is_visible():
+                            grid_btn.click()
+                            page.wait_for_timeout(300)
+                            wait_for_canvas_non_blank(page, "canvas.spectra-canvas", timeout_ms=10000)
+                        return {"restored_view": "grid"}
+
+                    def _step_velocity_stack_view() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
+                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        if cur_scale != "CGM":
+                            select_scale("CGM")
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+
+                        stack_btn = page.locator("[data-spectra-view='stack']").first
+                        stack_btn.wait_for(state="visible", timeout=10000)
+                        stack_btn.click()
+                        page.wait_for_timeout(350)
+
+                        stack_cls = stack_btn.get_attribute("class") or ""
+                        stack_pressed = stack_btn.get_attribute("aria-pressed") or ""
+                        stack_active = "active" in stack_cls or stack_pressed == "true"
+                        if not stack_active:
+                            raise AssertionError(
+                                f"[data-spectra-view='stack'] did not activate after click "
+                                f"(class={stack_cls!r}, aria-pressed={stack_pressed!r})"
+                            )
+
+                        canvas_info = wait_for_canvas_non_blank(
+                            page,
+                            "canvas.spectra-canvas",
+                            timeout_ms=12000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=30,
+                        )
+                        page.wait_for_timeout(200)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"velocity_stack_view triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "stack_active": stack_active,
+                            "canvas": canvas_info,
+                        }
+
+                    try:
+                        record_step(
+                            "velocity_stack_view",
+                            _step_velocity_stack_view,
+                            screenshot_name="velocity_stack_view.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_restore_spectra_grid,
+                        )
+                    finally:
+                        try:
+                            _restore_spectra_grid()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 35 (Wave 11): Ion Zoom Caliper & Zoom-Preserving Ion Blinking
+                    #          (HI 1216 -> [data-zoom-next-ion] -> [data-zoom-measure] + drag -> [data-zoom-caliper-readout] -> Esc)
+                    def _step_ion_zoom_caliper_blink() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        grid_btn = page.locator("[data-spectra-view='grid']").first
+                        if grid_btn.count() > 0 and grid_btn.is_visible():
+                            if "active" not in (grid_btn.get_attribute("class") or ""):
+                                grid_btn.click()
+                                page.wait_for_timeout(250)
+
+                        # Click top-left HI 1216 cell (safe in both 3-col and 4-col grids) and open Ion Zoom
+                        wait_for_spectra_canvas(page, timeout_ms=15000)
+                        canvas = page.locator("canvas.spectra-canvas").first
+                        box = canvas.bounding_box()
+                        if not box or box["width"] < 80 or box["height"] < 80:
+                            raise AssertionError("Spectra canvas bounding box unavailable for Ion Zoom Caliper")
+                        canvas.click(position={"x": box["width"] * 0.12, "y": box["height"] * 0.12})
+                        page.wait_for_timeout(250)
+
+                        expand_btn = page.locator(
+                            "[data-slot='ion-inspector'] button[data-action*='expand' i], "
+                            "[data-slot='ion-inspector'] button[data-action*='zoom' i], "
+                            "[data-slot='ion-inspector'] button:has-text('Expand'), "
+                            "[data-slot='ion-inspector'] button:has-text('Zoom')"
+                        ).first
+                        if expand_btn.count() > 0 and expand_btn.is_visible():
+                            expand_btn.click()
+                        else:
+                            canvas.dblclick(position={"x": box["width"] * 0.12, "y": box["height"] * 0.12})
+
+                        modal = page.locator(zoom_modal_selector).first
+                        modal.wait_for(state="visible", timeout=10000)
+                        page.wait_for_timeout(300)
+
+                        title_el = modal.locator("[data-slot='title-label'], .ion-zoom-title").first
+                        title_el.wait_for(state="visible", timeout=5000)
+                        initial_ion = (title_el.inner_text() or "").strip()
+                        if not initial_ion:
+                            raise AssertionError("Ion Zoom Modal opened with empty header ion title")
+
+                        # Blink to next ion via [data-zoom-next-ion] and confirm header ion updates cleanly
+                        next_ion_btn = page.locator("[data-zoom-next-ion]").first
+                        next_ion_btn.wait_for(state="visible", timeout=10000)
+                        next_ion_btn.click()
+                        page.wait_for_function(
+                            """(prev) => {
+                                const el = document.querySelector(".ion-zoom-backdrop.open [data-slot='title-label'], .ion-zoom-card [data-slot='title-label']");
+                                const cur = (el?.textContent || '').trim();
+                                return Boolean(cur && cur !== prev);
+                            }""",
+                            arg=initial_ion,
+                            timeout=6000,
+                        )
+                        page.wait_for_timeout(250)
+                        blinked_ion = (title_el.inner_text() or "").strip()
+
+                        # Activate caliper measurement mode via [data-zoom-measure]
+                        measure_btn = page.locator("[data-zoom-measure]").first
+                        measure_btn.wait_for(state="visible", timeout=10000)
+                        measure_btn.click()
+                        page.wait_for_timeout(200)
+
+                        # Drag horizontally across the flux plot region of the Ion Zoom canvas
+                        zoom_canvas = modal.locator("canvas.ion-zoom-canvas, canvas").first
+                        zoom_canvas.wait_for(state="visible", timeout=10000)
+                        cbox = zoom_canvas.bounding_box()
+                        if not cbox or cbox["width"] < 120 or cbox["height"] < 80:
+                            raise AssertionError(f"Ion Zoom canvas bounding box invalid for caliper drag: {cbox}")
+
+                        start_x = cbox["x"] + cbox["width"] * 0.30
+                        end_x = cbox["x"] + cbox["width"] * 0.66
+                        drag_y = cbox["y"] + cbox["height"] * 0.34
+                        page.mouse.move(start_x, drag_y)
+                        page.mouse.down()
+                        page.mouse.move(end_x, drag_y, steps=4)
+                        page.mouse.up()
+                        page.wait_for_timeout(300)
+
+                        readout_el = page.locator("[data-zoom-caliper-readout]").first
+                        readout_el.wait_for(state="visible", timeout=8000)
+                        readout_text = (readout_el.inner_text() or "").strip()
+                        has_wr = bool(
+                            re.search(r"(?:W[_\sᵣr]*|EW)\s*[=:]?\s*[-+]?[\d.,]+", readout_text, re.IGNORECASE)
+                        )
+                        if not readout_text or not has_wr:
+                            raise AssertionError(
+                                f"[data-zoom-caliper-readout] missing expected non-empty W_r value: {readout_text!r}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ion_zoom_caliper_blink triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "initial_ion": initial_ion,
+                            "blinked_ion": blinked_ion,
+                            "caliper_readout": readout_text,
+                        }
+
+                    def _after_ion_zoom_caliper_blink() -> dict[str, Any]:
+                        _close_ion_zoom_modal()
+                        return {"closed_with_escape": True}
+
+                    try:
+                        record_step(
+                            "ion_zoom_caliper_blink",
+                            _step_ion_zoom_caliper_blink,
+                            screenshot_name="ion_zoom_caliper.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_ion_zoom_caliper_blink,
+                        )
+                    finally:
+                        try:
+                            _close_ion_zoom_modal()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 36 (Wave 11): MacBook 13" 1280x800 Viewport Verification
+                    #          (0 overlaps, 0 px horizontal overflow, clean 3-column Spectra readability -> restore 1440x900)
+                    macbook13_viewport = {"width": 1280, "height": 800}
+
+                    def _step_macbook13_1280x800() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(300)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        grid_btn = page.locator("[data-spectra-view='grid']").first
+                        if grid_btn.count() > 0 and grid_btn.is_visible():
+                            if "active" not in (grid_btn.get_attribute("class") or ""):
+                                grid_btn.click()
+                                page.wait_for_timeout(250)
+
+                        page.set_viewport_size(macbook13_viewport)
+                        page.wait_for_timeout(500)
+
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        spec_info = wait_for_canvas_non_blank(
+                            page, "canvas.spectra-canvas", timeout_ms=15000
+                        )
+                        try:
+                            frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        page.wait_for_timeout(250)
+
+                        overlaps = check_layout_overlaps(page, "macbook13_1280x800")
+                        overflow = check_horizontal_overflow(page)
+
+                        if overlaps:
+                            overlap_violations.extend(overlaps)
+                            raise AssertionError(
+                                f"MacBook 13 1280x800 viewport has {len(overlaps)} bounding-box overlap(s): {overlaps[:3]}"
+                            )
+                        if overflow["hasOverflow"]:
+                            raise AssertionError(
+                                f"MacBook 13 1280x800 viewport has horizontal overflow: {overflow}"
+                            )
+
+                        # Verify clean 3-column Spectra readability (canvas dimensions & column width)
+                        spec_cols = page.evaluate(
+                            """() => {
+                                const c = document.querySelector('canvas.spectra-canvas');
+                                const root = document.querySelector('.spectra-root');
+                                if (!c) return null;
+                                const r = c.getBoundingClientRect();
+                                const declaredCols = Number(
+                                    c.getAttribute('data-spectra-cols') ||
+                                    root?.getAttribute('data-spectra-cols') ||
+                                    0
+                                );
+                                return {
+                                    width: Math.round(r.width),
+                                    height: Math.round(r.height),
+                                    declaredCols: Number.isFinite(declaredCols) && declaredCols > 0 ? declaredCols : null,
+                                    perColWidth3: +(r.width / 3).toFixed(1),
+                                };
+                            }"""
+                        )
+                        if not spec_cols or spec_cols["width"] < 320 or spec_cols["height"] < 360:
+                            raise AssertionError(
+                                f"Spectra canvas too cramped for clean 3-column readability at 1280x800: {spec_cols}"
+                            )
+                        if spec_cols["declaredCols"] is not None and spec_cols["declaredCols"] > 3:
+                            raise AssertionError(
+                                f"Expected <= 3 columns in Spectra at 1280x800 for readability, got {spec_cols['declaredCols']}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"macbook13_1280x800 triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "viewport": macbook13_viewport,
+                            "overlap_count": 0,
+                            "overflow": overflow,
+                            "spectra_readability": spec_cols,
+                            "spectra_canvas": spec_info,
+                        }
+
+                    def _after_macbook13_1280x800() -> dict[str, Any]:
+                        page.set_viewport_size(orig_viewport)
+                        page.wait_for_timeout(300)
+                        restored = page.evaluate(
+                            "() => ({ width: window.innerWidth, height: window.innerHeight })"
+                        )
+                        if (
+                            restored["width"] != orig_viewport["width"]
+                            or restored["height"] != orig_viewport["height"]
+                        ):
+                            raise AssertionError(
+                                f"Failed to restore viewport {orig_viewport} after macbook13_1280x800, got {restored}"
+                            )
+                        return {"restored_viewport": restored}
+
+                    try:
+                        record_step(
+                            "macbook13_1280x800",
+                            _step_macbook13_1280x800,
+                            screenshot_name="macbook13_1280x800.png",
+                            page_ref=page,
+                            after_screenshot=_after_macbook13_1280x800,
+                        )
+                    finally:
+                        try:
+                            page.set_viewport_size(orig_viewport)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()
