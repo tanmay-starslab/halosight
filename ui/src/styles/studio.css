@@ -3766,6 +3766,205 @@ input[type='range'].studio-range:focus-visible {
     padding: 1px 5px;
     white-space: nowrap;
   }
+
+  .perf-hud {
+    right: 8px;
+    bottom: 32px;
+    padding: 4px 8px;
+    gap: 6px;
+    font-size: 10px;
+  }
+}
+
+/* ===== Wave 6: Comparison Ref Pills, Export Studio & Opt-In GPU/FPS Perf HUD ===== */
+
+/* Comparison Reference Pin & Active Pills */
+[data-compare-pin],
+[data-spectra-compare-pin] {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-compare-pin].active,
+[data-spectra-compare-pin].active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+[data-compare-clear],
+[data-spectra-compare-clear] {
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background-color 150ms var(--ease-flow),
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 120ms ease;
+}
+
+[data-compare-clear]:hover,
+[data-spectra-compare-clear]:hover {
+  filter: brightness(1.08);
+}
+
+[data-theme='light'] [data-compare-clear]:hover,
+[data-theme='light'] [data-spectra-compare-clear]:hover {
+  filter: brightness(0.95);
+}
+
+/* Status Bar Subtle Perf HUD Toggle */
+.status-perf-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-size: 10px;
+  letter-spacing: 0.01em;
+}
+
+.status-perf-btn.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+[data-theme='light'] .status-perf-btn.active {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.45);
+  color: #5c3b00;
+}
+
+/* Opt-In Floating Frosted-Glass GPU/FPS Performance Telemetry Pill (#perf-hud) */
+.perf-hud {
+  position: fixed;
+  right: 12px;
+  bottom: 34px;
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 24px);
+  padding: 5px 9px 5px 11px;
+  border-radius: 999px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  color: var(--text-primary);
+  font-size: 10.5px;
+  line-height: 1.2;
+  opacity: 0;
+  transform: translate3d(0, 6px, 0) scale(0.98);
+  pointer-events: none;
+  transition:
+    opacity 160ms var(--ease-flow),
+    transform 180ms var(--ease-flow);
+}
+
+.perf-hud.visible {
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  pointer-events: auto;
+}
+
+.perf-hud-item {
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.perf-hud-fps {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.perf-hud-fps.perf-fps-good {
+  color: #4ade80;
+}
+
+.perf-hud-fps.perf-fps-warn {
+  color: #f0cb78;
+}
+
+.perf-hud-fps.perf-fps-low {
+  color: #f87171;
+}
+
+.perf-hud-renderer {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-primary);
+}
+
+.perf-hud-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.perf-hud-close {
+  width: 18px;
+  height: 18px;
+  margin-left: 1px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.perf-hud-close:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .perf-hud {
+  background: rgba(255, 255, 253, 0.94);
+  border-color: rgba(17, 19, 24, 0.22);
+  box-shadow: 0 12px 28px rgba(15, 18, 26, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .perf-hud-fps.perf-fps-good {
+  color: #15803d;
+}
+
+[data-theme='light'] .perf-hud-fps.perf-fps-warn {
+  color: #9a6508;
+}
+
+[data-theme='light'] .perf-hud-fps.perf-fps-low {
+  color: #b91c1c;
+}
+
+/* Export Studio Modal Obsidian / Alabaster Refinements & Keyboard Focus Rings */
+[data-theme='light'] .export-card {
+  background: rgba(255, 255, 253, 0.95);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+[data-theme='light'] .export-footer-bar {
+  background: rgba(247, 247, 242, 0.92);
+}
+
+[data-theme='light'] .export-status.is-error {
+  color: #b91c1c;
+}
+
+.export-card button:focus-visible,
+.perf-hud button:focus-visible,
+.status-perf-btn:focus-visible,
+[data-open-export]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3779,6 +3978,7 @@ input[type='range'].studio-range:focus-visible {
   .modal-backdrop.open,
   .modal-backdrop.open .palette-card,
   .modal-backdrop.open .help-card,
+  .modal-backdrop.open .export-card,
   .palette-backdrop.open,
   .ion-zoom-backdrop,
   .ion-zoom-card,
@@ -3786,7 +3986,8 @@ input[type='range'].studio-range:focus-visible {
   .analysis-tooltip,
   .cgs-toast,
   .cgs-dnd-overlay,
-  .cgs-dnd-card {
+  .cgs-dnd-card,
+  .perf-hud {
     animation: none !important;
     transition-duration: 1ms !important;
   }

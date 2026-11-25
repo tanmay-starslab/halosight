@@ -79,6 +79,13 @@ function fuzzyTokenScore(
   return subseq(haystack, 22);
 }
 
+export interface CommandPaletteActions {
+  onPinCompare?: () => void;
+  onClearCompare?: () => void;
+  onOpenExport?: () => void;
+  onTogglePerfHud?: () => void;
+}
+
 export class CommandPalette {
   readonly el: HTMLElement;
   private input!: HTMLInputElement;
@@ -89,7 +96,10 @@ export class CommandPalette {
   private totalMatches = 0;
   private selectedIndex = 0;
 
-  constructor(private onCastRay: () => void) {
+  constructor(
+    private onCastRay: () => void,
+    private extraActions: CommandPaletteActions = {},
+  ) {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
     this.render();
@@ -240,6 +250,42 @@ export class CommandPalette {
         uisfx.play('ray');
         this.onCastRay();
       },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Pin Reference for Comparison',
+      'Overlay current galaxy & sightline on Radial, f_c & Spectra',
+      'pin reference compare comparison overlay benchmark galaxy sightline',
+      26,
+      () => this.extraActions.onPinCompare?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Clear Comparison Reference',
+      'Remove pinned reference overlay from Analysis & Spectra',
+      'clear remove unpin comparison reference overlay',
+      24,
+      () => this.extraActions.onClearCompare?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Publication Figure / Session',
+      '⌘⇧E / ⌘S · 2×/3× PNG Composite & .cgs-session.json',
+      'export publication figure png journal paper save load session json',
+      27,
+      () => this.extraActions.onOpenExport?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle GPU/FPS Perf HUD',
+      'Opt-in WebGL2 FPS, frame time, GPU renderer & Rust RSS pill',
+      'perf hud fps gpu telemetry renderer performance monitor',
+      23,
+      () => this.extraActions.onTogglePerfHud?.(),
     );
     this.pushItem(
       items,

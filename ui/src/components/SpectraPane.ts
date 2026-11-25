@@ -9,6 +9,15 @@ import {
   type HostedComponentDetail,
   type HostedSightlineMeta,
 } from '../api/client';
+import {
+  clearPinnedRef,
+  cloneIonSpectra,
+  formatShortCompareLabel,
+  getPinnedRef,
+  setPinnedRef,
+  subscribePinnedRef,
+  type PinnedComparisonRef,
+} from '../state/comparison';
 import { store } from '../state/store';
 import type {
   CosmicObject,
@@ -276,6 +285,10 @@ export class SpectraPane {
   private sightlineNavEl!: HTMLElement;
   private sightlineIndexEl!: HTMLElement;
   private snapHostedBtn!: HTMLButtonElement;
+  private comparePinBtn!: HTMLButtonElement;
+  private compareClearBtn!: HTMLButtonElement;
+  private compareDotEl!: HTMLElement;
+  private comparePillTextEl!: HTMLElement;
   private allBandBtn!: HTMLButtonElement;
   private telemetryPillEl!: HTMLElement;
   private impactLabelEl!: HTMLElement;
@@ -283,6 +296,8 @@ export class SpectraPane {
   private controlsPopover!: HTMLElement;
   private controlsOpen = false;
   private abortCtrl: AbortController | null = null;
+  private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
+  private unsubComparison!: () => void;
   private hoverVel: number | null = null;
   private hoverIonIdx: number | null = null;
   private hoverDetectPt: { x: number; y: number } | null = null;
@@ -323,8 +338,14 @@ export class SpectraPane {
     this.render();
     this.syncControls(store.get());
     this.syncProvenance(store.get());
+    this.syncComparisonUi();
     this.syncAnalysisView(store.get());
     this.lastCastKey = this.buildCastKey(store.get());
+    this.unsubComparison = subscribePinnedRef((ref) => {
+      this.pinnedRef = ref;
+      this.syncComparisonUi();
+      this.draw();
+    });
     window.addEventListener('message', this.onWindowMessageBound);
     window.addEventListener('cgs:select-sightline', this.onSelectSightlineBound);
     window.addEventListener('cgs:step-sightline', this.onStepSightlineBound);
@@ -341,6 +362,7 @@ export class SpectraPane {
       if (changed.has('activeObject')) {
         this.activeHosted = null;
         this.syncProvenance(state);
+        this.syncComparisonUi();
       }
 
       if (needsCast) {
@@ -349,6 +371,7 @@ export class SpectraPane {
         this.scheduleCast();
       } else if (changed.has('spectraControls') || changed.has('theme') || changed.has('ray')) {
         this.syncProvenance(state);
+        this.syncComparisonUi();
         this.syncInspector();
         this.syncAnalysisView(state);
         if (this.hoverVel === null) {
@@ -357,6 +380,94 @@ export class SpectraPane {
         this.draw();
       }
     });
+  }
+
+  getAnalysisView(): AnalysisView {
+    return this.analysisView;
+  }
+
+  getCurrentSpectrumSnapshot(): PinnedComparisonRef {
+    const st = store.get();
+    const obj = st.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
+    const bKpc =
+      this.activeHosted && Number.isFinite(this.activeHosted.bKpc)
+        ? this.activeHosted.bKpc
+        : physB * bounds.toKpc;
+    const rayLabel = this.activeHosted?.sid
+      ? this.activeHosted.sid
+      : `b=${formatPhysicalLength(physB, bounds.unit, true)}`;
+
+    return {
+      id: obj.id,
+      label: obj.name,
+      suite: obj.suite,
+      scale: obj.scale,
+      bKpc,
+      rayLabel,
+      catalog: this.analysisView.getActiveCatalogEntries(),
+      spectrum: this.spectra.length > 0 ? cloneIonSpectra(this.spectra) : null,
+      pinnedAt: Date.now(),
+      unit: bounds.unit,
+      object: { ...obj },
+    };
+  }
+
+  pinCurrentAsReference(): PinnedComparisonRef {
+    const snapshot = this.getCurrentSpectrumSnapshot();
+    setPinnedRef(snapshot);
+    this.analysisView.hydrateCatalogForRef(snapshot, store.get().activeObject);
+    return snapshot;
+  }
+
+  clearReference(): void {
+    clearPinnedRef();
+  }
+
+  private findMatchingRefSpectrum(spec: IonSpectrum): IonSpectrum | null {
+    const refSpectra = this.pinnedRef?.spectrum;
+    if (!refSpectra || refSpectra.length === 0) return null;
+    const exact = refSpectra.find((rs) => rs.ionId === spec.ionId);
+    if (exact) return exact;
+    const ionPrefix = spec.label.split(' ')[0];
+    return refSpectra.find((rs) => rs.label.split(' ')[0] === ionPrefix) ?? null;
+  }
+
+  private syncComparisonUi(): void {
+    if (!this.comparePinBtn || !this.compareClearBtn) return;
+    const st = store.get();
+    const ref = this.pinnedRef;
+    const isLight = st.theme === 'light';
+    const isAnalysis = this.viewMode === 'analysis';
+    const isSameObj = Boolean(ref && ref.id === st.activeObject.id);
+
+    this.comparePinBtn.hidden = isAnalysis;
+    this.comparePinBtn.style.display = isAnalysis ? 'none' : 'inline-flex';
+    this.comparePinBtn.classList.toggle('active', isSameObj);
+    this.comparePinBtn.title = ref
+      ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
+      : 'Pin current galaxy & sightline as comparison reference';
+
+    if (ref && !isAnalysis) {
+      const shortLbl = formatShortCompareLabel(ref.label, undefined, 13);
+      this.comparePillTextEl.textContent = `Ref: ${shortLbl}`;
+      this.compareClearBtn.hidden = false;
+      this.compareClearBtn.style.display = 'inline-flex';
+      this.compareClearBtn.style.borderColor = isLight
+        ? 'rgba(3, 105, 161, 0.52)'
+        : 'rgba(56, 189, 248, 0.52)';
+      this.compareClearBtn.style.background = isLight
+        ? 'rgba(3, 105, 161, 0.11)'
+        : 'rgba(56, 189, 248, 0.14)';
+      this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
+      this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
+      const rayPart = ref.rayLabel ? ` · ${ref.rayLabel}` : '';
+      this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+    } else {
+      this.compareClearBtn.hidden = true;
+      this.compareClearBtn.style.display = 'none';
+    }
   }
 
   private handleWindowMessage(ev: MessageEvent): void {
@@ -828,6 +939,30 @@ export class SpectraPane {
               title="Return to real hosted THOR sightline spectrum"
               style="height:20px;font-size:10px;"
             >↩ Hosted</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-spectra-compare-pin
+              title="Pin current galaxy &amp; sightline as comparison reference"
+              style="height:20px;font-size:10px;display:inline-flex;align-items:center;gap:3px;padding:0 6px;"
+            >
+              <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
+              </svg>
+              <span>Pin Ref</span>
+            </button>
+            <button
+              type="button"
+              class="mini-pill-btn mono"
+              data-spectra-compare-clear
+              hidden
+              title="Clear pinned comparison reference"
+              style="height:20px;font-size:9.5px;display:none;align-items:center;gap:4px;padding:0 6px;max-width:146px;"
+            >
+              <span data-slot="spectra-compare-dot" aria-hidden="true" style="width:5.5px;height:5.5px;border-radius:50%;flex-shrink:0;"></span>
+              <span data-slot="spectra-compare-pill-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Ref: —</span>
+              <span aria-hidden="true" style="opacity:0.85;font-weight:700;">×</span>
+            </button>
           </div>
         </div>
       </div>
@@ -857,6 +992,10 @@ export class SpectraPane {
     this.sightlineNavEl = this.el.querySelector('[data-slot="sightline-nav"]')!;
     this.sightlineIndexEl = this.el.querySelector('[data-slot="sightline-index"]')!;
     this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
+    this.comparePinBtn = this.el.querySelector('[data-spectra-compare-pin]')!;
+    this.compareClearBtn = this.el.querySelector('[data-spectra-compare-clear]')!;
+    this.compareDotEl = this.el.querySelector('[data-slot="spectra-compare-dot"]')!;
+    this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
     this.telemetryPillEl = this.el.querySelector('[data-slot="telemetry-pill"]')!;
@@ -1152,6 +1291,14 @@ export class SpectraPane {
       uisfx.play('select');
       store.setCustomRayMode(false);
     });
+    this.comparePinBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.pinCurrentAsReference();
+    });
+    this.compareClearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearReference();
+    });
 
     this.controlsBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1205,6 +1352,7 @@ export class SpectraPane {
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
         this.analysisView.setVisible(isAnalysis);
+        this.syncComparisonUi();
         this.syncInspector();
         if (isAnalysis) {
           this.syncAnalysisView(store.get());
@@ -1369,7 +1517,12 @@ export class SpectraPane {
           ),
         );
         const flux = spec.voigtFit[pix] ?? 1;
-        this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
+        const refMatch = this.findMatchingRefSpectrum(spec);
+        const deltaTxt =
+          refMatch && Number.isFinite(spec.logNTotal) && Number.isFinite(refMatch.logNTotal)
+            ? `  ΔlogN=${spec.logNTotal - refMatch.logNTotal >= 0 ? '+' : ''}${(spec.logNTotal - refMatch.logNTotal).toFixed(2)}`
+            : '';
+        this.hoverReadout.textContent = `${spec.label}  v=${this.hoverVel >= 0 ? '+' : ''}${this.hoverVel.toFixed(0)} km/s  F=${flux.toFixed(3)}  logN=${spec.logNTotal.toFixed(2)}${deltaTxt}  EW=${spec.ewMilliA.toFixed(0)} mÅ`;
         this.hoverReadout.classList.add('visible');
         this.scheduleHoverHighlight(spec, this.hoverVel);
         this.draw();
@@ -1751,6 +1904,38 @@ export class SpectraPane {
       ctx.lineTo(xZero, plotY + plotH);
       ctx.stroke();
 
+      // 0) Pinned reference sightline normalized flux overlay (subtle dashed teal underneath active traces)
+      const refSpec = this.findMatchingRefSpectrum(spec);
+      if (refSpec && refSpec.velocity.length > 1) {
+        const refFlux =
+          refSpec.intrinsic.length === refSpec.velocity.length
+            ? refSpec.intrinsic
+            : refSpec.voigtFit.length === refSpec.velocity.length
+              ? refSpec.voigtFit
+              : null;
+        if (refFlux) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(plotX, plotY, plotW, plotH);
+          ctx.clip();
+          ctx.strokeStyle = pal.isLight
+            ? 'rgba(3, 105, 161, 0.68)'
+            : 'rgba(56, 189, 248, 0.72)';
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          for (let i = 0; i < refSpec.velocity.length; i++) {
+            const px = mapX(refSpec.velocity[i]);
+            const py = mapY(refFlux[i]);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+      }
+
       // 1) Noisy spectrum
       if (c.showNoise && spec.noisy.length > 1) {
         ctx.strokeStyle = pal.noiseStroke;
@@ -1843,19 +2028,41 @@ export class SpectraPane {
       const useFullLogN = pw >= 120;
       const rightLabel = useFullLogN ? fullLogN : shortLogN;
       const rightW = ctx.measureText(rightLabel).width;
+      const rightEdge = x0 + pw - 6;
 
       ctx.fillStyle = isSelected ? pal.accentText : pal.textMuted;
       ctx.textAlign = 'right';
-      ctx.fillText(rightLabel, x0 + pw - 6, y0 + 13.5);
+      ctx.fillText(rightLabel, rightEdge, y0 + 13.5);
 
       const leftX = x0 + 15;
       const gap = 4;
-      const maxLeftW = Math.max(20, pw - 15 - 6 - rightW - gap);
 
       ctx.font = '600 9.5px Inter, sans-serif';
       let leftLabel = spec.label;
+      const compactLeftLabel = leftLabel.replace(/\.\d+$/, '');
+      const compactLeftW = ctx.measureText(compactLeftLabel).width;
+
+      // Render non-overlapping ΔlogN delta when a matching reference spectrum is pinned and space permits
+      let reservedRightW = rightW + gap;
+      if (refSpec && Number.isFinite(spec.logNTotal) && Number.isFinite(refSpec.logNTotal)) {
+        const dLogN = spec.logNTotal - refSpec.logNTotal;
+        const deltaLabel = `Δ${dLogN >= 0 ? '+' : ''}${dLogN.toFixed(2)}`;
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        const deltaW = ctx.measureText(deltaLabel).width;
+        const deltaRightGap = 5;
+        const deltaLeftGap = 6;
+        if (leftX + compactLeftW + deltaLeftGap + deltaW + deltaRightGap + rightW <= rightEdge) {
+          ctx.fillStyle = pal.isLight ? '#0369a1' : '#38bdf8';
+          ctx.textAlign = 'right';
+          ctx.fillText(deltaLabel, rightEdge - rightW - deltaRightGap, y0 + 13.5);
+          reservedRightW = rightW + deltaRightGap + deltaW + deltaLeftGap;
+        }
+      }
+
+      const maxLeftW = Math.max(20, rightEdge - leftX - reservedRightW);
+      ctx.font = '600 9.5px Inter, sans-serif';
       if (ctx.measureText(leftLabel).width > maxLeftW) {
-        leftLabel = leftLabel.replace(/\.\d+$/, '');
+        leftLabel = compactLeftLabel;
       }
       ctx.save();
       ctx.beginPath();
@@ -2344,5 +2551,19 @@ export class SpectraPane {
       showRail,
       railRows,
     };
+  }
+
+  destroy(): void {
+    this.unsubComparison();
+    this.abortCtrl?.abort();
+    this.cancelHoverHighlight();
+    if (this.prefetchTimer !== null) {
+      window.clearTimeout(this.prefetchTimer);
+      this.prefetchTimer = null;
+    }
+    window.removeEventListener('message', this.onWindowMessageBound);
+    window.removeEventListener('cgs:select-sightline', this.onSelectSightlineBound);
+    window.removeEventListener('cgs:step-sightline', this.onStepSightlineBound);
+    this.analysisView.destroy();
   }
 }

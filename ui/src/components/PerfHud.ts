@@ -1,0 +1,312 @@
+export interface GpuTelemetryData {
+  fps: number;
+  frameMs: number;
+  renderer: string;
+}
+
+type VisibilityListener = (visible: boolean) => void;
+
+const MAX_RENDERER_LEN = 30;
+const IFRAME_TELEMETRY_TTL_MS = 2500;
+const RAF_SAMPLE_WINDOW = 24;
+const RAF_UPDATE_INTERVAL_MS = 220;
+
+function trimRendererString(raw: string): string {
+  const cleaned = raw.trim();
+  if (!cleaned) return 'WebGL2';
+
+  let label = cleaned;
+  // Unwrap Chromium ANGLE strings like:
+  // "ANGLE (Apple, ANGLE Metal Renderer: Apple M3 Max, Unspecified Version)"
+  // "ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  // "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+  const angleMatch = label.match(/^ANGLE\s*\((.+)\)$/i);
+  if (angleMatch) {
+    const inner = angleMatch[1];
+    const parts = inner
+      .split(',')
+      .map((p) => p.trim())
+      .filter(
+        (p) =>
+          p.length > 0 &&
+          !/^unspecified version$/i.test(p) &&
+          !/^(d3d11|d3d9|opengl\s+[\d.]+|metal)$/i.test(p),
+      );
+    const preferred =
+      parts.find((p) => /renderer:|geforce|radeon|apple|intel|arc|quadro|rtx|gtx|swiftshader|llvmpipe|adreno|mali/i.test(p)) ??
+      parts[1] ??
+      parts[0] ??
+      inner;
+    label = preferred.replace(/^ANGLE\s+Metal\s+Renderer:\s*/i, '');
+  }
+
+  label = label
+    .replace(/\bDirect3D\d+\s+vs_\d+_\d+\s+ps_\d+_\d+/gi, '')
+    .replace(/\(\s*0x[0-9a-f]+\s*\)/gi, '')
+    .replace(/Vulkan\s+[\d.]+\s*\(([^)]+)\)/gi, '$1')
+    .replace(/\s+/g, ' ')
+    .replace(/^[,\s-]+|[,\s-]+$/g, '')
+    .trim();
+
+  if (!label) label = cleaned;
+  if (label.length <= MAX_RENDERER_LEN) return label;
+  return `${label.slice(0, MAX_RENDERER_LEN - 1).trimEnd()}…`;
+}
+
+function probeHostWebglRenderer(): string {
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
+    if (!gl) return 'WebGL2';
+    let renderer = '';
+    const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
+    if (debugInfo) {
+      const unmasked = gl.getParameter(debugInfo.UNMASKED_RENDERER_WEBGL);
+      if (typeof unmasked === 'string' && unmasked.trim()) {
+        renderer = unmasked.trim();
+      }
+    }
+    if (!renderer) {
+      const basic = gl.getParameter(gl.RENDERER);
+      if (typeof basic === 'string' && basic.trim()) {
+        renderer = basic.trim();
+      }
+    }
+    const loseCtx = gl.getExtension('WEBGL_lose_context');
+    if (loseCtx && typeof loseCtx.loseContext === 'function') {
+      loseCtx.loseContext();
+    }
+    return renderer || 'WebGL2';
+  } catch {
+    return 'WebGL2';
+  }
+}
+
+export class PerfHud {
+  readonly el: HTMLElement;
+
+  private fpsEl!: HTMLElement;
+  private frameMsEl!: HTMLElement;
+  private rendererEl!: HTMLElement;
+  private memEl!: HTMLElement;
+
+  private visible = false;
+  private fps = 60;
+  private frameMs = 16.7;
+  private rawRenderer = '';
+  private memoryMb = 0;
+
+  private lastIframeUpdateMs = 0;
+  private hostRendererProbed = false;
+
+  private rafId: number | null = null;
+  private rafLastTs = 0;
+  private rafLastEmitTs = 0;
+  private rafDeltas: number[] = [];
+
+  private visibilityListeners = new Set<VisibilityListener>();
+
+  constructor() {
+    this.el = document.createElement('aside');
+    this.el.id = 'perf-hud';
+    this.el.className = 'perf-hud';
+    this.el.setAttribute('data-perf-hud', '');
+    this.el.setAttribute('role', 'status');
+    this.el.setAttribute('aria-label', 'GPU and FPS Performance Telemetry');
+    this.el.setAttribute('aria-live', 'off');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.hidden = true;
+
+    this.render();
+    this.syncDisplay();
+  }
+
+  private render(): void {
+    this.el.innerHTML = `
+      <div class="perf-hud-item perf-hud-fps mono" data-slot="perf-fps" title="Frames per second">60 FPS</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-framems" title="Rolling frame time (ms)">16.7 ms</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item perf-hud-renderer mono" data-slot="perf-renderer" title="Active WebGL2 Renderer">WebGL2</div>
+      <span class="perf-hud-sep" aria-hidden="true"></span>
+      <div class="perf-hud-item mono" data-slot="perf-mem" title="Embedded Rust server RSS memory">-- MB</div>
+      <button
+        type="button"
+        class="perf-hud-close"
+        data-action="close-perf-hud"
+        aria-label="Hide GPU/FPS Performance HUD"
+        title="Hide Performance HUD"
+      >&times;</button>
+    `;
+
+    this.fpsEl = this.el.querySelector('[data-slot="perf-fps"]')!;
+    this.frameMsEl = this.el.querySelector('[data-slot="perf-framems"]')!;
+    this.rendererEl = this.el.querySelector('[data-slot="perf-renderer"]')!;
+    this.memEl = this.el.querySelector('[data-slot="perf-mem"]')!;
+
+    this.el.querySelector('[data-action="close-perf-hud"]')?.addEventListener('click', () => {
+      this.setVisible(false);
+    });
+  }
+
+  isVisible(): boolean {
+    return this.visible;
+  }
+
+  toggle(): boolean {
+    this.setVisible(!this.visible);
+    return this.visible;
+  }
+
+  setVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.visible === next) return;
+    this.visible = next;
+
+    this.el.hidden = !next;
+    this.el.classList.toggle('visible', next);
+    this.el.setAttribute('aria-hidden', String(!next));
+
+    if (next) {
+      this.ensureRendererDetected();
+      this.syncDisplay();
+      this.startFallbackRaf();
+    } else {
+      this.stopFallbackRaf();
+    }
+
+    for (const cb of this.visibilityListeners) {
+      try {
+        cb(this.visible);
+      } catch {
+        // isolate listener failures
+      }
+    }
+  }
+
+  updateGpuTelemetry(data: GpuTelemetryData): void {
+    const validFps = Number.isFinite(data.fps) && data.fps > 0 ? data.fps : 0;
+    const validFrameMs =
+      Number.isFinite(data.frameMs) && data.frameMs > 0
+        ? data.frameMs
+        : validFps > 0
+          ? 1000 / validFps
+          : 0;
+
+    if (validFps > 0) {
+      this.fps = validFps;
+    }
+    if (validFrameMs > 0) {
+      this.frameMs = validFrameMs;
+    }
+    if (typeof data.renderer === 'string' && data.renderer.trim().length > 0) {
+      this.rawRenderer = data.renderer.trim();
+      this.hostRendererProbed = true;
+    }
+    this.lastIframeUpdateMs = performance.now();
+
+    if (this.visible) {
+      this.syncDisplay();
+    }
+  }
+
+  updateMemoryMb(mb: number): void {
+    if (!Number.isFinite(mb) || mb < 0) return;
+    this.memoryMb = mb;
+    if (this.visible) {
+      this.syncDisplay();
+    }
+  }
+
+  onVisibilityChange(cb: VisibilityListener): () => void {
+    this.visibilityListeners.add(cb);
+    return () => {
+      this.visibilityListeners.delete(cb);
+    };
+  }
+
+  destroy(): void {
+    this.stopFallbackRaf();
+    this.visibilityListeners.clear();
+    this.el.remove();
+  }
+
+  private ensureRendererDetected(): void {
+    if (this.rawRenderer || this.hostRendererProbed) return;
+    this.hostRendererProbed = true;
+    this.rawRenderer = probeHostWebglRenderer();
+  }
+
+  private startFallbackRaf(): void {
+    if (this.rafId !== null) return;
+    this.rafLastTs = 0;
+    this.rafLastEmitTs = 0;
+    this.rafDeltas = [];
+
+    const tick = (now: number) => {
+      if (!this.visible) {
+        this.rafId = null;
+        return;
+      }
+
+      if (this.rafLastTs > 0) {
+        const dt = now - this.rafLastTs;
+        if (dt > 0.5 && dt < 2000) {
+          this.rafDeltas.push(dt);
+          if (this.rafDeltas.length > RAF_SAMPLE_WINDOW) {
+            this.rafDeltas.shift();
+          }
+        }
+      }
+      this.rafLastTs = now;
+
+      const iframeFresh =
+        this.lastIframeUpdateMs > 0 && now - this.lastIframeUpdateMs < IFRAME_TELEMETRY_TTL_MS;
+
+      if (
+        !iframeFresh &&
+        this.rafDeltas.length > 0 &&
+        (this.rafLastEmitTs === 0 || now - this.rafLastEmitTs >= RAF_UPDATE_INTERVAL_MS)
+      ) {
+        const avgMs = this.rafDeltas.reduce((acc, v) => acc + v, 0) / this.rafDeltas.length;
+        const measuredFps = avgMs > 0 ? Math.min(240, 1000 / avgMs) : 60;
+        this.frameMs = avgMs;
+        this.fps = measuredFps;
+        this.rafLastEmitTs = now;
+        this.ensureRendererDetected();
+        this.syncDisplay();
+      }
+
+      this.rafId = window.requestAnimationFrame(tick);
+    };
+
+    this.rafId = window.requestAnimationFrame(tick);
+  }
+
+  private stopFallbackRaf(): void {
+    if (this.rafId !== null) {
+      window.cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    this.rafLastTs = 0;
+    this.rafLastEmitTs = 0;
+    this.rafDeltas = [];
+  }
+
+  private syncDisplay(): void {
+    const roundedFps = Math.max(1, Math.round(this.fps));
+    this.fpsEl.textContent = `${roundedFps} FPS`;
+    this.fpsEl.classList.toggle('perf-fps-good', roundedFps >= 45);
+    this.fpsEl.classList.toggle('perf-fps-warn', roundedFps >= 20 && roundedFps < 45);
+    this.fpsEl.classList.toggle('perf-fps-low', roundedFps < 20);
+
+    const frameText = this.frameMs >= 100 ? `${Math.round(this.frameMs)} ms` : `${this.frameMs.toFixed(1)} ms`;
+    this.frameMsEl.textContent = frameText;
+
+    const fullRenderer = this.rawRenderer || 'WebGL2';
+    this.rendererEl.textContent = trimRendererString(fullRenderer);
+    this.rendererEl.title = `WebGL2 Renderer: ${fullRenderer}`;
+
+    this.memEl.textContent = this.memoryMb > 0 ? `${Math.round(this.memoryMb)} MB` : '-- MB';
+  }
+}

@@ -10,6 +10,16 @@ import {
   type HostedSightlineMeta,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import {
+  clearPinnedRef,
+  cloneIonSpectra,
+  formatShortCompareLabel,
+  getPinnedRef,
+  patchPinnedRef,
+  setPinnedRef,
+  subscribePinnedRef,
+  type PinnedComparisonRef,
+} from '../state/comparison';
 import type {
   AnalysisIonKey,
   CosmicObject,
@@ -121,6 +131,14 @@ interface AnalysisPalette {
   phaseWarm: string;
   phaseHot: string;
   r200Stroke: string;
+  compareLine: string;
+  compareBandFill: string;
+  compareBandStroke: string;
+  compareText: string;
+  activeCompareLine: string;
+  activeCompareBandFill: string;
+  activeCompareBandStroke: string;
+  activeCompareText: string;
 }
 
 interface PlotRect {
@@ -329,6 +347,14 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     phaseWarm: isLight ? '#d97706' : '#fbbf24',
     phaseHot: isLight ? '#dc2626' : '#f87171',
     r200Stroke: isLight ? 'rgba(154, 101, 8, 0.45)' : 'rgba(220, 168, 67, 0.42)',
+    compareLine: isLight ? '#0369a1' : '#38bdf8',
+    compareBandFill: isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)',
+    compareBandStroke: isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.34)',
+    compareText: isLight ? '#0369a1' : '#38bdf8',
+    activeCompareLine: isLight ? '#9a6508' : '#fbbf24',
+    activeCompareBandFill: isLight ? 'rgba(154, 101, 8, 0.13)' : 'rgba(251, 191, 36, 0.14)',
+    activeCompareBandStroke: isLight ? 'rgba(154, 101, 8, 0.36)' : 'rgba(251, 191, 36, 0.36)',
+    activeCompareText: isLight ? '#784900' : '#fbbf24',
   };
 }
 
@@ -548,6 +574,10 @@ export class AnalysisView {
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
   private countPillEl!: HTMLElement;
+  private comparePinBtn!: HTMLButtonElement;
+  private compareClearBtn!: HTMLButtonElement;
+  private compareDotEl!: HTMLElement;
+  private comparePillTextEl!: HTMLElement;
   private gridEl!: HTMLElement;
   private radialCanvas!: HTMLCanvasElement;
   private radialCtx!: CanvasRenderingContext2D;
@@ -555,6 +585,7 @@ export class AnalysisView {
   private phaseCtx!: CanvasRenderingContext2D;
   private tooltipEl!: HTMLElement;
   private resizeObserver: ResizeObserver;
+  private unsubComparison: () => void;
 
   private callbacks: AnalysisViewCallbacks;
   private analysisMode: AnalysisSubMode = 'radial-phase';
@@ -572,6 +603,7 @@ export class AnalysisView {
   private activeCatalogBaseUrl: string | null = null;
   private catalogAbort: AbortController | null = null;
   private samplesAbort: AbortController | null = null;
+  private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
   private radialPoints: RadialSightlinePoint[] = [];
   private radialIsEstimated = false;
@@ -596,11 +628,121 @@ export class AnalysisView {
 
     this.render();
     this.bindEvents();
+    this.syncComparisonUi();
+
+    this.unsubComparison = subscribePinnedRef((ref) => {
+      this.pinnedRef = ref;
+      this.syncComparisonUi();
+      if (this.isVisible) {
+        this.draw();
+      }
+    });
 
     this.resizeObserver = new ResizeObserver(() => {
       if (this.isVisible) this.resize();
     });
     this.resizeObserver.observe(this.gridEl);
+  }
+
+  pinCurrentAsReference(): PinnedComparisonRef | null {
+    const u = this.lastUpdate;
+    if (!u) return null;
+
+    const obj = u.state.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, u.state.ray.impactB * bounds.halfBox));
+    const bKpc =
+      u.activeHosted && Number.isFinite(u.activeHosted.bKpc)
+        ? u.activeHosted.bKpc
+        : physB * bounds.toKpc;
+    const rayLabel = u.activeHosted?.sid
+      ? u.activeHosted.sid
+      : `b=${formatPhysicalLength(physB, bounds.unit, true)}`;
+
+    const catalogEntries = this.activeCatalog ? [...this.activeCatalog.entries] : [];
+    const fallbackRadial =
+      catalogEntries.length === 0 && this.radialPoints.length > 0
+        ? {
+            ion: this.selectedIon,
+            points: this.radialPoints.map((p) => ({ ...p })),
+          }
+        : undefined;
+
+    const ref: PinnedComparisonRef = {
+      id: obj.id,
+      label: obj.name,
+      suite: obj.suite,
+      scale: obj.scale,
+      bKpc,
+      rayLabel,
+      catalog: catalogEntries,
+      spectrum: u.spectra.length > 0 ? cloneIonSpectra(u.spectra) : null,
+      pinnedAt: Date.now(),
+      unit: bounds.unit,
+      object: { ...obj },
+      fallbackRadial,
+    };
+
+    setPinnedRef(ref);
+    if (catalogEntries.length === 0) {
+      this.hydrateCatalogForRef(ref, obj);
+    }
+    return ref;
+  }
+
+  clearReference(): void {
+    clearPinnedRef();
+  }
+
+  getActiveCatalogEntries(): HostedSightlineEntry[] {
+    return this.activeCatalog ? [...this.activeCatalog.entries] : [];
+  }
+
+  hydrateCatalogForRef(ref: PinnedComparisonRef, object: CosmicObject): void {
+    if (ref.catalog.length > 0) return;
+    const baseUrl = resolveHostedBaseUrl(object);
+    if (!baseUrl) return;
+    const expectedTs = ref.pinnedAt;
+    void fetchCatalogCached(baseUrl)
+      .then((cat) => {
+        if (!cat || cat.entries.length === 0) return;
+        patchPinnedRef(expectedTs, { catalog: [...cat.entries] });
+      })
+      .catch(() => {
+        // ignore offline / aborted catalog fetch
+      });
+  }
+
+  private syncComparisonUi(): void {
+    if (!this.comparePinBtn || !this.compareClearBtn) return;
+    const ref = this.pinnedRef;
+    const isLight = this.lastUpdate?.state.theme === 'light';
+    const isSameObj = Boolean(ref && this.lastUpdate && ref.id === this.lastUpdate.state.activeObject.id);
+
+    this.comparePinBtn.classList.toggle('active', isSameObj);
+    this.comparePinBtn.title = ref
+      ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
+      : 'Pin current galaxy & sightline as comparison reference';
+
+    if (ref) {
+      const shortLbl = formatShortCompareLabel(ref.label, undefined, 14);
+      this.comparePillTextEl.textContent = `Ref: ${shortLbl}`;
+      this.compareClearBtn.hidden = false;
+      this.compareClearBtn.style.display = 'inline-flex';
+      this.compareClearBtn.style.borderColor = isLight
+        ? 'rgba(3, 105, 161, 0.52)'
+        : 'rgba(56, 189, 248, 0.52)';
+      this.compareClearBtn.style.background = isLight
+        ? 'rgba(3, 105, 161, 0.11)'
+        : 'rgba(56, 189, 248, 0.14)';
+      this.compareClearBtn.style.color = isLight ? '#0c4a6e' : '#e0f2fe';
+      this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
+      const rayPart = ref.rayLabel ? ` · ${ref.rayLabel}` : '';
+      this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+    } else {
+      this.compareClearBtn.hidden = true;
+      this.compareClearBtn.style.display = 'none';
+    }
   }
 
   setVisible(visible: boolean): void {
@@ -637,6 +779,7 @@ export class AnalysisView {
     }
 
     const nextRayKey = this.buildRaySig(payload);
+    this.syncComparisonUi();
     if (this.isVisible) {
       this.ensureDataLoaded(nextRayKey !== prevRayKey);
       this.rebuildPlotsData();
@@ -722,6 +865,29 @@ export class AnalysisView {
             <button type="button" class="segmented-btn active" data-phase-color="metallicity" title="Color gas parcels by log10(Z/Zsun)">log Z/Z☉</button>
             <button type="button" class="segmented-btn" data-phase-color="phase" title="Color gas parcels by Cold / Warm / Hot phase">T Phase</button>
           </div>
+          <button
+            type="button"
+            class="analysis-chip"
+            data-compare-pin
+            title="Pin current galaxy &amp; sightline as comparison reference"
+          >
+            <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
+            </svg>
+            <span>Pin Ref</span>
+          </button>
+          <button
+            type="button"
+            class="analysis-chip active mono"
+            data-compare-clear
+            hidden
+            style="display:none;max-width:168px;"
+            title="Clear pinned comparison reference"
+          >
+            <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
+            <span data-slot="compare-pill-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Ref: —</span>
+            <span aria-hidden="true" style="opacity:0.85;font-weight:700;margin-left:1px;">×</span>
+          </button>
           <button
             type="button"
             class="analysis-chip"
@@ -813,6 +979,10 @@ export class AnalysisView {
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
     this.countPillEl = this.el.querySelector('[data-slot="ray-count"]')!;
+    this.comparePinBtn = this.el.querySelector('[data-compare-pin]')!;
+    this.compareClearBtn = this.el.querySelector('[data-compare-clear]')!;
+    this.compareDotEl = this.el.querySelector('[data-slot="compare-dot"]')!;
+    this.comparePillTextEl = this.el.querySelector('[data-slot="compare-pill-text"]')!;
     this.gridEl = this.el.querySelector('[data-slot="analysis-grid"]')!;
     this.radialCanvas = this.el.querySelector('[data-slot="radial-canvas"]')!;
     this.radialCtx = this.radialCanvas.getContext('2d')!;
@@ -938,6 +1108,16 @@ export class AnalysisView {
         });
         this.draw();
       });
+    });
+
+    this.comparePinBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      this.pinCurrentAsReference();
+    });
+
+    this.compareClearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearReference();
     });
 
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
@@ -1791,6 +1971,103 @@ export class AnalysisView {
     this.phaseParcels = parcels;
   }
 
+  private buildRefRadialPoints(
+    ref: PinnedComparisonRef,
+    ionKey: AnalysisIonKey,
+    targetUnit: CosmicObject['unit'],
+  ): RadialSightlinePoint[] {
+    const toKpc = unitToKpcFactor(targetUnit);
+    if (ref.catalog.length > 0) {
+      const refObj: CosmicObject = ref.object ?? {
+        id: ref.id,
+        name: ref.label,
+        scale: ref.scale,
+        suite: ref.suite,
+        redshift: 0,
+        massLabel: '',
+        boxSize: 320,
+        unit: ref.unit ?? targetUnit,
+        cells: 0,
+      };
+      const pts: RadialSightlinePoint[] = [];
+      for (let i = 0; i < ref.catalog.length; i++) {
+        const entry = ref.catalog[i];
+        const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
+        const bPhys = toKpc > 0 ? bKpc / toKpc : bKpc;
+        const directLogN = entry.logN?.[ionKey] ?? entry.logN_aod?.[ionKey];
+        let logN: number | null =
+          typeof directLogN === 'number' && Number.isFinite(directLogN) && directLogN > 0
+            ? directLogN
+            : null;
+        let isEstimated = false;
+        if (logN === null) {
+          logN = estimateMissingIonLogN(entry, ionKey, refObj);
+          isEstimated = logN !== null;
+        }
+        if (logN === null || !Number.isFinite(logN)) continue;
+
+        pts.push({
+          id: entry.id,
+          index: i,
+          bPhys,
+          bKpc,
+          logN,
+          azimuthDeg: Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0,
+          inclinationDeg:
+            typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
+              ? entry.inclination_deg
+              : orientationToIncDeg(entry.orientation),
+          orientation: entry.orientation || 'random',
+          isActive: false,
+          isStarred: Boolean(entry.star || entry.showcase),
+          isEstimated,
+          nComp: entry.ions?.[ionKey]?.n_comp ?? entry.n_fit?.[ionKey] ?? 0,
+        });
+      }
+      return pts;
+    }
+
+    if (ref.fallbackRadial && ref.fallbackRadial.ion === ionKey && ref.fallbackRadial.points.length > 0) {
+      return ref.fallbackRadial.points
+        .filter((p) => p.id !== 'custom-ray' && p.id !== 'active-ray')
+        .map((p) => ({
+          ...p,
+          bPhys: toKpc > 0 ? p.bKpc / toKpc : p.bKpc,
+          isActive: false,
+        }));
+    }
+
+    return [];
+  }
+
+  private computeRunningIqrProfile(
+    pts: RadialSightlinePoint[],
+  ): Array<{ b: number; p25: number; med: number; p75: number }> {
+    if (pts.length < 4) return [];
+    const sorted = [...pts].sort((a, b) => a.bPhys - b.bPhys);
+    const bMin = sorted[0].bPhys;
+    const bMax = sorted[sorted.length - 1].bPhys;
+    if (!(bMax > bMin)) return [];
+
+    const nBins = Math.max(5, Math.min(10, Math.floor(sorted.length / 7)));
+    const out: Array<{ b: number; p25: number; med: number; p75: number }> = [];
+    for (let i = 0; i < nBins; i++) {
+      const i0 = Math.floor((i * sorted.length) / nBins);
+      const i1 = Math.max(i0 + 1, Math.floor(((i + 1) * sorted.length) / nBins));
+      const slice = sorted.slice(i0, i1);
+      if (slice.length === 0) continue;
+      const bVals = slice.map((p) => p.bPhys).sort((a, b) => a - b);
+      const nVals = slice.map((p) => p.logN).sort((a, b) => a - b);
+      out.push({
+        b: quantileSorted(bVals, 0.5),
+        p25: quantileSorted(nVals, 0.25),
+        med: quantileSorted(nVals, 0.5),
+        p75: quantileSorted(nVals, 0.75),
+      });
+    }
+    return out;
+  }
+
   private computeRunningProfile(
     pts: RadialSightlinePoint[],
   ): Array<{ b: number; p16: number; med: number; p84: number }> {
@@ -1930,6 +2207,9 @@ export class AnalysisView {
       const modeTxt = isFc
         ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
         : ionOpt.label;
+      const refTxt = this.pinnedRef
+        ? ` · vs Ref: ${formatShortCompareLabel(this.pinnedRef.label, this.pinnedRef.rayLabel, 18)}`
+        : '';
       ctx.fillStyle = pal.cardBg;
       ctx.fillRect(0, 0, w, headerH);
       ctx.strokeStyle = pal.borderHairline;
@@ -1943,7 +2223,7 @@ export class AnalysisView {
       ctx.fillStyle = pal.textPrimary;
       ctx.textBaseline = 'middle';
       ctx.fillText(
-        `Cosmic Gas Studio · ${st.activeObject.name} (${st.activeObject.scale}) · ${modeTxt}${activeTxt}`,
+        `Cosmic Gas Studio · ${st.activeObject.name} (${st.activeObject.scale}) · ${modeTxt}${refTxt}${activeTxt}`,
         12,
         headerH / 2,
       );
@@ -2024,6 +2304,12 @@ export class AnalysisView {
       h: Math.max(40, card.h - 56),
     };
 
+    // Compute optional pinned reference radial median + IQR profile
+    const ref = this.pinnedRef;
+    const refPts = ref ? this.buildRefRadialPoints(ref, this.selectedIon, bounds.unit) : [];
+    const refProfile = refPts.length >= 4 ? this.computeRunningIqrProfile(refPts) : [];
+    const hasRefOverlay = ref !== null && refProfile.length >= 2;
+
     // Determine data ranges
     let dataBMax = bounds.maxImpact;
     let dataYMin = Infinity;
@@ -2032,6 +2318,17 @@ export class AnalysisView {
       if (p.bPhys > dataBMax) dataBMax = p.bPhys;
       if (p.logN < dataYMin) dataYMin = p.logN;
       if (p.logN > dataYMax) dataYMax = p.logN;
+    }
+    if (hasRefOverlay && ref) {
+      let refBMax = 0;
+      for (const rp of refProfile) {
+        if (rp.b > refBMax) refBMax = rp.b;
+        if (rp.p25 < dataYMin) dataYMin = rp.p25;
+        if (rp.p75 > dataYMax) dataYMax = rp.p75;
+      }
+      if ((ref.scale === obj.scale || refBMax <= bounds.maxImpact * 4) && refBMax > dataBMax) {
+        dataBMax = refBMax;
+      }
     }
     const bMin = 0;
     const bMax = Math.max(1e-3, dataBMax * 1.05);
@@ -2051,25 +2348,77 @@ export class AnalysisView {
     const mapX = (b: number) => plot.x + ((b - bMin) / Math.max(1e-9, bMax - bMin)) * plot.w;
     const mapY = (logN: number) => plot.y + (1 - (logN - yMin) / Math.max(1e-9, yMax - yMin)) * plot.h;
 
-    // Header title + compact inline legend
-    ctx.font = '600 10.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textPrimary;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    const titleStr = `Radial Column Density · log₁₀ N(${this.selectedIon}) vs. b`;
-    ctx.fillText(titleStr, plot.x, card.y + 15.5);
+    // Header title + non-overlapping compact top-right legend
+    const fullTitleStr = `Radial Column Density · log₁₀ N(${this.selectedIon}) vs. b`;
+    const midTitleStr = `Radial · log₁₀ N(${this.selectedIon}) vs. b`;
+    const shortTitleStr = `log₁₀ N(${this.selectedIon}) vs. b`;
+    const rightEdge = card.x + card.w - 12;
 
-    // Compact right legend inside card header
-    if (card.w >= 360) {
-      ctx.textAlign = 'right';
-      ctx.font = '500 9px "JetBrains Mono", monospace';
-      const rightEdge = card.x + card.w - 12;
-      ctx.fillStyle = pal.accentText;
-      ctx.fillText('● Active Ray', rightEdge, card.y + 15);
-      const wActive = ctx.measureText('● Active Ray').width;
-      ctx.fillStyle = pal.medianStroke;
-      ctx.fillText('━ Median (16–84%)', rightEdge - wActive - 12, card.y + 15);
+    if (hasRefOverlay && ref) {
+      const actName14 = formatShortCompareLabel(obj.name, undefined, 13);
+      const refName14 = formatShortCompareLabel(ref.label, undefined, 13);
+      const actName8 = formatShortCompareLabel(obj.name, undefined, 8);
+      const refName8 = formatShortCompareLabel(ref.label, undefined, 8);
+      const legendVariants: Array<{ act: string; refLbl: string }> = [
+        { act: `━ Active: ${actName14}`, refLbl: `┅ Ref: ${refName14}` },
+        { act: `━ Active: ${actName8}`, refLbl: `┅ Ref: ${refName8}` },
+        { act: '━ Active', refLbl: '┅ Ref' },
+      ];
+      const titleVariants = [fullTitleStr, midTitleStr, shortTitleStr];
+
+      let chosenTitle = shortTitleStr;
+      let chosenLegend: { act: string; refLbl: string } | null = null;
+      const legendGap = 10;
+
+      outer: for (const tCandidate of titleVariants) {
+        ctx.font = '600 10.5px Inter, sans-serif';
+        const tw = ctx.measureText(tCandidate).width;
+        const availW = rightEdge - (plot.x + tw + 12);
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        for (const lv of legendVariants) {
+          const totalW = ctx.measureText(lv.act).width + legendGap + ctx.measureText(lv.refLbl).width;
+          if (totalW <= availW) {
+            chosenTitle = tCandidate;
+            chosenLegend = lv;
+            break outer;
+          }
+        }
+      }
+
+      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.fillStyle = pal.textPrimary;
       ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(chosenTitle, plot.x, card.y + 15.5);
+
+      if (chosenLegend) {
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        ctx.textAlign = 'right';
+        ctx.fillStyle = pal.compareText;
+        ctx.fillText(chosenLegend.refLbl, rightEdge, card.y + 15);
+        const wRef = ctx.measureText(chosenLegend.refLbl).width;
+        ctx.fillStyle = pal.activeCompareText;
+        ctx.fillText(chosenLegend.act, rightEdge - wRef - legendGap, card.y + 15);
+        ctx.textAlign = 'left';
+      }
+    } else {
+      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(fullTitleStr, plot.x, card.y + 15.5);
+
+      // Compact right legend inside card header
+      if (card.w >= 360) {
+        ctx.textAlign = 'right';
+        ctx.font = '500 9px "JetBrains Mono", monospace';
+        ctx.fillStyle = pal.accentText;
+        ctx.fillText('● Active Ray', rightEdge, card.y + 15);
+        const wActive = ctx.measureText('● Active Ray').width;
+        ctx.fillStyle = pal.medianStroke;
+        ctx.fillText('━ Median (16–84%)', rightEdge - wActive - 12, card.y + 15);
+        ctx.textAlign = 'left';
+      }
     }
 
     // Plot interior background & gridlines
@@ -2130,7 +2479,61 @@ export class AnalysisView {
       }
     }
 
-    // Running median + 16-84th percentile shaded band
+    // Pinned reference binned radial median + IQR band (rendered behind active galaxy's gold curve)
+    if (hasRefOverlay) {
+      ctx.save();
+      ctx.beginPath();
+      for (let i = 0; i < refProfile.length; i++) {
+        const sx = mapX(refProfile[i].b);
+        const sy = mapY(refProfile[i].p75);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      for (let i = refProfile.length - 1; i >= 0; i--) {
+        ctx.lineTo(mapX(refProfile[i].b), mapY(refProfile[i].p25));
+      }
+      ctx.closePath();
+      ctx.fillStyle = pal.compareBandFill;
+      ctx.fill();
+
+      // Subtle IQR edges
+      ctx.strokeStyle = pal.compareBandStroke;
+      ctx.lineWidth = 0.85;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      for (let i = 0; i < refProfile.length; i++) {
+        const sx = mapX(refProfile[i].b);
+        const sy = mapY(refProfile[i].p75);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+      ctx.beginPath();
+      for (let i = 0; i < refProfile.length; i++) {
+        const sx = mapX(refProfile[i].b);
+        const sy = mapY(refProfile[i].p25);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+
+      // Crisp dashed teal reference median curve
+      ctx.strokeStyle = pal.compareLine;
+      ctx.lineWidth = 2.0;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      for (let i = 0; i < refProfile.length; i++) {
+        const sx = mapX(refProfile[i].b);
+        const sy = mapY(refProfile[i].med);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Running median + 16-84th percentile shaded band (gold when comparing against a pinned ref)
     const profile = this.computeRunningProfile(this.radialPoints);
     if (profile.length >= 2) {
       // Shaded 16-84th percentile polygon
@@ -2145,11 +2548,11 @@ export class AnalysisView {
         ctx.lineTo(mapX(profile[i].b), mapY(profile[i].p16));
       }
       ctx.closePath();
-      ctx.fillStyle = pal.bandFill;
+      ctx.fillStyle = hasRefOverlay ? pal.activeCompareBandFill : pal.bandFill;
       ctx.fill();
 
       // Subtle 16th & 84th boundary curves
-      ctx.strokeStyle = pal.bandStroke;
+      ctx.strokeStyle = hasRefOverlay ? pal.activeCompareBandStroke : pal.bandStroke;
       ctx.lineWidth = 0.9;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -2171,8 +2574,8 @@ export class AnalysisView {
       ctx.setLineDash([]);
 
       // Running median curve
-      ctx.strokeStyle = pal.medianStroke;
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = hasRefOverlay ? pal.activeCompareLine : pal.medianStroke;
+      ctx.lineWidth = hasRefOverlay ? 2.2 : 2;
       ctx.beginPath();
       for (let i = 0; i < profile.length; i++) {
         const sx = mapX(profile[i].b);
@@ -2681,9 +3084,24 @@ export class AnalysisView {
       h: Math.max(40, card.h - 58),
     };
 
+    // Compute optional pinned reference covering fraction with the exact same N_th slider and ionY
+    const ref = this.pinnedRef;
+    const refPts = ref ? this.buildRefRadialPoints(ref, this.selectedIon, bounds.unit) : [];
+    const refFcData = refPts.length > 0 ? this.computeCoveringFractionBins(refPts, this.fcThreshold) : null;
+    const hasRefOverlay = ref !== null && refFcData !== null && refFcData.bins.length >= 1;
+
     let dataBMax = bounds.maxImpact;
     for (const p of this.radialPoints) {
       if (p.bPhys > dataBMax) dataBMax = p.bPhys;
+    }
+    if (hasRefOverlay && ref && refFcData) {
+      let refBMax = 0;
+      for (const b of refFcData.bins) {
+        if (b.bHi > refBMax) refBMax = b.bHi;
+      }
+      if ((ref.scale === obj.scale || refBMax <= bounds.maxImpact * 4) && refBMax > dataBMax) {
+        dataBMax = refBMax;
+      }
     }
     const bMin = 0;
     const bMax = Math.max(1e-3, dataBMax * 1.05);
@@ -2696,42 +3114,105 @@ export class AnalysisView {
     const mapX = (b: number) => plot.x + ((b - bMin) / Math.max(1e-9, bMax - bMin)) * plot.w;
     const mapY = (fc: number) => plot.y + yPad + (1 - Math.max(0, Math.min(1, fc))) * (plot.h - yPad * 2);
 
-    // Header title
-    ctx.font = '600 10.5px Inter, sans-serif';
-    ctx.fillStyle = pal.textPrimary;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
+    // Header title + top-right legend / overall f_c pill (zero overlap guaranteed)
     const titleStr = `Radial Covering Fraction · f_c(${ionOpt.key} > 10^${this.fcThreshold.toFixed(1)} cm⁻²)`;
     const compactTitleStr = `Covering Fraction · f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
-    const useTitle = card.w >= 430 ? titleStr : compactTitleStr;
-    ctx.fillText(useTitle, plot.x, card.y + 16);
+    const miniTitleStr = `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)})`;
 
-    // Integrated overall f_c pill badge in top-right header
-    if (overallN > 0) {
-      const plusErr = Math.max(0, overallHi - overallFc);
-      const minusErr = Math.max(0, overallFc - overallLo);
-      const badgeText =
-        card.w >= 470
-          ? `Overall f_c = ${overallFc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${overallK}/${overallN}`
-          : `f_c = ${overallFc.toFixed(2)} (${overallK}/${overallN})`;
-      ctx.save();
-      ctx.font = '600 8.5px "JetBrains Mono", monospace';
-      const bw = ctx.measureText(badgeText).width + 12;
-      const bh = 16;
-      const bx = card.x + card.w - 10 - bw;
-      const by = card.y + 4.5;
-      ctx.fillStyle = pal.accentSoft;
-      ctx.strokeStyle = pal.accentBorder;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.roundRect(bx, by, bw, bh, 5);
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = pal.accentText;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5 + 0.5);
-      ctx.restore();
+    if (hasRefOverlay && ref && refFcData) {
+      const rightEdge = card.x + card.w - 10;
+      const refShort = formatShortCompareLabel(ref.label, undefined, 10);
+      const legendPairs: Array<{ act: string; refLbl: string }> = [
+        { act: `━ Active ${overallFc.toFixed(2)}`, refLbl: `┅ Ref ${refShort} ${refFcData.overallFc.toFixed(2)}` },
+        { act: `━ Active ${overallFc.toFixed(2)}`, refLbl: `┅ Ref ${refFcData.overallFc.toFixed(2)}` },
+        { act: '━ Active', refLbl: '┅ Ref' },
+      ];
+      const titleCandidates = [titleStr, compactTitleStr, miniTitleStr];
+      const sepGap = 10;
+
+      let chosenTitle = miniTitleStr;
+      let chosenPair: { act: string; refLbl: string } | null = null;
+      outerFc: for (const tc of titleCandidates) {
+        ctx.font = '600 10.5px Inter, sans-serif';
+        const tw = ctx.measureText(tc).width;
+        const availW = rightEdge - (plot.x + tw + 12);
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        for (const lp of legendPairs) {
+          const pillW = ctx.measureText(lp.act).width + sepGap + ctx.measureText(lp.refLbl).width + 14;
+          if (pillW <= availW) {
+            chosenTitle = tc;
+            chosenPair = lp;
+            break outerFc;
+          }
+        }
+      }
+
+      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      ctx.fillText(chosenTitle, plot.x, card.y + 16);
+
+      if (chosenPair) {
+        ctx.save();
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        const wAct = ctx.measureText(chosenPair.act).width;
+        const wRef = ctx.measureText(chosenPair.refLbl).width;
+        const bw = wAct + sepGap + wRef + 14;
+        const bh = 16;
+        const bx = rightEdge - bw;
+        const by = card.y + 4.5;
+        ctx.fillStyle = pal.isLight ? 'rgba(244, 244, 238, 0.94)' : 'rgba(22, 24, 30, 0.92)';
+        ctx.strokeStyle = pal.borderStrong;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = pal.activeCompareText;
+        ctx.fillText(chosenPair.act, bx + 7, by + bh * 0.5 + 0.5);
+        ctx.fillStyle = pal.compareText;
+        ctx.fillText(chosenPair.refLbl, bx + 7 + wAct + sepGap, by + bh * 0.5 + 0.5);
+        ctx.restore();
+      }
+    } else {
+      ctx.font = '600 10.5px Inter, sans-serif';
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'alphabetic';
+      const useTitle = card.w >= 430 ? titleStr : compactTitleStr;
+      ctx.fillText(useTitle, plot.x, card.y + 16);
+
+      // Integrated overall f_c pill badge in top-right header
+      if (overallN > 0) {
+        const plusErr = Math.max(0, overallHi - overallFc);
+        const minusErr = Math.max(0, overallFc - overallLo);
+        const badgeText =
+          card.w >= 470
+            ? `Overall f_c = ${overallFc.toFixed(2)} (+${plusErr.toFixed(2)}/−${minusErr.toFixed(2)}) · ${overallK}/${overallN}`
+            : `f_c = ${overallFc.toFixed(2)} (${overallK}/${overallN})`;
+        ctx.save();
+        ctx.font = '600 8.5px "JetBrains Mono", monospace';
+        const bw = ctx.measureText(badgeText).width + 12;
+        const bh = 16;
+        const bx = card.x + card.w - 10 - bw;
+        const by = card.y + 4.5;
+        ctx.fillStyle = pal.accentSoft;
+        ctx.strokeStyle = pal.accentBorder;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(bx, by, bw, bh, 5);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = pal.accentText;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(badgeText, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+        ctx.restore();
+      }
     }
 
     // Gridlines
@@ -2849,6 +3330,65 @@ export class AnalysisView {
       ctx.restore();
     }
 
+    // Pinned reference covering fraction step/line overlay (crisp dashed teal underneath active curve)
+    if (hasRefOverlay && refFcData) {
+      const refScreenBins = refFcData.bins.map((bin) => ({
+        sxLo: mapX(bin.bLo),
+        sxHi: mapX(bin.bHi),
+        sxMid: mapX(bin.bMid),
+        syFc: mapY(bin.fc),
+        syLo: mapY(bin.lo),
+        syHi: mapY(bin.hi),
+      }));
+      if (refScreenBins.length >= 1) {
+        ctx.save();
+        // Subtle reference 68% Wilson envelope
+        ctx.beginPath();
+        ctx.moveTo(refScreenBins[0].sxLo, refScreenBins[0].syHi);
+        for (const rsb of refScreenBins) ctx.lineTo(rsb.sxMid, rsb.syHi);
+        ctx.lineTo(refScreenBins[refScreenBins.length - 1].sxHi, refScreenBins[refScreenBins.length - 1].syHi);
+        ctx.lineTo(refScreenBins[refScreenBins.length - 1].sxHi, refScreenBins[refScreenBins.length - 1].syLo);
+        for (let i = refScreenBins.length - 1; i >= 0; i--) {
+          ctx.lineTo(refScreenBins[i].sxMid, refScreenBins[i].syLo);
+        }
+        ctx.lineTo(refScreenBins[0].sxLo, refScreenBins[0].syLo);
+        ctx.closePath();
+        ctx.fillStyle = pal.compareBandFill;
+        ctx.fill();
+
+        // Crisp dashed teal reference step curve
+        ctx.strokeStyle = pal.compareLine;
+        ctx.lineWidth = 2.0;
+        ctx.lineJoin = 'round';
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        for (let i = 0; i < refScreenBins.length; i++) {
+          const rsb = refScreenBins[i];
+          if (i === 0) ctx.moveTo(rsb.sxLo, rsb.syFc);
+          else ctx.lineTo(rsb.sxLo, rsb.syFc);
+          ctx.lineTo(rsb.sxHi, rsb.syFc);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Ringed reference bin markers
+        for (const rsb of refScreenBins) {
+          ctx.beginPath();
+          ctx.arc(rsb.sxMid, rsb.syFc, 2.8, 0, Math.PI * 2);
+          ctx.fillStyle = pal.cardBg;
+          ctx.fill();
+          ctx.strokeStyle = pal.compareLine;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    }
+
+    const activeFcStroke = hasRefOverlay ? pal.activeCompareLine : pal.medianStroke;
+    const activeFcBandFill = hasRefOverlay ? pal.activeCompareBandFill : pal.bandFill;
+    const activeFcBandStroke = hasRefOverlay ? pal.activeCompareBandStroke : pal.bandStroke;
+
     if (screenBins.length >= 1) {
       // Shaded 68% Wilson confidence envelope spanning radial annuli
       ctx.save();
@@ -2864,11 +3404,11 @@ export class AnalysisView {
       }
       ctx.lineTo(screenBins[0].sxLo, screenBins[0].syLo);
       ctx.closePath();
-      ctx.fillStyle = pal.bandFill;
+      ctx.fillStyle = activeFcBandFill;
       ctx.fill();
 
       // Subtle dashed 68% Wilson envelope boundaries
-      ctx.strokeStyle = pal.bandStroke;
+      ctx.strokeStyle = activeFcBandStroke;
       ctx.lineWidth = 0.9;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
@@ -2887,8 +3427,8 @@ export class AnalysisView {
 
       // Step profile across radial annuli
       ctx.save();
-      ctx.strokeStyle = pal.medianStroke;
-      ctx.lineWidth = 1.9;
+      ctx.strokeStyle = activeFcStroke;
+      ctx.lineWidth = hasRefOverlay ? 2.1 : 1.9;
       ctx.lineJoin = 'round';
       ctx.beginPath();
       for (let i = 0; i < screenBins.length; i++) {
@@ -2910,7 +3450,7 @@ export class AnalysisView {
 
         // Vertical Wilson error bar + horizontal caps
         ctx.save();
-        ctx.strokeStyle = isHov ? pal.goldBright : pal.medianStroke;
+        ctx.strokeStyle = isHov ? pal.goldBright : activeFcStroke;
         ctx.lineWidth = isHov ? 2.0 : 1.35;
         ctx.beginPath();
         ctx.moveTo(sb.sxMid, sb.syHi);
@@ -2924,7 +3464,7 @@ export class AnalysisView {
         // Bin marker
         ctx.beginPath();
         ctx.arc(sb.sxMid, sb.syFc, isHov ? 5.2 : 3.8, 0, Math.PI * 2);
-        ctx.fillStyle = isHov ? pal.goldBright : pal.medianStroke;
+        ctx.fillStyle = isHov ? pal.goldBright : activeFcStroke;
         ctx.fill();
         ctx.strokeStyle = pal.cardBg;
         ctx.lineWidth = 1.4;
@@ -3809,6 +4349,7 @@ export class AnalysisView {
   }
 
   destroy(): void {
+    this.unsubComparison();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();
     this.resizeObserver.disconnect();
