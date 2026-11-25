@@ -3,7 +3,9 @@
 //! Modules:
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
 //!   Springel & Hernquist (2003) eEOS cold-phase reconstruction, and synthetic benchmark halos.
-//! - [`ionization`]: 16-ion atomic data and fast analytic CIE + PIE ionization equilibrium tables.
+//! - [`ionization`]: 16-ion atomic data, exact CLOUDY c17.03 4D CIE + PIE ionization
+//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), and CIE/PIE ion-ratio
+//!   diagnostics (`compute_cloudy_ion_ratio`).
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.

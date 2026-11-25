@@ -148,6 +148,12 @@ interface ZoomPalette {
   outlierDot: string;
   zoomBrushFill: string;
   zoomBrushStroke: string;
+  caliperFill: string;
+  caliperStroke: string;
+  caliperHandleFill: string;
+  caliperHandleStroke: string;
+  caliperLabelBg: string;
+  caliperLabelText: string;
   dv90Fill: string;
   dv90Stroke: string;
   dv90Text: string;
@@ -504,6 +510,10 @@ export interface IonZoomContext {
   state: StudioState;
   sourceLabel: string;
   onVoigtRefit?: (ionId: string, updated: IonVoigtRefitPayload) => void;
+  /** Optional sibling ion spectra list for zoom-preserving ion blinking. */
+  ionList?: ReadonlyArray<IonSpectrum>;
+  /** Optional callback triggered when stepping to the previous (-1) or next (+1) ion. */
+  onStepIon?: (delta: -1 | 1) => void;
 }
 
 interface CanvasLayout {
@@ -919,6 +929,165 @@ function ensureZoomStyles(): void {
       opacity: 0.72;
       pointer-events: none;
     }
+    .ion-zoom-blink-group {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .ion-zoom-blink-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      border: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-size: 15px;
+      font-weight: 600;
+      line-height: 1;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease;
+    }
+    .ion-zoom-blink-btn + .ion-zoom-blink-btn {
+      border-left: 1px solid var(--border-hairline);
+    }
+    .ion-zoom-blink-btn:hover:not(:disabled) {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .ion-zoom-blink-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: -2px;
+    }
+    .ion-zoom-blink-btn:disabled {
+      opacity: 0.34;
+      cursor: not-allowed;
+    }
+    [data-theme='light'] .ion-zoom-blink-group {
+      background: rgba(255, 255, 255, 0.92);
+      border-color: rgba(17, 19, 24, 0.22);
+    }
+    [data-theme='light'] .ion-zoom-blink-btn {
+      color: #111318;
+    }
+    [data-theme='light'] .ion-zoom-blink-btn:hover:not(:disabled) {
+      background: rgba(154, 101, 8, 0.14);
+      color: #5c3b00;
+    }
+    .ion-zoom-card [data-zoom-measure] {
+      border-color: var(--border-strong);
+      font-weight: 600;
+    }
+    .ion-zoom-card [data-zoom-measure].active {
+      background: rgba(245, 158, 11, 0.20);
+      border-color: rgba(251, 191, 36, 0.72);
+      color: #fde68a;
+    }
+    [data-theme='light'] .ion-zoom-card [data-zoom-measure].active {
+      background: rgba(217, 119, 6, 0.16);
+      border-color: rgba(180, 83, 9, 0.62);
+      color: #78350f;
+    }
+    .ion-zoom-caliper-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+      padding: 5px 14px;
+      border-bottom: 1px solid rgba(251, 191, 36, 0.34);
+      background: rgba(245, 158, 11, 0.10);
+      font-size: 11px;
+      line-height: 1.3;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      overflow-x: auto;
+      white-space: nowrap;
+      scrollbar-width: none;
+    }
+    .ion-zoom-caliper-bar::-webkit-scrollbar {
+      display: none;
+    }
+    .ion-zoom-caliper-bar[hidden] {
+      display: none !important;
+    }
+    [data-theme='light'] .ion-zoom-caliper-bar {
+      background: rgba(254, 243, 199, 0.72);
+      border-bottom-color: rgba(180, 83, 9, 0.32);
+      color: #451a03;
+    }
+    .ion-zoom-caliper-metrics {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+    .ion-zoom-caliper-metrics strong {
+      color: #fef3c7;
+      font-weight: 650;
+    }
+    [data-theme='light'] .ion-zoom-caliper-metrics strong {
+      color: #78350f;
+    }
+    .ion-zoom-caliper-tag {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      background: rgba(245, 158, 11, 0.22);
+      border: 1px solid rgba(251, 191, 36, 0.56);
+      color: #fde68a;
+    }
+    [data-theme='light'] .ion-zoom-caliper-tag {
+      background: rgba(217, 119, 6, 0.16);
+      border-color: rgba(180, 83, 9, 0.45);
+      color: #78350f;
+    }
+    .ion-zoom-caliper-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .ion-zoom-caliper-btn {
+      height: 21px;
+      padding: 0 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .ion-zoom-caliper-btn.active {
+      background: rgba(74, 222, 128, 0.16);
+      border-color: rgba(74, 222, 128, 0.52);
+      color: var(--emerald);
+    }
+    [data-theme='light'] .ion-zoom-caliper-btn.active {
+      background: rgba(21, 128, 61, 0.14);
+      border-color: rgba(21, 128, 61, 0.48);
+      color: #14532d;
+    }
+    .ion-zoom-canvas.is-measuring {
+      cursor: col-resize;
+    }
+    .ion-zoom-canvas.is-handle-hover {
+      cursor: ew-resize;
+    }
+    .ion-zoom-kin-sep {
+      display: inline-block;
+      width: 1px;
+      height: 10px;
+      background: var(--border-strong);
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -980,6 +1149,12 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     outlierDot: isLight ? '#dc2626' : '#fb7185',
     zoomBrushFill: isLight ? 'rgba(154, 101, 8, 0.14)' : 'rgba(220, 168, 67, 0.15)',
     zoomBrushStroke: isLight ? 'rgba(154, 101, 8, 0.65)' : 'rgba(220, 168, 67, 0.65)',
+    caliperFill: isLight ? 'rgba(217, 119, 6, 0.15)' : 'rgba(245, 158, 11, 0.17)',
+    caliperStroke: isLight ? 'rgba(180, 83, 9, 0.92)' : 'rgba(251, 191, 36, 0.94)',
+    caliperHandleFill: isLight ? '#b45309' : '#fbbf24',
+    caliperHandleStroke: isLight ? '#ffffff' : '#0b0d12',
+    caliperLabelBg: isLight ? 'rgba(255, 251, 235, 0.96)' : 'rgba(20, 16, 7, 0.92)',
+    caliperLabelText: isLight ? '#78350f' : '#fde68a',
     dv90Fill: isLight ? 'rgba(3, 105, 161, 0.085)' : 'rgba(56, 189, 248, 0.095)',
     dv90Stroke: isLight ? 'rgba(3, 105, 161, 0.60)' : 'rgba(56, 189, 248, 0.62)',
     dv90Text: isLight ? '#0369a1' : '#38bdf8',
@@ -1451,11 +1626,70 @@ function drawStepsMid(
   if (started) ctx.stroke();
 }
 
+function formatSignedVelocity(v: number, decimals: number): string {
+  const rounded = Number(v.toFixed(decimals));
+  const safe = Object.is(rounded, -0) ? 0 : rounded;
+  return `${safe >= 0 ? '+' : ''}${safe.toFixed(decimals)}`;
+}
+
+function sampleFluxAtVelocity(
+  vArr: ArrayLike<number>,
+  fArr: ArrayLike<number>,
+  n: number,
+  targetV: number,
+): number {
+  if (n === 0) return 1;
+  if (n === 1 || targetV <= vArr[0]) return fArr[0];
+  if (targetV >= vArr[n - 1]) return fArr[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (vArr[mid] <= targetV) lo = mid;
+    else hi = mid;
+  }
+  const span = vArr[hi] - vArr[lo];
+  const t = span > 0 ? Math.max(0, Math.min(1, (targetV - vArr[lo]) / span)) : 0;
+  return fArr[lo] + (fArr[hi] - fArr[lo]) * t;
+}
+
+function sliceSpectrumWindow(
+  vArr: ArrayLike<number>,
+  fArr: ArrayLike<number>,
+  vMin: number,
+  vMax: number,
+): { vSlice: number[]; fSlice: number[] } {
+  const n = Math.min(vArr.length, fArr.length);
+  if (n < 2) return { vSlice: [], fSlice: [] };
+  const isDesc = vArr[n - 1] < vArr[0];
+  const vAsc = isDesc ? Array.from({ length: n }, (_, i) => vArr[n - 1 - i]) : vArr;
+  const fAsc = isDesc ? Array.from({ length: n }, (_, i) => fArr[n - 1 - i]) : fArr;
+
+  const lo = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.min(vMin, vMax)));
+  const hi = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.max(vMin, vMax)));
+  if (!(hi > lo)) return { vSlice: [], fSlice: [] };
+
+  const vSlice: number[] = [lo];
+  const fSlice: number[] = [sampleFluxAtVelocity(vAsc, fAsc, n, lo)];
+  for (let i = 0; i < n; i++) {
+    const vi = vAsc[i];
+    if (vi > lo && vi < hi) {
+      vSlice.push(vi);
+      fSlice.push(fAsc[i]);
+    }
+  }
+  vSlice.push(hi);
+  fSlice.push(sampleFluxAtVelocity(vAsc, fAsc, n, hi));
+  return { vSlice, fSlice };
+}
+
 export class IonZoomModal {
   readonly el: HTMLElement;
   private cardEl!: HTMLElement;
   private titleDotEl!: HTMLElement;
   private titleLabelEl!: HTMLElement;
+  private prevIonBtn!: HTMLButtonElement;
+  private nextIonBtn!: HTMLButtonElement;
   private bandPillEl!: HTMLElement;
   private wavePillEl!: HTMLElement;
   private obsWavePillEl!: HTMLElement;
@@ -1463,6 +1697,11 @@ export class IonZoomModal {
   private subtitleEl!: HTMLElement;
   private metricsEl!: HTMLElement;
   private kinematicsEl!: HTMLElement;
+  private caliperBarEl!: HTMLElement;
+  private caliperMetricsEl!: HTMLElement;
+  private copyCaliperBtn!: HTMLButtonElement;
+  private clearCaliperBtn!: HTMLButtonElement;
+  private measureBtn!: HTMLButtonElement;
   private statusPillEl!: HTMLElement;
   private refitBtn!: HTMLButtonElement;
   private copyLatexBtn!: HTMLButtonElement;
@@ -1477,10 +1716,15 @@ export class IonZoomModal {
 
   private openState = false;
   private context: IonZoomContext | null = null;
+  private ionList: IonSpectrum[] = [];
   private activeModelFlux: Float32Array = new Float32Array(0);
   private residualsNorm: Float32Array = new Float32Array(0);
   private decomposed: DecomposedComponent[] = [];
   private activeKinematics: KinematicsResult | null = null;
+  private caliperWindow: [number, number] | null = null;
+  private caliperKinematics: KinematicsResult | null = null;
+  private measureMode = false;
+  private preserveViewUntil = 0;
   private globalChi2Red = 0;
   private activeLogNTotal = 0;
   private activeEwMilliA = 0;
@@ -1491,6 +1735,7 @@ export class IonZoomModal {
   private xAxisMode: 'vel' | 'wave' = 'vel';
   private viewMode: IonZoomViewMode = 'voigt';
   private copyResetTimer: number | null = null;
+  private caliperCopyResetTimer: number | null = null;
 
   private showObs = true;
   private showIntrinsic = true;
@@ -1502,7 +1747,10 @@ export class IonZoomModal {
   private hoveredCompIdx: number | null = null;
   private dragStartX: number | null = null;
   private dragCurX: number | null = null;
+  private dragMode: 'zoom' | 'caliper' | null = null;
+  private dragAnchorVel: number | null = null;
   private lastLayout: CanvasLayout | null = null;
+  private lastHighlightSentAt = 0;
 
   private cogDataset: CogDataset | null = null;
   private cogFetchToken = 0;
@@ -1528,6 +1776,7 @@ export class IonZoomModal {
       if (changed.has('theme') && this.context) {
         this.context = { ...this.context, state };
         this.recomputeActiveKinematics();
+        this.recomputeCaliperKinematics();
         this.syncHeaderAndTable();
         this.draw();
       }
@@ -1541,6 +1790,121 @@ export class IonZoomModal {
 
   isOpen(): boolean {
     return this.openState;
+  }
+
+  setIonList(ions: ReadonlyArray<IonSpectrum>): void {
+    this.ionList = [...ions];
+    if (this.openState) {
+      this.syncBlinkControls();
+    }
+  }
+
+  getZoomRange(): [number, number] | null {
+    return this.zoomRange ? [this.zoomRange[0], this.zoomRange[1]] : null;
+  }
+
+  getMeasureMode(): boolean {
+    return this.measureMode;
+  }
+
+  setMeasureMode(active: boolean): void {
+    this.measureMode = Boolean(active);
+    this.measureBtn.classList.toggle('active', this.measureMode);
+    this.measureBtn.setAttribute('aria-pressed', String(this.measureMode));
+    this.canvas.classList.toggle('is-measuring', this.measureMode && this.viewMode === 'voigt');
+    if (!this.measureMode) {
+      this.canvas.classList.remove('is-handle-hover');
+    }
+  }
+
+  getCaliperWindow(): [number, number] | null {
+    return this.caliperWindow ? [this.caliperWindow[0], this.caliperWindow[1]] : null;
+  }
+
+  getCaliperKinematics(): KinematicsResult | null {
+    return this.caliperKinematics ? { ...this.caliperKinematics } : null;
+  }
+
+  setCaliperWindow(range: [number, number] | null): void {
+    if (!range) {
+      this.clearCaliper();
+      return;
+    }
+    const a = Number(range[0]);
+    const b = Number(range[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b) || Math.abs(b - a) < 1e-6) {
+      return;
+    }
+    this.caliperWindow = a <= b ? [a, b] : [b, a];
+    this.recomputeCaliperKinematics();
+    this.syncCaliperReadout();
+    if (this.openState) {
+      this.draw();
+    }
+  }
+
+  clearCaliper(): void {
+    this.caliperWindow = null;
+    this.caliperKinematics = null;
+    this.canvas.classList.remove('is-handle-hover');
+    this.syncCaliperReadout();
+    if (this.openState) {
+      this.draw();
+    }
+  }
+
+  stepIon(delta: -1 | 1): boolean {
+    if (!this.openState || !this.context) return false;
+    const list = this.ionList;
+    const hasList = list.length > 1;
+    const onStep = this.context.onStepIon;
+    if (!hasList && !onStep) return false;
+
+    this.preserveViewUntil = performance.now() + 300;
+    uisfx.play('select');
+
+    if (hasList) {
+      const curIdx = list.findIndex((s) => s.ionId === this.context!.spec.ionId);
+      const baseIdx = curIdx >= 0 ? curIdx : 0;
+      const nextIdx = (baseIdx + delta + list.length) % list.length;
+      const nextSpec = list[nextIdx];
+      const nextDetails = this.context.hostedMeta?.componentsByIonId[nextSpec.ionId] ?? null;
+
+      this.context = {
+        ...this.context,
+        spec: nextSpec,
+        detailComponents: nextDetails,
+      };
+      this.hoveredCompIdx = null;
+      this.cogHover = null;
+      this.cogDataset = null;
+      this.fitSourceBadge =
+        nextDetails && nextDetails.length > 0
+          ? 'Catalog Voigt Fit'
+          : nextSpec.components.length > 0
+            ? 'Voigt Model'
+            : 'LSF Profile';
+
+      this.rebuildDecompositionFromContext();
+      this.syncHeaderAndTable();
+      if (this.viewMode === 'cog') {
+        this.ensureCogDataForActiveIon();
+      } else if (this.hoverVel !== null) {
+        this.updateHoverHud(this.hoverVel);
+      }
+      this.draw();
+
+      window.dispatchEvent(
+        new CustomEvent('cgs:zoom-step-ion', {
+          detail: { delta, ionId: nextSpec.ionId, label: nextSpec.label },
+        }),
+      );
+      onStep?.(delta);
+      return true;
+    }
+
+    onStep?.(delta);
+    return true;
   }
 
   private renderShell(): void {
@@ -1557,6 +1921,24 @@ export class IonZoomModal {
             <span class="ion-zoom-title">
               <span class="ion-zoom-dot" data-slot="dot"></span>
               <span data-slot="title-label">Ion Profile</span>
+              <span class="ion-zoom-blink-group" role="group" aria-label="Blink between sibling ions">
+                <button
+                  type="button"
+                  class="ion-zoom-blink-btn"
+                  data-zoom-prev-ion
+                  title="Previous ion (ArrowLeft) — preserves zoom &amp; caliper"
+                  aria-label="Previous ion"
+                  disabled
+                >‹</button>
+                <button
+                  type="button"
+                  class="ion-zoom-blink-btn"
+                  data-zoom-next-ion
+                  title="Next ion (ArrowRight) — preserves zoom &amp; caliper"
+                  aria-label="Next ion"
+                  disabled
+                >›</button>
+              </span>
               <span class="mono ion-zoom-band-pill" data-slot="band-pill">UV</span>
               <span class="mono ion-zoom-wave-pill" data-slot="wave-pill">λ 1215.67 Å</span>
               <span class="mono ion-zoom-obs-pill" data-zoom-obs-wavelength hidden></span>
@@ -1613,6 +1995,14 @@ export class IonZoomModal {
           <div class="mono ion-zoom-metrics" data-slot="metrics"></div>
           <div class="ion-zoom-toggles">
             <span class="mono ion-zoom-status-pill" data-slot="status-pill">Catalog Fit</span>
+            <button
+              type="button"
+              class="toggle-chip"
+              data-zoom-measure
+              data-voigt-only
+              aria-pressed="false"
+              title="Drag across flux plot to measure EW/AOD velocity window (or hold Shift+Drag anytime)"
+            >Measure</button>
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
               <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
               <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
@@ -1629,6 +2019,24 @@ export class IonZoomModal {
         </div>
 
         <div class="ion-zoom-kinematics-strip mono" data-zoom-kinematics></div>
+
+        <div class="ion-zoom-caliper-bar mono" data-zoom-caliper-readout hidden>
+          <div class="ion-zoom-caliper-metrics" data-slot="caliper-metrics"></div>
+          <div class="ion-zoom-caliper-actions">
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-zoom-copy-caliper
+              title="Copy caliper window EW and AOD measurement row"
+            >Copy Row</button>
+            <button
+              type="button"
+              class="mini-pill-btn ion-zoom-caliper-btn"
+              data-zoom-clear-caliper
+              title="Clear velocity caliper window"
+            >Clear ×</button>
+          </div>
+        </div>
 
         <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
           <canvas class="ion-zoom-canvas" data-slot="canvas"></canvas>
@@ -1664,6 +2072,8 @@ export class IonZoomModal {
     this.cardEl = this.el.querySelector('[data-slot="card"]')!;
     this.titleDotEl = this.el.querySelector('[data-slot="dot"]')!;
     this.titleLabelEl = this.el.querySelector('[data-slot="title-label"]')!;
+    this.prevIonBtn = this.el.querySelector('[data-zoom-prev-ion]')!;
+    this.nextIonBtn = this.el.querySelector('[data-zoom-next-ion]')!;
     this.bandPillEl = this.el.querySelector('[data-slot="band-pill"]')!;
     this.wavePillEl = this.el.querySelector('[data-slot="wave-pill"]')!;
     this.obsWavePillEl = this.el.querySelector('[data-zoom-obs-wavelength]')!;
@@ -1671,6 +2081,11 @@ export class IonZoomModal {
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.metricsEl = this.el.querySelector('[data-slot="metrics"]')!;
     this.kinematicsEl = this.el.querySelector('[data-zoom-kinematics]')!;
+    this.caliperBarEl = this.el.querySelector('[data-zoom-caliper-readout]')!;
+    this.caliperMetricsEl = this.el.querySelector('[data-slot="caliper-metrics"]')!;
+    this.copyCaliperBtn = this.el.querySelector('[data-zoom-copy-caliper]')!;
+    this.clearCaliperBtn = this.el.querySelector('[data-zoom-clear-caliper]')!;
+    this.measureBtn = this.el.querySelector('[data-zoom-measure]')!;
     this.statusPillEl = this.el.querySelector('[data-slot="status-pill"]')!;
     this.refitBtn = this.el.querySelector('[data-action="refit-voigt"]')!;
     this.copyLatexBtn = this.el.querySelector('[data-zoom-copy-latex]')!;
@@ -1698,12 +2113,34 @@ export class IonZoomModal {
       this.close();
     });
 
+    this.prevIonBtn.addEventListener('click', () => {
+      this.stepIon(-1);
+    });
+
+    this.nextIonBtn.addEventListener('click', () => {
+      this.stepIon(1);
+    });
+
     this.refitBtn.addEventListener('click', () => {
       this.triggerVoigtRefit();
     });
 
     this.copyLatexBtn.addEventListener('click', () => {
       void this.copyLatexRow();
+    });
+
+    this.measureBtn.addEventListener('click', () => {
+      this.setMeasureMode(!this.measureMode);
+      uisfx.play(this.measureMode ? 'toggle-on' : 'toggle-off');
+    });
+
+    this.copyCaliperBtn.addEventListener('click', () => {
+      void this.copyCaliperRow();
+    });
+
+    this.clearCaliperBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearCaliper();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((btn) => {
@@ -1773,7 +2210,15 @@ export class IonZoomModal {
       });
     });
 
-    // Interactive velocity crosshair + drag-zoom (Voigt mode) and CoG point/curve inspection
+    const pixelToVel = (l: CanvasLayout, px: number): number => {
+      const clamped = Math.max(l.plotX, Math.min(l.plotX + l.plotW, px));
+      return l.vMin + ((clamped - l.plotX) / Math.max(1, l.plotW)) * (l.vMax - l.vMin);
+    };
+
+    const velToPixel = (l: CanvasLayout, vel: number): number =>
+      l.plotX + ((vel - l.vMin) / Math.max(1e-6, l.vMax - l.vMin)) * l.plotW;
+
+    // Interactive velocity crosshair, drag-zoom, Shift+Drag / Measure caliper (Voigt mode), and CoG inspection
     this.canvas.addEventListener('pointerdown', (e) => {
       if (this.viewMode === 'cog') return;
       if (e.button !== 0 || !this.lastLayout) return;
@@ -1782,9 +2227,31 @@ export class IonZoomModal {
       const y = e.clientY - rect.top;
       const l = this.lastLayout;
       if (x >= l.plotX && x <= l.plotX + l.plotW && y >= l.topY && y <= l.botY + l.botH) {
+        const useCaliper = e.shiftKey || this.measureMode;
+        this.dragMode = useCaliper ? 'caliper' : 'zoom';
         this.dragStartX = x;
         this.dragCurX = x;
-        this.canvas.setPointerCapture(e.pointerId);
+        if (useCaliper) {
+          let anchor = pixelToVel(l, x);
+          if (this.caliperWindow) {
+            const cx0 = velToPixel(l, this.caliperWindow[0]);
+            const cx1 = velToPixel(l, this.caliperWindow[1]);
+            const d0 = Math.abs(x - cx0);
+            const d1 = Math.abs(x - cx1);
+            if (Math.min(d0, d1) <= 8) {
+              anchor = d0 <= d1 ? this.caliperWindow[1] : this.caliperWindow[0];
+              this.dragStartX = d0 <= d1 ? cx1 : cx0;
+            }
+          }
+          this.dragAnchorVel = anchor;
+        } else {
+          this.dragAnchorVel = null;
+        }
+        try {
+          this.canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore synthetic pointer events without active capture
+        }
       }
     });
 
@@ -1804,6 +2271,16 @@ export class IonZoomModal {
 
       if (this.dragStartX !== null) {
         this.dragCurX = Math.max(l.plotX, Math.min(l.plotX + l.plotW, x));
+        if (this.dragMode === 'caliper' && this.dragAnchorVel !== null) {
+          const curVel = pixelToVel(l, this.dragCurX);
+          const v0 = Math.min(this.dragAnchorVel, curVel);
+          const v1 = Math.max(this.dragAnchorVel, curVel);
+          if (Math.abs(this.dragCurX - this.dragStartX) >= 4 && v1 - v0 >= 1) {
+            this.caliperWindow = [v0, v1];
+            this.recomputeCaliperKinematics();
+            this.syncCaliperReadout();
+          }
+        }
       }
 
       const inPlot =
@@ -1812,10 +2289,22 @@ export class IonZoomModal {
         const frac = (x - l.plotX) / Math.max(1, l.plotW);
         this.hoverVel = l.vMin + frac * (l.vMax - l.vMin);
         this.updateHoverHud(this.hoverVel);
-        this.dispatchVelocityHighlight(this.hoverVel);
+        if (this.dragStartX === null) {
+          this.dispatchVelocityHighlight(this.hoverVel);
+        }
+
+        const nearHandle =
+          this.caliperWindow !== null &&
+          (this.measureMode || e.shiftKey) &&
+          Math.min(
+            Math.abs(x - velToPixel(l, this.caliperWindow[0])),
+            Math.abs(x - velToPixel(l, this.caliperWindow[1])),
+          ) <= 8;
+        this.canvas.classList.toggle('is-handle-hover', nearHandle);
       } else if (this.dragStartX === null) {
         this.hoverVel = null;
         this.hudEl.classList.remove('visible');
+        this.canvas.classList.remove('is-handle-hover');
       }
       this.draw();
     });
@@ -1824,13 +2313,20 @@ export class IonZoomModal {
       if (this.dragStartX === null || this.dragCurX === null || !this.lastLayout) {
         this.dragStartX = null;
         this.dragCurX = null;
+        this.dragMode = null;
+        this.dragAnchorVel = null;
         return;
       }
       const l = this.lastLayout;
+      const mode = this.dragMode;
+      const anchorVel = this.dragAnchorVel;
       const x0 = Math.min(this.dragStartX, this.dragCurX);
       const x1 = Math.max(this.dragStartX, this.dragCurX);
+      const curX = this.dragCurX;
       this.dragStartX = null;
       this.dragCurX = null;
+      this.dragMode = null;
+      this.dragAnchorVel = null;
       if (e && this.canvas.hasPointerCapture(e.pointerId)) {
         try {
           this.canvas.releasePointerCapture(e.pointerId);
@@ -1838,9 +2334,19 @@ export class IonZoomModal {
           // ignore
         }
       }
-      if (x1 - x0 >= 14) {
-        const v0 = l.vMin + ((x0 - l.plotX) / l.plotW) * (l.vMax - l.vMin);
-        const v1 = l.vMin + ((x1 - l.plotX) / l.plotW) * (l.vMax - l.vMin);
+      if (mode === 'caliper') {
+        const curVel = pixelToVel(l, curX);
+        const v0 = anchorVel !== null ? Math.min(anchorVel, curVel) : pixelToVel(l, x0);
+        const v1 = anchorVel !== null ? Math.max(anchorVel, curVel) : pixelToVel(l, x1);
+        if (x1 - x0 >= 6 && v1 - v0 >= 2) {
+          this.caliperWindow = [v0, v1];
+          this.recomputeCaliperKinematics();
+          this.syncCaliperReadout();
+          uisfx.play('select');
+        }
+      } else if (x1 - x0 >= 14) {
+        const v0 = pixelToVel(l, x0);
+        const v1 = pixelToVel(l, x1);
         if (v1 - v0 >= 16) {
           this.zoomRange = [v0, v1];
           this.resetZoomBtn.hidden = false;
@@ -1866,6 +2372,7 @@ export class IonZoomModal {
       if (this.dragStartX !== null) return;
       this.hoverVel = null;
       this.hudEl.classList.remove('visible');
+      this.canvas.classList.remove('is-handle-hover');
       this.draw();
     });
 
@@ -1923,25 +2430,61 @@ export class IonZoomModal {
     this.ro.observe(this.canvasWrap);
   }
 
+  private canStepIon(): boolean {
+    if (!this.context) return false;
+    return this.ionList.length > 1 || Boolean(this.context.onStepIon);
+  }
+
   private handleKeyDown(e: KeyboardEvent): void {
     if (!this.openState) return;
     if (e.key === 'Escape') {
       e.preventDefault();
       e.stopImmediatePropagation();
       this.close();
+      return;
+    }
+    if (
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+    ) {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
+        return;
+      }
+      if (this.canStepIon()) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        this.stepIon(e.key === 'ArrowLeft' ? -1 : 1);
+      }
     }
   }
 
-  open(ctx: IonZoomContext): void {
+  open(ctx: IonZoomContext, opts?: { preserveView?: boolean }): void {
     if (!this.el.isConnected) {
       document.body.appendChild(this.el);
     }
+    if (ctx.ionList) {
+      this.ionList = [...ctx.ionList];
+    }
+    const shouldPreserve =
+      this.openState &&
+      (Boolean(opts?.preserveView) || performance.now() <= this.preserveViewUntil);
+    this.preserveViewUntil = 0;
+
     this.context = ctx;
-    this.viewMode = 'voigt';
+    if (!shouldPreserve) {
+      this.viewMode = 'voigt';
+      this.zoomRange = null;
+      this.caliperWindow = null;
+      this.caliperKinematics = null;
+    }
     this.cogHover = null;
     this.lastCogLayout = null;
-    this.zoomRange = null;
-    this.resetZoomBtn.hidden = true;
+    this.cogDataset = null;
+    this.resetZoomBtn.hidden = this.viewMode === 'cog' || this.zoomRange === null;
     this.hoverVel = null;
     this.hoveredCompIdx = null;
     this.hudEl.classList.remove('visible');
@@ -1955,11 +2498,17 @@ export class IonZoomModal {
     this.syncViewModeChrome();
     this.rebuildDecompositionFromContext();
     this.syncHeaderAndTable();
+    if (this.viewMode === 'cog') {
+      this.ensureCogDataForActiveIon();
+    }
 
+    const wasOpen = this.openState;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    uisfx.play('popover-open');
+    if (!wasOpen) {
+      uisfx.play('popover-open');
+    }
 
     // Synchronously redraw immediately so switching theme or ion never flashes stale canvas pixels
     this.resizeCanvas();
@@ -1969,16 +2518,27 @@ export class IonZoomModal {
     });
   }
 
-  update(ctx: IonZoomContext): void {
+  update(ctx: IonZoomContext, opts?: { preserveView?: boolean }): void {
     if (!this.openState) return;
+    if (ctx.ionList) {
+      this.ionList = [...ctx.ionList];
+    }
     const sameIon = this.context?.spec.ionId === ctx.spec.ionId;
+    const shouldPreserve =
+      sameIon || Boolean(opts?.preserveView) || performance.now() <= this.preserveViewUntil;
+    this.preserveViewUntil = 0;
+
     this.context = ctx;
-    if (!sameIon) {
+    if (!shouldPreserve) {
       this.zoomRange = null;
-      this.resetZoomBtn.hidden = true;
+      this.caliperWindow = null;
+      this.caliperKinematics = null;
+    }
+    if (!sameIon) {
       this.cogHover = null;
       this.cogDataset = null;
     }
+    this.resetZoomBtn.hidden = this.viewMode === 'cog' || this.zoomRange === null;
     this.fitSourceBadge =
       ctx.detailComponents && ctx.detailComponents.length > 0
         ? 'Catalog Voigt Fit'
@@ -2001,7 +2561,13 @@ export class IonZoomModal {
     this.hoverVel = null;
     this.hoveredCompIdx = null;
     this.cogHover = null;
+    this.dragStartX = null;
+    this.dragCurX = null;
+    this.dragMode = null;
+    this.dragAnchorVel = null;
+    this.setMeasureMode(false);
     this.hudEl.classList.remove('visible');
+    this.canvas.classList.remove('is-handle-hover');
     uisfx.play('popover-close');
   }
 
@@ -2030,7 +2596,12 @@ export class IonZoomModal {
     this.el.querySelectorAll<HTMLElement>('[data-voigt-only]').forEach((el) => {
       el.hidden = isCog;
     });
+    this.canvas.classList.toggle('is-measuring', !isCog && this.measureMode);
+    if (isCog) {
+      this.canvas.classList.remove('is-handle-hover');
+    }
     this.resetZoomBtn.hidden = isCog || this.zoomRange === null;
+    this.syncCaliperReadout();
   }
 
   private ensureCogDataForActiveIon(): void {
@@ -2193,6 +2764,10 @@ export class IonZoomModal {
       window.clearTimeout(this.copyResetTimer);
       this.copyResetTimer = null;
     }
+    if (this.caliperCopyResetTimer !== null) {
+      window.clearTimeout(this.caliperCopyResetTimer);
+      this.caliperCopyResetTimer = null;
+    }
     this.ro?.disconnect();
     this.ro = null;
     this.el.remove();
@@ -2235,6 +2810,18 @@ export class IonZoomModal {
     this.activeLogNTotal = spec.logNTotal;
     this.activeEwMilliA = spec.ewMilliA;
     this.recomputeActiveKinematics();
+    this.recomputeCaliperKinematics();
+  }
+
+  private getActiveFluxSource(spec: IonSpectrum): ArrayLike<number> {
+    const n = spec.velocity.length;
+    return spec.intrinsic.length === n
+      ? spec.intrinsic
+      : this.activeModelFlux.length === n
+        ? this.activeModelFlux
+        : spec.voigtFit.length === n
+          ? spec.voigtFit
+          : spec.noisy;
   }
 
   private recomputeActiveKinematics(): void {
@@ -2245,15 +2832,7 @@ export class IonZoomModal {
     const { spec, state } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const n = spec.velocity.length;
-    const fluxSource =
-      spec.intrinsic.length === n
-        ? spec.intrinsic
-        : this.activeModelFlux.length === n
-          ? this.activeModelFlux
-          : spec.voigtFit.length === n
-            ? spec.voigtFit
-            : spec.noisy;
+    const fluxSource = this.getActiveFluxSource(spec);
     this.activeKinematics = computeKinematics(
       spec.velocity,
       fluxSource,
@@ -2261,6 +2840,121 @@ export class IonZoomModal {
       atomLine.fOsc,
       state.spectraControls.snr,
     );
+  }
+
+  private recomputeCaliperKinematics(): void {
+    if (!this.context || !this.caliperWindow) {
+      this.caliperKinematics = null;
+      return;
+    }
+    const { spec, state } = this.context;
+    const atom = getAtomicParams(spec);
+    const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
+    const fluxSource = this.getActiveFluxSource(spec);
+    const [vMin, vMax] = this.caliperWindow;
+    const { vSlice, fSlice } = sliceSpectrumWindow(spec.velocity, fluxSource, vMin, vMax);
+    this.caliperKinematics = computeKinematics(
+      vSlice,
+      fSlice,
+      atomLine.lambda0A,
+      atomLine.fOsc,
+      state.spectraControls.snr,
+    );
+  }
+
+  private syncCaliperReadout(): void {
+    if (!this.context || !this.caliperWindow || this.viewMode === 'cog') {
+      this.caliperBarEl.hidden = true;
+      if (!this.caliperWindow) {
+        this.caliperMetricsEl.textContent = '';
+      }
+      return;
+    }
+    if (!this.caliperKinematics) {
+      this.recomputeCaliperKinematics();
+    }
+    const kin = this.caliperKinematics;
+    const [v1, v2] = this.caliperWindow;
+    const dec = v2 - v1 >= 30 ? 0 : 1;
+    const v1Str = formatSignedVelocity(v1, dec);
+    const v2Str = formatSignedVelocity(v2, dec);
+
+    const ewDec = kin && (kin.ewMa >= 10 || kin.ewErrMa >= 1) ? 1 : 2;
+    const ewFmt = kin ? `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}` : '0.00 ± 0.00';
+    const aodOp = kin?.saturated ? '&gt; ' : '= ';
+    const aodVal = kin && kin.logNAod > 0 ? kin.logNAod.toFixed(2) : '—';
+    const satTag = kin?.saturated ? '<span class="ion-sat-tag">SAT</span>' : '';
+    const dv90Fmt = kin && kin.dv90Kms > 0 ? kin.dv90Kms.toFixed(1) : '0.0';
+
+    this.caliperMetricsEl.innerHTML = `
+      <span class="ion-zoom-caliper-tag">CALIPER</span>
+      <span>Window <strong>[${v1Str}, ${v2Str}]</strong> km/s</span>
+      <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+      <span>W<sub>r</sub> = <strong>${ewFmt}</strong> mÅ</span>
+      <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+      <span>log N<sub>AOD</sub> ${aodOp}<strong>${aodVal}</strong>${satTag}</span>
+      <span class="ion-zoom-kin-sep" aria-hidden="true"></span>
+      <span>Δv₉₀ = <strong>${dv90Fmt}</strong> km/s</span>
+    `;
+    this.caliperBarEl.hidden = false;
+  }
+
+  private async copyCaliperRow(): Promise<void> {
+    if (!this.context || !this.caliperWindow) return;
+    if (!this.caliperKinematics) this.recomputeCaliperKinematics();
+    const kin = this.caliperKinematics;
+    if (!kin) return;
+
+    const { spec } = this.context;
+    const [v1, v2] = this.caliperWindow;
+    const dec = v2 - v1 >= 30 ? 0 : 1;
+    const v1Str = formatSignedVelocity(v1, dec);
+    const v2Str = formatSignedVelocity(v2, dec);
+    const ewDec = kin.ewMa >= 10 || kin.ewErrMa >= 1 ? 1 : 2;
+    const ewFmt = `${kin.ewMa.toFixed(ewDec)} ± ${kin.ewErrMa.toFixed(ewDec)}`;
+    const aodOp = kin.saturated ? '>' : '=';
+    const aodVal = kin.logNAod > 0 ? kin.logNAod.toFixed(2) : '—';
+    const dv90Fmt = kin.dv90Kms > 0 ? kin.dv90Kms.toFixed(1) : '0.0';
+
+    const row = `${spec.label} | Window [${v1Str}, ${v2Str}] km/s | W_r = ${ewFmt} mÅ | log N_AOD ${aodOp} ${aodVal} | Δv₉₀ = ${dv90Fmt} km/s`;
+    uisfx.play('click');
+    await copyTextToClipboard(row);
+
+    this.copyCaliperBtn.textContent = 'Copied ✓';
+    this.copyCaliperBtn.classList.add('active');
+    if (this.caliperCopyResetTimer !== null) {
+      window.clearTimeout(this.caliperCopyResetTimer);
+    }
+    this.caliperCopyResetTimer = window.setTimeout(() => {
+      this.caliperCopyResetTimer = null;
+      this.copyCaliperBtn.textContent = 'Copy Row';
+      this.copyCaliperBtn.classList.remove('active');
+    }, 1800);
+  }
+
+  private syncBlinkControls(): void {
+    const canStep = this.canStepIon();
+    this.prevIonBtn.disabled = !canStep;
+    this.nextIonBtn.disabled = !canStep;
+    this.prevIonBtn.setAttribute('aria-disabled', String(!canStep));
+    this.nextIonBtn.setAttribute('aria-disabled', String(!canStep));
+
+    if (this.context && this.ionList.length > 1) {
+      const idx = this.ionList.findIndex((s) => s.ionId === this.context!.spec.ionId);
+      if (idx >= 0) {
+        const prev = this.ionList[(idx - 1 + this.ionList.length) % this.ionList.length];
+        const next = this.ionList[(idx + 1) % this.ionList.length];
+        this.prevIonBtn.title = `Previous ion: ${prev.label} (←) — preserves zoom & caliper`;
+        this.nextIonBtn.title = `Next ion: ${next.label} (→) — preserves zoom & caliper`;
+        return;
+      }
+    }
+    this.prevIonBtn.title = canStep
+      ? 'Previous ion (←) — preserves zoom & caliper'
+      : 'No sibling ions available';
+    this.nextIonBtn.title = canStep
+      ? 'Next ion (→) — preserves zoom & caliper'
+      : 'No sibling ions available';
   }
 
   private async copyLatexRow(): Promise<void> {
@@ -2432,6 +3126,7 @@ export class IonZoomModal {
         };
 
         this.recomputeActiveKinematics();
+        this.recomputeCaliperKinematics();
         this.syncHeaderAndTable();
         this.draw();
       } finally {
@@ -2465,6 +3160,7 @@ export class IonZoomModal {
 
     this.titleDotEl.style.background = bandCol;
     this.titleLabelEl.textContent = spec.label;
+    this.syncBlinkControls();
     this.bandPillEl.textContent = spec.band;
     this.wavePillEl.textContent = `λ ${waveStr} Å`;
 
@@ -2526,14 +3222,16 @@ export class IonZoomModal {
       this.kinematicsEl.textContent = '';
     }
 
+    this.syncCaliperReadout();
+
     this.tableMetaEl.textContent =
       this.viewMode === 'cog'
         ? this.decomposed.length > 0
-          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row, component circle, or CoG track to inspect`
+          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row, component circle, or CoG track to inspect, ←/→ to blink ions`
           : 'Hover Curve of Growth tracks to inspect exact (log10 N, W_r, b)'
         : this.decomposed.length > 0
-          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — hover row to highlight, drag or scroll plot to zoom`
-          : 'Drag or scroll plot to zoom — double-click plot to reset';
+          ? `${this.decomposed.length} ${this.decomposed.length === 1 ? 'component' : 'components'} — drag to zoom, Shift+Drag to measure EW/AOD, ←/→ to blink ions`
+          : 'Drag to zoom, Shift+Drag to measure EW/AOD, double-click to reset';
 
     if (this.decomposed.length === 0) {
       this.tableBodyEl.innerHTML = `
@@ -2654,6 +3352,9 @@ export class IonZoomModal {
 
   private dispatchVelocityHighlight(vKms: number): void {
     if (!this.context) return;
+    const now = performance.now();
+    if (now - this.lastHighlightSentAt < 60) return;
+    this.lastHighlightSentAt = now;
     const { spec, state } = this.context;
     window.dispatchEvent(
       new CustomEvent('cgs:highlight-velocity', {
@@ -3974,8 +4675,78 @@ export class IonZoomModal {
       if (started) ctx.stroke();
     }
 
+    // Translucent amber/gold EW/AOD caliper region + vertical edge handles on top panel
+    if (this.caliperWindow) {
+      const cx0 = mapX(this.caliperWindow[0]);
+      const cx1 = mapX(this.caliperWindow[1]);
+      const rx0 = Math.max(plotX, Math.min(cx0, cx1));
+      const rx1 = Math.min(plotX + plotW, Math.max(cx0, cx1));
+      if (rx1 > rx0) {
+        ctx.save();
+        ctx.fillStyle = pal.caliperFill;
+        ctx.fillRect(rx0, topY, rx1 - rx0, topH);
+
+        ctx.strokeStyle = pal.caliperStroke;
+        ctx.lineWidth = 1.75;
+        const drawHandle = (hx: number) => {
+          if (hx < plotX - 1 || hx > plotX + plotW + 1) return;
+          const sx = Math.round(hx) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(sx, topY);
+          ctx.lineTo(sx, topY + topH);
+          ctx.stroke();
+
+          const hw = 6;
+          const hh = 24;
+          const hy = topY + Math.round(topH * 0.44 - hh * 0.5);
+          ctx.fillStyle = pal.caliperHandleFill;
+          ctx.strokeStyle = pal.caliperHandleStroke;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.roundRect(sx - hw * 0.5, hy, hw, hh, 3);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = pal.caliperStroke;
+          ctx.lineWidth = 1.75;
+        };
+        drawHandle(cx0);
+        drawHandle(cx1);
+
+        // Compact amber range pill near top of caliper region when wide enough
+        const dec = this.caliperWindow[1] - this.caliperWindow[0] >= 30 ? 0 : 1;
+        const lbl = `[${formatSignedVelocity(this.caliperWindow[0], dec)}, ${formatSignedVelocity(this.caliperWindow[1], dec)}] km/s`;
+        ctx.font = `600 10.5px ${UI_SANS}`;
+        const pillW = Math.ceil(ctx.measureText(lbl).width) + 12;
+        const pillH = 18;
+        if (rx1 - rx0 >= 44) {
+          const px = Math.max(
+            plotX + 6,
+            Math.min(plotX + plotW - pillW - 6, (rx0 + rx1) * 0.5 - pillW * 0.5),
+          );
+          const py = this.hoverVel !== null && !opts.forExport ? topY + 34 : topY + 7;
+          ctx.fillStyle = pal.caliperLabelBg;
+          ctx.strokeStyle = pal.caliperStroke;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.roundRect(px, py, pillW, pillH, 5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = pal.caliperLabelText;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(lbl, px + pillW * 0.5, py + pillH * 0.5 + 0.5);
+        }
+        ctx.restore();
+      }
+    }
+
     // Drag-zoom selection overlay on top panel
-    if (!opts.forExport && this.dragStartX !== null && this.dragCurX !== null) {
+    if (
+      !opts.forExport &&
+      this.dragMode === 'zoom' &&
+      this.dragStartX !== null &&
+      this.dragCurX !== null
+    ) {
       const bx0 = Math.min(this.dragStartX, this.dragCurX);
       const bx1 = Math.max(this.dragStartX, this.dragCurX);
       ctx.fillStyle = pal.zoomBrushFill;
@@ -4204,8 +4975,53 @@ export class IonZoomModal {
     ctx.fillText('+1σ', plotX + plotW - 6, yP1 + 7);
     ctx.fillText('−1σ', plotX + plotW - 6, yM1 - 7);
 
+    // Translucent amber/gold EW/AOD caliper region + vertical edge handles on residual panel
+    if (this.caliperWindow) {
+      const cx0 = mapX(this.caliperWindow[0]);
+      const cx1 = mapX(this.caliperWindow[1]);
+      const rx0 = Math.max(plotX, Math.min(cx0, cx1));
+      const rx1 = Math.min(plotX + plotW, Math.max(cx0, cx1));
+      if (rx1 > rx0) {
+        ctx.save();
+        ctx.fillStyle = pal.caliperFill;
+        ctx.fillRect(rx0, botY, rx1 - rx0, botH);
+
+        ctx.strokeStyle = pal.caliperStroke;
+        ctx.lineWidth = 1.75;
+        const drawBotHandle = (hx: number) => {
+          if (hx < plotX - 1 || hx > plotX + plotW + 1) return;
+          const sx = Math.round(hx) + 0.5;
+          ctx.beginPath();
+          ctx.moveTo(sx, botY);
+          ctx.lineTo(sx, botY + botH);
+          ctx.stroke();
+
+          const hw = 5;
+          const hh = Math.min(16, Math.max(10, Math.round(botH * 0.28)));
+          const hy = botY + Math.round((botH - hh) * 0.5);
+          ctx.fillStyle = pal.caliperHandleFill;
+          ctx.strokeStyle = pal.caliperHandleStroke;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.roundRect(sx - hw * 0.5, hy, hw, hh, 2.5);
+          ctx.fill();
+          ctx.stroke();
+          ctx.strokeStyle = pal.caliperStroke;
+          ctx.lineWidth = 1.75;
+        };
+        drawBotHandle(cx0);
+        drawBotHandle(cx1);
+        ctx.restore();
+      }
+    }
+
     // Drag-zoom selection overlay on bottom panel
-    if (!opts.forExport && this.dragStartX !== null && this.dragCurX !== null) {
+    if (
+      !opts.forExport &&
+      this.dragMode === 'zoom' &&
+      this.dragStartX !== null &&
+      this.dragCurX !== null
+    ) {
       const bx0 = Math.min(this.dragStartX, this.dragCurX);
       const bx1 = Math.max(this.dragStartX, this.dragCurX);
       ctx.fillStyle = pal.zoomBrushFill;

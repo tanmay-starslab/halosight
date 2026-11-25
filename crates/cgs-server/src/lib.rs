@@ -31,7 +31,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant};
 use sysinfo::System;
@@ -46,6 +46,8 @@ const GITHUB_RELEASES_PAGE_URL: &str =
 const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
 const OBJECT_SYNTH_CELLS: usize = 24_000;
+const STATS_CACHE_TTL: Duration = Duration::from_secs(5);
+const SYSINFO_CACHE_TTL: Duration = Duration::from_secs(2);
 const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Resolve the default persistent local SSD cache directory (`~/.cache/cosmic-gas-studio`),
@@ -88,6 +90,16 @@ pub struct PerfCounters {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct TelemetrySnapshot {
+    pub process_rss_bytes: Option<u64>,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+}
+
+pub type StatsCache = Arc<Mutex<Option<(Instant, StatsResponse)>>>;
+pub type SysinfoTelemetryCache = Arc<Mutex<Option<(Instant, TelemetrySnapshot)>>>;
+
+#[derive(Debug, Clone, Copy)]
 pub struct CachedTelemetryStats {
     pub sampled_at: Instant,
     pub rss_mb: f64,
@@ -105,6 +117,7 @@ pub struct AppState {
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCacheMap>>,
     pub object_cache: Arc<RwLock<HashMap<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
+    pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
@@ -128,6 +141,7 @@ impl AppState {
             local_viz_cache: Arc::new(RwLock::new(HashMap::new())),
             object_cache: Arc::new(RwLock::new(HashMap::new())),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
+            stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
@@ -135,6 +149,13 @@ impl AppState {
             http_client,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
+        }
+    }
+
+    /// Invalidate the cached `/api/stats` response so the next poll re-scans the cache directory.
+    pub fn invalidate_stats_cache(&self) {
+        if let Ok(mut guard) = self.stats_cache.lock() {
+            *guard = None;
         }
     }
 
@@ -494,20 +515,137 @@ pub struct TelemetryResponse {
     pub total_voxelizations: u64,
 }
 
-fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats {
+fn cached_cpu_cores() -> usize {
+    static CPU_CORES: OnceLock<usize> = OnceLock::new();
+    *CPU_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_PAGESZ: usize = 6;
+        let word = std::mem::size_of::<usize>();
+        if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
+            for chunk in bytes.chunks_exact(word * 2) {
+                let Ok(key_bytes) = chunk[..word].try_into() else {
+                    break;
+                };
+                let Ok(val_bytes) = chunk[word..].try_into() else {
+                    break;
+                };
+                let key = usize::from_ne_bytes(key_bytes);
+                let val = usize::from_ne_bytes(val_bytes);
+                if key == 0 {
+                    break;
+                }
+                if key == AT_PAGESZ && val > 0 {
+                    return val as u64;
+                }
+            }
+        }
+        4096
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_rss_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages = content.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(rss_pages.saturating_mul(linux_page_size()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_total_memory_bytes() -> Option<u64> {
+    static TOTAL_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_MEMORY_BYTES.get_or_init(|| {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        if kb > 0 {
+                            return Some(kb.saturating_mul(1024));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+fn shared_sysinfo_telemetry_cache() -> SysinfoTelemetryCache {
+    static CACHE: OnceLock<SysinfoTelemetryCache> = OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(Mutex::new(None))))
+}
+
+fn sample_sysinfo_telemetry() -> TelemetrySnapshot {
     let mut sys = System::new();
     sys.refresh_memory();
-    let proc_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
+    let process_rss_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         sys.process(pid).map(|p| p.memory())
     });
-    let rss_bytes = proc_bytes.unwrap_or_else(|| sys.used_memory());
-    let rss_mb = (((rss_bytes as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
-    let ram_used_mb = rss_bytes / (1024 * 1024);
+    let ram_used_mb = process_rss_bytes
+        .map(|bytes| bytes / (1024 * 1024))
+        .unwrap_or_else(|| sys.used_memory() / (1024 * 1024));
     let ram_total_mb = sys.total_memory() / (1024 * 1024);
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    TelemetrySnapshot {
+        process_rss_bytes,
+        ram_used_mb,
+        ram_total_mb,
+    }
+}
+
+fn read_cached_sysinfo_telemetry(
+    cache: &Mutex<Option<(Instant, TelemetrySnapshot)>>,
+) -> TelemetrySnapshot {
+    if let Ok(guard) = cache.lock() {
+        if let Some((refreshed_at, snapshot)) = *guard {
+            if refreshed_at.elapsed() < SYSINFO_CACHE_TTL {
+                return snapshot;
+            }
+        }
+    }
+    let fresh = sample_sysinfo_telemetry();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats {
+    let (rss_mb, ram_used_mb, ram_total_mb) = {
+        #[cfg(target_os = "linux")]
+        let fast = match (linux_process_rss_bytes(), linux_total_memory_bytes()) {
+            (Some(rss_bytes), Some(total_bytes)) => {
+                let rss_mb = (((rss_bytes as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+                Some((rss_mb, rss_bytes / (1024 * 1024), total_bytes / (1024 * 1024)))
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fast: Option<(f64, u64, u64)> = None;
+
+        match fast {
+            Some(vals) => vals,
+            None => {
+                let cache = shared_sysinfo_telemetry_cache();
+                let snap = read_cached_sysinfo_telemetry(&cache);
+                let rss_mb = snap
+                    .process_rss_bytes
+                    .map(|b| (((b as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
+                    .unwrap_or(snap.ram_used_mb as f64);
+                (rss_mb, snap.ram_used_mb, snap.ram_total_mb)
+            }
+        }
+    };
+    let cpu_cores = cached_cpu_cores();
 
     let (cache_files, cache_bytes) = if cache_root.is_dir() {
         walk_dir_stats(cache_root)
@@ -655,10 +793,12 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
 }
 
 fn current_process_rss_mb() -> Option<f64> {
-    let pid = sysinfo::get_current_pid().ok()?;
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    let mem_bytes = sys.process(pid)?.memory();
+    #[cfg(target_os = "linux")]
+    if let Some(mem_bytes) = linux_process_rss_bytes() {
+        return Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0);
+    }
+    let cache = shared_sysinfo_telemetry_cache();
+    let mem_bytes = read_cached_sysinfo_telemetry(&cache).process_rss_bytes?;
     Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0)
 }
 
@@ -705,6 +845,14 @@ pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
 }
 
 async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
+    if let Ok(guard) = state.stats_cache.lock() {
+        if let Some((cached_at, cached_stats)) = guard.as_ref() {
+            if cached_at.elapsed() < STATS_CACHE_TTL {
+                return Json(cached_stats.clone());
+            }
+        }
+    }
+
     let cache_root = state.cache.root().to_path_buf();
     let stats = tokio::task::spawn_blocking(move || collect_cache_stats(&cache_root))
         .await
@@ -716,6 +864,11 @@ async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
             core_version: env!("CARGO_PKG_VERSION").to_string(),
             process_rss_mb: None,
         });
+
+    if let Ok(mut guard) = state.stats_cache.lock() {
+        *guard = Some((Instant::now(), stats.clone()));
+    }
+
     Json(stats)
 }
 
@@ -817,6 +970,7 @@ async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearRe
             cleared_files: 0,
             freed_mb: 0.0,
         });
+    state.invalidate_stats_cache();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
@@ -1407,6 +1561,7 @@ async fn try_fetch_remote_hf_bytes(
     }
     let bytes = resp.bytes().await.ok()?;
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    state.invalidate_stats_cache();
     Some(bytes.to_vec())
 }
 
@@ -2114,6 +2269,7 @@ async fn hf_proxy_handler(
     };
 
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -2259,6 +2415,7 @@ async fn hf_cache_query_handler(
     };
 
     atomic_write_file(&cache_path, &bytes).await;
+    state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -2403,6 +2560,7 @@ async fn portals_asset_handler(
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
                         atomic_write_file(&cache_path, &bytes).await;
+                        state.invalidate_stats_cache();
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
                         headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
@@ -3002,6 +3160,7 @@ async fn fetch_hosted_asset_bytes(
             .await
             .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")))?;
         atomic_write_file(&cache_path, &bytes).await;
+        state.invalidate_stats_cache();
         return Ok((bytes.to_vec(), "MISS"));
     }
 
@@ -3031,6 +3190,7 @@ async fn fetch_hosted_asset_bytes(
                 if resp.status().is_success() {
                     if let Ok(bytes) = resp.bytes().await {
                         atomic_write_file(&cache_path, &bytes).await;
+                        state.invalidate_stats_cache();
                         return Ok((bytes.to_vec(), "MISS"));
                     }
                 }
@@ -5027,6 +5187,22 @@ mod tests {
 
         let app = build_router(AppState::new("ui/dist", &tmp_cache));
 
+        // Warm /api/stats first to verify /api/cache/clear invalidates the 5s TTL stats cache.
+        let resp_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_before.status(), StatusCode::OK);
+        let before_body = resp_before.into_body().collect().await.unwrap().to_bytes();
+        let stats_before: StatsResponse = serde_json::from_slice(&before_body).unwrap();
+        assert_eq!(stats_before.cache_files, 3);
+
         let resp = app
             .clone()
             .oneshot(
@@ -5191,6 +5367,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_api_telemetry_fast_repeat_latency() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-telemetry-latency");
+        let app = build_router(state);
+
+        // Warm up OnceLock & TTL caches (page size, total RAM, CPU count, disk stats)
+        let warmup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warmup.status(), StatusCode::OK);
+
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/telemetry")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let elapsed = t0.elapsed();
+            samples.push(elapsed);
+
+            let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(tel["version"].as_str(), Some(ENGINE_VERSION));
+            assert!(tel["cpu_cores"].as_u64().unwrap_or(0) > 0);
+            assert!(
+                tel["ram_used_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_used_mb, got {:?}",
+                tel["ram_used_mb"]
+            );
+            assert!(
+                tel["ram_total_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_total_mb, got {:?}",
+                tel["ram_total_mb"]
+            );
+            assert!(tel.get("engine_mode").is_some());
+            assert!(tel.get("total_raycasts").is_some());
+            assert!(tel.get("total_voxelizations").is_some());
+        }
+
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/telemetry x20: min={:.3} ms median={:.3} ms max={:.3} ms",
+            samples[0].as_secs_f64() * 1000.0,
+            median.as_secs_f64() * 1000.0,
+            samples[samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            median < Duration::from_secs_f64(0.002),
+            "expected GET /api/telemetry median < 2.0 ms, got {:.3} ms",
+            median.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_ttl_cache_repeat_hits_and_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-stats-ttl-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("cgm")).unwrap();
+        std::fs::write(tmp_cache.join("cgm/first.bin"), vec![1_u8; 2048]).unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // 1. Cold call populates the 5s TTL cache
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        let stats1: StatsResponse = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(stats1.cache_files, 1);
+        assert!(stats1.process_rss_mb.unwrap_or(0.0) > 0.0);
+
+        // 2. Mutate directory on disk directly; repeat calls within 5s TTL must serve cached hit
+        std::fs::write(tmp_cache.join("cgm/second.bin"), vec![2_u8; 4096]).unwrap();
+
+        let mut hit_samples = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/stats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            hit_samples.push(t0.elapsed());
+
+            let cached: StatsResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(cached.cache_files, 1);
+            assert_eq!(cached.scales.get("cgm"), Some(&1));
+            assert_eq!(cached.process_rss_mb, stats1.process_rss_mb);
+        }
+        hit_samples.sort();
+        let hit_median = hit_samples[hit_samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/stats (cached hit) x10: min={:.3} ms median={:.3} ms max={:.3} ms",
+            hit_samples[0].as_secs_f64() * 1000.0,
+            hit_median.as_secs_f64() * 1000.0,
+            hit_samples[hit_samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            hit_median < Duration::from_secs_f64(0.002),
+            "expected cached GET /api/stats median < 2.0 ms, got {:.3} ms",
+            hit_median.as_secs_f64() * 1000.0
+        );
+
+        // 3. Explicit invalidation forces fresh directory scan on next call
+        state.invalidate_stats_cache();
+        let resp_fresh = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fresh.status(), StatusCode::OK);
+        let body_fresh = resp_fresh.into_body().collect().await.unwrap().to_bytes();
+        let fresh: StatsResponse = serde_json::from_slice(&body_fresh).unwrap();
+        assert_eq!(fresh.cache_files, 2);
+        assert_eq!(fresh.scales.get("cgm"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_proc_memory_readers() {
+        let page_size = linux_page_size();
+        assert!(page_size >= 4096 && page_size.is_power_of_two());
+        let rss_bytes = linux_process_rss_bytes().expect("/proc/self/statm should be readable");
+        assert!(rss_bytes > 0);
+        let total_bytes =
+            linux_total_memory_bytes().expect("/proc/meminfo MemTotal should be readable");
+        assert!(total_bytes > 0);
+    }
+
+    #[tokio::test]
     async fn test_api_cloudy_ion_ratio_valid_and_defaults() {
         let tmp_cache = std::env::temp_dir().join(format!(
             "cgs-server-cloudy-ratio-valid-{}",
@@ -5218,15 +5564,40 @@ mod tests {
         assert!((ratio.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
         assert!(ratio.cie_ratio_min <= ratio.cie_ratio_peak);
         assert!(ratio.cie_ratio_peak <= ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_log_ratio_min, ratio.cie_ratio_min);
+        assert_eq!(ratio.cie_log_ratio_max, ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_peak_log_ratio, ratio.cie_ratio_peak);
         assert!(ratio.pie_ratio_min <= ratio.pie_ratio_peak);
         assert!(ratio.pie_ratio_peak <= ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_log_ratio_min, ratio.pie_ratio_min);
+        assert_eq!(ratio.pie_log_ratio_max, ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_peak_log_ratio, ratio.pie_ratio_peak);
         assert!(
             (5.2..=5.7).contains(&ratio.cie_peak_log_t),
             "expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {}",
             ratio.cie_peak_log_t
         );
 
-        // 2. Normalized aliases + explicit z and log_z for CIV / SiIV
+        // 2. Normalized aliases ("OVI 1032" -> "OVI", "HI 1216" -> "HI") match canonical ratio
+        let resp_alias = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI%201032&ion_den=HI%201216&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let body_alias = resp_alias.into_body().collect().await.unwrap().to_bytes();
+        let alias_ratio: CloudyIonRatio = serde_json::from_slice(&body_alias).unwrap();
+        assert_eq!(alias_ratio.ion_num, "OVI");
+        assert_eq!(alias_ratio.ion_den, "HI");
+        assert!((alias_ratio.cie_ratio_peak - ratio.cie_ratio_peak).abs() < 1e-12);
+        assert!((alias_ratio.pie_ratio_peak - ratio.pie_ratio_peak).abs() < 1e-12);
+
+        // 3. Normalized aliases + explicit z and log_z for CIV / SiIV
         let resp_civ = app
             .oneshot(
                 Request::builder()
