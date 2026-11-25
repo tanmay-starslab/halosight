@@ -2076,6 +2076,178 @@ let headObserver = null;
 let orbitObserver = null;
 let tfVisObserver = null;
 
+/* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
+let telemetryEnabled = false;
+let telemetryRaf = 0;
+let telemetryLastFrameTs = 0;
+let telemetryLastEmitTs = 0;
+let telemetryDeltas = [];
+let telemetryCachedRenderer = "";
+let telemetryInitialEmitted = false;
+
+function queryGpuRenderer() {
+  if (telemetryCachedRenderer) return telemetryCachedRenderer;
+  try {
+    const gl = viewer?.renderer?.getContext?.();
+    if (!gl) return "WebGL2";
+    let name = "";
+    const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+    if (dbg) {
+      const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+      if (typeof unmasked === "string" && unmasked.trim()) {
+        name = unmasked.trim();
+      }
+    }
+    if (!name) {
+      const fallback = gl.getParameter(gl.RENDERER);
+      if (typeof fallback === "string" && fallback.trim()) {
+        name = fallback.trim();
+      }
+    }
+    if (name) {
+      telemetryCachedRenderer = name;
+      return name;
+    }
+  } catch {
+    // ignore WebGL renderer query error
+  }
+  return "WebGL2";
+}
+
+function emitTelemetrySample() {
+  if (cancelled || !telemetryEnabled) return;
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+  let frameMs = 0;
+  let fps = 0;
+  if (telemetryDeltas.length > 0) {
+    let sum = 0;
+    for (let i = 0; i < telemetryDeltas.length; i++) sum += telemetryDeltas[i];
+    const avg = sum / telemetryDeltas.length;
+    frameMs = Math.round(avg * 10) / 10;
+    fps = avg > 0 ? Math.min(240, Math.round(1000 / avg)) : 0;
+  }
+  postToParent({
+    type: "cgs:telemetry",
+    fps,
+    frameMs,
+    renderer: queryGpuRenderer(),
+    width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
+    height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
+  });
+}
+
+function stepTelemetryLoop(now) {
+  telemetryRaf = 0;
+  if (cancelled || !telemetryEnabled) return;
+
+  if (telemetryLastFrameTs > 0) {
+    const dt = now - telemetryLastFrameTs;
+    if (dt > 0.25 && dt < 500) {
+      telemetryDeltas.push(dt);
+      if (telemetryDeltas.length > 30) telemetryDeltas.shift();
+    }
+  }
+  telemetryLastFrameTs = now;
+
+  if (!telemetryInitialEmitted && telemetryDeltas.length >= 2) {
+    telemetryInitialEmitted = true;
+    telemetryLastEmitTs = now;
+    emitTelemetrySample();
+  } else if (now - telemetryLastEmitTs >= 750) {
+    telemetryLastEmitTs = now;
+    emitTelemetrySample();
+  }
+
+  telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
+}
+
+function setTelemetrySubscribed(enabled) {
+  const next = Boolean(enabled);
+  if (next === telemetryEnabled) {
+    if (next && !telemetryRaf && !cancelled) {
+      telemetryLastFrameTs = 0;
+      telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
+    }
+    return;
+  }
+  telemetryEnabled = next;
+  if (telemetryEnabled) {
+    telemetryDeltas = [];
+    telemetryLastFrameTs = 0;
+    telemetryLastEmitTs = performance.now();
+    telemetryInitialEmitted = false;
+    if (!telemetryRaf && !cancelled) {
+      telemetryRaf = requestAnimationFrame(stepTelemetryLoop);
+    }
+  } else {
+    if (telemetryRaf) {
+      cancelAnimationFrame(telemetryRaf);
+      telemetryRaf = 0;
+    }
+    telemetryDeltas = [];
+    telemetryLastFrameTs = 0;
+    telemetryInitialEmitted = false;
+  }
+}
+
+function capture3dFrameToParent(requestId) {
+  if (cancelled) return;
+  let finished = false;
+  const runCapture = () => {
+    if (finished || cancelled) return;
+    finished = true;
+    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
+      postToParent({
+        type: "cgs:capture-frame-result",
+        requestId,
+        dataUrl: null,
+        width: 0,
+        height: 0,
+      });
+      return;
+    }
+    try {
+      // Trigger an exact synchronous WebGL2 draw pass inside this rAF tick before reading back
+      // so preserveDrawingBuffer:false never produces blank/transparent pixels.
+      if (viewer?.drawNow) {
+        viewer.drawNow();
+      }
+      const gl = viewer?.renderer?.getContext?.();
+      if (gl && typeof gl.flush === "function") {
+        gl.flush();
+      }
+      const dataUrl = canvas.toDataURL("image/png");
+      postToParent({
+        type: "cgs:capture-frame-result",
+        requestId,
+        dataUrl,
+        width: canvas.width,
+        height: canvas.height,
+      });
+    } catch (err) {
+      console.warn("[unified3d] cgs:capture-frame failed:", err);
+      postToParent({
+        type: "cgs:capture-frame-result",
+        requestId,
+        dataUrl: null,
+        width: 0,
+        height: 0,
+      });
+    }
+  };
+
+  let fallbackTimer = 0;
+  const rafId = requestAnimationFrame(() => {
+    if (fallbackTimer) clearTimeout(fallbackTimer);
+    runCapture();
+  });
+  fallbackTimer = window.setTimeout(() => {
+    cancelAnimationFrame(rafId);
+    runCapture();
+  }, 150);
+}
+
 function bindViewerObservers() {
   const headBtn = document.getElementById("v3-head");
   if (headBtn && pillHandsFreeBtn) {
@@ -2134,6 +2306,8 @@ function bindViewerObservers() {
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
+  setTelemetrySubscribed(false);
+  telemetryCachedRenderer = "";
   catalogAbort.abort();
   headObserver?.disconnect();
   orbitObserver?.disconnect();
@@ -2246,6 +2420,10 @@ window.addEventListener("message", (ev) => {
       const isOn = orbBtn.getAttribute("aria-pressed") === "true";
       if (isOn !== msg.value) orbBtn.click();
     }
+  } else if (msg.type === "cgs:capture-frame") {
+    capture3dFrameToParent(msg.requestId ?? null);
+  } else if (msg.type === "cgs:telemetry-subscribe") {
+    setTelemetrySubscribed(Boolean(msg.enabled));
   } else if (msg.type === "cgs-export-png") {
     const canvas = viewer?.canvas;
     if (canvas) {

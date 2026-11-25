@@ -123,6 +123,12 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
     - **Radial Covering Fraction $f_c(b;\, > N_{\mathrm{thresh}})$:** Bins sightlines radially by impact parameter $b$ and plots $f_c(b) = k/n$ with exact 68% ($1\sigma$, $z = 1.0$) Wilson score binomial confidence intervals and a live $\log_{10} N_{\mathrm{th}}$ threshold slider.
     - **Ion-to-Ion Column Density Diagnostic (`Ion X` vs. `Ion Y`):** Plots $\log_{10} N(\mathrm{Ion\,Y})$ vs. $\log_{10} N(\mathrm{Ion\,X})$ across the object's sightline ensemble with reference ratio lines and interactive hover tooltips; clicking any sightline point jumps the active 3D sightline and 16-ion spectra directly to that ray.
   - **2× Retina PNG Export & Light Alabaster Parity:** One-click **Export PNG** saves publication-ready 2× Retina plots for whichever sub-view is active, with full high-contrast Dark Obsidian and Light Alabaster theme rendering.
+  - **Multi-Galaxy Comparison Overlay:** Pin any active object as a **Reference** (`Pin as Reference`) in Analysis, then select a second galaxy in the Object Rail to compare its radial $N_{\mathrm{ion}}(b)$ profile and 16-ion absorption flux directly against the pinned reference overlay; clear the reference cleanly from either Analysis or Spectra.
+- **Publication Figure Export & `.cgs-session.json` Research Sessions:**
+  - Open the Export & Session modal (top bar **Export** action or native `File → Export Publication Figure…` / `Save / Load Research Session…`) to preview high-DPI publication composites in Dark Studio or **Light Journal Paper** styling and save or restore portable `.cgs-session.json` workspace snapshots.
+- **Native Tauri v2 OS Menu Bar & Opt-In GPU/FPS Telemetry HUD:**
+  - Desktop builds expose a native OS menu bar (**File**, **View**, **Scale**, **Help**) dispatching `cgs-menu-action` events into the Studio shell (Open Local HDF5, Export Publication Figure, Save/Load Session, Layout & Analysis tabs, Theme toggle, Perf HUD toggle, ISM/CGM/ICM/IGM scale switches, Data Credits, and Check for Updates).
+  - An opt-in frosted-glass **GPU/FPS Performance HUD** (`#perf-hud`, hidden by default) can be toggled from the status bar or `View → Toggle GPU / FPS Perf HUD` to monitor live rolling FPS, frame time (`ms`), trimmed WebGL2 renderer, and server RSS memory (`MB`).
 - **Split-Ratio Persistence & Compact `1024 × 700` Layout:**
   - Dragging the vertical split divider between the 3D Stage and Spectra/Analysis pane clamps cleanly to `30%–72%` and persists automatically in `localStorage` (`cgs_split_ratio_v1`, synced across tabs); double-clicking the divider (or pressing `Home`/`0`/`Enter` while focused) resets to `50/50`, and `ArrowLeft`/`ArrowRight` adjusts in `2%` keyboard steps.
   - Responsive header, rail, colorbar, and floating-pill geometry stays overlap-free with zero horizontal overflow down to compact **`1024 × 700`** MacBook screens.
@@ -138,9 +144,9 @@ Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-
 
 ---
 
-## 8. 24-Step Automated Playwright Visual Regression & SSD Cache QA Suite
+## 8. 27-Step Automated Playwright Visual Regression & SSD Cache QA Suite
 
-Run the end-to-end 24-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
+Run the end-to-end 27-step visual regression suite and SSD cache benchmark with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -152,7 +158,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after the `1024 × 700` compact check)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 24-step suite verifies:**
+**What the 27-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -161,7 +167,11 @@ Optional flags:
    - `analysis_fc_ion_ion`: Switches to the **`f_c + Ion-Ion`** sub-view, verifies both **Covering Fraction $f_c(b)$** and **Ion-Ion Diagnostics** canvases render non-empty, and verifies click-to-jump works with `0` errors (`analysis_fc_ion_ion.png`).
    - `analysis_light_theme`: Toggles **Light Alabaster** theme while in `Analysis`, asserts crisp WCAG text contrast ($\ge 4.5:1$) and light-canvas foreground ink contrast with `0` errors (`analysis_light_theme.png`), then restores Dark Obsidian + Spectra view.
 5. Exercises **`compact_1024x700`**: Resizes headless Chromium to **`1024 × 700`** in Dark Split view, asserts **`0` header/colorbar/pill bounding-box overlaps** and **`0` horizontal overflow**, captures `compact_1024x700.png`, and restores **`1440 × 900`**.
-6. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay bounding boxes** across all 24 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+6. Exercises **Multi-Galaxy Comparison, Publication Figure Export / Sessions & Performance HUD**:
+   - `compare_overlay`: Pins the current CGM galaxy as Reference (`[data-compare-pin]`), switches to a second CGM galaxy in the sidebar, verifies `[data-compare-clear]` pill and Radial reference overlay (`compare_overlay.png`), switches to Spectra to verify `0` overlap with reference flux overlay, and clears Reference cleanly.
+   - `export_session_modal`: Opens Publication Figure Export & Session modal (`[data-open-export]`), verifies `[data-export-preview]` canvas renders non-blank pixels, toggles **Light Journal Paper** (`[data-export-theme='light']`), verifies `[data-session-save]` & `[data-session-load-input]` (`export_session_modal.png`), and closes via `Esc`.
+   - `perf_hud_toggle`: Toggles `[data-toggle-perf-hud]` in the status bar, verifies `#perf-hud` is visible with live FPS/renderer telemetry and `0` bounding-box overlaps (`perf_hud_toggle.png`), then toggles off cleanly.
+7. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all 27 steps, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 

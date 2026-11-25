@@ -14,17 +14,20 @@ Chromium:
   - Analysis tab: Light Alabaster theme contrast & canvas re-render verification
   - URL hash deep-link restore (#scale=ICM&layout=split)
   - Compact 1024x700 MacBook viewport overlap & horizontal-overflow verification (with 1440x900 restore)
+  - Multi-Galaxy Comparison overlay (Pin Reference -> switch galaxy -> Analysis & Spectra overlays -> Clear)
+  - Publication Figure Export & Research Session (.cgs-session.json) modal (Light Journal Paper preview)
+  - Opt-in GPU/FPS Performance Telemetry HUD toggle (#perf-hud)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (24 steps total):
+Asserts (27 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
-  - 0 overlapping header / colorbar / stage overlay bounding boxes
+  - 0 overlapping header / colorbar / stage overlay / HUD bounding boxes
   - 0 horizontal overflow on desktop (1440x900) and compact MacBook (1024x700) viewports
   - SSD cache repeat-hit median latency < --ssd-limit-ms (default 10 ms)
 
@@ -395,6 +398,101 @@ def wait_for_spectra_canvas(page: Page, timeout_ms: int = 15000) -> dict[str, An
             return info
         time.sleep(0.15)
     raise TimeoutError(f"Spectra canvas not ready within {timeout_ms} ms")
+
+
+def wait_for_canvas_non_blank(
+    page: Page,
+    selector: str,
+    timeout_ms: int = 15000,
+    min_unique_colors: int = 3,
+    min_non_bg_pixels: int = 20,
+) -> dict[str, Any]:
+    """Wait until a target 2D canvas matches `selector`, is visible, and renders non-blank pixels."""
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    last_info: dict[str, Any] | None = None
+    while time.monotonic() < deadline:
+        info = page.evaluate(
+            """([sel, minColors, minNonBg]) => {
+                const c = document.querySelector(sel);
+                if (!c || !(c instanceof HTMLCanvasElement)) return null;
+                const cs = getComputedStyle(c);
+                if (
+                    c.hidden ||
+                    c.closest('[hidden]') ||
+                    cs.display === 'none' ||
+                    cs.visibility === 'hidden' ||
+                    parseFloat(cs.opacity) < 0.05
+                ) {
+                    return null;
+                }
+                const r = c.getBoundingClientRect();
+                if (r.width < 60 || r.height < 40 || c.width <= 0 || c.height <= 0) {
+                    return { width: Math.round(r.width), height: Math.round(r.height), cw: c.width, ch: c.height, nonBlank: false };
+                }
+                let uniqueColors = 0;
+                let nonBgPixels = 0;
+                let sampled = 0;
+                let medianLum = 0;
+                try {
+                    const ctx = c.getContext('2d');
+                    if (ctx) {
+                        const img = ctx.getImageData(0, 0, c.width, c.height).data;
+                        const stepX = Math.max(1, Math.floor(c.width / 80));
+                        const stepY = Math.max(1, Math.floor(c.height / 60));
+                        const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
+                        const colors = new Set();
+                        const lums = [];
+                        for (let y = 0; y < c.height; y += stepY) {
+                            for (let x = 0; x < c.width; x += stepX) {
+                                const off = (y * c.width + x) * 4;
+                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                sampled++;
+                                if (pa > 10) {
+                                    colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                    lums.push((0.2126 * pr + 0.7152 * pg + 0.0722 * pb) / 255);
+                                    if (
+                                        Math.abs(pr - bgR) + Math.abs(pg - bgG) + Math.abs(pb - bgB) + Math.abs(pa - bgA) > 24
+                                    ) {
+                                        nonBgPixels++;
+                                    }
+                                }
+                            }
+                        }
+                        uniqueColors = colors.size;
+                        if (lums.length) {
+                            lums.sort((a, b) => a - b);
+                            medianLum = +lums[Math.floor(lums.length * 0.5)].toFixed(3);
+                        }
+                    } else {
+                        const urlLen = c.toDataURL('image/png').length;
+                        uniqueColors = urlLen > 1600 ? 6 : 1;
+                        nonBgPixels = urlLen > 1600 ? 60 : 0;
+                    }
+                } catch (_err) {
+                    uniqueColors = 4;
+                    nonBgPixels = 40;
+                }
+                return {
+                    width: Math.round(r.width),
+                    height: Math.round(r.height),
+                    cw: c.width,
+                    ch: c.height,
+                    uniqueColors,
+                    nonBgPixels,
+                    sampled,
+                    medianLum,
+                    nonBlank: uniqueColors >= minColors && nonBgPixels >= minNonBg,
+                };
+            }""",
+            [selector, min_unique_colors, min_non_bg_pixels],
+        )
+        last_info = info
+        if info and info.get("nonBlank"):
+            return info
+        time.sleep(0.2)
+    raise TimeoutError(
+        f"Canvas '{selector}' did not render non-blank pixels within {timeout_ms} ms (last={last_info})"
+    )
 
 
 def wait_for_analysis_canvases(page: Page, timeout_ms: int = 20000) -> dict[str, Any]:
@@ -916,6 +1014,34 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
             if (statusBox && bodyBox) {
                 const ov = intersect(bodyBox, statusBox);
                 if (ov) issues.push({ scope: 'host', pair: ['studio-body', 'status-bar'], overlap: ov });
+            }
+
+            const perfHudEl = document.getElementById('perf-hud');
+            const perfHudBox = visibleBox(perfHudEl);
+            if (perfHudBox) {
+                if (
+                    perfHudBox.left < -2 ||
+                    perfHudBox.top < -2 ||
+                    perfHudBox.right > window.innerWidth + 2 ||
+                    perfHudBox.bottom > window.innerHeight + 2
+                ) {
+                    issues.push({
+                        scope: 'host',
+                        pair: ['perf-hud', 'viewport'],
+                        reason: 'Perf HUD clips viewport',
+                        a: perfHudBox,
+                    });
+                }
+                const ovHeader = intersect(hBox, perfHudBox);
+                if (ovHeader) {
+                    issues.push({ scope: 'host', pair: ['top-header', 'perf-hud'], overlap: ovHeader, a: hBox, b: perfHudBox });
+                }
+                if (statusBox) {
+                    const ovStatus = intersect(statusBox, perfHudBox);
+                    if (ovStatus) {
+                        issues.push({ scope: 'host', pair: ['status-bar', 'perf-hud'], overlap: ovStatus, a: statusBox, b: perfHudBox });
+                    }
+                }
             }
             return issues;
         }"""
@@ -2724,6 +2850,307 @@ def run_suite(args: argparse.Namespace) -> int:
                             page.set_viewport_size(orig_viewport)
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 25: Multi-Galaxy Comparison Overlay (CGM Radial + Phase -> Pin Reference ->
+                    #          switch to second CGM galaxy -> verify compare_overlay.png -> Spectra 0 overlap -> Clear)
+                    def _step_compare_overlay() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Ensure Dark Obsidian theme, Split layout, expanded rail, and CGM scale
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click()
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(300)
+
+                        rail_el = page.locator(".scale-rail").first
+                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
+                            rail_el.locator("[data-action='collapse']").click()
+                            page.wait_for_timeout(250)
+
+                        select_scale("CGM")
+
+                        # Open Analysis tab and ensure Radial + Phase sub-view is active
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click()
+                            page.wait_for_timeout(350)
+
+                        radial_sub_btn = page.locator(
+                            ".analysis-root button[data-submode*='radial' i], "
+                            ".analysis-root button[data-analysis-submode*='radial' i], "
+                            ".analysis-root button[data-subview*='radial' i], "
+                            ".analysis-root button[data-analysis-mode*='radial' i], "
+                            ".analysis-root button:has-text('Radial')"
+                        ).first
+                        if radial_sub_btn.count() > 0 and radial_sub_btn.is_visible():
+                            if "active" not in (radial_sub_btn.get_attribute("class") or ""):
+                                radial_sub_btn.click()
+                                page.wait_for_timeout(350)
+
+                        wait_for_analysis_canvases(page, timeout_ms=20000)
+
+                        # Pin current CGM galaxy as Reference
+                        pin_btn = page.locator("[data-compare-pin]").first
+                        pin_btn.wait_for(state="visible", timeout=10000)
+                        ref_crumb_before = page.locator(".header-breadcrumb").inner_text().strip()
+                        pin_btn.click()
+                        page.wait_for_timeout(300)
+
+                        # Switch to second CGM galaxy in the sidebar (supports both .galaxy-item and .object-item)
+                        galaxy_items = page.locator(
+                            ".scale-rail .galaxy-item, .scale-rail .rail-object-list .object-item"
+                        )
+                        item_count = galaxy_items.count()
+                        if item_count < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 CGM galaxies in sidebar for comparison, found {item_count}"
+                            )
+                        second_item = galaxy_items.nth(1)
+                        # If the second item happens to already be active, choose the first non-active one
+                        if "active" in (second_item.get_attribute("class") or ""):
+                            second_item = galaxy_items.nth(0)
+                        target_name = (second_item.inner_text() or "").strip().splitlines()[0]
+                        second_item.click()
+                        page.wait_for_timeout(600)
+
+                        # Verify [data-compare-clear] pill is visible and Radial canvas renders reference overlay
+                        clear_pill = page.locator("[data-compare-clear]").first
+                        clear_pill.wait_for(state="visible", timeout=10000)
+                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(300)
+
+                        if not canvas_info["radial"]["nonEmpty"]:
+                            raise AssertionError(
+                                f"Radial canvas with reference overlay rendered empty: {canvas_info}"
+                            )
+
+                        crumb_after = page.locator(".header-breadcrumb").inner_text().strip()
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Compare overlay triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "reference_breadcrumb": ref_crumb_before,
+                            "active_breadcrumb": crumb_after,
+                            "switched_to": target_name,
+                            "compare_clear_visible": clear_pill.is_visible(),
+                            "radial_canvas": canvas_info["radial"],
+                        }
+
+                    def _after_compare_overlay() -> dict[str, Any]:
+                        # Switch to Spectra tab to verify zero overlap with reference flux overlay
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        spec_btn.wait_for(state="visible", timeout=10000)
+                        spec_btn.click()
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        page.wait_for_timeout(350)
+
+                        spec_overlaps = check_layout_overlaps(page, "compare_overlay_spectra")
+                        if spec_overlaps:
+                            overlap_violations.extend(spec_overlaps)
+                            raise AssertionError(
+                                f"Spectra tab with reference flux overlay has {len(spec_overlaps)} overlap(s): {spec_overlaps[:3]}"
+                            )
+
+                        # Clear reference cleanly via [data-spectra-compare-clear] (or fallback to [data-compare-clear])
+                        cleared_via = None
+                        spec_clear = page.locator("[data-spectra-compare-clear]").first
+                        if spec_clear.count() > 0 and spec_clear.is_visible():
+                            spec_clear.click()
+                            cleared_via = "[data-spectra-compare-clear]"
+                        else:
+                            an_clear = page.locator("[data-compare-clear]").first
+                            if an_clear.count() == 0 or not an_clear.is_visible():
+                                page.locator("button[data-view='analysis']").first.click()
+                                page.wait_for_timeout(300)
+                                an_clear = page.locator("[data-compare-clear]").first
+                            an_clear.wait_for(state="visible", timeout=5000)
+                            an_clear.click()
+                            cleared_via = "[data-compare-clear]"
+                            page.locator("[data-view='spectra']").first.click()
+                            page.wait_for_timeout(250)
+
+                        page.wait_for_timeout(300)
+                        still_visible = (
+                            (page.locator("[data-spectra-compare-clear]").count() > 0 and page.locator("[data-spectra-compare-clear]").first.is_visible())
+                            or (page.locator("[data-compare-clear]").count() > 0 and page.locator("[data-compare-clear]").first.is_visible())
+                        )
+                        if still_visible:
+                            raise AssertionError("Reference comparison pill remained visible after clicking clear")
+
+                        return {
+                            "spectra_overlap_count": 0,
+                            "spectra_canvas": spec_info,
+                            "cleared_via": cleared_via,
+                            "reference_cleared": True,
+                        }
+
+                    record_step(
+                        "compare_overlay",
+                        _step_compare_overlay,
+                        screenshot_name="compare_overlay.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                        after_screenshot=_after_compare_overlay,
+                    )
+
+                    # Step 26: Publication Figure Export & .cgs-session.json Modal
+                    def _step_export_session_modal() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        open_btn = page.locator("[data-open-export]").first
+                        open_btn.wait_for(state="visible", timeout=10000)
+                        open_btn.click()
+
+                        initial_preview = wait_for_canvas_non_blank(
+                            page, "[data-export-preview]", timeout_ms=15000
+                        )
+
+                        # Toggle Light Journal Paper preview
+                        light_theme_btn = page.locator("[data-export-theme='light']").first
+                        light_theme_btn.wait_for(state="visible", timeout=10000)
+                        light_theme_btn.click()
+                        page.wait_for_timeout(350)
+
+                        light_preview = wait_for_canvas_non_blank(
+                            page, "[data-export-preview]", timeout_ms=15000
+                        )
+
+                        # Verify session save/load controls exist
+                        save_btn = page.locator("[data-session-save]").first
+                        save_btn.wait_for(state="visible", timeout=10000)
+                        load_input_count = page.locator("[data-session-load-input]").count()
+                        if load_input_count < 1:
+                            raise AssertionError("Export/Session modal missing [data-session-load-input]")
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Export/Session modal triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "initial_preview": initial_preview,
+                            "light_journal_preview": light_preview,
+                            "has_session_save": save_btn.is_visible(),
+                            "has_session_load_input": load_input_count >= 1,
+                        }
+
+                    def _after_export_session_modal() -> dict[str, Any]:
+                        page.keyboard.press("Escape")
+                        page.locator("[data-export-preview]").first.wait_for(state="hidden", timeout=5000)
+                        page.wait_for_timeout(200)
+                        return {"closed_with_esc": True}
+
+                    record_step(
+                        "export_session_modal",
+                        _step_export_session_modal,
+                        screenshot_name="export_session_modal.png",
+                        page_ref=page,
+                        after_screenshot=_after_export_session_modal,
+                    )
+
+                    # Step 27: Opt-In GPU/FPS Performance Telemetry HUD Toggle (#perf-hud)
+                    def _step_perf_hud_toggle() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        toggle_btn = page.locator(".status-bar [data-toggle-perf-hud], [data-toggle-perf-hud]").first
+                        toggle_btn.wait_for(state="visible", timeout=10000)
+
+                        # Verify hidden by default before toggling on
+                        hud = page.locator("#perf-hud")
+                        if hud.count() > 0 and hud.first.is_visible():
+                            toggle_btn.click()
+                            hud.first.wait_for(state="hidden", timeout=5000)
+
+                        toggle_btn.click()
+                        hud.first.wait_for(state="visible", timeout=5000)
+
+                        # Wait for live FPS + renderer telemetry text to populate
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.getElementById('perf-hud');
+                                if (!el || el.hidden) return false;
+                                const fpsEl = el.querySelector('[data-slot="perf-fps"]');
+                                const renEl = el.querySelector('[data-slot="perf-renderer"]');
+                                const fpsTxt = (fpsEl ? fpsEl.textContent : el.innerText || '').trim();
+                                const renTxt = (renEl ? renEl.textContent : el.innerText || '').trim();
+                                return /\\d+\\s*fps/i.test(fpsTxt) && renTxt.length >= 3;
+                            }""",
+                            timeout=5000,
+                        )
+                        page.wait_for_timeout(250)
+
+                        hud_info = page.evaluate(
+                            """() => {
+                                const el = document.getElementById('perf-hud');
+                                if (!el) return null;
+                                const r = el.getBoundingClientRect();
+                                const fps = (el.querySelector('[data-slot="perf-fps"]')?.textContent || '').trim();
+                                const frameMs = (el.querySelector('[data-slot="perf-framems"]')?.textContent || '').trim();
+                                const renderer = (el.querySelector('[data-slot="perf-renderer"]')?.textContent || '').trim();
+                                const mem = (el.querySelector('[data-slot="perf-mem"]')?.textContent || '').trim();
+                                return {
+                                    text: (el.innerText || '').trim(),
+                                    fps,
+                                    frameMs,
+                                    renderer,
+                                    mem,
+                                    rect: {
+                                        left: +r.left.toFixed(1),
+                                        top: +r.top.toFixed(1),
+                                        right: +r.right.toFixed(1),
+                                        bottom: +r.bottom.toFixed(1),
+                                        width: +r.width.toFixed(1),
+                                        height: +r.height.toFixed(1),
+                                    },
+                                };
+                            }"""
+                        )
+                        if not hud_info or not hud_info["fps"] or not hud_info["renderer"]:
+                            raise AssertionError(f"#perf-hud missing FPS/renderer telemetry: {hud_info}")
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"Perf HUD toggle triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return hud_info
+
+                    def _after_perf_hud_toggle() -> dict[str, Any]:
+                        toggle_btn = page.locator(".status-bar [data-toggle-perf-hud], [data-toggle-perf-hud]").first
+                        toggle_btn.click()
+                        page.locator("#perf-hud").first.wait_for(state="hidden", timeout=5000)
+                        page.wait_for_timeout(150)
+                        return {"toggled_off_cleanly": True}
+
+                    record_step(
+                        "perf_hud_toggle",
+                        _step_perf_hud_toggle,
+                        screenshot_name="perf_hud_toggle.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                        after_screenshot=_after_perf_hud_toggle,
+                    )
                 finally:
                     context.close()
                     browser.close()

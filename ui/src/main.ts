@@ -1,15 +1,25 @@
 import './styles/studio.css';
 import { checkBackendHealth, openNativeSnapshot } from './api/client';
 import { CommandPalette } from './components/CommandPalette';
+import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
+import { PerfHud } from './components/PerfHud';
 import { ScaleRail } from './components/ScaleRail';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
 import { Viewport3D } from './components/Viewport3D';
+import { CATALOG_OBJECTS } from './data/catalog';
+import {
+  clearPinnedRef,
+  getPinnedRef,
+  setPinnedRef,
+  type PinnedComparisonRef,
+} from './state/comparison';
 import { store } from './state/store';
+import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode } from './types';
 import { uisfx } from './utils/uisfx';
 
 const OPEN_MODAL_SELECTOR =
@@ -641,6 +651,134 @@ function installWindowHdf5DropOverlay(
   };
 }
 
+const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
+
+const EXPORT_ICON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 2.2v7.2"/>
+  <path d="M5.2 5L8 2.2 10.8 5"/>
+  <path d="M3 9.5v2.7A1.8 1.8 0 0 0 4.8 14h6.4a1.8 1.8 0 0 0 1.8-1.8V9.5"/>
+</svg>
+`;
+
+function readFavoriteIds(): string[] {
+  try {
+    const raw = localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0);
+  } catch {
+    return [];
+  }
+}
+
+function writeFavoriteIds(ids: string[]): void {
+  const cleaned = Array.from(
+    new Set(ids.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)),
+  );
+  try {
+    const nextRaw = JSON.stringify(cleaned);
+    localStorage.setItem(FAVORITES_STORAGE_KEY, nextRaw);
+    window.dispatchEvent(
+      new StorageEvent('storage', {
+        key: FAVORITES_STORAGE_KEY,
+        newValue: nextRaw,
+      }),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function unitToKpcFactor(unit: CosmicObject['unit']): number {
+  if (unit === 'Mpc') return 1000;
+  if (unit === 'pc') return 1e-3;
+  if (unit === 'AU') return 4.8481368e-9;
+  return 1;
+}
+
+function getActiveRightTab(spectraEl: HTMLElement): SpectraViewMode {
+  const activeBtn = spectraEl.querySelector<HTMLButtonElement>('[data-view].active');
+  const raw = activeBtn?.dataset.view;
+  if (raw === 'analysis') return 'analysis';
+  if (raw === 'detectability') return 'detectability';
+  return 'spectra';
+}
+
+function setActiveRightTab(spectraEl: HTMLElement, tab: SpectraViewMode): void {
+  const target = spectraEl.querySelector<HTMLButtonElement>(`[data-view="${tab}"]`);
+  if (target && !target.classList.contains('active')) {
+    target.click();
+  }
+}
+
+function readAnalysisSessionState(spectraEl: HTMLElement): Record<string, unknown> {
+  const modeBtn = spectraEl.querySelector<HTMLButtonElement>('[data-analysis-mode].active');
+  const ionSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-select"]');
+  const ionXSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-x-select"]');
+  const threshSlider = spectraEl.querySelector<HTMLInputElement>('[data-slot="fc-thresh-slider"]');
+  const phaseColorBtn = spectraEl.querySelector<HTMLButtonElement>('[data-phase-color].active');
+  return {
+    mode: modeBtn?.dataset.analysisMode ?? 'radial-phase',
+    ion: ionSel?.value ?? 'OVI',
+    ionX: ionXSel?.value ?? 'CIV',
+    fcThreshold: threshSlider ? Number(threshSlider.value) : null,
+    phaseColor: phaseColorBtn?.dataset.phaseColor ?? 'metallicity',
+  };
+}
+
+function applyAnalysisSessionState(
+  spectraEl: HTMLElement,
+  raw: Record<string, unknown> | undefined,
+): void {
+  if (!raw || typeof raw !== 'object') return;
+  if (typeof raw.mode === 'string') {
+    const modeBtn = spectraEl.querySelector<HTMLButtonElement>(
+      `[data-analysis-mode="${raw.mode}"]`,
+    );
+    if (modeBtn && !modeBtn.classList.contains('active')) modeBtn.click();
+  }
+  if (typeof raw.ion === 'string') {
+    const ionSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-select"]');
+    if (ionSel && Array.from(ionSel.options).some((o) => o.value === raw.ion)) {
+      ionSel.value = raw.ion;
+      ionSel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+  if (typeof raw.ionX === 'string') {
+    const ionXSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-x-select"]');
+    if (ionXSel && Array.from(ionXSel.options).some((o) => o.value === raw.ionX)) {
+      ionXSel.value = raw.ionX;
+      ionXSel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+  if (typeof raw.fcThreshold === 'number' && Number.isFinite(raw.fcThreshold)) {
+    const threshSlider = spectraEl.querySelector<HTMLInputElement>('[data-slot="fc-thresh-slider"]');
+    if (threshSlider) {
+      threshSlider.value = raw.fcThreshold.toFixed(1);
+      threshSlider.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+  if (typeof raw.phaseColor === 'string') {
+    const phaseBtn = spectraEl.querySelector<HTMLButtonElement>(
+      `[data-phase-color="${raw.phaseColor}"]`,
+    );
+    if (phaseBtn && !phaseBtn.classList.contains('active')) phaseBtn.click();
+  }
+}
+
+function jumpToScale(scale: ScaleId): void {
+  uisfx.play('scale');
+  const st = store.get();
+  const first = [...st.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scale);
+  if (first) {
+    store.selectObject(first);
+  } else {
+    store.patch({ activeScale: scale, suiteFilter: 'ALL' });
+  }
+}
+
 function bootstrap(): void {
   const root = document.getElementById('app');
   if (!root) return;
@@ -673,29 +811,6 @@ function bootstrap(): void {
     }
   };
 
-  // Inject "Copy Shareable Link" into File menu cleanly without touching TopHeader.ts
-  const fileMenu = header.el.querySelector<HTMLElement>('[data-dropdown="file"]');
-  if (fileMenu && !fileMenu.querySelector('[data-cmd="copy-link"]')) {
-    const copyLinkBtn = document.createElement('button');
-    copyLinkBtn.type = 'button';
-    copyLinkBtn.className = 'menu-option';
-    copyLinkBtn.setAttribute('role', 'menuitem');
-    copyLinkBtn.dataset.cmd = 'copy-link';
-    copyLinkBtn.innerHTML = `
-      <span>Copy Link (Shareable URL)</span>
-      <span class="menu-kbd">L</span>
-    `;
-    copyLinkBtn.addEventListener('click', () => {
-      void copyShareableLink();
-    });
-    const divider = fileMenu.querySelector('.menu-divider');
-    if (divider) {
-      fileMenu.insertBefore(copyLinkBtn, divider);
-    } else {
-      fileMenu.appendChild(copyLinkBtn);
-    }
-  }
-
   const handleResize = () => {
     viewport.resize();
     spectra.resize();
@@ -703,18 +818,368 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
-  const palette = new CommandPalette(() => {
-    void spectra.castRay();
-  });
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
+  const perfHud = new PerfHud();
+
+  const getExportContext = (): ExportContext => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+    const activeTab = getActiveRightTab(spectra.el);
+
+    return {
+      scale: st.activeScale,
+      galaxyLabel: obj.name,
+      suite: obj.suite,
+      bKpc,
+      rVirKpc,
+      redshift: obj.redshift,
+      activeTab,
+      theme: st.theme,
+      capture3dDataUrl: () => viewport.captureFrameDataUrl(2500),
+      captureRightCanvases: () => {
+        const curTab = getActiveRightTab(spectra.el);
+        if (curTab === 'analysis') {
+          return Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas')).filter(
+            (c) => !c.hidden && c.width > 0 && c.height > 0,
+          );
+        }
+        const specCanvas = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
+        if (specCanvas && !specCanvas.hidden && specCanvas.width > 0 && specCanvas.height > 0) {
+          return [specCanvas];
+        }
+        return [];
+      },
+      serializeSession: () => {
+        const cur = store.get();
+        const pinned = getPinnedRef();
+        return {
+          schema: 'cgs-session',
+          schemaVersion: 1,
+          scale: cur.activeScale,
+          objectId: cur.activeObject.id,
+          galaxyLabel: cur.activeObject.name,
+          suite: cur.activeObject.suite,
+          theme: cur.theme,
+          layoutMode: cur.layoutMode,
+          railCollapsed: cur.railCollapsed,
+          splitRatio: Number(split.getRatio().toFixed(4)),
+          activeTab: getActiveRightTab(spectra.el),
+          ray: { ...cur.ray },
+          selectedSightlineId: store.getSelectedSightlineId(),
+          customRayActive: store.isCustomRayActive(),
+          spectraControls: { ...cur.spectraControls },
+          layers: { ...cur.layers },
+          transfer: { ...cur.transfer },
+          activeField: cur.activeField,
+          renderMode: cur.renderMode,
+          activeEmissionLine: cur.activeEmissionLine,
+          favorites: readFavoriteIds(),
+          analysis: readAnalysisSessionState(spectra.el),
+          pinnedReference: pinned
+            ? {
+                id: pinned.id,
+                label: pinned.label,
+                suite: pinned.suite,
+                scale: pinned.scale,
+                bKpc: pinned.bKpc,
+                rayLabel: pinned.rayLabel,
+              }
+            : null,
+        };
+      },
+    };
+  };
+
+  const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
+    const st = store.get();
+    const patch: Partial<typeof st> = {};
+
+    if (session.theme === 'dark' || session.theme === 'light') {
+      patch.theme = session.theme as ThemeMode;
+    }
+    if (session.layoutMode === 'split' || session.layoutMode === '3d' || session.layoutMode === 'spectra') {
+      patch.layoutMode = session.layoutMode as LayoutMode;
+    }
+    if (typeof session.railCollapsed === 'boolean') {
+      patch.railCollapsed = session.railCollapsed;
+    }
+    if (Object.keys(patch).length > 0) {
+      store.patch(patch);
+    }
+
+    if (typeof session.splitRatio === 'number' && Number.isFinite(session.splitRatio)) {
+      const normalized = session.splitRatio > 1 ? session.splitRatio / 100 : session.splitRatio;
+      split.setRatio(normalized, true);
+    }
+
+    if (Array.isArray(session.favorites)) {
+      writeFavoriteIds(session.favorites.filter((x): x is string => typeof x === 'string'));
+    }
+
+    const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    const reqObjId = typeof session.objectId === 'string' ? session.objectId.trim() : '';
+    const reqScale =
+      typeof session.scale === 'string' ? (session.scale.trim().toUpperCase() as ScaleId) : null;
+    let targetObj = reqObjId
+      ? allObjs.find((o) => o.id === reqObjId || o.rawId === reqObjId) ?? null
+      : null;
+    if (!targetObj && reqScale && (reqScale === 'ISM' || reqScale === 'CGM' || reqScale === 'ICM' || reqScale === 'IGM')) {
+      targetObj = allObjs.find((o) => o.scale === reqScale) ?? null;
+    }
+    if (targetObj && targetObj.id !== store.get().activeObject.id) {
+      store.selectObject(targetObj);
+    }
+
+    if (session.ray && typeof session.ray === 'object') {
+      const r = session.ray as Record<string, unknown>;
+      const impactB = Number(r.impactB);
+      const azimuthDeg = Number(r.azimuthDeg);
+      const inclinationDeg = Number(r.inclinationDeg);
+      const rayPatch: Partial<typeof st.ray> = {};
+      if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
+      if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
+      if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
+
+      const sid = typeof session.selectedSightlineId === 'string' ? session.selectedSightlineId : null;
+      if (session.customRayActive === true) {
+        store.updateRay({ ...rayPatch, custom: true });
+      } else if (sid) {
+        store.selectSightline(sid, rayPatch);
+      } else if (Object.keys(rayPatch).length > 0) {
+        store.updateRay(rayPatch);
+      }
+    }
+
+    if (session.spectraControls && typeof session.spectraControls === 'object') {
+      store.updateSpectraControls(session.spectraControls as Partial<typeof st.spectraControls>);
+    }
+    if (session.layers && typeof session.layers === 'object') {
+      store.updateLayers(session.layers as Partial<typeof st.layers>);
+    }
+    if (session.transfer && typeof session.transfer === 'object') {
+      store.updateTransfer(session.transfer as Partial<typeof st.transfer>);
+    }
+
+    const tabRaw = typeof session.activeTab === 'string' ? session.activeTab.toLowerCase() : '';
+    if (tabRaw === 'analysis' || tabRaw === 'detectability' || tabRaw === 'spectra') {
+      setActiveRightTab(spectra.el, tabRaw);
+    }
+
+    if (session.analysis && typeof session.analysis === 'object') {
+      requestAnimationFrame(() => {
+        applyAnalysisSessionState(spectra.el, session.analysis as Record<string, unknown>);
+      });
+    }
+
+    const rawPinned = session.pinnedReference;
+    if (rawPinned === null) {
+      clearPinnedRef();
+    } else if (rawPinned && typeof rawPinned === 'object') {
+      const p = rawPinned as Record<string, unknown>;
+      const refId = typeof p.id === 'string' ? p.id : '';
+      const refObj = refId ? allObjs.find((o) => o.id === refId) ?? null : null;
+      if (refObj) {
+        const ref: PinnedComparisonRef = {
+          id: refObj.id,
+          label: typeof p.label === 'string' ? p.label : refObj.name,
+          suite: typeof p.suite === 'string' ? p.suite : refObj.suite,
+          scale: refObj.scale,
+          bKpc: typeof p.bKpc === 'number' && Number.isFinite(p.bKpc) ? p.bKpc : 50,
+          rayLabel: typeof p.rayLabel === 'string' ? p.rayLabel : undefined,
+          catalog: [],
+          spectrum: null,
+          pinnedAt: Date.now(),
+          unit: refObj.unit,
+          object: { ...refObj },
+        };
+        setPinnedRef(ref);
+        spectra.getAnalysisView().hydrateCatalogForRef(ref, refObj);
+      }
+    }
+
+    showToast('Restored research session', store.get().activeObject.name);
+  };
+
+  const exportModal = new ExportModal({
+    getContext: getExportContext,
+    onImportSession: handleImportSession,
+  });
+
+  const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
+    store.closeAllModals();
+    exportModal.open(mode);
+  };
+
+  const pinComparisonReference = () => {
+    const tab = getActiveRightTab(spectra.el);
+    const ref =
+      tab === 'analysis'
+        ? spectra.getAnalysisView().pinCurrentAsReference() ?? spectra.pinCurrentAsReference()
+        : spectra.pinCurrentAsReference();
+    uisfx.play('select');
+    if (ref) {
+      showToast('Pinned comparison reference', ref.label);
+    }
+  };
+
+  const clearComparisonReference = () => {
+    spectra.clearReference();
+    uisfx.play('click');
+    showToast('Cleared comparison reference');
+  };
+
+  const togglePerfHud = () => {
+    const next = perfHud.toggle();
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+  };
+
+  const palette = new CommandPalette(
+    () => {
+      void spectra.castRay();
+    },
+    {
+      onPinCompare: pinComparisonReference,
+      onClearCompare: clearComparisonReference,
+      onOpenExport: () => openExportStudio('figure'),
+      onTogglePerfHud: togglePerfHud,
+    },
+  );
+
+  // Inject Export Studio icon button cleanly into TopHeader right controls (compact-safe at 1024×700)
+  const headerRight = header.el.querySelector<HTMLElement>('.header-right');
+  if (headerRight && !headerRight.querySelector('[data-open-export]')) {
+    const exportBtn = document.createElement('button');
+    exportBtn.type = 'button';
+    exportBtn.className = 'icon-btn';
+    exportBtn.dataset.openExport = 'true';
+    exportBtn.title = 'Export Figure & Session (⌘⇧E)';
+    exportBtn.setAttribute('aria-label', 'Export Figure & Session');
+    exportBtn.innerHTML = EXPORT_ICON_SVG;
+    exportBtn.addEventListener('click', () => {
+      openExportStudio('figure');
+    });
+    const themeBtn = headerRight.querySelector('[data-action="toggle-theme"]');
+    if (themeBtn) {
+      headerRight.insertBefore(exportBtn, themeBtn);
+    } else {
+      headerRight.appendChild(exportBtn);
+    }
+  }
+
+  // Inject Publication Figure Export, Session & Copy Shareable Link into File dropdown
+  const fileMenu = header.el.querySelector<HTMLElement>('[data-dropdown="file"]');
+  if (fileMenu) {
+    const divider = fileMenu.querySelector('.menu-divider');
+    const insertIntoFileMenu = (el: HTMLElement) => {
+      if (divider) {
+        fileMenu.insertBefore(el, divider);
+      } else {
+        fileMenu.appendChild(el);
+      }
+    };
+
+    if (!fileMenu.querySelector('[data-cmd="export-figure"]')) {
+      const figBtn = document.createElement('button');
+      figBtn.type = 'button';
+      figBtn.className = 'menu-option';
+      figBtn.setAttribute('role', 'menuitem');
+      figBtn.dataset.cmd = 'export-figure';
+      figBtn.innerHTML = `
+        <span>Export Publication Figure…</span>
+        <span class="menu-kbd">⌘⇧E</span>
+      `;
+      figBtn.addEventListener('click', () => openExportStudio('figure'));
+      insertIntoFileMenu(figBtn);
+    }
+
+    if (!fileMenu.querySelector('[data-cmd="export-session"]')) {
+      const sessBtn = document.createElement('button');
+      sessBtn.type = 'button';
+      sessBtn.className = 'menu-option';
+      sessBtn.setAttribute('role', 'menuitem');
+      sessBtn.dataset.cmd = 'export-session';
+      sessBtn.innerHTML = `
+        <span>Save / Load Research Session…</span>
+        <span class="menu-kbd">⌘S</span>
+      `;
+      sessBtn.addEventListener('click', () => openExportStudio('session'));
+      insertIntoFileMenu(sessBtn);
+    }
+
+    if (!fileMenu.querySelector('[data-cmd="copy-link"]')) {
+      const copyLinkBtn = document.createElement('button');
+      copyLinkBtn.type = 'button';
+      copyLinkBtn.className = 'menu-option';
+      copyLinkBtn.setAttribute('role', 'menuitem');
+      copyLinkBtn.dataset.cmd = 'copy-link';
+      copyLinkBtn.innerHTML = `
+        <span>Copy Link (Shareable URL)</span>
+        <span class="menu-kbd">L</span>
+      `;
+      copyLinkBtn.addEventListener('click', () => {
+        void copyShareableLink();
+      });
+      insertIntoFileMenu(copyLinkBtn);
+    }
+  }
+
+  // Inject subtle Perf HUD toggle button into StatusBar right group next to engine/cores readout
+  let perfToggleBtn: HTMLButtonElement | null = null;
+  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group:last-child');
+  if (statusRightGroup && !statusRightGroup.querySelector('[data-toggle-perf-hud]')) {
+    const sep = document.createElement('span');
+    sep.className = 'status-sep';
+    perfToggleBtn = document.createElement('button');
+    perfToggleBtn.type = 'button';
+    perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
+    perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
+    perfToggleBtn.setAttribute('aria-pressed', 'false');
+    perfToggleBtn.title = 'Toggle GPU / FPS Performance Telemetry HUD';
+    perfToggleBtn.textContent = 'Perf';
+    perfToggleBtn.addEventListener('click', () => {
+      togglePerfHud();
+    });
+
+    const engineLabel = statusRightGroup.querySelector('[data-slot="engine-label"]');
+    if (engineLabel && engineLabel.nextSibling) {
+      statusRightGroup.insertBefore(sep, engineLabel.nextSibling);
+      statusRightGroup.insertBefore(perfToggleBtn, sep.nextSibling);
+    } else {
+      statusRightGroup.append(sep, perfToggleBtn);
+    }
+  }
+
+  perfHud.updateMemoryMb(store.get().telemetry.memoryMb);
+  perfHud.onVisibilityChange((visible) => {
+    viewport.setTelemetrySubscribed(visible);
+    if (perfToggleBtn) {
+      perfToggleBtn.classList.toggle('active', visible);
+      perfToggleBtn.setAttribute('aria-pressed', String(visible));
+    }
+  });
+  viewport.onTelemetry((data) => {
+    perfHud.updateGpuTelemetry(data);
+  });
 
   const body = document.createElement('div');
   body.className = 'studio-body';
   body.append(rail.el, split.el);
 
   shell.append(header.el, body, statusBar.el);
-  root.append(shell, palette.el, hdf5Modal.el, helpModal.el, helpModal.updateEl);
+  root.append(
+    shell,
+    palette.el,
+    hdf5Modal.el,
+    helpModal.el,
+    helpModal.updateEl,
+    exportModal.el,
+    perfHud.el,
+  );
 
   installModalFocusTrap();
 
@@ -728,11 +1193,99 @@ function bootstrap(): void {
     void copyShareableLink();
   });
 
-  store.subscribe((_, changed) => {
+  store.subscribe((state, changed) => {
     if (changed.has('railCollapsed') || changed.has('layoutMode')) {
       window.setTimeout(handleResize, 165);
     }
+    if (changed.has('telemetry')) {
+      perfHud.updateMemoryMb(state.telemetry.memoryMb);
+    }
+    if (
+      exportModal.isOpen() &&
+      (state.paletteOpen || state.hdf5ModalOpen || state.helpModalOpen || state.updateModalOpen)
+    ) {
+      exportModal.close({ silent: true });
+    }
   });
+
+  // Native Tauri v2 OS Menu Bar listener (safe no-op in browser mode)
+  const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
+  if (typeof tauriListen === 'function') {
+    const handleNativeMenuAction = (actionId: string) => {
+      const cur = store.get();
+      switch (actionId) {
+        case 'menu:open-hdf5':
+          exportModal.close({ silent: true });
+          store.closeAllModals();
+          store.patch({ hdf5ModalOpen: true });
+          break;
+        case 'menu:export-figure':
+          openExportStudio('figure');
+          break;
+        case 'menu:session':
+          openExportStudio('session');
+          break;
+        case 'menu:layout-split':
+          uisfx.play('select');
+          store.patch({ layoutMode: 'split' });
+          break;
+        case 'menu:layout-3d':
+          uisfx.play('select');
+          store.patch({ layoutMode: '3d' });
+          break;
+        case 'menu:layout-spectra':
+          uisfx.play('select');
+          store.patch({ layoutMode: 'spectra' });
+          break;
+        case 'menu:tab-analysis':
+          uisfx.play('select');
+          if (cur.layoutMode === '3d') {
+            store.patch({ layoutMode: 'split' });
+          }
+          setActiveRightTab(spectra.el, 'analysis');
+          break;
+        case 'menu:toggle-theme':
+          uisfx.play('click');
+          store.patch({ theme: cur.theme === 'dark' ? 'light' : 'dark' });
+          break;
+        case 'menu:toggle-perf-hud':
+          togglePerfHud();
+          break;
+        case 'menu:scale-ism':
+          jumpToScale('ISM');
+          break;
+        case 'menu:scale-cgm':
+          jumpToScale('CGM');
+          break;
+        case 'menu:scale-icm':
+          jumpToScale('ICM');
+          break;
+        case 'menu:scale-igm':
+          jumpToScale('IGM');
+          break;
+        case 'menu:help':
+          exportModal.close({ silent: true });
+          uisfx.play('popover-open');
+          store.openHelp('credits');
+          break;
+        case 'menu:updater':
+          exportModal.close({ silent: true });
+          uisfx.play('popover-open');
+          store.openUpdateModal();
+          break;
+      }
+    };
+
+    try {
+      void tauriListen('cgs-menu-action', (ev) => {
+        if (typeof ev?.payload === 'string') {
+          handleNativeMenuAction(ev.payload);
+        }
+      });
+    } catch {
+      // ignore if native menu event bridge is unavailable
+    }
+  }
 
   window.addEventListener('keydown', (e) => {
     const target = e.target as HTMLElement | null;
@@ -745,12 +1298,37 @@ function bootstrap(): void {
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       const next = !store.get().paletteOpen;
+      exportModal.close({ silent: true });
       store.closeAllModals();
       store.patch({ paletteOpen: next });
       return;
     }
 
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+      e.preventDefault();
+      openExportStudio('figure');
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      openExportStudio('session');
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+      e.preventDefault();
+      exportModal.close({ silent: true });
+      store.closeAllModals();
+      store.patch({ hdf5ModalOpen: true });
+      return;
+    }
+
     if (e.key === 'Escape') {
+      if (exportModal.isOpen()) {
+        exportModal.close();
+        return;
+      }
       const st = store.get();
       if (st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
         uisfx.play('popover-close');

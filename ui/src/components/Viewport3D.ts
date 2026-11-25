@@ -43,6 +43,15 @@ export class Viewport3D {
   private ignoreNextRaySync = false;
   private ignoreNextOrbitSync = false;
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
+  private telemetrySubscribed = false;
+  private telemetryListeners = new Set<
+    (data: { fps: number; frameMs: number; renderer: string }) => void
+  >();
+  private captureSeq = 0;
+  private pendingCaptures = new Map<
+    string,
+    { resolve: (dataUrl: string | null) => void; timer: number }
+  >();
   private onMessageBound: (ev: MessageEvent) => void;
   private onHighlightVelocityBound: (ev: Event) => void;
   private unsubscribe: () => void;
@@ -249,6 +258,9 @@ export class Viewport3D {
     if (this.pendingVelocityHighlight) {
       this.post(this.pendingVelocityHighlight);
     }
+    if (this.telemetrySubscribed) {
+      this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
+    }
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -343,7 +355,64 @@ export class Viewport3D {
         this.ignoreNextOrbitSync = true;
         store.patch({ autoOrbit: active });
       }
+    } else if (msg.type === 'cgs:capture-frame-result') {
+      const reqId = typeof msg.requestId === 'string' || typeof msg.requestId === 'number'
+        ? String(msg.requestId)
+        : '';
+      const entry = reqId ? this.pendingCaptures.get(reqId) : undefined;
+      if (entry) {
+        window.clearTimeout(entry.timer);
+        this.pendingCaptures.delete(reqId);
+        const url = typeof msg.dataUrl === 'string' && msg.dataUrl.startsWith('data:image/')
+          ? msg.dataUrl
+          : null;
+        entry.resolve(url);
+      }
+    } else if (msg.type === 'cgs:telemetry') {
+      const fps = Number(msg.fps);
+      const frameMs = Number(msg.frameMs);
+      const renderer = typeof msg.renderer === 'string' ? msg.renderer : 'WebGL2';
+      for (const cb of this.telemetryListeners) {
+        try {
+          cb({ fps, frameMs, renderer });
+        } catch {
+          // isolate telemetry listeners
+        }
+      }
     }
+  }
+
+  captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
+    if (!this.iframe || !this.iframe.contentWindow) {
+      return Promise.resolve(null);
+    }
+    const requestId = `cgs-cap-${++this.captureSeq}-${Date.now()}`;
+    return new Promise<string | null>((resolve) => {
+      const timer = window.setTimeout(() => {
+        const pending = this.pendingCaptures.get(requestId);
+        if (pending) {
+          this.pendingCaptures.delete(requestId);
+          pending.resolve(null);
+        }
+      }, timeoutMs);
+      this.pendingCaptures.set(requestId, { resolve, timer });
+      this.postRaw({ type: 'cgs:capture-frame', requestId });
+    });
+  }
+
+  setTelemetrySubscribed(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.telemetrySubscribed = next;
+    this.postRaw({ type: 'cgs:telemetry-subscribe', enabled: next });
+  }
+
+  onTelemetry(
+    cb: (data: { fps: number; frameMs: number; renderer: string }) => void,
+  ): () => void {
+    this.telemetryListeners.add(cb);
+    return () => {
+      this.telemetryListeners.delete(cb);
+    };
   }
 
   recenterCamera(): void {
@@ -373,6 +442,13 @@ export class Viewport3D {
     window.removeEventListener('message', this.onMessageBound);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
     this.pendingVelocityHighlight = null;
+    for (const [, entry] of this.pendingCaptures) {
+      window.clearTimeout(entry.timer);
+      entry.resolve(null);
+    }
+    this.pendingCaptures.clear();
+    this.telemetryListeners.clear();
+    this.telemetrySubscribed = false;
     this.unsubscribe();
     this.iframe?.remove();
     this.iframe = null;

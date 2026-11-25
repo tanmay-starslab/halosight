@@ -3,7 +3,102 @@
 use cgs_core::GasSnapshot;
 use cgs_server::{default_cache_dir, serve, AppState};
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::{Emitter, Manager};
+
+fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+    let handle = app.handle();
+
+    let open_hdf5 = MenuItemBuilder::with_id("menu:open-hdf5", "Open Local HDF5…")
+        .accelerator("CmdOrCtrl+O")
+        .build(handle)?;
+    let export_figure =
+        MenuItemBuilder::with_id("menu:export-figure", "Export Publication Figure…")
+            .accelerator("CmdOrCtrl+Shift+E")
+            .build(handle)?;
+    let session = MenuItemBuilder::with_id("menu:session", "Save / Load Research Session…")
+        .accelerator("CmdOrCtrl+S")
+        .build(handle)?;
+    let quit_item = PredefinedMenuItem::quit(handle, Some("Quit Cosmic Gas Studio"))?;
+
+    let file_menu = SubmenuBuilder::new(handle, "File")
+        .item(&open_hdf5)
+        .separator()
+        .item(&export_figure)
+        .item(&session)
+        .separator()
+        .item(&quit_item)
+        .build()?;
+
+    let layout_split = MenuItemBuilder::with_id("menu:layout-split", "Split View").build(handle)?;
+    let layout_3d = MenuItemBuilder::with_id("menu:layout-3d", "3D Volume").build(handle)?;
+    let layout_spectra =
+        MenuItemBuilder::with_id("menu:layout-spectra", "Spectra").build(handle)?;
+    let tab_analysis = MenuItemBuilder::with_id("menu:tab-analysis", "Analysis").build(handle)?;
+    let toggle_theme =
+        MenuItemBuilder::with_id("menu:toggle-theme", "Toggle Dark / Light Theme").build(handle)?;
+    let toggle_perf_hud =
+        MenuItemBuilder::with_id("menu:toggle-perf-hud", "Toggle GPU / FPS Perf HUD")
+            .build(handle)?;
+
+    let view_menu = SubmenuBuilder::new(handle, "View")
+        .item(&layout_split)
+        .item(&layout_3d)
+        .item(&layout_spectra)
+        .item(&tab_analysis)
+        .separator()
+        .item(&toggle_theme)
+        .item(&toggle_perf_hud)
+        .build()?;
+
+    let scale_ism = MenuItemBuilder::with_id("menu:scale-ism", "ISM").build(handle)?;
+    let scale_cgm = MenuItemBuilder::with_id("menu:scale-cgm", "CGM").build(handle)?;
+    let scale_icm = MenuItemBuilder::with_id("menu:scale-icm", "ICM").build(handle)?;
+    let scale_igm = MenuItemBuilder::with_id("menu:scale-igm", "IGM").build(handle)?;
+
+    let scale_menu = SubmenuBuilder::new(handle, "Scale")
+        .item(&scale_ism)
+        .item(&scale_cgm)
+        .item(&scale_icm)
+        .item(&scale_igm)
+        .build()?;
+
+    let help_credits =
+        MenuItemBuilder::with_id("menu:help", "Data Credits & BibTeX").build(handle)?;
+    let help_updater =
+        MenuItemBuilder::with_id("menu:updater", "Check for Updates…").build(handle)?;
+
+    let help_menu = SubmenuBuilder::new(handle, "Help")
+        .item(&help_credits)
+        .separator()
+        .item(&help_updater)
+        .build()?;
+
+    let builder = MenuBuilder::new(handle);
+
+    #[cfg(target_os = "macos")]
+    let builder = {
+        let app_menu = SubmenuBuilder::new(handle, "Cosmic Gas Studio")
+            .about(None)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .quit()
+            .build()?;
+        builder.item(&app_menu)
+    };
+
+    builder
+        .item(&file_menu)
+        .item(&view_menu)
+        .item(&scale_menu)
+        .item(&help_menu)
+        .build()
+}
 
 fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
     if let Ok(res_dir) = app.path().resource_dir() {
@@ -27,6 +122,18 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            let menu = build_native_menu(app)?;
+            app.set_menu(menu)?;
+            app.on_menu_event(|app_handle, event| {
+                let action_id: &str = event.id().as_ref();
+                if let Some(window) = app_handle
+                    .get_webview_window("main")
+                    .or_else(|| app_handle.webview_windows().values().next().cloned())
+                {
+                    let _ = window.emit("cgs-menu-action", action_id);
+                }
+            });
+
             let portals_dir = resolve_portals_dir(app);
             // Launch embedded Rust cgs-server on 127.0.0.1:8790 in a background Tokio runtime.
             // Uses persistent writable user cache (~/.cache/cosmic-gas-studio) with OS temp fallback
