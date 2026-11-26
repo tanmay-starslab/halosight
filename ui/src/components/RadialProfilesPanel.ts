@@ -1,6 +1,10 @@
 import {
   fetchRadialProfiles,
+  runObsCrossmatch,
   type CoolCoreScorecard,
+  type ObsCrossmatchResult,
+  type ObsPoint,
+  type ObsSurvey,
   type RadialProfileSector,
   type RadialProfilesRequest,
   type RadialProfilesResponse,
@@ -9,6 +13,13 @@ import {
 import type { CosmicObject, EngineMode, ThemeMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  ObsOverlayPicker,
+  drawObsEnvelopeBand,
+  drawObsPoints,
+  getObsDrawPalette,
+  renderScorecardIntoElement,
+} from './ObsOverlayPicker';
 
 const STYLES_ID = 'cgs-radial-profiles-w30a-styles';
 const UI_SANS =
@@ -417,17 +428,26 @@ function ensureStyles(): void {
         padding: 4px 6px;
         gap: 4px;
       }
-      .rp-seg-btn {
-        padding: 0 5px;
-        font-size: 10.5px;
+      .rp-header-group {
+        gap: 4px;
       }
-      .rp-cc-pill {
-        padding: 0 6px;
+      .rp-seg-btn {
+        padding: 0 4.5px;
         font-size: 10px;
       }
+      .rp-cc-pill {
+        padding: 0 5px;
+        font-size: 9.5px;
+        max-width: 145px;
+      }
       .rp-export-btn {
-        padding: 0 5.5px;
-        font-size: 10.5px;
+        padding: 0 5px;
+        font-size: 10px;
+      }
+      .radial-profiles-root .obs-picker-btn {
+        height: 22px;
+        padding: 0 5px;
+        font-size: 10px;
       }
     }
   `;
@@ -506,6 +526,13 @@ export class RadialProfilesPanel {
   private gridEl!: HTMLElement;
   private tooltipEl!: HTMLElement;
   private scorecardMetricsEl!: HTMLElement;
+  private obsPicker!: ObsOverlayPicker;
+  private obsScorecardEl!: HTMLElement;
+  private activeObsSurvey: ObsSurvey | null = null;
+  private activeObsSubSample: string | null = null;
+  private obsCrossmatch: ObsCrossmatchResult | null = null;
+  private obsCrossmatchAbort: AbortController | null = null;
+  private obsCrossmatchKey: string | null = null;
 
   private canvases!: Record<PanelId, HTMLCanvasElement>;
   private ctxs!: Record<PanelId, CanvasRenderingContext2D>;
@@ -547,6 +574,7 @@ export class RadialProfilesPanel {
             <button type="button" class="rp-seg-btn active" data-rp-xaxis="r200" title="Normalize radius by virial radius R200c">r / R200c</button>
             <button type="button" class="rp-seg-btn" data-rp-xaxis="kpc" title="Physical galactocentric radius in kpc">r [kpc]</button>
           </div>
+          <span data-rp-obs-slot style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
         </div>
         <div class="rp-header-group is-right">
           <span class="rp-cc-pill" data-rp-cc-pill title="Hudson+10 / Lehle+24 Cool-Core classification">Computing profile...</span>
@@ -580,6 +608,7 @@ export class RadialProfilesPanel {
 
       <div class="rp-scorecard" data-rp-scorecard>
         <div class="rp-metrics-row" data-rp-metrics></div>
+        <div class="obs-scorecard-pill is-inline" data-rp-obs-scorecard hidden></div>
         <span class="rp-prov" title="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
       </div>
     `;
@@ -592,6 +621,27 @@ export class RadialProfilesPanel {
     this.gridEl = this.el.querySelector('[data-rp-grid]')!;
     this.tooltipEl = this.el.querySelector('[data-rp-tooltip]')!;
     this.scorecardMetricsEl = this.el.querySelector('[data-rp-metrics]')!;
+    this.obsScorecardEl = this.el.querySelector('[data-rp-obs-scorecard]')!;
+    this.obsPicker = new ObsOverlayPicker({
+      label: 'Benchmark',
+      domains: ['icm_profile'],
+      defaultUploadDomain: 'icm_profile',
+      showSubsamplePills: true,
+      onChange: (sel) => {
+        this.activeObsSurvey = sel.survey;
+        this.activeObsSubSample = sel.subSample;
+        this.obsCrossmatch = null;
+        this.obsCrossmatchKey = null;
+        if (!sel.survey) {
+          this.obsCrossmatchAbort?.abort();
+          renderScorecardIntoElement(this.obsScorecardEl, null);
+        } else {
+          this.refreshObsCrossmatch();
+        }
+        this.draw();
+      },
+    });
+    this.el.querySelector('[data-rp-obs-slot]')?.appendChild(this.obsPicker.btnEl);
 
     const c1 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="density-temp"]')!;
     const c2 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="entropy"]')!;
@@ -776,6 +826,7 @@ export class RadialProfilesPanel {
         this.data = res;
         this.loadingEl.classList.remove('active');
         this.syncHeaderAndScorecard(res);
+        this.refreshObsCrossmatch();
         this.resize();
       })
       .catch((err) => {
@@ -1044,6 +1095,98 @@ export class RadialProfilesPanel {
     return { rect, xMin, xMax, logX: true };
   }
 
+  private mapObsRadiusLogX(xVal: number, survey: ObsSurvey): number {
+    const r500 = this.data?.r500c_kpc || 150;
+    const r200 = this.data?.r200c_kpc || 220;
+    const xLow = survey.x_unit.toLowerCase();
+    let physVal = xVal;
+    if (xLow.includes('r_500') || xLow.includes('r500')) {
+      physVal = this.xAxisMode === 'r200' ? xVal * (r500 / Math.max(1e-3, r200)) : xVal * r500;
+    } else if (xLow.includes('r_200') || xLow.includes('r200') || xLow.includes('r_vir')) {
+      physVal = this.xAxisMode === 'r200' ? xVal : xVal * r200;
+    } else if (xLow === 'kpc') {
+      physVal = this.xAxisMode === 'r200' ? xVal / Math.max(1e-3, r200) : xVal;
+    }
+    return Math.log10(Math.max(1e-4, physVal));
+  }
+
+  private getObsPointsForQuantity(qty: string): ObsPoint[] {
+    const survey = this.activeObsSurvey;
+    if (!survey) return [];
+    const qLow = qty.toLowerCase();
+    const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
+    return survey.points.filter((p) => {
+      const pIon = p.ion?.toLowerCase() ?? null;
+      const ionOk = pIon === qLow || (survey.is_custom && !pIon && qLow === 'k');
+      if (!ionOk) return false;
+      if (subFilter && (p.sub_sample?.toLowerCase() ?? '') !== subFilter) return false;
+      return true;
+    });
+  }
+
+  private refreshObsCrossmatch(): void {
+    const survey = this.activeObsSurvey;
+    const pop = this.getPopulatedBins();
+    if (!survey || !this.data || pop.length < 2) {
+      this.obsCrossmatch = null;
+      this.obsCrossmatchKey = null;
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+
+    // Prefer K(r) for cross-match, fallback to ne(r) if K isn't present
+    const kPts = this.getObsPointsForQuantity('K');
+    const qty = kPts.length > 0 ? 'K' : 'ne';
+    const targetPts = qty === 'K' ? kPts : this.getObsPointsForQuantity('ne');
+    if (targetPts.length === 0) {
+      this.obsCrossmatch = null;
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+
+    const xLow = survey.x_unit.toLowerCase();
+    const simX = pop.map(({ bin }) =>
+      xLow === 'kpc'
+        ? bin.r_mid_kpc
+        : xLow.includes('r_200') || xLow.includes('r200')
+          ? bin.r_over_r200
+          : bin.r_over_r500,
+    );
+    const simY = pop.map(({ bin }) => (qty === 'K' ? bin.entropy_kev_cm2 : bin.ne_cm3));
+    const subSample = this.activeObsSubSample ?? (survey.sub_samples.includes('SCC') ? 'SCC' : null);
+
+    const key = `${survey.id}|${qty}|${subSample ?? ''}|${this.data.snapshot_name}|${this.sector}`;
+    if (this.obsCrossmatchKey === key && this.obsCrossmatch) {
+      renderScorecardIntoElement(this.obsScorecardEl, this.obsCrossmatch, 'dex');
+      return;
+    }
+    this.obsCrossmatchKey = key;
+    this.obsCrossmatchAbort?.abort();
+    const ctrl = new AbortController();
+    this.obsCrossmatchAbort = ctrl;
+
+    void runObsCrossmatch(
+      {
+        survey_id: survey.id,
+        ion: survey.is_custom && survey.ions.length === 0 ? null : qty,
+        sub_sample: subSample,
+        use_log_y: true,
+        sim_x: simX,
+        sim_y: simY,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted || this.obsCrossmatchKey !== key) return;
+        this.obsCrossmatch = res;
+        renderScorecardIntoElement(this.obsScorecardEl, res, 'dex');
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        renderScorecardIntoElement(this.obsScorecardEl, null);
+      });
+  }
+
   private drawDensityTemp(
     ctx: CanvasRenderingContext2D,
     rect: PlotRect,
@@ -1058,8 +1201,10 @@ export class RadialProfilesPanel {
     const neLogs = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_cm3)));
     const neLo = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p16 || bin.ne_cm3)));
     const neHi = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p84 || bin.ne_cm3)));
-    let yNeMin = Math.floor(Math.min(...neLogs, ...neLo) - 0.3);
-    let yNeMax = Math.ceil(Math.max(...neLogs, ...neHi) + 0.3);
+    const obsNePts = this.getObsPointsForQuantity('ne');
+    const obsNeLogs = obsNePts.filter((p) => p.y > 0).map((p) => Math.log10(p.y));
+    let yNeMin = Math.floor(Math.min(...neLogs, ...neLo, ...obsNeLogs) - 0.3);
+    let yNeMax = Math.ceil(Math.max(...neLogs, ...neHi, ...obsNeLogs) + 0.3);
     if (yNeMax - yNeMin < 2) {
       yNeMin -= 1;
       yNeMax += 1;
@@ -1178,6 +1323,41 @@ export class RadialProfilesPanel {
       ctx.stroke();
       ctx.restore();
     }
+
+    // Observational n_e(r) and T_sl(r) reference bands & points (ACCEPT / TNG-Cluster / Custom)
+    if (this.activeObsSurvey) {
+      const survey = this.activeObsSurvey;
+      const obsPal = getObsDrawPalette(pal.isLight, false);
+      const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
+      for (const band of survey.bands) {
+        const q = band.quantity.toLowerCase();
+        if (subFilter && band.sub_sample.toLowerCase() !== subFilter) continue;
+        if (q === 'ne') {
+          drawObsEnvelopeBand(ctx, band, mapX, mapYNe, obsPal, {
+            isSecondary: band.sub_sample.toLowerCase() === 'ncc',
+            xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
+            yTransform: (yv) => Math.log10(Math.max(1e-10, yv)),
+          });
+        } else if (q === 't_sl') {
+          drawObsEnvelopeBand(ctx, band, mapX, mapYT, obsPal, {
+            isSecondary: true,
+            xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
+            yTransform: (yv) => Math.log10(Math.max(1e4, yv / K_B_KEV)),
+          });
+        }
+      }
+      if (obsNePts.length > 0) {
+        drawObsPoints(ctx, obsNePts, survey, mapX, mapYNe, obsPal, {
+          markerRadius: 3.4,
+          xTransform: (p) => this.mapObsRadiusLogX(p.x, survey),
+          yTransform: (y) => Math.log10(Math.max(1e-10, y)),
+          yErrTransform: (y, elo, ehi) => [
+            Math.log10(Math.max(1e-10, y - elo)),
+            Math.log10(Math.max(1e-10, y + ehi)),
+          ],
+        });
+      }
+    }
     ctx.restore();
 
     // Header title & compact inline legend
@@ -1247,8 +1427,10 @@ export class RadialProfilesPanel {
       Math.log10(Math.max(1e-4, kScale * (0.30 + 1.1 * Math.pow(Math.max(1e-3, bin.r_over_r500), 1.1)))),
     );
 
-    let yMin = Math.floor(Math.min(...kLogs, ...kLo, ...acceptCC) - 0.25);
-    let yMax = Math.ceil(Math.max(...kLogs, ...kHi, ...acceptNCC) + 0.25);
+    const obsKPts = this.getObsPointsForQuantity('K');
+    const obsKLogs = obsKPts.filter((p) => p.y > 0).map((p) => Math.log10(p.y));
+    let yMin = Math.floor(Math.min(...kLogs, ...kLo, ...acceptCC, ...obsKLogs) - 0.25);
+    let yMax = Math.ceil(Math.max(...kLogs, ...kHi, ...acceptNCC, ...obsKLogs) + 0.25);
     if (yMax - yMin < 1.8) {
       yMin -= 0.9;
       yMax += 0.9;
@@ -1342,6 +1524,33 @@ export class RadialProfilesPanel {
       else ctx.lineTo(sx, sy);
     });
     ctx.stroke();
+
+    // Active observational K(r) benchmark bands & error-bar points (ACCEPT / TNG-Cluster / Custom)
+    if (this.activeObsSurvey) {
+      const survey = this.activeObsSurvey;
+      const obsPal = getObsDrawPalette(pal.isLight, false);
+      const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
+      for (const band of survey.bands) {
+        if (band.quantity.toLowerCase() !== 'k') continue;
+        if (subFilter && band.sub_sample.toLowerCase() !== subFilter) continue;
+        drawObsEnvelopeBand(ctx, band, mapX, mapY, obsPal, {
+          isSecondary: band.sub_sample.toLowerCase() === 'ncc',
+          xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
+          yTransform: (yv) => Math.log10(Math.max(1e-4, yv)),
+        });
+      }
+      if (obsKPts.length > 0) {
+        drawObsPoints(ctx, obsKPts, survey, mapX, mapY, obsPal, {
+          markerRadius: 3.6,
+          xTransform: (p) => this.mapObsRadiusLogX(p.x, survey),
+          yTransform: (y) => Math.log10(Math.max(1e-4, y)),
+          yErrTransform: (y, elo, ehi) => [
+            Math.log10(Math.max(1e-4, y - elo)),
+            Math.log10(Math.max(1e-4, y + ehi)),
+          ],
+        });
+      }
+    }
     ctx.restore();
 
     // Header & legend
@@ -1352,8 +1561,12 @@ export class RadialProfilesPanel {
 
     ctx.textAlign = 'right';
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_MONO}`;
-    ctx.fillStyle = pal.acceptStroke;
-    ctx.fillText('ACCEPT r^1.1', box.x + box.w - 10, box.y + (compact ? 15 : 17));
+    ctx.fillStyle = this.activeObsSurvey ? (pal.isLight ? '#be123c' : '#fb7185') : pal.acceptStroke;
+    ctx.fillText(
+      this.activeObsSurvey ? this.activeObsSurvey.short_label : 'ACCEPT r^1.1',
+      box.x + box.w - 10,
+      box.y + (compact ? 15 : 17),
+    );
 
     ctx.save();
     ctx.fillStyle = pal.textSecondary;
@@ -1709,6 +1922,8 @@ export class RadialProfilesPanel {
 
   destroy(): void {
     this.abortCtrl?.abort();
+    this.obsCrossmatchAbort?.abort();
+    this.obsPicker.dispose();
     this.resizeObserver.disconnect();
   }
 }

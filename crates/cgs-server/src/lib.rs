@@ -9,6 +9,7 @@ pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
+pub mod obs_api;
 pub mod shocks_api;
 pub mod tng_api;
 pub mod xray_maps_api;
@@ -238,6 +239,7 @@ pub struct AppState {
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
+    pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
@@ -278,6 +280,7 @@ impl AppState {
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
+            custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
@@ -635,6 +638,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route("/api/obs/surveys", get(obs_api::obs_surveys_handler))
+        .route("/api/obs/upload", post(obs_api::obs_upload_handler))
+        .route("/api/obs/crossmatch", post(obs_api::obs_crossmatch_handler))
         .route(
             "/api/trident/load-lightray",
             post(interop_api::trident_load_lightray_handler),
