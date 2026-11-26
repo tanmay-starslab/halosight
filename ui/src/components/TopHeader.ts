@@ -65,6 +65,7 @@ export interface TopHeaderActions {
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
+  onOpenLyaMcrt?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -317,6 +318,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
                     </button>
                   </div>
 
@@ -1092,6 +1096,9 @@ export class TopHeader {
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-lya-mcrt':
+        this.actions.onOpenLyaMcrt?.();
         break;
       case 'help-docs':
       case 'help-about':

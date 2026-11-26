@@ -40,6 +40,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
+pub mod lya_mcrt;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod morphology;
@@ -216,6 +217,14 @@ pub use lensing::{
     LensedArcResult, LensingAnalysisRequest, LensingCosmology, LensingFitsLayer,
     LensingMapsResult, MockSourceParams, ARCSEC_PER_RAD, C_LIGHT_KMS, G_KPC_KMS2_MSUN,
     PLANCK18_H0_KMS_MPC, PLANCK18_OMEGA_L, PLANCK18_OMEGA_M,
+};
+pub use lya_mcrt::{
+    builtin_lya_benchmarks, classify_lyc_regime, compute_core_skip_xcrit,
+    format_lya_mcrt_apj_latex, format_lya_mcrt_csv, izotov18_fesc_lyc, lya_sigma0_cm2,
+    run_lya_shell_mcrt, run_lya_snapshot_mcrt, thermal_velocity_kms, voigt_damping_a,
+    LyaBenchmarksBundle, LyaMcrtResult, LyaShellRequest, LyaSnapshotRequest,
+    LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
+    RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
 };
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
