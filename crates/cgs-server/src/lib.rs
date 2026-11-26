@@ -18,7 +18,8 @@ use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache, DiskCacheEntryStatus},
     clipmap::AdaptiveClipmapBrick,
     compare::{
-        compare_cubes, estimate_subpixel_shift_2d, CompareMode, SubpixelShift2D,
+        compare_cubes_with_units, estimate_subpixel_shift_2d, CompareMode, CompareUnitFamily,
+        SubpixelShift2D,
     },
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
@@ -45,8 +46,8 @@ use cgs_core::{
     stretch::{compute_stretch_limits, StretchMode},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{
-        voxelize_cube, voxelize_multilevel_with_stretch, MultilevelVolumeRequest, VolumeField,
-        VolumeRequest,
+        voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
+        MultilevelVolumeRequest, VolumeField, VolumeRequest,
     },
     voronoi_render::{
         render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField,
@@ -3706,9 +3707,16 @@ pub struct VolumeCompareResponse {
     pub stretch: String,
     pub field_a: String,
     pub field_b: String,
+    pub units_a: String,
+    pub units_b: String,
+    pub same_units: bool,
     pub resolution: usize,
     pub lo_shared: f32,
     pub hi_shared: f32,
+    pub lo_a: f32,
+    pub hi_a: f32,
+    pub lo_b: f32,
+    pub hi_b: f32,
     pub delta_min: f32,
     pub delta_max: f32,
     pub delta_abs_max: f32,
@@ -3843,18 +3851,18 @@ async fn volume_compare_handler(
             field: field_b,
             redshift,
         };
-        let cube_a = voxelize_cube(&loaded_a.snapshot, &loaded_a.index, &req_a);
-        let cube_b = voxelize_cube(&loaded_b.snapshot, &loaded_b.index, &req_b);
-        let inputs_are_log10 =
-            !matches!(field_a, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach)
-            && !matches!(field_b, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach);
-        let cmp = compare_cubes(
+        let cube_a = voxelize_cube_raw(&loaded_a.snapshot, &loaded_a.index, &req_a);
+        let cube_b = voxelize_cube_raw(&loaded_b.snapshot, &loaded_b.index, &req_b);
+        let unit_a = CompareUnitFamily::from_volume_field(field_a);
+        let unit_b = CompareUnitFamily::from_volume_field(field_b);
+        let cmp = compare_cubes_with_units(
             &cube_a.data,
             &cube_b.data,
             resolution,
             mode,
             stretch,
-            inputs_are_log10,
+            unit_a,
+            unit_b,
         )?;
         let shift_2d = if compute_shift_2d {
             let proj_a = project_z_mean_2d(&cube_a.data, resolution);
@@ -3895,6 +3903,10 @@ async fn volume_compare_handler(
         "x-cgs-stretch",
         HeaderValue::from_static(cmp.stretch.as_str()),
     );
+    headers.insert(
+        "x-cgs-same-units",
+        HeaderValue::from_static(if cmp.same_units { "true" } else { "false" }),
+    );
     let _ = HeaderValue::from_str(&format!("{:.6}", cmp.lo_shared))
         .map(|v| headers.insert("x-cgs-z1", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", cmp.hi_shared))
@@ -3928,9 +3940,16 @@ async fn volume_compare_handler(
         stretch: cmp.stretch.as_str().to_string(),
         field_a: field_a.canonical_name(),
         field_b: field_b.canonical_name(),
+        units_a: field_a.units().to_string(),
+        units_b: field_b.units().to_string(),
+        same_units: cmp.same_units,
         resolution: cmp.resolution,
         lo_shared: cmp.lo_shared,
         hi_shared: cmp.hi_shared,
+        lo_a: cmp.lo_a,
+        hi_a: cmp.hi_a,
+        lo_b: cmp.lo_b,
+        hi_b: cmp.hi_b,
         delta_min: cmp.delta_min,
         delta_max: cmp.delta_max,
         delta_abs_max: cmp.delta_abs_max,
@@ -10740,12 +10759,64 @@ mod tests {
         assert_eq!(parsed["mode"], "robust_significance");
         assert_eq!(parsed["stretch"], "zscale");
         assert_eq!(parsed["resolution"], 16);
+        assert_eq!(parsed["same_units"], true);
         assert!(parsed["hi_shared"].as_f64().unwrap() > parsed["lo_shared"].as_f64().unwrap());
+        assert!(
+            parsed["lo_shared"].as_f64().unwrap() > -13.0,
+            "sparse floor should be excluded from shared ZScale bounds: {}",
+            parsed["lo_shared"]
+        );
         assert!(parsed["overlap_voxels"].as_u64().unwrap() > 0);
         assert!(parsed["quantized_a_b64"].as_str().is_some());
         assert!(parsed["quantized_b_b64"].as_str().is_some());
         assert!(parsed["quantized_delta_b64"].as_str().is_some());
         assert!(parsed["shift_2d"].is_object());
+
+        // Cross-unit comparison (nH vs T) must use independent foreground ZScale ranges
+        let cross_req = serde_json::json!({
+            "field_a": "nH",
+            "field_b": "T",
+            "object_id_a": "cgm-488530",
+            "scale_a": "CGM",
+            "suite_a": "TNG50-1",
+            "box_size_a": 492.8,
+            "resolution": 16,
+            "mode": "diff",
+            "stretch": "zscale",
+            "include_quantized": true
+        });
+        let cross_resp = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-compare",
+        ))
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/volume/compare")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(cross_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cross_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cross_resp.headers().get("x-cgs-same-units").and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let cross_body = cross_resp.into_body().collect().await.unwrap().to_bytes();
+        let cross_parsed: serde_json::Value = serde_json::from_slice(&cross_body).unwrap();
+        assert_eq!(cross_parsed["same_units"], false);
+        assert!(cross_parsed["hi_a"].as_f64().unwrap() > cross_parsed["lo_a"].as_f64().unwrap());
+        assert!(cross_parsed["hi_b"].as_f64().unwrap() > cross_parsed["lo_b"].as_f64().unwrap());
+        assert!(
+            cross_parsed["lo_a"].as_f64().unwrap() < 0.0 && cross_parsed["lo_b"].as_f64().unwrap() > 2.0,
+            "expected independent nH (<0) and T (>2) ranges, got A=[{}, {}], B=[{}, {}]",
+            cross_parsed["lo_a"],
+            cross_parsed["hi_a"],
+            cross_parsed["lo_b"],
+            cross_parsed["hi_b"]
+        );
     }
 
     #[tokio::test]

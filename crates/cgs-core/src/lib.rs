@@ -44,8 +44,9 @@ pub use atlas::{
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{
-    compare_cubes, estimate_subpixel_shift_2d, locked_joint_bounds, CompareMode, CompareResult,
-    SubpixelShift2D,
+    compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
+    foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
+    CompareResult, CompareUnitFamily, SubpixelShift2D,
 };
 pub use diagnostics::{
     flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
@@ -87,7 +88,7 @@ pub use voigt::{
     synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
-    voxelize_cube, voxelize_multilevel, voxelize_multilevel_with_bounds,
+    voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
     voxelize_multilevel_with_stretch, voxelize_single_level_with_bounds,
     voxelize_single_level_with_stretch, MultilevelLevel, MultilevelVolume,
     MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,

@@ -561,9 +561,11 @@ fn sample_coarse_trilinear(grid: &[f64], nc: usize, fx: f64, fy: f64, fz: f64, s
     c0 + (c1 - c0) * tz
 }
 
-/// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`.
+/// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`,
+/// preserving `f32::NAN` for truly empty voxels so downstream comparators and auto-stretch estimators
+/// never confuse empty padding with physical signal.
 /// Outputs exact WebGL2 **x-fastest** order `[ix + N * (iy + N * iz)]`.
-pub fn voxelize_cube(
+pub fn voxelize_cube_raw(
     snapshot: &GasSnapshot,
     index: &SpatialIndex,
     req: &VolumeRequest,
@@ -604,15 +606,6 @@ pub fn voxelize_cube(
         min_val = 0.0;
         max_val = 1.0;
     }
-    let fill = if is_emission { 0.0 } else { min_val };
-    for v in &mut data {
-        if !v.is_finite() {
-            *v = fill;
-        }
-    }
-    if is_emission && min_val > 0.0 {
-        min_val = 0.0;
-    }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     VolumeCube {
@@ -627,6 +620,27 @@ pub fn voxelize_cube(
         elapsed_ms,
         data,
     }
+}
+
+/// Deposit gas cells into an $N^3$ voxel cube around `req.center_kpc` with half-width `req.half_width_kpc`.
+/// Outputs exact WebGL2 **x-fastest** order `[ix + N * (iy + N * iz)]`.
+pub fn voxelize_cube(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &VolumeRequest,
+) -> VolumeCube {
+    let mut cube = voxelize_cube_raw(snapshot, index, req);
+    let is_emission = matches!(req.field, VolumeField::SbLine(_));
+    let fill = if is_emission { 0.0 } else { cube.min_val };
+    for v in &mut cube.data {
+        if !v.is_finite() {
+            *v = fill;
+        }
+    }
+    if is_emission && cube.min_val > 0.0 {
+        cube.min_val = 0.0;
+    }
+    cube
 }
 
 /// Request parameters for 5-level concentric nested voxelization in `raymarch.js` (`tng50-viz/2`) format.

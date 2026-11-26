@@ -2153,16 +2153,40 @@ function decodeBase64Bytes(b64) {
   return out;
 }
 
-function projectCubeMax2d(cubeU8, n) {
+function isIntensiveCompareField(name) {
+  const k = String(name || "").trim().toLowerCase();
+  return k === "t" || k === "z" || k === "pth" || k === "k" || k === "tcool" || k === "mach" || k === "vx" || k === "vy" || k === "vz";
+}
+
+function projectCubeCalibrated2d(cubeU8, n, fieldName) {
+  // Project across the central galactic slab [n/4, 3n/4) so outer foreground/background hot
+  // halo gas never masks the central galaxy disk. Intensive fields (T, Z, Pth, K) use pure
+  // slab mean; extensive density/ion/SB fields blend slab mean + peak for crisp filaments.
   const img = new Uint8Array(n * n);
+  const z0 = Math.max(0, Math.floor(n * 0.25));
+  const z1 = Math.min(n, Math.max(z0 + 1, Math.ceil(n * 0.75)));
+  const intensive = isIntensiveCompareField(fieldName);
   for (let iy = 0; iy < n; iy++) {
     for (let ix = 0; ix < n; ix++) {
+      let sum = 0;
+      let cnt = 0;
       let best = 0;
-      for (let iz = 0; iz < n; iz++) {
+      for (let iz = z0; iz < z1; iz++) {
         const v = cubeU8[ix + n * (iy + n * iz)];
-        if (v > best) best = v;
+        if (v > 0) {
+          sum += v;
+          cnt++;
+          if (v > best) best = v;
+        }
       }
-      img[iy * n + ix] = best;
+      if (cnt === 0) {
+        img[iy * n + ix] = 0;
+      } else if (intensive) {
+        img[iy * n + ix] = Math.round(sum / cnt);
+      } else {
+        const mean = sum / cnt;
+        img[iy * n + ix] = Math.round(0.70 * mean + 0.30 * best);
+      }
     }
   }
   return img;
@@ -2224,6 +2248,40 @@ function sampleDivergingRgb(t) {
   ];
 }
 
+function buildCompareOffscreen(imgU8, n, diverging) {
+  const off = document.createElement("canvas");
+  off.width = n;
+  off.height = n;
+  const octx = off.getContext("2d");
+  if (!octx) return off;
+  const idata = octx.createImageData(n, n);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const idx = y * n + x;
+      const p = idx * 4;
+      const q = imgU8[idx];
+      if (q === 0) {
+        idata.data[p + 3] = 0;
+      } else if (diverging) {
+        const [r, g, b] = sampleDivergingRgb((q - 1) / 254);
+        idata.data[p] = r;
+        idata.data[p + 1] = g;
+        idata.data[p + 2] = b;
+        idata.data[p + 3] = 235;
+      } else {
+        const t = (q - 1) / 254;
+        const [r, g, b] = sampleCividisRgb(t);
+        idata.data[p] = r;
+        idata.data[p + 1] = g;
+        idata.data[p + 2] = b;
+        idata.data[p + 3] = 245;
+      }
+    }
+  }
+  octx.putImageData(idata, 0, 0);
+  return off;
+}
+
 function render3dCompareOverlay() {
   if (!cmpOverlayCanvas || cmp3dMode === "off" || !cmp3dCache) {
     cmpOverlayCanvas?.classList.remove("visible");
@@ -2240,48 +2298,45 @@ function render3dCompareOverlay() {
   }
   const ctx = cmpOverlayCanvas.getContext("2d");
   if (!ctx) return;
-  const { n, imgA, imgB, imgD, fieldA, fieldB, lo, hi } = cmp3dCache;
-  const off = document.createElement("canvas");
-  off.width = n;
-  off.height = n;
-  const octx = off.getContext("2d");
-  if (!octx) return;
-  const idata = octx.createImageData(n, n);
-  const splitCol = Math.round((cmp3dSplitPct / 100) * n);
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      const idx = y * n + x;
-      const p = idx * 4;
-      if (cmp3dMode === "diff") {
-        const q = imgD[idx];
-        if (q === 0) {
-          idata.data[p + 3] = 0;
-        } else {
-          const [r, g, b] = sampleDivergingRgb((q - 1) / 254);
-          idata.data[p] = r;
-          idata.data[p + 1] = g;
-          idata.data[p + 2] = b;
-          idata.data[p + 3] = 220;
-        }
-      } else {
-        const useB = cmp3dMode === "swipe" ? x >= splitCol : cmp3dBlinkSide === "B";
-        const q = useB ? imgB[idx] : imgA[idx];
-        if (q === 0) {
-          idata.data[p + 3] = 0;
-        } else {
-          const [r, g, b] = sampleCividisRgb((q - 1) / 254);
-          idata.data[p] = r;
-          idata.data[p + 1] = g;
-          idata.data[p + 2] = b;
-          idata.data[p + 3] = 225;
-        }
-      }
-    }
-  }
-  octx.putImageData(idata, 0, 0);
+  const { n, imgA, imgB, imgD, fieldA, fieldB, sameUnits, lo, hi, loA, hiA, loB, hiB } = cmp3dCache;
+  const isLight = document.documentElement.getAttribute("data-theme") === "light";
+
+  // Crisp neutral backdrop so the 1:1 square calibrated projection never stretches or clashes
   ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = isLight ? "rgba(244, 244, 240, 0.96)" : "rgba(7, 9, 14, 0.96)";
+  ctx.fillRect(0, 0, w, h);
+
+  const size = Math.max(1, Math.min(w, h));
+  const ox = Math.round((w - size) * 0.5);
+  const oy = Math.round((h - size) * 0.5);
   ctx.imageSmoothingEnabled = true;
-  ctx.drawImage(off, 0, 0, w, h);
+
+  if (cmp3dMode === "diff") {
+    const offD = buildCompareOffscreen(imgD, n, true);
+    ctx.drawImage(offD, ox, oy, size, size);
+  } else if (cmp3dMode === "swipe") {
+    const offA = buildCompareOffscreen(imgA, n, false);
+    const offB = buildCompareOffscreen(imgB, n, false);
+    const splitX = Math.round((cmp3dSplitPct / 100) * w);
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, splitX, h);
+    ctx.clip();
+    ctx.drawImage(offA, ox, oy, size, size);
+    ctx.restore();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(splitX, 0, w - splitX, h);
+    ctx.clip();
+    ctx.drawImage(offB, ox, oy, size, size);
+    ctx.restore();
+  } else {
+    const offActive = buildCompareOffscreen(cmp3dBlinkSide === "B" ? imgB : imgA, n, false);
+    ctx.drawImage(offActive, ox, oy, size, size);
+  }
+
   cmpOverlayCanvas.classList.add("visible");
 
   if (cmpSwipeHandle) {
@@ -2291,13 +2346,22 @@ function render3dCompareOverlay() {
   }
   if (cmpBadgeEl) {
     cmpBadgeEl.hidden = false;
-    const modeLabel =
-      cmp3dMode === "swipe"
-        ? `Swipe ${fieldA} | ${fieldB}`
-        : cmp3dMode === "blink"
-          ? `Blink: ${cmp3dBlinkSide === "A" ? fieldA : fieldB}`
-          : `Δ Diff (${fieldB} − ${fieldA})`;
-    cmpBadgeEl.textContent = `${modeLabel}  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`;
+    if (cmp3dMode === "swipe") {
+      cmpBadgeEl.textContent = sameUnits
+        ? `Swipe ${fieldA} | ${fieldB}  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
+        : `Swipe ${fieldA} | ${fieldB}  (ZScale)`;
+    } else if (cmp3dMode === "blink") {
+      const activeField = cmp3dBlinkSide === "A" ? fieldA : fieldB;
+      const bLo = sameUnits ? lo : (cmp3dBlinkSide === "A" ? loA : loB);
+      const bHi = sameUnits ? hi : (cmp3dBlinkSide === "A" ? hiA : hiB);
+      cmpBadgeEl.textContent = sameUnits
+        ? `Blink: ${activeField}  [${bLo.toFixed(1)}, ${bHi.toFixed(1)}]`
+        : `Blink: ${activeField}  [${bLo.toFixed(1)}, ${bHi.toFixed(1)}] (ZScale)`;
+    } else {
+      cmpBadgeEl.textContent = sameUnits
+        ? `Δ Diff (${fieldB} − ${fieldA})  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
+        : `Δ Diff (${fieldB} − ${fieldA})  (ZScale)`;
+    }
   }
 }
 
@@ -2308,6 +2372,7 @@ async function fetch3dCompareCubes() {
   const sc = qs.get("scale") || "CGM";
   const su = qs.get("suite") || "TNG50-1";
   const bs = Number(qs.get("box_size"));
+  const hw = Number.isFinite(bs) && bs > 0 ? bs * 0.22 : undefined;
   try {
     const resp = await fetch("/api/volume/compare", {
       method: "POST",
@@ -2319,7 +2384,8 @@ async function fetch3dCompareCubes() {
         scale_a: mode === "hosted" ? sc : undefined,
         suite_a: mode === "hosted" ? su : undefined,
         box_size_a: mode === "hosted" && Number.isFinite(bs) && bs > 0 ? bs : undefined,
-        resolution: 24,
+        half_width_kpc: hw,
+        resolution: 64,
         mode: "diff",
         stretch: "zscale",
         include_quantized: true,
@@ -2328,19 +2394,33 @@ async function fetch3dCompareCubes() {
     if (!resp.ok) return;
     const json = await resp.json();
     if (!json.quantized_a_b64 || !json.quantized_b_b64 || !json.quantized_delta_b64) return;
-    const n = Number(json.resolution) || 24;
+    const n = Number(json.resolution) || 64;
+    const sameUnits = json.same_units !== false;
+    const lo = Number(json.lo_shared) || 0;
+    const hi = Number(json.hi_shared) || 1;
+    const loA = Number.isFinite(Number(json.lo_a)) ? Number(json.lo_a) : lo;
+    const hiA = Number.isFinite(Number(json.hi_a)) ? Number(json.hi_a) : hi;
+    const loB = Number.isFinite(Number(json.lo_b)) ? Number(json.lo_b) : lo;
+    const hiB = Number.isFinite(Number(json.hi_b)) ? Number(json.hi_b) : hi;
     cmp3dCache = {
       n,
       fieldA: json.field_a || fieldA,
       fieldB: json.field_b || fieldB,
-      lo: Number(json.lo_shared) || 0,
-      hi: Number(json.hi_shared) || 1,
-      imgA: projectCubeMax2d(decodeBase64Bytes(json.quantized_a_b64), n),
-      imgB: projectCubeMax2d(decodeBase64Bytes(json.quantized_b_b64), n),
+      sameUnits,
+      lo,
+      hi,
+      loA,
+      hiA,
+      loB,
+      hiB,
+      imgA: projectCubeCalibrated2d(decodeBase64Bytes(json.quantized_a_b64), n, json.field_a || fieldA),
+      imgB: projectCubeCalibrated2d(decodeBase64Bytes(json.quantized_b_b64), n, json.field_b || fieldB),
       imgD: projectDiff2d(decodeBase64Bytes(json.quantized_delta_b64), n),
     };
     if (cmpBoundsHintEl) {
-      cmpBoundsHintEl.textContent = `[${cmp3dCache.lo.toFixed(1)}, ${cmp3dCache.hi.toFixed(1)}]`;
+      cmpBoundsHintEl.textContent = sameUnits
+        ? `Locked [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
+        : `A [${loA.toFixed(1)}, ${hiA.toFixed(1)}] | B [${loB.toFixed(1)}, ${hiB.toFixed(1)}]`;
     }
     render3dCompareOverlay();
   } catch (err) {
@@ -2376,6 +2456,12 @@ for (const btn of cmpModeBtns) {
 }
 cmpFieldBSelect?.addEventListener("change", () => {
   if (cmp3dMode !== "off") void fetch3dCompareCubes();
+});
+document.addEventListener("change", (ev) => {
+  const target = ev.target;
+  if (cmp3dMode !== "off" && target && target.name === "v3-species") {
+    void fetch3dCompareCubes();
+  }
 });
 cmpSwapBtn?.addEventListener("click", () => {
   cmp3dBlinkSide = cmp3dBlinkSide === "A" ? "B" : "A";

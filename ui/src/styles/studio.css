@@ -1485,31 +1485,65 @@ button {
 }
 
 .studio-shell .spectra-row-context {
-  gap: 5px 6px;
+  gap: 4px 5px;
+}
+
+.studio-shell .spectra-row-context.has-compare-ref {
+  flex-wrap: wrap;
+  overflow-x: visible;
+  row-gap: 4px;
 }
 
 .studio-shell .spectra-context-left,
 .studio-shell .spectra-context-right {
-  gap: 4px;
+  gap: 3px;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.studio-shell .spectra-row-context.has-compare-ref .spectra-context-left,
+.studio-shell .spectra-row-context.has-compare-ref .spectra-context-right {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px 4px;
 }
 
 .studio-shell .spectra-row-context .segmented-btn {
-  height: 24px;
-  padding: 0 8px;
-  font-size: 12px;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
 }
 
 .studio-shell .spectra-row-context .spectra-telemetry-pill {
-  height: 28px;
-  padding: 0 8px;
-  font-size: 12px;
-  gap: 5px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  gap: 4px;
 }
 
 .studio-shell .spectra-row-context .mini-pill-btn {
-  height: 28px;
-  padding: 0 8px;
-  font-size: 12px;
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  gap: 3px;
+}
+
+.studio-shell .spectra-row-context.has-compare-ref [data-spectra-compare-clear] {
+  max-width: 118px;
+}
+
+@media (max-width: 1360px) {
+  .studio-shell .spectra-row-context .segmented-btn {
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  .studio-shell .spectra-row-context .spectra-telemetry-pill,
+  .studio-shell .spectra-row-context .mini-pill-btn {
+    padding: 0 5px;
+    font-size: 10.5px;
+    gap: 3px;
+  }
 }
 
 @media (max-width: 1180px) {

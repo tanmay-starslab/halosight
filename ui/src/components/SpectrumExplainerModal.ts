@@ -1,3 +1,4 @@
+import { toServerAssetUrl } from '../api/client';
 import { store } from '../state/store';
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -47,7 +48,16 @@ function buildStoryUrl(caseId: StoryCaseId, theme: 'dark' | 'light'): string {
   }
   params.set('embed', '1');
   params.set('theme', theme);
-  return `${STORY_BASE_PATH}/index.html?${params.toString()}`;
+  return toServerAssetUrl(`${STORY_BASE_PATH}/index.html?${params.toString()}`);
+}
+
+function resolveStoryFrameOrigin(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return new URL(toServerAssetUrl(`${STORY_BASE_PATH}/index.html`), window.location.href).origin;
+  } catch {
+    return window.location.origin;
+  }
 }
 
 function ensureExplainerModalStyles(): void {
@@ -408,9 +418,10 @@ export class SpectrumExplainerModal {
       // Ignore restricted storage environments
     }
     try {
+      const targetOrigin = resolveStoryFrameOrigin() || window.location.origin;
       this.frameEl.contentWindow?.postMessage(
         { type: 'cgs:set-theme', theme },
-        window.location.origin,
+        targetOrigin,
       );
     } catch {
       // Ignore cross-frame timing errors before navigation completes
@@ -492,7 +503,10 @@ export class SpectrumExplainerModal {
   }
 
   private handleWindowMessage(e: MessageEvent): void {
-    if (!this.openState || e.origin !== window.location.origin) return;
+    const allowedOrigin = resolveStoryFrameOrigin();
+    if (!this.openState || (e.origin !== window.location.origin && e.origin !== allowedOrigin)) {
+      return;
+    }
     if (this.frameEl.contentWindow && e.source !== this.frameEl.contentWindow) return;
     const data = e.data;
     if (!data || typeof data !== 'object') return;
