@@ -12,6 +12,7 @@ pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod shocks_api;
+pub mod timeseries_api;
 pub mod tng_api;
 pub mod xray_maps_api;
 
@@ -239,6 +240,7 @@ pub struct AppState {
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
+    pub active_timeseries: Arc<RwLock<Option<cgs_core::timeseries::TimeSeriesSession>>>,
     pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
@@ -278,6 +280,7 @@ impl AppState {
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
+            active_timeseries: Arc::new(RwLock::new(None)),
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
@@ -669,6 +672,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
+        .route("/api/timeseries/open", post(timeseries_api::timeseries_open_handler))
+        .route("/api/timeseries/manifest", get(timeseries_api::timeseries_manifest_handler))
+        .route("/api/timeseries/frame", post(timeseries_api::timeseries_frame_handler))
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))

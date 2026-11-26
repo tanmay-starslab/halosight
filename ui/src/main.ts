@@ -22,6 +22,7 @@ import { IfuViewerModal } from './components/IfuViewerModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
+import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
@@ -864,6 +865,7 @@ function bootstrap(): void {
   let openMorphEnv = (): void => {};
   let openMultiMessenger = (): void => {};
   let openShocksCavities = (): void => {};
+  let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
 
   const rail = new ScaleRail({
@@ -898,6 +900,7 @@ function bootstrap(): void {
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenShocksCavities: () => openShocksCavities(),
+    onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
   });
 
@@ -1279,6 +1282,12 @@ function bootstrap(): void {
   });
 
   const shocksCavitiesModal = new ShocksCavitiesModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
+  const timeSeriesModal = new TimeSeriesStudioModal({
     onNotify: (msg, sub) => {
       showToast(msg, sub);
     },
@@ -1667,6 +1676,8 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1684,6 +1695,8 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1703,6 +1716,7 @@ function bootstrap(): void {
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1721,6 +1735,7 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1739,6 +1754,7 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1758,11 +1774,32 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     shocksCavitiesModal.open();
+  };
+
+  openTimeSeries = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    timeSeriesModal.open();
   };
 
   openRadioObservatory = () => {
@@ -1778,6 +1815,7 @@ function bootstrap(): void {
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1794,6 +1832,8 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1825,6 +1865,12 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) {
       multiMessengerModal.close({ silent: true });
     }
+    if (shocksCavitiesModal.isOpen()) {
+      shocksCavitiesModal.close({ silent: true });
+    }
+    if (timeSeriesModal.isOpen()) {
+      timeSeriesModal.close({ silent: true });
+    }
     if (radioObservatoryModal.isOpen()) {
       radioObservatoryModal.close({ silent: true });
     }
@@ -1842,6 +1888,8 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
@@ -1863,6 +1911,8 @@ function bootstrap(): void {
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
@@ -2301,6 +2351,7 @@ function bootstrap(): void {
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
       onOpenShocksCavities: () => openShocksCavities(),
+      onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -2571,6 +2622,7 @@ function bootstrap(): void {
     morphEnvModal.el,
     multiMessengerModal.el,
     shocksCavitiesModal.el,
+    timeSeriesModal.el,
     radioObservatoryModal.el,
     askDrawer.el,
     perfHud.el,
@@ -2892,6 +2944,10 @@ function bootstrap(): void {
       }
       if (shocksCavitiesModal.isOpen()) {
         shocksCavitiesModal.close();
+        return;
+      }
+      if (timeSeriesModal.isOpen()) {
+        timeSeriesModal.close();
         return;
       }
       if (mergerHistoryModal.isOpen()) {

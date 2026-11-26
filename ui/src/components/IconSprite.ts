@@ -37,6 +37,7 @@ export type IconName =
   | 'ifu-cube'
   | 'morph-web'
   | 'shockwave'
+  | 'timeseries'
   | 'radio-dish'
   | 'fullscreen'
   | 'exit-fullscreen'
@@ -180,6 +181,12 @@ const SPRITE_MARKUP = `
       <path d="M6.4 4.2C9.2 5 11.2 6.3 11.2 8s-2 3-4.8 3.8"/>
       <circle cx="12.6" cy="8" r="1.5" fill="currentColor" stroke="none"/>
       <path d="M2.2 8h3.4"/>
+    </symbol>
+    <symbol id="cgs-timeseries" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.8" y="2.6" width="12.4" height="8.6" rx="1.6"/>
+      <path d="M6.6 5.1L10.3 6.9L6.6 8.7Z" fill="currentColor" stroke="none"/>
+      <path d="M2.4 13.6h11.2"/>
+      <circle cx="6.2" cy="13.6" r="1.2" fill="currentColor" stroke="none"/>
     </symbol>
     <symbol id="cgs-radio-dish" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
       <path d="M3.2 4.2a6.4 6.4 0 0 0 8.6 8.6L3.2 4.2z"/>

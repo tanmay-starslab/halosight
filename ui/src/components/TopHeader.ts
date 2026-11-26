@@ -42,6 +42,7 @@ export interface TopHeaderActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
 }
 
@@ -231,6 +232,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-shocks-cavities">
                 <span>Shocks, Jellyfish &amp; X-Ray Cavities</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-timeseries">
+                <span>Multi-Epoch Time-Series &amp; Movie Studio</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
@@ -740,6 +744,9 @@ export class TopHeader {
         break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
+        break;
+      case 'open-timeseries':
+        this.actions.onOpenTimeSeries?.();
         break;
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
