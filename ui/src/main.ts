@@ -32,6 +32,7 @@ import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
+import { PerfProfilerModal } from './components/PerfProfilerModal';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
@@ -920,6 +921,7 @@ function bootstrap(): void {
   let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
+  let openPerfProfiler = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -978,6 +980,7 @@ function bootstrap(): void {
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenPerfProfiler: () => openPerfProfiler(),
   });
 
   const showToast = createToastController(root);
@@ -1079,6 +1082,10 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const perfHud = new PerfHud();
+  const perfProfilerModal = new PerfProfilerModal({
+    onToggleCompactHud: () => togglePerfHud(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const roiBundlePanel = new RoiBundlePanel({
     getActiveObject: () => store.get().activeObject,
     getEngineMode: () => store.get().engineMode,
@@ -2212,6 +2219,12 @@ function bootstrap(): void {
     close: (opts) => lyaMcrtModal.close(opts),
   });
   modalManager.register({
+    id: 'perfProfiler',
+    el: perfProfilerModal.el,
+    isOpen: () => perfProfilerModal.isOpen(),
+    close: (opts) => perfProfilerModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2320,6 +2333,10 @@ function bootstrap(): void {
 
   openLyaMcrt = () => {
     modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+  };
+
+  openPerfProfiler = () => {
+    modalManager.open('perfProfiler', () => perfProfilerModal.open());
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2932,6 +2949,7 @@ function bootstrap(): void {
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
+      onOpenPerfProfiler: () => openPerfProfiler(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3108,11 +3126,18 @@ function bootstrap(): void {
     perfToggleBtn.type = 'button';
     perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
     perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
+    perfToggleBtn.setAttribute('data-open-perf-profiler', '');
     perfToggleBtn.setAttribute('aria-pressed', 'false');
-    perfToggleBtn.title = 'Toggle GPU / FPS Performance Telemetry HUD';
+    perfToggleBtn.dataset.tipTitle = 'Performance & Memory Profiler Studio';
+    perfToggleBtn.dataset.tip =
+      'Click to open Performance & Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD).';
     perfToggleBtn.textContent = 'Perf';
-    perfToggleBtn.addEventListener('click', () => {
-      togglePerfHud();
+    perfToggleBtn.addEventListener('click', (e) => {
+      if (e.shiftKey) {
+        togglePerfHud();
+      } else {
+        openPerfProfiler();
+      }
     });
 
     const engineLabel = statusRightGroup.querySelector('[data-slot="engine-label"]');
@@ -3232,6 +3257,7 @@ function bootstrap(): void {
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
+    perfProfilerModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
