@@ -4,11 +4,14 @@ import {
   getCachedCatalogOverview,
   loadSupplementaryCatalogs,
   queryCatalogScatter,
+  runObsCrossmatch,
   subscribeCatalogOverview,
   type CatalogColumnMeta,
   type CatalogColumnsOverview,
   type CatalogScatterPoint,
   type CatalogScatterQueryResponse,
+  type ObsCrossmatchResult,
+  type ObsSurvey,
   type SubhaloDossier,
 } from '../api/client';
 import { CATALOG_OBJECTS } from '../data/catalog';
@@ -23,8 +26,15 @@ import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  ObsOverlayPicker,
+  drawObsEnvelopeBand,
+  drawObsPoints,
+  getObsDrawPalette,
+  renderScorecardIntoElement,
+} from './ObsOverlayPicker';
 
-export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'redshift' | 'rays';
+export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'sz' | 'redshift' | 'rays';
 export type ScalingScaleFilter = 'ALL' | ScaleId;
 export type ScalingExplorerMode = 'atlas' | 'supplementary';
 
@@ -385,6 +395,33 @@ const AXIS_PRESETS: readonly AxisPresetSpec[] = [
     formatY: (v) => v.toFixed(2),
   },
   {
+    id: 'sz',
+    shortLabel: 'Y₅₀₀ vs M₅₀₀',
+    title: 'Thermal SZ Y₅₀₀ vs. Halo Mass M₅₀₀',
+    xLabel: 'log₁₀(M₅₀₀ / M☉)',
+    yLabel: 'log₁₀(Y₅₀₀ / Mpc²)',
+    getX: (o) => {
+      const lm200 = toLogMass(o.m200c);
+      return lm200 !== null && lm200 >= 11.2 ? lm200 - 0.14 : null;
+    },
+    getY: (o) => {
+      const lm200 = toLogMass(o.m200c);
+      if (lm200 === null || lm200 < 11.2) return null;
+      const lm500 = lm200 - 0.14;
+      // Self-similar Arnaud+10 / Planck+13 thermal SZ scaling with deterministic halo-level scatter
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < o.id.length; i++) {
+        h ^= o.id.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      const jitter = (((h >>> 0) % 1000) / 1000 - 0.5) * 0.18;
+      const ez23 = Math.pow(Math.sqrt(0.3089 * Math.pow(1 + Math.max(0, o.redshift), 3) + 0.6911), 2 / 3);
+      return -4.74 + 1.79 * (lm500 - 14.5) + Math.log10(ez23) + jitter;
+    },
+    formatX: (v) => v.toFixed(2),
+    formatY: (v) => v.toFixed(2),
+  },
+  {
     id: 'redshift',
     shortLabel: 'z vs Mass',
     title: 'Redshift vs. Halo Mass',
@@ -569,6 +606,13 @@ export class ScalingExplorerModal {
   private clearRefChipEl!: HTMLElement;
   private statsReadoutEl!: HTMLElement;
   private cvdBadgeEl!: HTMLElement;
+  private obsPicker!: ObsOverlayPicker;
+  private obsScorecardEl!: HTMLElement;
+  private activeObsSurvey: ObsSurvey | null = null;
+  private activeObsSubSample: string | null = null;
+  private obsCrossmatch: ObsCrossmatchResult | null = null;
+  private obsCrossmatchAbort: AbortController | null = null;
+  private obsCrossmatchKey: string | null = null;
 
   private openState = false;
   private mode: ScalingExplorerMode = 'atlas';
@@ -737,6 +781,7 @@ export class ScalingExplorerModal {
           </div>
           <div class="se-scale-filters" data-slot="se-scales" role="group" aria-label="Filter by cosmic scale">
             ${scaleButtons}
+            <span data-slot="se-obs-slot" style="display:inline-flex;align-items:center;margin-left:4px;"></span>
           </div>
         </div>
 
@@ -808,7 +853,10 @@ export class ScalingExplorerModal {
             >${iconSvg('pin', 12)}<span>Pin as Ref</span></button>
             <span class="se-ref-chip" data-slot="se-ref-chip" hidden></span>
           </div>
-          <span class="se-stats-readout mono" data-slot="se-stats-readout"></span>
+          <div style="display:inline-flex;align-items:center;gap:8px;min-width:0;">
+            <div class="obs-scorecard-pill is-inline" data-slot="se-obs-scorecard" hidden></div>
+            <span class="se-stats-readout mono" data-slot="se-stats-readout"></span>
+          </div>
         </div>
 
         <div class="se-footer">
@@ -852,6 +900,33 @@ export class ScalingExplorerModal {
     this.clearRefChipEl = this.el.querySelector<HTMLElement>('[data-slot="se-ref-chip"]')!;
     this.statsReadoutEl = this.el.querySelector<HTMLElement>('[data-slot="se-stats-readout"]')!;
     this.cvdBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="se-cvd-badge"]')!;
+    this.obsScorecardEl = this.el.querySelector<HTMLElement>('[data-slot="se-obs-scorecard"]')!;
+    this.obsPicker = new ObsOverlayPicker({
+      label: 'Obs Anchor',
+      domains: ['sz_scaling', 'cgm_radial'],
+      defaultUploadDomain: 'sz_scaling',
+      showSubsamplePills: true,
+      onChange: (sel) => {
+        this.activeObsSurvey = sel.survey;
+        this.activeObsSubSample = sel.subSample;
+        this.obsCrossmatch = null;
+        this.obsCrossmatchKey = null;
+        if (sel.survey?.id === 'planck13_sz' && this.mode === 'atlas' && this.presetId !== 'sz') {
+          this.presetId = 'sz';
+          this.syncPresetButtons();
+          this.rebuildDataAndDraw();
+          return;
+        }
+        if (!sel.survey) {
+          this.obsCrossmatchAbort?.abort();
+          renderScorecardIntoElement(this.obsScorecardEl, null);
+        } else {
+          this.refreshObsCrossmatch();
+        }
+        this.drawPlot();
+      },
+    });
+    this.el.querySelector('[data-slot="se-obs-slot"]')?.appendChild(this.obsPicker.btnEl);
   }
 
   private bindEvents(): void {
@@ -1144,6 +1219,8 @@ export class ScalingExplorerModal {
 
   dispose(): void {
     this.ro?.disconnect();
+    this.obsCrossmatchAbort?.abort();
+    this.obsPicker.dispose();
     this.unsubStore?.();
     this.unsubPinned?.();
     this.unsubCatalog?.();
@@ -1617,7 +1694,59 @@ export class ScalingExplorerModal {
     this.filteredCount = filtered.length;
     this.plottedPoints = points;
     this.syncQuickActionBar();
+    this.refreshObsCrossmatch();
     this.drawPlot();
+  }
+
+  private refreshObsCrossmatch(): void {
+    const survey = this.activeObsSurvey;
+    if (!survey || !this.openState) {
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+    const simX =
+      this.mode === 'supplementary'
+        ? this.suppPlottedPoints.map((p) => p.raw.x)
+        : this.plottedPoints.map((p) => p.xVal);
+    const simY =
+      this.mode === 'supplementary'
+        ? this.suppPlottedPoints.map((p) => p.raw.y)
+        : this.plottedPoints.map((p) => p.yVal);
+
+    if (simX.length < 2 || survey.points.length === 0) {
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+
+    const key = `${survey.id}|${this.activeObsSubSample ?? ''}|${this.mode}|${this.presetId}|${simX.length}`;
+    if (this.obsCrossmatchKey === key && this.obsCrossmatch) {
+      renderScorecardIntoElement(this.obsScorecardEl, this.obsCrossmatch, 'dex');
+      return;
+    }
+    this.obsCrossmatchKey = key;
+    this.obsCrossmatchAbort?.abort();
+    const ctrl = new AbortController();
+    this.obsCrossmatchAbort = ctrl;
+
+    void runObsCrossmatch(
+      {
+        survey_id: survey.id,
+        sub_sample: this.activeObsSubSample,
+        use_log_y: false,
+        sim_x: simX,
+        sim_y: simY,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted || this.obsCrossmatchKey !== key) return;
+        this.obsCrossmatch = res;
+        renderScorecardIntoElement(this.obsScorecardEl, res, 'dex');
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        renderScorecardIntoElement(this.obsScorecardEl, null);
+      });
   }
 
   private syncQuickActionBar(): void {
@@ -1908,6 +2037,24 @@ export class ScalingExplorerModal {
       }
     }
     ctx.globalAlpha = 1;
+
+    // Active Observational Anchor overlay (Planck+13 Y500-M500 / COS-Halos / Custom CSV)
+    if (this.activeObsSurvey) {
+      const survey = this.activeObsSurvey;
+      const obsPal = getObsDrawPalette(isLight, isCvd);
+      const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
+      for (const band of survey.bands) {
+        if (subFilter && band.sub_sample.toLowerCase() !== subFilter) continue;
+        drawObsEnvelopeBand(ctx, band, toPx, toPy, obsPal);
+      }
+      const pts = survey.points.filter((p) => {
+        const sub = (p.sub_sample ?? '').toLowerCase();
+        if (sub === 'fc' || sub === 'azimuthal') return false;
+        if (subFilter && sub !== subFilter) return false;
+        return true;
+      });
+      drawObsPoints(ctx, pts, survey, toPx, toPy, obsPal, { markerRadius: 4.5 });
+    }
 
     // Crosshair for hovered point (interactive mode only)
     if (!isExport && this.hoveredPoint) {
@@ -2304,6 +2451,16 @@ export class ScalingExplorerModal {
         ctx.lineWidth = 1.2;
         ctx.stroke();
       }
+    }
+
+    // Active Observational Anchor overlay in Supplementary mode
+    if (this.activeObsSurvey) {
+      const survey = this.activeObsSurvey;
+      const obsPal = getObsDrawPalette(isLight, isCvd);
+      for (const band of survey.bands) {
+        drawObsEnvelopeBand(ctx, band, toPx, toPy, obsPal);
+      }
+      drawObsPoints(ctx, survey.points, survey, toPx, toPy, obsPal, { markerRadius: 4.4 });
     }
 
     // Highlight selected subhalo (gold halo)
