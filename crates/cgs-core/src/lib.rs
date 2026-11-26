@@ -36,8 +36,10 @@ pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
 pub mod morphology;
+pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
+pub mod radio;
 pub mod raycast;
 pub mod roi;
 pub mod shocks;
@@ -128,6 +130,11 @@ pub use merger_tree::{
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
 };
+pub use obs_benchmarks::{
+    builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
+    filter_survey_points, parse_obs_table, parse_obs_table_with_meta, two_sample_ks,
+    CrossmatchResult, ObsDomain, ObsEnvelopeBand, ObsLimitFlag, ObsPoint, ObsSurvey, ObsTableMeta,
+};
 pub use profiles::{
     classify_cool_core, compute_radial_profiles, compute_virial_reference_profile,
     electron_density_cm3, infer_m200c_from_r200c, infer_r200c_from_m200c, nfw_concentration_c200,
@@ -161,6 +168,13 @@ pub use io::{
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
     ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use radio::{
+    compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
+    format_radio_apj_latex, generate_demo_radio_disk, generate_demo_radio_icm,
+    sparc_reference_points, synchrotron_prefactor_cgs, BFieldQuiver, BtfrResult, CreModel,
+    Hi21cmProfileResult, Hi21cmRequest, RadioBand, RadioFitsLayer, SparcGalaxyPoint,
+    SynchrotronMapResult, SynchrotronRequest, BTFR_INTERCEPT, BTFR_SCATTER_DEX, BTFR_SLOPE,
 };
 pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,

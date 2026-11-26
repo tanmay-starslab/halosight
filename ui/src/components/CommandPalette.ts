@@ -109,6 +109,7 @@ export interface CommandPaletteActions {
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
+  onOpenRadioObservatory?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -280,6 +281,15 @@ export class CommandPalette {
       'time series timeseries multi epoch subbox movie studio animation gif webm png evolution outflow agn bubble merger scrubber playback lookback redshift',
       30,
       () => this.extraActions.onOpenTimeSeries?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Radio Synchrotron & HI 21 cm Observatory',
+      'LOFAR 150 MHz, VLA/MeerKAT 1.4 GHz, SKA 10 GHz Stokes Q/U Faraday Depolarization & BTFR',
+      'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
+      30,
+      () => this.extraActions.onOpenRadioObservatory?.(),
     );
     this.pushItem(
       items,

@@ -38,6 +38,7 @@ export type IconName =
   | 'morph-web'
   | 'shockwave'
   | 'timeseries'
+  | 'radio-dish'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -184,6 +185,13 @@ const SPRITE_MARKUP = `
       <path d="M6.6 5.1L10.3 6.9L6.6 8.7Z" fill="currentColor" stroke="none"/>
       <path d="M2.4 13.6h11.2"/>
       <circle cx="6.2" cy="13.6" r="1.2" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="cgs-radio-dish" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.2 4.2a6.4 6.4 0 0 0 8.6 8.6L3.2 4.2z"/>
+      <path d="M7.5 8.5l3.2-3.2"/>
+      <path d="M4.2 14h5.4M6.8 11.4V14"/>
+      <path d="M9.6 2.6a3.8 3.8 0 0 1 3.8 3.8" opacity="0.82"/>
+      <path d="M10.4 4.5a1.9 1.9 0 0 1 1.9 1.9" opacity="0.9"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

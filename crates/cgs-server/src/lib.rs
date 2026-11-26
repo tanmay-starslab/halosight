@@ -9,6 +9,8 @@ pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
+pub mod obs_api;
+pub mod radio_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -239,6 +241,7 @@ pub struct AppState {
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_timeseries: Arc<RwLock<Option<cgs_core::timeseries::TimeSeriesSession>>>,
+    pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -278,6 +281,7 @@ impl AppState {
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
             active_timeseries: Arc::new(RwLock::new(None)),
+            custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -612,6 +616,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route("/api/obs/surveys", get(obs_api::obs_surveys_handler))
+        .route("/api/obs/upload", post(obs_api::obs_upload_handler))
+        .route("/api/obs/crossmatch", post(obs_api::obs_crossmatch_handler))
         .route(
             "/api/trident/load-lightray",
             post(interop_api::trident_load_lightray_handler),
@@ -667,6 +674,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/timeseries/open", post(timeseries_api::timeseries_open_handler))
         .route("/api/timeseries/manifest", get(timeseries_api::timeseries_manifest_handler))
         .route("/api/timeseries/frame", post(timeseries_api::timeseries_frame_handler))
+        .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
+        .route("/api/radio/fits", post(radio_api::radio_fits_handler))
+        .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
