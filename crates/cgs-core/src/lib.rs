@@ -23,6 +23,7 @@
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
+pub mod catalog;
 pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
@@ -34,6 +35,7 @@ pub mod raycast;
 pub mod roi;
 pub mod snapshot;
 pub mod stretch;
+pub mod survey;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
@@ -41,6 +43,13 @@ pub mod voronoi_render;
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,
+};
+pub use catalog::{
+    build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
+    parse_csv_catalog_str, BinnedMedianPoint, CatalogColumn, CatalogColumnDtype,
+    CatalogColumnMeta, CatalogColumnsOverview, CatalogFamily, CatalogTable, ColumnFilter,
+    DossierFamilyGroup, DossierField, JoinMode, JoinedCatalogStore, JoinedCatalogSummary,
+    ScatterPoint, ScatterQueryRequest, ScatterQueryResponse, SubhaloDossier,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{
@@ -78,7 +87,10 @@ pub use kinematics::{
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,
 };
-pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use raycast::{
+    LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,
+    MAX_LOS_SAMPLES,
+};
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
@@ -89,10 +101,18 @@ pub use io::{
     load_multifile_subvolume, write_spectrum_fits_1d, SpectrumExportMeta, StreamingLoadStats,
     SubvolumeFilter,
 };
-pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
+pub use snapshot::{
+    BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
+    CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
+    CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
+};
 pub use stretch::{
     asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
     zscale_limits, StretchMode,
+};
+pub use survey::{
+    cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
+    DEFAULT_SURVEY_SEED, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

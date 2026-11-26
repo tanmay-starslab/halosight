@@ -56,7 +56,15 @@ import {
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { store } from './state/store';
-import type { CosmicObject, LayoutMode, ScaleId, SpectraViewMode, ThemeMode } from './types';
+import type {
+  CosmicObject,
+  FieldId,
+  LayoutMode,
+  ScaleId,
+  SpectraViewMode,
+  ThemeMode,
+  TransferPresetId,
+} from './types';
 import { uisfx } from './utils/uisfx';
 
 const OPEN_MODAL_SELECTOR =
@@ -842,7 +850,7 @@ function bootstrap(): void {
 
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
-  let openScalingExplorer = (): void => {};
+  let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -887,7 +895,10 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
-  const hdf5Modal = new Hdf5Modal();
+  const hdf5Modal = new Hdf5Modal({
+    onOpenScalingExplorer: (mode) => openScalingExplorer(mode),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const helpModal = new HelpModal();
   mountIconSprite();
   const shortcutsModal = new ShortcutsModal();
@@ -1137,6 +1148,21 @@ function bootstrap(): void {
       bKpc,
       activeTab,
       topIons,
+      sightlineId: store.getSelectedSightlineId(),
+      azimuthDeg: st.ray.azimuthDeg,
+      inclinationDeg: st.ray.inclinationDeg,
+      activeField: st.activeField,
+      renderMode: st.renderMode,
+      mstar: obj.mstar,
+      m200c: obj.m200c,
+      r200c: obj.r200c,
+      sfr: obj.sfr,
+      nSightlines: obj.nRays,
+      rUV: st.spectraControls.rUV,
+      rEUV: st.spectraControls.rEUV,
+      rXray: st.spectraControls.rXray,
+      snr: st.spectraControls.snr,
+      velWindow: st.spectraControls.velWindow,
     };
   };
 
@@ -1185,6 +1211,12 @@ function bootstrap(): void {
     onNotify: (msg, sub) => {
       showToast(msg, sub);
     },
+    onOpenCatalogManager: () => {
+      scalingExplorerModal.close({ silent: true });
+      store.closeAllModals();
+      hdf5Modal.setActiveTab('catalogs');
+      store.patch({ hdf5ModalOpen: true });
+    },
   });
 
   const handleAskNavigate = (action: AskNavigateAction): void => {
@@ -1208,15 +1240,346 @@ function bootstrap(): void {
     }
   };
 
+  const handleAskToolCall = async (
+    name: string,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const VALID_3D_FIELDS: ReadonlySet<string> = new Set([
+      'nH',
+      'T',
+      'Z',
+      'Pth',
+      'K',
+      'EM',
+      'tcool',
+      'Mach',
+      'HI',
+      'MgII',
+      'CIV',
+      'OVI',
+      'NeVIII',
+      'OVII',
+      'OVIII',
+    ]);
+    const VALID_TF_PRESETS: ReadonlySet<string> = new Set([
+      'ramp',
+      'thor',
+      'nelson16',
+      'iso',
+      'clouds',
+    ]);
+
+    if (name === 'get_page_state') {
+      const ctx = getAskContext();
+      return { ok: true, state: ctx };
+    }
+
+    if (name === 'set_view') {
+      const tab = typeof input.tab === 'string' ? input.tab.trim().toLowerCase() : 'spectra';
+      if (tab === '3d') {
+        store.patch({ layoutMode: '3d' });
+        return { ok: true, tab: '3d', layoutMode: '3d' };
+      }
+      if (store.get().layoutMode === '3d') {
+        store.patch({ layoutMode: 'split' });
+      }
+      if (tab === 'analysis' || tab === 'detectability' || tab === 'spectra') {
+        setActiveRightTab(spectra.el, tab);
+      } else {
+        setActiveRightTab(spectra.el, 'spectra');
+      }
+      return { ok: true, tab: getActiveRightTab(spectra.el), layoutMode: store.get().layoutMode };
+    }
+
+    if (name === 'show_3d') {
+      if (store.get().layoutMode === 'spectra') {
+        store.patch({ layoutMode: 'split' });
+      }
+      const applied: Record<string, unknown> = {};
+      if (typeof input.species === 'string') {
+        const sp = input.species.trim();
+        if (VALID_3D_FIELDS.has(sp)) {
+          store.patch({ activeField: sp as FieldId });
+          applied.species = sp;
+        } else {
+          applied.species_note = `${sp} is not a native 3D volume field; keeping ${store.get().activeField}`;
+        }
+      }
+      if (typeof input.tf === 'string' && VALID_TF_PRESETS.has(input.tf)) {
+        store.applyTransferPreset(input.tf as TransferPresetId);
+        store.patch({ renderMode: 'volume' });
+        applied.tf = input.tf;
+        applied.mode = 'volume';
+      } else if (input.mode === 'volume') {
+        store.patch({ renderMode: 'volume' });
+        applied.mode = 'volume';
+      } else if (input.mode === 'integral') {
+        store.patch({ renderMode: 'absorption' });
+        applied.mode = 'absorption';
+      }
+      if (typeof input.preset === 'string') {
+        const presetMap: Record<string, CameraPreset> = {
+          'face-on': 'face-on',
+          'edge-on': 'edge-on',
+          sightline: 'iso',
+        };
+        const mapped = presetMap[input.preset];
+        if (mapped) {
+          viewport.setCameraPreset(mapped);
+          applied.preset = input.preset;
+        }
+      }
+      return { ok: true, ...applied, activeField: store.get().activeField };
+    }
+
+    if (name === 'list_galaxies') {
+      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      let rows = all.slice();
+      if (typeof input.sim === 'string' && input.sim.trim()) {
+        const simLower = input.sim.trim().toLowerCase();
+        rows = rows.filter((o) => o.suite.toLowerCase().includes(simLower));
+      }
+      if (typeof input.central === 'boolean') {
+        rows = rows.filter((o) => o.central === input.central);
+      }
+      if (typeof input.logMstar_min === 'number') {
+        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar >= (input.logMstar_min as number));
+      }
+      if (typeof input.logMstar_max === 'number') {
+        rows = rows.filter((o) => typeof o.mstar === 'number' && o.mstar <= (input.logMstar_max as number));
+      }
+      if (typeof input.logM200c_min === 'number') {
+        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c >= (input.logM200c_min as number));
+      }
+      if (typeof input.logM200c_max === 'number') {
+        rows = rows.filter((o) => typeof o.m200c === 'number' && o.m200c <= (input.logM200c_max as number));
+      }
+      if (typeof input.sfr_min === 'number') {
+        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr >= (input.sfr_min as number));
+      }
+      if (typeof input.sfr_max === 'number') {
+        rows = rows.filter((o) => typeof o.sfr === 'number' && o.sfr <= (input.sfr_max as number));
+      }
+      if (typeof input.query === 'string' && input.query.trim()) {
+        const tokens = input.query.trim().toLowerCase().split(/\s+/);
+        rows = rows.filter((o) => {
+          const hay = `${o.id} ${o.rawId ?? ''} ${o.name} ${o.suite} ${o.scale}`.toLowerCase();
+          return tokens.every((tok) => hay.includes(tok));
+        });
+      }
+      const sortKey = typeof input.sort === 'string' ? input.sort : 'Mstar';
+      const asc = input.order === 'asc';
+      rows.sort((a, b) => {
+        if (sortKey === 'id') {
+          return asc ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id);
+        }
+        const av =
+          sortKey === 'M200c'
+            ? (a.m200c ?? -Infinity)
+            : sortKey === 'SFR'
+              ? (a.sfr ?? -Infinity)
+              : (a.mstar ?? -Infinity);
+        const bv =
+          sortKey === 'M200c'
+            ? (b.m200c ?? -Infinity)
+            : sortKey === 'SFR'
+              ? (b.sfr ?? -Infinity)
+              : (b.mstar ?? -Infinity);
+        return asc ? av - bv : bv - av;
+      });
+      const limit =
+        typeof input.limit === 'number' && Number.isFinite(input.limit)
+          ? Math.max(1, Math.min(20, Math.trunc(input.limit)))
+          : 10;
+      return {
+        ok: true,
+        total_matched: rows.length,
+        galaxies: rows.slice(0, limit).map((o) => ({
+          id: o.rawId ?? o.id,
+          name: o.name,
+          scale: o.scale,
+          suite: o.suite,
+          logMstar: o.mstar ?? null,
+          logM200c: o.m200c ?? null,
+          R200c_kpc: o.r200c ?? null,
+          SFR: o.sfr ?? null,
+          n_sightlines: o.nRays ?? null,
+        })),
+      };
+    }
+
+    if (name === 'select_galaxy') {
+      const needle = String(input.id ?? '').trim();
+      const needleLower = needle.toLowerCase();
+      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      const found =
+        all.find((o) => o.id === needle || o.rawId === needle) ??
+        all.find(
+          (o) =>
+            o.id.toLowerCase() === needleLower ||
+            o.rawId?.toLowerCase() === needleLower ||
+            o.name.toLowerCase() === needleLower ||
+            o.name.toLowerCase().includes(needleLower),
+        ) ??
+        null;
+      if (!found) {
+        return { ok: false, error: `Galaxy or object '${needle}' not found in studio catalog` };
+      }
+      store.selectObject(found);
+      showToast('Assistant selected target', `${found.name} (${found.suite})`);
+      return {
+        ok: true,
+        galaxy: {
+          id: found.rawId ?? found.id,
+          name: found.name,
+          scale: found.scale,
+          suite: found.suite,
+          redshift: found.redshift,
+          logMstar: found.mstar ?? null,
+          logM200c: found.m200c ?? null,
+          R200c_kpc: found.r200c ?? null,
+          SFR: found.sfr ?? null,
+          n_sightlines: found.nRays ?? null,
+        },
+        sightline: store.getSelectedSightlineId(),
+      };
+    }
+
+    if (name === 'search_sightlines') {
+      const q = (input.query ?? {}) as Record<string, unknown>;
+      const ion = typeof q.ion === 'string' ? q.ion.trim() : 'OVI';
+      const entries = spectra.getAnalysisView().getActiveCatalogEntries();
+      if (entries.length === 0) {
+        return {
+          ok: true,
+          ion,
+          matches: [],
+          note: 'No hosted sightline catalog is loaded for the current object yet.',
+        };
+      }
+      let filtered = entries.map((e) => {
+        const logN =
+          (typeof e.logN?.[ion] === 'number' && Number.isFinite(e.logN[ion])
+            ? e.logN[ion]
+            : undefined) ??
+          (typeof e.logN_aod?.[ion] === 'number' && Number.isFinite(e.logN_aod[ion])
+            ? e.logN_aod[ion]
+            : undefined);
+        return {
+          id: e.id,
+          b_kpc: e.b_kpc,
+          orientation: e.orientation ?? 'random',
+          logN: logN ?? null,
+        };
+      });
+      if (typeof q.logN_min === 'number') {
+        filtered = filtered.filter((r) => r.logN !== null && r.logN >= (q.logN_min as number));
+      }
+      if (typeof q.logN_max === 'number') {
+        filtered = filtered.filter((r) => r.logN !== null && r.logN <= (q.logN_max as number));
+      }
+      if (Array.isArray(q.b_kpc) && q.b_kpc.length === 2) {
+        const [bLo, bHi] = q.b_kpc.map(Number);
+        filtered = filtered.filter((r) => r.b_kpc >= bLo && r.b_kpc <= bHi);
+      }
+      if (typeof q.orientation === 'string' && q.orientation.trim()) {
+        const ori = q.orientation.trim().toLowerCase();
+        filtered = filtered.filter((r) => r.orientation.toLowerCase() === ori);
+      }
+      const sortMode = typeof q.sort === 'string' ? q.sort : 'score';
+      if (sortMode === 'b_kpc') {
+        filtered.sort((a, b) => a.b_kpc - b.b_kpc);
+      } else {
+        filtered.sort((a, b) => (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
+      }
+      const limit =
+        typeof q.limit === 'number' && Number.isFinite(q.limit)
+          ? Math.max(1, Math.min(15, Math.trunc(q.limit)))
+          : 8;
+      return {
+        ok: true,
+        ion,
+        total_matched: filtered.length,
+        matches: filtered.slice(0, limit),
+      };
+    }
+
+    if (name === 'select_sightline') {
+      const sid = typeof input.id === 'string' ? input.id.trim() : '';
+      if (!sid) return { ok: false, error: 'Missing sightline id' };
+      spectra.selectHostedSightline({ sid }, { dispatchEvent: true });
+      return { ok: true, id: sid, selected: store.getSelectedSightlineId() };
+    }
+
+    if (name === 'set_instrument') {
+      const patch: Partial<ReturnType<typeof store.get>['spectraControls']> = {};
+      if (input.R && typeof input.R === 'object') {
+        const rObj = input.R as Record<string, unknown>;
+        const firstNum = (v: unknown): number | undefined => {
+          if (typeof v === 'number' && Number.isFinite(v)) return v;
+          if (Array.isArray(v) && typeof v[0] === 'number' && Number.isFinite(v[0])) return v[0];
+          return undefined;
+        };
+        const uv = firstNum(rObj.uv);
+        const euv = firstNum(rObj.euv);
+        const xray = firstNum(rObj.xray);
+        if (uv !== undefined) patch.rUV = uv;
+        if (euv !== undefined) patch.rEUV = euv;
+        if (xray !== undefined) patch.rXray = xray;
+      }
+      if (typeof input.snr === 'number' && Number.isFinite(input.snr)) {
+        patch.snr = input.snr;
+      } else if (Array.isArray(input.snr) && typeof input.snr[0] === 'number') {
+        patch.snr = input.snr[0];
+      }
+      if (typeof input.vhw === 'number' && Number.isFinite(input.vhw)) {
+        patch.velWindow = input.vhw;
+      }
+      if (typeof input.fit === 'boolean') {
+        patch.showVoigtFit = input.fit;
+      }
+      if (Object.keys(patch).length > 0) {
+        store.updateSpectraControls(patch);
+      }
+      return { ok: true, spectraControls: store.get().spectraControls };
+    }
+
+    if (name === 'request_sightline') {
+      const st = store.get();
+      const obj = st.activeObject;
+      const toKpc = unitToKpcFactor(obj.unit);
+      const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * toKpc);
+      const bKpc = typeof input.b_kpc === 'number' && Number.isFinite(input.b_kpc) ? input.b_kpc : 50;
+      const az =
+        typeof input.azimuth_deg === 'number' && Number.isFinite(input.azimuth_deg)
+          ? input.azimuth_deg
+          : st.ray.azimuthDeg;
+      const inc =
+        input.orientation === 'face-on' ? 10 : input.orientation === 'edge-on' ? 88 : st.ray.inclinationDeg;
+      const impactB = Math.max(0, Math.min(0.95, bKpc / halfBoxKpc));
+      store.updateRay({ impactB, azimuthDeg: az, inclinationDeg: inc });
+      return {
+        ok: true,
+        b_kpc: Number((impactB * halfBoxKpc).toFixed(2)),
+        azimuth_deg: az,
+        inclination_deg: inc,
+      };
+    }
+
+    return { ok: false, error: `Tool '${name}' is not supported in this Cosmic Gas Studio view.` };
+  };
+
   const askDrawer = new AskChatDrawer({
     getContext: getAskContext,
     onNavigate: handleAskNavigate,
+    onToolCall: handleAskToolCall,
+    apiBase: API_BASE,
     onClose: () => {
       header.setAskOpen(false);
     },
   });
 
-  openScalingExplorer = () => {
+  openScalingExplorer = (mode?: 'atlas' | 'supplementary') => {
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1225,7 +1588,7 @@ function bootstrap(): void {
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
-    scalingExplorerModal.open();
+    scalingExplorerModal.open(mode);
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1715,8 +2078,51 @@ function bootstrap(): void {
         }
         spectra.openSightlineFinder();
       },
+      onCastLocalSurvey: (nRays = 64) => {
+        const st = store.get();
+        const isLocal =
+          st.engineMode === 'rust-local' ||
+          Boolean(st.activeObject.hdf5Path) ||
+          st.activeObject.id.startsWith('native-');
+        if (!isLocal) {
+          showToast(
+            'Local simulation required',
+            'Open a local HDF5 simulation via + Open Simulation first',
+          );
+          return;
+        }
+        if (st.layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        setActiveRightTab(spectra.el, 'analysis');
+        void spectra.castLocalSurvey(nRays);
+      },
     },
   );
+
+  window.addEventListener('cgs:local-survey-ready', (ev) => {
+    const detail = (
+      ev as CustomEvent<{
+        entries?: import('./api/client').HostedSightlineEntry[];
+        nRays?: number;
+        elapsedMs?: number;
+        model?: string;
+      } | null>
+    ).detail;
+    if (!detail || !Array.isArray(detail.entries)) return;
+    viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
+    roiBundlePanel.setHostedSightlines(detail.entries);
+    const nRays = detail.nRays ?? detail.entries.length;
+    const ms = detail.elapsedMs ?? 0;
+    const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
+    const modelTag = detail.model ?? 'c17-fg11';
+    showToast(`Cast ${nRays} SALSA survey rays`, `${timeStr} (${modelTag})`);
+  });
+
+  window.addEventListener('cgs:local-survey-error', (ev) => {
+    const detail = (ev as CustomEvent<{ message?: string } | null>).detail;
+    showToast('Local survey ray-cast failed', detail?.message ?? 'Check local server connection');
+  });
 
   // Inject Export Studio icon button cleanly into TopHeader right controls (compact-safe at 1024×700)
   const headerRight = header.el.querySelector<HTMLElement>('.header-right');

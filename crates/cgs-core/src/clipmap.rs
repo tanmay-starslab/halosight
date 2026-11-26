@@ -7,21 +7,14 @@
 //! `256` high-res) via lock-free z-slab-bucketed `rayon` parallel Monaghan M4 cubic-spline
 //! splatting with hysteresis so zooming $100\times$ deeper stays razor-sharp at constant VRAM.
 
-use crate::emissivity::emissivity_cgs;
-use crate::ionization::{ion_number_density, IonId};
 use crate::raycast::SpatialIndex;
 use crate::snapshot::GasSnapshot;
-use crate::volume::{
-    cooling_lambda_cgs, quantize_linear_velocity, quantize_log10_raymarch, VolumeField,
-};
+use crate::volume::{quantize_linear_velocity, quantize_log10_raymarch, VolumeField};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
-const K_B_KEV: f64 = 8.617333262e-8;
-const K_B_ERG: f64 = 1.380649e-16;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
-const GYR_TO_S: f64 = 3.15576e16;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
@@ -201,15 +194,10 @@ impl AdaptiveClipmapBrick {
                     return None;
                 }
 
-                let val_lin = evaluate_cell_linear(
+                let val_lin = crate::volume::evaluate_cell_linear_snapshot(
                     field,
-                    snapshot.nh_cm3[cid] as f64,
-                    snapshot.temp_k[cid] as f64,
-                    snapshot.metallicity_zsun[cid] as f64,
-                    snapshot.vx_kms[cid] as f64,
-                    snapshot.vy_kms[cid] as f64,
-                    snapshot.vz_kms[cid] as f64,
-                    snapshot.x_hi[cid] as f64,
+                    snapshot,
+                    cid,
                     z_red,
                 );
                 if !val_lin.is_finite() || (is_extensive && val_lin <= 0.0) {
@@ -696,67 +684,6 @@ struct ActiveBrickCell {
     iy1: usize,
     iz0: usize,
     iz1: usize,
-}
-
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn evaluate_cell_linear(
-    field: VolumeField,
-    nh_cm3: f64,
-    temp_k: f64,
-    z_zsun: f64,
-    vx_kms: f64,
-    vy_kms: f64,
-    vz_kms: f64,
-    x_hi: f64,
-    redshift: f64,
-) -> f64 {
-    let nh = nh_cm3.max(1e-12);
-    let t = temp_k.max(10.0);
-    let z = z_zsun.max(1e-6);
-    match field {
-        VolumeField::NH => nh,
-        VolumeField::T => t,
-        VolumeField::Z => z,
-        VolumeField::Vx => vx_kms,
-        VolumeField::Vy => vy_kms,
-        VolumeField::Vz => vz_kms,
-        VolumeField::Pth => nh * t,
-        VolumeField::K => {
-            let x_e = if t > 1.2e4 {
-                1.16
-            } else {
-                0.05 + 1.11 * (t / 1.2e4).powi(2)
-            };
-            let ne = (nh * x_e).max(1e-12);
-            ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12)
-        }
-        VolumeField::EM => (nh * nh * t.sqrt()).max(1e-30),
-        VolumeField::Tcool => {
-            let n_tot = 2.25 * nh;
-            let lambda = cooling_lambda_cgs(t, z);
-            ((1.5 * n_tot * K_B_ERG * t) / (nh * nh * lambda) / GYR_TO_S).max(1e-6)
-        }
-        VolumeField::Mach => {
-            let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
-            let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
-            let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
-            v_mag / c_s_kms.max(0.1)
-        }
-        VolumeField::Ion(IonId::HI) => {
-            if x_hi > 0.0 && x_hi.is_finite() {
-                (nh * x_hi.clamp(0.0, 1.0)).max(1e-30)
-            } else {
-                ion_number_density(IonId::HI, nh, t, z, redshift).max(1e-30)
-            }
-        }
-        VolumeField::Ion(ion) => ion_number_density(ion, nh, t, z, redshift).max(1e-30),
-        VolumeField::SbLine(line_idx) => {
-            let _ = redshift;
-            emissivity_cgs(line_idx, nh.log10(), z.log10(), t.log10()).max(0.0)
-        }
-        VolumeField::StarsGri => 0.0,
-    }
 }
 
 #[inline]

@@ -8,6 +8,7 @@ import type {
   IonSpectrum,
   LosProfileSample,
   MultiLevelVolume,
+  MultiMessengerIntegrals,
   RayGeometry,
   RenderMode,
   ScaleId,
@@ -1000,6 +1001,7 @@ export interface CastSightlineResult {
   losProfile?: LosProfileSample[] | null;
   provenanceCapsule?: SightlineProvenanceCapsule | null;
   anomalies?: SightlineAnomalyFlag[];
+  multiMessenger?: MultiMessengerIntegrals | null;
 }
 
 interface AtomicLineData {
@@ -2044,6 +2046,57 @@ function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonS
   });
 }
 
+export interface CastLocalSurveyParams {
+  n_rays?: number;
+  b_min_kpc?: number;
+  b_max_kpc?: number;
+  seed?: number;
+  model?: 'c17-fg11' | 'c23-fg20';
+  signal?: AbortSignal;
+}
+
+export interface CastLocalSurveyResponse {
+  entries: HostedSightlineEntry[];
+  n_rays: number;
+  elapsed_ms: number;
+  b_min_kpc: number;
+  b_max_kpc: number;
+  model: string;
+  model_label?: string;
+  seed?: number;
+  ions?: string[];
+  disk_frame?: [[number, number, number], [number, number, number], [number, number, number]];
+  center_kpc?: [number, number, number];
+  galaxy?: HostedCatalog['galaxy'];
+}
+
+/**
+ * Cast a Rayon-parallel stratified exact SALSA Voronoi sightline survey across the
+ * currently loaded local simulation snapshot via POST /api/simulation/cast-survey.
+ */
+export async function castLocalSimulationSurvey(
+  params: CastLocalSurveyParams = {},
+): Promise<CastLocalSurveyResponse> {
+  const { signal, ...bodyFields } = params;
+  const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyFields),
+    signal,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) detail = errJson.error;
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as CastLocalSurveyResponse;
+}
+
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
  * through `cgs-server`'s local SSD cache for all 901 hosted objects, or cast a live sightline
@@ -2058,10 +2111,22 @@ export async function castSightlineRay(params: {
   sightlineId?: string | null;
   customRay?: boolean;
   matchRayGeometry?: boolean;
+  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
+  model?: 'c17-fg11' | 'c23-fg20';
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
-  const { engineMode, object, ray, controls, sightlineId, customRay, matchRayGeometry, signal } =
-    params;
+  const {
+    engineMode,
+    object,
+    ray,
+    controls,
+    sightlineId,
+    customRay,
+    matchRayGeometry,
+    rayEndpoints,
+    model,
+    signal,
+  } = params;
   const t0 = performance.now();
   const isLocalSnapshot =
     engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
@@ -2109,11 +2174,30 @@ export async function castSightlineRay(params: {
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
   const halfLenKpc = halfBoxKpc * 1.1;
-  const originKpc = [
+  let originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,
     pz * bKpc - dz * halfLenKpc,
   ];
+  let rayDir: [number, number, number] = [dx, dy, dz];
+  let rayLengthKpc = halfLenKpc * 2;
+  if (
+    rayEndpoints &&
+    Array.isArray(rayEndpoints.p0) &&
+    Array.isArray(rayEndpoints.p1) &&
+    rayEndpoints.p0.length === 3 &&
+    rayEndpoints.p1.length === 3
+  ) {
+    const vx = rayEndpoints.p1[0] - rayEndpoints.p0[0];
+    const vy = rayEndpoints.p1[1] - rayEndpoints.p0[1];
+    const vz = rayEndpoints.p1[2] - rayEndpoints.p0[2];
+    const vlen = Math.hypot(vx, vy, vz);
+    if (Number.isFinite(vlen) && vlen > 1e-6) {
+      originKpc = [rayEndpoints.p0[0], rayEndpoints.p0[1], rayEndpoints.p0[2]];
+      rayDir = [vx / vlen, vy / vlen, vz / vlen];
+      rayLengthKpc = vlen;
+    }
+  }
   const rActive =
     controls.bandFilter === 'EUV'
       ? controls.rEUV
@@ -2128,10 +2212,11 @@ export async function castSightlineRay(params: {
       body: JSON.stringify({
         ray: {
           origin_kpc: originKpc,
-          direction: [dx, dy, dz],
-          length_kpc: halfLenKpc * 2,
+          direction: rayDir,
+          length_kpc: rayLengthKpc,
           num_samples: 256,
         },
+        ...(model ? { model } : {}),
         synthesis: {
           v_min_kms: -controls.velWindow,
           v_max_kms: controls.velWindow,
@@ -2177,7 +2262,19 @@ export async function castSightlineRay(params: {
               Number.isFinite(log_z) &&
               Number.isFinite(v_los_kms)
             ) {
-              parsedLos.push({ s_kpc, log_nh, log_t, log_z, v_los_kms });
+              const dm_cum = Number(item.dm_cum);
+              const rm_cum = Number(item.rm_cum);
+              const y_cum = Number(item.y_cum);
+              parsedLos.push({
+                s_kpc,
+                log_nh,
+                log_t,
+                log_z,
+                v_los_kms,
+                ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
+                ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
+                ...(Number.isFinite(y_cum) ? { y_cum } : {}),
+              });
             }
           }
         }
@@ -2188,6 +2285,27 @@ export async function castSightlineRay(params: {
         const parsedAnomalies = Array.isArray(json.anomalies)
           ? (json.anomalies as SightlineAnomalyFlag[])
           : [];
+        const rawMm =
+          json.multi_messenger && typeof json.multi_messenger === 'object'
+            ? (json.multi_messenger as Record<string, unknown>)
+            : null;
+        const parsedMultiMessenger: MultiMessengerIntegrals | null =
+          rawMm &&
+          Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
+          Number.isFinite(Number(rawMm.compton_y)) &&
+          Number.isFinite(Number(rawMm.ksz_dt_uk))
+            ? {
+                dm_pc_cm3: Number(rawMm.dm_pc_cm3),
+                rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
+                compton_y: Number(rawMm.compton_y),
+                ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
+                ksz_dt_uk: Number(rawMm.ksz_dt_uk),
+                has_bfield: Boolean(rawMm.has_bfield),
+                path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
+                  ? Number(rawMm.path_length_kpc)
+                  : 0,
+              }
+            : null;
         return {
           spectra,
           latencyMs,
@@ -2196,6 +2314,7 @@ export async function castSightlineRay(params: {
           losProfile: parsedLos.length > 0 ? parsedLos : null,
           provenanceCapsule: parsedCapsule,
           anomalies: parsedAnomalies,
+          multiMessenger: parsedMultiMessenger,
         };
       }
     }
@@ -2899,4 +3018,478 @@ export async function fetchAzimuthalProfile(params: {
     if (params.signal?.aborted) throw err;
   }
   return computeAzimuthalProfileLocal(params.az_deg, params.log_n, params.threshold, nBins);
+}
+
+/* ============================================================================
+ * Wave 29A: Universal TNG Supplementary & Multi-Simulation Catalog Auto-Joiner
+ * ============================================================================ */
+
+export interface CatalogColumnMeta {
+  key: string;
+  label: string;
+  unit: string;
+  description: string;
+  family: string;
+  family_label: string;
+  log_recommended: boolean;
+  min: number | null;
+  max: number | null;
+  finite_count: number;
+  dtype: 'float64' | 'int64' | 'string';
+}
+
+export interface JoinedCatalogSummary {
+  id: string;
+  name: string;
+  path: string;
+  family: string;
+  family_label: string;
+  snapshot_num: number | null;
+  id_column: string;
+  row_count: number;
+  matched_rows: number;
+  column_count: number;
+}
+
+export interface CatalogColumnsOverview {
+  loaded_count: number;
+  row_count: number;
+  join_mode: 'left' | 'inner';
+  join_elapsed_ms: number;
+  catalogs: JoinedCatalogSummary[];
+  columns: CatalogColumnMeta[];
+}
+
+export interface CatalogInspectFileInfo {
+  path: string;
+  name: string;
+  format?: string;
+  family?: string;
+  family_label?: string;
+  default_group?: string;
+  snapshot_num?: number | null;
+  available_snapshots?: number[];
+  available_groups?: string[];
+  id_dataset?: string;
+  row_count?: number;
+  datasets?: Array<{ name: string; shape: number[]; dtype: string; unit?: string }>;
+  size_bytes?: number;
+  inspect_ms?: number;
+  error?: string;
+}
+
+export interface CatalogInspectResponse extends CatalogInspectFileInfo {
+  is_dir?: boolean;
+  file_count?: number;
+  files?: CatalogInspectFileInfo[];
+}
+
+export interface CatalogColumnFilter {
+  column: string;
+  min?: number | null;
+  max?: number | null;
+}
+
+export interface CatalogScatterQueryRequest {
+  x_col: string;
+  y_col: string;
+  color_col?: string | null;
+  x_log?: boolean;
+  y_log?: boolean;
+  color_log?: boolean;
+  filters?: CatalogColumnFilter[];
+  max_points?: number;
+}
+
+export interface CatalogScatterPoint {
+  id: number;
+  x: number;
+  y: number;
+  color?: number | null;
+}
+
+export interface CatalogBinnedMedian {
+  x_center: number;
+  y_median: number;
+  y_p16: number;
+  y_p84: number;
+  count: number;
+}
+
+export interface CatalogScatterQueryResponse {
+  points: CatalogScatterPoint[];
+  x_meta: CatalogColumnMeta;
+  y_meta: CatalogColumnMeta;
+  color_meta?: CatalogColumnMeta | null;
+  x_log: boolean;
+  y_log: boolean;
+  color_log: boolean;
+  pearson_r: number | null;
+  spearman_rho: number | null;
+  slope: number | null;
+  intercept: number | null;
+  median_y_binned: CatalogBinnedMedian[];
+  total_matched: number;
+  subsampled: boolean;
+}
+
+export interface SubhaloDossierField {
+  key: string;
+  label: string;
+  value: number | null;
+  str_value?: string | null;
+  unit: string;
+  description: string;
+}
+
+export interface SubhaloDossierGroup {
+  family: string;
+  family_label: string;
+  table_name: string;
+  snapshot_num: number | null;
+  fields: SubhaloDossierField[];
+}
+
+export interface SubhaloDossier {
+  subhalo_id: number;
+  groups: SubhaloDossierGroup[];
+}
+
+type CatalogOverviewListener = (overview: CatalogColumnsOverview) => void;
+const catalogOverviewListeners = new Set<CatalogOverviewListener>();
+let lastCatalogOverview: CatalogColumnsOverview | null = null;
+
+export function getCachedCatalogOverview(): CatalogColumnsOverview | null {
+  return lastCatalogOverview;
+}
+
+export function subscribeCatalogOverview(listener: CatalogOverviewListener): () => void {
+  catalogOverviewListeners.add(listener);
+  return () => {
+    catalogOverviewListeners.delete(listener);
+  };
+}
+
+function emitCatalogOverview(overview: CatalogColumnsOverview): void {
+  lastCatalogOverview = overview;
+  for (const fn of catalogOverviewListeners) {
+    try {
+      fn(overview);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+async function readApiError(res: Response): Promise<string> {
+  let detail = `HTTP ${res.status}`;
+  try {
+    const json = (await res.json()) as { error?: string };
+    if (json.error) detail = json.error;
+  } catch {
+    // ignore JSON parse errors
+  }
+  return detail;
+}
+
+export async function inspectCatalogPath(path: string): Promise<CatalogInspectResponse> {
+  const res = await fetch(`${API_BASE}/api/catalog/inspect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as CatalogInspectResponse;
+}
+
+export async function loadSupplementaryCatalogs(req: {
+  paths?: string[];
+  snapshot?: number | null;
+  group?: string | null;
+  join_mode?: 'left' | 'inner';
+  append?: boolean;
+  demo_bundle?: string;
+  max_rows?: number;
+}): Promise<CatalogColumnsOverview> {
+  const res = await fetch(`${API_BASE}/api/catalog/load`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  const overview = (await res.json()) as CatalogColumnsOverview;
+  emitCatalogOverview(overview);
+  return overview;
+}
+
+export async function fetchCatalogColumns(): Promise<CatalogColumnsOverview> {
+  const res = await fetch(`${API_BASE}/api/catalog/columns`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  const overview = (await res.json()) as CatalogColumnsOverview;
+  emitCatalogOverview(overview);
+  return overview;
+}
+
+export async function queryCatalogScatter(
+  req: CatalogScatterQueryRequest,
+): Promise<CatalogScatterQueryResponse> {
+  const res = await fetch(`${API_BASE}/api/catalog/query`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as CatalogScatterQueryResponse;
+}
+
+export async function fetchSubhaloDossier(subhaloId: number): Promise<SubhaloDossier> {
+  const res = await fetch(`${API_BASE}/api/catalog/subhalo/${encodeURIComponent(String(subhaloId))}`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as SubhaloDossier;
+}
+
+export async function clearSupplementaryCatalogs(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/catalog/clear`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  emitCatalogOverview({
+    loaded_count: 0,
+    row_count: 0,
+    join_mode: 'left',
+    join_elapsed_ms: 0,
+    catalogs: [],
+    columns: [],
+  });
+}
+
+// ============================================================================
+// Wave 29B: Direct IllustrisTNG Web API Connector & SSD Write-Through Cache
+// ============================================================================
+
+export interface TngCosmology {
+  name: string;
+  h: number;
+  omega_m: number;
+  omega_lambda: number;
+  omega_b: number;
+}
+
+export interface TngRedshiftPreset {
+  snap: number;
+  redshift: number;
+  label: string;
+}
+
+export interface TngSimulationInfo {
+  name: string;
+  box_size_mpc_h: number;
+  box_size_mpc: number;
+  m_baryon_msun: number | null;
+  m_dm_msun: number;
+  is_dark: boolean;
+  scale: ScaleId;
+  description: string;
+}
+
+export interface TngSubhaloMeta {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  redshift: number | null;
+  log_mstar: number | null;
+  log_mtot: number | null;
+  log_mgas: number | null;
+  log_mbh: number | null;
+  sfr: number | null;
+  primary_flag: boolean | null;
+  halfmassrad_stars_ckpc_h: number | null;
+  len_gas: number | null;
+  len_stars: number | null;
+  len_dm: number | null;
+  pos_ckpc_h: [number, number, number] | null;
+}
+
+export interface CachedTngCutout {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  path: string;
+  size_bytes: number;
+  has_mpb: boolean;
+  mpb_path: string | null;
+  meta: TngSubhaloMeta | null;
+}
+
+export interface TngSimulationsResponse {
+  simulations: TngSimulationInfo[];
+  redshift_presets: TngRedshiftPreset[];
+  cosmology: TngCosmology;
+  has_server_key: boolean;
+  cached_cutouts: CachedTngCutout[];
+}
+
+export interface TngSearchRequest {
+  sim: string;
+  snap: number;
+  log_mstar_min?: number;
+  log_mstar_max?: number;
+  sfr_min?: number;
+  sfr_max?: number;
+  log_mbh_min?: number;
+  primary_only?: boolean;
+  limit?: number;
+  order_by?: string;
+}
+
+export interface TngSearchRow {
+  id: number;
+  sim: string;
+  snap: number;
+  log_mstar: number | null;
+  mass_log_msun: number | null;
+  sfr: number | null;
+  log_mbh: number | null;
+  mass_gas: number | null;
+  log_mgas: number | null;
+  primary_flag: boolean | null;
+  cached: boolean;
+}
+
+export interface TngSearchResponse {
+  sim: string;
+  snap: number;
+  count: number;
+  results: TngSearchRow[];
+  elapsed_ms: number;
+}
+
+export interface TngFetchCutoutRequest {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  fields_preset?: 'standard' | 'full' | 'gas_only';
+  force_refresh?: boolean;
+  auto_open?: boolean;
+  max_cells?: number;
+}
+
+export interface TngFetchCutoutResponse {
+  status: string;
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  fields_preset: string;
+  cutout_path: string;
+  meta: TngSubhaloMeta;
+  cached: boolean;
+  bytes: number;
+  elapsed_ms: number;
+  auto_open: boolean;
+  max_cells: number | null;
+  has_mpb: boolean;
+}
+
+export interface TngFetchTreeResponse {
+  status: string;
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  mpb_path: string;
+  cached: boolean;
+  bytes: number;
+  elapsed_ms: number;
+}
+
+function buildTngHeaders(apiKey?: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const trimmed = apiKey?.trim();
+  if (trimmed) {
+    headers['X-TNG-API-Key'] = trimmed;
+  }
+  return headers;
+}
+
+async function parseTngError(res: Response): Promise<string> {
+  return readApiError(res);
+}
+
+/**
+ * Fetch supported IllustrisTNG simulations, redshift presets, server API key presence,
+ * and locally cached SSD cutouts via `GET /api/tng/simulations`.
+ */
+export async function fetchTngSimulations(): Promise<TngSimulationsResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/simulations`);
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngSimulationsResponse;
+}
+
+/**
+ * Search IllustrisTNG subhalos by stellar mass, SFR, BH mass, and central status
+ * via `POST /api/tng/search`.
+ */
+export async function searchTngSubhalos(
+  req: TngSearchRequest,
+  apiKey?: string,
+): Promise<TngSearchResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/search`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngSearchResponse;
+}
+
+/**
+ * Stream and atomically cache a TNG `cutout.hdf5` + `meta.json` via `POST /api/tng/fetch-cutout`.
+ */
+export async function fetchTngCutout(
+  req: TngFetchCutoutRequest,
+  apiKey?: string,
+): Promise<TngFetchCutoutResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/fetch-cutout`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngFetchCutoutResponse;
+}
+
+/**
+ * Stream and atomically cache a SubLink main progenitor branch (`mpb.hdf5`)
+ * via `POST /api/tng/fetch-tree`.
+ */
+export async function fetchTngTree(
+  req: { sim: string; snap: number; subhalo_id: number; force_refresh?: boolean },
+  apiKey?: string,
+): Promise<TngFetchTreeResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/fetch-tree`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngFetchTreeResponse;
 }

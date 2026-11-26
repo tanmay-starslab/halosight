@@ -2063,6 +2063,9 @@ export class AnalysisView {
   private lastUpdate: AnalysisViewUpdate | null = null;
   private activeCatalog: HostedCatalog | null = null;
   private activeCatalogBaseUrl: string | null = null;
+  private localSurveyCatalog: HostedCatalog | null = null;
+  private localSurveyObjectId: string | null = null;
+  private localSurveyMeta: { nRays: number; elapsedMs: number; model: string } | null = null;
   private catalogAbort: AbortController | null = null;
   private samplesAbort: AbortController | null = null;
   private cloudyAbort: AbortController | null = null;
@@ -2267,6 +2270,38 @@ export class AnalysisView {
 
   getActiveCatalogEntries(): HostedSightlineEntry[] {
     return this.activeCatalog ? [...this.activeCatalog.entries] : [];
+  }
+
+  getSelectedCloudyModel(): CloudyModelId {
+    return this.selectedCloudyModel;
+  }
+
+  /**
+   * Inject a Rayon-parallel local simulation sightline survey catalog into AnalysisView,
+   * immediately populating Radial & Phase, Covering & Ratios, Azimuthal, and Halo Ensemble export.
+   */
+  setLocalSurveyCatalog(
+    objectId: string,
+    catalog: HostedCatalog | null,
+    meta?: { nRays: number; elapsedMs: number; model: string } | null,
+  ): void {
+    this.localSurveyObjectId = catalog ? objectId : null;
+    this.localSurveyCatalog = catalog;
+    this.localSurveyMeta = catalog && meta ? meta : null;
+    if (this.lastUpdate && this.lastUpdate.state.activeObject.id === objectId) {
+      this.activeCatalog = catalog;
+      this.activeCatalogBaseUrl = null;
+      this.azimuthalResultKey = null;
+      this.azimuthalResult = null;
+      this.rebuildRadialPoints();
+      if (this.analysisMode === 'azimuthal') {
+        this.refreshAzimuthalProfile();
+      } else if (this.analysisMode === 'fc-ion') {
+        this.rebuildIonIonPoints();
+        this.ensureCloudyRatioLoaded();
+      }
+      this.draw();
+    }
   }
 
   /**
@@ -3524,8 +3559,16 @@ export class AnalysisView {
           }
         });
     } else if (!baseUrl) {
-      this.activeCatalog = null;
-      this.activeCatalogBaseUrl = null;
+      if (this.localSurveyCatalog && this.localSurveyObjectId === obj.id) {
+        this.activeCatalog = this.localSurveyCatalog;
+        this.activeCatalogBaseUrl = null;
+      } else {
+        this.activeCatalog = null;
+        this.activeCatalogBaseUrl = null;
+        this.localSurveyCatalog = null;
+        this.localSurveyObjectId = null;
+        this.localSurveyMeta = null;
+      }
     }
 
     // Fetch/cache exact CLOUDY c17.03 ionization locus & ion-ratio bands for active ions & redshift
@@ -3589,11 +3632,34 @@ export class AnalysisView {
     const halfBoxKpc = bounds.halfBox * bounds.toKpc;
     const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
     const halfLenKpc = halfBoxKpc * 1.1;
-    const originKpc = [
+    let originKpc: [number, number, number] = [
       px * bKpc - dx * halfLenKpc,
       py * bKpc - dy * halfLenKpc,
       pz * bKpc - dz * halfLenKpc,
     ];
+    let rayDir: [number, number, number] = [dx, dy, dz];
+    let rayLengthKpc = halfLenKpc * 2;
+    const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
+    if (activeSid && this.localSurveyCatalog && this.localSurveyObjectId === obj.id) {
+      const surveyMatch = this.localSurveyCatalog.entries.find((e) => e.id === activeSid);
+      if (
+        surveyMatch &&
+        Array.isArray(surveyMatch.p0) &&
+        Array.isArray(surveyMatch.p1) &&
+        surveyMatch.p0.length === 3 &&
+        surveyMatch.p1.length === 3
+      ) {
+        const vx = surveyMatch.p1[0] - surveyMatch.p0[0];
+        const vy = surveyMatch.p1[1] - surveyMatch.p0[1];
+        const vz = surveyMatch.p1[2] - surveyMatch.p0[2];
+        const vlen = Math.hypot(vx, vy, vz);
+        if (Number.isFinite(vlen) && vlen > 1e-6) {
+          originKpc = [surveyMatch.p0[0], surveyMatch.p0[1], surveyMatch.p0[2]];
+          rayDir = [vx / vlen, vy / vlen, vz / vlen];
+          rayLengthKpc = vlen;
+        }
+      }
+    }
 
     try {
       const res = await fetch(`${API_BASE}/api/ray/cast`, {
@@ -3602,10 +3668,11 @@ export class AnalysisView {
         body: JSON.stringify({
           ray: {
             origin_kpc: originKpc,
-            direction: [dx, dy, dz],
-            length_kpc: halfLenKpc * 2,
+            direction: rayDir,
+            length_kpc: rayLengthKpc,
             num_samples: 256,
           },
+          model: this.selectedCloudyModel,
           synthesis: {
             v_min_kms: -u.state.spectraControls.velWindow,
             v_max_kms: u.state.spectraControls.velWindow,
@@ -3759,8 +3826,14 @@ export class AnalysisView {
         : `${n} LOS samples`;
     } else if (this.analysisMode !== 'los' && this.countPillEl && this.radialPoints.length > 0) {
       if (this.activeCatalog && this.activeCatalog.entries.length > 0) {
-        const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-        this.countPillEl.textContent = `${this.radialPoints.length} sightlines${suffix}`;
+        if (this.localSurveyMeta && u && this.localSurveyObjectId === u.state.activeObject.id) {
+          const ms = this.localSurveyMeta.elapsedMs;
+          const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
+          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
+        } else {
+          const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
+          this.countPillEl.textContent = `${this.radialPoints.length} sightlines${suffix}`;
+        }
       } else {
         const nMulti = Math.max(0, this.radialPoints.length - 1);
         this.countPillEl.textContent = `${nMulti} multi-ray samples`;
@@ -4117,8 +4190,14 @@ export class AnalysisView {
       this.radialPoints = pts;
       this.radialIsEstimated = estimatedCount > pts.length * 0.5;
       if (this.analysisMode !== 'los') {
-        const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
-        this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+        if (this.localSurveyMeta && this.localSurveyObjectId === obj.id) {
+          const ms = this.localSurveyMeta.elapsedMs;
+          const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
+          this.countPillEl.textContent = `${this.localSurveyMeta.nRays} SALSA rays (${timeStr})`;
+        } else {
+          const suffix = this.radialIsEstimated ? ' (CLOUDY est.)' : '';
+          this.countPillEl.textContent = `${pts.length} sightlines${suffix}`;
+        }
       }
       this.syncThresholdSliderBounds();
       this.rebuildIonIonPoints();

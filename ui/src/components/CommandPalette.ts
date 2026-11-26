@@ -103,6 +103,7 @@ export interface CommandPaletteActions {
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onToggleSightlineFinder?: () => void;
+  onCastLocalSurvey?: (nRays?: number) => void;
 }
 
 export class CommandPalette {
@@ -296,6 +297,15 @@ export class CommandPalette {
       'smart sightline finder filter query dla lls strong ovi multiphase outflow disk azimuth impact ray step cmd+j ctrl+j',
       29,
       () => this.extraActions.onToggleSightlineFinder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cast Local Simulation Sightline Survey (64 rays)',
+      'Rayon-parallel exact SALSA Voronoi survey (/api/simulation/cast-survey)',
+      'cast local simulation sightline survey 64 rays 36 100 salsa rayon hdf5 radial azimuthal bimodal covering fraction',
+      28,
+      () => this.extraActions.onCastLocalSurvey?.(64),
     );
     this.pushItem(
       items,

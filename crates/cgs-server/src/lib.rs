@@ -1,8 +1,11 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod cache;
+pub mod catalog_api;
+pub mod chat;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod tng_api;
 
 use axum::{
     extract::{
@@ -48,13 +51,14 @@ use cgs_core::{
         decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
         SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
-    raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
+    raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec, SpatialIndex},
     roi::{
         cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
         RoiBox, RoiHistogramResult,
     },
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     stretch::{compute_stretch_limits, StretchMode},
+    survey::{cast_sightline_survey, SurveyConfig, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{
         voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
@@ -219,10 +223,13 @@ pub struct AppState {
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
+    pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
+    pub chat: chat::ChatState,
+    pub tng_api: tng_api::TngApiConfig,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -252,10 +259,13 @@ impl AppState {
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
+            catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
+            chat: chat::ChatState::from_env(),
+            tng_api: tng_api::TngApiConfig::from_env(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -285,6 +295,18 @@ impl AppState {
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
     pub fn with_live_token(mut self, token: impl Into<String>) -> Self {
         self.live_rpc = self.live_rpc.with_token(token);
+        self
+    }
+
+    /// Override the Ask Claude chat proxy state (useful for tests or custom rate limits).
+    pub fn with_chat_state(mut self, chat: chat::ChatState) -> Self {
+        self.chat = chat;
+        self
+    }
+
+    /// Override the IllustrisTNG Web API configuration (useful for mock-server tests).
+    pub fn with_tng_api_config(mut self, cfg: tng_api::TngApiConfig) -> Self {
+        self.tng_api = cfg;
         self
     }
 
@@ -530,6 +552,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
 
     let api = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/chat", post(chat::chat_post_handler))
+        .route("/api/chat/status", get(chat::chat_status_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/stats", get(stats_handler))
@@ -550,11 +574,31 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(kinematics_thermal_decomp_handler),
         )
         .route("/api/catalogs", get(catalogs_handler))
+        .route("/api/catalog/inspect", post(catalog_api::catalog_inspect_handler))
+        .route("/api/catalog/load", post(catalog_api::catalog_load_handler))
+        .route("/api/catalog/columns", get(catalog_api::catalog_columns_handler))
+        .route("/api/catalog/query", post(catalog_api::catalog_query_handler))
+        .route(
+            "/api/catalog/subhalo/{id}",
+            get(catalog_api::catalog_subhalo_dossier_handler),
+        )
+        .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
+        .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
+        .route("/api/tng/search", post(tng_api::tng_search_handler))
+        .route(
+            "/api/tng/fetch-cutout",
+            post(tng_api::tng_fetch_cutout_handler),
+        )
+        .route("/api/tng/fetch-tree", post(tng_api::tng_fetch_tree_handler))
+        .route(
+            "/api/simulation/cast-survey",
+            post(simulation_cast_survey_handler),
+        )
         .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
@@ -648,13 +692,15 @@ struct HealthResponse {
     status: &'static str,
     engine: &'static str,
     version: &'static str,
+    chat: chat::ChatHealthFragment,
 }
 
-async fn health_handler() -> Json<HealthResponse> {
+async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         engine: "cgs-core-rust",
         version: ENGINE_VERSION,
+        chat: state.chat.health_fragment(),
     })
 }
 
@@ -2287,7 +2333,7 @@ pub struct SimulationOpenResponse {
     pub streaming_stats: Option<StreamingLoadStats>,
 }
 
-fn resolve_python_executable() -> String {
+pub(crate) fn resolve_python_executable() -> String {
     std::env::var("CGS_PYTHON")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -2750,7 +2796,14 @@ fn fits_cube_to_gas_snapshot(
         hsml_kpc,
         mass_msun,
         x_hi,
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: Vec::new(),
+        dust_msun: Vec::new(),
         stars: None,
+        black_holes: None,
     }
 }
 
@@ -3107,6 +3160,157 @@ async fn simulation_open_handler(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct CastSurveyRequest {
+    #[serde(default)]
+    pub n_rays: Option<usize>,
+    #[serde(default)]
+    pub b_min_kpc: Option<f64>,
+    #[serde(default)]
+    pub b_max_kpc: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSurveyEntry {
+    pub id: String,
+    pub orientation: String,
+    pub b_kpc: f64,
+    pub azimuth_deg: f64,
+    pub az_deg: f64,
+    pub inclination_deg: f64,
+    pub v_sys: f64,
+    pub source: String,
+    pub lines: Vec<String>,
+    #[serde(rename = "logN")]
+    pub log_n: BTreeMap<String, f64>,
+    pub p0: [f64; 3],
+    pub p1: [f64; 3],
+    pub p0_kpc: [f64; 3],
+    pub p1_kpc: [f64; 3],
+    pub total_nh_cm2: f64,
+    pub peak_nh_cm3: f64,
+    pub peak_temp_k: f64,
+    pub num_cells: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CastSurveyResponse {
+    pub entries: Vec<LocalSurveyEntry>,
+    pub n_rays: usize,
+    pub elapsed_ms: f64,
+    pub b_min_kpc: f64,
+    pub b_max_kpc: f64,
+    pub model: String,
+    pub model_label: String,
+    pub seed: u64,
+    pub ions: Vec<String>,
+    pub disk_frame: [[f64; 3]; 3],
+    pub center_kpc: [f64; 3],
+    pub galaxy: serde_json::Value,
+}
+
+async fn simulation_cast_survey_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CastSurveyRequest>,
+) -> Response {
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let Some(loaded) = loaded_opt else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({
+                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
+            })),
+        )
+            .into_response();
+    };
+
+    let cfg = SurveyConfig {
+        n_rays: req.n_rays.unwrap_or(DEFAULT_SURVEY_RAYS),
+        b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
+        b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
+        seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
+        ionization_model: model,
+    };
+
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let survey = cast_sightline_survey(&loaded.snapshot, &loaded.index, &cfg);
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts = c.total_raycasts.saturating_add(survey.n_rays as u64);
+            if survey.n_rays > 0 {
+                c.last_raycast_ms = Some(survey.elapsed_ms / (survey.n_rays as f64));
+            }
+        }
+        let ions: Vec<String> = ALL_IONS.iter().map(|ion| ion.spec().name.to_string()).collect();
+        let entries: Vec<LocalSurveyEntry> = survey
+            .entries
+            .into_iter()
+            .map(|e| LocalSurveyEntry {
+                id: e.id,
+                orientation: e.orientation,
+                b_kpc: e.b_kpc,
+                azimuth_deg: e.az_deg,
+                az_deg: e.az_deg,
+                inclination_deg: e.inclination_deg,
+                v_sys: 0.0,
+                source: "local-survey".to_string(),
+                lines: ions.clone(),
+                log_n: e.log_n,
+                p0: e.p0_kpc,
+                p1: e.p1_kpc,
+                p0_kpc: e.p0_kpc,
+                p1_kpc: e.p1_kpc,
+                total_nh_cm2: e.total_nh_cm2,
+                peak_nh_cm3: e.peak_nh_cm3,
+                peak_temp_k: e.peak_temp_k,
+                num_cells: e.num_cells,
+            })
+            .collect();
+        let meta = &loaded.snapshot.meta;
+        let galaxy = serde_json::json!({
+            "sim": format!("{:?}", meta.format),
+            "name": meta.name,
+            "redshift": meta.redshift,
+            "R200c_kpc": meta.rvir_kpc,
+            "box_size_kpc": meta.box_size_kpc,
+            "num_cells": meta.num_cells,
+        });
+        CastSurveyResponse {
+            entries,
+            n_rays: survey.n_rays,
+            elapsed_ms: survey.elapsed_ms,
+            b_min_kpc: survey.b_min_kpc,
+            b_max_kpc: survey.b_max_kpc,
+            model: survey.model,
+            model_label: survey.model_label,
+            seed: survey.seed,
+            ions,
+            disk_frame: survey.disk_frame,
+            center_kpc: survey.center_kpc,
+            galaxy,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Survey ray-cast worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 async fn snapshot_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SnapshotOpenRequest>,
@@ -3213,6 +3417,8 @@ pub struct RayCastApiResponse {
     pub provenance: Option<ProvenanceCapsule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
 }
 
 async fn resolve_snapshot_for_request(
@@ -3330,6 +3536,7 @@ async fn ray_cast_handler(
             spectra,
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
         }
     })
     .await;
@@ -3672,6 +3879,8 @@ pub struct SpectrumApiResponse {
     pub provenance: Option<ProvenanceCapsule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
 }
 
 fn default_impact_b() -> f64 {
@@ -3920,6 +4129,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             spectra,
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
         }
     })
     .await;
@@ -5056,7 +5266,7 @@ async fn local_viz_superres_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T",
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz",
                     req.field
                 )
             })),
@@ -7513,7 +7723,11 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
-    axum::serve(listener, router).await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -12242,5 +12456,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_cast_survey_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Before opening a snapshot -> 412 PRECONDITION_FAILED
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 36}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Open built-in CGM preset snapshot
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 20000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        // 3. Cast 36-ray survey with c17-fg11
+        let resp_survey = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_rays": 36,
+                            "b_min_kpc": 10.0,
+                            "b_max_kpc": 180.0,
+                            "model": "c17-fg11"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_survey.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp_survey.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["n_rays"].as_u64().unwrap(), 36);
+        assert_eq!(j["model"].as_str().unwrap(), "c17-fg11");
+        assert!(j["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        let entries = j["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 36);
+        let first = &entries[0];
+        assert!(first["id"].as_str().unwrap().starts_with("local_b"));
+        assert!(first["b_kpc"].as_f64().unwrap() >= 10.0);
+        assert!(first["azimuth_deg"].as_f64().unwrap().is_finite());
+        assert_eq!(first["p0"].as_array().unwrap().len(), 3);
+        assert_eq!(first["p1"].as_array().unwrap().len(), 3);
+        let log_n = first["logN"].as_object().unwrap();
+        assert_eq!(log_n.len(), 16);
+        assert!(log_n["HI"].as_f64().unwrap().is_finite());
+        assert!(log_n["OVI"].as_f64().unwrap().is_finite());
+
+        // 4. Cast with c23-fg20
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "n_rays": 16, "model": "c23-fg20" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let j23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j23["n_rays"].as_u64().unwrap(), 16);
+        assert_eq!(j23["model"].as_str().unwrap(), "c23-fg20");
+
+        // 5. Unknown model -> 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 16, "model": "unknown-grid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -898,7 +898,14 @@ mod tests {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes: None,
         };
         let index = SpatialIndex::build(&snapshot);
 

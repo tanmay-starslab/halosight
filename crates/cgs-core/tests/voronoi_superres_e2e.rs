@@ -66,7 +66,14 @@ fn make_snapshot_from_cells(
         hsml_kpc,
         mass_msun: vec![1.0e4; n],
         x_hi: vec![0.0; n],
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: Vec::new(),
+        dust_msun: Vec::new(),
         stars: None,
+        black_holes: None,
     }
 }
 

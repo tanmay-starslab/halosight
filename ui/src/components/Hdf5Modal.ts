@@ -1,6 +1,13 @@
 import {
   API_BASE,
+  clearSupplementaryCatalogs,
+  fetchCatalogColumns,
+  inspectCatalogPath,
+  loadSupplementaryCatalogs,
   openNativeSnapshot,
+  subscribeCatalogOverview,
+  type CatalogColumnsOverview,
+  type CatalogInspectResponse,
   type StreamingLoadStats,
   type SubvolumeFilterOptions,
 } from '../api/client';
@@ -9,6 +16,7 @@ import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
 
 interface FsEntry {
   name: string;
@@ -928,8 +936,14 @@ function ensureBrowserStyles(): void {
   document.head.appendChild(style);
 }
 
+export interface Hdf5ModalOptions {
+  onOpenScalingExplorer?: (mode?: 'atlas' | 'supplementary') => void;
+  onNotify?: (message: string, sub?: string) => void;
+}
+
 export class Hdf5Modal {
   readonly el: HTMLElement;
+  private readonly opts: Hdf5ModalOptions;
   private pathInput!: HTMLInputElement;
   private dropzone!: HTMLElement;
   private inspectCardEl!: HTMLElement;
@@ -946,6 +960,23 @@ export class Hdf5Modal {
   private fsUpBtn!: HTMLButtonElement;
   private fsCurrentDirEl!: HTMLElement;
   private fsEntriesEl!: HTMLElement;
+  private localPanelEl!: HTMLElement;
+  private tngTab!: TngApiTab;
+  private activeTab: 'local' | 'tng' | 'catalogs' = 'local';
+
+  // Wave 29A Supplementary Catalog tab elements
+  private catTabBadgeEl!: HTMLElement;
+  private catalogsPaneEl!: HTMLElement;
+  private catPathInput!: HTMLInputElement;
+  private catSnapInput!: HTMLInputElement;
+  private catInspectCardEl!: HTMLElement;
+  private catAttachedMetaEl!: HTMLElement;
+  private catAttachedListEl!: HTMLElement;
+  private catOpenExplorerBtn!: HTMLButtonElement;
+  private catClearBtn!: HTMLButtonElement;
+  private catFeedbackEl!: HTMLElement;
+  private catJoinMode: 'left' | 'inner' = 'left';
+  private catOverview: CatalogColumnsOverview | null = null;
 
   private currentDir: string | null = null;
   private parentDir: string | null = null;
@@ -956,12 +987,18 @@ export class Hdf5Modal {
   private browseReqId = 0;
   private inspectReqId = 0;
 
-  constructor() {
+  constructor(opts: Hdf5ModalOptions = {}) {
+    this.opts = opts;
     ensureBrowserStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
     this.render();
     this.syncWindowDropOverlayCopy();
+
+    subscribeCatalogOverview((overview) => {
+      this.catOverview = overview;
+      this.renderAttachedCatalogs();
+    });
 
     store.subscribe((state, changed) => {
       if (changed.has('hdf5ModalOpen')) {
@@ -970,10 +1007,41 @@ export class Hdf5Modal {
           this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
           this.feedbackEl.classList.remove('is-error');
           void this.browseDir(this.currentDir ?? undefined);
-          requestAnimationFrame(() => this.pathInput.focus());
+          void this.refreshAttachedCatalogs();
+          void this.tngTab.refreshMetadata();
+          requestAnimationFrame(() => {
+            if (this.activeTab === 'catalogs') {
+              this.catPathInput.focus();
+            } else if (this.activeTab === 'tng') {
+              this.tngTab.focusPrimaryInput();
+            } else {
+              this.pathInput.focus();
+            }
+          });
         }
       }
     });
+  }
+
+  setActiveTab(tab: 'local' | 'tng' | 'catalogs'): void {
+    this.activeTab = tab;
+    this.localPanelEl.hidden = tab !== 'local';
+    this.tngTab.el.hidden = tab !== 'tng';
+    this.catalogsPaneEl.hidden = tab !== 'catalogs';
+    this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
+      const active = btn.dataset.simTab === tab;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    if (tab === 'catalogs') {
+      void this.refreshAttachedCatalogs();
+      requestAnimationFrame(() => this.catPathInput.focus());
+    } else if (tab === 'tng') {
+      void this.tngTab.refreshMetadata();
+      requestAnimationFrame(() => this.tngTab.focusPrimaryInput());
+    } else {
+      requestAnimationFrame(() => this.pathInput.focus());
+    }
   }
 
   private syncWindowDropOverlayCopy(): void {
@@ -1003,14 +1071,49 @@ export class Hdf5Modal {
       <div class="palette-card sim-modal-card" role="dialog" aria-modal="true" aria-label="Open Simulation" data-sim-modal="true">
         <div class="sim-modal-head">
           <div>
-            <div class="sim-modal-title">Open Simulation</div>
+            <div class="sim-modal-title">Open Simulation &amp; Catalogs</div>
             <div class="sim-modal-sub">
-              Snapshots, multi-file snapdirs, cutouts, FITS 3D cubes &amp; NPZ (TNG, FIRE-2, SIMBA, EAGLE, SWIFT)
+              Snapshots, multi-file snapdirs, FITS 3D cubes, direct TNG Web API &amp; supplementary catalogs
             </div>
           </div>
           <button type="button" class="icon-btn" data-action="close" aria-label="Close">${iconSvg('close', 14)}</button>
         </div>
 
+        <div class="sim-modal-tabs" role="tablist" aria-label="Simulation or catalog source">
+          <button
+            type="button"
+            class="sim-modal-tab is-active"
+            role="tab"
+            aria-selected="true"
+            data-sim-tab="local"
+          >
+            ${iconSvg('folder', 13)}
+            <span>Local Files</span>
+          </button>
+          <button
+            type="button"
+            class="sim-modal-tab"
+            role="tab"
+            aria-selected="false"
+            data-sim-tab="tng"
+          >
+            ${iconSvg('download', 13)}
+            <span>Fetch from TNG API</span>
+          </button>
+          <button
+            type="button"
+            class="sim-modal-tab"
+            role="tab"
+            aria-selected="false"
+            data-sim-tab="catalogs"
+          >
+            ${iconSvg('scatter', 13)}
+            <span>Supplementary Catalogs</span>
+            <span class="sim-tab-badge mono" data-slot="cat-tab-badge" hidden>0</span>
+          </button>
+        </div>
+
+        <div class="sim-local-panel" data-sim-panel="local">
         <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
           <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop a simulation file or snapdir (.hdf5, .h5, .fits, .fit, .npz)</div>
           <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++, and FITS 3D cubes</div>
@@ -1121,10 +1224,83 @@ export class Hdf5Modal {
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
-
         <div class="mono hdf5-feedback" data-slot="feedback"></div>
+        </div>
+
+        <div data-slot="tng-tab-host"></div>
+
+        <div class="sim-pane" data-sim-pane="catalogs" hidden>
+          <div class="cat-intro-note">
+            Auto-detect &amp; hash-join IllustrisTNG supplementary HDF5 catalogs (stellar_circs, hih2_galaxy, stellar_assembly, sfr_catalog, disperse, fof_subhalo_tab_*), CAESAR/SIMBA, FIRE-2, EAGLE, or CSV/TSV tables by SubfindID / GroupID.
+          </div>
+
+          <div class="sim-path-row">
+            <input
+              type="text"
+              class="studio-input mono"
+              style="height:32px;flex:1;min-width:0;"
+              data-slot="cat-path-input"
+              aria-label="Supplementary catalog HDF5, CSV, or folder path"
+              placeholder="/path/to/stellar_circs.hdf5 or /folder/of/tng_catalogs or simba.csv"
+            />
+            <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="cat-inspect" title="Inspect HDF5/CSV catalog family, snapshots, and columns">Inspect</button>
+            <button type="button" class="primary-btn" style="height:32px;padding:0 13px;flex-shrink:0;" data-action="cat-attach">Attach &amp; Join</button>
+          </div>
+
+          <div class="cat-options-row">
+            <div class="cat-options-left">
+              <label class="cat-inline-field">
+                <span>Snapshot</span>
+                <input
+                  type="number"
+                  class="studio-input mono cat-snap-input"
+                  data-slot="cat-snapshot-input"
+                  min="0"
+                  max="1000"
+                  placeholder="Auto (99)"
+                  aria-label="Optional snapshot number"
+                />
+              </label>
+              <div class="cat-join-seg" role="group" aria-label="Multi-catalog join mode">
+                <button type="button" class="cat-join-pill is-active" data-cat-join-mode="left" aria-pressed="true">Left Join</button>
+                <button type="button" class="cat-join-pill" data-cat-join-mode="inner" aria-pressed="false">Inner Join</button>
+              </div>
+            </div>
+            <button type="button" class="cat-demo-btn" data-action="cat-load-demo" title="Load 500-subhalo TNG50-1 Snap 99 joined supplementary bundle (stellar_circs + hih2_galaxy + stellar_assembly + disperse)">
+              ${iconSvg('scatter', 13)}
+              <span>Load Demo TNG50 Supplementary Bundle</span>
+            </button>
+          </div>
+
+          <div class="sim-inspect-card" data-slot="cat-inspect-card" hidden></div>
+
+          <div class="cat-attached-panel" data-slot="cat-attached-panel">
+            <div class="cat-attached-head">
+              <div class="hdf5-fs-title-wrap">
+                <span class="cat-attached-title">Attached Session Catalogs</span>
+                <span class="cat-attached-meta mono" data-slot="cat-attached-meta">None loaded</span>
+              </div>
+              <div class="cat-attached-actions">
+                <button type="button" class="mini-pill-btn" style="height:26px;padding:0 9px;font-size:12px;" data-action="cat-clear" disabled>Clear</button>
+                <button type="button" class="primary-btn" style="height:26px;padding:0 11px;font-size:12px;" data-action="cat-open-explorer" disabled>Open in Scaling Explorer</button>
+              </div>
+            </div>
+            <div class="cat-attached-list" data-slot="cat-attached-list">
+              <div class="hdf5-fs-empty">No supplementary catalogs attached yet. Enter a local path above or click "Load Demo TNG50 Supplementary Bundle".</div>
+            </div>
+          </div>
+
+          <div class="mono hdf5-feedback" data-slot="cat-feedback"></div>
+        </div>
       </div>
     `;
+
+    this.localPanelEl = this.el.querySelector('[data-sim-panel="local"]')!;
+    this.tngTab = new TngApiTab({
+      onOpenCutout: (payload) => this.openTngCutout(payload),
+    });
+    const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
+    tngHost?.replaceWith(this.tngTab.el);
 
     this.pathInput = this.el.querySelector('[data-slot="path-input"]')!;
     this.dropzone = this.el.querySelector('[data-slot="dropzone"]')!;
@@ -1142,6 +1318,82 @@ export class Hdf5Modal {
     this.fsUpBtn = this.el.querySelector('[data-action="fs-up"]')!;
     this.fsCurrentDirEl = this.el.querySelector('[data-slot="fs-current-dir"]')!;
     this.fsEntriesEl = this.el.querySelector('[data-slot="fs-entries"]')!;
+
+    this.catTabBadgeEl = this.el.querySelector('[data-slot="cat-tab-badge"]')!;
+    this.catalogsPaneEl = this.el.querySelector('[data-sim-pane="catalogs"]')!;
+    this.catPathInput = this.el.querySelector('[data-slot="cat-path-input"]')!;
+    this.catSnapInput = this.el.querySelector('[data-slot="cat-snapshot-input"]')!;
+    this.catInspectCardEl = this.el.querySelector('[data-slot="cat-inspect-card"]')!;
+    this.catAttachedMetaEl = this.el.querySelector('[data-slot="cat-attached-meta"]')!;
+    this.catAttachedListEl = this.el.querySelector('[data-slot="cat-attached-list"]')!;
+    this.catOpenExplorerBtn = this.el.querySelector('[data-action="cat-open-explorer"]')!;
+    this.catClearBtn = this.el.querySelector('[data-action="cat-clear"]')!;
+    this.catFeedbackEl = this.el.querySelector('[data-slot="cat-feedback"]')!;
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = btn.dataset.simTab;
+        const next: 'local' | 'tng' | 'catalogs' =
+          raw === 'catalogs' ? 'catalogs' : raw === 'tng' ? 'tng' : 'local';
+        uisfx.play('click');
+        this.setActiveTab(next);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-cat-join-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.catJoinMode === 'inner' ? 'inner' : 'left';
+        this.catJoinMode = mode;
+        uisfx.play('click');
+        this.el.querySelectorAll<HTMLButtonElement>('[data-cat-join-mode]').forEach((b) => {
+          const active = b.dataset.catJoinMode === mode;
+          b.classList.toggle('is-active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+      });
+    });
+
+    this.el.querySelector('[data-action="cat-inspect"]')?.addEventListener('click', () => {
+      const p = this.catPathInput.value.trim();
+      if (p) {
+        uisfx.play('click');
+        void this.inspectCatalogInput(p);
+      }
+    });
+
+    this.el.querySelector('[data-action="cat-attach"]')?.addEventListener('click', () => {
+      const p = this.catPathInput.value.trim();
+      if (p) {
+        uisfx.play('select');
+        void this.attachCatalogPath(p);
+      }
+    });
+
+    this.catPathInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && this.catPathInput.value.trim()) {
+        uisfx.play('select');
+        void this.attachCatalogPath(this.catPathInput.value.trim());
+      } else if (e.key === 'Escape') {
+        uisfx.play('popover-close');
+        store.patch({ hdf5ModalOpen: false });
+      }
+    });
+
+    this.el.querySelector('[data-action="cat-load-demo"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.loadDemoTngBundle();
+    });
+
+    this.catClearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.clearAllCatalogs();
+    });
+
+    this.catOpenExplorerBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      store.patch({ hdf5ModalOpen: false });
+      this.opts.onOpenScalingExplorer?.('supplementary');
+    });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-region-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1888,7 +2140,29 @@ export class Hdf5Modal {
     return { ok: false, status: res.status, error: detail };
   }
 
-  private async openPath(path: string, preset?: CosmicObject): Promise<void> {
+  private async openTngCutout(payload: TngOpenCutoutPayload): Promise<void> {
+    this.pathInput.value = payload.path;
+    const isCluster = payload.sim.startsWith('TNG-Cluster') || payload.sim.startsWith('TNG300');
+    const scale: ScaleId = isCluster ? 'ICM' : 'CGM';
+    const mstarText =
+      payload.meta && typeof payload.meta.log_mstar === 'number'
+        ? `log M* = ${payload.meta.log_mstar.toFixed(2)}`
+        : `Snap ${payload.snap}`;
+    const tngOverride: Partial<CosmicObject> = {
+      name: `${payload.sim} Subhalo ${payload.subhaloId}`,
+      suite: `${payload.sim} (TNG API)`,
+      scale,
+      redshift: payload.meta?.redshift ?? 0.0,
+      massLabel: mstarText,
+    };
+    await this.openPath(payload.path, undefined, tngOverride);
+  }
+
+  private async openPath(
+    path: string,
+    preset?: CosmicObject,
+    objectOverride?: Partial<CosmicObject>,
+  ): Promise<void> {
     const filter = preset ? {} : this.getSubvolumeFilter();
     const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
@@ -1911,8 +2185,9 @@ export class Hdf5Modal {
           primary.data,
           elapsed,
         );
+        const merged = objectOverride ? { ...object, ...objectOverride } : object;
         const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
-        this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
+        this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
         return;
       }
 
@@ -1926,13 +2201,15 @@ export class Hdf5Modal {
             hdf5Fallback.data,
             elapsed,
           );
+          const merged = objectOverride ? { ...object, ...objectOverride } : object;
           const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
-          this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
+          this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
           return;
         }
         if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
           const res = await openNativeSnapshot(path, undefined, filter);
-          this.commitLoadedSnapshot(res.object, res.latencyMs, res.streamingStats, filter);
+          const merged = objectOverride ? { ...res.object, ...objectOverride } : res.object;
+          this.commitLoadedSnapshot(merged, res.latencyMs, res.streamingStats, filter);
           return;
         }
         throw new Error(hdf5Fallback.error);
@@ -1942,6 +2219,9 @@ export class Hdf5Modal {
     } catch (err) {
       this.feedbackEl.classList.add('is-error');
       this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
+      if (objectOverride) {
+        throw err;
+      }
     }
   }
 
@@ -1976,5 +2256,189 @@ export class Hdf5Modal {
       voxelizeLatencyMs: latencyMs,
       lastError: null,
     });
+  }
+
+  private async refreshAttachedCatalogs(): Promise<void> {
+    try {
+      const overview = await fetchCatalogColumns();
+      this.catOverview = overview;
+      this.renderAttachedCatalogs();
+    } catch {
+      // Server offline or not yet available
+    }
+  }
+
+  private renderAttachedCatalogs(): void {
+    const ov = this.catOverview;
+    const count = ov?.loaded_count ?? 0;
+    this.catTabBadgeEl.hidden = count === 0;
+    this.catTabBadgeEl.textContent = String(count);
+    this.catClearBtn.disabled = count === 0;
+    this.catOpenExplorerBtn.disabled = count === 0;
+
+    if (!ov || count === 0) {
+      this.catAttachedMetaEl.textContent = 'None loaded';
+      this.catAttachedListEl.innerHTML =
+        '<div class="hdf5-fs-empty">No supplementary catalogs attached yet. Enter a local HDF5/CSV/folder path above or click "Load Demo TNG50 Supplementary Bundle".</div>';
+      return;
+    }
+
+    const joinLabel = ov.join_mode === 'inner' ? 'Inner' : 'Left';
+    this.catAttachedMetaEl.textContent = `${count} ${count === 1 ? 'table' : 'tables'} | ${ov.row_count.toLocaleString('en-US')} rows | ${ov.columns.length} cols | ${joinLabel} (${ov.join_elapsed_ms.toFixed(1)} ms)`;
+
+    this.catAttachedListEl.innerHTML = ov.catalogs
+      .map((cat) => {
+        const snapTag = cat.snapshot_num !== null ? `Snap ${cat.snapshot_num}` : cat.id_column;
+        return `
+          <div class="cat-attached-chip" data-cat-family="${escapeHtml(cat.family)}">
+            <div class="cat-chip-left">
+              <span class="cat-chip-family">${escapeHtml(cat.family_label)}</span>
+              <span class="cat-chip-name mono" title="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
+            </div>
+            <div class="cat-chip-right mono">
+              <span>${escapeHtml(snapTag)}</span>
+              <span>|</span>
+              <span>${cat.matched_rows.toLocaleString('en-US')}/${cat.row_count.toLocaleString('en-US')} rows</span>
+              <span>|</span>
+              <span>${cat.column_count} cols</span>
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  private async inspectCatalogInput(path: string): Promise<void> {
+    this.catInspectCardEl.hidden = false;
+    this.catInspectCardEl.classList.remove('is-error');
+    this.catInspectCardEl.classList.add('is-loading');
+    this.catInspectCardEl.innerHTML = `<div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>`;
+    try {
+      const info = await inspectCatalogPath(path);
+      this.renderCatalogInspectCard(info);
+    } catch (err) {
+      this.catInspectCardEl.classList.remove('is-loading');
+      this.catInspectCardEl.classList.add('is-error');
+      this.catInspectCardEl.innerHTML = `<div class="sim-inspect-path mono">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+    }
+  }
+
+  private renderCatalogInspectCard(info: CatalogInspectResponse): void {
+    this.catInspectCardEl.hidden = false;
+    this.catInspectCardEl.classList.remove('is-loading', 'is-error');
+
+    if (info.is_dir && Array.isArray(info.files)) {
+      const chips = info.files
+        .slice(0, 8)
+        .map(
+          (f) =>
+            `<span class="sim-field-chip mono">${escapeHtml(f.name)} (${escapeHtml(f.family_label ?? f.family ?? 'Catalog')}, ${(f.row_count ?? 0).toLocaleString('en-US')} rows)</span>`,
+        )
+        .join('');
+      this.catInspectCardEl.innerHTML = `
+        <div class="sim-inspect-top">
+          <div class="sim-inspect-id">
+            <span class="sim-code-badge">Catalog Folder</span>
+            <span class="sim-inspect-name mono">${escapeHtml(basenameOf(info.path))}</span>
+          </div>
+          <div class="sim-inspect-pills">
+            <span class="sim-meta-pill mono">${info.file_count ?? info.files.length} files</span>
+            <span class="sim-meta-pill is-latency mono">${(info.inspect_ms ?? 0).toFixed(1)} ms</span>
+          </div>
+        </div>
+        <div class="sim-fields-wrap">${chips || '<span class="sim-inspect-path">No supported catalog files found</span>'}</div>
+      `;
+      return;
+    }
+
+    const dsChips = (info.datasets ?? [])
+      .slice(0, 10)
+      .map((d) => `<span class="sim-field-chip mono">${escapeHtml(d.name)}</span>`)
+      .join('');
+    const extraDs = Math.max(0, (info.datasets?.length ?? 0) - 10);
+    const snapText =
+      info.snapshot_num !== undefined && info.snapshot_num !== null
+        ? `Snap ${info.snapshot_num}`
+        : info.available_snapshots && info.available_snapshots.length > 0
+          ? `Snaps: ${info.available_snapshots.slice(-4).join(', ')}`
+          : 'Single table';
+
+    this.catInspectCardEl.innerHTML = `
+      <div class="sim-inspect-top">
+        <div class="sim-inspect-id">
+          <span class="sim-code-badge">${escapeHtml(info.family_label ?? info.family ?? 'Tabular Catalog')}</span>
+          <span class="sim-inspect-name mono" title="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
+        </div>
+        <div class="sim-inspect-pills">
+          <span class="sim-meta-pill mono">${(info.row_count ?? 0).toLocaleString('en-US')} rows</span>
+          <span class="sim-meta-pill mono">${escapeHtml(snapText)}</span>
+          <span class="sim-meta-pill is-latency mono">${(info.inspect_ms ?? 0).toFixed(1)} ms</span>
+        </div>
+      </div>
+      <div class="sim-meta-strip">
+        <span class="sim-meta-kv"><span class="sim-meta-k">ID Key</span><span class="sim-meta-v mono">${escapeHtml(info.id_dataset ?? 'row_index')}</span></span>
+        <span class="sim-meta-kv"><span class="sim-meta-k">Group</span><span class="sim-meta-v mono">${escapeHtml(info.default_group ?? '/')}</span></span>
+      </div>
+      ${dsChips ? `<div class="sim-fields-wrap"><span class="sim-fields-label">Columns</span>${dsChips}${extraDs > 0 ? `<span class="sim-field-chip mono">+${extraDs} more</span>` : ''}</div>` : ''}
+    `;
+  }
+
+  private async attachCatalogPath(path: string): Promise<void> {
+    this.catFeedbackEl.classList.remove('is-error');
+    this.catFeedbackEl.textContent = `Loading & auto-joining ${basenameOf(path)}…`;
+    const snapRaw = this.catSnapInput.value.trim();
+    const snapshot = snapRaw.length > 0 && Number.isFinite(Number(snapRaw)) ? Math.round(Number(snapRaw)) : null;
+    try {
+      const ov = await loadSupplementaryCatalogs({
+        paths: [path],
+        snapshot,
+        join_mode: this.catJoinMode,
+        append: (this.catOverview?.loaded_count ?? 0) > 0,
+      });
+      this.catOverview = ov;
+      this.renderAttachedCatalogs();
+      this.catFeedbackEl.textContent = `Joined ${ov.loaded_count} tables (${ov.row_count.toLocaleString('en-US')} rows, ${ov.columns.length} columns) in ${ov.join_elapsed_ms.toFixed(1)} ms`;
+      this.opts.onNotify?.(
+        'Attached supplementary catalog',
+        `${ov.loaded_count} tables | ${ov.columns.length} joined columns`,
+      );
+    } catch (err) {
+      this.catFeedbackEl.classList.add('is-error');
+      this.catFeedbackEl.textContent = `Catalog load failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async loadDemoTngBundle(): Promise<void> {
+    this.catFeedbackEl.classList.remove('is-error');
+    this.catFeedbackEl.textContent = 'Loading Demo TNG50-1 Snap 99 Supplementary Bundle…';
+    try {
+      const ov = await loadSupplementaryCatalogs({
+        demo_bundle: 'tng50-supp',
+        join_mode: this.catJoinMode,
+        append: false,
+      });
+      this.catOverview = ov;
+      this.renderAttachedCatalogs();
+      this.catFeedbackEl.textContent = `Loaded TNG50-1 Demo Bundle: ${ov.loaded_count} joined tables, ${ov.row_count} subhalos, ${ov.columns.length} columns (${ov.join_elapsed_ms.toFixed(1)} ms)`;
+      this.opts.onNotify?.(
+        'Loaded TNG50-1 Supplementary Bundle',
+        `${ov.loaded_count} catalogs | ${ov.row_count} subhalos`,
+      );
+    } catch (err) {
+      this.catFeedbackEl.classList.add('is-error');
+      this.catFeedbackEl.textContent = `Failed to load demo bundle: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async clearAllCatalogs(): Promise<void> {
+    try {
+      await clearSupplementaryCatalogs();
+      this.catInspectCardEl.hidden = true;
+      this.catFeedbackEl.classList.remove('is-error');
+      this.catFeedbackEl.textContent = 'Cleared attached session catalogs.';
+    } catch (err) {
+      this.catFeedbackEl.classList.add('is-error');
+      this.catFeedbackEl.textContent = `Clear failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 }
