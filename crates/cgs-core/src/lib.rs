@@ -41,6 +41,7 @@ pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
 pub mod obs_benchmarks;
+pub mod outflows;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
@@ -174,6 +175,17 @@ pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
     filter_survey_points, parse_obs_table, parse_obs_table_with_meta, two_sample_ks,
     CrossmatchResult, ObsDomain, ObsEnvelopeBand, ObsLimitFlag, ObsPoint, ObsSurvey, ObsTableMeta,
+};
+pub use outflows::{
+    adiabatic_sound_speed_kms, analyze_outflows, bernoulli_speed_pos_kms,
+    build_demo_outflow_snapshot, builtin_outflow_benchmarks, compute_bernoulli_diagnostics,
+    compute_loading_profiles, evaluate_bernoulli, format_outflows_apj_latex, format_outflows_csv,
+    halo_escape_velocity_kms, halo_potential_abs_kms2, invert_doublet_covering_fraction,
+    isothermal_cs2_kms2, mean_molecular_weight, specific_enthalpy_kms2, synthesize_down_the_barrel,
+    BernoulliDiagnosticsResult, DownTheBarrelResult, DtbIonId, DtbIonSpec, LoadingProfileResult,
+    ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
+    OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
+    ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
 };
 pub use phase_space::{
     analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,
