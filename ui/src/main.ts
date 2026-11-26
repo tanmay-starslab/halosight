@@ -32,11 +32,15 @@ import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
+import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { DmHaloLabModal } from './components/DmHaloLabModal';
+import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
+import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -901,14 +905,18 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openMhdTopology = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openDmHaloLab = (): void => {};
+  let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openCosmicRays = (): void => {};
+  let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -954,14 +962,18 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenMhdTopology: () => openMhdTopology(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenDmHaloLab: () => openDmHaloLab(),
+    onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenCosmicRays: () => openCosmicRays(),
+    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -999,6 +1011,9 @@ function bootstrap(): void {
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const multiSimCompareModal = new MultiSimCompareModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1017,10 +1032,19 @@ function bootstrap(): void {
   const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const dmHaloLabModal = new DmHaloLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const igmEorModal = new IgmEorModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const outflowsLabModal = new OutflowsLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const chemEvoModal = new ChemEvoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -2098,6 +2122,12 @@ function bootstrap(): void {
     close: (opts) => radioObservatoryModal.close(opts),
   });
   modalManager.register({
+    id: 'mhdTopology',
+    el: mhdTopologyModal.el,
+    isOpen: () => mhdTopologyModal.isOpen(),
+    close: (opts) => mhdTopologyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2134,6 +2164,18 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'dmHaloLab',
+    el: dmHaloLabModal.el,
+    isOpen: () => dmHaloLabModal.isOpen(),
+    close: (opts) => dmHaloLabModal.close(opts),
+  });
+  modalManager.register({
+    id: 'igmEor',
+    el: igmEorModal.el,
+    isOpen: () => igmEorModal.isOpen(),
+    close: (opts) => igmEorModal.close(opts),
+  });
+  modalManager.register({
     id: 'outflowsLab',
     el: outflowsLabModal.el,
     isOpen: () => outflowsLabModal.isOpen(),
@@ -2144,6 +2186,12 @@ function bootstrap(): void {
     el: cosmicRaysModal.el,
     isOpen: () => cosmicRaysModal.isOpen(),
     close: (opts) => cosmicRaysModal.close(opts),
+  });
+  modalManager.register({
+    id: 'chemEvo',
+    el: chemEvoModal.el,
+    isOpen: () => chemEvoModal.isOpen(),
+    close: (opts) => chemEvoModal.close(opts),
   });
   modalManager.register({
     id: 'remoteCompute',
@@ -2204,6 +2252,10 @@ function bootstrap(): void {
     modalManager.open('radioObservatory', () => radioObservatoryModal.open());
   };
 
+  openMhdTopology = () => {
+    modalManager.open('mhdTopology', () => mhdTopologyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
@@ -2212,12 +2264,24 @@ function bootstrap(): void {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
   };
 
+  openDmHaloLab = () => {
+    modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
+  };
+
+  openIgmEor = () => {
+    modalManager.open('igmEor', () => igmEorModal.open());
+  };
+
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
   };
 
   openCosmicRays = () => {
     modalManager.open('cosmicRays', () => cosmicRaysModal.open());
+  };
+
+  openChemEvo = () => {
+    modalManager.open('chemEvo', () => chemEvoModal.open());
   };
 
   openVoigtLab = () => {
@@ -2839,13 +2903,17 @@ function bootstrap(): void {
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenMhdTopology: () => openMhdTopology(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenDmHaloLab: () => openDmHaloLab(),
+      onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenCosmicRays: () => openCosmicRays(),
+      onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3133,14 +3201,18 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    mhdTopologyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    dmHaloLabModal.el,
+    igmEorModal.el,
     outflowsLabModal.el,
     cosmicRaysModal.el,
+    chemEvoModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,
