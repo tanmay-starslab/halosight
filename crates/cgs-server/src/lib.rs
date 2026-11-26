@@ -4,6 +4,7 @@ pub mod cache;
 pub mod catalog_api;
 pub mod chat;
 pub mod compare_api;
+pub mod frb_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
@@ -770,6 +771,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/frb/macquart", post(frb_api::frb_macquart_handler))
+        .route("/api/frb/halo-profile", post(frb_api::frb_halo_profile_handler))
+        .route("/api/frb/catalog", get(frb_api::frb_catalog_handler))
+        .route("/api/frb/export", post(frb_api::frb_export_handler))
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),

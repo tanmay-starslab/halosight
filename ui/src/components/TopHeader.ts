@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -255,7 +256,7 @@ export class TopHeader {
               class="menu-trigger"
               data-menu="window"
               data-tip-title="Labs &amp; Window Menu"
-              data-tip="Launch all 18 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              data-tip="Launch all 19 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
               aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
@@ -318,6 +319,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
@@ -1014,6 +1018,9 @@ export class TopHeader {
         break;
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
+        break;
+      case 'open-frb-tomography':
+        this.actions.onOpenFrbTomography?.();
         break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();

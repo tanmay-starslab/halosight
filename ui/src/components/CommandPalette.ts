@@ -118,6 +118,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -399,6 +400,15 @@ export class CommandPalette {
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'FRB Tomography, Macquart Relation & Missing Baryons',
+      'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
+      'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
+      31,
+      () => this.extraActions.onOpenFrbTomography?.(),
     );
     this.pushItem(
       items,

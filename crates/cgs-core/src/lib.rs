@@ -30,6 +30,7 @@ pub mod derived_cache;
 pub mod diagnostics;
 pub mod emissivity;
 pub mod environment;
+pub mod frb_tomography;
 pub mod galaxy_props;
 pub mod hih2;
 pub mod io;
@@ -95,6 +96,18 @@ pub use environment::{
     analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
     eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
     EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use frb_tomography::{
+    analytical_halo_ne_cm3, builtin_frb_catalog, compute_analytical_halo_curve,
+    compute_halo_profile_analysis, compute_macquart_analysis, emission_measure_to_sm,
+    format_frb_apj_latex, format_frb_csv, frb_bibtex_entries, integrate_macquart_pdf,
+    integrate_spherical_los, macquart_mean_dm_cosmic, macquart_pdf_eval, macquart_quantiles,
+    raytrace_single_chord, raytrace_snapshot_halo_profile, scattering_timescale_ms,
+    solve_macquart_pdf, synthesize_demo_frb_cgm_snapshot, BaryonPartitionPosterior,
+    ChordFrbIntegral, FeedbackRegime, ForegroundHaloExcessPoint, HaloImpactBin, HaloProfileCurve,
+    HaloProfileRequest, HaloProfileResult, LocalizedFrbEntry, MacquartAnalysisResult,
+    MacquartCurvePoint, MacquartPdfParams, MacquartQuantiles, MacquartRequest, PdfSamplePoint,
+    ReferenceConstraintBox,
 };
 pub use galaxy_props::{
     compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
