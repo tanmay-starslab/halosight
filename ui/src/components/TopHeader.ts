@@ -2,7 +2,7 @@ import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
 import type { LayoutMode, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { formatMathHtml } from '../utils/mathFormat';
+import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
@@ -1039,11 +1039,11 @@ export class TopHeader {
     this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
-        <span class="crumb-scale">${obj.scale}</span>
+        <span class="crumb-scale">${escapeHtml(obj.scale)}</span>
         <span class="crumb-sep" aria-hidden="true"></span>
-        <span class="crumb-name">${obj.name}</span>${
+        <span class="crumb-name">${escapeHtml(obj.name)}</span>${
           isLocal
-            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">${localBadge}</span>`
+            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">${escapeHtml(localBadge)}</span>`
             : ''
         }
       </span>
