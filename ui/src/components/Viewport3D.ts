@@ -10,6 +10,7 @@ const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
+export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
 
 export interface DepthBounds {
@@ -221,6 +222,8 @@ export class Viewport3D {
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private activeCameraPreset: CameraPreset | null = null;
+  private pendingRenderMode: RenderMode | null = null;
+  private activeRenderMode: RenderMode = 'clipmap';
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
@@ -565,6 +568,11 @@ export class Viewport3D {
       this.pendingCameraPreset = null;
       this.post({ type: 'cgs:camera-preset', preset, silent: true });
     }
+    if (this.pendingRenderMode || this.activeRenderMode !== 'clipmap') {
+      const renderMode = this.pendingRenderMode ?? this.activeRenderMode;
+      this.pendingRenderMode = null;
+      this.post({ type: 'cgs:set-render-mode', mode: renderMode, silent: true });
+    }
     if (this.pendingDepthBounds) {
       const db = this.pendingDepthBounds;
       this.pendingDepthBounds = null;
@@ -738,6 +746,11 @@ export class Viewport3D {
     } else if (msg.type === 'cgs-drawer-state') {
       this.drawerOpen = Boolean(msg.open);
       this.updatePresetPillVisibility();
+    } else if (msg.type === 'cgs-render-mode-state') {
+      const rm = msg.mode;
+      if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
+        this.activeRenderMode = rm;
+      }
     } else if (msg.type === 'cgs:roi-selected') {
       const nx0 = Number(msg.nx0);
       const ny0 = Number(msg.ny0);
@@ -781,6 +794,21 @@ export class Viewport3D {
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     }
+  }
+
+  setRenderMode(mode: RenderMode): void {
+    if (mode !== 'clipmap' && mode !== 'voronoi' && mode !== 'slice') return;
+    this.activeRenderMode = mode;
+    if (!this.iframeReady) {
+      this.pendingRenderMode = mode;
+      return;
+    }
+    this.pendingRenderMode = null;
+    this.post({ type: 'cgs:set-render-mode', mode });
+  }
+
+  getRenderMode(): RenderMode {
+    return this.activeRenderMode;
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -940,6 +968,8 @@ export class Viewport3D {
     this.pendingColorbarAutoRange = null;
     this.pendingRoiMode = null;
     this.activeCameraPreset = null;
+    this.pendingRenderMode = null;
+    this.activeRenderMode = 'clipmap';
     this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
       window.clearTimeout(entry.timer);
