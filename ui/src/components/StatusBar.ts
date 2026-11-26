@@ -1,6 +1,7 @@
 import { store } from '../state/store';
 import type { StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { formatMathHtml } from '../utils/mathFormat';
 import { GITHUB_REPO_URL } from './TopHeader';
 
 function escapeHtml(raw: string): string {
@@ -165,7 +166,7 @@ export class StatusBar {
     if (!isLocal) {
       this.snapshotEl.innerHTML = renderSegments([obj.scale, obj.name, 'HF SSD Proxy']);
       this.snapshotEl.title = `${obj.scale} — ${obj.name} (256³ × 5 LOD, HF SSD Proxy)`;
-      this.cellsEl.textContent = '256³ × 5 LOD';
+      this.cellsEl.innerHTML = formatMathHtml('256^3 × 5 LOD');
       this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
       this.voxLatEl.textContent = '< 2 ms SSD';
       this.memEl.textContent = `${Math.round(t.memoryMb)} MB`;

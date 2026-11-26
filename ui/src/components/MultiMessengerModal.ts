@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export type ProjectionMapId =
@@ -1113,7 +1114,7 @@ export class MultiMessengerModal {
       const val = m.values[iy * m.width + ix];
       const spec = MAP_CATALOG.find((c) => c.id === m.kind);
       const unit = spec?.shortUnit ?? m.unit;
-      el.textContent = `${formatSci(val, 2)} ${unit === 'dimensionless' ? '' : unit}`.trim();
+      el.innerHTML = formatMathHtml(`${formatSci(val, 2)} ${unit === 'dimensionless' ? '' : unit}`.trim());
     }
   }
 
@@ -1303,7 +1304,10 @@ export class MultiMessengerModal {
     }
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#1e293b' : '#cbd5e1';
-    ctx.fillText('Photon Energy [keV]', padL + plotW * 0.5, padT + plotH + 18);
+    drawMathText(ctx, 'Photon Energy [keV]', padL + plotW * 0.5, padT + plotH + 18, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     // Y-axis ticks (Normalized peak = 1.0 + physical peak label)
     ctx.font = `500 9.5px ${UI_MONO}`;
@@ -1358,29 +1362,29 @@ export class MultiMessengerModal {
 
     this.metricsGridEl.innerHTML = `
       <div class="mm-metric-card">
-        <div class="mm-metric-label">Bulk Velocity v_bulk</div>
-        <div class="mm-metric-val mono">${escapeHtml(vRec)}</div>
-        <div class="mm-metric-sub mono">${escapeHtml(vTrue)}</div>
+        <div class="mm-metric-label">${formatMathHtml('Bulk Velocity v_bulk')}</div>
+        <div class="mm-metric-val mono">${formatMathHtml(vRec)}</div>
+        <div class="mm-metric-sub mono">${formatMathHtml(vTrue)}</div>
       </div>
       <div class="mm-metric-card">
-        <div class="mm-metric-label">Turbulence σ_turb</div>
-        <div class="mm-metric-val mono">${escapeHtml(sigRec)}</div>
-        <div class="mm-metric-sub mono">${escapeHtml(sigTrue)}</div>
+        <div class="mm-metric-label">${formatMathHtml('Turbulence σ_turb')}</div>
+        <div class="mm-metric-val mono">${formatMathHtml(sigRec)}</div>
+        <div class="mm-metric-sub mono">${formatMathHtml(sigTrue)}</div>
       </div>
       <div class="mm-metric-card">
-        <div class="mm-metric-label">Mazzotta T_sl</div>
+        <div class="mm-metric-label">${formatMathHtml('Mazzotta T_sl')}</div>
         <div class="mm-metric-val mono">${escapeHtml(tslVal)}</div>
-        <div class="mm-metric-sub mono">${escapeHtml(tmwSub)}</div>
+        <div class="mm-metric-sub mono">${formatMathHtml(tmwSub)}</div>
       </div>
       <div class="mm-metric-card">
-        <div class="mm-metric-label">Soft X-Ray L_X (0.5-2 keV)</div>
-        <div class="mm-metric-val mono">${escapeHtml(lxVal)}</div>
-        <div class="mm-metric-sub mono">${escapeHtml(lxHardSub)}</div>
+        <div class="mm-metric-label">${formatMathHtml('Soft X-Ray L_X (0.5-2 keV)')}</div>
+        <div class="mm-metric-val mono">${formatMathHtml(lxVal)}</div>
+        <div class="mm-metric-sub mono">${formatMathHtml(lxHardSub)}</div>
       </div>
       <div class="mm-metric-card">
-        <div class="mm-metric-label">Integrated SZ Y_500</div>
-        <div class="mm-metric-val mono">${escapeHtml(y500Val)}</div>
-        <div class="mm-metric-sub mono">${escapeHtml(r500Sub)}</div>
+        <div class="mm-metric-label">${formatMathHtml('Integrated SZ Y_500')}</div>
+        <div class="mm-metric-val mono">${formatMathHtml(y500Val)}</div>
+        <div class="mm-metric-sub mono">${formatMathHtml(r500Sub)}</div>
       </div>
       <div class="mm-metric-card">
         <div class="mm-metric-label">Extraction Beam</div>
@@ -1391,11 +1395,11 @@ export class MultiMessengerModal {
 
     if (s) {
       this.beamStripEl.innerHTML = `
-        <span class="mm-beam-chip"><span>DM</span><strong>${formatSci(s.beam_dm_pc_cm3, 2)} pc cm⁻³</strong></span>
-        <span class="mm-beam-chip"><span>RM</span><strong>${formatSci(s.beam_rm_rad_m2, 2)} rad m⁻²</strong></span>
-        <span class="mm-beam-chip"><span>y</span><strong>${formatSci(s.beam_compton_y, 2)}</strong></span>
-        <span class="mm-beam-chip"><span>ΔT_kSZ</span><strong>${formatSci(s.beam_ksz_dt_uk, 2)} μK</strong></span>
-        <span class="mm-beam-chip"><span>T_sl</span><strong>${s.t_sl_kev.toFixed(2)} keV</strong></span>
+        <span class="mm-beam-chip"><span>DM</span><strong>${formatMathHtml(`${formatSci(s.beam_dm_pc_cm3, 2)} pc cm^-3`)}</strong></span>
+        <span class="mm-beam-chip"><span>RM</span><strong>${formatMathHtml(`${formatSci(s.beam_rm_rad_m2, 2)} rad m^-2`)}</strong></span>
+        <span class="mm-beam-chip"><span>${formatMathHtml('y')}</span><strong>${formatMathHtml(formatSci(s.beam_compton_y, 2))}</strong></span>
+        <span class="mm-beam-chip"><span>${formatMathHtml('ΔT_kSZ')}</span><strong>${formatMathHtml(`${formatSci(s.beam_ksz_dt_uk, 2)} μK`)}</strong></span>
+        <span class="mm-beam-chip"><span>${formatMathHtml('T_sl')}</span><strong>${s.t_sl_kev.toFixed(2)} keV</strong></span>
       `;
     } else {
       this.beamStripEl.textContent = 'Click any sky map pixel to extract beam multi-messenger observables.';
