@@ -11,6 +11,7 @@ pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod frb_api;
 pub mod galaxy_props_api;
+pub mod gw_smbh_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -763,6 +764,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(xrism_sz_api::xrism_benchmarks_handler),
         )
         .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
+        .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
+        .route("/api/gw/benchmarks", get(gw_smbh_api::gw_benchmarks_handler))
+        .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))

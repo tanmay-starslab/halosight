@@ -36,6 +36,7 @@ import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { XrismSzModal } from './components/XrismSzModal';
+import { GwSmbhModal } from './components/GwSmbhModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
@@ -938,6 +939,7 @@ function bootstrap(): void {
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
+  let openGwSmbh = (): void => {};
   let openRemoteCompute = (): void => {};
   let toggleNotebookConsole = (_snippetId?: string): void => {};
   let openLyaMcrt = (): void => {};
@@ -990,6 +992,7 @@ function bootstrap(): void {
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenXrismSz: () => openXrismSz(),
+    onOpenGwSmbh: () => openGwSmbh(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
@@ -1095,6 +1098,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const xrismSzModal = new XrismSzModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const gwSmbhModal = new GwSmbhModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
@@ -2330,6 +2336,12 @@ function bootstrap(): void {
     close: (opts) => xrismSzModal.close(opts),
   });
   modalManager.register({
+    id: 'gwSmbh',
+    el: gwSmbhModal.el,
+    isOpen: () => gwSmbhModal.isOpen(),
+    close: (opts) => gwSmbhModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2581,6 +2593,10 @@ function bootstrap(): void {
 
   openXrismSz = () => {
     modalManager.open('xrismSz', () => xrismSzModal.open());
+  };
+
+  openGwSmbh = () => {
+    modalManager.open('gwSmbh', () => gwSmbhModal.open());
   };
 
   openVoigtLab = () => {
@@ -3300,6 +3316,7 @@ function bootstrap(): void {
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
       onOpenXrismSz: () => openXrismSz(),
+      onOpenGwSmbh: () => openGwSmbh(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
@@ -3618,6 +3635,7 @@ function bootstrap(): void {
     morphEnvModal.el,
     multiMessengerModal.el,
     xrismSzModal.el,
+    gwSmbhModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,

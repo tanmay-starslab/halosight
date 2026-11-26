@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -473,6 +474,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-gw-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GW SMBH Binary Merger &amp; Host Studio</span></span>
                     </button>
                   </div>
 
@@ -1229,6 +1233,9 @@ export class TopHeader {
         break;
       case 'open-xrism-sz':
         this.actions.onOpenXrismSz?.();
+        break;
+      case 'open-gw-smbh':
+        this.actions.onOpenGwSmbh?.();
         break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
