@@ -930,6 +930,425 @@ pub fn compute_velocity_xcorr(
     }
 }
 
+/// A single sightline measurement in a halo ensemble (`b_kpc`, `log10 N [cm^-2]`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct EnsembleSightlineSample {
+    /// Impact parameter $b$ [kpc].
+    pub b_kpc: f64,
+    /// Total ion column density $\log_{10}(N / \mathrm{cm}^{-2})$.
+    pub log_n: f64,
+}
+
+/// Aggregated radial-bin statistics for a halo sightline ensemble.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadialEnsembleBin {
+    /// Lower edge of impact parameter bin [kpc] (inclusive).
+    pub b_min_kpc: f64,
+    /// Upper edge of impact parameter bin [kpc] (exclusive, except final bin inclusive).
+    pub b_max_kpc: f64,
+    /// Total sightlines falling in this radial bin.
+    pub n_rays: usize,
+    /// Sightlines with $\log_{10} N \ge \log_{10} N_{\mathrm{thresh}}$.
+    pub n_detected: usize,
+    /// Median $\log_{10} N$ across sightlines in this bin (`None` if `n_rays == 0`).
+    pub median_log_n: Option<f64>,
+    /// 25th percentile $\log_{10} N$ (`None` if `n_rays == 0`).
+    pub p25_log_n: Option<f64>,
+    /// 75th percentile $\log_{10} N$ (`None` if `n_rays == 0`).
+    pub p75_log_n: Option<f64>,
+    /// Interquartile range `p75 - p25` [dex] (`None` if `n_rays == 0`).
+    pub iqr_log_n: Option<f64>,
+    /// Covering fraction $f_c = N_{\mathrm{det}} / N_{\mathrm{rays}}$ (`0.0` if `n_rays == 0`).
+    pub covering_fraction: f64,
+    /// Lower bound of the 68% ($1\sigma$, $z = 1$) Wilson score confidence interval on $f_c$.
+    pub fc_ci68_lo: f64,
+    /// Upper bound of the 68% ($1\sigma$, $z = 1$) Wilson score confidence interval on $f_c$.
+    pub fc_ci68_hi: f64,
+}
+
+/// Complete radial ensemble summary for one ion across a halo.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RadialEnsembleStats {
+    /// Halo or snapshot label (e.g., `"TNG50_sub488530"`).
+    pub halo_name: String,
+    /// Ion identifier (e.g., `"OVI"`, `"HI"`).
+    pub ion: String,
+    /// Covering-fraction detection threshold $\log_{10}(N_{\mathrm{thresh}} / \mathrm{cm}^{-2})$.
+    pub log_n_threshold: f64,
+    /// Total sightlines included across all radial bins.
+    pub total_rays: usize,
+    /// Total detected sightlines across all radial bins.
+    pub total_detected: usize,
+    /// Overall median $\log_{10} N$ across included sightlines (`None` if `total_rays == 0`).
+    pub overall_median_log_n: Option<f64>,
+    /// Overall 25th percentile $\log_{10} N$ (`None` if `total_rays == 0`).
+    pub overall_p25_log_n: Option<f64>,
+    /// Overall 75th percentile $\log_{10} N$ (`None` if `total_rays == 0`).
+    pub overall_p75_log_n: Option<f64>,
+    /// Overall ensemble covering fraction $f_c$.
+    pub overall_covering_fraction: f64,
+    /// Overall 68% Wilson CI lower bound.
+    pub overall_fc_ci68_lo: f64,
+    /// Overall 68% Wilson CI upper bound.
+    pub overall_fc_ci68_hi: f64,
+    /// Per-radial-bin statistics ordered by ascending impact parameter.
+    pub bins: Vec<RadialEnsembleBin>,
+}
+
+/// Compute the 68% ($1\sigma$, $z = 1.0$) Wilson score confidence interval `(lo, hi)`
+/// for a binomial proportion $k / n$.
+///
+/// Guarantees `0.0 <= lo <= k/n <= hi <= 1.0` for all $0 \le k \le n$, and returns
+/// `(0.0, 0.0)` when `n == 0`.
+pub fn wilson_ci68(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let p = (k.min(n) as f64) / nf;
+    let z = 1.0_f64;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / nf;
+    let center = (p + z2 / (2.0 * nf)) / denom;
+    let rad = (p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)).max(0.0).sqrt();
+    let half = (z * rad) / denom;
+    ((center - half).clamp(0.0, 1.0), (center + half).clamp(0.0, 1.0))
+}
+
+#[inline]
+fn linear_sorted_quantile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let qc = q.clamp(0.0, 1.0);
+    let pos = qc * ((sorted.len() - 1) as f64);
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let frac = pos - (lo as f64);
+    sorted[lo] + frac * (sorted[hi] - sorted[lo])
+}
+
+/// Compute binned radial column-density statistics (median, IQR `[p25, p75]`, and
+/// covering fraction $f_c$ with 68% Wilson score confidence intervals) across a halo
+/// sightline ensemble.
+pub fn compute_radial_ensemble_stats(
+    halo_name: &str,
+    ion: &str,
+    samples: &[EnsembleSightlineSample],
+    bin_edges_kpc: &[f64],
+    log_n_threshold: f64,
+) -> RadialEnsembleStats {
+    let valid_samples: Vec<EnsembleSightlineSample> = samples
+        .iter()
+        .copied()
+        .filter(|s| s.b_kpc.is_finite() && s.b_kpc >= 0.0)
+        .collect();
+
+    // Canonicalize bin edges: finite, non-negative, strictly ascending.
+    let mut edges: Vec<f64> = bin_edges_kpc
+        .iter()
+        .copied()
+        .filter(|e| e.is_finite() && *e >= 0.0)
+        .collect();
+    edges.sort_by(|a, b| a.total_cmp(b));
+    edges.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+
+    if edges.len() < 2 {
+        let max_b = valid_samples
+            .iter()
+            .map(|s| s.b_kpc)
+            .fold(0.0_f64, f64::max);
+        let top = if max_b > 0.0 {
+            (max_b / 10.0).ceil() * 10.0
+        } else {
+            250.0
+        };
+        let n_auto = 5usize;
+        edges = (0..=n_auto)
+            .map(|i| (i as f64) * top / (n_auto as f64))
+            .collect();
+    }
+
+    let n_bins = edges.len() - 1;
+    let mut bins = Vec::with_capacity(n_bins);
+    let mut all_log_n: Vec<f64> = Vec::new();
+    let mut total_rays = 0usize;
+    let mut total_detected = 0usize;
+
+    for bin_idx in 0..n_bins {
+        let b_min = edges[bin_idx];
+        let b_max = edges[bin_idx + 1];
+        let is_last = bin_idx + 1 == n_bins;
+
+        let mut vals: Vec<f64> = Vec::new();
+        let mut n_det = 0usize;
+
+        for s in &valid_samples {
+            let in_bin = if is_last {
+                s.b_kpc >= b_min && s.b_kpc <= b_max + 1e-9
+            } else {
+                s.b_kpc >= b_min && s.b_kpc < b_max
+            };
+            if !in_bin {
+                continue;
+            }
+            let ln = if s.log_n.is_finite() { s.log_n } else { 0.0 };
+            vals.push(ln);
+            all_log_n.push(ln);
+            if ln >= log_n_threshold {
+                n_det += 1;
+            }
+        }
+
+        let n_rays = vals.len();
+        total_rays += n_rays;
+        total_detected += n_det;
+
+        let (median_log_n, p25_log_n, p75_log_n, iqr_log_n, covering_fraction, fc_ci68_lo, fc_ci68_hi) =
+            if n_rays > 0 {
+                vals.sort_by(|a, b| a.total_cmp(b));
+                let p25 = linear_sorted_quantile(&vals, 0.25);
+                let med = linear_sorted_quantile(&vals, 0.50);
+                let p75 = linear_sorted_quantile(&vals, 0.75);
+                let fc = (n_det as f64) / (n_rays as f64);
+                let (lo, hi) = wilson_ci68(n_det, n_rays);
+                (Some(med), Some(p25), Some(p75), Some(p75 - p25), fc, lo, hi)
+            } else {
+                (None, None, None, None, 0.0, 0.0, 0.0)
+            };
+
+        bins.push(RadialEnsembleBin {
+            b_min_kpc: b_min,
+            b_max_kpc: b_max,
+            n_rays,
+            n_detected: n_det,
+            median_log_n,
+            p25_log_n,
+            p75_log_n,
+            iqr_log_n,
+            covering_fraction,
+            fc_ci68_lo,
+            fc_ci68_hi,
+        });
+    }
+
+    let (
+        overall_median_log_n,
+        overall_p25_log_n,
+        overall_p75_log_n,
+        overall_covering_fraction,
+        overall_fc_ci68_lo,
+        overall_fc_ci68_hi,
+    ) = if total_rays > 0 {
+        all_log_n.sort_by(|a, b| a.total_cmp(b));
+        let p25 = linear_sorted_quantile(&all_log_n, 0.25);
+        let med = linear_sorted_quantile(&all_log_n, 0.50);
+        let p75 = linear_sorted_quantile(&all_log_n, 0.75);
+        let fc = (total_detected as f64) / (total_rays as f64);
+        let (lo, hi) = wilson_ci68(total_detected, total_rays);
+        (Some(med), Some(p25), Some(p75), fc, lo, hi)
+    } else {
+        (None, None, None, 0.0, 0.0, 0.0)
+    };
+
+    RadialEnsembleStats {
+        halo_name: halo_name.trim().to_string(),
+        ion: ion.trim().to_string(),
+        log_n_threshold,
+        total_rays,
+        total_detected,
+        overall_median_log_n,
+        overall_p25_log_n,
+        overall_p75_log_n,
+        overall_covering_fraction,
+        overall_fc_ci68_lo,
+        overall_fc_ci68_hi,
+        bins,
+    }
+}
+
+fn escape_latex_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_bin_edge_kpc(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v.round())
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+fn format_wilson_latex(fc: f64, lo: f64, hi: f64) -> String {
+    let err_hi = (hi - fc).max(0.0);
+    let err_lo = (fc - lo).max(0.0);
+    format!("${fc:.2}^{{+{err_hi:.2}}}_{{-{err_lo:.2}}}$")
+}
+
+/// Format [`RadialEnsembleStats`] as a ready-to-paste ApJ AASTeX `deluxetable`
+/// summarizing impact-parameter bins (`b [kpc]`, `N_rays`, median `log N`,
+/// IQR `[p25, p75]`, and covering fraction `f_c` with 68% Wilson CI).
+pub fn format_radial_ensemble_latex(stats: &RadialEnsembleStats) -> String {
+    let halo_esc = escape_latex_text(if stats.halo_name.is_empty() {
+        "Halo Ensemble"
+    } else {
+        &stats.halo_name
+    });
+    let ion_esc = escape_latex_text(if stats.ion.is_empty() {
+        "Ion"
+    } else {
+        &stats.ion
+    });
+    let ion_slug: String = stats
+        .ion
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let label_slug = if ion_slug.is_empty() {
+        "ion".to_string()
+    } else {
+        ion_slug
+    };
+
+    let mut lines = Vec::with_capacity(stats.bins.len() + 18);
+    lines.push("% Generated by Cosmic Gas Studio (ApJ deluxetable radial ensemble summary)".to_string());
+    lines.push("\\begin{deluxetable}{crccc}".to_string());
+    lines.push(format!(
+        "\\tablecaption{{Radial {ion_esc} Column Density and Covering Fraction Summary for {halo_esc} \\label{{tab:radial_{label_slug}}}}}"
+    ));
+    lines.push("\\tablehead{".to_string());
+    lines.push(format!(
+        "\\colhead{{$b$}} & \\colhead{{$N_{{\\rm rays}}$}} & \\colhead{{Median $\\log N$}} & \\colhead{{IQR $[p_{{25}}, p_{{75}}]$}} & \\colhead{{$f_c$ ($\\log N \\ge {:.2}$)}} \\\\",
+        stats.log_n_threshold
+    ));
+    lines.push(
+        "\\colhead{(kpc)} & \\colhead{} & \\colhead{(cm$^{-2}$)} & \\colhead{(cm$^{-2}$)} & \\colhead{(68\\% Wilson CI)}"
+            .to_string(),
+    );
+    lines.push("}".to_string());
+    lines.push("\\startdata".to_string());
+
+    for bin in &stats.bins {
+        let b_range = format!(
+            "${}\\text{{--}}{}$",
+            format_bin_edge_kpc(bin.b_min_kpc),
+            format_bin_edge_kpc(bin.b_max_kpc)
+        );
+        if bin.n_rays == 0 {
+            lines.push(format!(
+                "{b_range} & 0 & \\nodata & \\nodata & \\nodata \\\\"
+            ));
+        } else {
+            let med = bin
+                .median_log_n
+                .map(|m| format!("${m:.2}$"))
+                .unwrap_or_else(|| "\\nodata".to_string());
+            let iqr = match (bin.p25_log_n, bin.p75_log_n) {
+                (Some(p25), Some(p75)) => format!("$[{p25:.2},\\,{p75:.2}]$"),
+                _ => "\\nodata".to_string(),
+            };
+            let fc_str = format_wilson_latex(bin.covering_fraction, bin.fc_ci68_lo, bin.fc_ci68_hi);
+            lines.push(format!(
+                "{b_range} & {} & {med} & {iqr} & {fc_str} \\\\",
+                bin.n_rays
+            ));
+        }
+    }
+
+    lines.push("\\hline".to_string());
+    if stats.total_rays == 0 {
+        lines.push("All & 0 & \\nodata & \\nodata & \\nodata \\\\".to_string());
+    } else {
+        let med = stats
+            .overall_median_log_n
+            .map(|m| format!("${m:.2}$"))
+            .unwrap_or_else(|| "\\nodata".to_string());
+        let iqr = match (stats.overall_p25_log_n, stats.overall_p75_log_n) {
+            (Some(p25), Some(p75)) => format!("$[{p25:.2},\\,{p75:.2}]$"),
+            _ => "\\nodata".to_string(),
+        };
+        let fc_str = format_wilson_latex(
+            stats.overall_covering_fraction,
+            stats.overall_fc_ci68_lo,
+            stats.overall_fc_ci68_hi,
+        );
+        lines.push(format!(
+            "All & {} & {med} & {iqr} & {fc_str} \\\\",
+            stats.total_rays
+        ));
+    }
+
+    lines.push("\\enddata".to_string());
+    lines.push(format!(
+        "\\tablecomments{{Radial ensemble statistics for {ion_esc} across {halo_esc}. Covering fraction $f_c$ is evaluated at $\\log_{{10}}(N / \\mathrm{{cm}}^{{-2}}) \\ge {:.2}$ with 68\\% ($1\\sigma$) Wilson score confidence intervals.}}",
+        stats.log_n_threshold
+    ));
+    lines.push("\\end{deluxetable}".to_string());
+    lines.join("\n")
+}
+
+fn escape_csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// Format [`RadialEnsembleStats`] as an RFC-4180 CSV radial summary table.
+pub fn format_radial_ensemble_csv(stats: &RadialEnsembleStats) -> String {
+    let mut lines = Vec::with_capacity(stats.bins.len() + 2);
+    lines.push(
+        "halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays,n_detected,median_log_n,p25_log_n,p75_log_n,iqr_log_n,covering_fraction,fc_ci68_lo,fc_ci68_hi"
+            .to_string(),
+    );
+    let halo_csv = escape_csv_field(&stats.halo_name);
+    let ion_csv = escape_csv_field(&stats.ion);
+
+    for bin in &stats.bins {
+        let fmt_opt = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
+        lines.push(format!(
+            "{},{},{:.4},{:.3},{:.3},{},{},{},{},{},{},{:.4},{:.4},{:.4}",
+            halo_csv,
+            ion_csv,
+            stats.log_n_threshold,
+            bin.b_min_kpc,
+            bin.b_max_kpc,
+            bin.n_rays,
+            bin.n_detected,
+            fmt_opt(bin.median_log_n),
+            fmt_opt(bin.p25_log_n),
+            fmt_opt(bin.p75_log_n),
+            fmt_opt(bin.iqr_log_n),
+            bin.covering_fraction,
+            bin.fc_ci68_lo,
+            bin.fc_ci68_hi,
+        ));
+    }
+
+    format!("{}\n", lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1764,5 +2183,154 @@ mod tests {
         // Short / empty input edge case
         let res_empty = compute_velocity_xcorr(&[], &[], &[], 100.0);
         assert_eq!(res_empty, VelocityXcorrResult::default());
+    }
+
+    #[test]
+    fn test_wilson_ci68_exact_boundaries_and_symmetry() {
+        // Empty sample
+        assert_eq!(wilson_ci68(0, 0), (0.0, 0.0));
+
+        // Zero detections out of n = 9: lo = 0, hi = z^2 / (n + z^2) = 1 / 10 = 0.1
+        let (lo0, hi0) = wilson_ci68(0, 9);
+        assert!(lo0.abs() < 1e-12, "Expected lo = 0 for k=0, got {lo0}");
+        assert!(
+            (hi0 - 0.1).abs() < 1e-12,
+            "Expected hi = 1/(9+1) = 0.1 for k=0, n=9, got {hi0}"
+        );
+
+        // 100% detections out of n = 9: lo = 9/10 = 0.9, hi = 1.0
+        let (lo1, hi1) = wilson_ci68(9, 9);
+        assert!(
+            (lo1 - 0.9).abs() < 1e-12,
+            "Expected lo = 0.9 for k=9, n=9, got {lo1}"
+        );
+        assert!((hi1 - 1.0).abs() < 1e-12, "Expected hi = 1 for k=n, got {hi1}");
+
+        // Symmetric midpoint k=5, n=10: center = 0.5, half = sqrt(0.25/10 + 0.25/100) / 1.1
+        let (lo_mid, hi_mid) = wilson_ci68(5, 10);
+        let expected_half = (0.025_f64 + 0.0025_f64).sqrt() / 1.1;
+        assert!((lo_mid - (0.5 - expected_half)).abs() < 1e-12);
+        assert!((hi_mid - (0.5 + expected_half)).abs() < 1e-12);
+        assert!(((lo_mid + hi_mid) * 0.5 - 0.5).abs() < 1e-12);
+
+        // Bounds ordering invariant across sample counts
+        for n in [1usize, 4, 12, 50] {
+            for k in 0..=n {
+                let p = (k as f64) / (n as f64);
+                let (lo, hi) = wilson_ci68(k, n);
+                assert!(
+                    (0.0..=1.0).contains(&lo) && (0.0..=1.0).contains(&hi),
+                    "Out of [0,1] for k={k}, n={n}: ({lo}, {hi})"
+                );
+                assert!(
+                    lo <= p + 1e-12 && p <= hi + 1e-12,
+                    "p={p} not enclosed in [{lo}, {hi}] for k={k}, n={n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_compute_radial_ensemble_stats_quantiles_and_bins() {
+        let samples = vec![
+            // Bin 0: [0, 50) -> logN = [13.8, 14.0, 14.4, 14.8] (all >= 13.5)
+            EnsembleSightlineSample { b_kpc: 10.0, log_n: 14.8 },
+            EnsembleSightlineSample { b_kpc: 25.0, log_n: 14.0 },
+            EnsembleSightlineSample { b_kpc: 35.0, log_n: 14.4 },
+            EnsembleSightlineSample { b_kpc: 49.9, log_n: 13.8 },
+            // Bin 1: [50, 100) -> logN = [13.0, 13.4, 13.6, 13.8, 14.2] (3/5 >= 13.5)
+            EnsembleSightlineSample { b_kpc: 50.0, log_n: 14.2 },
+            EnsembleSightlineSample { b_kpc: 60.0, log_n: 13.6 },
+            EnsembleSightlineSample { b_kpc: 70.0, log_n: 13.0 },
+            EnsembleSightlineSample { b_kpc: 85.0, log_n: 13.8 },
+            EnsembleSightlineSample { b_kpc: 95.0, log_n: 13.4 },
+            // Bin 2: [100, 150) -> empty
+            // Bin 3: [150, 200] (inclusive upper edge) -> logN = [12.8, 13.2] (0/2 >= 13.5)
+            EnsembleSightlineSample { b_kpc: 165.0, log_n: 12.8 },
+            EnsembleSightlineSample { b_kpc: 200.0, log_n: 13.2 },
+        ];
+
+        let stats = compute_radial_ensemble_stats(
+            "TNG50_sub488530",
+            "OVI",
+            &samples,
+            &[0.0, 50.0, 100.0, 150.0, 200.0],
+            13.5,
+        );
+
+        assert_eq!(stats.bins.len(), 4);
+        assert_eq!(stats.total_rays, 11);
+        assert_eq!(stats.total_detected, 7);
+
+        // Bin 0: sorted = [13.8, 14.0, 14.4, 14.8] -> p25=13.95, med=14.20, p75=14.50, IQR=0.55
+        let b0 = &stats.bins[0];
+        assert_eq!(b0.n_rays, 4);
+        assert_eq!(b0.n_detected, 4);
+        assert!((b0.p25_log_n.unwrap() - 13.95).abs() < 1e-9);
+        assert!((b0.median_log_n.unwrap() - 14.20).abs() < 1e-9);
+        assert!((b0.p75_log_n.unwrap() - 14.50).abs() < 1e-9);
+        assert!((b0.iqr_log_n.unwrap() - 0.55).abs() < 1e-9);
+        assert!((b0.covering_fraction - 1.0).abs() < 1e-12);
+        assert!((b0.fc_ci68_lo - 0.8).abs() < 1e-12);
+        assert!((b0.fc_ci68_hi - 1.0).abs() < 1e-12);
+
+        // Bin 1: sorted = [13.0, 13.4, 13.6, 13.8, 14.2] -> p25=13.4, med=13.6, p75=13.8, fc=0.6
+        let b1 = &stats.bins[1];
+        assert_eq!(b1.n_rays, 5);
+        assert_eq!(b1.n_detected, 3);
+        assert!((b1.p25_log_n.unwrap() - 13.4).abs() < 1e-9);
+        assert!((b1.median_log_n.unwrap() - 13.6).abs() < 1e-9);
+        assert!((b1.p75_log_n.unwrap() - 13.8).abs() < 1e-9);
+        assert!((b1.covering_fraction - 0.6).abs() < 1e-12);
+
+        // Bin 2: empty
+        let b2 = &stats.bins[2];
+        assert_eq!(b2.n_rays, 0);
+        assert!(b2.median_log_n.is_none());
+        assert_eq!(b2.covering_fraction, 0.0);
+
+        // Bin 3: inclusive upper edge 200.0 captured
+        let b3 = &stats.bins[3];
+        assert_eq!(b3.n_rays, 2);
+        assert_eq!(b3.n_detected, 0);
+        assert!((b3.median_log_n.unwrap() - 13.0).abs() < 1e-9);
+        assert!((b3.fc_ci68_lo - 0.0).abs() < 1e-12);
+        assert!((b3.fc_ci68_hi - (1.0 / 3.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_format_radial_ensemble_latex_and_csv() {
+        let samples = vec![
+            EnsembleSightlineSample { b_kpc: 15.0, log_n: 14.30 },
+            EnsembleSightlineSample { b_kpc: 30.0, log_n: 14.50 },
+            EnsembleSightlineSample { b_kpc: 45.0, log_n: 14.10 },
+            EnsembleSightlineSample { b_kpc: 120.0, log_n: 13.20 },
+            EnsembleSightlineSample { b_kpc: 140.0, log_n: 13.60 },
+        ];
+        let stats = compute_radial_ensemble_stats(
+            "TNG50_sub488530",
+            "OVI",
+            &samples,
+            &[0.0, 50.0, 100.0, 150.0],
+            13.5,
+        );
+
+        let tex = format_radial_ensemble_latex(&stats);
+        assert!(tex.contains("\\begin{deluxetable}{crccc}"));
+        assert!(tex.contains("\\end{deluxetable}"));
+        assert!(tex.contains("\\startdata"));
+        assert!(tex.contains("\\enddata"));
+        assert!(tex.contains("TNG50\\_sub488530"));
+        assert!(tex.contains("\\label{tab:radial_ovi}"));
+        assert!(tex.contains("$0\\text{--}50$ & 3 & $14.30$ & $[14.20,\\,14.40]$"));
+        assert!(tex.contains("$50\\text{--}100$ & 0 & \\nodata & \\nodata & \\nodata \\\\"));
+        assert!(tex.contains("68\\% ($1\\sigma$) Wilson score confidence intervals"));
+
+        let csv = format_radial_ensemble_csv(&stats);
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines.len(), 4, "Header + 3 radial bins expected");
+        assert!(csv_lines[0].starts_with("halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays"));
+        assert!(csv_lines[1].starts_with("TNG50_sub488530,OVI,13.5000,0.000,50.000,3,3,14.3000"));
+        assert!(csv_lines[2].starts_with("TNG50_sub488530,OVI,13.5000,50.000,100.000,0,0,,,,"));
     }
 }

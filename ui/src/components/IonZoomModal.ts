@@ -166,6 +166,7 @@ interface ZoomPalette {
   dv90Fill: string;
   dv90Stroke: string;
   dv90Text: string;
+  lsfCompareStroke: string;
   bandColor: Record<SpectralBand, string>;
   compColors: string[];
   cogTrackColors: [string, string, string];
@@ -177,6 +178,205 @@ interface ZoomPalette {
 }
 
 export type IonZoomViewMode = 'voigt' | 'cog';
+
+interface LsfComparePreset {
+  id: string;
+  label: string;
+  shortLabel: string;
+  resolvingPower: number;
+}
+
+const LSF_COMPARE_PRESETS: ReadonlyArray<LsfComparePreset> = [
+  { id: 'off', label: 'Off', shortLabel: 'Off', resolvingPower: 0 },
+  { id: '18000', label: 'HST/COS (18k)', shortLabel: 'HST/COS 18k', resolvingPower: 18000 },
+  { id: '45000', label: 'Keck/HIRES (45k)', shortLabel: 'HIRES 45k', resolvingPower: 45000 },
+  { id: '60000', label: 'HWO/LUMOS (60k)', shortLabel: 'HWO 60k', resolvingPower: 60000 },
+  { id: '3000', label: 'Athena X-IFU (3k)', shortLabel: 'X-IFU 3k', resolvingPower: 3000 },
+  { id: '100000', label: 'E-ELT (100k)', shortLabel: 'E-ELT 100k', resolvingPower: 100000 },
+];
+
+interface LsfCompareStats {
+  preset: LsfComparePreset;
+  fwhmKms: number;
+  activeFwhmKms: number;
+  cmpDv90: number;
+  activeDv90: number;
+  cmpTroughs: number;
+  activeTroughs: number;
+}
+
+function formatFwhmKms(fwhmKms: number): string {
+  if (!Number.isFinite(fwhmKms) || fwhmKms <= 0) return '0.0';
+  return fwhmKms >= 100 ? fwhmKms.toFixed(0) : fwhmKms.toFixed(1);
+}
+
+/**
+ * Convolve exact intrinsic absorption flux `exp(-tau_intrinsic)` on `vGrid`
+ * with a Gaussian LSF matching resolving power `R_cmp`
+ * (`FWHM_kms = c / R_cmp`, `sigma_kms = FWHM_kms / 2.35482`).
+ */
+function convolveFluxGaussianLsf(
+  vGrid: Float32Array,
+  intrinsicFlux: ArrayLike<number>,
+  resolvingPower: number,
+): Float32Array {
+  const n = Math.min(vGrid.length, intrinsicFlux.length);
+  const out = new Float32Array(n);
+  if (n === 0) return out;
+  if (n < 3 || !Number.isFinite(resolvingPower) || resolvingPower <= 0) {
+    for (let i = 0; i < n; i++) out[i] = Number(intrinsicFlux[i]);
+    return out;
+  }
+
+  const fwhmKms = C_KMS / resolvingPower;
+  const sigmaKms = fwhmKms * FWHM_TO_SIGMA;
+  const dvAvg = Math.abs(vGrid[n - 1] - vGrid[0]) / Math.max(1, n - 1);
+  if (!(dvAvg > 0) || sigmaKms < 0.15 * dvAvg) {
+    for (let i = 0; i < n; i++) out[i] = Number(intrinsicFlux[i]);
+    return out;
+  }
+
+  // Exact Gaussian kernel convolution with continuum-edge clamping
+  const sigmaPix = sigmaKms / dvAvg;
+  const halfW = Math.max(1, Math.min(Math.floor(n / 2), Math.ceil(4.5 * sigmaPix)));
+  const inv2s2 = 0.5 / (sigmaKms * sigmaKms);
+
+  // Fast path for uniform grids (standard 601-pixel velocity grid)
+  let isUniform = true;
+  const dvTol = 0.01 * dvAvg;
+  for (let i = 1; i < n; i++) {
+    if (Math.abs(Math.abs(vGrid[i] - vGrid[i - 1]) - dvAvg) > dvTol) {
+      isUniform = false;
+      break;
+    }
+  }
+
+  if (isUniform) {
+    const kernel = new Float64Array(halfW * 2 + 1);
+    let kSum = 0;
+    for (let k = -halfW; k <= halfW; k++) {
+      const dv = k * dvAvg;
+      const w = Math.exp(-dv * dv * inv2s2);
+      kernel[k + halfW] = w;
+      kSum += w;
+    }
+    const invKSum = kSum > 0 ? 1 / kSum : 1;
+    for (let j = 0; j < kernel.length; j++) kernel[j] *= invKSum;
+
+    for (let i = 0; i < n; i++) {
+      let acc = 0;
+      for (let k = -halfW; k <= halfW; k++) {
+        const idx = i + k < 0 ? 0 : i + k > n - 1 ? n - 1 : i + k;
+        const fVal = Number(intrinsicFlux[idx]);
+        acc += (Number.isFinite(fVal) ? fVal : 1.0) * kernel[k + halfW];
+      }
+      out[i] = acc;
+    }
+    return out;
+  }
+
+  // General non-uniform velocity grid fallback
+  const maxReach = 4.5 * sigmaKms;
+  for (let i = 0; i < n; i++) {
+    const vi = vGrid[i];
+    let acc = 0;
+    let wSum = 0;
+    for (let j = 0; j < n; j++) {
+      const dv = vGrid[j] - vi;
+      if (Math.abs(dv) > maxReach) continue;
+      const wPix =
+        j === 0
+          ? Math.abs(vGrid[1] - vGrid[0])
+          : j === n - 1
+            ? Math.abs(vGrid[n - 1] - vGrid[n - 2])
+            : 0.5 * Math.abs(vGrid[j + 1] - vGrid[j - 1]);
+      const w = Math.exp(-dv * dv * inv2s2) * Math.max(1e-6, wPix);
+      const fVal = Number(intrinsicFlux[j]);
+      acc += (Number.isFinite(fVal) ? fVal : 1.0) * w;
+      wSum += w;
+    }
+    out[i] = wSum > 0 ? acc / wSum : 1.0;
+  }
+  return out;
+}
+
+/**
+ * Count distinct resolved absorption troughs on a noiseless LSF-convolved
+ * continuum-normalized spectrum `F(v)` using a depth + prominence + FWHM separation criterion.
+ */
+function countResolvedTroughs(
+  vGrid: Float32Array,
+  flux: ArrayLike<number>,
+  fwhmKms: number,
+): number {
+  const n = Math.min(vGrid.length, flux.length);
+  if (n < 3) return 0;
+
+  const depth = new Float64Array(n);
+  let maxDepth = 0;
+  for (let i = 0; i < n; i++) {
+    const f = Number(flux[i]);
+    const d = Number.isFinite(f) ? Math.max(0, 1 - f) : 0;
+    depth[i] = d;
+    if (d > maxDepth) maxDepth = d;
+  }
+  const minDepth = 0.04;
+  if (maxDepth < minDepth) return 0;
+
+  // Detect local absorption-depth maxima (handling flat saturated plateaus cleanly)
+  const candidates: Array<{ idx: number; v: number; d: number }> = [];
+  let i = 1;
+  while (i < n - 1) {
+    if (depth[i] < minDepth) {
+      i++;
+      continue;
+    }
+    let j = i;
+    while (j + 1 < n - 1 && Math.abs(depth[j + 1] - depth[i]) <= 1e-4) {
+      j++;
+    }
+    if (depth[i] >= depth[i - 1] && depth[j] >= depth[j + 1] && (depth[i] > depth[i - 1] || depth[j] > depth[j + 1])) {
+      const mid = Math.floor((i + j) * 0.5);
+      candidates.push({ idx: mid, v: vGrid[mid], d: depth[mid] });
+    }
+    i = j + 1;
+  }
+
+  if (candidates.length <= 1) return candidates.length;
+
+  // Merge unresolved adjacent troughs iteratively (shallow saddle or sub-resolution spacing)
+  const minSepKms = Math.max(4.0, 0.7 * (Number.isFinite(fwhmKms) && fwhmKms > 0 ? fwhmKms : 5.0));
+  const minProm = 0.025;
+  const kept = [...candidates];
+
+  let merged = true;
+  while (merged && kept.length > 1) {
+    merged = false;
+    for (let k = 0; k < kept.length - 1; k++) {
+      const a = kept[k];
+      const b = kept[k + 1];
+      const i0 = Math.min(a.idx, b.idx);
+      const i1 = Math.max(a.idx, b.idx);
+      let saddleDepth = Math.min(a.d, b.d);
+      for (let p = i0 + 1; p < i1; p++) {
+        if (depth[p] < saddleDepth) saddleDepth = depth[p];
+      }
+      const prominence = Math.min(a.d, b.d) - saddleDepth;
+      const sep = Math.abs(b.v - a.v);
+      if (prominence < minProm || sep < minSepKms) {
+        if (a.d >= b.d) {
+          kept.splice(k + 1, 1);
+        } else {
+          kept.splice(k, 1);
+        }
+        merged = true;
+        break;
+      }
+    }
+  }
+
+  return kept.length;
+}
 
 const COG_B_VALUES: readonly [number, number, number] = [10, 25, 50];
 
@@ -1177,6 +1377,7 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     dv90Fill: isLight ? 'rgba(3, 105, 161, 0.085)' : 'rgba(56, 189, 248, 0.095)',
     dv90Stroke: isLight ? 'rgba(3, 105, 161, 0.60)' : 'rgba(56, 189, 248, 0.62)',
     dv90Text: isLight ? '#0369a1' : '#38bdf8',
+    lsfCompareStroke: isLight ? '#008663' : '#14d9b0',
     bandColor: isLight
       ? { UV: '#0369a1', EUV: '#6d28d9', 'X-ray': '#b45309' }
       : { UV: '#38bdf8', EUV: '#c084fc', 'X-ray': '#f59e0b' },
@@ -1716,6 +1917,11 @@ export class IonZoomModal {
   private subtitleEl!: HTMLElement;
   private metricsEl!: HTMLElement;
   private kinematicsEl!: HTMLElement;
+  private lsfComparePickerEl!: HTMLElement;
+  private lsfCompareSelectEl!: HTMLSelectElement;
+  private lsfCompareBarEl!: HTMLElement;
+  private lsfCompareMetricsEl!: HTMLElement;
+  private lsfCompareClearBtn!: HTMLButtonElement;
   private caliperBarEl!: HTMLElement;
   private caliperMetricsEl!: HTMLElement;
   private copyCaliperBtn!: HTMLButtonElement;
@@ -1762,6 +1968,9 @@ export class IonZoomModal {
   private showIntrinsic = true;
   private showModel = true;
   private showComponents = true;
+  private compareLsfPresetId = 'off';
+  private compareLsfFlux: Float32Array = new Float32Array(0);
+  private compareLsfStats: LsfCompareStats | null = null;
 
   private zoomRange: [number, number] | null = null;
   private hoverVel: number | null = null;
@@ -1859,6 +2068,7 @@ export class IonZoomModal {
     this.caliperWindow = a <= b ? [a, b] : [b, a];
     this.recomputeCaliperKinematics();
     this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
     if (this.openState) {
       this.draw();
     }
@@ -1869,6 +2079,7 @@ export class IonZoomModal {
     this.caliperKinematics = null;
     this.canvas.classList.remove('is-handle-hover');
     this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
     if (this.openState) {
       this.draw();
     }
@@ -2047,10 +2258,37 @@ export class IonZoomModal {
             <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only title="Toggle unconvolved intrinsic profile">Intrinsic</button>
             <button type="button" class="toggle-chip active" data-layer="model" data-voigt-only title="Toggle composite Voigt model">Voigt</button>
             <button type="button" class="toggle-chip active" data-layer="components" data-voigt-only title="Toggle dashed individual components">Comps</button>
+            <label
+              class="ion-zoom-lsf-picker"
+              data-zoom-lsf-picker
+              data-voigt-only
+              title="Convolve exact intrinsic absorption flux with another spectrograph LSF resolving power"
+            >
+              <span class="ion-zoom-lsf-label">Compare R:</span>
+              <select
+                class="ion-zoom-lsf-select mono"
+                data-zoom-lsf-compare
+                aria-label="Compare instrument LSF resolving power"
+              >
+                ${LSF_COMPARE_PRESETS.map(
+                  (p) => `<option value="${p.id}">${p.label}</option>`,
+                ).join('')}
+              </select>
+            </label>
           </div>
         </div>
 
         <div class="ion-zoom-kinematics-strip mono" data-zoom-kinematics></div>
+
+        <div class="ion-zoom-lsf-bar mono" data-zoom-lsf-readout hidden>
+          <div class="ion-zoom-lsf-metrics" data-slot="lsf-metrics"></div>
+          <button
+            type="button"
+            class="ion-zoom-lsf-clear"
+            data-zoom-lsf-clear
+            title="Clear LSF resolution comparison overlay"
+          >Off ×</button>
+        </div>
 
         <div class="ion-zoom-caliper-bar mono" data-zoom-caliper-readout hidden>
           <div class="ion-zoom-caliper-metrics" data-slot="caliper-metrics"></div>
@@ -2119,6 +2357,11 @@ export class IonZoomModal {
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.metricsEl = this.el.querySelector('[data-slot="metrics"]')!;
     this.kinematicsEl = this.el.querySelector('[data-zoom-kinematics]')!;
+    this.lsfComparePickerEl = this.el.querySelector('[data-zoom-lsf-picker]')!;
+    this.lsfCompareSelectEl = this.el.querySelector('[data-zoom-lsf-compare]')!;
+    this.lsfCompareBarEl = this.el.querySelector('[data-zoom-lsf-readout]')!;
+    this.lsfCompareMetricsEl = this.el.querySelector('[data-slot="lsf-metrics"]')!;
+    this.lsfCompareClearBtn = this.el.querySelector('[data-zoom-lsf-clear]')!;
     this.caliperBarEl = this.el.querySelector('[data-zoom-caliper-readout]')!;
     this.caliperMetricsEl = this.el.querySelector('[data-slot="caliper-metrics"]')!;
     this.copyCaliperBtn = this.el.querySelector('[data-zoom-copy-caliper]')!;
@@ -2181,6 +2424,16 @@ export class IonZoomModal {
     this.clearCaliperBtn.addEventListener('click', () => {
       uisfx.play('click');
       this.clearCaliper();
+    });
+
+    this.lsfCompareSelectEl.addEventListener('change', () => {
+      this.setCompareLsfPreset(this.lsfCompareSelectEl.value);
+      uisfx.play(this.compareLsfPresetId === 'off' ? 'toggle-off' : 'select');
+    });
+
+    this.lsfCompareClearBtn.addEventListener('click', () => {
+      uisfx.play('toggle-off');
+      this.setCompareLsfPreset('off');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((btn) => {
@@ -2329,6 +2582,7 @@ export class IonZoomModal {
             this.caliperWindow = [v0, v1];
             this.recomputeCaliperKinematics();
             this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
           }
         }
       }
@@ -2392,6 +2646,7 @@ export class IonZoomModal {
           this.caliperWindow = [v0, v1];
           this.recomputeCaliperKinematics();
           this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
           uisfx.play('select');
         }
       } else if (x1 - x0 >= 14) {
@@ -2689,6 +2944,7 @@ export class IonZoomModal {
     }
     this.resetZoomBtn.hidden = isCog || this.zoomRange === null;
     this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
   }
 
   private ensureCogDataForActiveIon(): void {
@@ -2898,6 +3154,106 @@ export class IonZoomModal {
     this.activeEwMilliA = spec.ewMilliA;
     this.recomputeActiveKinematics();
     this.recomputeCaliperKinematics();
+    this.recomputeCompareLsf();
+  }
+
+  private setCompareLsfPreset(presetId: string): void {
+    const valid = LSF_COMPARE_PRESETS.some((p) => p.id === presetId) ? presetId : 'off';
+    this.compareLsfPresetId = valid;
+    if (this.lsfCompareSelectEl.value !== valid) {
+      this.lsfCompareSelectEl.value = valid;
+    }
+    this.lsfComparePickerEl.classList.toggle('is-active', valid !== 'off');
+    this.recomputeCompareLsf();
+    this.syncCompareLsfReadout();
+    if (this.openState) {
+      this.resizeCanvas();
+    }
+  }
+
+  private recomputeCompareLsf(): void {
+    if (!this.context) {
+      this.compareLsfFlux = new Float32Array(0);
+      this.compareLsfStats = null;
+      return;
+    }
+    const preset = LSF_COMPARE_PRESETS.find((p) => p.id === this.compareLsfPresetId);
+    if (!preset || preset.resolvingPower <= 0) {
+      this.compareLsfFlux = new Float32Array(0);
+      this.compareLsfStats = null;
+      return;
+    }
+    const { spec, state } = this.context;
+    const n = spec.velocity.length;
+    if (n < 3) {
+      this.compareLsfFlux = new Float32Array(0);
+      this.compareLsfStats = null;
+      return;
+    }
+
+    // Use exact unconvolved intrinsic flux exp(-tau_intrinsic) when present
+    const intrinsicFlux: ArrayLike<number> =
+      spec.intrinsic.length === n ? spec.intrinsic : this.getActiveFluxSource(spec);
+
+    const cmpFlux = convolveFluxGaussianLsf(spec.velocity, intrinsicFlux, preset.resolvingPower);
+    const activeLsfFlux = convolveFluxGaussianLsf(spec.velocity, intrinsicFlux, this.activeR);
+    this.compareLsfFlux = cmpFlux;
+
+    const atom = getAtomicParams(spec);
+    const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
+    const snr = state.spectraControls.snr;
+    const cmpKin = computeKinematics(spec.velocity, cmpFlux, atomLine.lambda0A, atomLine.fOsc, snr);
+    const actKin = computeKinematics(spec.velocity, activeLsfFlux, atomLine.lambda0A, atomLine.fOsc, snr);
+
+    const fwhmKms = C_KMS / preset.resolvingPower;
+    const activeFwhmKms = C_KMS / Math.max(1, this.activeR);
+    const cmpTroughs = countResolvedTroughs(spec.velocity, cmpFlux, fwhmKms);
+    const activeTroughs = countResolvedTroughs(spec.velocity, activeLsfFlux, activeFwhmKms);
+
+    this.compareLsfStats = {
+      preset,
+      fwhmKms,
+      activeFwhmKms,
+      cmpDv90: cmpKin.dv90Kms,
+      activeDv90: actKin.dv90Kms,
+      cmpTroughs,
+      activeTroughs,
+    };
+  }
+
+  private syncCompareLsfReadout(): void {
+    const stats = this.compareLsfStats;
+    const active = this.viewMode === 'voigt' && stats !== null;
+    this.lsfComparePickerEl.classList.toggle('is-active', this.compareLsfPresetId !== 'off');
+    this.lsfCompareBarEl.hidden = !active;
+    if (!active || !stats) {
+      this.lsfCompareMetricsEl.textContent = '';
+      return;
+    }
+
+    const fwhmStr = formatFwhmKms(stats.fwhmKms);
+    const actFwhmStr = formatFwhmKms(stats.activeFwhmKms);
+    const dDv = stats.cmpDv90 - stats.activeDv90;
+    const dDvStr = `${dDv >= 0 ? '+' : ''}${dDv.toFixed(1)} km/s`;
+    const dTrough = stats.cmpTroughs - stats.activeTroughs;
+    const troughDiffTag =
+      dTrough === 0
+        ? 'same troughs'
+        : dTrough > 0
+          ? `+${dTrough} resolved`
+          : `${dTrough} blended`;
+
+    this.lsfCompareMetricsEl.innerHTML = `
+      <span class="ion-zoom-lsf-swatch" aria-hidden="true"></span>
+      <span class="ion-zoom-lsf-tag">${stats.preset.label}</span>
+      <span>FWHM <strong>${fwhmStr}</strong> vs <strong>${actFwhmStr}</strong> km/s</span>
+      <span class="ion-zoom-lsf-sep" aria-hidden="true"></span>
+      <span>Δv<sub>90</sub> <strong>${stats.cmpDv90.toFixed(1)}</strong> vs <strong>${stats.activeDv90.toFixed(1)}</strong> km/s</span>
+      <span class="ion-zoom-lsf-delta">${dDvStr}</span>
+      <span class="ion-zoom-lsf-sep" aria-hidden="true"></span>
+      <span>Troughs <strong>${stats.cmpTroughs}</strong> vs <strong>${stats.activeTroughs}</strong></span>
+      <span class="ion-zoom-lsf-delta">${troughDiffTag}</span>
+    `;
   }
 
   private getActiveFluxSource(spec: IonSpectrum): ArrayLike<number> {
@@ -3328,6 +3684,7 @@ export class IonZoomModal {
     }
 
     this.syncCaliperReadout();
+    this.syncCompareLsfReadout();
 
     this.tableMetaEl.textContent =
       this.viewMode === 'cog'
@@ -3441,6 +3798,10 @@ export class IonZoomModal {
     const idx = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
     const fObs = spec.noisy.length === n ? spec.noisy[idx] : spec.intrinsic[idx] ?? 1;
     const fMod = this.activeModelFlux[idx] ?? 1;
+    const cmpSuffix =
+      this.compareLsfStats && this.compareLsfFlux.length === n
+        ? `   ${this.compareLsfStats.preset.shortLabel} = ${this.compareLsfFlux[idx].toFixed(3)}`
+        : '';
     const tau = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
     const res = this.residualsNorm[idx] ?? 0;
 
@@ -3448,9 +3809,9 @@ export class IonZoomModal {
       const atom = getAtomicParams(spec);
       const lam = velocityToRestWavelength(vKms, atom.lam0A);
       const lamDec = atom.lam0A >= 100 ? 3 : 4;
-      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `λ_rest = ${lam.toFixed(lamDec)} Å (v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s)   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     } else {
-      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
+      this.hudEl.textContent = `v = ${vKms >= 0 ? '+' : ''}${vKms.toFixed(1)} km/s   F = ${fObs.toFixed(3)} (mod ${fMod.toFixed(3)})${cmpSuffix}   τ = ${tau.toFixed(3)}   O−C = ${res >= 0 ? '+' : ''}${res.toFixed(2)}σ`;
     }
     this.hudEl.classList.add('visible');
   }
@@ -4780,6 +5141,30 @@ export class IonZoomModal {
       if (started) ctx.stroke();
     }
 
+    // 6) Multi-instrument Gaussian LSF comparison overlay (Okabe-Ito CVD-safe dashed cyan/teal)
+    if (this.compareLsfStats && this.compareLsfFlux.length === n) {
+      ctx.save();
+      ctx.strokeStyle = pal.lsfCompareStroke;
+      ctx.lineWidth = 2.05;
+      ctx.lineJoin = 'round';
+      ctx.setLineDash([7, 4]);
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < n; i++) {
+        if (v[i] < vMin - 20 || v[i] > vMax + 20) continue;
+        const py = mapF(this.compareLsfFlux[i]);
+        if (!started) {
+          ctx.moveTo(xs[i], py);
+          started = true;
+        } else {
+          ctx.lineTo(xs[i], py);
+        }
+      }
+      if (started) ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // Translucent amber/gold EW/AOD caliper region + vertical edge handles on top panel
     if (this.caliperWindow) {
       const cx0 = mapX(this.caliperWindow[0]);
@@ -4889,14 +5274,32 @@ export class IonZoomModal {
       ctx.stroke();
     }
 
-    // Subtle inline legend inside top-left of top panel
+    // Subtle inline legend inside bottom-left of top panel
     ctx.save();
+    const hasCmpOverlay = Boolean(this.compareLsfStats && this.compareLsfFlux.length === n);
     const legItems: Array<{ label: string; color: string; dashed?: boolean; thick?: boolean }> = [];
-    if (this.showObs) legItems.push({ label: 'Obs (steps-mid)', color: pal.obsStepStroke });
-    if (this.showModel) legItems.push({ label: 'Composite Voigt', color: pal.modelStroke, thick: true });
+    if (this.showObs) {
+      legItems.push({ label: hasCmpOverlay ? 'Obs' : 'Obs (steps-mid)', color: pal.obsStepStroke });
+    }
+    if (this.showModel) {
+      legItems.push({
+        label: hasCmpOverlay ? 'Voigt' : 'Composite Voigt',
+        color: pal.modelStroke,
+        thick: true,
+      });
+    }
+    if (hasCmpOverlay && this.compareLsfStats) {
+      const fwhmStr = formatFwhmKms(this.compareLsfStats.fwhmKms);
+      legItems.push({
+        label: `${this.compareLsfStats.preset.shortLabel} (FWHM ${fwhmStr} km/s)`,
+        color: pal.lsfCompareStroke,
+        dashed: true,
+        thick: true,
+      });
+    }
     if (this.showComponents && this.decomposed.length > 0) {
       legItems.push({
-        label: `Components (${this.decomposed.length})`,
+        label: hasCmpOverlay ? `Comps (${this.decomposed.length})` : `Components (${this.decomposed.length})`,
         color: pal.compColors[0],
         dashed: true,
       });

@@ -2,13 +2,17 @@
 //! - `cgs serve --port 8790 --snapshot <path|demo-cgm>`
 //! - `cgs bench --cells 200000 --resolution 128`
 //! - `cgs raycast --snapshot <path|demo-cgm> --origin 25,0,-200 --direction 0,0,1 --length 400 [--latex|--json]`
+//! - `cgs radial-stats --snapshot <path|demo-cgm> --ion OVI --threshold 13.5 --bins 0,50,100,150,200 [--latex|--csv]`
 
 use cgs_core::{
-    compute_kinematics, synthesize_all_16_ions, voxelize_cube, GasSnapshot, RaySpec, SpatialIndex,
-    SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
+    compute_kinematics, compute_radial_ensemble_stats, format_radial_ensemble_csv,
+    format_radial_ensemble_latex, synthesize_all_16_ions, voxelize_cube, EnsembleSightlineSample,
+    GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex, SpectrumKinematics,
+    SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
 };
 use cgs_server::{serve, AppState};
 use clap::{Parser, Subcommand};
+use std::f64::consts::TAU;
 use std::time::Instant;
 use tracing_subscriber::EnvFilter;
 
@@ -84,6 +88,39 @@ enum Commands {
         /// Output publication-ready LaTeX tabular of 16-ion observational kinematics.
         #[arg(long, default_value_t = false)]
         latex: bool,
+    },
+    /// Compute binned radial ensemble column-density and covering-fraction statistics across a halo.
+    RadialStats {
+        /// Snapshot path (.hdf5, .npz, .cgs-snap) or preset (demo-cgm, demo-icm, demo-ism, demo-igm).
+        #[arg(short, long, default_value = "demo-cgm")]
+        snapshot: String,
+        /// Cell count when loading a synthetic demo preset.
+        #[arg(long, default_value_t = 50_000)]
+        demo_cells: usize,
+        /// Canonical ion name (e.g., HI, MgII, CIV, OVI, NeVIII, OVII, OVIII, FeXVII).
+        #[arg(long, default_value = "OVI")]
+        ion: String,
+        /// Covering fraction column-density threshold log10(N / cm^-2).
+        #[arg(long, default_value_t = 13.5)]
+        threshold: f64,
+        /// Impact-parameter bin edges in kpc (comma-separated, e.g. "0,50,100,150,200") or integer bin count (e.g. "5").
+        #[arg(long, default_value = "0,50,100,150,200")]
+        bins: String,
+        /// Number of azimuthal sightlines sampled per radial bin.
+        #[arg(long, default_value_t = 8)]
+        rays_per_bin: usize,
+        /// Ray path length along the line of sight in kpc.
+        #[arg(long, default_value_t = 400.0)]
+        length: f64,
+        /// Output ready-to-paste ApJ AASTeX deluxetable LaTeX.
+        #[arg(long, default_value_t = false)]
+        latex: bool,
+        /// Output RFC-4180 CSV radial summary table.
+        #[arg(long, default_value_t = false)]
+        csv: bool,
+        /// Output structured JSON radial statistics.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 }
 
@@ -248,6 +285,101 @@ fn load_snap(target: &str, demo_cells: usize) -> Result<GasSnapshot, Box<dyn std
     } else {
         Ok(GasSnapshot::load_from_path(target)?)
     }
+}
+
+/// Parse `--bins` as either comma-separated impact-parameter edges in kpc (e.g. `"0,50,100,150,200"`)
+/// or a single positive bin count (e.g. `"5"`), returning ascending bin edges in kpc.
+fn parse_radial_bins(spec: &str, default_max_kpc: f64) -> Result<Vec<f64>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("Empty --bins specification".to_string());
+    }
+    if trimmed.contains(',') {
+        let mut edges = Vec::new();
+        for part in trimmed.split(',') {
+            let v = part
+                .trim()
+                .parse::<f64>()
+                .map_err(|e| format!("Invalid bin edge '{part}': {e}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Bin edge must be finite and >= 0, got {v}"));
+            }
+            edges.push(v);
+        }
+        edges.sort_by(|a, b| a.total_cmp(b));
+        edges.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
+        if edges.len() < 2 {
+            return Err("Expected at least 2 distinct bin edges in --bins".to_string());
+        }
+        return Ok(edges);
+    }
+
+    let count = trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("Invalid --bins '{trimmed}' (expected comma-separated edges or bin count)"))?;
+    if !(1..=24).contains(&count) {
+        return Err(format!("Bin count must be between 1 and 24, got {count}"));
+    }
+    let max_b = default_max_kpc.max(50.0);
+    Ok((0..=count)
+        .map(|i| (i as f64) * max_b / (count as f64))
+        .collect())
+}
+
+/// Cast an azimuthally stratified radial ensemble of sightlines through `snap`
+/// and compute binned radial statistics for `ion_name`.
+fn run_radial_stats_on_snapshot(
+    snap: &GasSnapshot,
+    ion_name: &str,
+    bin_edges: &[f64],
+    threshold: f64,
+    rays_per_bin: usize,
+    length_kpc: f64,
+) -> Result<RadialEnsembleStats, String> {
+    let ion_id = IonId::from_name(ion_name).ok_or_else(|| {
+        format!("Unknown ion '{ion_name}' (examples: HI, MgII, CIV, OVI, NeVIII, OVII, OVIII, FeXVII)")
+    })?;
+    if bin_edges.len() < 2 {
+        return Err("At least 2 bin edges are required".to_string());
+    }
+    let n_per_bin = rays_per_bin.max(1);
+    let idx = SpatialIndex::build(snap);
+    let half_len = 0.5 * length_kpc.max(10.0);
+    let mut samples = Vec::with_capacity((bin_edges.len() - 1) * n_per_bin);
+
+    for (bin_idx, win) in bin_edges.windows(2).enumerate() {
+        let b0 = win[0];
+        let b1 = win[1];
+        for k in 0..n_per_bin {
+            let frac = ((k as f64) + 0.5) / (n_per_bin as f64);
+            let b_kpc = b0 + frac * (b1 - b0);
+            let phi = TAU * (((k as f64) + 0.37 * (bin_idx as f64)) / (n_per_bin as f64));
+            let ray = RaySpec {
+                origin_kpc: [b_kpc * phi.cos(), b_kpc * phi.sin(), -half_len],
+                direction: [0.0, 0.0, 1.0],
+                length_kpc: length_kpc.max(10.0),
+                step_kpc: None,
+                num_samples: Some(256),
+                redshift: Some(snap.meta.redshift),
+            };
+            let rc = idx.cast_ray(snap, &ray);
+            let col = rc.column_densities_cm2[ion_id.index()];
+            let log_n = if col.is_finite() && col > 0.0 {
+                col.log10()
+            } else {
+                0.0
+            };
+            samples.push(EnsembleSightlineSample { b_kpc, log_n });
+        }
+    }
+
+    Ok(compute_radial_ensemble_stats(
+        &snap.meta.name,
+        ion_id.spec().name,
+        &samples,
+        bin_edges,
+        threshold,
+    ))
 }
 
 #[tokio::main]
@@ -434,6 +566,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+
+        Commands::RadialStats {
+            snapshot,
+            demo_cells,
+            ion,
+            threshold,
+            bins,
+            rays_per_bin,
+            length,
+            latex,
+            csv,
+            json,
+        } => {
+            let snap = load_snap(&snapshot, demo_cells)?;
+            let default_max = (0.5 * snap.meta.box_size_kpc).clamp(50.0, 250.0);
+            let edges = parse_radial_bins(&bins, default_max)?;
+            let stats = run_radial_stats_on_snapshot(
+                &snap,
+                &ion,
+                &edges,
+                threshold,
+                rays_per_bin,
+                length,
+            )?;
+
+            if latex {
+                println!("{}", format_radial_ensemble_latex(&stats));
+            } else if csv {
+                print!("{}", format_radial_ensemble_csv(&stats));
+            } else if json {
+                println!("{}", serde_json::to_string_pretty(&stats)?);
+            } else {
+                println!(
+                    "Halo: {} | Ion: {} | Threshold: log N >= {:.2} | Total Rays: {}",
+                    stats.halo_name, stats.ion, stats.log_n_threshold, stats.total_rays
+                );
+                println!(
+                    "{:<14} {:>6} {:>10} {:>18} {:>20}",
+                    "b [kpc]", "N_rays", "Med logN", "IQR [p25, p75]", "f_c (68% Wilson)"
+                );
+                for bin in &stats.bins {
+                    let range = format!("{:.0}-{:.0}", bin.b_min_kpc, bin.b_max_kpc);
+                    if bin.n_rays == 0 {
+                        println!("{:<14} {:>6} {:>10} {:>18} {:>20}", range, 0, "---", "---", "---");
+                    } else {
+                        let med = bin
+                            .median_log_n
+                            .map(|v| format!("{v:.2}"))
+                            .unwrap_or_else(|| "---".to_string());
+                        let iqr = match (bin.p25_log_n, bin.p75_log_n) {
+                            (Some(p25), Some(p75)) => format!("[{p25:.2}, {p75:.2}]"),
+                            _ => "---".to_string(),
+                        };
+                        let fc = format!(
+                            "{:.2} (+{:.2}/-{:.2})",
+                            bin.covering_fraction,
+                            (bin.fc_ci68_hi - bin.covering_fraction).max(0.0),
+                            (bin.covering_fraction - bin.fc_ci68_lo).max(0.0)
+                        );
+                        println!(
+                            "{:<14} {:>6} {:>10} {:>18} {:>20}",
+                            range, bin.n_rays, med, iqr, fc
+                        );
+                    }
+                }
+            }
+        }
     }
 
     Ok(())
@@ -526,5 +725,97 @@ mod tests {
         assert!((b - 25.0).abs() < 1e-12);
         let b_diag = ray_impact_parameter_kpc([30.0, 40.0, -150.0], [0.0, 0.0, 2.0]);
         assert!((b_diag - 50.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_cli_parse_radial_stats_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "cgs",
+            "radial-stats",
+            "--ion",
+            "OVI",
+            "--threshold",
+            "13.5",
+            "--bins",
+            "0,50,100,150,200",
+            "--latex",
+        ])
+        .expect("radial-stats CLI flags should parse");
+
+        match parsed.command {
+            Commands::RadialStats {
+                ion,
+                threshold,
+                bins,
+                latex,
+                csv,
+                ..
+            } => {
+                assert_eq!(ion, "OVI");
+                assert!((threshold - 13.5).abs() < 1e-12);
+                assert_eq!(bins, "0,50,100,150,200");
+                assert!(latex);
+                assert!(!csv);
+            }
+            _ => panic!("Expected RadialStats subcommand"),
+        }
+
+        let parsed_csv = Cli::try_parse_from([
+            "cgs",
+            "radial-stats",
+            "--ion",
+            "HI",
+            "--threshold",
+            "15.0",
+            "--bins",
+            "4",
+            "--csv",
+        ])
+        .expect("radial-stats --csv flags should parse");
+
+        match parsed_csv.command {
+            Commands::RadialStats {
+                ion,
+                threshold,
+                bins,
+                latex,
+                csv,
+                ..
+            } => {
+                assert_eq!(ion, "HI");
+                assert!((threshold - 15.0).abs() < 1e-12);
+                assert_eq!(bins, "4");
+                assert!(!latex);
+                assert!(csv);
+            }
+            _ => panic!("Expected RadialStats subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_radial_stats_execution_latex_and_csv() {
+        let edges = parse_radial_bins("0,50,100,150", 200.0).expect("parse edges");
+        assert_eq!(edges, vec![0.0, 50.0, 100.0, 150.0]);
+
+        let auto_edges = parse_radial_bins("4", 200.0).expect("parse count");
+        assert_eq!(auto_edges, vec![0.0, 50.0, 100.0, 150.0, 200.0]);
+
+        let snap = GasSnapshot::generate_synthetic_cgm(1500, 42);
+        let stats = run_radial_stats_on_snapshot(&snap, "OVI", &edges, 13.5, 4, 300.0)
+            .expect("radial-stats should run on synthetic CGM snapshot");
+
+        assert_eq!(stats.ion, "OVI");
+        assert_eq!(stats.bins.len(), 3);
+        assert_eq!(stats.total_rays, 12);
+        assert!(stats.bins.iter().all(|b| b.n_rays == 4));
+
+        let tex = format_radial_ensemble_latex(&stats);
+        assert!(tex.contains("\\begin{deluxetable}{crccc}"));
+        assert!(tex.contains("\\startdata"));
+        assert!(tex.contains("\\end{deluxetable}"));
+
+        let csv = format_radial_ensemble_csv(&stats);
+        assert_eq!(csv.lines().count(), 4);
+        assert!(csv.starts_with("halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays"));
     }
 }
