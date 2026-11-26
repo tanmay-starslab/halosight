@@ -1044,6 +1044,73 @@ pub fn compute_cloudy_ion_ratio(
     })
 }
 
+/// Single ion fraction entry at a queried `(log10 nH, log10 T, z)` phase-space point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonFractionPoint {
+    pub ion: String,
+    pub f_ion: f64,
+    pub log_f_ion: f64,
+}
+
+/// Exact 16-ion CLOUDY c17.03 ionization fraction vector at `(log10 nH, log10 T, z)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyIonFractionsResponse {
+    pub log_nh: f64,
+    pub log_t: f64,
+    pub z: f64,
+    pub fractions: Vec<IonFractionPoint>,
+}
+
+/// Evaluate all 16 CLOUDY c17.03 ionization fractions at `(log10 nH, log10 T, z)` (at solar
+/// metallicity `log10 Z/Z_sun = 0.0`) via exact trilinear interpolation over `(z, log10 nH, log10 T)`
+/// from the embedded `cloudy_ions_16.bin` lookup table.
+///
+/// Out-of-bounds coordinates are gracefully clamped to valid table limits
+/// (`log_nh in [-7, +4]`, `log_t in [3, 9]`, `z in [0, 3]`).
+pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
+    let log_nh_eff = if log_nh.is_finite() {
+        log_nh.clamp(NH_MIN, NH_MAX)
+    } else {
+        NH_MIN
+    };
+    let log_t_eff = if log_t.is_finite() {
+        log_t.clamp(T_MIN, T_MAX)
+    } else {
+        T_MIN
+    };
+    let z_eff = if z.is_finite() {
+        z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
+    } else {
+        0.0
+    };
+
+    let coords = InterpCoords4D::from_log(log_nh_eff, 0.0, log_t_eff, z_eff);
+    let mut fractions = Vec::with_capacity(NUM_IONS);
+
+    for (idx, spec) in ION_SPECS.iter().enumerate() {
+        let (f_ion, log_f_ion) = match coords.eval_log10_fraction(idx) {
+            None => (0.0, LOGF_MIN),
+            Some(log_f) if log_f <= LOGF_MIN + 1e-12 => (0.0, LOGF_MIN),
+            Some(log_f) => {
+                let log_f_clamped = log_f.clamp(LOGF_MIN, LOGF_MAX);
+                (10.0_f64.powf(log_f_clamped).clamp(0.0, 1.0), log_f_clamped)
+            }
+        };
+        fractions.push(IonFractionPoint {
+            ion: spec.name.to_string(),
+            f_ion,
+            log_f_ion,
+        });
+    }
+
+    CloudyIonFractionsResponse {
+        log_nh: log_nh_eff,
+        log_t: log_t_eff,
+        z: z_eff,
+        fractions,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1335,6 +1402,119 @@ mod tests {
             assert!((-8.0..=8.0).contains(&r.pie_ratio_max));
             assert!(r.cie_ratio_min <= r.cie_ratio_peak && r.cie_ratio_peak <= r.cie_ratio_max);
             assert!(r.pie_ratio_min <= r.pie_ratio_peak && r.pie_ratio_peak <= r.pie_ratio_max);
+        }
+    }
+
+    #[test]
+    fn test_evaluate_all_ion_fractions_returns_all_16_finite_bounds() {
+        let resp = evaluate_all_ion_fractions(-3.8, 5.45, 0.0);
+        assert_eq!(resp.fractions.len(), NUM_IONS);
+        assert!((resp.log_nh - (-3.8)).abs() < 1e-12);
+        assert!((resp.log_t - 5.45).abs() < 1e-12);
+        assert!((resp.z - 0.0).abs() < 1e-12);
+
+        for (entry, spec) in resp.fractions.iter().zip(ION_SPECS.iter()) {
+            assert_eq!(entry.ion, spec.name);
+            assert!(
+                entry.f_ion.is_finite() && (0.0..=1.0).contains(&entry.f_ion),
+                "Ion {} returned invalid f_ion={}",
+                entry.ion,
+                entry.f_ion
+            );
+            assert!(
+                entry.log_f_ion.is_finite() && (LOGF_MIN..=LOGF_MAX).contains(&entry.log_f_ion),
+                "Ion {} returned invalid log_f_ion={}",
+                entry.ion,
+                entry.log_f_ion
+            );
+        }
+
+        // Verify graceful clamping of out-of-range coordinates
+        let clamped = evaluate_all_ion_fractions(-25.0, 14.0, 8.5);
+        assert_eq!(clamped.log_nh, NH_MIN);
+        assert_eq!(clamped.log_t, T_MAX);
+        assert_eq!(clamped.z, REDSHIFT_GRID[Z_RED_LEN - 1]);
+        assert_eq!(clamped.fractions.len(), NUM_IONS);
+    }
+
+    #[test]
+    fn test_evaluate_all_ion_fractions_cool_dense_neutral_gas() {
+        let resp = evaluate_all_ion_fractions(0.0, 3.8, 0.0);
+        assert_eq!(resp.fractions.len(), NUM_IONS);
+
+        let hi = resp
+            .fractions
+            .iter()
+            .find(|p| p.ion == "HI")
+            .expect("HI fraction");
+        let ovii = resp
+            .fractions
+            .iter()
+            .find(|p| p.ion == "OVII")
+            .expect("OVII fraction");
+
+        assert!(
+            hi.f_ion > 0.5,
+            "Cool dense gas (log_nh=0, log_t=3.8) should have high neutral HI > 0.5, got {}",
+            hi.f_ion
+        );
+        assert!(
+            ovii.f_ion < 1e-4,
+            "Cool dense gas (log_nh=0, log_t=3.8) should have near-zero OVII < 1e-4, got {}",
+            ovii.f_ion
+        );
+    }
+
+    #[test]
+    fn test_evaluate_all_ion_fractions_warm_hot_and_hot_cie_gas() {
+        // Warm-hot CIE gas: strong O VI
+        let warm_hot = evaluate_all_ion_fractions(-2.0, 5.45, 0.0);
+        let ovi = warm_hot
+            .fractions
+            .iter()
+            .find(|p| p.ion == "OVI")
+            .expect("OVI fraction");
+        assert!(
+            ovi.f_ion > 0.1,
+            "Warm-hot CIE gas (log_nh=-2.0, log_t=5.45) should have strong OVI > 0.1, got {}",
+            ovi.f_ion
+        );
+
+        // Hot virial gas: strong O VII
+        let hot = evaluate_all_ion_fractions(-2.0, 6.1, 0.0);
+        let ovii = hot
+            .fractions
+            .iter()
+            .find(|p| p.ion == "OVII")
+            .expect("OVII fraction");
+        assert!(
+            ovii.f_ion > 0.5,
+            "Hot CIE gas (log_nh=-2.0, log_t=6.1) should have strong OVII > 0.5, got {}",
+            ovii.f_ion
+        );
+    }
+
+    #[test]
+    fn test_evaluate_all_ion_fractions_matches_single_cloudy_lookup() {
+        let log_nh = -3.8;
+        let log_t = 5.45;
+        let z = 0.75;
+        let resp = evaluate_all_ion_fractions(log_nh, log_t, z);
+        for (entry, ion) in resp.fractions.iter().zip(ALL_IONS.iter()) {
+            let direct = ion_fraction_cloudy(
+                *ion,
+                10.0_f64.powf(log_nh),
+                10.0_f64.powf(log_t),
+                1.0,
+                z,
+            );
+            assert!(
+                (entry.f_ion - direct).abs() < 1e-12,
+                "Mismatch for {:?}: batch={} vs direct={}",
+                ion,
+                entry.f_ion,
+                direct
+            );
         }
     }
 }

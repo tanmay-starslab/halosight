@@ -228,6 +228,14 @@ function ensureAnalysisStyles(): void {
       .analysis-root .analysis-toolbar-group {
         gap: 4px;
       }
+      .analysis-root .analysis-toolbar .segmented {
+        height: 24px;
+      }
+      .analysis-root .analysis-toolbar .segmented-btn {
+        height: 18px;
+        padding: 0 5px;
+        font-size: 11px;
+      }
       .analysis-root .analysis-field {
         gap: 3px;
         font-size: 11px;
@@ -279,6 +287,7 @@ function ensureAnalysisStyles(): void {
 }
 
 export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los';
+type AnalysisPhaseColorMode = PhaseColorMode | 'fion';
 
 export interface LosProfileSample {
   s_kpc: number;
@@ -531,7 +540,7 @@ export interface CloudyIonLocusResponse {
 
 type CloudyContourPolyline = Array<[number, number]>;
 
-interface CloudyIonLocusSlice {
+export interface CloudyIonLocusSlice {
   ion: string;
   z: number;
   logNhAxis: number[];
@@ -674,6 +683,43 @@ function sampleCloudyGrid(slice: CloudyIonLocusSlice, logNh: number, logT: numbe
   const v01 = slice.values[row1 + iNh];
   const v11 = slice.values[row1 + iNh + 1];
   return (1 - fy) * ((1 - fx) * v00 + fx * v10) + fy * ((1 - fx) * v01 + fx * v11);
+}
+
+/**
+ * Fast exact bilinear interpolation of CLOUDY c17.03 ionization fraction f_ion(log n_H, log T)
+ * over the cached /api/cloudy/ion-locus 2D grid. Clamps queries smoothly to grid bounds and
+ * returns null when no locus is loaded or coordinates are non-finite.
+ */
+export function sampleCloudyFion(
+  locus: CloudyIonLocusSlice | null | undefined,
+  logNh: number,
+  logT: number,
+): number | null {
+  if (!locus || locus.nNh < 2 || locus.nT < 2) return null;
+  if (!Number.isFinite(logNh) || !Number.isFinite(logT)) return null;
+
+  const clampAxis = (axis: number[], val: number): number => {
+    const first = axis[0];
+    const last = axis[axis.length - 1];
+    return first <= last
+      ? Math.max(first, Math.min(last, val))
+      : Math.max(last, Math.min(first, val));
+  };
+
+  const bx = findAxisBracket(locus.logNhAxis, clampAxis(locus.logNhAxis, logNh));
+  const by = findAxisBracket(locus.logTAxis, clampAxis(locus.logTAxis, logT));
+  if (!bx || !by) return null;
+
+  const { idx: iNh, frac: fx } = bx;
+  const { idx: iT, frac: fy } = by;
+  const row0 = iT * locus.nNh;
+  const row1 = (iT + 1) * locus.nNh;
+  const v00 = locus.values[row0 + iNh];
+  const v10 = locus.values[row0 + iNh + 1];
+  const v01 = locus.values[row1 + iNh];
+  const v11 = locus.values[row1 + iNh + 1];
+  const f = (1 - fy) * ((1 - fx) * v00 + fx * v10) + fy * ((1 - fx) * v01 + fx * v11);
+  return Number.isFinite(f) ? Math.max(0, Math.min(1, f)) : null;
 }
 
 function smoothstep(edge0: number, edge1: number, x: number): number {
@@ -1462,6 +1508,38 @@ function metallicityColor(logZ: number, isLight: boolean): string {
   return `rgb(${r},${g},${b})`;
 }
 
+/** Perceptually uniform viridis-teal ramp for CLOUDY c17.03 ionization fraction f_ion in [0, fScaleMax]. */
+function fionColor(fVal: number | null, fScaleMax: number, isLight: boolean): string {
+  if (fVal === null || !Number.isFinite(fVal)) {
+    return isLight ? 'rgb(148,163,184)' : 'rgb(100,116,139)';
+  }
+  const denom = Math.max(0.25, Number.isFinite(fScaleMax) && fScaleMax > 0 ? fScaleMax : 0.25);
+  const t = Math.max(0, Math.min(1, fVal / denom));
+  const stops: Array<[number, number, number]> = isLight
+    ? [
+        [68, 1, 84],     // f_ion ~ 0: deep viridis violet (high contrast on Alabaster)
+        [49, 78, 132],   // low-mid: deep slate blue
+        [15, 118, 110],  // mid: rich viridis teal
+        [36, 138, 74],   // high: deep emerald
+        [172, 120, 8],   // peak f_max: crisp warm ochre-gold
+      ]
+    : [
+        [86, 68, 148],   // f_ion ~ 0: luminous indigo-violet (legible on Obsidian)
+        [56, 116, 160],  // low-mid: ocean slate-blue
+        [35, 158, 148],  // mid: viridis teal
+        [98, 205, 104],  // high: vivid emerald
+        [250, 228, 56],  // peak f_max: crisp viridis yellow
+      ];
+  const scaled = t * (stops.length - 1);
+  const lo = Math.floor(scaled);
+  const hi = Math.min(stops.length - 1, lo + 1);
+  const f = scaled - lo;
+  const r = Math.round(stops[lo][0] + (stops[hi][0] - stops[lo][0]) * f);
+  const g = Math.round(stops[lo][1] + (stops[hi][1] - stops[lo][1]) * f);
+  const b = Math.round(stops[lo][2] + (stops[hi][2] - stops[lo][2]) * f);
+  return `rgb(${r},${g},${b})`;
+}
+
 function phaseColor(logT: number, pal: AnalysisPalette): string {
   if (logT < 4.5) return pal.phaseCold;
   if (logT <= 5.5) return pal.phaseWarm;
@@ -1741,7 +1819,7 @@ export class AnalysisView {
     Object.entries(DEFAULT_FC_THRESH) as Array<[AnalysisIonKey, number]>,
   );
   private fcThreshold: number = DEFAULT_FC_THRESH.OVI;
-  private phaseColorMode: PhaseColorMode = 'metallicity';
+  private phaseColorMode: AnalysisPhaseColorMode = 'metallicity';
   private showCloudyContours = true;
   private showCloudyRatio = true;
   private isVisible = false;
@@ -2411,6 +2489,7 @@ export class AnalysisView {
             >
               <button type="button" class="segmented-btn active" data-phase-color="metallicity" title="Color gas parcels by metallicity log10(Z/Zsun)">Metallicity Z</button>
               <button type="button" class="segmented-btn" data-phase-color="phase" title="Color gas parcels by Cold / Warm / Hot phase">Temp Phase</button>
+              <button type="button" class="segmented-btn" data-phase-color="fion" title="Color gas parcels by exact CLOUDY c17.03 ionization fraction f_ion">f_ion</button>
             </div>
             <button
               type="button"
@@ -2659,6 +2738,8 @@ export class AnalysisView {
           this.ensureCloudyRatioLoaded();
         } else if (mode === 'los') {
           this.rebuildLosProfile();
+        } else {
+          this.ensureCloudyLocusLoaded();
         }
         requestAnimationFrame(() => this.resize());
       });
@@ -2707,12 +2788,17 @@ export class AnalysisView {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-phase-color]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.phaseColor === 'phase' ? 'phase' : 'metallicity';
+        const rawMode = btn.dataset.phaseColor;
+        const mode: AnalysisPhaseColorMode =
+          rawMode === 'phase' ? 'phase' : rawMode === 'fion' ? 'fion' : 'metallicity';
         if (mode !== this.phaseColorMode) uisfx.play('select');
         this.phaseColorMode = mode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-phase-color]').forEach((b) => {
           b.classList.toggle('active', b.dataset.phaseColor === mode);
         });
+        if (mode === 'fion') {
+          this.ensureCloudyLocusLoaded();
+        }
         this.draw();
       });
     });
@@ -2829,8 +2915,12 @@ export class AnalysisView {
     return 0;
   }
 
+  private needsCloudyLocus(): boolean {
+    return this.showCloudyContours || this.phaseColorMode === 'fion';
+  }
+
   private ensureCloudyLocusLoaded(): void {
-    if (!this.showCloudyContours || !this.lastUpdate) return;
+    if (!this.lastUpdate) return;
     const normIon = normalizeCloudyIonKey(this.selectedIon);
     const z = this.getActiveRedshift();
     const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
@@ -2839,6 +2929,14 @@ export class AnalysisView {
     if (cloudyLocusCache.has(reqKey)) {
       this.activeCloudySlice = cloudyLocusCache.get(reqKey) ?? null;
       this.activeCloudySliceKey = reqKey;
+      return;
+    }
+
+    if (!this.needsCloudyLocus()) {
+      if (this.activeCloudySliceKey !== reqKey) {
+        this.activeCloudySlice = null;
+        this.activeCloudySliceKey = null;
+      }
       return;
     }
 
@@ -2857,7 +2955,7 @@ export class AnalysisView {
         if (ctrl.signal.aborted) return;
         if (this.activeCloudySliceKey !== reqKey) return;
         this.activeCloudySlice = slice;
-        if (this.isVisible && this.showCloudyContours) {
+        if (this.isVisible && this.needsCloudyLocus()) {
           this.draw();
         }
       })
@@ -4917,8 +5015,13 @@ export class AnalysisView {
       ctx.stroke();
     }
 
-    const showColorbar = this.phaseColorMode === 'metallicity' && card.w >= 320;
-    const cbWidth = showColorbar ? 52 : 0;
+    const activeLocus = this.activeCloudySlice;
+    const fIonKey = activeLocus?.ion ?? normalizeCloudyIonKey(this.selectedIon);
+    const fIonMax = Math.max(0.25, activeLocus?.fMax ?? 0.25);
+
+    const showColorbar =
+      (this.phaseColorMode === 'metallicity' || this.phaseColorMode === 'fion') && card.w >= 320;
+    const cbWidth = showColorbar ? (this.phaseColorMode === 'fion' ? 60 : 52) : 0;
 
     const plot: PlotRect = {
       x: card.x + 60,
@@ -4962,6 +5065,15 @@ export class AnalysisView {
     } else if (this.phaseColorMode === 'metallicity') {
       ctx.font = `500 11.5px ${UI_MONO}`;
       const legTxt = '◆ Voigt comps  log₁₀(Z/Z☉)';
+      if (plot.x + phaseTitleW + 16 + ctx.measureText(legTxt).width <= phaseRightEdge) {
+        ctx.fillStyle = pal.textMuted;
+        ctx.textAlign = 'right';
+        ctx.fillText(legTxt, phaseRightEdge, card.y + 18.5);
+        ctx.textAlign = 'left';
+      }
+    } else if (this.phaseColorMode === 'fion') {
+      ctx.font = `500 11.5px ${UI_MONO}`;
+      const legTxt = `◆ Voigt comps  CLOUDY f(${fIonKey})`;
       if (plot.x + phaseTitleW + 16 + ctx.measureText(legTxt).width <= phaseRightEdge) {
         ctx.fillStyle = pal.textMuted;
         ctx.textAlign = 'right';
@@ -5152,6 +5264,17 @@ export class AnalysisView {
     }
 
     // Plot gas parcels (ambient first, Voigt component anchors on top)
+    const parcelFillColor = (parcel: PhaseParcelPoint): string => {
+      if (this.phaseColorMode === 'metallicity') {
+        return metallicityColor(parcel.logZ, pal.isLight);
+      }
+      if (this.phaseColorMode === 'fion') {
+        const fVal = sampleCloudyFion(activeLocus, parcel.logNh, parcel.logT);
+        return fionColor(fVal, fIonMax, pal.isLight);
+      }
+      return phaseColor(parcel.logT, pal);
+    };
+
     const screenPts: Array<{ parcel: PhaseParcelPoint; sx: number; sy: number }> = [];
     for (let i = 0; i < this.phaseParcels.length; i++) {
       const parcel = this.phaseParcels[i];
@@ -5161,14 +5284,19 @@ export class AnalysisView {
       if (parcel.isComponent) continue;
 
       const isHov = !isExport && this.hoveredPhaseIdx === i;
-      const col =
-        this.phaseColorMode === 'metallicity'
-          ? metallicityColor(parcel.logZ, pal.isLight)
-          : phaseColor(parcel.logT, pal);
+      const col = parcelFillColor(parcel);
       const rad = (2.2 + parcel.weight * 2.2) + (isHov ? 2.2 : 0);
 
       ctx.save();
-      ctx.globalAlpha = isHov ? 1.0 : pal.isLight ? 0.72 : 0.78;
+      ctx.globalAlpha = isHov
+        ? 1.0
+        : this.phaseColorMode === 'fion'
+          ? pal.isLight
+            ? 0.78
+            : 0.84
+          : pal.isLight
+            ? 0.72
+            : 0.78;
       ctx.fillStyle = col;
       ctx.beginPath();
       ctx.arc(sx, sy, rad, 0, Math.PI * 2);
@@ -5186,10 +5314,7 @@ export class AnalysisView {
       const { parcel, sx, sy } = screenPts[i];
       if (!parcel.isComponent) continue;
       const isHov = !isExport && this.hoveredPhaseIdx === i;
-      const col =
-        this.phaseColorMode === 'metallicity'
-          ? metallicityColor(parcel.logZ, pal.isLight)
-          : phaseColor(parcel.logT, pal);
+      const col = parcelFillColor(parcel);
       const r = isHov ? 6.2 : 4.4;
 
       ctx.save();
@@ -5279,32 +5404,66 @@ export class AnalysisView {
 
     ctx.restore(); // end phase clip
 
-    // Metallicity Colorbar on right edge of phase plot
+    // Metallicity or CLOUDY f_ion Colorbar on right edge of phase plot
     if (showColorbar) {
       const cbX = plot.x + plot.w + 9;
       const cbW = 8;
-      const cbY = plot.y + 4;
-      const cbH = Math.max(24, plot.h - 8);
-      const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
-      for (let i = 0; i <= 8; i++) {
-        const frac = i / 8;
-        grad.addColorStop(frac, metallicityColor(-2.5 + frac * 2.8, pal.isLight));
-      }
-      ctx.fillStyle = grad;
-      ctx.strokeStyle = pal.borderHairline;
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.roundRect(cbX, cbY, cbW, cbH, 3);
-      ctx.fill();
-      ctx.stroke();
+      if (this.phaseColorMode === 'fion') {
+        const cbTitle = `f(${fIonKey})`;
+        ctx.font = `600 10.5px ${UI_MONO}`;
+        ctx.fillStyle = pal.textSecondary;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(cbTitle, cbX, plot.y + 2, Math.max(36, card.x + card.w - cbX - 4));
 
-      ctx.font = `500 11.5px ${UI_MONO}`;
-      ctx.fillStyle = pal.textMuted;
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'middle';
-      ctx.fillText('+0.3', cbX + cbW + 4, cbY + 5);
-      ctx.fillText('-1.1', cbX + cbW + 4, cbY + cbH * 0.5);
-      ctx.fillText('-2.5', cbX + cbW + 4, cbY + cbH - 5);
+        const cbY = plot.y + 18;
+        const cbH = Math.max(24, plot.h - 22);
+        const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
+        for (let i = 0; i <= 10; i++) {
+          const frac = i / 10;
+          grad.addColorStop(frac, fionColor(frac * fIonMax, fIonMax, pal.isLight));
+        }
+        ctx.fillStyle = grad;
+        ctx.strokeStyle = pal.borderHairline;
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(cbX, cbY, cbW, cbH, 3);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = `500 11px ${UI_MONO}`;
+        ctx.fillStyle = pal.textMuted;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(fIonMax.toFixed(2), cbX + cbW + 4, cbY + 5);
+        if (cbH >= 44) {
+          ctx.fillText((fIonMax * 0.5).toFixed(2), cbX + cbW + 4, cbY + cbH * 0.5);
+        }
+        ctx.fillText('0.00', cbX + cbW + 4, cbY + cbH - 5);
+      } else {
+        const cbY = plot.y + 4;
+        const cbH = Math.max(24, plot.h - 8);
+        const grad = ctx.createLinearGradient(0, cbY + cbH, 0, cbY);
+        for (let i = 0; i <= 8; i++) {
+          const frac = i / 8;
+          grad.addColorStop(frac, metallicityColor(-2.5 + frac * 2.8, pal.isLight));
+        }
+        ctx.fillStyle = grad;
+        ctx.strokeStyle = pal.borderHairline;
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.roundRect(cbX, cbY, cbW, cbH, 3);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.font = `500 11.5px ${UI_MONO}`;
+        ctx.fillStyle = pal.textMuted;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('+0.3', cbX + cbW + 4, cbY + 5);
+        ctx.fillText('-1.1', cbX + cbW + 4, cbY + cbH * 0.5);
+        ctx.fillText('-2.5', cbX + cbW + 4, cbY + cbH - 5);
+      }
     }
 
     // X-axis ticks & title
@@ -7690,20 +7849,25 @@ export class AnalysisView {
       const logP = parcel.logNh + parcel.logT;
       const tag = parcel.ionTag ? `${parcel.ionTag}  |  ` : '';
       const modeDetail =
-        this.phaseColorMode === 'metallicity'
-          ? `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`
-          : phaseName(parcel.logT);
+        this.phaseColorMode === 'phase'
+          ? phaseName(parcel.logT)
+          : `log Z/Z☉ = ${parcel.logZ >= 0 ? '+' : ''}${parcel.logZ.toFixed(2)}`;
       let cloudyDetail = '';
-      if (this.showCloudyContours && this.activeCloudySlice) {
-        const fVal = sampleCloudyGrid(this.activeCloudySlice, parcel.logNh, parcel.logT);
-        cloudyDetail = `  |  f(${this.activeCloudySlice.ion}) = ${fVal >= 0.01 ? fVal.toFixed(2) : '<0.01'}`;
+      if (this.activeCloudySlice) {
+        const fVal = sampleCloudyFion(this.activeCloudySlice, parcel.logNh, parcel.logT);
+        if (fVal !== null) {
+          cloudyDetail = `  |  f(${this.activeCloudySlice.ion}) = ${fVal.toFixed(2)}`;
+        }
       }
       const vSign = parcel.vLosKms >= 0 ? '+' : '';
+      const line1 = `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}${cloudyDetail}`;
+      const line2 = `${modeDetail}  |  log P/k = ${logP.toFixed(1)}  |  v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s`;
       this.showTooltip(
         this.phaseCanvas,
         hit.sx,
         hit.sy,
-        `${tag}log nH = ${parcel.logNh.toFixed(2)}  |  log T = ${parcel.logT.toFixed(2)}  |  ${modeDetail}  |  log P/k = ${logP.toFixed(1)}  |  v_LOS = ${vSign}${Math.round(parcel.vLosKms)} km/s${cloudyDetail}`,
+        `${line1}\n${line2}`,
+        this.phaseCache.rect,
       );
       if (changed) this.draw();
       return;
