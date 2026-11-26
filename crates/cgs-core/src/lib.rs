@@ -48,6 +48,7 @@ pub mod radio;
 pub mod raycast;
 pub mod regions;
 pub mod roi;
+pub mod selection;
 pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
@@ -201,6 +202,12 @@ pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
+pub use selection::{
+    combine_masks, evaluate_subsets, export_subset_csv, export_subset_json, invert_mask,
+    parse_ion_id, point_in_polygon_2d, voxelize_subset_mask, IonColumnContribution, LosParcelInput,
+    PerSubsetSummary, SelectionField, SelectionPredicate, SubsetEvalResult, SubsetMaskVolume,
+    SubsetOp, SubsetSpec, SubsetSummary,
 };
 pub use shocks::{
     analyze_rps, analyze_shocks, build_demo_cgm_outflow_snapshot, build_demo_icm_merger_snapshot,

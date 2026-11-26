@@ -1,0 +1,827 @@
+import {
+  selectionStore,
+  SUBSET_OP_SYMBOLS,
+  type BrushTool,
+  type CombineMode,
+  type Highlight3dMode,
+  type SelectionField,
+  type SelectionState,
+  type SelectionSubset,
+} from '../state/selection';
+import { uisfx } from '../utils/uisfx';
+
+const BRUSH_STYLE_ID = 'cgs-linked-brush-styles';
+
+export function ensureBrushStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(BRUSH_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = BRUSH_STYLE_ID;
+  style.textContent = `
+    .cgs-brush-svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 8;
+      pointer-events: none;
+      overflow: visible;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .cgs-brush-svg.is-interactive {
+      pointer-events: all;
+      cursor: crosshair;
+    }
+    .cgs-brush-live-badge {
+      position: absolute;
+      z-index: 9;
+      pointer-events: none;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      background: rgba(14, 15, 20, 0.90);
+      color: #f4f5f7;
+      border: 1px solid rgba(56, 189, 248, 0.55);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+    }
+    [data-theme="light"] .cgs-brush-live-badge {
+      background: rgba(252, 252, 249, 0.96);
+      color: #111318;
+      border-color: rgba(2, 132, 199, 0.55);
+      box-shadow: 0 4px 12px rgba(17, 19, 24, 0.14);
+    }
+
+    /* Compact GlueViz Subset Pill Tray */
+    .cgs-subset-tray {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 4px 10px 5px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .cgs-subset-tray[hidden] {
+      display: none !important;
+    }
+    .cgs-subset-tray-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      min-width: 0;
+    }
+    .cgs-subset-tray-group {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 4px;
+      min-width: 0;
+    }
+    .cgs-subset-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 1px;
+      height: 22px;
+      padding: 2px;
+      border-radius: 6px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .cgs-subset-seg-btn {
+      height: 16px;
+      padding: 0 6px;
+      border-radius: 4px;
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      line-height: 1;
+    }
+    .cgs-subset-seg-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .cgs-subset-seg-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 600;
+      box-shadow: inset 0 0 0 1px var(--accent-border);
+    }
+    .cgs-subset-mini-btn {
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .cgs-subset-mini-btn:hover:not(:disabled) {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .cgs-subset-mini-btn:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .cgs-subset-chips-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 5px;
+      min-width: 0;
+    }
+    .cgs-subset-chips-row[hidden] {
+      display: none !important;
+    }
+    .cgs-subset-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 22px;
+      padding: 0 6px 0 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      max-width: 100%;
+    }
+    .cgs-subset-chip.is-disabled {
+      opacity: 0.48;
+    }
+    .cgs-subset-chip-swatch {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .cgs-subset-chip-op {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--text-secondary);
+      padding: 0 3px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    .cgs-subset-chip-op:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .cgs-subset-chip-name {
+      font-weight: 600;
+      color: var(--text-primary);
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .cgs-subset-chip-kpi {
+      color: var(--text-secondary);
+      font-size: 10px;
+      white-space: nowrap;
+    }
+    .cgs-subset-chip-del {
+      width: 15px;
+      height: 15px;
+      border-radius: 50%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+    }
+    .cgs-subset-chip-del:hover {
+      background: var(--bg-active);
+      color: var(--text-primary);
+    }
+    .cgs-subset-combined-kpi {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .cgs-subset-label-tag {
+      color: var(--text-muted);
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export interface BrushPlotGeometry {
+  rect: { x: number; y: number; w: number; h: number };
+  xMin: number;
+  xMax: number;
+  yMin: number;
+  yMax: number;
+}
+
+export interface BrushOverlayOptions {
+  hostEl: HTMLElement;
+  xField: SelectionField | string;
+  yField: SelectionField | string;
+  xLabel?: string;
+  yLabel?: string;
+  getGeometry: () => BrushPlotGeometry | null;
+  getTool?: () => BrushTool;
+  getPersistedSubsets?: () => SelectionSubset[];
+  onCommitBox: (xMin: number, xMax: number, yMin: number, yMax: number) => void;
+  onCommitLasso: (vertices: Array<[number, number]>) => void;
+  onLiveDrag?: (active: boolean) => void;
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function svgEl<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string | number> = {},
+): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG_NS, tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    el.setAttribute(k, String(v));
+  }
+  return el;
+}
+
+function hexToRgba(hex: string, alpha: number): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return `rgba(56, 189, 248, ${alpha})`;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) {
+    return `rgba(56, 189, 248, ${alpha})`;
+  }
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/**
+ * Interactive SVG Box & Freehand Lasso Brush Overlay mounted over any 2D plot canvas.
+ * Transparent (`pointer-events: none`) in Pointer mode so normal hover/click is untouched.
+ */
+export class BrushOverlay {
+  readonly svg: SVGSVGElement;
+  private readonly persistedGroup: SVGGElement;
+  private readonly draftGroup: SVGGElement;
+  private readonly liveBadge: HTMLDivElement;
+  private readonly opts: BrushOverlayOptions;
+
+  private dragging = false;
+  private activePointerId: number | null = null;
+  private startPx: [number, number] | null = null;
+  private curPx: [number, number] | null = null;
+  private lassoPx: Array<[number, number]> = [];
+  private unsub: (() => void) | null = null;
+
+  constructor(opts: BrushOverlayOptions) {
+    ensureBrushStyles();
+    this.opts = opts;
+
+    const cs = window.getComputedStyle(opts.hostEl);
+    if (!opts.hostEl.style.position && (!cs.position || cs.position === 'static')) {
+      opts.hostEl.style.position = 'relative';
+    }
+
+    this.svg = svgEl('svg', { class: 'cgs-brush-svg', 'aria-hidden': 'true' });
+    const hitRect = svgEl('rect', {
+      x: 0,
+      y: 0,
+      width: '100%',
+      height: '100%',
+      fill: 'transparent',
+      'data-brush-hit': '',
+    });
+    this.persistedGroup = svgEl('g', { 'data-brush-persisted': '' });
+    this.draftGroup = svgEl('g', { 'data-brush-draft': '' });
+    this.svg.appendChild(hitRect);
+    this.svg.appendChild(this.persistedGroup);
+    this.svg.appendChild(this.draftGroup);
+
+    this.liveBadge = document.createElement('div');
+    this.liveBadge.className = 'cgs-brush-live-badge mono';
+    this.liveBadge.hidden = true;
+
+    opts.hostEl.appendChild(this.svg);
+    opts.hostEl.appendChild(this.liveBadge);
+
+    this.bindPointerEvents();
+    this.syncInteractivity();
+    this.unsub = selectionStore.subscribe(() => {
+      this.syncInteractivity();
+      this.redrawPersisted();
+    });
+  }
+
+  private currentTool(): BrushTool {
+    return this.opts.getTool ? this.opts.getTool() : selectionStore.get().activeTool;
+  }
+
+  syncInteractivity(): void {
+    const tool = this.currentTool();
+    const interactive = tool === 'box' || tool === 'lasso';
+    this.svg.classList.toggle('is-interactive', interactive);
+    this.svg.dataset.brushTool = tool;
+  }
+
+  private screenToData(
+    sx: number,
+    sy: number,
+    g: BrushPlotGeometry,
+  ): [number, number] {
+    const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, sx));
+    const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, sy));
+    const xVal = g.xMin + ((cx - g.rect.x) / Math.max(1e-9, g.rect.w)) * (g.xMax - g.xMin);
+    const yVal = g.yMin + (1 - (cy - g.rect.y) / Math.max(1e-9, g.rect.h)) * (g.yMax - g.yMin);
+    return [xVal, yVal];
+  }
+
+  private dataToScreen(
+    xv: number,
+    yv: number,
+    g: BrushPlotGeometry,
+  ): [number, number] {
+    const sx = g.rect.x + ((xv - g.xMin) / Math.max(1e-9, g.xMax - g.xMin)) * g.rect.w;
+    const sy = g.rect.y + (1 - (yv - g.yMin) / Math.max(1e-9, g.yMax - g.yMin)) * g.rect.h;
+    return [sx, sy];
+  }
+
+  redrawPersisted(): void {
+    while (this.persistedGroup.firstChild) {
+      this.persistedGroup.removeChild(this.persistedGroup.firstChild);
+    }
+    const g = this.opts.getGeometry();
+    if (!g || g.rect.w <= 8 || g.rect.h <= 8) return;
+
+    const subsets = this.opts.getPersistedSubsets
+      ? this.opts.getPersistedSubsets()
+      : selectionStore.get().subsets;
+
+    for (const sub of subsets) {
+      if (!sub.enabled) continue;
+      for (const pred of sub.predicates) {
+        if (
+          pred.kind === 'box2d' &&
+          pred.x_field === this.opts.xField &&
+          pred.y_field === this.opts.yField
+        ) {
+          const [x0, y0] = this.dataToScreen(pred.x_min, pred.y_max, g);
+          const [x1, y1] = this.dataToScreen(pred.x_max, pred.y_min, g);
+          const rx = Math.max(g.rect.x, Math.min(x0, x1));
+          const ry = Math.max(g.rect.y, Math.min(y0, y1));
+          const rx2 = Math.min(g.rect.x + g.rect.w, Math.max(x0, x1));
+          const ry2 = Math.min(g.rect.y + g.rect.h, Math.max(y0, y1));
+          if (rx2 - rx < 2 || ry2 - ry < 2) continue;
+
+          const rectEl = svgEl('rect', {
+            x: rx.toFixed(1),
+            y: ry.toFixed(1),
+            width: (rx2 - rx).toFixed(1),
+            height: (ry2 - ry).toFixed(1),
+            rx: 2,
+            fill: hexToRgba(sub.color, 0.13),
+            stroke: sub.color,
+            'stroke-width': 1.6,
+            'stroke-dasharray': sub.combine_op === 'subtract' ? '3 3' : '5 3',
+          });
+          this.persistedGroup.appendChild(rectEl);
+        } else if (
+          pred.kind === 'polygon2d' &&
+          pred.x_field === this.opts.xField &&
+          pred.y_field === this.opts.yField &&
+          pred.vertices.length >= 3
+        ) {
+          const pts = pred.vertices
+            .map(([vx, vy]) => {
+              const [sx, sy] = this.dataToScreen(vx, vy, g);
+              const clx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, sx));
+              const cly = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, sy));
+              return `${clx.toFixed(1)},${cly.toFixed(1)}`;
+            })
+            .join(' ');
+          const polyEl = svgEl('polygon', {
+            points: pts,
+            fill: hexToRgba(sub.color, 0.14),
+            stroke: sub.color,
+            'stroke-width': 1.6,
+            'stroke-linejoin': 'round',
+            'stroke-dasharray': sub.combine_op === 'subtract' ? '3 3' : '5 3',
+          });
+          this.persistedGroup.appendChild(polyEl);
+        }
+      }
+    }
+  }
+
+  private clearDraft(): void {
+    while (this.draftGroup.firstChild) {
+      this.draftGroup.removeChild(this.draftGroup.firstChild);
+    }
+    this.liveBadge.hidden = true;
+  }
+
+  private renderDraft(g: BrushPlotGeometry, tool: BrushTool): void {
+    while (this.draftGroup.firstChild) {
+      this.draftGroup.removeChild(this.draftGroup.firstChild);
+    }
+    const accent = '#38bdf8';
+
+    if (tool === 'box' && this.startPx && this.curPx) {
+      const x0 = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, Math.min(this.startPx[0], this.curPx[0])));
+      const x1 = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, Math.max(this.startPx[0], this.curPx[0])));
+      const y0 = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, Math.min(this.startPx[1], this.curPx[1])));
+      const y1 = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, Math.max(this.startPx[1], this.curPx[1])));
+      const rEl = svgEl('rect', {
+        x: x0.toFixed(1),
+        y: y0.toFixed(1),
+        width: Math.max(1, x1 - x0).toFixed(1),
+        height: Math.max(1, y1 - y0).toFixed(1),
+        rx: 2,
+        fill: hexToRgba(accent, 0.18),
+        stroke: accent,
+        'stroke-width': 1.8,
+        'stroke-dasharray': '5 3',
+      });
+      this.draftGroup.appendChild(rEl);
+
+      const [dx0, dyTop] = this.screenToData(x0, y0, g);
+      const [dx1, dyBot] = this.screenToData(x1, y1, g);
+      const xLbl = this.opts.xLabel ?? String(this.opts.xField);
+      const yLbl = this.opts.yLabel ?? String(this.opts.yField);
+      this.liveBadge.textContent = `${xLbl} [${dx0.toFixed(2)}, ${dx1.toFixed(2)}]  ${yLbl} [${dyBot.toFixed(2)}, ${dyTop.toFixed(2)}]`;
+      this.liveBadge.style.left = `${Math.max(8, Math.min(g.rect.x + g.rect.w - 220, x0 + 6))}px`;
+      this.liveBadge.style.top = `${Math.max(4, y0 - 24)}px`;
+      this.liveBadge.hidden = false;
+    } else if (tool === 'lasso' && this.lassoPx.length >= 2) {
+      const pts = this.lassoPx
+        .map(([px, py]) => `${px.toFixed(1)},${py.toFixed(1)}`)
+        .join(' ');
+      const poly = svgEl('polygon', {
+        points: pts,
+        fill: hexToRgba(accent, 0.16),
+        stroke: accent,
+        'stroke-width': 1.8,
+        'stroke-linejoin': 'round',
+        'stroke-dasharray': '4 3',
+      });
+      this.draftGroup.appendChild(poly);
+      const last = this.lassoPx[this.lassoPx.length - 1];
+      this.liveBadge.textContent = `Lasso ${this.lassoPx.length} pts (release to commit)`;
+      this.liveBadge.style.left = `${Math.max(8, Math.min(g.rect.x + g.rect.w - 190, last[0] + 10))}px`;
+      this.liveBadge.style.top = `${Math.max(4, last[1] - 24)}px`;
+      this.liveBadge.hidden = false;
+    }
+  }
+
+  private bindPointerEvents(): void {
+    const getRelPos = (e: PointerEvent): [number, number] => {
+      const rect = this.svg.getBoundingClientRect();
+      return [e.clientX - rect.left, e.clientY - rect.top];
+    };
+
+    const onMove = (e: PointerEvent) => {
+      if (!this.dragging) return;
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
+      const tool = this.currentTool();
+      const g = this.opts.getGeometry();
+      if (!g) return;
+      const [px, py] = getRelPos(e);
+      const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, px));
+      const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, py));
+      this.curPx = [cx, cy];
+      if (tool === 'lasso') {
+        const last = this.lassoPx[this.lassoPx.length - 1];
+        if (!last || Math.hypot(cx - last[0], cy - last[1]) >= 4) {
+          this.lassoPx.push([cx, cy]);
+        }
+      }
+      this.renderDraft(g, tool);
+    };
+
+    const finishDrag = (e: PointerEvent, commit: boolean) => {
+      if (!this.dragging) return;
+      if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
+      this.dragging = false;
+      this.activePointerId = null;
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      const tool = this.currentTool();
+      const g = this.opts.getGeometry();
+      const start = this.startPx;
+      const end = this.curPx;
+      const lasso = this.lassoPx;
+      this.startPx = null;
+      this.curPx = null;
+      this.lassoPx = [];
+      this.clearDraft();
+      this.opts.onLiveDrag?.(false);
+
+      if (!commit || !g) return;
+
+      if (tool === 'box' && start && end) {
+        const dxPx = Math.abs(end[0] - start[0]);
+        const dyPx = Math.abs(end[1] - start[1]);
+        if (dxPx >= 6 && dyPx >= 6) {
+          const [xA, yA] = this.screenToData(start[0], start[1], g);
+          const [xB, yB] = this.screenToData(end[0], end[1], g);
+          uisfx.play('select');
+          this.opts.onCommitBox(
+            Math.min(xA, xB),
+            Math.max(xA, xB),
+            Math.min(yA, yB),
+            Math.max(yA, yB),
+          );
+        }
+      } else if (tool === 'lasso' && lasso.length >= 3) {
+        const verts = lasso.map(([lx, ly]) => this.screenToData(lx, ly, g));
+        uisfx.play('select');
+        this.opts.onCommitLasso(verts);
+      }
+    };
+
+    const onUp = (e: PointerEvent) => finishDrag(e, true);
+    const onCancel = (e: PointerEvent) => finishDrag(e, false);
+
+    this.svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      const tool = this.currentTool();
+      if (tool !== 'box' && tool !== 'lasso') return;
+      const g = this.opts.getGeometry();
+      if (!g) return;
+      const [px, py] = getRelPos(e);
+      if (
+        px < g.rect.x - 4 ||
+        px > g.rect.x + g.rect.w + 4 ||
+        py < g.rect.y - 4 ||
+        py > g.rect.y + g.rect.h + 4
+      ) {
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      this.dragging = true;
+      this.activePointerId = e.pointerId;
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+      const cx = Math.max(g.rect.x, Math.min(g.rect.x + g.rect.w, px));
+      const cy = Math.max(g.rect.y, Math.min(g.rect.y + g.rect.h, py));
+      this.startPx = [cx, cy];
+      this.curPx = [cx, cy];
+      this.lassoPx = [[cx, cy]];
+      this.opts.onLiveDrag?.(true);
+      this.renderDraft(g, tool);
+    });
+  }
+
+  dispose(): void {
+    this.unsub?.();
+    this.unsub = null;
+    this.svg.remove();
+    this.liveBadge.remove();
+  }
+}
+
+export interface SubsetPillTrayOptions {
+  onExportCsv?: () => void;
+  onStateChange?: (st: SelectionState) => void;
+}
+
+function fmtPct(frac: number): string {
+  const pct = frac * 100;
+  if (!Number.isFinite(pct) || pct <= 0) return '0.0%';
+  if (pct < 0.1) return '<0.1%';
+  if (pct >= 10) return `${pct.toFixed(1)}%`;
+  return `${pct.toFixed(2)}%`;
+}
+
+/**
+ * Compact GlueViz Linked Subset Pill Tray mounted right under the Phase Diagram toolbar.
+ * Provides Pointer / Box / Lasso tool switcher, Boolean algebra (New / ∪ / ∩ / − / ¬),
+ * 3D viewport mode (Dim Rest / Isolate / Off), color-coded subset chips with live f_M / f_V,
+ * and one-click CSV export & Esc clear.
+ */
+export class SubsetPillTray {
+  readonly el: HTMLElement;
+  private readonly chipsRowEl: HTMLElement;
+  private readonly clearBtn: HTMLButtonElement;
+  private readonly exportBtn: HTMLButtonElement;
+  private readonly opts: SubsetPillTrayOptions;
+  private unsub: (() => void) | null = null;
+
+  constructor(opts: SubsetPillTrayOptions = {}) {
+    ensureBrushStyles();
+    this.opts = opts;
+    this.el = document.createElement('div');
+    this.el.className = 'cgs-subset-tray';
+    this.el.setAttribute('data-slot', 'subset-pill-tray');
+    this.el.setAttribute('role', 'region');
+    this.el.setAttribute('aria-label', 'Linked phase-space brush and subset controls');
+
+    this.el.innerHTML = `
+      <div class="cgs-subset-tray-controls">
+        <div class="cgs-subset-tray-group">
+          <span class="cgs-subset-label-tag">Brush</span>
+          <div class="cgs-subset-seg" role="group" aria-label="Brush selection tool">
+            <button type="button" class="cgs-subset-seg-btn active" data-brush-tool="pointer" aria-pressed="true" title="Pointer mode (hover and click sightlines)">Pointer</button>
+            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="box" aria-pressed="false" title="Drag rectangular Box brush on Phase or Radial plot">Box</button>
+            <button type="button" class="cgs-subset-seg-btn" data-brush-tool="lasso" aria-pressed="false" title="Draw freehand Polygon Lasso on Phase or Radial plot">Lasso</button>
+          </div>
+          <div class="cgs-subset-seg" role="group" aria-label="Subset boolean combine operator">
+            <button type="button" class="cgs-subset-seg-btn active" data-combine-mode="new" aria-pressed="true" title="Replace with new subset">New</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="union" aria-pressed="false" title="Union with active subsets (A ∪ B)">∪</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="intersect" aria-pressed="false" title="Intersect with active subsets (A ∩ B)">∩</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="subtract" aria-pressed="false" title="Subtract from active subsets (A − B)">−</button>
+            <button type="button" class="cgs-subset-seg-btn" data-combine-mode="invert" aria-pressed="false" title="Invert active selection (¬S)">¬</button>
+          </div>
+        </div>
+        <div class="cgs-subset-tray-group">
+          <div class="cgs-subset-seg" role="group" aria-label="3D viewport linked highlight mode">
+            <button type="button" class="cgs-subset-seg-btn active" data-3d-mode="dim" aria-pressed="true" title="Highlight brushed gas cells in 3D and dim unselected gas">3D Dim</button>
+            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="isolate" aria-pressed="false" title="Isolate brushed gas cells in 3D viewport">Isolate</button>
+            <button type="button" class="cgs-subset-seg-btn" data-3d-mode="off" aria-pressed="false" title="Disable 3D subset overlay">Off</button>
+          </div>
+          <button type="button" class="cgs-subset-mini-btn" data-subset-export disabled title="Export brushed subset cells as CSV">Export CSV</button>
+          <button type="button" class="cgs-subset-mini-btn" data-subset-clear disabled title="Clear all brushed subsets (Esc)">Clear</button>
+        </div>
+      </div>
+      <div class="cgs-subset-chips-row" data-slot="subset-chips-row" hidden></div>
+    `;
+
+    this.chipsRowEl = this.el.querySelector('[data-slot="subset-chips-row"]')!;
+    this.clearBtn = this.el.querySelector('[data-subset-clear]')!;
+    this.exportBtn = this.el.querySelector('[data-subset-export]')!;
+
+    this.bindEvents();
+    this.sync(selectionStore.get());
+    this.unsub = selectionStore.subscribe((st) => {
+      this.sync(st);
+      this.opts.onStateChange?.(st);
+    });
+  }
+
+  private bindEvents(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-brush-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tool = btn.dataset.brushTool as BrushTool;
+        uisfx.play('select');
+        selectionStore.setTool(tool);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-combine-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.combineMode as CombineMode;
+        uisfx.play('select');
+        if (mode === 'invert' && selectionStore.hasActiveSubsets()) {
+          selectionStore.invertCurrentSelection();
+        } else {
+          selectionStore.setCombineMode(mode);
+        }
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-3d-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset['3dMode'] as Highlight3dMode;
+        uisfx.play('select');
+        selectionStore.setHighlight3dMode(mode);
+      });
+    });
+
+    this.clearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      selectionStore.clearAll();
+    });
+
+    this.exportBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      if (this.opts.onExportCsv) {
+        this.opts.onExportCsv();
+      } else {
+        void selectionStore.exportSubset('csv');
+      }
+    });
+  }
+
+  private sync(st: SelectionState): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-brush-tool]').forEach((btn) => {
+      const act = btn.dataset.brushTool === st.activeTool;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    this.el.querySelectorAll<HTMLButtonElement>('[data-combine-mode]').forEach((btn) => {
+      const act = btn.dataset.combineMode === st.combineMode;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    this.el.querySelectorAll<HTMLButtonElement>('[data-3d-mode]').forEach((btn) => {
+      const act = btn.dataset['3dMode'] === st.highlight3dMode;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+
+    const hasAny = st.subsets.length > 0;
+    this.clearBtn.disabled = !hasAny;
+    this.exportBtn.disabled = !st.subsets.some((s) => s.enabled);
+
+    if (!hasAny) {
+      this.chipsRowEl.hidden = true;
+      this.chipsRowEl.innerHTML = '';
+      return;
+    }
+
+    this.chipsRowEl.hidden = false;
+    const perMap = new Map(st.evaluation?.per_subset.map((p) => [p.id, p.summary]) ?? []);
+    const chipsHtml = st.subsets
+      .map((sub, idx) => {
+        const sum = perMap.get(sub.id);
+        const opSym = idx > 0 || sub.combine_op === 'invert' ? SUBSET_OP_SYMBOLS[sub.combine_op] : '';
+        const kpi = sum
+          ? `${sum.cell_count.toLocaleString('en-US')} cells | f_M ${fmtPct(sum.mass_fraction)} | f_V ${fmtPct(sum.volume_fraction)}`
+          : st.evaluating
+            ? 'evaluating…'
+            : 'active';
+        return `
+          <span class="cgs-subset-chip${sub.enabled ? '' : ' is-disabled'}" data-subset-chip="${sub.id}">
+            <span class="cgs-subset-chip-swatch" style="background:${sub.color};"></span>
+            ${opSym ? `<button type="button" class="cgs-subset-chip-op" data-chip-op="${sub.id}" title="Click to cycle boolean operator (∪ / ∩ / − / ¬)">${opSym}</button>` : ''}
+            <button type="button" class="cgs-subset-chip-name" data-chip-toggle="${sub.id}" title="Click to toggle subset visibility">${sub.name}</button>
+            <span class="cgs-subset-chip-kpi mono">${kpi}</span>
+            <button type="button" class="cgs-subset-chip-del" data-chip-del="${sub.id}" aria-label="Remove ${sub.name}" title="Remove subset">×</button>
+          </span>
+        `;
+      })
+      .join('');
+
+    const comb = st.evaluation?.combined;
+    const enabledCount = st.subsets.filter((s) => s.enabled).length;
+    const combHtml =
+      comb && enabledCount >= 2
+        ? `<span class="cgs-subset-combined-kpi mono" data-slot="subset-combined-kpi">Combined: ${comb.cell_count.toLocaleString('en-US')} / ${comb.total_cells.toLocaleString('en-US')} | f_M ${fmtPct(comb.mass_fraction)} | f_V ${fmtPct(comb.volume_fraction)}</span>`
+        : '';
+
+    this.chipsRowEl.innerHTML = `${chipsHtml}${combHtml}`;
+
+    this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-toggle]').forEach((b) => {
+      b.addEventListener('click', () => {
+        uisfx.play('click');
+        selectionStore.toggleSubset(b.dataset.chipToggle!);
+      });
+    });
+    this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-op]').forEach((b) => {
+      b.addEventListener('click', () => {
+        uisfx.play('select');
+        selectionStore.cycleSubsetOp(b.dataset.chipOp!);
+      });
+    });
+    this.chipsRowEl.querySelectorAll<HTMLButtonElement>('[data-chip-del]').forEach((b) => {
+      b.addEventListener('click', () => {
+        uisfx.play('click');
+        selectionStore.removeSubset(b.dataset.chipDel!);
+      });
+    });
+  }
+
+  dispose(): void {
+    this.unsub?.();
+    this.unsub = null;
+    this.el.remove();
+  }
+}

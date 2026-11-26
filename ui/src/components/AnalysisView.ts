@@ -38,6 +38,13 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { store } from '../state/store';
+import {
+  evaluateSubsetsOnPoints,
+  selectionStore,
+  type EvaluateContext,
+  type LosParcelPayload,
+} from '../state/selection';
+import { BrushOverlay, SubsetPillTray } from './BrushOverlay';
 import type {
   AnalysisIonKey,
   CosmicObject,
@@ -2172,12 +2179,30 @@ export class AnalysisView {
   private hoveredAzBinIdx: number | null = null;
   private lastLosHighlightSig = '';
   private lastPhaseHighlightSig: string | null = null;
+  private subsetTray!: SubsetPillTray;
+  private phaseBrushOverlay: BrushOverlay | null = null;
+  private radialBrushOverlay: BrushOverlay | null = null;
+  private unsubSelection: (() => void) | null = null;
+  private onBrushKeyDownBound: (e: KeyboardEvent) => void;
 
   constructor(callbacks: AnalysisViewCallbacks) {
     ensureAnalysisStyles();
     this.callbacks = callbacks;
     this.el = document.createElement('div');
     this.el.className = 'analysis-root';
+
+    this.onBrushKeyDownBound = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (document.querySelector('.modal-backdrop.open, .ion-zoom-backdrop.open, .palette-backdrop.open')) {
+        return;
+      }
+      const st = selectionStore.get();
+      if (st.subsets.length > 0) {
+        selectionStore.clearAll();
+      } else if (st.activeTool !== 'pointer') {
+        selectionStore.setTool('pointer');
+      }
+    };
 
     this.render();
     this.bindEvents();
@@ -2199,11 +2224,40 @@ export class AnalysisView {
         this.draw();
       }
     });
+    this.unsubSelection = selectionStore.subscribe(() => {
+      if (this.isVisible) {
+        this.draw();
+      }
+    });
+    window.addEventListener('keydown', this.onBrushKeyDownBound);
 
     this.resizeObserver = new ResizeObserver(() => {
       if (this.isVisible) this.resize();
     });
     this.resizeObserver.observe(this.gridEl);
+  }
+
+  private buildSelectionEvalContext(): EvaluateContext {
+    const obj = this.lastUpdate?.state.activeObject ?? store.get().activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const boxSizeKpc = Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : 400;
+    const losParcels: LosParcelPayload[] = this.phaseParcels.slice(0, 256).map((p) => ({
+      log_nh: p.logNh,
+      log_t: p.logT,
+      log_z: p.logZ,
+      dl_kpc: Math.max(0.5, (p.weight || 0.2) * (boxSizeKpc / Math.max(24, this.phaseParcels.length))),
+      v_los_kms: p.vLosKms ?? 0,
+      v_r_kms: p.vLosKms ?? 0,
+      b_mag_ug: 0.5,
+      radius_kpc: boxSizeKpc * 0.25,
+    }));
+    return {
+      objectId: obj.id,
+      scale: obj.scale,
+      suite: obj.suite,
+      boxSizeKpc,
+      losParcels: losParcels.length > 0 ? losParcels : undefined,
+    };
   }
 
   pinCurrentAsReference(): PinnedComparisonRef | null {
@@ -3176,7 +3230,7 @@ export class AnalysisView {
             style="position:absolute;right:18px;top:36px;z-index:12;"
           ></div>
         </section>
-        <section class="analysis-panel" data-panel="phase">
+        <section class="analysis-panel" data-panel="phase" style="position:relative;">
           <canvas
             class="analysis-canvas"
             data-slot="phase-canvas"
@@ -3277,6 +3331,116 @@ export class AnalysisView {
       },
     });
     this.el.querySelector('[data-slot="obs-picker-slot"]')?.appendChild(this.obsPicker.btnEl);
+
+    // Wave 39A: GlueViz Linked Brush & Subset Pill Tray + Interactive Phase & Radial Overlays
+    this.subsetTray = new SubsetPillTray({
+      onExportCsv: () => {
+        void selectionStore.exportSubset('csv', this.buildSelectionEvalContext());
+      },
+    });
+    const analysisBar = this.el.querySelector('[data-slot="analysis-bar"]');
+    analysisBar?.insertAdjacentElement('afterend', this.subsetTray.el);
+
+    const phasePanelEl = this.el.querySelector<HTMLElement>('section[data-panel="phase"]');
+    if (phasePanelEl) {
+      this.phaseBrushOverlay = new BrushOverlay({
+        hostEl: phasePanelEl,
+        xField: 'log10_nh',
+        yField: 'log10_t',
+        xLabel: 'log nH',
+        yLabel: 'log T',
+        getGeometry: () =>
+          this.analysisMode === 'radial-phase' && this.phaseCache
+            ? {
+                rect: this.phaseCache.rect,
+                xMin: this.phaseCache.xMin,
+                xMax: this.phaseCache.xMax,
+                yMin: this.phaseCache.yMin,
+                yMax: this.phaseCache.yMax,
+              }
+            : null,
+        onCommitBox: (xMin, xMax, yMin, yMax) => {
+          selectionStore.addPredicateBrush(
+            {
+              kind: 'box2d',
+              x_field: 'log10_nh',
+              y_field: 'log10_t',
+              x_min: xMin,
+              x_max: xMax,
+              y_min: yMin,
+              y_max: yMax,
+            },
+            { origin: 'phase', context: this.buildSelectionEvalContext() },
+          );
+        },
+        onCommitLasso: (vertices) => {
+          selectionStore.addPredicateBrush(
+            {
+              kind: 'polygon2d',
+              x_field: 'log10_nh',
+              y_field: 'log10_t',
+              vertices,
+            },
+            { origin: 'phase', context: this.buildSelectionEvalContext() },
+          );
+        },
+      });
+    }
+
+    const radialPanelEl = this.el.querySelector<HTMLElement>('section[data-panel="radial"]');
+    if (radialPanelEl) {
+      this.radialBrushOverlay = new BrushOverlay({
+        hostEl: radialPanelEl,
+        xField: 'radius_kpc',
+        yField: 'log10_nh',
+        xLabel: 'b',
+        yLabel: 'log N',
+        getGeometry: () =>
+          this.analysisMode === 'radial-phase' && this.radialCache
+            ? {
+                rect: this.radialCache.rect,
+                xMin: this.radialCache.bMin,
+                xMax: this.radialCache.bMax,
+                yMin: this.radialCache.yMin,
+                yMax: this.radialCache.yMax,
+              }
+            : null,
+        onCommitBox: (xMin, xMax, _yMin, _yMax) => {
+          const obj = this.lastUpdate?.state.activeObject ?? store.get().activeObject;
+          const toKpc = unitToKpcFactor(obj.unit);
+          selectionStore.addPredicateBrush(
+            {
+              kind: 'range1d',
+              field: 'radius_kpc',
+              min: xMin * toKpc,
+              max: xMax * toKpc,
+            },
+            { origin: 'radial', context: this.buildSelectionEvalContext() },
+          );
+        },
+        onCommitLasso: (vertices) => {
+          const obj = this.lastUpdate?.state.activeObject ?? store.get().activeObject;
+          const toKpc = unitToKpcFactor(obj.unit);
+          let bLo = Infinity;
+          let bHi = -Infinity;
+          for (const [vx] of vertices) {
+            if (vx < bLo) bLo = vx;
+            if (vx > bHi) bHi = vx;
+          }
+          if (Number.isFinite(bLo) && Number.isFinite(bHi)) {
+            selectionStore.addPredicateBrush(
+              {
+                kind: 'range1d',
+                field: 'radius_kpc',
+                min: bLo * toKpc,
+                max: bHi * toKpc,
+              },
+              { origin: 'radial', context: this.buildSelectionEvalContext() },
+            );
+          }
+        },
+      });
+    }
   }
 
   private syncToolbarForMode(): void {
@@ -3311,6 +3475,9 @@ export class AnalysisView {
     this.phaseColorGroupEl.style.display = isRadial ? 'inline-flex' : 'none';
     this.cloudyContourToggleBtn.hidden = !isRadial;
     this.cloudyContourToggleBtn.style.display = isRadial ? 'inline-flex' : 'none';
+    if (this.subsetTray) {
+      this.subsetTray.el.hidden = !isRadial;
+    }
     this.cloudyModelSelect.hidden = isLos || isAz;
     this.cloudyModelSelect.style.display = isLos || isAz ? 'none' : 'inline-block';
     this.losControlsGroupEl.hidden = !isLos;
@@ -5274,6 +5441,8 @@ export class AnalysisView {
       }
       this.phaseCtx.restore();
     }
+    this.phaseBrushOverlay?.redrawPersisted();
+    this.radialBrushOverlay?.redrawPersisted();
   }
 
   private renderToContext(
@@ -5845,6 +6014,34 @@ export class AnalysisView {
     const dotRadius = this.radialPoints.length > 220 ? 2.6 : this.radialPoints.length > 90 ? 3.2 : 3.8;
 
     if (cmpMode !== 'diff' && !(cmpMode === 'blink' && this.blinkSide === 'ref')) {
+      const selSt = selectionStore.get();
+      const hasSubset = !isExport && selSt.subsets.some((s) => s.enabled);
+      const activeSubsetColor =
+        selSt.subsets.filter((s) => s.enabled).slice(-1)[0]?.color ?? '#38bdf8';
+      const hasRadialPred =
+        hasSubset &&
+        selSt.subsets.some(
+          (s) =>
+            s.enabled &&
+            s.predicates.some(
+              (p) =>
+                (p.kind === 'range1d' && p.field === 'radius_kpc') ||
+                (p.kind === 'box2d' && p.x_field === 'radius_kpc'),
+            ),
+        );
+      const radialMatchMask = hasRadialPred
+        ? evaluateSubsetsOnPoints(selSt.subsets, this.radialPoints, (pt) => ({
+            radius_kpc: pt.bKpc,
+          }))
+        : null;
+      const evalBbox = selSt.evaluation?.combined.bbox_kpc ?? null;
+      const maxRFromBbox = evalBbox
+        ? Math.hypot(
+            Math.max(Math.abs(evalBbox[0]), Math.abs(evalBbox[3])),
+            Math.max(Math.abs(evalBbox[1]), Math.abs(evalBbox[4])),
+          )
+        : null;
+
       for (let i = 0; i < this.radialPoints.length; i++) {
         const pt = this.radialPoints[i];
         const sx = mapX(pt.bPhys);
@@ -5856,9 +6053,33 @@ export class AnalysisView {
         }
 
         const isHov = !isExport && this.hoveredRadialIdx === i;
+        const isMatched = !hasSubset
+          ? true
+          : radialMatchMask
+            ? radialMatchMask[i]
+            : maxRFromBbox !== null
+              ? pt.bKpc <= maxRFromBbox * 1.05
+              : true;
+
+        ctx.save();
+        if (hasSubset && !isMatched && !isHov) {
+          ctx.globalAlpha = 0.22;
+        }
         ctx.beginPath();
-        ctx.arc(sx, sy, isHov ? dotRadius + 2.2 : dotRadius, 0, Math.PI * 2);
-        if (st.colorblindSafe && pt.isEstimated) {
+        ctx.arc(
+          sx,
+          sy,
+          isHov ? dotRadius + 2.2 : hasSubset && isMatched ? dotRadius + 0.8 : dotRadius,
+          0,
+          Math.PI * 2,
+        );
+        if (hasSubset && isMatched) {
+          ctx.fillStyle = isHov ? pal.dotHover : activeSubsetColor;
+          ctx.fill();
+          ctx.strokeStyle = isHov ? pal.gold : pal.cardBg;
+          ctx.lineWidth = isHov ? 1.6 : 1.0;
+          ctx.stroke();
+        } else if (st.colorblindSafe && pt.isEstimated) {
           ctx.fillStyle = pal.cardBg;
           ctx.fill();
           ctx.strokeStyle = isHov ? pal.gold : pal.medianStroke;
@@ -5871,6 +6092,7 @@ export class AnalysisView {
           ctx.lineWidth = isHov ? 1.6 : 0.8;
           ctx.stroke();
         }
+        ctx.restore();
       }
     }
 
@@ -6312,6 +6534,19 @@ export class AnalysisView {
       return phaseColor(parcel.logT, pal);
     };
 
+    const selState = selectionStore.get();
+    const hasPhaseSubset = !isExport && selState.subsets.some((s) => s.enabled);
+    const activePhaseSubsetColor =
+      selState.subsets.filter((s) => s.enabled).slice(-1)[0]?.color ?? '#38bdf8';
+    const phaseMatchMask = hasPhaseSubset
+      ? evaluateSubsetsOnPoints(selState.subsets, this.phaseParcels, (parcel) => ({
+          log10_nh: parcel.logNh,
+          log10_t: parcel.logT,
+          log10_z: parcel.logZ,
+          vlos_kms: parcel.vLosKms ?? 0,
+        }))
+      : null;
+
     const screenPts: Array<{ parcel: PhaseParcelPoint; sx: number; sy: number }> = [];
     for (let i = 0; i < this.phaseParcels.length; i++) {
       const parcel = this.phaseParcels[i];
@@ -6321,19 +6556,25 @@ export class AnalysisView {
       if (parcel.isComponent) continue;
 
       const isHov = !isExport && this.hoveredPhaseIdx === i;
+      const isMatched = !hasPhaseSubset || Boolean(phaseMatchMask?.[i]);
       const col = parcelFillColor(parcel);
-      const rad = (2.2 + parcel.weight * 2.2) + (isHov ? 2.2 : 0);
+      const rad =
+        2.2 + parcel.weight * 2.2 + (isHov ? 2.2 : hasPhaseSubset && isMatched ? 1.1 : 0);
 
       ctx.save();
       ctx.globalAlpha = isHov
         ? 1.0
-        : this.phaseColorMode === 'fion'
-          ? pal.isLight
-            ? 0.78
-            : 0.84
-          : pal.isLight
-            ? 0.72
-            : 0.78;
+        : hasPhaseSubset
+          ? isMatched
+            ? 0.96
+            : 0.16
+          : this.phaseColorMode === 'fion'
+            ? pal.isLight
+              ? 0.78
+              : 0.84
+            : pal.isLight
+              ? 0.72
+              : 0.78;
       ctx.fillStyle = col;
       ctx.beginPath();
       ctx.arc(sx, sy, rad, 0, Math.PI * 2);
@@ -6341,6 +6582,10 @@ export class AnalysisView {
       if (isHov) {
         ctx.strokeStyle = pal.textPrimary;
         ctx.lineWidth = 1.4;
+        ctx.stroke();
+      } else if (hasPhaseSubset && isMatched) {
+        ctx.strokeStyle = activePhaseSubsetColor;
+        ctx.lineWidth = 1.25;
         ctx.stroke();
       }
       ctx.restore();
@@ -6351,13 +6596,21 @@ export class AnalysisView {
       const { parcel, sx, sy } = screenPts[i];
       if (!parcel.isComponent) continue;
       const isHov = !isExport && this.hoveredPhaseIdx === i;
+      const isMatched = !hasPhaseSubset || Boolean(phaseMatchMask?.[i]);
       const col = parcelFillColor(parcel);
-      const r = isHov ? 6.2 : 4.4;
+      const r = isHov ? 6.2 : hasPhaseSubset && isMatched ? 5.2 : 4.4;
 
       ctx.save();
+      if (hasPhaseSubset && !isMatched && !isHov) {
+        ctx.globalAlpha = 0.2;
+      }
       ctx.fillStyle = col;
-      ctx.strokeStyle = isHov ? pal.goldBright : pal.cardBg;
-      ctx.lineWidth = isHov ? 1.8 : 1.3;
+      ctx.strokeStyle = isHov
+        ? pal.goldBright
+        : hasPhaseSubset && isMatched
+          ? activePhaseSubsetColor
+          : pal.cardBg;
+      ctx.lineWidth = isHov ? 1.8 : hasPhaseSubset && isMatched ? 1.7 : 1.3;
       ctx.beginPath();
       ctx.moveTo(sx, sy - r);
       ctx.lineTo(sx + r, sy);
@@ -10475,6 +10728,12 @@ export class AnalysisView {
     this.clearPhaseVelocityHighlight();
     this.unsubComparison();
     this.unsubCompareMode();
+    this.unsubSelection?.();
+    this.unsubSelection = null;
+    window.removeEventListener('keydown', this.onBrushKeyDownBound);
+    this.phaseBrushOverlay?.dispose();
+    this.radialBrushOverlay?.dispose();
+    this.subsetTray?.dispose();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();
     this.cloudyAbort?.abort();
