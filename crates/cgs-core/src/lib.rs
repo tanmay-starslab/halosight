@@ -24,6 +24,7 @@
 
 pub mod atlas;
 pub mod bayesian_absorber;
+pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
@@ -88,6 +89,17 @@ pub use bayesian_absorber::{
     AbsorberPreset, BayesianInferRequest, BayesianInferResult, CornerPair2D, GenericNestedOutput,
     IonConstraint, IonPredictiveCheck, McmcDiagnostics, ModelCompareRequest, ModelComparisonResult,
     NestedEvidenceResult, ObsCensorFlag, ParameterPosterior, ParameterTrace, PriorBounds,
+};
+pub use blind_finder::{
+    auto_deblend_voigt, build_benchmark_spectrum, builtin_finder_presets, detect_absorption_lines,
+    estimate_continuum, format_blind_finder_apj_latex, format_blind_finder_csv,
+    identify_doublet_systems, inject_line_components, parse_blind_spectrum_text, run_blind_finder,
+    synthesize_active_sightline_spectrum, synthesize_flat_noise_spectrum, AutoDeblendRequest,
+    AutoDeblendResult, BenchmarkSpectrum, BicModelPoint, BlindFindRequest, BlindFindResult,
+    CandidateAbsorberSystem, ContinuumConfig, ContinuumEstimate, DeblendedComponent, DetectedLine,
+    DoubletRatioCheck, FinderExportPayload, FinderPresetInfo, MatchedFilterResult,
+    MatchedSystemLine, DEFAULT_CONTINUUM_POLY_ORDER, DEFAULT_DELTA_BIC_THRESHOLD,
+    DEFAULT_FILTER_SCALES_KMS, DEFAULT_MAX_BIC_COMPONENTS, DEFAULT_SIGMA_THRESH,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,

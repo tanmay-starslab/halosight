@@ -1,6 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod bayesian_api;
+pub mod blind_finder_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
@@ -786,6 +787,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
         .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
+        .route("/api/spectra/blind-find", post(blind_finder_api::blind_find_handler))
+        .route("/api/spectra/auto-deblend", post(blind_finder_api::auto_deblend_handler))
+        .route("/api/spectra/finder-presets", get(blind_finder_api::finder_presets_handler))
+        .route("/api/spectra/finder-export", post(blind_finder_api::finder_export_handler))
         .route("/api/vo/votable", post(vo_api::vo_votable_handler))
         .route("/api/export/votable", post(vo_api::vo_votable_handler))
         .route("/api/vo/votable/parse", post(vo_api::vo_votable_parse_handler))
