@@ -383,6 +383,237 @@ button {
   margin: 4px 4px;
 }
 
+/* Categorized Labs & Window Mega-Dropdown (Wave 38) */
+.menu-dropdown-labs {
+  width: min(728px, calc(100vw - 24px));
+  min-width: 580px;
+  padding: 10px 12px 9px;
+  gap: 8px;
+  border-radius: 12px;
+}
+
+.menu-opt-lead sub {
+  font-size: 0.72em;
+  line-height: 0;
+  vertical-align: baseline;
+  position: relative;
+  top: 0.24em;
+}
+
+.menu-labs-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  padding: 0 2px 8px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.menu-strip-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.menu-strip-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin-right: 3px;
+}
+
+.menu-strip-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.menu-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+}
+
+.menu-chip:hover,
+.menu-chip:focus-visible {
+  background: var(--bg-active);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.menu-chip-count {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.menu-chip-check {
+  width: auto;
+  font-size: 11px;
+}
+
+.menu-chip-check:empty {
+  display: none;
+}
+
+.menu-labs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  align-items: start;
+}
+
+.menu-labs-col {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+.menu-cat-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.menu-cat-head {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.065em;
+  text-transform: uppercase;
+  color: var(--accent-text);
+  padding: 2px 8px 4px;
+  border-bottom: 1px solid var(--border-hairline);
+  margin-bottom: 3px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.menu-lab-opt {
+  height: 28px;
+  padding: 0 8px;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.menu-opt-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.menu-opt-lead > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-opt-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.menu-lab-opt:hover .menu-opt-icon,
+.menu-lab-opt:focus-visible .menu-opt-icon {
+  color: var(--gold);
+}
+
+.menu-preset-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 4px 1px;
+}
+
+.menu-labs-footer {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.menu-footer-btn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.menu-footer-btn:hover,
+.menu-footer-btn:focus-visible {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  outline: none;
+}
+
+.menu-footer-btn-right {
+  margin-left: auto;
+}
+
+[data-theme='light'] .menu-dropdown-labs {
+  background: rgba(252, 252, 249, 0.96);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+[data-theme='light'] .menu-chip {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] .menu-chip:hover,
+[data-theme='light'] .menu-chip:focus-visible {
+  background: rgba(17, 19, 24, 0.10);
+  border-color: rgba(17, 19, 24, 0.24);
+}
+
+@media (max-width: 1080px) {
+  .menu-dropdown-labs {
+    left: -76px;
+    width: min(656px, calc(100vw - 24px));
+  }
+}
+
+@media (max-width: 720px) {
+  .menu-dropdown-labs {
+    left: -120px;
+    min-width: 0;
+    width: calc(100vw - 20px);
+  }
+  .menu-labs-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Center Command Palette Pill */
 .palette-trigger {
   justify-self: center;

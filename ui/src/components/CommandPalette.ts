@@ -10,6 +10,7 @@ import {
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { listWorkspacePresets } from '../state/workspacePresets';
+import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -968,8 +969,8 @@ export class CommandPalette {
       const row = document.createElement('button');
       row.className = `palette-row${idx === this.selectedIndex ? ' selected' : ''}`;
       row.innerHTML = `
-        <span class="palette-row-title">${item.title}</span>
-        <span class="palette-row-sub mono">${item.subtitle}</span>
+        <span class="palette-row-title">${escapeHtml(item.title)}</span>
+        <span class="palette-row-sub mono">${escapeHtml(item.subtitle)}</span>
       `;
       row.addEventListener('mouseenter', () => {
         this.selectedIndex = idx;

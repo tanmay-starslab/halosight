@@ -42,7 +42,7 @@ import type {
   VoigtComponent,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 const C_KMS = 299792.458;
@@ -3504,7 +3504,7 @@ export class IonZoomModal {
 
     this.lsfCompareMetricsEl.innerHTML = `
       <span class="ion-zoom-lsf-swatch" aria-hidden="true"></span>
-      <span class="ion-zoom-lsf-tag">${stats.preset.label}</span>
+      <span class="ion-zoom-lsf-tag">${escapeHtml(stats.preset.label)}</span>
       <span>FWHM <strong>${fwhmStr}</strong> vs <strong>${actFwhmStr}</strong> km/s</span>
       <span class="ion-zoom-lsf-sep" aria-hidden="true"></span>
       <span>Δv<sub>90</sub> <strong>${stats.cmpDv90.toFixed(1)}</strong> vs <strong>${stats.activeDv90.toFixed(1)}</strong> km/s</span>
@@ -3890,7 +3890,7 @@ export class IonZoomModal {
     this.obsStatusPillEl.classList.toggle('is-out', !inBand);
     this.obsStatusPillEl.title = `${obsState.preset.name} (${obsState.preset.lambdaMinA}–${obsState.preset.lambdaMaxA} Å): λ_obs = ${formatObservedWavelengthA(lamObsA)} Å`;
 
-    this.subtitleEl.innerHTML = `<span>${state.activeObject.name}</span> <span>${this.formatImpactForContext()}</span> <span>${cleanSource}</span>`;
+    this.subtitleEl.innerHTML = `<span>${escapeHtml(state.activeObject.name)}</span> <span>${escapeHtml(this.formatImpactForContext())}</span> <span>${escapeHtml(cleanSource)}</span>`;
     this.statusPillEl.textContent = this.fitSourceBadge;
 
     const chiCol =
@@ -3905,11 +3905,11 @@ export class IonZoomModal {
         spec.ionId.toLowerCase().includes(a.ion.toLowerCase()),
     );
     const provTag = cap
-      ? `<span title="CLOUDY table: ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      ? `<span title="CLOUDY table: ${escapeHtml(cap.cloudy_table)} | Stars: ${escapeHtml(cap.stars_source)} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
       : '';
     const anomalyTag =
       matchingAnomalies.length > 0
-        ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" title="${matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n')}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
+        ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" title="${escapeHtml(matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n'))}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
         : '';
     this.metricsEl.innerHTML = `
       <span>${formatMathHtml('R')} <strong>${this.activeR.toLocaleString()}</strong></span>
@@ -3982,7 +3982,7 @@ export class IonZoomModal {
       this.tableBodyEl.innerHTML = `
         <tr>
           <td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px 8px;">
-            No Voigt components in catalog for ${spec.label} — click <strong>Refit Voigt</strong> above to run automatic multi-component decomposition.
+            No Voigt components in catalog for ${escapeHtml(spec.label)} — click <strong>Refit Voigt</strong> above to run automatic multi-component decomposition.
           </td>
         </tr>
       `;

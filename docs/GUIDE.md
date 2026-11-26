@@ -6,10 +6,11 @@
 
 ## 1. Unified Single-Workspace Layout
 
-- **Collapsible Left Object Rail (`[`):** Browse all **901 real simulated objects** (`ISM (6)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
-- **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch), snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline. The left-docked 3D controls rail opens a slide-out glass drawer with 6 control cards: Fields, Sightlines, Render Mode &amp; 12 CLOUDY Emission Lines, Transfer Function Editor, Stars &amp; 5 Dust Laws, and Camera &amp; Guides.
-- **Draggable Split Pane (`1` / `2` / `3`):** Switch between Split (`1`), 3D Focus (`2`), and Spectra Focus (`3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
-- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, and 3D stage in one paint.
+- **Collapsible Left Object Rail (`⌘B` / `\`):** Browse all **901 real simulated objects** (`ISM (6)`, `CGM (507)`, `ICM (382)`, `IGM (6)`) plus locally opened HDF5/FITS/NPZ datasets with live search, simulation-suite filter pills, favorites, and sorting (`Default`, `Mass`, `Name`).
+- **Categorized `Labs` Menu &amp; Header Compute Pill:** Access all **18 flagship astrophysics labs** organized into 5 clean categories (`Spectroscopy & Fitting`, `ISM, Disks & Multi-Messenger`, `Dynamics, Clusters & Lensing`, `Comparison, Brushing & Movies`, and `Workflow, Compute & Interop`), alongside the live `Local / Remote` HPC compute status pill, **Studio Settings (`⌘,`)**, Publication Math Typography (`STIX Two Math`), and Universal Interactive Tooltips.
+- **3D Volumetric Stage &amp; Left-Docked Controls Rail:** Orbit (left-drag), pan (right-drag), zoom (scroll/pinch) with proportional LOD zoom across `256³` 5-level cubes and adaptive 16-NN `PartType4` stars, snap to reproducible orientations (`Face`, `Edge`, `Iso`, `Reset`), or **`Shift+Click`** anywhere on the halo to aim a live quasar sightline.
+- **Draggable Split Pane (`Alt+1` / `Alt+2` / `Alt+3`):** Switch between Split (`Alt+1`), 3D Focus (`Alt+2`), and Spectra Focus (`Alt+3`). Drag the vertical divider (`30%–72%`, persisted across sessions; double-click or press `0`/`Home`/`Enter` to reset to `50/50`).
+- **Atomic Obsidian Dark &amp; Alabaster Light Themes (`T`):** Synchronizes the host shell, Spectra/Analysis canvases, all 18 lab modals, and the 3D stage in one paint.
 
 ---
 
@@ -58,9 +59,17 @@ All hosted cubes and TNGS sightlines stream once from Hugging Face and persist u
 
 ---
 
-## 6. Opening Local Simulations (HDF5, Multi-File Snapdirs, FITS 3D, NPZ)
+## 6. Specialized Astrophysics Labs, Remote HPC & Virtual Observatory
 
-Open local runs via **File → Open Simulation / Snapshot…**, the top-right **`Open Sim`** button, or drag-and-drop `.hdf5`, `.h5`, `.fits`, `.fit`, `.npz` files onto the window. Clicking any multi-file `snapdir_*`, shard-0 file (`snapshot_600.0.hdf5`), single cutout, or FITS 3D cube populates a sub-150 ms **Live Simulation Preview Card** showing detected simulation code, shard count, disk footprint, redshift, box/cube dimensions, PartType counts (`Gas`, `DM`, `Stars`, `BH`), and fields before loading into the unified 3D + SALSA Voronoi Spectra engine.
+Open any lab directly from the categorized **`Labs`** menu or via the Fuzzy Command Palette (`⌘K`):
+
+- **Spectroscopy &amp; Fitting:** **Voigt &amp; AOD Lab** (Jdaviz/Specviz-grade damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors, AIC/BIC, AOD profiles, continuum normalization, ASCII/FITS 1D upload), **Ion Zoom &amp; Multi-Component Analysis**, and **3D FITS IFU Viewer** (moment 0/1/2 maps + spaxel inspection).
+- **ISM, Disks &amp; Multi-Messenger:** **Disk / ISM &amp; HI–H₂ Lab** (stellar circularities $\varepsilon = J_z / J(E)$, rotation curves, `BR06`/`K13`/`GK11` molecular fractions &amp; Kennicutt-Schmidt), **JWST / ALMA Nebular &amp; SED Observatory** (resolved BPT/WHAN maps, PP04/Marino+13/R23 metallicity gradients, Draine &amp; Li+07 energy-balanced Dust SED &amp; JWST/ALMA filter photometry), **Radio Synchrotron &amp; HI 21 cm** (BTFR/SPARC), and **Multi-Messenger &amp; X-Ray Microcalorimeter** (`XRISM`, `Athena X-IFU`, `LEM`, Compton-$y$, SZ, DM, RM).
+- **Dynamics, Clusters &amp; Lensing:** **Gravitational Lensing &amp; Phase-Space Infall** (2D FFT $\kappa, \gamma, \Delta\Sigma(R)$ maps, mock lensed arcs, NFW escape caustics, Rhee+17 zones), **3D Shocks, RPS &amp; X-Ray Cavities**, **Morphology &amp; Cosmic Web** (`Gini/M20`, `CAS`, Sérsic, UVJ, T-Web), and **Merger Tree &amp; SubLink History**.
+- **Comparison, Brushing &amp; Movies:** **Multi-Sim Comparison Studio** (virial/kpc matched cross-suite scorecard, residual maps, phase JSD), **CARTA/DS9 2D Inspector** (regions, PV slices, DS9 `.reg` I/O), **GlueViz Linked Brushing &amp; Lasso** (cross-view composable boolean subsets + 3D mask volumes), **Time-Series &amp; Subbox Movie Studio**, and **Scaling Relations Explorer**.
+- **Workflow, Compute &amp; Interop:** **Remote SSH &amp; HPC Cluster Compute** (Slurm / PBS / LSF / Direct SSH tunnel), **IllustrisTNG 39-Field Multi-Category Search Builder**, **Virtual Observatory** (IVOA VOTable 1.4, SAMP 1.3 hub broadcast to TOPCAT/Aladin/DS9, `.cgs.json` reproducible session bundles, Auto-BibTeX), **Publication Figure Composer**, and **Studio Settings (`⌘,`)**.
+
+Open local runs via **File → Open Simulation / Snapshot…** (`⌘O`), the top-right **`Open Sim`** button, or drag-and-drop `.hdf5`, `.h5`, `.fits`, `.fit`, `.npz` files onto the window. Clicking any multi-file `snapdir_*`, shard-0 file (`snapshot_600.0.hdf5`), single cutout, or FITS 3D cube populates a sub-150 ms **Live Simulation Preview Card** showing detected simulation code, shard count, disk footprint, redshift, box/cube dimensions, PartType counts (`Gas`, `DM`, `Stars`, `BH`), and fields before loading into the unified 3D + SALSA Voronoi Spectra engine.
 
 ---
 
@@ -72,9 +81,12 @@ Press **`?`** anywhere (including while focused on the 3D WebGL2 canvas) to disp
 | :--- | :--- |
 | `?` | Toggle Keyboard Shortcuts Overlay |
 | `⌘K` / `Ctrl+K` | Open Fuzzy Command Palette |
+| `⌘,` / `Ctrl+,` | Open Studio Settings (Tooltips, Publication Math, Accessibility, Audio) |
+| `⌘O` / `Ctrl+O` | Open Local Simulation / IllustrisTNG 39-Field Search |
+| `⌘B` / `\` | Toggle Left Object Rail |
+| `Alt+1` / `Alt+2` / `Alt+3` | Split / 3D Focus / Spectra Focus Layout |
 | `Alt+←` / `Alt+→` | Navigate Object History Back / Forward |
-| `[` | Toggle Left Object Rail |
-| `1` / `2` / `3` | Split / 3D Focus / Spectra Focus Layout |
+| `⌘Z` / `⇧⌘Z` | Undo / Redo View &amp; Navigation |
 | `V` | Toggle Spectra 16-Panel Grid / Velocity Stack |
 | `F` / `E` / `R` | 3D Camera Face-On / Edge-On / Re-center |
 | `Shift+Click` (3D) | Aim Live Quasar Sightline at Impact Parameter |

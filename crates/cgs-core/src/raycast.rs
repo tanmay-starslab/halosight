@@ -86,7 +86,9 @@ impl SpatialIndex {
         if qty == 0 {
             return Vec::new();
         }
-        let nz = std::num::NonZeroUsize::new(qty).unwrap();
+        let Some(nz) = std::num::NonZeroUsize::new(qty) else {
+            return Vec::new();
+        };
         self.tree
             .nearest_n::<SquaredEuclidean>(&point_kpc, nz)
             .into_iter()
