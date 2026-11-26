@@ -24,15 +24,45 @@ use cgs_core::{
 };
 use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use sysinfo::System;
+use tokio::sync::Notify;
 
-pub const DEFAULT_LOCAL_VIZ_N: usize = 128;
+pub const FAST_LOCAL_VIZ_N: usize = 128;
+pub const HIGH_RES_LOCAL_VIZ_N: usize = 256;
+pub const DEFAULT_LOCAL_VIZ_N: usize = HIGH_RES_LOCAL_VIZ_N;
 pub const VELOCITY_VMAX_KMS: f64 = 600.0;
-pub const LOCAL_VIZ_CACHE_MAX_ENTRIES: usize = 120;
-pub const LOCAL_VIZ_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const LOCAL_VIZ_CACHE_MAX_ENTRIES: usize = 160;
+pub const LOCAL_VIZ_CACHE_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub const LOCAL_VIZ_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+
+/// Auto-select web-parity `256^3` voxel resolution on servers with `>= 8` logical cores and
+/// `>= 16 GiB` RAM, falling back to `128^3` on constrained hosts. Always overridable via
+/// `CGS_LOCAL_VIZ_N` (clamped to `[16, 256]`).
+pub fn default_local_viz_n() -> usize {
+    if let Ok(raw) = std::env::var("CGS_LOCAL_VIZ_N") {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            return parsed.clamp(16, 256);
+        }
+    }
+    static AUTO_N: OnceLock<usize> = OnceLock::new();
+    *AUTO_N.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
+        let mut sys = System::new();
+        sys.refresh_memory();
+        let total_ram_bytes = sys.total_memory();
+        if cores >= 8 && total_ram_bytes >= 16 * 1024 * 1024 * 1024 {
+            HIGH_RES_LOCAL_VIZ_N
+        } else {
+            FAST_LOCAL_VIZ_N
+        }
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct CachedLocalVizLevel {
@@ -415,7 +445,7 @@ fn field_spec_by_key(key: &str) -> Option<&'static FieldSpec> {
 }
 
 fn clamp_n(n: Option<usize>) -> usize {
-    n.unwrap_or(DEFAULT_LOCAL_VIZ_N).clamp(16, 256)
+    n.unwrap_or_else(default_local_viz_n).clamp(16, 256)
 }
 
 /// Deterministic cache version key for catalog-synthesized objects (high bit set so it never
@@ -551,9 +581,7 @@ pub async fn manifest_v2_handler(
     let raw_star_bytes = 4 * n * n * n;
 
     let mut qparts: Vec<String> = Vec::with_capacity(7);
-    if n != DEFAULT_LOCAL_VIZ_N {
-        qparts.push(format!("n={n}"));
-    }
+    qparts.push(format!("n={n}"));
     if stretch_mode != StretchMode::Manifest {
         qparts.push(format!("stretch={}", stretch_mode.as_str()));
     }
@@ -697,7 +725,10 @@ pub async fn manifest_v2_handler(
         .map(str::trim)
         .is_some_and(|s| !s.is_empty());
     let num_cells = loaded.snapshot.len();
+    let num_stars = loaded.snapshot.stars.as_ref().map_or(0, |s| s.len());
+    let has_real_stars = num_stars > 0;
     let has_raw_particles = num_cells > 0 && !is_fits_grid && !is_catalog_synth;
+    let default_grid_n = default_local_viz_n();
 
     let manifest = serde_json::json!({
         "schema": "tng50-viz/2",
@@ -721,6 +752,11 @@ pub async fn manifest_v2_handler(
             "xhat": meta.xhat,
             "yhat": meta.yhat,
             "num_cells": num_cells,
+            "num_stars": num_stars,
+            "has_real_stars": has_real_stars,
+            "grid_n": n,
+            "default_grid_n": default_grid_n,
+            "lod_levels": MULTILEVEL_HALF_FRACTIONS.len(),
             "is_fits_grid": is_fits_grid,
             "has_raw_particles": has_raw_particles
         },
@@ -893,8 +929,51 @@ impl Drop for PrewarmGuard {
     }
 }
 
-/// Spawn a deduplicated background prewarm task for levels `L1..L4` (or `S1..S4`) so `L0`
-/// streams to the WebGL2 renderer immediately without blocking on finer zoom levels.
+type InflightMap = Mutex<HashMap<LocalVizCacheKey, Arc<Notify>>>;
+
+fn shared_inflight_levels() -> &'static InflightMap {
+    static MAP: OnceLock<InflightMap> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct InflightGuard {
+    key: LocalVizCacheKey,
+    notify: Arc<Notify>,
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = shared_inflight_levels().lock() {
+            map.remove(&self.key);
+        }
+        self.notify.notify_waiters();
+    }
+}
+
+fn derived_query_for_level(
+    loaded: &crate::LoadedSnapshot,
+    field: VolumeField,
+    cache_field_key: &str,
+    n: usize,
+    level_idx: usize,
+) -> String {
+    if field == VolumeField::StarsGri {
+        let num_stars = loaded.snapshot.stars.as_ref().map_or(0, |s| s.len());
+        format!(
+            "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}|stars={num_stars}",
+            loaded.snapshot.meta.box_size_kpc
+        )
+    } else {
+        format!(
+            "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}",
+            loaded.snapshot.meta.box_size_kpc
+        )
+    }
+}
+
+/// Spawn a deduplicated background prewarm task for the remaining levels (`L1..L4` or `S1,S2,S0,S3,S4`)
+/// so `L0` streams to the WebGL2 renderer immediately while finer zoom levels + star cubes warm up
+/// in memory and in persistent `derived_cache` disk LRU without duplicating work.
 fn maybe_spawn_prewarm_levels(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
@@ -904,72 +983,122 @@ fn maybe_spawn_prewarm_levels(
     n: usize,
     stretch: StretchMode,
 ) {
+    let levels_order: &'static [usize] = if field == VolumeField::StarsGri {
+        // viewPlan requests S1 first, then S2, then S0 (wide) / S3 / S4 (zoom)
+        &[1, 2, 0, 3, 4]
+    } else {
+        &[1, 2, 3, 4]
+    };
     let cache_field_key = if stretch == StretchMode::Manifest {
         canonical_key.clone()
     } else {
         format!("{canonical_key}:{}", stretch.as_str())
     };
     let all_warm = state.local_viz_cache.read().ok().is_some_and(|cache| {
-        (1..5).all(|li| cache.contains_fresh(&(ver, cache_field_key.clone(), n, li)))
+        levels_order
+            .iter()
+            .all(|&li| cache.contains_fresh(&(ver, cache_field_key.clone(), n, li)))
     });
-    if all_warm {
-        return;
-    }
-
-    let prewarm_key: LocalVizPrewarmKey = (ver, cache_field_key.clone(), n);
-    {
-        let Ok(mut inflight) = state.local_viz_prewarming.lock() else {
-            return;
-        };
-        if !inflight.insert(prewarm_key.clone()) {
-            return;
-        }
-    }
-
-    let state_bg = state.clone();
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            let _guard = PrewarmGuard {
-                state: state_bg.clone(),
-                key: prewarm_key,
-            };
-            let is_local_snapshot = (ver & (1u64 << 63)) == 0;
-            for li in 1..5usize {
-                if is_local_snapshot && state_bg.current_snapshot_version() != ver {
-                    break;
-                }
-                let level_key = (ver, cache_field_key.clone(), n, li);
-                let already_cached = state_bg
-                    .local_viz_cache
-                    .read()
-                    .ok()
-                    .is_some_and(|c| c.contains_fresh(&level_key));
-                if already_cached {
-                    continue;
-                }
-                if let Ok((entry, elapsed_ms)) =
-                    compute_single_level_gz(&loaded, field, &canonical_key, n, li, stretch)
-                {
+    if !all_warm {
+        let prewarm_key: LocalVizPrewarmKey = (ver, cache_field_key.clone(), n);
+        let should_spawn = state
+            .local_viz_prewarming
+            .lock()
+            .ok()
+            .is_some_and(|mut inflight| inflight.insert(prewarm_key.clone()));
+        if should_spawn {
+            let state_bg = state.clone();
+            let loaded_bg = Arc::clone(&loaded);
+            let canonical_bg = canonical_key.clone();
+            tokio::spawn(async move {
+                let _guard = PrewarmGuard {
+                    state: state_bg.clone(),
+                    key: prewarm_key,
+                };
+                let is_local_snapshot = (ver & (1u64 << 63)) == 0;
+                for &li in levels_order {
                     if is_local_snapshot && state_bg.current_snapshot_version() != ver {
                         break;
                     }
-                    if let Ok(mut c) = state_bg.counters.write() {
-                        c.last_voxelize_ms = Some(elapsed_ms);
-                        c.total_voxelizations += 1;
+                    let level_key = (ver, cache_field_key.clone(), n, li);
+                    let already_cached = state_bg
+                        .local_viz_cache
+                        .read()
+                        .ok()
+                        .is_some_and(|c| c.contains_fresh(&level_key));
+                    if already_cached {
+                        continue;
                     }
-                    let byte_size = entry.gz.len();
-                    let entry_arc = Arc::new(entry);
-                    if let Ok(mut cache) = state_bg.local_viz_cache.write() {
-                        let evicted = cache.insert(level_key, entry_arc, byte_size);
-                        if evicted > 0 {
-                            state_bg.add_local_viz_evictions(evicted as u64);
+                    // Skip if an active HTTP request is already computing this exact level
+                    let inflight_guard = {
+                        let Ok(mut map) = shared_inflight_levels().lock() else {
+                            continue;
+                        };
+                        if map.contains_key(&level_key) {
+                            continue;
+                        }
+                        let notify = Arc::new(Notify::new());
+                        map.insert(level_key.clone(), Arc::clone(&notify));
+                        InflightGuard {
+                            key: level_key.clone(),
+                            notify,
+                        }
+                    };
+
+                    // First check persistent derived disk LRU cache (< 5 ms hit on repeat opens)
+                    let derived_query =
+                        derived_query_for_level(&loaded_bg, field, &cache_field_key, n, li);
+                    let derived_key =
+                        AppState::derived_cache_key_for_snapshot(&loaded_bg, &derived_query);
+                    if let Some(raw_disk) = state_bg.derived_cache.get(&derived_key) {
+                        if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
+                            let byte_size = decoded.gz.len();
+                            let entry_arc = Arc::new(decoded);
+                            if let Ok(mut cache) = state_bg.local_viz_cache.write() {
+                                let evicted = cache.insert(level_key, entry_arc, byte_size);
+                                if evicted > 0 {
+                                    state_bg.add_local_viz_evictions(evicted as u64);
+                                }
+                            }
+                            drop(inflight_guard);
+                            continue;
                         }
                     }
+
+                    let loaded_w = Arc::clone(&loaded_bg);
+                    let canonical_w = canonical_bg.clone();
+                    let derived_cache_w = Arc::clone(&state_bg.derived_cache);
+                    let counters_w = state_bg.counters.clone();
+                    let computed = tokio::task::spawn_blocking(move || {
+                        let (entry, elapsed_ms) =
+                            compute_single_level_gz(&loaded_w, field, &canonical_w, n, li, stretch)?;
+                        let blob = encode_derived_level(&entry);
+                        let _ = derived_cache_w.put(&derived_key, &blob);
+                        if let Ok(mut c) = counters_w.write() {
+                            c.last_voxelize_ms = Some(elapsed_ms);
+                            c.total_voxelizations += 1;
+                        }
+                        Ok::<CachedLocalVizLevel, String>(entry)
+                    })
+                    .await;
+
+                    if let Ok(Ok(entry)) = computed {
+                        if !is_local_snapshot || state_bg.current_snapshot_version() == ver {
+                            let byte_size = entry.gz.len();
+                            let entry_arc = Arc::new(entry);
+                            if let Ok(mut cache) = state_bg.local_viz_cache.write() {
+                                let evicted = cache.insert(level_key, entry_arc, byte_size);
+                                if evicted > 0 {
+                                    state_bg.add_local_viz_evictions(evicted as u64);
+                                }
+                            }
+                        }
+                    }
+                    drop(inflight_guard);
                 }
-            }
-        })
-        .await;
-    });
+            });
+        }
+    }
 }
 
 const DERIVED_VIZ_MAGIC: &[u8; 4] = b"CGDV";
@@ -997,6 +1126,10 @@ fn decode_derived_level(raw: &[u8], stretch: StretchMode) -> Option<CachedLocalV
     })
 }
 
+fn should_trigger_prewarm(field: VolumeField, level_idx: usize) -> bool {
+    level_idx == 0 || (field == VolumeField::StarsGri && level_idx == 1)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn get_or_compute_cached_level(
     state: &AppState,
@@ -1014,106 +1147,150 @@ async fn get_or_compute_cached_level(
         format!("{canonical_key}:{}", stretch.as_str())
     };
     let cache_key: LocalVizCacheKey = (ver, cache_field_key.clone(), n, level_idx);
-    if let Ok(mut guard) = state.local_viz_cache.write() {
-        let (hit, expired_evicted) = guard.get_tracked(&cache_key);
-        if expired_evicted > 0 {
-            state.add_local_viz_evictions(expired_evicted as u64);
-        }
-        if let Some(entry) = hit {
-            drop(guard);
-            state.inc_local_viz_hit();
-            if level_idx == 0 {
-                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
-            }
-            return Ok((entry, "HIT"));
-        }
-    }
 
-    // Check persistent derived disk LRU cache (<cache_dir>/derived/) for < 50 ms repeat opens
-    let derived_query = format!(
-        "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}",
-        loaded.snapshot.meta.box_size_kpc
-    );
-    let derived_key = AppState::derived_cache_key_for_snapshot(&loaded, &derived_query);
-    if let Some(raw_disk) = state.derived_cache.get(&derived_key) {
-        if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
-            let byte_size = decoded.gz.len();
-            let entry = Arc::new(decoded);
-            if let Ok(mut guard) = state.local_viz_cache.write() {
-                let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
-                if evicted > 0 {
-                    state.add_local_viz_evictions(evicted as u64);
+    loop {
+        if let Ok(mut guard) = state.local_viz_cache.write() {
+            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+            if expired_evicted > 0 {
+                state.add_local_viz_evictions(expired_evicted as u64);
+            }
+            if let Some(entry) = hit {
+                drop(guard);
+                state.inc_local_viz_hit();
+                if should_trigger_prewarm(field, level_idx) {
+                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
                 }
+                return Ok((entry, "HIT"));
             }
-            state.inc_disk_cache_hit();
-            if level_idx == 0 {
-                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+        }
+
+        // Single-flight coalescing: if a prewarm or sibling request is already computing this
+        // exact `(ver, field, n, level_idx)` cube, await its completion instead of duplicating CPU.
+        let (wait_notify, inflight_guard) = {
+            let mut map = shared_inflight_levels()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&cache_key) {
+                (Some(Arc::clone(existing)), None)
+            } else {
+                let notify = Arc::new(Notify::new());
+                map.insert(cache_key.clone(), Arc::clone(&notify));
+                (
+                    None,
+                    Some(InflightGuard {
+                        key: cache_key.clone(),
+                        notify,
+                    }),
+                )
             }
-            return Ok((entry, "DISK-HIT"));
+        };
+
+        if let Some(notify) = wait_notify {
+            notify.notified().await;
+            continue;
         }
+        let _inflight_guard = inflight_guard;
+
+        // Re-check in-memory cache in case a sibling populated it right before we took the slot
+        if let Ok(mut guard) = state.local_viz_cache.write() {
+            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+            if expired_evicted > 0 {
+                state.add_local_viz_evictions(expired_evicted as u64);
+            }
+            if let Some(entry) = hit {
+                drop(guard);
+                state.inc_local_viz_hit();
+                if should_trigger_prewarm(field, level_idx) {
+                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+                }
+                return Ok((entry, "HIT"));
+            }
+        }
+
+        // Check persistent derived disk LRU cache (<cache_dir>/derived/) for < 50 ms repeat opens
+        let derived_query =
+            derived_query_for_level(&loaded, field, &cache_field_key, n, level_idx);
+        let derived_key = AppState::derived_cache_key_for_snapshot(&loaded, &derived_query);
+        if let Some(raw_disk) = state.derived_cache.get(&derived_key) {
+            if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
+                let byte_size = decoded.gz.len();
+                let entry = Arc::new(decoded);
+                if let Ok(mut guard) = state.local_viz_cache.write() {
+                    let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+                    if evicted > 0 {
+                        state.add_local_viz_evictions(evicted as u64);
+                    }
+                }
+                state.inc_disk_cache_hit();
+                if should_trigger_prewarm(field, level_idx) {
+                    maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+                }
+                return Ok((entry, "DISK-HIT"));
+            }
+        }
+
+        state.inc_local_viz_miss();
+        let loaded_for_worker = Arc::clone(&loaded);
+        let counters = state.counters.clone();
+        let key_for_worker = canonical_key.clone();
+        let derived_cache = Arc::clone(&state.derived_cache);
+        let derived_key_for_worker = derived_key;
+
+        let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
+            let (entry, elapsed_ms) = compute_single_level_gz(
+                &loaded_for_worker,
+                field,
+                &key_for_worker,
+                n,
+                level_idx,
+                stretch,
+            )?;
+            let blob = encode_derived_level(&entry);
+            let _ = derived_cache.put(&derived_key_for_worker, &blob);
+            if let Ok(mut c) = counters.write() {
+                c.last_voxelize_ms = Some(elapsed_ms);
+                c.total_voxelizations += 1;
+            }
+            Ok(entry)
+        })
+        .await;
+
+        let entry = match computed {
+            Ok(Ok(e)) => Arc::new(e),
+            Ok(Err(msg)) => {
+                return Err(Box::new(
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": msg })),
+                    )
+                        .into_response(),
+                ));
+            }
+            Err(e) => {
+                return Err(Box::new(
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({ "error": format!("local-viz worker failed: {e}") })),
+                    )
+                        .into_response(),
+                ));
+            }
+        };
+
+        let byte_size = entry.gz.len();
+        if let Ok(mut guard) = state.local_viz_cache.write() {
+            let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+            if evicted > 0 {
+                state.add_local_viz_evictions(evicted as u64);
+            }
+        }
+
+        if should_trigger_prewarm(field, level_idx) {
+            maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+        }
+
+        return Ok((entry, "MISS"));
     }
-
-    state.inc_local_viz_miss();
-    let loaded_for_worker = Arc::clone(&loaded);
-    let counters = state.counters.clone();
-    let key_for_worker = canonical_key.clone();
-    let derived_cache = Arc::clone(&state.derived_cache);
-    let derived_key_for_worker = derived_key;
-
-    let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
-        let (entry, elapsed_ms) = compute_single_level_gz(
-            &loaded_for_worker,
-            field,
-            &key_for_worker,
-            n,
-            level_idx,
-            stretch,
-        )?;
-        let blob = encode_derived_level(&entry);
-        let _ = derived_cache.put(&derived_key_for_worker, &blob);
-        if let Ok(mut c) = counters.write() {
-            c.last_voxelize_ms = Some(elapsed_ms);
-            c.total_voxelizations += 1;
-        }
-        Ok(entry)
-    })
-    .await;
-
-    let entry = match computed {
-        Ok(Ok(e)) => Arc::new(e),
-        Ok(Err(msg)) => {
-            return Err(Box::new(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": msg })),
-                )
-                    .into_response(),
-            ));
-        }
-        Err(e) => {
-            return Err(Box::new(
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": format!("local-viz worker failed: {e}") })),
-                )
-                    .into_response(),
-            ));
-        }
-    };
-
-    let byte_size = entry.gz.len();
-    if let Ok(mut guard) = state.local_viz_cache.write() {
-        let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
-        if evicted > 0 {
-            state.add_local_viz_evictions(evicted as u64);
-        }
-    }
-
-    if level_idx == 0 {
-        maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
-    }
-
-    Ok((entry, "MISS"))
 }
 
 /// `GET /api/local-viz/gas/{level}/{file}` (e.g. `gas/L0/nH.u8.gz` .. `gas/L4/nH.u8.gz`)
@@ -1301,5 +1478,29 @@ async fn serve_cgm_data_file(
             Json(serde_json::json!({ "error": format!("Asset not found: {rel}") })),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_local_viz_n_in_valid_range() {
+        let n = default_local_viz_n();
+        assert!((16..=256).contains(&n));
+        assert_eq!(clamp_n(Some(128)), 128);
+        assert_eq!(clamp_n(Some(256)), 256);
+        assert_eq!(clamp_n(Some(512)), 256);
+        assert_eq!(clamp_n(Some(8)), 16);
+    }
+
+    #[test]
+    fn test_should_trigger_prewarm_levels() {
+        assert!(should_trigger_prewarm(VolumeField::NH, 0));
+        assert!(!should_trigger_prewarm(VolumeField::NH, 1));
+        assert!(should_trigger_prewarm(VolumeField::StarsGri, 0));
+        assert!(should_trigger_prewarm(VolumeField::StarsGri, 1));
+        assert!(!should_trigger_prewarm(VolumeField::StarsGri, 2));
     }
 }

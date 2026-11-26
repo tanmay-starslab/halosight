@@ -1037,7 +1037,8 @@ vec3 starAt(vec3 p, int l) {`)
      T / Z), L1, the star level, then L2 / S2 / S0 only when the view resolves them; other fields only once selected */
   function needed(k = wanted || species) {
     const plan = viewPlan({ratio: ratios(k), hVisKpc: hVis(), mobile, stars: layer.stars && !!manifest.stars,
-      hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4}), keys = [];
+      hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4,
+      halfL0: half("L0"), halfL2: half("L2"), halfL3: half("L3")}), keys = [];
     for (const [kind, L] of plan.order) {
       if (kind === "gas") { if (!k && mode !== "emission") continue;
         if (mode === "emission") { keys.push(keyOf("cloudy", emisLine, L)); continue; }
@@ -1223,14 +1224,14 @@ vec3 starAt(vec3 p, int l) {`)
   function freeVel() { for (const [key, it] of [...TEX]) if (key.startsWith("vel|") && !isBound(key)) { it.tex.dispose(); TEX.delete(key); } }
   function evict() {
     let total = gpuBytes(); if (total <= BUDGET) return;
-    const need = new Set(needed().keys), hv = hVis();
+    const need = new Set(needed().keys), hv = hVis(), sScale = half("L0") / 400;
     const rank = key => { const [kind, k, L] = key.split("|");
       if (kind === "cloudy" && (mode !== "emission" || k !== emisLine)) return 0;
       if (kind === "gas" && k !== species && k !== wKey(species)) return 0;   // other fields first
       if (kind === "vel" && !isVel(species)) return 0;
-      if ((L === "L4" || L === "S4") && hv > 25) return 1;
-      if ((L === "L3" || L === "S3") && hv > 60) return 1;
-      if ((L === "L2" || L === "S2") && hv > 150) return 1; if (L === "S0" && hv < 60) return 1; return 2; };
+      if ((L === "L4" || L === "S4") && hv > 25 * sScale) return 1;
+      if ((L === "L3" || L === "S3") && hv > 60 * sScale) return 1;
+      if ((L === "L2" || L === "S2") && hv > 150 * sScale) return 1; if (L === "S0" && hv < 60 * sScale) return 1; return 2; };
     const cand = [...TEX.keys()].filter(k => !need.has(k) && !isBound(k)).sort((a, b) => rank(a) - rank(b) || TEX.get(a).used - TEX.get(b).used);
     for (const k of cand) { if (total <= BUDGET) break; const it = TEX.get(k); it.tex.dispose(); TEX.delete(k); total -= it.bytes; }
   }
@@ -1242,8 +1243,10 @@ vec3 starAt(vec3 p, int l) {`)
     if (!manifest || (!species && mode !== "emission")) return 0;
     const hv = hVis(), emis = mode === "emission", vel = !emis && isVel(species);
     const hasG = L => emis ? TEX.has(keyOf("cloudy", emisLine, L)) : TEX.has(vel ? keyOf("vel", "", L) : keyOf("gas", species, L)) && (!vel || TEX.has(keyOf("gas", boundW, L)));
-    if (GAS_L.includes("L4") && hv <= 5.5 && hasG("L4") && hasG("L3")) return 2;
-    if (GAS_L.includes("L3") && hv <= 22 && hasG("L3")) return 1;
+    const th1 = 0.88 * half("L2");
+    const th2 = 0.88 * half("L3");
+    if (GAS_L.includes("L4") && hv <= th2 && hasG("L4") && hasG("L3")) return 2;
+    if (GAS_L.includes("L3") && hv <= th1 && hasG("L3")) return 1;
     return 0;
   }
   const isBound = key => { const [kind, k, L] = key.split("|"), t = TEX.get(key)?.tex; if (!t) return false;
@@ -1305,7 +1308,7 @@ vec3 starAt(vec3 p, int l) {`)
     const activeLabel = mode === "emission" ? (cloudyLineMeta(emisLine)?.label || emisLine) : lab(species);
     /* Phase 3 (C12): one fact per line, no dot separators */
     let t = (species || mode === "emission") ? `gas ${activeLabel}  ${GAS_L.map(L => `${L} ${mark(lv.gas[L])}`).join("  ")}` + (layer.stars ? `\nstars  ${STAR_L.map(S => `${S} ${mark(lv.stars[S])}`).join("  ")}` : "\nstars off") +
-      `\nGPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
+      `\ngrid ${nCube}^3  GPU ${mb(gpuBytes())}` + (docked === "thumb" ? "  thumbnail" : `  ${movGov.rung.name}`) : "";
     const [g, tot] = progOf([...PROG.keys()]); if (t && budgetDropped.length) t += `\nGPU budget: ${budgetDropped.join(", ")} skipped`; if (t && tot) t += `\ndownloading ${mb(g)} of ${mb(tot)}`;
     if (t !== lastLod) { q("#v3-lod").textContent = lastLod = t; }
     /* final: once the field is shown, a small progress note while the finer levels of the current view stream in */
@@ -2542,11 +2545,12 @@ vec3 starAt(vec3 p, int l) {`)
   }
   function compareKeysFor(specObj) {
     const vp = viewPlan({ratio: ratios(specObj.speciesKey), hVisKpc: hVis(), mobile, stars: false,
-      hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4});
+      hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4,
+      halfL0: half("L0"), halfL2: half("L2"), halfL3: half("L3")});
     const lvls = [];
     for (const [kind, L] of vp.order) if (kind === "gas" && !lvls.includes(L)) lvls.push(L);
     if (!lvls.includes("L0") && GAS_L.includes("L0")) lvls.unshift("L0");
-    if (!lvls.includes("L1") && GAS_L.includes("L1") && hVis() <= 240) lvls.push("L1");
+    if (!lvls.includes("L1") && GAS_L.includes("L1") && hVis() <= 0.6 * half("L0")) lvls.push("L1");
     const keys = [];
     for (const L of lvls) {
       if (specObj.isEmis) {
