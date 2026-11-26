@@ -10,6 +10,7 @@ pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
 pub mod obs_api;
+pub mod shocks_api;
 pub mod tng_api;
 pub mod xray_maps_api;
 
@@ -663,6 +664,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
+        .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
+        .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
+        .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
