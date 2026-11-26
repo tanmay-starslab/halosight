@@ -24,8 +24,9 @@ use cgs_core::{
         SimulationManifest,
     },
     ionization::{
-        compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, IonId,
-        ALL_IONS, ION_SPECS,
+        all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
+        ion_fraction_slice_with_model, ionization_model_catalog, CloudyIonRatio, CloudyIonSlice,
+        IonId, IonizationModel, IonizationModelInfo, ALL_IONS, ION_SPECS,
     },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
@@ -289,6 +290,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
+        .route("/api/cloudy/models", get(cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
         .route("/api/cloudy/ion-ratio", get(cloudy_ion_ratio_handler))
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
@@ -301,6 +303,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
+        .route("/api/raycast", post(ray_cast_handler))
         .route("/api/roi/histogram", post(roi_histogram_handler))
         .route("/api/ray/bundle", post(ray_bundle_handler))
         .route(
@@ -1004,16 +1007,82 @@ async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearRe
     Json(res)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyModelsResponse {
+    pub default_model: String,
+    pub models: Vec<IonizationModelInfo>,
+}
+
+async fn cloudy_models_handler() -> Json<CloudyModelsResponse> {
+    Json(CloudyModelsResponse {
+        default_model: IonizationModel::default().id().to_string(),
+        models: ionization_model_catalog(),
+    })
+}
+
+fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationModel, Box<Response>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(IonizationModel::default()),
+        Some(s) => IonizationModel::from_name(s).ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Unknown ionization model '{s}'. Supported models: c17-fg11, c23-fg20"
+                        ),
+                    })),
+                )
+                    .into_response(),
+            )
+        }),
+    }
+}
+
+/// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
+/// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
+fn apply_ionization_model_to_raycast(
+    rc: &mut RayCastResult,
+    redshift: f64,
+    model: IonizationModel,
+) {
+    if model == IonizationModel::Cloudy17Fg11 {
+        return;
+    }
+    const KPC_TO_CM: f64 = 3.085677581491367e21;
+    let mut column_densities_cm2 = [0.0_f64; 16];
+    for sample in &mut rc.samples {
+        sample.ion_densities = all_16_ion_densities_with_model(
+            sample.nh_cm3,
+            sample.temp_k,
+            sample.z_zsun,
+            redshift,
+            model,
+        );
+        let dl_cm = sample.dl_kpc * KPC_TO_CM;
+        for (i, col) in column_densities_cm2.iter_mut().enumerate() {
+            *col += sample.ion_densities[i] * dl_cm;
+        }
+    }
+    rc.column_densities_cm2 = column_densities_cm2;
+}
+
 #[derive(Debug, Deserialize)]
 struct CloudyIonLocusQuery {
     ion: String,
     #[serde(default)]
     z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let z = q.z.unwrap_or(0.0);
-    match ion_fraction_slice(&q.ion, z) {
+    match ion_fraction_slice_with_model(&q.ion, z, model) {
         Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
         None => (
             StatusCode::BAD_REQUEST,
@@ -1033,12 +1102,18 @@ struct CloudyIonRatioQuery {
     z: Option<f64>,
     #[serde(default, alias = "log_z_sun")]
     log_z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let z = q.z.unwrap_or(0.0);
     let log_z = q.log_z.unwrap_or(-0.5);
-    match compute_cloudy_ion_ratio(&q.ion_num, &q.ion_den, z, log_z) {
+    match compute_cloudy_ion_ratio_with_model(&q.ion_num, &q.ion_den, z, log_z, model) {
         Some(ratio) => (StatusCode::OK, Json::<CloudyIonRatio>(ratio)).into_response(),
         None => (
             StatusCode::BAD_REQUEST,
@@ -2057,6 +2132,12 @@ async fn snapshot_open_handler(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct RayCastQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RayCastApiRequest {
     pub ray: RaySpec,
@@ -2074,6 +2155,9 @@ pub struct RayCastApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -2111,6 +2195,8 @@ fn attach_kinematics(spectra: Vec<IonSpectrum>, snr: f64) -> Vec<IonSpectrumWith
 
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
+    pub model: &'static str,
+    pub model_label: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2170,8 +2256,13 @@ async fn resolve_snapshot_for_request(
 
 async fn ray_cast_handler(
     State(state): State<AppState>,
+    Query(q): Query<RayCastQuery>,
     Json(req): Json<RayCastApiRequest>,
 ) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let (loaded, _source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
@@ -2188,7 +2279,9 @@ async fn ray_cast_handler(
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
-        let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &req.synthesis), snr);
@@ -2202,6 +2295,8 @@ async fn ray_cast_handler(
         }
 
         RayCastApiResponse {
+            model: model.id(),
+            model_label: model.label(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2501,6 +2596,8 @@ pub struct SpectrumQueryRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2529,6 +2626,8 @@ pub struct SpectrumPostRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2538,6 +2637,8 @@ pub struct SpectrumApiResponse {
     pub suite: String,
     pub box_size_kpc: f64,
     pub source: String,
+    pub model: &'static str,
+    pub model_label: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2637,6 +2738,10 @@ async fn try_fetch_remote_hf_bytes(
 }
 
 async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let oid = req
         .object_id
         .clone()
@@ -2694,7 +2799,9 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
-        let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
         let snr = synthesis.snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
@@ -2713,6 +2820,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             suite: suite_label,
             box_size_kpc,
             source,
+            model: model.id(),
+            model_label: model.label(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2780,14 +2889,19 @@ async fn spectrum_get_handler(
         synthesis: Some(synth),
         include_samples: q.include_samples,
         remote_hf: q.remote_hf,
+        model: q.model,
     };
     execute_spectrum_request(state, req).await
 }
 
 async fn spectrum_post_handler(
     State(state): State<AppState>,
-    Json(req): Json<SpectrumPostRequest>,
+    Query(q): Query<RayCastQuery>,
+    Json(mut req): Json<SpectrumPostRequest>,
 ) -> Response {
+    if q.model.is_some() {
+        req.model = q.model;
+    }
     execute_spectrum_request(state, req).await
 }
 
@@ -7646,5 +7760,206 @@ mod tests {
         let parsed: SnapshotOpenResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed.status, "ok");
         assert_eq!(parsed.meta.num_cells, 2048);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_models_and_c23_fg20_endpoints() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-models-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. GET /api/cloudy/models returns metadata for both c17-fg11 and c23-fg20
+        let resp_models = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_models.status(), StatusCode::OK);
+        let body_models = resp_models.into_body().collect().await.unwrap().to_bytes();
+        let catalog: CloudyModelsResponse = serde_json::from_slice(&body_models).unwrap();
+        assert_eq!(catalog.default_model, "c17-fg11");
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].id, "c17-fg11");
+        assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
+        assert_eq!(catalog.models[1].id, "c23-fg20");
+        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
+
+        // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
+        let resp_locus_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c17-fg11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c17.status(), StatusCode::OK);
+        let locus_c17: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c17["model"], "c17-fg11");
+        assert_eq!(locus_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_locus_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c23.status(), StatusCode::OK);
+        let locus_c23: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c23["model"], "c23-fg20");
+        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert!(
+            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
+            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+        );
+
+        // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
+        let resp_ratio_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ratio_c23.status(), StatusCode::OK);
+        let ratio_c23: serde_json::Value = serde_json::from_slice(
+            &resp_ratio_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ratio_c23["model"], "c23-fg20");
+        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(ratio_c23["ion_num"], "OVI");
+        assert_eq!(ratio_c23["ion_den"], "HI");
+
+        // 4. Unknown model parameter returns 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=not-a-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_raycast_with_selectable_ionization_model() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-raycast-model-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(4096, 42);
+        state.load_snapshot_blocking(snap, "synthetic-cgm-c23-test".to_string());
+        let app = build_router(state);
+
+        let ray_payload = serde_json::json!({
+            "ray": {
+                "origin_kpc": [45.0, 0.0, -180.0],
+                "direction": [0.0, 0.0, 1.0],
+                "length_kpc": 360.0,
+                "redshift": 0.0
+            },
+            "include_samples": false
+        });
+
+        let resp_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c17-fg11")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c17.status(), StatusCode::OK);
+        let json_c17: serde_json::Value = serde_json::from_slice(
+            &resp_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c17["model"], "c17-fg11");
+        assert_eq!(json_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let json_c23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c23["model"], "c23-fg20");
+        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
+
+        let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
+        let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
+        assert_eq!(cols_c17.len(), 16);
+        assert_eq!(cols_c23.len(), 16);
+        let any_shifted = cols_c17.iter().zip(cols_c23.iter()).any(|(a, b)| {
+            let va = a.as_f64().unwrap_or(0.0);
+            let vb = b.as_f64().unwrap_or(0.0);
+            va > 0.0 && ((vb - va).abs() / va) > 1e-3
+        });
+        assert!(
+            any_shifted,
+            "Expected raycast column densities to shift measurably between c17-fg11 and c23-fg20"
+        );
+
+        // Also verify /api/ray/cast accepts ?model=c23
+        let resp_alias = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let json_alias: serde_json::Value = serde_json::from_slice(
+            &resp_alias.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_alias["model"], "c23-fg20");
+        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
     }
 }

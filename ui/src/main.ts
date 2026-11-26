@@ -749,12 +749,14 @@ function readAnalysisSessionState(spectraEl: HTMLElement): Record<string, unknow
   const ionXSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-x-select"]');
   const threshSlider = spectraEl.querySelector<HTMLInputElement>('[data-slot="fc-thresh-slider"]');
   const phaseColorBtn = spectraEl.querySelector<HTMLButtonElement>('[data-phase-color].active');
+  const cloudyModelSel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
   return {
     mode: modeBtn?.dataset.analysisMode ?? 'radial-phase',
     ion: ionSel?.value ?? 'OVI',
     ionX: ionXSel?.value ?? 'CIV',
     fcThreshold: threshSlider ? Number(threshSlider.value) : null,
     phaseColor: phaseColorBtn?.dataset.phaseColor ?? 'metallicity',
+    cloudyModel: cloudyModelSel?.value ?? 'c17-fg11',
   };
 }
 
@@ -795,6 +797,13 @@ function applyAnalysisSessionState(
       `[data-phase-color="${raw.phaseColor}"]`,
     );
     if (phaseBtn && !phaseBtn.classList.contains('active')) phaseBtn.click();
+  }
+  if (typeof raw.cloudyModel === 'string') {
+    const cloudySel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
+    if (cloudySel && Array.from(cloudySel.options).some((o) => o.value === raw.cloudyModel)) {
+      cloudySel.value = raw.cloudyModel;
+      cloudySel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 }
 
@@ -868,6 +877,8 @@ function bootstrap(): void {
   });
   let roiModeActive = false;
   let activeProjectionMode: ProjectionMode = 'persp';
+  let dmHaloOverlayActive = false;
+  let smbhMarkerActive = false;
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1222,6 +1233,55 @@ function bootstrap(): void {
     showToast('Reset 3D depth slab', 'Full range 0% to 100%');
   };
 
+  const toggleDarkMatterHaloOverlay = () => {
+    const next = !dmHaloOverlayActive;
+    dmHaloOverlayActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setPartTypeLayer('dm', next);
+    showToast(
+      next ? 'Dark Matter Halo Overlay enabled' : 'Dark Matter Halo Overlay hidden',
+      'PartType1 NFW iso-density contours',
+    );
+  };
+
+  const toggleSmbhMarker = () => {
+    const next = !smbhMarkerActive;
+    smbhMarkerActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setPartTypeLayer('smbh', next);
+    showToast(
+      next ? 'SMBH Marker enabled' : 'SMBH Marker hidden',
+      'PartType5 central supermassive black hole',
+    );
+  };
+
+  const switchCloudyIonizationModel = (model: 'c17-fg11' | 'c23-fg20') => {
+    if (store.get().layoutMode === '3d') {
+      store.patch({ layoutMode: 'split' });
+    }
+    setActiveRightTab(spectra.el, 'analysis');
+    const sel = spectra.el.querySelector<HTMLSelectElement>('[data-cloudy-model]');
+    if (sel) {
+      if (sel.value !== model) {
+        sel.value = model;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    uisfx.play('select');
+    showToast(
+      model === 'c23-fg20'
+        ? 'Ionization Grid: CLOUDY c23.01 / FG20'
+        : 'Ionization Grid: CLOUDY c17.03 / FG11',
+      model === 'c23-fg20' ? 'CHIANTI v10 + FG20 UVB' : 'THOR / IllustrisTNG baseline',
+    );
+  };
+
   const expandRoiBinsToSamples = (roi: RoiSelectionResult): number[] | undefined => {
     const stats = roi.stats;
     if (!stats || !Array.isArray(stats.bins) || stats.bins.length === 0) return undefined;
@@ -1417,6 +1477,9 @@ function bootstrap(): void {
       onHistoryBack: navigateHistoryBack,
       onHistoryForward: navigateHistoryForward,
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
+      onToggleDarkMatterHalo: toggleDarkMatterHaloOverlay,
+      onToggleSmbhMarker: toggleSmbhMarker,
+      onSwitchCloudyModel: switchCloudyIonizationModel,
     },
   );
 
@@ -1667,6 +1730,15 @@ function bootstrap(): void {
         start_dist: Number(detail.startFrac),
         dist_max: Number(detail.endFrac),
       });
+    }
+  });
+  window.addEventListener('cgs:parttype-layer-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
+    if (!detail || typeof detail.enabled !== 'boolean') return;
+    if (detail.layer === 'dm') {
+      dmHaloOverlayActive = detail.enabled;
+    } else if (detail.layer === 'smbh') {
+      smbhMarkerActive = detail.enabled;
     }
   });
   window.addEventListener('cgs:ion-selected', (ev) => {

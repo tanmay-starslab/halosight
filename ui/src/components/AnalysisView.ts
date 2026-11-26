@@ -158,6 +158,11 @@ function ensureAnalysisStyles(): void {
       font-size: 11.5px;
       border-radius: 6px;
     }
+    .analysis-root .analysis-cloudy-model {
+      max-width: 122px;
+      padding: 0 20px 0 6px;
+      flex-shrink: 0;
+    }
     .analysis-root .analysis-chip {
       height: 26px;
       padding: 0 7px;
@@ -238,6 +243,11 @@ function ensureAnalysisStyles(): void {
         padding: 0 4px;
         font-size: 11px;
       }
+      .analysis-root .analysis-cloudy-model {
+        max-width: 96px;
+        padding: 0 16px 0 5px;
+        font-size: 10.5px;
+      }
       .analysis-root .analysis-chip {
         height: 24px;
         padding: 0 6px;
@@ -254,7 +264,7 @@ function ensureAnalysisStyles(): void {
         font-size: 11px;
       }
     }
-    @container (max-width: 530px) {
+    @container (max-width: 580px) {
       .analysis-root [data-slot="ray-count"] {
         display: none;
       }
@@ -518,9 +528,42 @@ interface RawRayCellSample {
   log_z?: number;
 }
 
+export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
+
+interface CloudyModelSpec {
+  id: CloudyModelId;
+  selectLabel: string;
+  badgeLong: string;
+  badgeShort: string;
+}
+
+const CLOUDY_MODEL_SPECS: Record<CloudyModelId, CloudyModelSpec> = {
+  'c17-fg11': {
+    id: 'c17-fg11',
+    selectLabel: 'c17.03 FG11',
+    badgeLong: 'CLOUDY c17.03 FG11',
+    badgeShort: 'CLOUDY c17.03',
+  },
+  'c23-fg20': {
+    id: 'c23-fg20',
+    selectLabel: 'c23.01 FG20',
+    badgeLong: 'CLOUDY c23.01 FG20',
+    badgeShort: 'CLOUDY c23.01',
+  },
+};
+
+function normalizeCloudyModelId(raw: string | null | undefined): CloudyModelId {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (v === 'c23-fg20' || v === 'c23' || v === 'c23.01' || v === 'fg20' || v.includes('c23')) {
+    return 'c23-fg20';
+  }
+  return 'c17-fg11';
+}
+
 export interface CloudyIonLocusResponse {
   ion: string;
   z: number;
+  model?: string;
   log_nh_axis: number[];
   log_t_axis: number[];
   grid: number[][];
@@ -534,6 +577,7 @@ type CloudyContourPolyline = Array<[number, number]>;
 interface CloudyIonLocusSlice {
   ion: string;
   z: number;
+  model: CloudyModelId;
   logNhAxis: number[];
   logTAxis: number[];
   /** Canonical row-major [i_t * nNh + i_nh], clamped to [0, 1]. */
@@ -552,6 +596,7 @@ export interface CloudyIonRatioResponse {
   ion_num: string;
   ion_den: string;
   z: number;
+  model?: string;
   log_z_sun_assumed?: number;
   cie_ratio_min?: number | null;
   cie_ratio_max?: number | null;
@@ -573,6 +618,7 @@ interface CloudyIonRatioBand {
   ionNum: string;
   ionDen: string;
   z: number;
+  model: CloudyModelId;
   logZSunAssumed: number;
   cieRatioMin: number | null;
   cieRatioMax: number | null;
@@ -895,6 +941,7 @@ function parseCloudyIonLocus(
   raw: unknown,
   fallbackIon: string,
   fallbackZ: number,
+  fallbackModel: CloudyModelId = 'c17-fg11',
 ): CloudyIonLocusSlice | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<CloudyIonLocusResponse>;
@@ -961,6 +1008,7 @@ function parseCloudyIonLocus(
 
   const ion = normalizeCloudyIonKey(typeof obj.ion === 'string' && obj.ion.trim() ? obj.ion : fallbackIon);
   const z = typeof obj.z === 'number' && Number.isFinite(obj.z) ? obj.z : fallbackZ;
+  const model = normalizeCloudyModelId(typeof obj.model === 'string' && obj.model.trim() ? obj.model : fallbackModel);
   const fMax =
     typeof obj.f_max === 'number' && Number.isFinite(obj.f_max) && obj.f_max > 0
       ? obj.f_max
@@ -977,6 +1025,7 @@ function parseCloudyIonLocus(
   return {
     ion,
     z,
+    model,
     logNhAxis,
     logTAxis,
     values,
@@ -994,34 +1043,36 @@ function parseCloudyIonLocus(
 async function fetchCloudyIonLocusCached(
   ionRaw: string,
   zRaw: number,
+  modelId: CloudyModelId = 'c17-fg11',
   signal?: AbortSignal,
 ): Promise<CloudyIonLocusSlice | null> {
   const normIon = normalizeCloudyIonKey(ionRaw);
   const zClean = Math.max(0, Number.isFinite(zRaw) ? zRaw : 0);
   const zKey = zClean.toFixed(3);
-  const cacheKey = `${normIon}|${zKey}`;
+  const normModel = normalizeCloudyModelId(modelId);
+  const cacheKey = `${normIon}|${zKey}|${normModel}`;
 
   if (cloudyLocusCache.has(cacheKey)) {
     const hit = cloudyLocusCache.get(cacheKey) ?? null;
-    lruPut(cloudyLocusCache, cacheKey, hit, 64);
+    lruPut(cloudyLocusCache, cacheKey, hit, 96);
     return hit;
   }
   const inflight = cloudyLocusInFlight.get(cacheKey);
   if (inflight) return inflight;
 
-  const url = `${API_BASE}/api/cloudy/ion-locus?ion=${encodeURIComponent(normIon)}&z=${encodeURIComponent(zKey)}`;
+  const url = `${API_BASE}/api/cloudy/ion-locus?ion=${encodeURIComponent(normIon)}&z=${encodeURIComponent(zKey)}&model=${encodeURIComponent(normModel)}`;
   const task = (async () => {
     try {
       const res = await fetch(url, { signal });
       if (!res.ok) {
         if (res.status === 400 || res.status === 404) {
-          lruPut(cloudyLocusCache, cacheKey, null, 64);
+          lruPut(cloudyLocusCache, cacheKey, null, 96);
         }
         return null;
       }
       const json: unknown = await res.json();
-      const parsed = parseCloudyIonLocus(json, normIon, zClean);
-      lruPut(cloudyLocusCache, cacheKey, parsed, 64);
+      const parsed = parseCloudyIonLocus(json, normIon, zClean, normModel);
+      lruPut(cloudyLocusCache, cacheKey, parsed, 96);
       return parsed;
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -1046,6 +1097,7 @@ function parseCloudyIonRatio(
   fallbackNum: string,
   fallbackDen: string,
   fallbackZ: number,
+  fallbackModel: CloudyModelId = 'c17-fg11',
 ): CloudyIonRatioBand | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<CloudyIonRatioResponse>;
@@ -1058,6 +1110,7 @@ function parseCloudyIonRatio(
   if (ionNum === ionDen) return null;
 
   const z = typeof obj.z === 'number' && Number.isFinite(obj.z) ? obj.z : fallbackZ;
+  const model = normalizeCloudyModelId(typeof obj.model === 'string' && obj.model.trim() ? obj.model : fallbackModel);
   const rawLogZ = parseFiniteOpt(obj.log_z_sun_assumed);
   const logZSunAssumed =
     rawLogZ !== null ? rawLogZ : ionNum === 'HI' || ionDen === 'HI' ? Math.log10(0.3) : 0;
@@ -1096,6 +1149,7 @@ function parseCloudyIonRatio(
     ionNum,
     ionDen,
     z,
+    model,
     logZSunAssumed,
     cieRatioMin: cieMin,
     cieRatioMax: cieMax,
@@ -1112,6 +1166,7 @@ async function fetchCloudyIonRatioCached(
   ionNumRaw: string,
   ionDenRaw: string,
   zRaw: number,
+  modelId: CloudyModelId = 'c17-fg11',
   signal?: AbortSignal,
 ): Promise<CloudyIonRatioBand | null> {
   const normNum = normalizeCloudyIonKey(ionNumRaw);
@@ -1120,29 +1175,30 @@ async function fetchCloudyIonRatioCached(
 
   const zClean = Math.max(0, Number.isFinite(zRaw) ? zRaw : 0);
   const zKey = zClean.toFixed(3);
-  const cacheKey = `${normNum}|${normDen}|${zKey}`;
+  const normModel = normalizeCloudyModelId(modelId);
+  const cacheKey = `${normNum}|${normDen}|${zKey}|${normModel}`;
 
   if (cloudyRatioCache.has(cacheKey)) {
     const hit = cloudyRatioCache.get(cacheKey) ?? null;
-    lruPut(cloudyRatioCache, cacheKey, hit, 128);
+    lruPut(cloudyRatioCache, cacheKey, hit, 192);
     return hit;
   }
   const inflight = cloudyRatioInFlight.get(cacheKey);
   if (inflight) return inflight;
 
-  const url = `${API_BASE}/api/cloudy/ion-ratio?ion_num=${encodeURIComponent(normNum)}&ion_den=${encodeURIComponent(normDen)}&z=${encodeURIComponent(zKey)}`;
+  const url = `${API_BASE}/api/cloudy/ion-ratio?ion_num=${encodeURIComponent(normNum)}&ion_den=${encodeURIComponent(normDen)}&z=${encodeURIComponent(zKey)}&model=${encodeURIComponent(normModel)}`;
   const task = (async () => {
     try {
       const res = await fetch(url, { signal });
       if (!res.ok) {
         if (res.status === 400 || res.status === 404) {
-          lruPut(cloudyRatioCache, cacheKey, null, 128);
+          lruPut(cloudyRatioCache, cacheKey, null, 192);
         }
         return null;
       }
       const json: unknown = await res.json();
-      const parsed = parseCloudyIonRatio(json, normNum, normDen, zClean);
-      lruPut(cloudyRatioCache, cacheKey, parsed, 128);
+      const parsed = parseCloudyIonRatio(json, normNum, normDen, zClean, normModel);
+      lruPut(cloudyRatioCache, cacheKey, parsed, 192);
       return parsed;
     } catch (err) {
       if (signal?.aborted) throw err;
@@ -1724,6 +1780,7 @@ export class AnalysisView {
   private cloudyContourDotEl!: HTMLElement;
   private cloudyRatioToggleBtn!: HTMLButtonElement;
   private cloudyRatioDotEl!: HTMLElement;
+  private cloudyModelSelect!: HTMLSelectElement;
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
@@ -1756,6 +1813,7 @@ export class AnalysisView {
   private phaseColorMode: PhaseColorMode = 'metallicity';
   private showCloudyContours = true;
   private showCloudyRatio = true;
+  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
   private isVisible = false;
 
   private lastUpdate: AnalysisViewUpdate | null = null;
@@ -2155,8 +2213,14 @@ export class AnalysisView {
 
   private syncCloudyToggleUi(): void {
     const isLight = this.lastUpdate?.state.theme === 'light';
+    const modelSpec = CLOUDY_MODEL_SPECS[this.selectedCloudyModel];
+    this.el.dataset.activeCloudyModel = modelSpec.id;
+    if (this.cloudyModelSelect && this.cloudyModelSelect.value !== modelSpec.id) {
+      this.cloudyModelSelect.value = modelSpec.id;
+    }
     if (this.cloudyContourToggleBtn && this.cloudyContourDotEl) {
       const on = this.showCloudyContours;
+      this.cloudyContourToggleBtn.title = `Toggle exact ${modelSpec.badgeLong} ionization fraction (f_ion) contours on T–nH phase diagram`;
       this.cloudyContourToggleBtn.classList.toggle('active', on);
       this.cloudyContourToggleBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
       if (on) {
@@ -2179,6 +2243,7 @@ export class AnalysisView {
     }
     if (this.cloudyRatioToggleBtn && this.cloudyRatioDotEl) {
       const ratioOn = this.showCloudyRatio;
+      this.cloudyRatioToggleBtn.title = `Toggle ${modelSpec.badgeLong} CIE & PIE theoretical ratio bands on Ion–Ion diagnostic`;
       this.cloudyRatioToggleBtn.classList.toggle('active', ratioOn);
       this.cloudyRatioToggleBtn.setAttribute('aria-pressed', ratioOn ? 'true' : 'false');
       if (ratioOn) {
@@ -2429,7 +2494,7 @@ export class AnalysisView {
               class="analysis-chip active mono"
               data-cloudy-contour-toggle
               aria-pressed="true"
-              title="Toggle exact CLOUDY c17.03 ionization fraction (f_ion) contours on T–nH phase diagram"
+              title="Toggle exact CLOUDY c17.03 FG11 ionization fraction (f_ion) contours on T–nH phase diagram"
             >
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
               <span>CLOUDY f_ion</span>
@@ -2481,12 +2546,22 @@ export class AnalysisView {
                 class="analysis-chip active mono"
                 data-cloudy-ratio-toggle
                 aria-pressed="true"
-                title="Toggle CLOUDY c17.03 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic"
+                title="Toggle CLOUDY c17.03 FG11 CIE &amp; PIE theoretical ratio bands on Ion–Ion diagnostic"
               >
                 <span data-slot="cloudy-ratio-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
                 <span>CLOUDY Ratio</span>
               </button>
             </div>
+
+            <select
+              data-cloudy-model
+              aria-label="CLOUDY ionization grid model"
+              class="analysis-select analysis-cloudy-model mono"
+              title="Select CLOUDY ionization grid (c17.03 FG11 or c23.01 FG20)"
+            >
+              <option value="c17-fg11"${this.selectedCloudyModel === 'c17-fg11' ? ' selected' : ''}>c17.03 FG11</option>
+              <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>c23.01 FG20</option>
+            </select>
 
             <div
               class="analysis-toolbar-group"
@@ -2551,6 +2626,7 @@ export class AnalysisView {
     this.cloudyContourDotEl = this.el.querySelector('[data-slot="cloudy-contour-dot"]')!;
     this.cloudyRatioToggleBtn = this.el.querySelector('[data-cloudy-ratio-toggle]')!;
     this.cloudyRatioDotEl = this.el.querySelector('[data-slot="cloudy-ratio-dot"]')!;
+    this.cloudyModelSelect = this.el.querySelector('[data-cloudy-model]')!;
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
@@ -2590,6 +2666,8 @@ export class AnalysisView {
     this.phaseColorGroupEl.style.display = isRadial ? 'inline-flex' : 'none';
     this.cloudyContourToggleBtn.hidden = !isRadial;
     this.cloudyContourToggleBtn.style.display = isRadial ? 'inline-flex' : 'none';
+    this.cloudyModelSelect.hidden = isLos;
+    this.cloudyModelSelect.style.display = isLos ? 'none' : 'inline-block';
     this.losControlsGroupEl.hidden = !isLos;
     this.losControlsGroupEl.style.display = isLos ? 'inline-flex' : 'none';
 
@@ -2749,6 +2827,17 @@ export class AnalysisView {
       this.draw();
     });
 
+    this.cloudyModelSelect.addEventListener('change', () => {
+      const nextModel = normalizeCloudyModelId(this.cloudyModelSelect.value);
+      if (nextModel === this.selectedCloudyModel) return;
+      uisfx.play('select');
+      this.selectedCloudyModel = nextModel;
+      this.syncCloudyToggleUi();
+      this.ensureCloudyLocusLoaded();
+      this.ensureCloudyRatioLoaded();
+      this.draw();
+    });
+
     this.comparePinBtn.addEventListener('click', () => {
       uisfx.play('select');
       this.pinCurrentAsReference();
@@ -2846,7 +2935,8 @@ export class AnalysisView {
     const normIon = normalizeCloudyIonKey(this.selectedIon);
     const z = this.getActiveRedshift();
     const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
-    const reqKey = `${normIon}|${zKey}`;
+    const modelId = this.selectedCloudyModel;
+    const reqKey = `${normIon}|${zKey}|${modelId}`;
 
     if (cloudyLocusCache.has(reqKey)) {
       this.activeCloudySlice = cloudyLocusCache.get(reqKey) ?? null;
@@ -2864,7 +2954,7 @@ export class AnalysisView {
     const ctrl = new AbortController();
     this.cloudyAbort = ctrl;
 
-    void fetchCloudyIonLocusCached(normIon, z, ctrl.signal)
+    void fetchCloudyIonLocusCached(normIon, z, modelId, ctrl.signal)
       .then((slice) => {
         if (ctrl.signal.aborted) return;
         if (this.activeCloudySliceKey !== reqKey) return;
@@ -2890,7 +2980,8 @@ export class AnalysisView {
     }
     const z = this.getActiveRedshift();
     const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
-    const reqKey = `${normNum}|${normDen}|${zKey}`;
+    const modelId = this.selectedCloudyModel;
+    const reqKey = `${normNum}|${normDen}|${zKey}|${modelId}`;
 
     if (cloudyRatioCache.has(reqKey)) {
       this.activeCloudyRatio = cloudyRatioCache.get(reqKey) ?? null;
@@ -2908,7 +2999,7 @@ export class AnalysisView {
     const ctrl = new AbortController();
     this.cloudyRatioAbort = ctrl;
 
-    void fetchCloudyIonRatioCached(normNum, normDen, z, ctrl.signal)
+    void fetchCloudyIonRatioCached(normNum, normDen, z, modelId, ctrl.signal)
       .then((ratio) => {
         if (ctrl.signal.aborted) return;
         if (this.activeCloudyRatioKey !== reqKey) return;
@@ -5236,14 +5327,25 @@ export class AnalysisView {
       ctx.restore();
     }
 
-    // Non-overlapping top-left CLOUDY c17.03 micro-tag & compact contour key
+    // Non-overlapping top-left CLOUDY micro-tag & compact contour key
     if (cloudySlice && plot.w >= 170 && plot.h >= 70) {
       ctx.save();
-      const fullTag = `CLOUDY c17.03 ${cloudySlice.ion}  f_max=${cloudySlice.fMax.toFixed(2)}  CIE logT=${cloudySlice.ciePeakLogT.toFixed(2)}`;
-      const shortTag = `${cloudySlice.ion}  f_max=${cloudySlice.fMax.toFixed(2)}  CIE logT=${cloudySlice.ciePeakLogT.toFixed(1)}`;
+      const modelSpec = CLOUDY_MODEL_SPECS[cloudySlice.model ?? this.selectedCloudyModel];
+      const fullTag = `${modelSpec.badgeLong} ${cloudySlice.ion}  f_max=${cloudySlice.fMax.toFixed(2)}  CIE logT=${cloudySlice.ciePeakLogT.toFixed(2)}`;
+      const midTag = `${modelSpec.badgeShort} ${cloudySlice.ion}  f_max=${cloudySlice.fMax.toFixed(2)}  CIE logT=${cloudySlice.ciePeakLogT.toFixed(1)}`;
+      const shortTag = `${modelSpec.badgeShort} ${cloudySlice.ion}  f=${cloudySlice.fMax.toFixed(2)}`;
       ctx.font = `600 11.5px ${UI_MONO}`;
       const maxBadgeW = plot.w - 14;
-      const tagText = ctx.measureText(fullTag).width + 20 <= maxBadgeW ? fullTag : shortTag;
+      const tagText =
+        ctx.measureText(fullTag).width + 20 <= maxBadgeW
+          ? fullTag
+          : ctx.measureText(midTag).width + 20 <= maxBadgeW
+            ? midTag
+            : shortTag;
+      if (!isExport) {
+        this.phaseCanvas.dataset.activeCloudyModel = modelSpec.id;
+        this.phaseCanvas.dataset.cloudyBadgeLabel = tagText;
+      }
       const bw = Math.min(maxBadgeW, ctx.measureText(tagText).width + 20);
       const bh = 20;
       const bx = plot.x + 6;
@@ -6246,9 +6348,10 @@ export class AnalysisView {
       const pieCompactText = piePeakStr !== null ? `PIE = ${piePeakStr}` : null;
 
       if (cieCompactText !== null || pieCompactText !== null) {
+        const modelSpec = CLOUDY_MODEL_SPECS[cloudyRatio.model ?? this.selectedCloudyModel];
         const zTag = formatCloudyRatioMetallicityTag(cloudyRatio);
-        const fullHeader = `CLOUDY c17.03  ${zTag}`;
-        const shortHeader = 'CLOUDY c17.03';
+        const fullHeader = `${modelSpec.badgeLong}  ${zTag}`;
+        const shortHeader = modelSpec.badgeShort;
         const compactSingleRow = plot.h < 108;
 
         ctx.font = `600 11px ${UI_MONO}`;
@@ -6353,6 +6456,10 @@ export class AnalysisView {
           cieText,
           pieText,
         };
+        if (!isExport) {
+          this.phaseCanvas.dataset.activeCloudyModel = modelSpec.id;
+          this.phaseCanvas.dataset.cloudyBadgeLabel = headerText;
+        }
       }
     }
 

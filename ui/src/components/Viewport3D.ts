@@ -11,6 +11,7 @@ const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
 export type ProjectionMode = 'persp' | 'ortho';
+export type PartTypeLayer = 'dm' | 'smbh';
 
 export interface DepthBounds {
   startFrac: number;
@@ -220,6 +221,7 @@ export class Viewport3D {
   private pendingFov: number | null = null;
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
+  private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
   private activeCameraPreset: CameraPreset | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
@@ -244,6 +246,7 @@ export class Viewport3D {
   private onColorbarAutoRangeEventBound: (ev: Event) => void;
   private onRoiModeEventBound: (ev: Event) => void;
   private onSelectRoiEventBound: (ev: Event) => void;
+  private onPartTypeLayerEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -298,6 +301,13 @@ export class Viewport3D {
       this.selectRoi(Number(d.nx0 ?? -0.25), Number(d.ny0 ?? -0.25), Number(d.nx1 ?? 0.25), Number(d.ny1 ?? 0.25));
     };
     window.addEventListener('cgs:select-roi', this.onSelectRoiEventBound);
+
+    this.onPartTypeLayerEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
+      if (!d || (d.layer !== 'dm' && d.layer !== 'smbh') || typeof d.enabled !== 'boolean') return;
+      this.setPartTypeLayer(d.layer, d.enabled);
+    };
+    window.addEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -383,6 +393,8 @@ export class Viewport3D {
         box_size: obj.boxSize,
         r200c: obj.r200c ?? obj.boxSize * 0.5,
         redshift: obj.redshift,
+        mstar: obj.mstar ?? null,
+        m200c: obj.m200c ?? null,
       };
     }
     return {
@@ -397,6 +409,8 @@ export class Viewport3D {
       box_size: obj.boxSize,
       r200c: obj.r200c ?? obj.boxSize * 0.5,
       redshift: obj.redshift,
+      mstar: obj.mstar ?? null,
+      m200c: obj.m200c ?? null,
     };
   }
 
@@ -590,6 +604,12 @@ export class Viewport3D {
       this.pendingRoiMode = null;
       this.post({ type: 'cgs:set-roi-mode', active, silent: true });
     }
+    if (this.pendingPartTypeLayers.size > 0) {
+      for (const [layer, enabled] of this.pendingPartTypeLayers.entries()) {
+        this.post({ type: 'cgs:set-parttype-layer', layer, enabled, silent: true });
+      }
+      this.pendingPartTypeLayers.clear();
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -777,7 +797,8 @@ export class Viewport3D {
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
       msg.type === 'cgs:projection-changed' ||
-      msg.type === 'cgs:colorbar-autorange-changed'
+      msg.type === 'cgs:colorbar-autorange-changed' ||
+      msg.type === 'cgs:parttype-layer-changed'
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     }
@@ -866,6 +887,18 @@ export class Viewport3D {
     this.post({ type: 'cgs:select-roi', nx0, ny0, nx1, ny1 });
   }
 
+  setPartTypeLayer(layer: PartTypeLayer, enabled: boolean): void {
+    const normalized: PartTypeLayer = layer === 'smbh' ? 'smbh' : 'dm';
+    const next = Boolean(enabled);
+    if (!this.iframeReady) {
+      this.pendingPartTypeLayers.set(normalized, next);
+      this.postRaw({ type: 'cgs:set-parttype-layer', layer: normalized, enabled: next });
+      return;
+    }
+    this.pendingPartTypeLayers.delete(normalized);
+    this.post({ type: 'cgs:set-parttype-layer', layer: normalized, enabled: next });
+  }
+
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
     if (!this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
@@ -932,6 +965,7 @@ export class Viewport3D {
     window.removeEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
     window.removeEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
     window.removeEventListener('cgs:select-roi', this.onSelectRoiEventBound);
+    window.removeEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingDepthBounds = null;
@@ -939,6 +973,7 @@ export class Viewport3D {
     this.pendingFov = null;
     this.pendingColorbarAutoRange = null;
     this.pendingRoiMode = null;
+    this.pendingPartTypeLayers.clear();
     this.activeCameraPreset = null;
     this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
