@@ -90,6 +90,7 @@ export interface CommandPaletteActions {
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
+  onToggleVoronoiSuperres?: () => void;
 }
 
 export class CommandPalette {
@@ -379,6 +380,15 @@ export class CommandPalette {
       'export publication figure png journal paper save load session json',
       27,
       () => this.extraActions.onOpenExport?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Native Voronoi Super-Res',
+      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
+      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      27,
+      () => this.extraActions.onToggleVoronoiSuperres?.(),
     );
     this.pushItem(
       items,

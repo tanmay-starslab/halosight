@@ -6030,6 +6030,43 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* ===== Wave 18: Native Voronoi Super-Res Status Pill & Liquid-Glass Parity ===== */
+.cgs-superres-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--glass-specular);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cgs-superres-pill-accent {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+[data-theme='light'] .cgs-superres-pill {
+  background: var(--bg-glass-strong);
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .cgs-superres-pill-accent {
+  color: var(--accent-text);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
   .split-pane,
@@ -6054,6 +6091,7 @@ input[type='range'].studio-range:focus-visible {
   .perf-hud,
   .cgs-cam-preset-pill,
   .cgs-cam-preset-btn,
+  .cgs-superres-pill,
   .obs-ion-row,
   [data-cloudy-contour-toggle],
   [data-cloudy-ratio-toggle],

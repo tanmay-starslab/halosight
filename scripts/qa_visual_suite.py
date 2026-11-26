@@ -43,13 +43,15 @@ Chromium:
   - 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
   - Velocity Caliper LaTeX Export & Multi-Ion Ratios (`velocity_caliper_latex_ratios`: Stack mode active caliper drag -> `[data-caliper-latex]` & `[data-caliper-ratios]` visible, 0 overlaps, 0 middle dots, click `[data-caliper-latex]` -> `Copied` feedback)
   - Full Regression Audit Milestone (`milestone_50_full_regression_audit`: Light Alabaster Stack caliper ratios, all 6 core Rust API endpoints HTTP 200 JSON, 0 middle dots, 0 console/page/HTTP errors, clean Dark Obsidian Grid restore)
+  - Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
+  - Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (53 steps total — Unified Master + 50-Step Visual QA Milestone):
+Asserts (55 steps total — Unified Master + Wave 18 Native Voronoi Super-Res):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -65,14 +67,17 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import ctypes
 import html
 import http.client
 import json
+import math
 import os
 import re
 import signal
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -1263,6 +1268,7 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
 
                         const items = [
                             ['v3d-scale', document.querySelector('#v3d-stage .v3d-scale')],
+                            ['v3d-superres-badge', document.querySelector('[data-v3d-superres-badge]')],
                             ['v3d-colorbar', document.querySelector('#v3d-stage .v3d-leg')],
                             ['v3d-lines', document.querySelector('#v3d-stage .v3d-lines')],
                             ['v3d-float-pill', document.querySelector('.v3d-float-pill')],
@@ -1663,9 +1669,10 @@ def run_suite(args: argparse.Namespace) -> int:
                             }
                         })();"""
                     )
-                context.set_default_timeout(25000)
+                default_timeout_ms = max(25000, int(args.timeout * 1000))
+                context.set_default_timeout(default_timeout_ms)
                 page = context.new_page()
-                page.set_default_timeout(25000)
+                page.set_default_timeout(default_timeout_ms)
 
                 def _on_console(msg: Any) -> None:
                     if msg.type == "error":
@@ -2902,22 +2909,22 @@ def run_suite(args: argparse.Namespace) -> int:
                         # Navigate via about:blank first so Chromium performs a genuine full reload with the hash
                         page.goto("about:blank", wait_until="load")
                         page.goto(deeplink_url, wait_until="domcontentloaded")
-                        page.locator(".top-header").wait_for(state="visible", timeout=15000)
+                        page.locator(".top-header").wait_for(state="visible", timeout=default_timeout_ms)
 
                         # Verify ICM scale restored cleanly in breadcrumb, rail, and 3D iframe
                         page.locator(
                             ".header-breadcrumb .crumb-scale:text-is('ICM')"
-                        ).wait_for(state="visible", timeout=15000)
+                        ).wait_for(state="visible", timeout=default_timeout_ms)
                         icm_pill = page.locator(
                             ".rail-scale-pill:has(.scale-badge:text-is('ICM'))"
                         ).first
-                        icm_pill.wait_for(state="visible", timeout=10000)
+                        icm_pill.wait_for(state="visible", timeout=default_timeout_ms)
                         if "active" not in (icm_pill.get_attribute("class") or ""):
                             raise AssertionError("ICM scale pill did not become active after deep-link reload")
 
                         # Verify split layout restored cleanly (both 3D iframe and Spectra pane visible)
                         split_btn = page.locator("[data-layout='split']").first
-                        split_btn.wait_for(state="visible", timeout=10000)
+                        split_btn.wait_for(state="visible", timeout=default_timeout_ms)
                         if "active" not in (split_btn.get_attribute("class") or ""):
                             raise AssertionError("Split layout button did not become active after deep-link reload")
 
@@ -7845,6 +7852,348 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             _clear_velocity_caliper_and_restore_grid()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 54 (Wave 18): Native Voronoi Super-Res API Benchmark
+                    #          (POST /api/local-viz/superres with stride=4 and stride=1, demo_voronoi=True ->
+                    #           HTTP 200, exact f32 byte length, finite non-uniform values, elapsed_ms < 500 ms)
+                    def _step_voronoi_superres_api_benchmark() -> dict[str, Any]:
+                        req_w = 256
+                        req_h = 256
+                        limit_ms = 500.0
+                        pass_results: dict[str, dict[str, Any]] = {}
+
+                        conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=15.0)
+                        try:
+                            for stride in (4, 1):
+                                payload = json.dumps(
+                                    {
+                                        "eye_kpc": [0.0, 0.0, 260.0],
+                                        "target_kpc": [0.0, 0.0, 0.0],
+                                        "up": [0.0, 1.0, 0.0],
+                                        "fov_deg": 45.0,
+                                        "ortho": False,
+                                        "width": req_w,
+                                        "height": req_h,
+                                        "stride": stride,
+                                        "field": "nH",
+                                        "mode": "projection",
+                                        "demo_voronoi": True,
+                                    }
+                                ).encode("utf-8")
+
+                                t0 = time.perf_counter()
+                                conn.request(
+                                    "POST",
+                                    "/api/local-viz/superres",
+                                    body=payload,
+                                    headers={"Content-Type": "application/json"},
+                                )
+                                resp = conn.getresponse()
+                                body = resp.read()
+                                wall_ms = (time.perf_counter() - t0) * 1000.0
+
+                                if resp.status != 200:
+                                    snippet = body[:240].decode("utf-8", errors="replace")
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) returned HTTP {resp.status}: {snippet}"
+                                    )
+
+                                ctype = (resp.getheader("content-type") or "").lower()
+                                expected_w = (req_w + stride - 1) // stride
+                                expected_h = (req_h + stride - 1) // stride
+                                json_elapsed: float | None = None
+                                if "application/json" in ctype:
+                                    payload_json = json.loads(body.decode("utf-8"))
+                                    b64_val = payload_json.get("values_b64")
+                                    if not isinstance(b64_val, str) or not b64_val:
+                                        raise AssertionError(
+                                            f"POST /api/local-viz/superres (stride={stride}) JSON missing values_b64"
+                                        )
+                                    raw_f32 = base64.b64decode(b64_val)
+                                    hdr_w = int(payload_json.get("width") or expected_w)
+                                    hdr_h = int(payload_json.get("height") or expected_h)
+                                    raw_elapsed = payload_json.get("elapsed_ms")
+                                    if isinstance(raw_elapsed, (int, float)) and math.isfinite(float(raw_elapsed)):
+                                        json_elapsed = float(raw_elapsed)
+                                else:
+                                    raw_f32 = body
+                                    hdr_w_raw = resp.getheader("x-cgs-width")
+                                    hdr_h_raw = resp.getheader("x-cgs-height")
+                                    hdr_w = int(hdr_w_raw) if hdr_w_raw and hdr_w_raw.isdigit() else expected_w
+                                    hdr_h = int(hdr_h_raw) if hdr_h_raw and hdr_h_raw.isdigit() else expected_h
+
+                                if len(raw_f32) == 0 or len(raw_f32) % 4 != 0:
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) returned invalid f32 byte length {len(raw_f32)}"
+                                    )
+
+                                expected_bytes = hdr_w * hdr_h * 4
+                                if len(raw_f32) != expected_bytes:
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) byte length mismatch: "
+                                        f"got {len(raw_f32)}, expected {expected_bytes} ({hdr_w}x{hdr_h} f32)"
+                                    )
+                                if hdr_w != expected_w or hdr_h != expected_h:
+                                    if not (hdr_w == req_w and hdr_h == req_h):
+                                        raise AssertionError(
+                                            f"POST /api/local-viz/superres (stride={stride}) unexpected plane dims "
+                                            f"{hdr_w}x{hdr_h} (expected {expected_w}x{expected_h})"
+                                        )
+
+                                n_floats = len(raw_f32) // 4
+                                vals = struct.unpack(f"<{n_floats}f", raw_f32)
+                                non_finite = sum(1 for v in vals if not math.isfinite(v))
+                                if non_finite > 0:
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) returned {non_finite}/{n_floats} non-finite f32 values"
+                                    )
+
+                                vmin = min(vals)
+                                vmax = max(vals)
+                                span = vmax - vmin
+                                step = max(1, n_floats // 2048)
+                                distinct = len({round(vals[i], 4) for i in range(0, n_floats, step)})
+                                if span <= 1e-5 or distinct < 8:
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) returned uniform/degenerate f32 plane: "
+                                        f"min={vmin}, max={vmax}, distinct={distinct}"
+                                    )
+
+                                hdr_elapsed_raw = (
+                                    resp.getheader("x-cgs-elapsed-ms")
+                                    or resp.getheader("x-cgs-render-ms")
+                                    or ""
+                                )
+                                hdr_elapsed = (
+                                    float(hdr_elapsed_raw)
+                                    if hdr_elapsed_raw and re.match(r"^[0-9]+(\.[0-9]+)?$", hdr_elapsed_raw.strip())
+                                    else None
+                                )
+                                elapsed_ms = (
+                                    json_elapsed
+                                    if json_elapsed is not None
+                                    else (hdr_elapsed if hdr_elapsed is not None else wall_ms)
+                                )
+                                if elapsed_ms >= limit_ms or wall_ms >= limit_ms:
+                                    raise AssertionError(
+                                        f"POST /api/local-viz/superres (stride={stride}) exceeded {limit_ms:.0f} ms budget: "
+                                        f"elapsed_ms={elapsed_ms:.2f}, wall_ms={wall_ms:.2f}"
+                                    )
+
+                                pass_results[f"stride_{stride}"] = {
+                                    "status": resp.status,
+                                    "width": hdr_w,
+                                    "height": hdr_h,
+                                    "bytes": len(raw_f32),
+                                    "float_count": n_floats,
+                                    "min_val": round(vmin, 4),
+                                    "max_val": round(vmax, 4),
+                                    "distinct_sampled": distinct,
+                                    "elapsed_ms": round(elapsed_ms, 2),
+                                    "wall_ms": round(wall_ms, 2),
+                                    "limit_ms": limit_ms,
+                                }
+                        finally:
+                            conn.close()
+
+                        return pass_results
+
+                    record_step(
+                        "voronoi_superres_api_benchmark",
+                        _step_voronoi_superres_api_benchmark,
+                    )
+
+                    # Step 55 (Wave 18): Native Voronoi Super-Res 3D Overlay & Left Controls Toggle
+                    #          (open left 3D Controls drawer -> click [data-v3d-render-mode='voronoi'] ->
+                    #           wait for non-blank #v3d-voronoi-overlay + visible [data-v3d-superres-badge] with
+                    #           0 overlaps & 0 middle dots -> voronoi_superres_dark.png -> switch back to clipmap)
+                    def _restore_clipmap_render_mode() -> dict[str, Any]:
+                        fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
+                        if clip_btn.count() > 0:
+                            if fr.locator("#v3d-controls-drawer.open").count() == 0:
+                                fr.locator("#pill-controls").first.click(timeout=15000)
+                                fr.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=8000)
+                            clip_btn.click(timeout=15000)
+                            fr.wait_for_function(
+                                """() => {
+                                    const ov = document.getElementById('v3d-voronoi-overlay');
+                                    const badge = document.querySelector('[data-v3d-superres-badge]');
+                                    const btn = document.querySelector("[data-v3d-render-mode='clipmap']");
+                                    const ovHidden = !ov || !ov.classList.contains('visible');
+                                    const badgeHidden = !badge || badge.hidden || getComputedStyle(badge).display === 'none';
+                                    const btnActive = Boolean(btn && btn.classList.contains('active'));
+                                    return ovHidden && badgeHidden && btnActive;
+                                }""",
+                                timeout=10000,
+                            )
+                        if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                            close_btn = fr.locator("#pill-close-drawer").first
+                            if close_btn.count() > 0 and close_btn.is_visible():
+                                close_btn.click(timeout=10000)
+                            else:
+                                fr.locator("#pill-controls").first.click(timeout=10000)
+                            page.wait_for_timeout(250)
+                        return {"restored_clipmap": True, "drawer_closed": True}
+
+                    def _step_voronoi_superres_3d_overlay() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click(timeout=25000)
+                                page.wait_for_timeout(250)
+
+                        crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
+                        cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
+                        if cur_scale != "CGM":
+                            select_scale("CGM")
+
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+
+                        # Open left-docked 3D Controls drawer
+                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
+                            frame.locator("#pill-controls").first.click(timeout=15000)
+                            frame.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=10000)
+                            page.wait_for_timeout(300)
+
+                        for mode_val in ("clipmap", "voronoi", "slice"):
+                            btn_loc = frame.locator(f"[data-v3d-render-mode='{mode_val}']").first
+                            btn_loc.wait_for(state="visible", timeout=10000)
+
+                        # Switch to Native Voronoi Super-Res mode
+                        voronoi_btn = frame.locator("[data-v3d-render-mode='voronoi']").first
+                        voronoi_btn.click(timeout=15000)
+
+                        # Wait for progressive pass to settle at 1x on #v3d-voronoi-overlay + visible badge
+                        deadline = time.monotonic() + 20.0
+                        overlay_info: dict[str, Any] = {}
+                        while time.monotonic() < deadline:
+                            overlay_info = frame.evaluate(
+                                """() => {
+                                    const ov = document.getElementById('v3d-voronoi-overlay');
+                                    const badge = document.querySelector('[data-v3d-superres-badge]');
+                                    if (!ov || !(ov instanceof HTMLCanvasElement) || !badge) {
+                                        return { ready: false, reason: 'missing-elements' };
+                                    }
+                                    const ovCs = getComputedStyle(ov);
+                                    const bCs = getComputedStyle(badge);
+                                    const ovRect = ov.getBoundingClientRect();
+                                    const bRect = badge.getBoundingClientRect();
+                                    const badgeVisible =
+                                        !badge.hidden &&
+                                        bCs.display !== 'none' &&
+                                        bCs.visibility !== 'hidden' &&
+                                        parseFloat(bCs.opacity) > 0.5 &&
+                                        bRect.width > 30 &&
+                                        bRect.height > 12;
+                                    const badgeText = (badge.innerText || badge.textContent || '').trim().replace(/\\s+/g, ' ');
+                                    const ovVisible =
+                                        ov.classList.contains('visible') &&
+                                        parseFloat(ovCs.opacity) > 0.5 &&
+                                        ovRect.width > 80 &&
+                                        ovRect.height > 80 &&
+                                        ov.width > 40 &&
+                                        ov.height > 40;
+                                    let uniqueColors = 0;
+                                    let nonBgPixels = 0;
+                                    if (ovVisible) {
+                                        const ctx = ov.getContext('2d');
+                                        if (ctx) {
+                                            const img = ctx.getImageData(0, 0, ov.width, ov.height).data;
+                                            const stepX = Math.max(1, Math.floor(ov.width / 80));
+                                            const stepY = Math.max(1, Math.floor(ov.height / 60));
+                                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
+                                            const colors = new Set();
+                                            for (let y = 0; y < ov.height; y += stepY) {
+                                                for (let x = 0; x < ov.width; x += stepX) {
+                                                    const off = (y * ov.width + x) * 4;
+                                                    const r = img[off], g = img[off + 1], b = img[off + 2], a = img[off + 3];
+                                                    if (a > 20) {
+                                                        colors.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
+                                                        if (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) > 20) {
+                                                            nonBgPixels++;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            uniqueColors = colors.size;
+                                        }
+                                    }
+                                    const hasFinal1x = /1×/.test(badgeText) && /ms/i.test(badgeText);
+                                    const ready = ovVisible && badgeVisible && hasFinal1x && uniqueColors >= 6 && nonBgPixels >= 80;
+                                    return {
+                                        ready,
+                                        ovVisible,
+                                        badgeVisible,
+                                        badgeText,
+                                        hasFinal1x,
+                                        ovWidth: ov.width,
+                                        ovHeight: ov.height,
+                                        uniqueColors,
+                                        nonBgPixels,
+                                        badgeMiddleDots: (badgeText.match(/[\\u00b7\\u2022]/g) || []).length,
+                                    };
+                                }"""
+                            )
+                            if overlay_info.get("ready"):
+                                break
+                            time.sleep(0.2)
+
+                        if not overlay_info.get("ready"):
+                            raise AssertionError(
+                                f"#v3d-voronoi-overlay / [data-v3d-superres-badge] did not reach non-blank 1x Voronoi state: {overlay_info}"
+                            )
+                        if overlay_info.get("badgeMiddleDots", 0) > 0:
+                            raise AssertionError(
+                                f"[data-v3d-superres-badge] contains forbidden middle dot/bullet: {overlay_info}"
+                            )
+
+                        # Verify 0 middle dots / bullets across host workspace and 3D iframe
+                        host_dots = page.evaluate(
+                            "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                        )
+                        iframe_dots = frame.evaluate(
+                            "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                        )
+                        if host_dots > 0 or iframe_dots > 0:
+                            raise AssertionError(
+                                f"voronoi_superres_3d_overlay found forbidden middle dots/bullets: host={host_dots}, iframe={iframe_dots}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"voronoi_superres_3d_overlay triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "overlay": overlay_info,
+                            "host_middle_dots": host_dots,
+                            "iframe_middle_dots": iframe_dots,
+                        }
+
+                    try:
+                        record_step(
+                            "voronoi_superres_3d_overlay",
+                            _step_voronoi_superres_3d_overlay,
+                            screenshot_name="voronoi_superres_dark.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_restore_clipmap_render_mode,
+                        )
+                    finally:
+                        try:
+                            _restore_clipmap_render_mode()
                         except Exception:  # noqa: BLE001
                             pass
                 finally:

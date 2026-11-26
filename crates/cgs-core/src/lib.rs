@@ -20,6 +20,7 @@
 //! - [`atlas`]: Unified 4-scale Hugging Face Atlas registry (ISM, CGM, ICM, IGM) + disk cache.
 
 pub mod atlas;
+pub mod clipmap;
 pub mod emissivity;
 pub mod ionization;
 pub mod kinematics;
@@ -27,8 +28,10 @@ pub mod raycast;
 pub mod snapshot;
 pub mod voigt;
 pub mod volume;
+pub mod voronoi_render;
 
 pub use atlas::{AtlasEntry, AtlasRegistry, AtlasScale, DiskCache};
+pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use emissivity::{
     emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
     surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
@@ -53,6 +56,9 @@ pub use voigt::{
 pub use volume::{
     voxelize_cube, voxelize_multilevel, MultilevelLevel, MultilevelVolume,
     MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+};
+pub use voronoi_render::{
+    render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

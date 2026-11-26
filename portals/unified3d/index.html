@@ -1263,6 +1263,163 @@
     color: var(--faint, #71717a);
     margin-top: 2px;
   }
+
+  /* ===== Wave 18: Native Voronoi Super-Res Overlay, Status Chip & Left-Drawer Mode Switcher ===== */
+  #v3d-voronoi-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 4;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    display: block;
+  }
+  #v3d-voronoi-overlay.visible {
+    opacity: 1;
+  }
+  #v3d-superres-badge {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 11;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(280px, calc(100% - 252px));
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 8px 22px rgba(0, 0, 0, 0.42);
+    color: var(--cgs-ink);
+    font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-sizing: border-box;
+    transition: opacity 150ms ease, border-color 150ms ease;
+  }
+  [data-theme="light"] #v3d-superres-badge {
+    box-shadow: var(--cgs-glass-hi), 0 8px 20px rgba(24, 24, 27, 0.14);
+  }
+  #v3d-superres-badge[hidden] {
+    display: none !important;
+  }
+  #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-status,
+  #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-busy {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+  #v3d-superres-badge .superres-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--cgs-gold);
+    box-shadow: 0 0 8px var(--cgs-gold-glow);
+  }
+  #v3d-superres-badge.busy .superres-dot {
+    animation: cgs-superres-pulse 1.1s ease-in-out infinite;
+  }
+  #v3d-superres-badge .superres-label {
+    font-weight: 600;
+    color: var(--cgs-ink);
+  }
+  #v3d-superres-badge .superres-ms {
+    color: var(--cgs-gold-ink);
+    font-weight: 600;
+    margin-left: 2px;
+  }
+  @keyframes cgs-superres-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.42; transform: scale(0.8); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #v3d-superres-badge.busy .superres-dot {
+      animation: none;
+    }
+  }
+  .v3d-superres-card {
+    flex-shrink: 0;
+    padding: 8px 10px 9px;
+    border-bottom: 1px solid var(--cg-edge);
+    background: var(--cg-tint);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .v3d-superres-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .v3d-superres-title {
+    font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .v3d-superres-hint {
+    font: 500 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: var(--faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .v3d-render-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--cg-well);
+    box-shadow: inset 0 0 0 1px var(--cg-edge), inset 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .v3d-render-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 11.5px/1.18 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    padding: 6px 4px;
+    min-height: 30px;
+    cursor: pointer;
+    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 100ms ease;
+  }
+  .v3d-render-btn:hover {
+    color: var(--ink);
+    background: var(--cg-tint);
+  }
+  .v3d-render-btn:active {
+    transform: scale(0.97);
+  }
+  .v3d-render-btn.active {
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cg-raised);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    font-weight: 600;
+    box-shadow: var(--cg-hi);
+  }
+  .v3d-render-btn:focus-visible {
+    outline: 2px solid var(--cgs-focus-ring) !important;
+    outline-offset: 1px !important;
+  }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 </head>
@@ -1270,6 +1427,13 @@
 <div id="unified3d-shell">
   <div id="v3d-stage">
     <div id="v3d-root"></div>
+    <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
+    <canvas id="v3d-voronoi-overlay" aria-hidden="true"></canvas>
+    <div id="v3d-superres-badge" data-v3d-superres-badge role="status" aria-live="polite" hidden>
+      <span class="superres-dot" aria-hidden="true"></span>
+      <span class="superres-label">Native Voronoi 1×</span>
+      <span class="superres-ms"></span>
+    </div>
     <!-- Linked 3D Ray-Parcel <-> Velocity-Space Callout Overlay -->
     <div id="v3d-parcel-overlay" aria-hidden="true">
       <div id="v3d-parcel-reticle">
@@ -1304,6 +1468,17 @@
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
+    <section class="v3d-superres-card" aria-label="3D Render Mode">
+      <div class="v3d-superres-head">
+        <span class="v3d-superres-title">Render Engine</span>
+        <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS WebGL2</span>
+      </div>
+      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Native Voronoi render mode">
+        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" title="60 FPS adaptive multi-level WebGL2 clipmap">60 FPS Clipmap</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" title="Native Rust SALSA Voronoi cell super-resolution projection on camera settle">Native Voronoi</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" title="Native Rust Voronoi exact cross-section slice on camera settle">Voronoi Slice</button>
+      </div>
+    </section>
     <div id="v3d-controls"></div>
   </aside>
 
@@ -1342,6 +1517,7 @@
 <script type="module">
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
+import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 
 const qs = new URLSearchParams(location.search);
 const loadId = Number(qs.get("load_id") || 0) || 0;
@@ -1569,6 +1745,539 @@ const pillControlsBtn = document.getElementById("pill-controls");
 const pillHandsFreeBtn = document.getElementById("pill-handsfree");
 const pillRecenterBtn = document.getElementById("pill-recenter");
 const drawerCloseBtn = document.getElementById("pill-close-drawer");
+const voronoiOverlayCanvas = document.getElementById("v3d-voronoi-overlay");
+const superresBadgeEl = document.getElementById("v3d-superres-badge");
+const superresBadgeLabelEl = superresBadgeEl?.querySelector(".superres-label");
+const superresBadgeMsEl = superresBadgeEl?.querySelector(".superres-ms");
+const superresHintEl = document.getElementById("v3d-superres-hint");
+const renderModeButtons = Array.from(document.querySelectorAll("[data-v3d-render-mode]"));
+
+/* ===== Wave 18: Native Voronoi Super-Res Progressive R32F LUT Engine ===== */
+const SUPERRES_SETTLE_MS = 150;
+const SUPERRES_MAX_DIM = 256;
+let currentRenderMode = "clipmap";
+let superresSeq = 0;
+let superresAbort = null;
+let superresDebounceTimer = 0;
+let superresPointerDown = false;
+let superresLastFrame = null;
+let superresOffscreen = null;
+let superresControlsCleanup = null;
+
+function normalizeRenderMode(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "clipmap" || v === "voronoi" || v === "slice") return v;
+  return null;
+}
+
+function activeColormapName() {
+  const sel = document.getElementById("v3-cmap");
+  if (sel && typeof sel.value === "string" && sel.value.trim()) {
+    return sel.value.trim();
+  }
+  const snapCmap = viewer?.getSceneSnapshot?.()?.transfer?.cmap;
+  if (typeof snapCmap === "string" && snapCmap.trim()) return snapCmap.trim();
+  return "tng_dusk";
+}
+
+function activeSuperresField() {
+  const checked = document.querySelector('#v3-species input[name="v3-species"]:checked');
+  const raw =
+    (checked && typeof checked.value === "string" && checked.value.trim()) ||
+    viewer?.getSceneSnapshot?.()?.species ||
+    qs.get("species") ||
+    "nH";
+  const lower = String(raw).trim().toLowerCase();
+  if (currentRenderMode === "slice") {
+    return lower === "t" || lower === "temp" || lower === "temperature" ? "slice_t" : "slice_nh";
+  }
+  if (lower === "t" || lower === "temp" || lower === "temperature") return "T";
+  if (lower === "z" || lower === "metallicity") return "Z";
+  return "nH";
+}
+
+function updateSuperresBadge({ visible, label = "", ms = null, busy = false }) {
+  if (!superresBadgeEl) return;
+  if (!visible) {
+    superresBadgeEl.hidden = true;
+    superresBadgeEl.classList.remove("busy");
+    return;
+  }
+  superresBadgeEl.hidden = false;
+  superresBadgeEl.classList.toggle("busy", Boolean(busy));
+  if (superresBadgeLabelEl) superresBadgeLabelEl.textContent = label;
+  if (superresBadgeMsEl) {
+    if (Number.isFinite(ms) && ms !== null && ms >= 0) {
+      superresBadgeMsEl.textContent = `${Math.max(1, Math.round(ms))} ms`;
+      superresBadgeMsEl.hidden = false;
+    } else {
+      superresBadgeMsEl.textContent = "";
+      superresBadgeMsEl.hidden = true;
+    }
+  }
+}
+
+function syncRenderModeUI() {
+  for (const btn of renderModeButtons) {
+    const isAct = btn.dataset.v3dRenderMode === currentRenderMode;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
+  }
+  if (superresHintEl) {
+    if (currentRenderMode === "clipmap") {
+      superresHintEl.textContent = "60 FPS WebGL2";
+    } else if (currentRenderMode === "slice") {
+      superresHintEl.textContent = mode === "hosted" ? "Rust Slice Demo" : "Rust Voronoi Slice";
+    } else {
+      superresHintEl.textContent = mode === "hosted" ? "Rust Voronoi Demo" : "Rust Native Voronoi";
+    }
+  }
+}
+
+function hideVoronoiOverlay() {
+  voronoiOverlayCanvas?.classList.remove("visible");
+}
+
+function cancelSuperresWork({ hideOverlay = true, hideBadge = false } = {}) {
+  superresSeq += 1;
+  if (superresDebounceTimer) {
+    clearTimeout(superresDebounceTimer);
+    superresDebounceTimer = 0;
+  }
+  if (superresAbort) {
+    try { superresAbort.abort(); } catch { /* ignore */ }
+    superresAbort = null;
+  }
+  if (hideOverlay) {
+    hideVoronoiOverlay();
+  }
+  if (hideBadge) {
+    updateSuperresBadge({ visible: false });
+  }
+}
+
+function paintSuperresFrame(frame) {
+  if (!frame || !voronoiOverlayCanvas || !stageEl) return;
+  const { data, width, height, stride, hdrMin, hdrMax } = frame;
+  if (!data || width <= 0 || height <= 0 || data.length < width * height) return;
+
+  const lutRgba = colormapLut(activeColormapName(), 256);
+  const isLight = document.documentElement.dataset.theme === "light";
+  const bgR = isLight ? 236 : 5;
+  const bgG = isLight ? 236 : 7;
+  const bgB = isLight ? 232 : 11;
+
+  // Compute robust finite range so native Voronoi cells always display full dynamic contrast
+  let scanMin = Infinity;
+  let scanMax = -Infinity;
+  const nPix = width * height;
+  const sampleStep = Math.max(1, Math.floor(nPix / 4096));
+  const samples = [];
+  for (let i = 0; i < nPix; i++) {
+    const v = data[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < scanMin) scanMin = v;
+    if (v > scanMax) scanMax = v;
+    if (i % sampleStep === 0) samples.push(v);
+  }
+  let lo = Number.isFinite(hdrMin) ? hdrMin : scanMin;
+  let hi = Number.isFinite(hdrMax) ? hdrMax : scanMax;
+  if (samples.length >= 16) {
+    samples.sort((a, b) => a - b);
+    const pLo = samples[Math.floor(samples.length * 0.02)];
+    const pHi = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.99))];
+    if (Number.isFinite(pLo) && Number.isFinite(pHi) && pHi - pLo > 1e-6) {
+      lo = pLo;
+      hi = pHi;
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo <= 1e-9) {
+    lo = Number.isFinite(scanMin) ? scanMin : 0;
+    hi = Number.isFinite(scanMax) && scanMax > lo ? scanMax : lo + 1;
+  }
+  const invSpan = 1 / (hi - lo);
+
+  if (!superresOffscreen) {
+    superresOffscreen = document.createElement("canvas");
+  }
+  if (superresOffscreen.width !== width || superresOffscreen.height !== height) {
+    superresOffscreen.width = width;
+    superresOffscreen.height = height;
+  }
+  const offCtx = superresOffscreen.getContext("2d");
+  if (!offCtx) return;
+  const imgData = offCtx.createImageData(width, height);
+  const dst = imgData.data;
+
+  for (let i = 0; i < nPix; i++) {
+    const v = data[i];
+    const o = i * 4;
+    if (!Number.isFinite(v)) {
+      dst[o] = bgR;
+      dst[o + 1] = bgG;
+      dst[o + 2] = bgB;
+      dst[o + 3] = 255;
+      continue;
+    }
+    let t = (v - lo) * invSpan;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const li = (Math.round(t * 255) & 255) * 4;
+    dst[o] = lutRgba[li];
+    dst[o + 1] = lutRgba[li + 1];
+    dst[o + 2] = lutRgba[li + 2];
+    dst[o + 3] = 255;
+  }
+  offCtx.putImageData(imgData, 0, 0);
+
+  const stageW = Math.max(1, Math.round(stageEl.clientWidth || 320));
+  const stageH = Math.max(1, Math.round(stageEl.clientHeight || 320));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.max(1, Math.round(stageW * dpr));
+  const targetH = Math.max(1, Math.round(stageH * dpr));
+  if (voronoiOverlayCanvas.width !== targetW || voronoiOverlayCanvas.height !== targetH) {
+    voronoiOverlayCanvas.width = targetW;
+    voronoiOverlayCanvas.height = targetH;
+  }
+  const ctx = voronoiOverlayCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.imageSmoothingEnabled = stride > 1;
+  ctx.imageSmoothingQuality = stride > 1 ? "medium" : "high";
+  ctx.drawImage(superresOffscreen, 0, 0, width, height, 0, 0, targetW, targetH);
+  voronoiOverlayCanvas.classList.add("visible");
+}
+
+function computeSuperresDims() {
+  const stageW = Math.max(64, stageEl?.clientWidth || 320);
+  const stageH = Math.max(64, stageEl?.clientHeight || 320);
+  const aspect = stageW / stageH;
+  let w;
+  let h;
+  if (aspect >= 1) {
+    w = SUPERRES_MAX_DIM;
+    h = Math.round(SUPERRES_MAX_DIM / aspect);
+  } else {
+    h = SUPERRES_MAX_DIM;
+    w = Math.round(SUPERRES_MAX_DIM * aspect);
+  }
+  w = Math.max(64, Math.min(SUPERRES_MAX_DIM, Math.round(w / 4) * 4));
+  h = Math.max(64, Math.min(SUPERRES_MAX_DIM, Math.round(h / 4) * 4));
+  return { width: w, height: h };
+}
+
+function resolveSuperresPlaneDims(resp, floatLen, reqW, reqH, stride) {
+  const hdrW = Number(resp.headers.get("x-cgs-width") || 0);
+  const hdrH = Number(resp.headers.get("x-cgs-height") || 0);
+  if (hdrW > 0 && hdrH > 0 && hdrW * hdrH === floatLen) {
+    return { width: hdrW, height: hdrH };
+  }
+  const sw = Math.max(1, Math.ceil(reqW / stride));
+  const sh = Math.max(1, Math.ceil(reqH / stride));
+  if (sw * sh === floatLen) {
+    return { width: sw, height: sh };
+  }
+  if (reqW * reqH === floatLen) {
+    return { width: reqW, height: reqH };
+  }
+  const approxW = Math.max(1, Math.round(Math.sqrt(floatLen * (reqW / Math.max(1, reqH)))));
+  const approxH = Math.max(1, Math.floor(floatLen / approxW));
+  return { width: approxW, height: approxH };
+}
+
+function decodeBase64ToFloat32(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  if (len < 4 || len % 4 !== 0) {
+    throw new Error(`superres invalid decoded f32 byte length ${len}`);
+  }
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Float32Array(bytes.buffer);
+}
+
+async function fetchSuperresPass(stride, reqDims, signal) {
+  const cam = viewer?.camera;
+  const ctl = viewer?.controls;
+  const half = app.halfKpc || 246.4;
+  const rawPos = cam?.position ? [cam.position.x, cam.position.y, cam.position.z] : [0, 0, half * 2.2];
+  const rawTarget = ctl?.target ? [ctl.target.x, ctl.target.y, ctl.target.z] : [0, 0, 0];
+  const camUp = cam?.up ? [cam.up.x, cam.up.y, cam.up.z] : [0, 1, 0];
+  const fovDeg = Number.isFinite(Number(cam?.fov)) ? Number(cam.fov) : 45.0;
+  const demoScale = mode === "hosted" ? 220.0 / Math.max(1e-3, half) : 1.0;
+  const camPos = demoScale === 1.0 ? rawPos : rawPos.map((v) => v * demoScale);
+  const camTarget = demoScale === 1.0 ? rawTarget : rawTarget.map((v) => v * demoScale);
+
+  const payload = {
+    eye_kpc: camPos,
+    target_kpc: camTarget,
+    up: camUp,
+    fov_deg: fovDeg,
+    ortho: false,
+    width: reqDims.width,
+    height: reqDims.height,
+    stride,
+    field: activeSuperresField(),
+    mode: currentRenderMode === "slice" ? "slice" : "projection",
+    demo_voronoi: mode === "hosted",
+  };
+
+  const t0 = performance.now();
+  const resp = await fetch("/api/local-viz/superres", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (resp.status === 409) {
+    return null;
+  }
+  if (!resp.ok) {
+    throw new Error(`superres HTTP ${resp.status}`);
+  }
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    const json = await resp.json();
+    const clientMs = performance.now() - t0;
+    if (!json || typeof json.values_b64 !== "string") {
+      throw new Error("superres JSON payload missing values_b64");
+    }
+    const data = decodeBase64ToFloat32(json.values_b64);
+    const width = Number(json.width) > 0 ? Number(json.width) : resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride).width;
+    const height = Number(json.height) > 0 ? Number(json.height) : resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride).height;
+    const elapsedMs = Number.isFinite(Number(json.elapsed_ms)) && Number(json.elapsed_ms) > 0 ? Number(json.elapsed_ms) : clientMs;
+    const hdrMin = Number.isFinite(Number(json.sigma_clip_vmin)) ? Number(json.sigma_clip_vmin) : Number(json.vmin);
+    const hdrMax = Number.isFinite(Number(json.sigma_clip_vmax)) ? Number(json.sigma_clip_vmax) : Number(json.vmax);
+    return {
+      data,
+      width,
+      height,
+      stride: Number(json.stride) || stride,
+      elapsedMs,
+      hdrMin,
+      hdrMax,
+      mode: currentRenderMode,
+    };
+  }
+
+  const buf = await resp.arrayBuffer();
+  const clientMs = performance.now() - t0;
+  if (buf.byteLength < 4 || buf.byteLength % 4 !== 0) {
+    throw new Error(`superres invalid f32 byte length ${buf.byteLength}`);
+  }
+  const data = new Float32Array(buf);
+  const dims = resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride);
+  const hdrElapsed = Number(
+    resp.headers.get("x-cgs-elapsed-ms") || resp.headers.get("x-cgs-render-ms") || 0,
+  );
+  const elapsedMs = Number.isFinite(hdrElapsed) && hdrElapsed > 0 ? hdrElapsed : clientMs;
+  const hdrMinRaw = resp.headers.get("x-cgs-min");
+  const hdrMaxRaw = resp.headers.get("x-cgs-max");
+  const hdrMin = hdrMinRaw !== null && hdrMinRaw !== "" ? Number(hdrMinRaw) : NaN;
+  const hdrMax = hdrMaxRaw !== null && hdrMaxRaw !== "" ? Number(hdrMaxRaw) : NaN;
+
+  return {
+    data,
+    width: dims.width,
+    height: dims.height,
+    stride,
+    elapsedMs,
+    hdrMin,
+    hdrMax,
+    mode: currentRenderMode,
+  };
+}
+
+async function runProgressiveSuperres(seq) {
+  if (cancelled || currentRenderMode === "clipmap" || orbitActiveNow || superresPointerDown) {
+    return;
+  }
+  const reqDims = computeSuperresDims();
+  const modeTitle = currentRenderMode === "slice" ? "Voronoi Slice" : "Native Voronoi";
+  const ac = new AbortController();
+  superresAbort = ac;
+
+  updateSuperresBadge({
+    visible: true,
+    label: `${modeTitle} 1/4×`,
+    ms: null,
+    busy: true,
+  });
+
+  try {
+    // Progressive Pass 1: fast 1/4x preview (stride=4)
+    const coarse = await fetchSuperresPass(4, reqDims, ac.signal);
+    if (!coarse || cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    superresLastFrame = coarse;
+    paintSuperresFrame(coarse);
+    updateSuperresBadge({
+      visible: true,
+      label: `${modeTitle} 1/4×`,
+      ms: coarse.elapsedMs,
+      busy: true,
+    });
+
+    // Progressive Pass 2: full 1x native Voronoi cell tessellation (stride=1)
+    const full = await fetchSuperresPass(1, reqDims, ac.signal);
+    if (!full || cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    superresLastFrame = full;
+    paintSuperresFrame(full);
+    updateSuperresBadge({
+      visible: true,
+      label: `${modeTitle} 1×`,
+      ms: full.elapsedMs,
+      busy: false,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || cancelled || seq !== superresSeq) return;
+    console.warn("[unified3d] Native Voronoi super-res pass failed:", err);
+    hideVoronoiOverlay();
+    updateSuperresBadge({ visible: false });
+    showToast("Native Voronoi super-res unavailable for current view.", { warn: true, durationMs: 2800 });
+  } finally {
+    if (superresAbort === ac) superresAbort = null;
+  }
+}
+
+function scheduleSuperresRender(delayMs = SUPERRES_SETTLE_MS) {
+  if (cancelled || currentRenderMode === "clipmap") return;
+  if (orbitActiveNow || superresPointerDown) return;
+  cancelSuperresWork({ hideOverlay: false, hideBadge: false });
+  const seq = superresSeq;
+  if (delayMs <= 0) {
+    void runProgressiveSuperres(seq);
+    return;
+  }
+  superresDebounceTimer = window.setTimeout(() => {
+    superresDebounceTimer = 0;
+    if (cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    if (orbitActiveNow || superresPointerDown) return;
+    void runProgressiveSuperres(seq);
+  }, delayMs);
+}
+
+function onSuperresCameraInteractStart() {
+  if (currentRenderMode === "clipmap") return;
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+}
+
+function onSuperresCameraSettling() {
+  if (currentRenderMode === "clipmap") return;
+  if (superresPointerDown || orbitActiveNow) {
+    cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    return;
+  }
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+  scheduleSuperresRender(SUPERRES_SETTLE_MS);
+}
+
+function setRenderMode(rawMode, { silent = false } = {}) {
+  const next = normalizeRenderMode(rawMode);
+  if (!next) return false;
+  const changed = next !== currentRenderMode;
+  currentRenderMode = next;
+  syncRenderModeUI();
+  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode });
+  if (!silent && changed) sfx("select");
+
+  if (currentRenderMode === "clipmap") {
+    superresLastFrame = null;
+    cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    return true;
+  }
+
+  // Trigger progressive Native Voronoi / Voronoi Slice render cleanly once settled
+  superresLastFrame = null;
+  if (orbitActiveNow) {
+    const orbBtn = document.getElementById("v3-orbit");
+    if (orbBtn && orbBtn.getAttribute("aria-pressed") === "true") {
+      orbBtn.click();
+    }
+  }
+  scheduleSuperresRender(0);
+  return true;
+}
+
+window.__cgsSetRenderMode = setRenderMode;
+for (const btn of renderModeButtons) {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const targetMode = btn.dataset.v3dRenderMode;
+    if (targetMode) setRenderMode(targetMode);
+  });
+}
+syncRenderModeUI();
+
+function attachSuperresCameraHooks(v) {
+  detachSuperresCameraHooks();
+  const canvas = v?.canvas || stageEl?.querySelector("canvas");
+  const ctl = v?.controls;
+
+  const onPointerDown = () => {
+    superresPointerDown = true;
+    onSuperresCameraInteractStart();
+  };
+  const onPointerUp = () => {
+    if (!superresPointerDown) return;
+    superresPointerDown = false;
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  };
+  const onWheel = () => {
+    if (currentRenderMode !== "clipmap") {
+      onSuperresCameraSettling();
+    }
+  };
+  const onCtlStart = () => {
+    superresPointerDown = true;
+    onSuperresCameraInteractStart();
+  };
+  const onCtlChange = () => {
+    if (currentRenderMode !== "clipmap") {
+      if (superresPointerDown || orbitActiveNow) {
+        onSuperresCameraInteractStart();
+      } else {
+        onSuperresCameraSettling();
+      }
+    }
+  };
+  const onCtlEnd = () => {
+    superresPointerDown = false;
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  };
+
+  canvas?.addEventListener("pointerdown", onPointerDown, true);
+  window.addEventListener("pointerup", onPointerUp, true);
+  window.addEventListener("pointercancel", onPointerUp, true);
+  canvas?.addEventListener("wheel", onWheel, { passive: true });
+  ctl?.addEventListener?.("start", onCtlStart);
+  ctl?.addEventListener?.("change", onCtlChange);
+  ctl?.addEventListener?.("end", onCtlEnd);
+
+  superresControlsCleanup = () => {
+    canvas?.removeEventListener("pointerdown", onPointerDown, true);
+    window.removeEventListener("pointerup", onPointerUp, true);
+    window.removeEventListener("pointercancel", onPointerUp, true);
+    canvas?.removeEventListener("wheel", onWheel);
+    ctl?.removeEventListener?.("start", onCtlStart);
+    ctl?.removeEventListener?.("change", onCtlChange);
+    ctl?.removeEventListener?.("end", onCtlEnd);
+  };
+}
+
+function detachSuperresCameraHooks() {
+  if (superresControlsCleanup) {
+    superresControlsCleanup();
+    superresControlsCleanup = null;
+  }
+  superresPointerDown = false;
+}
 
 /* ===== Linked 3D Ray-Parcel <-> Velocity-Space Highlighting Engine ===== */
 const parcelOverlayEl = document.getElementById("v3d-parcel-overlay");
@@ -2384,6 +3093,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   }
 
   cancelCameraPresetAnimation({ clearActive: false });
+  onSuperresCameraInteractStart();
   currentCameraPreset = preset;
   postToParent({ type: "cgs:camera-preset-applied", preset });
   if (!silent) sfx("snap");
@@ -2422,6 +3132,9 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (done) {
       // Trigger an exact settle draw so progressive accumulation starts crisply
       viewer.render?.();
+      if (currentRenderMode !== "clipmap") {
+        scheduleSuperresRender(SUPERRES_SETTLE_MS);
+      }
     }
   };
 
@@ -2897,7 +3610,24 @@ function capture3dFrameToParent(requestId) {
       if (gl && typeof gl.flush === "function") {
         gl.flush();
       }
-      const dataUrl = canvas.toDataURL("image/png");
+      let dataUrl = canvas.toDataURL("image/png");
+      if (
+        currentRenderMode !== "clipmap" &&
+        voronoiOverlayCanvas &&
+        voronoiOverlayCanvas.classList.contains("visible") &&
+        voronoiOverlayCanvas.width > 0 &&
+        voronoiOverlayCanvas.height > 0
+      ) {
+        const comp = document.createElement("canvas");
+        comp.width = canvas.width;
+        comp.height = canvas.height;
+        const cctx = comp.getContext("2d");
+        if (cctx) {
+          cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+          cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
+          dataUrl = comp.toDataURL("image/png");
+        }
+      }
       postToParent({
         type: "cgs:capture-frame-result",
         requestId,
@@ -2949,6 +3679,13 @@ function bindViewerObservers() {
       const active = orbitBtn.getAttribute("aria-pressed") === "true";
       orbitActiveNow = active;
       syncOrbitTrackingLoop();
+      if (currentRenderMode !== "clipmap") {
+        if (active) {
+          onSuperresCameraInteractStart();
+        } else {
+          scheduleSuperresRender(SUPERRES_SETTLE_MS);
+        }
+      }
       postToParent({ type: "cgs-orbit-state", active });
     };
     syncOrbit();
@@ -2981,12 +3718,29 @@ function bindViewerObservers() {
   saveStageBtn?.addEventListener("click", () => {
     if (drawerOpen) setDrawerOpen(false, { silent: true });
   });
+
+  // Live colormap & field sync for Native Voronoi Super-Res overlay
+  const cmapSel = document.getElementById("v3-cmap");
+  cmapSel?.addEventListener("change", () => {
+    if (currentRenderMode !== "clipmap" && superresLastFrame) {
+      paintSuperresFrame(superresLastFrame);
+    }
+  });
+  const speciesGroup = document.getElementById("v3-species");
+  speciesGroup?.addEventListener("change", () => {
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  });
 }
 
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
   cancelCameraPresetAnimation({ clearActive: false });
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+  detachSuperresCameraHooks();
+  superresLastFrame = null;
   detachCanvasAimPicker();
   homeCameraPose = null;
   pendingCameraPreset = null;
@@ -3033,6 +3787,10 @@ app.loadHostedCatalog().finally(() => {
     bindViewerObservers();
     attachParcel3DLayer(v);
     attachCanvasAimPicker(v);
+    attachSuperresCameraHooks(v);
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(0);
+    }
     if (pendingCameraPreset) {
       const queued = pendingCameraPreset;
       pendingCameraPreset = null;
@@ -3074,11 +3832,16 @@ window.addEventListener("message", (ev) => {
     requestAnimationFrame(() => {
       document.documentElement.classList.remove("theme-switching");
       viewer?.tfEditor?.redraw?.();
+      if (currentRenderMode !== "clipmap" && superresLastFrame) {
+        paintSuperresFrame(superresLastFrame);
+      }
       if (parcelState.active || parcelState.emphasis > 0.005) {
         syncParcelWebGL(true);
         updateParcelOverlayDOM();
       }
     });
+  } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
+    setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:aim-ray-pick") {
@@ -3176,6 +3939,9 @@ window.addEventListener("message", (ev) => {
 
 window.addEventListener("resize", () => {
   viewer?.resize?.();
+  if (currentRenderMode !== "clipmap") {
+    scheduleSuperresRender(SUPERRES_SETTLE_MS);
+  }
   if (parcelState.active || parcelState.emphasis > 0.005) {
     syncParcelWebGL(false);
     updateParcelOverlayDOM();
