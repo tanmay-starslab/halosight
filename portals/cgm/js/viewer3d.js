@@ -1118,6 +1118,7 @@ vec3 starAt(vec3 p, int l) {`)
   /* vel3d: the three component cubes of level L (fetched and hash-checked like any gas cube, never smoothed: a velocity
      prefilter would mix unweighted means) are packed on the CPU into one RGBA cube (vizdata.packVelocity) and uploaded
      as one texture; the component bytes are dropped once packed */
+  let cmpPreloadingVel = false;
   async function velTex(key, L, prio) {
     const pr = {got: 0, total: dlBytes(key)}; PROG.set(key, pr);
     let rs;
@@ -1125,7 +1126,7 @@ vec3 starAt(vec3 p, int l) {`)
     finally { PROG.delete(key); progressSoon(); }
     /* the user left the velocity views while this level downloaded: do not upload it (freeVel already ran). A velocity
        view still shown while another field loads keeps it (the user may come back) */
-    if (!isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
+    if (!cmpPreloadingVel && !isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
     const r = {n: rs[0].n, kind: "vel", data: packVelocity(rs[0].data, rs[1].data, rs[2].data)};
     const tex = makeTex(r); uploadTex3D(tex, r.data, r.n, true);
     const it = {tex, bytes: r.data.length, used: performance.now(), format: rs.map(x => x.format).join(","), ms: Math.max(...rs.map(x => x.ms))};
@@ -1656,7 +1657,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (canvas.getAttribute("aria-label") !== al) canvas.setAttribute("aria-label", al); }
 
   /* ---- render on demand: moving frames (adaptive 60->30->24 fps ladder) then progressive exact refine frames ---- */
-  let rq = false, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false;
+  let rq = false, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false, cmpCapturing = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
     movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
@@ -1681,7 +1682,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (!acc) accK = 0;
     /* tune3: half-voxel steps for exact frames in close views (L2), so the finest grid shows no step banding; moving frames
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? (hVis() < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.22) : exact ? (hVis() < 30 ? 2.0 : 1.0) : movingSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(...[0, 1].map(i => STAR_CLOSE.occ[i] + (STAR_ZOOM.occWide[i] - STAR_CLOSE.occ[i]) * zoomW())); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zoomW(); U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? 1.0 : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
@@ -2449,8 +2450,243 @@ vec3 starAt(vec3 p, int l) {`)
   };
   document.addEventListener("pointerdown", onDocClickSave);
 
+  /* ---- Wave 23B: Live 256^3 WebGL2 Dual-Field Comparator Frame Capture ---- */
+  function compareUnitFamily(k, isEmis = false) {
+    if (isEmis) return "sb";
+    if (k === "nH" || isIon(k)) return "density";
+    if (k === "T") return "temperature";
+    if (k === "Z") return "metallicity";
+    if (isVel(k)) return "velocity";
+    if (k === "Pth") return "pressure";
+    if (k === "K") return "entropy";
+    if (k === "EM") return "em";
+    if (k === "tcool") return "tcool";
+    if (k === "Mach") return "mach";
+    return "other";
+  }
+  function parseCompareSpec(rawKey) {
+    const raw = String(rawKey || "").trim();
+    if (!raw) return null;
+    if (raw.startsWith("SB_") || raw.startsWith("emission:")) {
+      const lineId = raw.startsWith("SB_") ? raw.slice(3) : raw.slice(9);
+      if (!emisOk() || !isCloudyLine(lineId)) return null;
+      const ln = cloudyLineMeta(lineId);
+      return {key: `SB_${ln.id}`, isEmis: true, lineId: ln.id, speciesKey: species || "nH", mode: "emission", label: `SB ${ln.short}`, units: "erg s^-1 cm^-2 arcsec^-2", unitFamily: "sb"};
+    }
+    if (!canShow(raw)) return null;
+    const sp = specOf(raw), f = fld(raw);
+    const m = mode === "emission" ? "integral" : (modeOk(raw, mode) ? mode : "integral");
+    const u = isVel(raw) ? "km/s" : (m === "integral" && !weighted(raw) ? (f?.proj?.units || "cm^-2") : (f?.units || ""));
+    return {key: raw, isEmis: false, lineId: null, speciesKey: raw, mode: m, label: sp?.label || lab(raw), units: u, unitFamily: compareUnitFamily(raw, false)};
+  }
+  function availableCompareFields() {
+    if (!manifest) return [];
+    const out = [];
+    for (const x of SPEC) {
+      if (!x.available || !canShow(x.key)) continue;
+      const f = fld(x.key);
+      const m = mode === "emission" ? "integral" : (modeOk(x.key, mode) ? mode : "integral");
+      const u = isVel(x.key) ? "km/s" : (m === "integral" && !weighted(x.key) ? (f?.proj?.units || "cm^-2") : (f?.units || ""));
+      out.push({key: x.key, label: x.label || lab(x.key), spoken: x.spoken || x.label || x.key, group: x.group, units: u, unitFamily: compareUnitFamily(x.key, false), isEmission: false});
+    }
+    if (emisOk()) {
+      for (const ln of CLOUDY_LINES) {
+        out.push({key: `SB_${ln.id}`, label: `SB ${ln.short}`, spoken: `${ln.label} surface brightness`, group: "emission", units: "erg s^-1 cm^-2 arcsec^-2", unitFamily: "sb", isEmission: true, lineId: ln.id});
+      }
+    }
+    return out;
+  }
+  function compareKeysFor(specObj) {
+    const vp = viewPlan({ratio: ratios(specObj.speciesKey), hVisKpc: hVis(), mobile, stars: false,
+      hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4});
+    const lvls = [];
+    for (const [kind, L] of vp.order) if (kind === "gas" && !lvls.includes(L)) lvls.push(L);
+    if (!lvls.includes("L0") && GAS_L.includes("L0")) lvls.unshift("L0");
+    if (!lvls.includes("L1") && GAS_L.includes("L1") && hVis() <= 240) lvls.push("L1");
+    const keys = [];
+    for (const L of lvls) {
+      if (specObj.isEmis) {
+        if (fld("nH")?.cubes?.[L] && fld("T")?.cubes?.[L]) keys.push(keyOf("cloudy", specObj.lineId, L));
+      } else if (isVel(specObj.speciesKey)) {
+        if (VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) && fld(boundW)?.cubes?.[L]) {
+          keys.push(keyOf("vel", "", L), keyOf("gas", boundW, L));
+        }
+      } else {
+        if (fld(specObj.speciesKey)?.cubes?.[L]) keys.push(keyOf("gas", specObj.speciesKey, L));
+        if (weighted(specObj.speciesKey) && specObj.mode === "integral" && fld("nH")?.cubes?.[L]) keys.push(keyOf("gas", "nH", L));
+        const ek = specObj.mode === "volume" ? emisKey(specObj.speciesKey) : null;
+        if (ek && ek !== specObj.speciesKey && fld(ek)?.cubes?.[L]) keys.push(keyOf("gas", ek, L));
+      }
+    }
+    return [...new Set(keys)];
+  }
+  function bindCompareInstant(specObj, winLo, winHi, cmapName) {
+    const prevMode = mode, prevSpecies = species, prevEmis = emisLine;
+    mode = specObj.mode;
+    species = specObj.isEmis ? prevSpecies : specObj.speciesKey;
+    if (specObj.isEmis) emisLine = specObj.lineId;
+    const winIdx = calcWinIdx(); curWinIdx = winIdx;
+    const gWin = ["L0", "L1", "L2", "L3", "L4"].slice(winIdx, winIdx + 3);
+    const sWin = ["S0", "S1", "S2", "S3", "S4"].slice(winIdx, winIdx + 3);
+    U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
+    U.uMask0.value = winIdx === 0 ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    const setSlot = (slot, i, tex, ok) => {
+      const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
+      FADE.delete(slot[i]);
+      if (!ok || !tex) { U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1; haveVec[comp] = 0; }
+      else { U[slot[i]].value = tex; haveVec[comp] = 1; }
+    };
+    const emis = specObj.isEmis, vel = !emis && isVel(specObj.speciesKey), wk = wKey(specObj.speciesKey);
+    const boundLevels = [];
+    for (let i = 0; i < 3; i++) {
+      const gL = gWin[i], sL = sWin[i];
+      const g = emis ? TEX.get(keyOf("cloudy", specObj.lineId, gL)) : (!vel && TEX.get(keyOf("gas", specObj.speciesKey, gL)));
+      setSlot(SLOT.gas, i, g?.tex, !!g);
+      if (g || (vel && TEX.has(keyOf("vel", "", gL)))) boundLevels.push(gL);
+      const w = !emis && wk && TEX.get(keyOf("gas", wk, gL));
+      setSlot(SLOT.w, i, w?.tex, !!w);
+      const v = vel && TEX.get(keyOf("vel", "", gL));
+      setSlot(SLOT.vel, i, v?.tex, !!v);
+      const s = layer.stars && TEX.get(keyOf("stars", "", sL));
+      setSlot(SLOT.stars, i, s?.tex, !!s);
+    }
+    if (emis) {
+      U.uGasRange.value.set(CLOUDY_EPS_MIN - CLOUDY_EPS_REF, CLOUDY_EPS_MAX - CLOUDY_EPS_REF);
+      if (U.uEmisOffset) U.uEmisOffset.value = cloudySbOffset((app.config?.galaxy || G)?.redshift ?? 0);
+    } else if (!vel) {
+      const f = fld(specObj.speciesKey);
+      if (f) U.uGasRange.value.set(f.vmin, f.vmax);
+    }
+    if (vel && VELI) U.uVelV.value = VELI.V;
+    if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
+    sWin.forEach((S, i) => { const c = manifest.stars?.cubes?.[S]; if (c) U["uStarRange" + i].value.set(c.vmin, c.vmax); });
+
+    const sTf = fieldTf(specObj.speciesKey, specObj.mode);
+    U.uWin.value.set(winLo, winHi);
+    U.uOpacity.value = +sTf.opacity;
+    U.uMode.value = specObj.mode === "volume" ? 1 : emis ? 2 : 0;
+    U.uKind.value = emis ? 0 : weighted(specObj.speciesKey) ? 1 : 0;
+    U.uFadeDex.value = emis ? 1.0 : fadeDex(specObj.speciesKey);
+    U.uVolK.value = VOL.k;
+    U.uVolGain.value = VOL.gain;
+    const vv = emis ? null : velView(specObj.speciesKey);
+    U.uVq.value = vv ? vv.q : 0;
+    if (vv) {
+      const fw = fld(boundW);
+      U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;
+      if (specObj.mode === "volume") U.uWWin.value.set(...fw.vol_window);
+      else { const wlo = WIN_DEFAULT[boundW]?.lo ?? fw.proj.vmin; U.uWWin.value.set(wlo, Math.max(wlo + 1, WIN_DEFAULT[boundW]?.hi ?? fw.proj.vmax)); }
+    }
+    const useCmap = cmapName || sTf.cmap;
+    if (useCmap !== lastCmap) { RM.lutTex.image.data.set(lut(useCmap)); RM.lutTex.needsUpdate = true; lastCmap = useCmap; }
+    applyTfMode();
+    return {boundLevels, prevMode, prevSpecies, prevEmis};
+  }
+  async function captureCompareFrames(fieldBKey, opts = {}) {
+    if (!manifest || ctxLost || (!species && mode !== "emission")) return null;
+    const specA = parseCompareSpec(mode === "emission" ? `SB_${emisLine}` : species);
+    const specB = parseCompareSpec(fieldBKey);
+    if (!specA || !specB) return null;
+
+    const keysA = compareKeysFor(specA);
+    const keysB = compareKeysFor(specB);
+    const starKeys = [];
+    if (layer.stars && manifest?.stars) {
+      for (const L of STAR_L) {
+        const sk = keyOf("stars", "", L);
+        if (PEND.has(sk)) starKeys.push(sk);
+      }
+    }
+    const loadList = [...new Set([...keysA, ...keysB, ...starKeys])];
+    const needVel = (!specA.isEmis && isVel(specA.speciesKey)) || (!specB.isEmis && isVel(specB.speciesKey));
+    if (needVel) cmpPreloadingVel = true;
+    try {
+      await Promise.all(loadList.map(k => getTex(k, 0).catch(() => null)));
+    } finally {
+      if (needVel) cmpPreloadingVel = false;
+    }
+    if (opts.isCancelled?.() || ctxLost) return null;
+
+    const tfA = fieldTf(specA.speciesKey, specA.mode);
+    const tfB = fieldTf(specB.speciesKey, specB.mode);
+    const loA = +tfA.lo, hiA = +tfA.hi, loB = +tfB.lo, hiB = +tfB.hi;
+    const sameUnits = specA.unitFamily === specB.unitFamily && specA.mode === specB.mode;
+    const unionLo = Math.min(loA, loB), unionHi = Math.max(hiA, hiB);
+    const signedA = isVel(specA.speciesKey) ? !!velView(specA.speciesKey)?.signed : false;
+    const signedB = isVel(specB.speciesKey) ? !!velView(specB.speciesKey)?.signed : false;
+    const lockedShared = sameUnits && (
+      specA.unitFamily === "velocity" ? signedA === signedB
+      : (specA.unitFamily === "density" || specA.unitFamily === "sb") ? (unionHi - unionLo <= 5.5)
+      : true
+    );
+    const useLoA = lockedShared ? unionLo : loA, useHiA = lockedShared ? unionHi : hiA;
+    const useLoB = lockedShared ? unionLo : loB, useHiB = lockedShared ? unionHi : hiB;
+    const cvd = Boolean(opts.colorblindSafe);
+    const pickCmap = (sp, tfObj) => {
+      if (cvd) {
+        if (!sp.isEmis && isVel(sp.speciesKey)) return velView(sp.speciesKey)?.signed ? "tng_vel_po" : "cividis";
+        return "cividis";
+      }
+      return tfObj.cmap;
+    };
+    const cmapA = pickCmap(specA, tfA);
+    const cmapB = lockedShared ? cmapA : pickCmap(specB, tfB);
+
+    const savedMode = mode, savedSpecies = species, savedEmis = emisLine, savedFrameNo = frameNo;
+    const passes = isSoftGL ? 1 : Math.max(1, Math.min(3, Number(opts.accPasses) || 2));
+    const snapCanvas = () => {
+      // Lock identical ray-start jitter seed across Frame A & Frame B so Δ Diff has zero ray-jitter speckle
+      frameNo = savedFrameNo;
+      accK = 0;
+      draw(true, false);
+      for (let p = 1; p < passes; p++) draw(true, true);
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, canvas.width);
+      out.height = Math.max(1, canvas.height);
+      const octx = out.getContext("2d");
+      if (octx) octx.drawImage(canvas, 0, 0);
+      return out;
+    };
+
+    let frameA = null, frameB = null, levelsA = [], levelsB = [];
+    cmpCapturing = true;
+    try {
+      const stA = bindCompareInstant(specA, useLoA, useHiA, cmapA);
+      levelsA = stA.boundLevels;
+      frameA = snapCanvas();
+
+      const stB = bindCompareInstant(specB, useLoB, useHiB, cmapB);
+      levelsB = stB.boundLevels;
+      frameB = snapCanvas();
+    } finally {
+      cmpCapturing = false;
+      mode = savedMode;
+      species = savedSpecies;
+      emisLine = savedEmis;
+      lastCmap = null;
+      bindCompareInstant(specA, loA, hiA, tfA.cmap);
+      accK = 0;
+      if (!isSoftGL) draw(true, false);
+      lodStatus();
+    }
+    if (!frameA || !frameB) return null;
+    return {
+      frameA, frameB,
+      width: frameA.width, height: frameA.height,
+      fieldA: specA.key, fieldB: specB.key,
+      labelA: specA.label, labelB: specB.label,
+      unitsA: specA.units, unitsB: specB.units,
+      sameUnits, lockedShared,
+      lo: lockedShared ? unionLo : loA, hi: lockedShared ? unionHi : hiA,
+      loA: useLoA, hiA: useHiA, loB: useLoB, hiB: useHiB,
+      cmapA, cmapB,
+      levelsA, levelsB,
+    };
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
+    availableCompareFields, captureCompareFrames,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
