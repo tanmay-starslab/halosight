@@ -1221,9 +1221,10 @@ export class Viewport3D {
         }
       }, timeoutMs);
       this.pendingCaptures.set(requestId, { resolve, timer });
-      if (this.iframeReady) {
-        this.postRaw({ type: 'cgs:capture-frame', requestId });
-      }
+      // Always send immediately so live WebGL2 frames can be captured as soon as L0 renders
+      // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
+      // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
+      this.postRaw({ type: 'cgs:capture-frame', requestId });
     });
   }
 

@@ -176,6 +176,28 @@ function formatNum(val: number, digits = 1): string {
   return val.toFixed(digits);
 }
 
+function isCanvasVisuallyNonEmpty(c: HTMLCanvasElement | null): boolean {
+  if (!c || c.width <= 0 || c.height <= 0) return false;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 24;
+    probe.height = 24;
+    const pctx = probe.getContext('2d');
+    if (!pctx) return true;
+    pctx.drawImage(c, 0, 0, 24, 24);
+    const px = pctx.getImageData(0, 0, 24, 24).data;
+    let painted = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i + 3] > 20 && px[i] + px[i + 1] + px[i + 2] > 18) {
+        painted += 1;
+      }
+    }
+    return painted >= 8;
+  } catch {
+    return false;
+  }
+}
+
 function isImageVisuallyNonEmpty(img: HTMLImageElement | null): boolean {
   if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return false;
   try {
@@ -188,11 +210,11 @@ function isImageVisuallyNonEmpty(img: HTMLImageElement | null): boolean {
     const px = pctx.getImageData(0, 0, 24, 24).data;
     let brightPixels = 0;
     for (let i = 0; i < px.length; i += 4) {
-      if (px[i] + px[i + 1] + px[i + 2] > 38 && px[i + 3] > 20) {
+      if (px[i] + px[i + 1] + px[i + 2] > 42 && px[i + 3] > 20) {
         brightPixels += 1;
       }
     }
-    return brightPixels >= 6;
+    return brightPixels >= 24;
   } catch {
     return true;
   }
@@ -786,7 +808,7 @@ export class FigureComposerModal {
     this.cachedSpectraCanvas = ctx.captureSpectraCanvas();
     this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas();
 
-    const maxAttempts = 5;
+    const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       if (gen !== this.captureGen || !this.openState) return;
       try {
@@ -956,10 +978,16 @@ export class FigureComposerModal {
       if (isImageVisuallyNonEmpty(this.cached3dImg) && this.cached3dImg) {
         const iw = this.cached3dImg.naturalWidth;
         const ih = this.cached3dImg.naturalHeight;
-        const ratio = Math.min(r.w / iw, r.h / ih);
+        // Center-cover crop so the glowing 3D galaxy fills Panel (a) cleanly without pillarbox bars
+        const ratio = Math.max(r.w / iw, r.h / ih);
         const dw = iw * ratio;
         const dh = ih * ratio;
+        g.save();
+        g.beginPath();
+        g.rect(r.x, r.y, r.w, r.h);
+        g.clip();
         g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+        g.restore();
       } else {
         // High-contrast astrophysical halo + virial ring + sightline fallback if WebGL readback is blank
         const cx = r.x + r.w * 0.5;
@@ -1026,7 +1054,7 @@ export class FigureComposerModal {
     }
 
     if (slot.kind === 'voigt-spectra') {
-      if (this.cachedSpectraCanvas && this.cachedSpectraCanvas.width > 0 && this.cachedSpectraCanvas.height > 0) {
+      if (isCanvasVisuallyNonEmpty(this.cachedSpectraCanvas) && this.cachedSpectraCanvas) {
         this.drawFitCanvas(g, this.cachedSpectraCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
       } else {
         this.drawSchematicSpectra(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
@@ -1035,7 +1063,7 @@ export class FigureComposerModal {
     }
 
     if (slot.kind === 'radial-analysis') {
-      if (this.cachedAnalysisCanvas && this.cachedAnalysisCanvas.width > 0 && this.cachedAnalysisCanvas.height > 0) {
+      if (isCanvasVisuallyNonEmpty(this.cachedAnalysisCanvas) && this.cachedAnalysisCanvas) {
         this.drawFitCanvas(g, this.cachedAnalysisCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
       } else {
         this.drawSchematicRadialProfile(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
@@ -1229,13 +1257,13 @@ export class FigureComposerModal {
       let imgDataUrl: string | null = null;
       if (slot.kind === '3d-stage' && this.cached3dDataUrl && isImageVisuallyNonEmpty(this.cached3dImg)) {
         imgDataUrl = this.cached3dDataUrl;
-      } else if (slot.kind === 'voigt-spectra' && this.cachedSpectraCanvas) {
+      } else if (slot.kind === 'voigt-spectra' && isCanvasVisuallyNonEmpty(this.cachedSpectraCanvas) && this.cachedSpectraCanvas) {
         try {
           imgDataUrl = this.cachedSpectraCanvas.toDataURL('image/png');
         } catch {
           imgDataUrl = null;
         }
-      } else if (slot.kind === 'radial-analysis' && this.cachedAnalysisCanvas) {
+      } else if (slot.kind === 'radial-analysis' && isCanvasVisuallyNonEmpty(this.cachedAnalysisCanvas) && this.cachedAnalysisCanvas) {
         try {
           imgDataUrl = this.cachedAnalysisCanvas.toDataURL('image/png');
         } catch {
