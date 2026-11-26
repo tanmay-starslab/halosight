@@ -1393,7 +1393,7 @@
     display: block;
   }
   #v3d-voronoi-overlay.visible {
-    opacity: 1;
+    opacity: var(--v3d-voronoi-opacity, 0.85);
   }
   #v3d-superres-badge {
     position: absolute;
@@ -1472,6 +1472,37 @@
     flex-direction: column;
     gap: 6px;
   }
+  .v3d-superres-card[hidden] {
+    display: none !important;
+  }
+  .v3d-superres-opacity-row {
+    display: grid;
+    grid-template-columns: 54px minmax(0, 1fr) 38px;
+    align-items: center;
+    gap: 7px;
+    margin-top: 2px;
+  }
+  .v3d-superres-opacity-row[hidden] {
+    display: none !important;
+  }
+  .v3d-superres-opacity-row label {
+    font: 500 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .v3d-superres-opacity-row input[type="range"] {
+    width: 100%;
+    min-width: 0;
+    margin: 0;
+    accent-color: var(--accent);
+    cursor: pointer;
+  }
+  .v3d-superres-opacity-row output {
+    font: 500 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    color: var(--ink);
+  }
   .v3d-superres-head {
     display: flex;
     align-items: center;
@@ -1479,10 +1510,11 @@
     gap: 8px;
   }
   .v3d-superres-title {
-    font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
-    letter-spacing: 0.04em;
+    font: 600 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    letter-spacing: 0.03em;
     text-transform: uppercase;
     color: var(--muted);
+    white-space: nowrap;
   }
   .v3d-superres-hint {
     font: 500 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
@@ -1665,7 +1697,7 @@
     <div id="v3d-compare-badge" data-v3d-compare-badge hidden role="status" aria-live="polite"></div>
     <div id="v3d-superres-badge" data-v3d-superres-badge role="status" aria-live="polite" hidden>
       <span class="superres-dot" aria-hidden="true"></span>
-      <span class="superres-label">Native Voronoi 1×</span>
+      <span class="superres-label">Exact Voronoi 1×</span>
       <span class="superres-ms"></span>
     </div>
     <!-- Linked 3D Ray-Parcel <-> Velocity-Space Callout Overlay -->
@@ -1706,15 +1738,20 @@
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls <span id="v3d-cvd-pill" class="v3d-cvd-pill" hidden>Cividis CVD</span></span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
-    <section class="v3d-superres-card" aria-label="3D Render Mode">
+    <section id="v3d-superres-card" class="v3d-superres-card" aria-label="Exact Voronoi Inspector" hidden>
       <div class="v3d-superres-head">
-        <span class="v3d-superres-title">Render Engine</span>
-        <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS WebGL2</span>
+        <span class="v3d-superres-title">Exact Voronoi Inspector</span>
+        <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS</span>
       </div>
-      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Native Voronoi render mode">
+      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Exact Voronoi render mode">
         <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" title="60 FPS adaptive multi-level WebGL2 clipmap">60 FPS Clipmap</button>
-        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" title="Native Rust SALSA Voronoi cell super-resolution projection on camera settle">Native Voronoi</button>
-        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" title="Native Rust Voronoi exact cross-section slice on camera settle">Voronoi Slice</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" title="Exact Rust SALSA Voronoi cell bisector projection on camera settle">Exact Voronoi</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" title="Exact Rust Voronoi focal-plane cross-section slice on camera settle">Voronoi Slice</button>
+      </div>
+      <div class="v3d-superres-opacity-row" id="v3d-superres-opacity-row" hidden>
+        <label for="v3d-superres-opacity">Overlay</label>
+        <input type="range" id="v3d-superres-opacity" data-v3d-superres-opacity min="20" max="100" step="1" value="85" aria-label="Voronoi overlay opacity" />
+        <output id="v3d-superres-opacity-val" for="v3d-superres-opacity">85%</output>
       </div>
     </section>
     <section class="v3d-superres-card v3d-compare-card" aria-label="3D Locked-Bounds Field Comparator">
@@ -1802,6 +1839,7 @@ if (themeParam === "light" || themeParam === "dark") {
 }
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
+document.documentElement.dataset.stageMode = mode;
 const scale = (qs.get("scale") || "CGM").toUpperCase();
 const vizBaseParam = qs.get("viz_base") || "";
 const manifestUrlParam = qs.get("manifest_url") || "";
@@ -2025,17 +2063,24 @@ const pillRoiModeBtn = document.getElementById("pill-roi-mode");
 const roiMarqueeEl = document.getElementById("v3d-roi-marquee");
 const roiBadgeEl = roiMarqueeEl?.querySelector(".roi-marquee-badge");
 const drawerCloseBtn = document.getElementById("pill-close-drawer");
+const superresCardEl = document.getElementById("v3d-superres-card");
 const voronoiOverlayCanvas = document.getElementById("v3d-voronoi-overlay");
 const superresBadgeEl = document.getElementById("v3d-superres-badge");
 const superresBadgeLabelEl = superresBadgeEl?.querySelector(".superres-label");
 const superresBadgeMsEl = superresBadgeEl?.querySelector(".superres-ms");
 const superresHintEl = document.getElementById("v3d-superres-hint");
+const superresOpacityRowEl = document.getElementById("v3d-superres-opacity-row");
+const superresOpacityInput = document.getElementById("v3d-superres-opacity");
+const superresOpacityValEl = document.getElementById("v3d-superres-opacity-val");
 const renderModeButtons = Array.from(document.querySelectorAll("[data-v3d-render-mode]"));
 
-/* ===== Wave 18: Native Voronoi Super-Res Progressive R32F LUT Engine ===== */
+/* ===== Wave 18 / 21B: Exact Local Voronoi Inspector (1:1 Aligned with WebGL2 Clipmap) ===== */
 const SUPERRES_SETTLE_MS = 150;
 const SUPERRES_MAX_DIM = 256;
+let voronoiInspectorAvailable = false;
 let currentRenderMode = "clipmap";
+const voronoiOpacityPct = { voronoi: 85, slice: 75 };
+let superresLegendOverridden = false;
 let superresSeq = 0;
 let superresAbort = null;
 let superresDebounceTimer = 0;
@@ -2412,6 +2457,47 @@ function updateSuperresBadge({ visible, label = "", ms = null, busy = false }) {
   }
 }
 
+function getActiveVoronoiOpacityPct() {
+  if (currentRenderMode === "slice") return voronoiOpacityPct.slice;
+  if (currentRenderMode === "voronoi") return voronoiOpacityPct.voronoi;
+  return 85;
+}
+
+function getActiveVoronoiOpacity() {
+  return clampNum(getActiveVoronoiOpacityPct() / 100, 0.2, 1.0);
+}
+
+function syncVoronoiOpacityUI() {
+  const pct = Math.round(clampNum(getActiveVoronoiOpacityPct(), 20, 100));
+  if (voronoiOverlayCanvas) {
+    voronoiOverlayCanvas.style.setProperty("--v3d-voronoi-opacity", (pct / 100).toFixed(2));
+  }
+  if (superresOpacityRowEl) {
+    superresOpacityRowEl.hidden = !voronoiInspectorAvailable || currentRenderMode === "clipmap";
+  }
+  if (superresOpacityInput) {
+    superresOpacityInput.value = String(pct);
+  }
+  if (superresOpacityValEl) {
+    superresOpacityValEl.textContent = `${pct}%`;
+  }
+}
+
+function syncVoronoiCardAvailability(hasRawParticles) {
+  voronoiInspectorAvailable = mode === "local" && Boolean(hasRawParticles);
+  document.documentElement.dataset.voronoiCapable = String(voronoiInspectorAvailable);
+  if (superresCardEl) {
+    superresCardEl.hidden = !voronoiInspectorAvailable;
+  }
+  if (!voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
+    currentRenderMode = "clipmap";
+    superresLastFrame = null;
+    cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    restoreNativeViewerLegend();
+  }
+  syncRenderModeUI();
+}
+
 function syncRenderModeUI() {
   for (const btn of renderModeButtons) {
     const isAct = btn.dataset.v3dRenderMode === currentRenderMode;
@@ -2420,17 +2506,76 @@ function syncRenderModeUI() {
   }
   if (superresHintEl) {
     if (currentRenderMode === "clipmap") {
-      superresHintEl.textContent = "60 FPS WebGL2";
+      superresHintEl.textContent = "60 FPS";
     } else if (currentRenderMode === "slice") {
-      superresHintEl.textContent = mode === "hosted" ? "Rust Slice Demo" : "Rust Voronoi Slice";
+      superresHintEl.textContent = "Focal Slice";
     } else {
-      superresHintEl.textContent = mode === "hosted" ? "Rust Voronoi Demo" : "Rust Native Voronoi";
+      superresHintEl.textContent = "SALSA 3D";
     }
   }
+  syncVoronoiOpacityUI();
 }
 
 function hideVoronoiOverlay() {
   voronoiOverlayCanvas?.classList.remove("visible");
+}
+
+function restoreNativeViewerLegend() {
+  if (!superresLegendOverridden) return;
+  superresLegendOverridden = false;
+  try {
+    viewer?.setTransfer?.({});
+  } catch {
+    // ignore if viewer not yet mounted
+  }
+}
+
+function syncSuperresLegendOverride(frame, lo, hi) {
+  const leg = stageEl?.querySelector(".v3d-leg");
+  if (!leg) return;
+  const ttl = leg.querySelector(".ttl");
+  const bar = leg.querySelector(".bar");
+  const tk = leg.querySelector(".ticks");
+  const ends = leg.querySelector(".ends");
+  if (!ttl || !bar || !tk) return;
+
+  const cmapName = activeColormapName();
+  const lutRgba = colormapLut(cmapName, 256);
+  const stops = [];
+  for (let i = 0; i <= 16; i++) {
+    const idx = Math.round((i / 16) * 255) * 4;
+    stops.push(`rgb(${lutRgba[idx]},${lutRgba[idx + 1]},${lutRgba[idx + 2]}) ${(100 * i / 16).toFixed(1)}%`);
+  }
+
+  const f = String(frame.field || "").toLowerCase();
+  let titleHtml = "log₁₀ N<sub>H</sub> [cm⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  if (f === "slice_density") {
+    titleHtml = "log₁₀ n<sub>H</sub> [cm⁻³] <span class=\"v3d-tag\">Voronoi Slice</span>";
+  } else if (f === "slice_temp") {
+    titleHtml = "log₁₀ T [K] <span class=\"v3d-tag\">Voronoi Slice</span>";
+  } else if (f === "mass_weighted_temp") {
+    titleHtml = "log₁₀ ⟨T⟩<sub>M</sub> [K] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "mass_weighted_metallicity") {
+    titleHtml = "log₁₀ ⟨Z⟩<sub>M</sub> [Z<sub>☉</sub>] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  }
+
+  leg.hidden = false;
+  ttl.hidden = false;
+  bar.hidden = false;
+  tk.hidden = false;
+  if (ends) ends.hidden = true;
+  ttl.innerHTML = titleHtml;
+  bar.style.background = `linear-gradient(90deg,${stops.join(",")})`;
+  tk.textContent = "";
+  const span = Math.max(hi - lo, 1e-6);
+  const st = span > 6 ? 2 : span > 2.5 ? 1 : span > 1.2 ? 0.5 : span > 0.5 ? 0.2 : 0.1;
+  for (let v = Math.ceil(lo / st) * st; v <= hi + 1e-9; v += st) {
+    const sp = document.createElement("span");
+    sp.style.left = Math.min(96, Math.max(4, (100 * (v - lo)) / span)) + "%";
+    sp.textContent = (v < -1e-9 ? "−" : "") + Math.abs(+v.toFixed(1));
+    tk.appendChild(sp);
+  }
+  superresLegendOverridden = true;
 }
 
 function cancelSuperresWork({ hideOverlay = true, hideBadge = false } = {}) {
@@ -2451,18 +2596,42 @@ function cancelSuperresWork({ hideOverlay = true, hideBadge = false } = {}) {
   }
 }
 
-function paintSuperresFrame(frame) {
-  if (!frame || !voronoiOverlayCanvas || !stageEl) return;
-  const { data, width, height, stride, hdrMin, hdrMax } = frame;
-  if (!data || width <= 0 || height <= 0 || data.length < width * height) return;
+function smoothstep01(edge0, edge1, x) {
+  const denom = edge1 - edge0;
+  if (Math.abs(denom) <= 1e-9) return x >= edge1 ? 1 : 0;
+  const t = clampNum((x - edge0) / denom, 0, 1);
+  return t * t * (3 - 2 * t);
+}
 
-  const lutRgba = colormapLut(activeColormapName(), 256);
-  const isLight = document.documentElement.dataset.theme === "light";
-  const bgR = isLight ? 236 : 5;
-  const bgG = isLight ? 236 : 7;
-  const bgB = isLight ? 232 : 11;
+function resolveSuperresColorbarRange(frame) {
+  const { data, width, height, hdrMin, hdrMax, field } = frame;
+  const f = String(field || "").toLowerCase();
+  const viewerMode = viewer?.mode || "integral";
+  const viewerSpecies = String(viewer?.species || "nH");
+  const loEl = document.getElementById("v3-lo");
+  const hiEl = document.getElementById("v3-hi");
+  const sliderLo = loEl ? Number(loEl.value) : NaN;
+  const sliderHi = hiEl ? Number(hiEl.value) : NaN;
+  const hasSliders = Number.isFinite(sliderLo) && Number.isFinite(sliderHi) && sliderHi > sliderLo + 1e-6;
 
-  // Compute robust finite range so native Voronoi cells always display full dynamic contrast
+  // Check whether the active viewer colorbar sliders are in the exact same physical units
+  const unitsMatch =
+    (f === "column_density_nh" && viewerMode === "integral" && viewerSpecies === "nH") ||
+    (f === "mass_weighted_temp" && viewerMode !== "emission" && viewerSpecies === "T") ||
+    (f === "mass_weighted_metallicity" && viewerMode !== "emission" && viewerSpecies === "Z") ||
+    (f === "slice_density" && viewerMode === "volume" && viewerSpecies === "nH") ||
+    (f === "slice_temp" && viewerMode !== "emission" && viewerSpecies === "T");
+
+  if (unitsMatch && hasSliders) {
+    const fadeDex =
+      f === "column_density_nh"
+        ? (Number(viewer?.uniforms?.uFadeDex?.value) || 0.8)
+        : 0;
+    return { lo: sliderLo, hi: sliderHi, unitsMatch: true, fadeDex };
+  }
+
+  // Fallback for mismatched units (e.g. Voronoi Slice n_H [cm^-3] while viewer is in integral N_H [cm^-2]):
+  // compute clean finite display bounds and transparently synchronize the colorbar legend.
   let scanMin = Infinity;
   let scanMax = -Infinity;
   const nPix = width * height;
@@ -2490,7 +2659,27 @@ function paintSuperresFrame(frame) {
     lo = Number.isFinite(scanMin) ? scanMin : 0;
     hi = Number.isFinite(scanMax) && scanMax > lo ? scanMax : lo + 1;
   }
-  const invSpan = 1 / (hi - lo);
+  const fadeDex = f === "column_density_nh" ? 0.8 : 0;
+  return { lo, hi, unitsMatch: false, fadeDex };
+}
+
+function paintSuperresFrame(frame) {
+  if (!frame || !voronoiOverlayCanvas || !stageEl || !voronoiInspectorAvailable) return;
+  const { data, width, height, stride } = frame;
+  if (!data || width <= 0 || height <= 0 || data.length < width * height) return;
+
+  const lutRgba = colormapLut(activeColormapName(), 256);
+  const { lo, hi, unitsMatch, fadeDex } = resolveSuperresColorbarRange(frame);
+  if (unitsMatch) {
+    restoreNativeViewerLegend();
+  } else {
+    syncSuperresLegendOverride(frame, lo, hi);
+  }
+
+  const span = Math.max(hi - lo, 1e-9);
+  const invSpan = 1 / span;
+  const fadeEdge = fadeDex > 0 ? -fadeDex / span : 0;
+  const nPix = width * height;
 
   if (!superresOffscreen) {
     superresOffscreen = document.createElement("canvas");
@@ -2508,20 +2697,31 @@ function paintSuperresFrame(frame) {
     const v = data[i];
     const o = i * 4;
     if (!Number.isFinite(v)) {
-      dst[o] = bgR;
-      dst[o + 1] = bgG;
-      dst[o + 2] = bgB;
-      dst[o + 3] = 255;
+      // Transparent outside domain so WebGL2 stars, sightlines, and background stay clean
+      dst[o] = 0;
+      dst[o + 1] = 0;
+      dst[o + 2] = 0;
+      dst[o + 3] = 0;
       continue;
     }
-    let t = (v - lo) * invSpan;
-    if (t < 0) t = 0;
-    else if (t > 1) t = 1;
+    const xRaw = (v - lo) * invSpan;
+    let alpha = 255;
+    if (fadeDex > 0 && xRaw < 0) {
+      alpha = Math.round(255 * smoothstep01(fadeEdge, 0, xRaw));
+      if (alpha <= 0) {
+        dst[o] = 0;
+        dst[o + 1] = 0;
+        dst[o + 2] = 0;
+        dst[o + 3] = 0;
+        continue;
+      }
+    }
+    const t = clampNum(xRaw, 0, 1);
     const li = (Math.round(t * 255) & 255) * 4;
     dst[o] = lutRgba[li];
     dst[o + 1] = lutRgba[li + 1];
     dst[o + 2] = lutRgba[li + 2];
-    dst[o + 3] = 255;
+    dst[o + 3] = alpha;
   }
   offCtx.putImageData(imgData, 0, 0);
 
@@ -2540,7 +2740,38 @@ function paintSuperresFrame(frame) {
   ctx.imageSmoothingEnabled = stride > 1;
   ctx.imageSmoothingQuality = stride > 1 ? "medium" : "high";
   ctx.drawImage(superresOffscreen, 0, 0, width, height, 0, 0, targetW, targetH);
+  syncVoronoiOpacityUI();
   voronoiOverlayCanvas.classList.add("visible");
+}
+
+function worldToDiskVec(vec, frame) {
+  const xh = Array.isArray(frame?.xhat) && frame.xhat.length === 3 ? frame.xhat : [1, 0, 0];
+  const yh = Array.isArray(frame?.yhat) && frame.yhat.length === 3 ? frame.yhat : [0, 1, 0];
+  const lh = Array.isArray(frame?.Lhat) && frame.Lhat.length === 3 ? frame.Lhat : [0, 0, 1];
+  const xLen = Math.hypot(xh[0], xh[1], xh[2]) || 1;
+  const yLen = Math.hypot(yh[0], yh[1], yh[2]) || 1;
+  const lLen = Math.hypot(lh[0], lh[1], lh[2]) || 1;
+  return [
+    (vec[0] * xh[0] + vec[1] * xh[1] + vec[2] * xh[2]) / xLen,
+    (vec[0] * yh[0] + vec[1] * yh[1] + vec[2] * yh[2]) / yLen,
+    (vec[0] * lh[0] + vec[1] * lh[1] + vec[2] * lh[2]) / lLen,
+  ];
+}
+
+function activeDepthBounds() {
+  const vDb = viewer?.depthBounds;
+  if (Array.isArray(vDb) && vDb.length === 2 && Number.isFinite(vDb[0]) && Number.isFinite(vDb[1])) {
+    return [clampNum(Number(vDb[0]), 0, 0.99), clampNum(Number(vDb[1]), 0.01, 1)];
+  }
+  const uDb = viewer?.uniforms?.uDepthBounds?.value;
+  if (uDb && Number.isFinite(uDb.x) && Number.isFinite(uDb.y)) {
+    return [clampNum(Number(uDb.x), 0, 0.99), clampNum(Number(uDb.y), 0.01, 1)];
+  }
+  const nEl = document.querySelector("[data-v3d-depth-near]");
+  const fEl = document.querySelector("[data-v3d-depth-far]");
+  const s = nEl && Number.isFinite(Number(nEl.value)) ? Number(nEl.value) : 0;
+  const e = fEl && Number.isFinite(Number(fEl.value)) ? Number(fEl.value) : 1;
+  return [clampNum(s, 0, 0.99), clampNum(Math.max(s + 0.01, e), 0.01, 1)];
 }
 
 function computeSuperresDims() {
@@ -2594,29 +2825,51 @@ function decodeBase64ToFloat32(b64) {
 }
 
 async function fetchSuperresPass(stride, reqDims, signal) {
+  if (!voronoiInspectorAvailable || mode !== "local") {
+    return null;
+  }
   const cam = viewer?.camera;
   const ctl = viewer?.controls;
   const half = app.halfKpc || 246.4;
   const rawPos = cam?.position ? [cam.position.x, cam.position.y, cam.position.z] : [0, 0, half * 2.2];
   const rawTarget = ctl?.target ? [ctl.target.x, ctl.target.y, ctl.target.z] : [0, 0, 0];
-  const camUp = cam?.up ? [cam.up.x, cam.up.y, cam.up.z] : [0, 1, 0];
-  const fovDeg = Number.isFinite(Number(cam?.fov)) ? Number(cam.fov) : 45.0;
-  const demoScale = mode === "hosted" ? 220.0 / Math.max(1e-3, half) : 1.0;
-  const camPos = demoScale === 1.0 ? rawPos : rawPos.map((v) => v * demoScale);
-  const camTarget = demoScale === 1.0 ? rawTarget : rawTarget.map((v) => v * demoScale);
+  const rawUp = cam?.up ? [cam.up.x, cam.up.y, cam.up.z] : [0, 1, 0];
+
+  // Exact 1:1 coordinate alignment with viewer3d.js (which maps disk-frame snapshot coords
+  // through volMesh.matrix.makeBasis(Xv, Yv, Lv) and projects camera into disk frame via dot(Xv/Yv/Lv)).
+  const frameBasis = viewer?.frame || viewer?.manifest?.galaxy;
+  const eyeDisk = worldToDiskVec(rawPos, frameBasis);
+  const targetDisk = worldToDiskVec(rawTarget, frameBasis);
+  const upDisk = worldToDiskVec(rawUp, frameBasis);
+
+  const isOrtho = viewer?.projectionMode === "ortho" || Boolean(cam?.isOrthographicCamera);
+  const fovDeg = Number.isFinite(Number(viewer?.fov))
+    ? Number(viewer.fov)
+    : Number.isFinite(Number(cam?.fov))
+      ? Number(cam.fov)
+      : 22.0;
+  const orthoHalfHeightKpc =
+    isOrtho && typeof viewer?.hVis === "function"
+      ? Math.max(1e-4, Number(viewer.hVis()))
+      : Number.isFinite(Number(cam?.top))
+        ? Math.max(1e-4, Math.abs(Number(cam.top)) / Math.max(Number(cam?.zoom) || 1, 1e-4))
+        : half;
+  const [depthStartFrac, depthEndFrac] = activeDepthBounds();
 
   const payload = {
-    eye_kpc: camPos,
-    target_kpc: camTarget,
-    up: camUp,
+    eye_kpc: eyeDisk,
+    target_kpc: targetDisk,
+    up: upDisk,
     fov_deg: fovDeg,
-    ortho: false,
+    ortho: isOrtho,
+    ortho_half_height_kpc: orthoHalfHeightKpc,
+    depth_start_frac: depthStartFrac,
+    depth_end_frac: depthEndFrac,
     width: reqDims.width,
     height: reqDims.height,
     stride,
     field: activeSuperresField(),
     mode: currentRenderMode === "slice" ? "slice" : "projection",
-    demo_voronoi: mode === "hosted",
   };
 
   const t0 = performance.now();
@@ -2653,6 +2906,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
       elapsedMs,
       hdrMin,
       hdrMax,
+      field: typeof json.field === "string" ? json.field : activeSuperresField(),
       mode: currentRenderMode,
     };
   }
@@ -2681,16 +2935,17 @@ async function fetchSuperresPass(stride, reqDims, signal) {
     elapsedMs,
     hdrMin,
     hdrMax,
+    field: activeSuperresField(),
     mode: currentRenderMode,
   };
 }
 
 async function runProgressiveSuperres(seq) {
-  if (cancelled || currentRenderMode === "clipmap" || orbitActiveNow || superresPointerDown) {
+  if (cancelled || !voronoiInspectorAvailable || currentRenderMode === "clipmap" || orbitActiveNow || superresPointerDown) {
     return;
   }
   const reqDims = computeSuperresDims();
-  const modeTitle = currentRenderMode === "slice" ? "Voronoi Slice" : "Native Voronoi";
+  const modeTitle = currentRenderMode === "slice" ? "Voronoi Slice" : "Exact Voronoi";
   const ac = new AbortController();
   superresAbort = ac;
 
@@ -2714,7 +2969,7 @@ async function runProgressiveSuperres(seq) {
       busy: true,
     });
 
-    // Progressive Pass 2: full 1x native Voronoi cell tessellation (stride=1)
+    // Progressive Pass 2: full 1x exact Voronoi cell tessellation (stride=1)
     const full = await fetchSuperresPass(1, reqDims, ac.signal);
     if (!full || cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
     superresLastFrame = full;
@@ -2727,17 +2982,18 @@ async function runProgressiveSuperres(seq) {
     });
   } catch (err) {
     if (err?.name === "AbortError" || cancelled || seq !== superresSeq) return;
-    console.warn("[unified3d] Native Voronoi super-res pass failed:", err);
+    console.warn("[unified3d] Exact Voronoi pass failed:", err);
     hideVoronoiOverlay();
+    restoreNativeViewerLegend();
     updateSuperresBadge({ visible: false });
-    showToast("Native Voronoi super-res unavailable for current view.", { warn: true, durationMs: 2800 });
+    showToast("Exact Voronoi render unavailable for current view.", { warn: true, durationMs: 2800 });
   } finally {
     if (superresAbort === ac) superresAbort = null;
   }
 }
 
 function scheduleSuperresRender(delayMs = SUPERRES_SETTLE_MS) {
-  if (cancelled || currentRenderMode === "clipmap") return;
+  if (cancelled || !voronoiInspectorAvailable || currentRenderMode === "clipmap") return;
   if (orbitActiveNow || superresPointerDown) return;
   cancelSuperresWork({ hideOverlay: false, hideBadge: false });
   const seq = superresSeq;
@@ -2747,7 +3003,7 @@ function scheduleSuperresRender(delayMs = SUPERRES_SETTLE_MS) {
   }
   superresDebounceTimer = window.setTimeout(() => {
     superresDebounceTimer = 0;
-    if (cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    if (cancelled || !voronoiInspectorAvailable || seq !== superresSeq || currentRenderMode === "clipmap") return;
     if (orbitActiveNow || superresPointerDown) return;
     void runProgressiveSuperres(seq);
   }, delayMs);
@@ -2771,6 +3027,12 @@ function onSuperresCameraSettling() {
 function setRenderMode(rawMode, { silent = false } = {}) {
   const next = normalizeRenderMode(rawMode);
   if (!next) return false;
+  if (next !== "clipmap" && !voronoiInspectorAvailable) {
+    currentRenderMode = "clipmap";
+    syncRenderModeUI();
+    postToParent({ type: "cgs-render-mode-state", mode: "clipmap" });
+    return false;
+  }
   const changed = next !== currentRenderMode;
   currentRenderMode = next;
   syncRenderModeUI();
@@ -2780,10 +3042,11 @@ function setRenderMode(rawMode, { silent = false } = {}) {
   if (currentRenderMode === "clipmap") {
     superresLastFrame = null;
     cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    restoreNativeViewerLegend();
     return true;
   }
 
-  // Trigger progressive Native Voronoi / Voronoi Slice render cleanly once settled
+  // Trigger progressive Exact Voronoi / Voronoi Slice render cleanly once settled
   superresLastFrame = null;
   if (orbitActiveNow) {
     const orbBtn = document.getElementById("v3-orbit");
@@ -2803,6 +3066,15 @@ for (const btn of renderModeButtons) {
     if (targetMode) setRenderMode(targetMode);
   });
 }
+superresOpacityInput?.addEventListener("input", () => {
+  const val = Math.round(clampNum(Number(superresOpacityInput.value) || 85, 20, 100));
+  if (currentRenderMode === "slice") {
+    voronoiOpacityPct.slice = val;
+  } else {
+    voronoiOpacityPct.voronoi = val;
+  }
+  syncVoronoiOpacityUI();
+});
 syncRenderModeUI();
 
 function attachSuperresCameraHooks(v) {
@@ -5281,7 +5553,10 @@ function capture3dFrameToParent(requestId) {
         const cctx = comp.getContext("2d");
         if (cctx) {
           cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+          cctx.save();
+          cctx.globalAlpha = getActiveVoronoiOpacity();
           cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
+          cctx.restore();
           dataUrl = comp.toDataURL("image/png");
         }
       }
@@ -5376,13 +5651,23 @@ function bindViewerObservers() {
     if (drawerOpen) setDrawerOpen(false, { silent: true });
   });
 
-  // Live colormap & field sync for Native Voronoi Super-Res overlay
+  // Live colormap, colorbar slider, mode & field sync for Exact Voronoi Inspector overlay
   const cmapSel = document.getElementById("v3-cmap");
   cmapSel?.addEventListener("change", () => {
     if (currentRenderMode !== "clipmap" && superresLastFrame) {
       paintSuperresFrame(superresLastFrame);
     }
   });
+  const repaintVoronoiColorbar = () => {
+    if (currentRenderMode !== "clipmap" && superresLastFrame) {
+      paintSuperresFrame(superresLastFrame);
+    }
+  };
+  document.getElementById("v3-lo")?.addEventListener("input", repaintVoronoiColorbar);
+  document.getElementById("v3-lo")?.addEventListener("change", repaintVoronoiColorbar);
+  document.getElementById("v3-hi")?.addEventListener("input", repaintVoronoiColorbar);
+  document.getElementById("v3-hi")?.addEventListener("change", repaintVoronoiColorbar);
+  document.getElementById("v3-mode")?.addEventListener("change", repaintVoronoiColorbar);
   const speciesGroup = document.getElementById("v3-species");
   speciesGroup?.addEventListener("change", () => {
     if (currentRenderMode !== "clipmap") {
@@ -5449,19 +5734,35 @@ app.loadHostedCatalog().finally(() => {
     attachParcel3DLayer(v);
     attachPartType3DLayer(v);
     attachCanvasAimPicker(v);
+    const galMeta = v.manifest?.galaxy;
+    const hasRawParticles =
+      mode === "local" &&
+      Boolean(galMeta?.has_raw_particles) &&
+      Number(galMeta?.num_cells || 0) > 0 &&
+      !galMeta?.is_fits_grid;
+    syncVoronoiCardAvailability(hasRawParticles);
     attachSuperresCameraHooks(v);
-    if (currentRenderMode !== "clipmap") {
+    if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
       scheduleSuperresRender(0);
     }
     attachCanvasRoiSelector(v);
     if (v.hooks) {
       v.hooks.onDepthBoundsChanged = (bounds) => {
+        if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
+          scheduleSuperresRender(SUPERRES_SETTLE_MS);
+        }
         postToParent({ type: "cgs:depth-bounds-changed", startFrac: bounds[0], endFrac: bounds[1] });
       };
       v.hooks.onProjectionChanged = (info) => {
+        if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
+          scheduleSuperresRender(SUPERRES_SETTLE_MS);
+        }
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
+        if (voronoiInspectorAvailable && currentRenderMode !== "clipmap" && superresLastFrame) {
+          paintSuperresFrame(superresLastFrame);
+        }
         postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
       };
     }
@@ -5482,6 +5783,7 @@ app.loadHostedCatalog().finally(() => {
     postToParent({
       type: "cgs-unified3d-ready",
       mode,
+      voronoiCapable: voronoiInspectorAvailable,
       snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
       halfKpc: h0 ?? app.halfKpc,
     });

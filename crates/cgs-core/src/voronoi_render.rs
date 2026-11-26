@@ -629,6 +629,16 @@ pub fn render_voronoi_frame(
 
     let bmin = index.aabb_min_local;
     let bmax = index.aabb_max_local;
+    let box_diag = ((bmax[0] - bmin[0]).powi(2)
+        + (bmax[1] - bmin[1]).powi(2)
+        + (bmax[2] - bmin[2]).powi(2))
+    .sqrt();
+    let ortho_pullback = cam_dist.max(box_diag + 1.0);
+    let ortho_eye_local = [
+        target_local[0] - forward[0] * ortho_pullback,
+        target_local[1] - forward[1] * ortho_pullback,
+        target_local[2] - forward[2] * ortho_pullback,
+    ];
     let inv_out_w = 1.0 / (out_w as f64);
     let inv_out_h = 1.0 / (out_h as f64);
 
@@ -690,9 +700,15 @@ pub fn render_voronoi_frame(
 
                 // Build ray in local frame
                 let (ray_origin, ray_dir) = if cam.ortho {
-                    let ox = eye_local[0] + right[0] * (u * ortho_half_w) + true_up[0] * (v * ortho_half_h);
-                    let oy = eye_local[1] + right[1] * (u * ortho_half_w) + true_up[1] * (v * ortho_half_h);
-                    let oz = eye_local[2] + right[2] * (u * ortho_half_w) + true_up[2] * (v * ortho_half_h);
+                    let ox = ortho_eye_local[0]
+                        + right[0] * (u * ortho_half_w)
+                        + true_up[0] * (v * ortho_half_h);
+                    let oy = ortho_eye_local[1]
+                        + right[1] * (u * ortho_half_w)
+                        + true_up[1] * (v * ortho_half_h);
+                    let oz = ortho_eye_local[2]
+                        + right[2] * (u * ortho_half_w)
+                        + true_up[2] * (v * ortho_half_h);
                     ([ox, oy, oz], forward)
                 } else {
                     let dx = forward[0] + right[0] * (u * aspect * tan_half) + true_up[0] * (v * tan_half);
@@ -1092,17 +1108,42 @@ fn compute_full_snapshot_aabb(
 ) -> ([f64; 3], [f64; 3]) {
     if snapshot.meta.box_size_kpc.is_finite() && snapshot.meta.box_size_kpc > 0.0 {
         let half = 0.5 * snapshot.meta.box_size_kpc;
-        let c = snapshot.meta.center_kpc;
+        // Standard CGS1/HDF5 bridge snapshots already subtract the galaxy center so gas cells live
+        // around [0, 0, 0] while `meta.center_kpc` records the original cosmological box coordinate.
+        // Detect whether cell coordinates are centered near [0, 0, 0] vs `meta.center_kpc` so we
+        // never stretch the ray-clipping AABB out to 10-50 Mpc cosmological coordinates.
+        let data_mid_world = [
+            0.5 * (data_min[0] + data_max[0]) + origin_kpc[0],
+            0.5 * (data_min[1] + data_max[1]) + origin_kpc[1],
+            0.5 * (data_min[2] + data_max[2]) + origin_kpc[2],
+        ];
+        let c_meta = snapshot.meta.center_kpc;
+        let dist_zero_sq = data_mid_world[0] * data_mid_world[0]
+            + data_mid_world[1] * data_mid_world[1]
+            + data_mid_world[2] * data_mid_world[2];
+        let dist_meta_sq = (data_mid_world[0] - c_meta[0]).powi(2)
+            + (data_mid_world[1] - c_meta[1]).powi(2)
+            + (data_mid_world[2] - c_meta[2]).powi(2);
+        let centered_at_origin = dist_zero_sq <= dist_meta_sq;
+        let box_center = if centered_at_origin {
+            [0.0, 0.0, 0.0]
+        } else {
+            c_meta
+        };
         let box_min = [
-            c[0] - half - origin_kpc[0],
-            c[1] - half - origin_kpc[1],
-            c[2] - half - origin_kpc[2],
+            box_center[0] - half - origin_kpc[0],
+            box_center[1] - half - origin_kpc[1],
+            box_center[2] - half - origin_kpc[2],
         ];
         let box_max = [
-            c[0] + half - origin_kpc[0],
-            c[1] + half - origin_kpc[1],
-            c[2] + half - origin_kpc[2],
+            box_center[0] + half - origin_kpc[0],
+            box_center[1] + half - origin_kpc[1],
+            box_center[2] + half - origin_kpc[2],
         ];
+        if centered_at_origin {
+            // Exact [-half, +half]^3 box matching local_viz L0 & raymarch.js slab(o, d, uHalf.x)
+            return (box_min, box_max);
+        }
         // Honor the exact simulation box when it encloses the cells; otherwise expand minimally.
         let aabb_min = [
             box_min[0].min(data_min[0]),

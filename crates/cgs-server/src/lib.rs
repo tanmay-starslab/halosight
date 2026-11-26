@@ -186,11 +186,19 @@ pub struct CachedTelemetryStats {
     pub cache_mb: f64,
 }
 
+pub struct CachedVoronoiIndex {
+    pub snapshot_version: u64,
+    pub target_kpc: [f64; 3],
+    pub half_extent_kpc: Option<f64>,
+    pub index: Arc<LocalVoronoiIndex>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
+    pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
@@ -219,6 +227,7 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
+            voronoi_index_cache: Arc::new(RwLock::new(None)),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -4451,6 +4460,12 @@ async fn local_viz_superres_handler(
     let seq = state.next_superres_seq();
     let cancel_token = Arc::clone(&state.superres_seq);
 
+    let has_object_id = req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     let loaded = if req.demo_voronoi {
         match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
             Ok(snap) => snap,
@@ -4464,12 +4479,7 @@ async fn local_viz_superres_handler(
                     .into_response();
             }
         }
-    } else if req
-        .object_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
+    } else if has_object_id {
         match resolve_snapshot_for_request(
             &state,
             req.object_id,
@@ -4520,28 +4530,64 @@ async fn local_viz_superres_handler(
         && cam.target_kpc[0].abs() < 1e-6
         && cam.target_kpc[1].abs() < 1e-6
         && cam.target_kpc[2].abs() < 1e-6;
+    let is_active_local = !req.demo_voronoi && !has_object_id;
+    let snap_ver = if is_active_local {
+        Some(state.current_snapshot_version())
+    } else {
+        None
+    };
+    let index_cache = Arc::clone(&state.voronoi_index_cache);
     let cancel_for_worker = Arc::clone(&cancel_token);
     let render_res = tokio::task::spawn_blocking(move || -> Option<LocalVizSuperresResponse> {
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
-        let cached_idx = if is_demo_origin {
+        let cached_idx: Option<Arc<LocalVoronoiIndex>> = if is_demo_origin {
             Some(demo_voronoi_origin_index())
+        } else if let Some(ver) = snap_ver {
+            index_cache.read().ok().and_then(|guard| {
+                guard.as_ref().and_then(|entry| {
+                    let same_target = (entry.target_kpc[0] - cam.target_kpc[0]).abs() < 1e-6
+                        && (entry.target_kpc[1] - cam.target_kpc[1]).abs() < 1e-6
+                        && (entry.target_kpc[2] - cam.target_kpc[2]).abs() < 1e-6;
+                    let same_ext = match (entry.half_extent_kpc, half_extent) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+                        _ => false,
+                    };
+                    if entry.snapshot_version == ver && same_target && same_ext {
+                        Some(Arc::clone(&entry.index))
+                    } else {
+                        None
+                    }
+                })
+            })
         } else {
             None
         };
-        let built_idx = if cached_idx.is_none() {
-            Some(LocalVoronoiIndex::build(
+        let built_idx: Option<Arc<LocalVoronoiIndex>> = if cached_idx.is_none() {
+            let idx = Arc::new(LocalVoronoiIndex::build(
                 &loaded.snapshot,
                 cam.target_kpc,
                 half_extent,
-            ))
+            ));
+            if let Some(ver) = snap_ver {
+                if let Ok(mut guard) = index_cache.write() {
+                    *guard = Some(CachedVoronoiIndex {
+                        snapshot_version: ver,
+                        target_kpc: cam.target_kpc,
+                        half_extent_kpc: half_extent,
+                        index: Arc::clone(&idx),
+                    });
+                }
+            }
+            Some(idx)
         } else {
             None
         };
         let local_index: &LocalVoronoiIndex = cached_idx
             .as_deref()
-            .or(built_idx.as_ref())
+            .or(built_idx.as_deref())
             .expect("LocalVoronoiIndex initialized");
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
