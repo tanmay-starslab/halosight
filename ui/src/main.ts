@@ -36,6 +36,7 @@ import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -907,6 +908,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openCosmicRays = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -959,6 +961,7 @@ function bootstrap(): void {
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenCosmicRays: () => openCosmicRays(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -1015,6 +1018,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const cosmicRaysModal = new CosmicRaysModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -1576,6 +1582,9 @@ function bootstrap(): void {
         case 'jwst_alma':
           openJwstAlma();
           return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
+        case 'cosmic_rays':
+          openCosmicRays();
+          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
         case 'multisim_compare':
           openMultiSimCompare();
           return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
@@ -2131,6 +2140,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'cosmicRays',
+    el: cosmicRaysModal.el,
+    isOpen: () => cosmicRaysModal.isOpen(),
+    close: (opts) => cosmicRaysModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2199,6 +2214,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openCosmicRays = () => {
+    modalManager.open('cosmicRays', () => cosmicRaysModal.open());
   };
 
   openVoigtLab = () => {
@@ -2826,6 +2845,7 @@ function bootstrap(): void {
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenCosmicRays: () => openCosmicRays(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3120,6 +3140,7 @@ function bootstrap(): void {
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
     outflowsLabModal.el,
+    cosmicRaysModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,

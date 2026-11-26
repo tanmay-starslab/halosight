@@ -59,6 +59,7 @@ export interface TopHeaderActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenCosmicRays?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
 }
@@ -323,6 +324,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
@@ -1061,6 +1065,9 @@ export class TopHeader {
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-cosmic-rays':
+        this.actions.onOpenCosmicRays?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();

@@ -5,6 +5,7 @@ pub mod cache;
 pub mod catalog_api;
 pub mod chat;
 pub mod compare_api;
+pub mod cosmic_rays_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
@@ -821,6 +822,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/outflows/benchmarks",
             get(outflows_api::outflows_benchmarks_handler),
         )
+        .route("/api/cr/transport", post(cosmic_rays_api::cr_transport_handler))
+        .route(
+            "/api/cr/gamma-calorimetry",
+            post(cosmic_rays_api::cr_gamma_calorimetry_handler),
+        )
+        .route(
+            "/api/cr/benchmarks",
+            get(cosmic_rays_api::cr_benchmarks_handler),
+        )
+        .route("/api/cr/export", post(cosmic_rays_api::cr_export_handler))
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),

@@ -27,6 +27,7 @@ pub mod bayesian_absorber;
 pub mod catalog;
 pub mod clipmap;
 pub mod compare;
+pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
 pub mod emissivity;
@@ -88,6 +89,17 @@ pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
     CompareResult, CompareUnitFamily, SubpixelShift2D,
+};
+pub use cosmic_rays::{
+    alfven_speed_kms, analytical_pure_diffusion_ecr, analyze_cosmic_rays, builtin_cr_benchmarks,
+    builtin_cr_presets, builtin_fermi_lat_galaxies, compute_gamma_calorimetry,
+    coulomb_loss_rate_cgs, disk_calorimetric_fraction, effective_sound_speed_kms,
+    format_cosmic_rays_apj_latex, format_cosmic_rays_csv, get_cr_preset, hadronic_loss_rate_cgs,
+    sn_cr_injection_erg_s, solve_spherical_cr_profile, thermal_sound_speed_kms, CosmicRaySummary,
+    CosmicRayTransportRequest, CosmicRayTransportResult, CrBenchmarksBundle, CrHaloPresetId,
+    CrHaloPresetSpec, CrRadialShell, CrSpectrumPoint, CrTransportMode, CtaSensitivityPoint,
+    FermiGalaxyBenchmark, GammaCalorimetryRequest, GammaCalorimetryResult, IonRadialShiftBin,
+    IonShiftSummary,
 };
 pub use derived_cache::{
     sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,

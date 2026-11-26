@@ -125,6 +125,7 @@ export interface CommandPaletteActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenCosmicRays?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -410,6 +411,15 @@ export class CommandPalette {
       'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
       31,
       () => this.extraActions.onOpenOutflowsLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cosmic Ray Transport & Non-Thermal Feedback Studio',
+      'Radial P_CR/P_th support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t_cool/t_ff & O VI / Mg II boost',
+      'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
+      32,
+      () => this.extraActions.onOpenCosmicRays?.(),
     );
     this.pushItem(
       items,
