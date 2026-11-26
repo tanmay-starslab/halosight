@@ -1,19 +1,23 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod bayesian_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
 pub mod compare_api;
 pub mod galaxy_props_api;
 pub mod history_api;
+pub mod igm_eor_api;
 pub mod interop_api;
 pub mod jupyter_bridge;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod mhd_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
+pub mod outflows_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
@@ -732,6 +736,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/mhd/analyze", post(mhd_api::mhd_analyze_handler))
+        .route("/api/mhd/lic-slice", post(mhd_api::mhd_lic_slice_handler))
+        .route("/api/mhd/streamlines", post(mhd_api::mhd_streamlines_handler))
+        .route("/api/mhd/turbulence", post(mhd_api::mhd_turbulence_handler))
+        .route("/api/mhd/rm-synthesis", post(mhd_api::mhd_rm_synthesis_handler))
         .route("/api/regions/stats", post(regions_api::regions_stats_handler))
         .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
         .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))
@@ -773,6 +782,60 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/igm/lya-p1d", post(igm_eor_api::igm_lya_p1d_handler))
+        .route("/api/igm/eor-21cm", post(igm_eor_api::igm_eor_21cm_handler))
+        .route("/api/igm/benchmarks", get(igm_eor_api::igm_benchmarks_handler))
+        .route("/api/igm/export", post(igm_eor_api::igm_export_handler))
+        .route("/api/igm-eor/analyze", post(igm_eor_api::igm_eor_analyze_handler))
+        .route("/api/bayesian/infer", post(bayesian_api::bayesian_infer_handler))
+        .route(
+            "/api/bayes/infer-absorber",
+            post(bayesian_api::bayesian_infer_handler),
+        )
+        .route(
+            "/api/bayesian/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayes/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayesian/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayes/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayesian/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
+        .route(
+            "/api/bayes/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
+        .route(
+            "/api/outflows/analyze",
+            post(outflows_api::outflows_analyze_handler),
+        )
+        .route(
+            "/api/outflows/loading",
+            post(outflows_api::outflows_loading_handler),
+        )
+        .route(
+            "/api/outflows/bernoulli",
+            post(outflows_api::outflows_bernoulli_handler),
+        )
+        .route(
+            "/api/outflows/down-the-barrel",
+            post(outflows_api::outflows_dtb_handler),
+        )
+        .route(
+            "/api/outflows/benchmarks",
+            get(outflows_api::outflows_benchmarks_handler),
+        )
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
