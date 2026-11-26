@@ -26,6 +26,7 @@ pub mod atlas;
 pub mod catalog;
 pub mod clipmap;
 pub mod compare;
+pub mod derived_cache;
 pub mod diagnostics;
 pub mod emissivity;
 pub mod environment;
@@ -46,6 +47,7 @@ pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
 pub mod survey;
+pub mod timeseries;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
@@ -67,6 +69,9 @@ pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
     CompareResult, CompareUnitFamily, SubpixelShift2D,
+};
+pub use derived_cache::{
+    sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
     flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
@@ -193,9 +198,20 @@ pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
     DEFAULT_SURVEY_SEED, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
 };
+pub use timeseries::{
+    build_synthetic_epoch_snapshot, compute_locked_global_bounds, compute_metrics_from_snapshot,
+    discover_local_epoch_paths, interpolate_frames, interpolate_volume_cubes, recenter_snapshot,
+    render_epoch_2d_frame, sort_epochs_chronologically, CachedEpochFrame, EpochDescriptor,
+    EpochMetrics, FrameCacheKey, TimeSeriesField, TimeSeriesFrameCache, TimeSeriesFrameRequest,
+    TimeSeriesFrameResponse, TimeSeriesManifestResponse, TimeSeriesMetricTrack,
+    TimeSeriesOpenRequest, TimeSeriesPreset, TimeSeriesSequence, TimeSeriesSession, TimeSeriesView,
+    DEFAULT_GRID_SIZE, DEFAULT_MAX_CACHED_FRAMES, MAX_CACHED_FRAMES, MIN_CACHED_FRAMES,
+};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
-    synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
+    synthesize_all_16_ions_scalar, synthesize_ion_spectrum, synthesize_ion_spectrum_scalar,
+    voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
+    VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,

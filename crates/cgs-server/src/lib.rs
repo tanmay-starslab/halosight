@@ -12,6 +12,7 @@ pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod shocks_api;
+pub mod timeseries_api;
 pub mod tng_api;
 pub mod xray_maps_api;
 
@@ -32,6 +33,7 @@ use cgs_core::{
         compare_cubes_with_units, estimate_subpixel_shift_2d, CompareMode, CompareUnitFamily,
         SubpixelShift2D,
     },
+    derived_cache::{DerivedCacheKey, DerivedDiskCache},
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
     emissivity::{
         evaluate_all_emissivities, CloudyEmissivitiesResponse, CLOUDY_PROVENANCE, EMISSION_LINES,
@@ -239,8 +241,10 @@ pub struct AppState {
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
+    pub active_timeseries: Arc<RwLock<Option<cgs_core::timeseries::TimeSeriesSession>>>,
     pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
+    pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
@@ -252,6 +256,7 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
+        let cache_dir_buf: PathBuf = cache_dir.into();
         let http_client = reqwest::Client::builder()
             .user_agent(format!("cosmic-gas-studio/{ENGINE_VERSION}"))
             .timeout(Duration::from_secs(120))
@@ -278,8 +283,10 @@ impl AppState {
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
+            active_timeseries: Arc::new(RwLock::new(None)),
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
-            cache: Arc::new(DiskCache::new(cache_dir.into())),
+            cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
+            derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
@@ -288,6 +295,26 @@ impl AppState {
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
+    }
+
+    /// Build a persistent derived-cache key incorporating local source file `size` & `mtime_ns`
+    /// when `loaded.source` points to a file on disk, or deterministic snapshot metadata otherwise.
+    pub fn derived_cache_key_for_snapshot(
+        loaded: &LoadedSnapshot,
+        query_params: &str,
+    ) -> DerivedCacheKey {
+        let src_path = std::path::Path::new(&loaded.source);
+        if src_path.is_file() {
+            if let Ok(key) = DerivedCacheKey::from_path(src_path, query_params) {
+                return key;
+            }
+        }
+        DerivedCacheKey::from_parts(
+            format!("{}|{}", loaded.source, loaded.snapshot.meta.name),
+            loaded.snapshot.len() as u64,
+            0,
+            query_params,
+        )
     }
 
     /// Monotonically allocate the next Voronoi super-resolution camera sequence ID,
@@ -302,7 +329,9 @@ impl AppState {
     }
 
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
+        let derived_root = cache.root().to_path_buf();
         self.cache = Arc::new(cache);
+        self.derived_cache = Arc::new(DerivedDiskCache::new(derived_root));
         self
     }
 
@@ -638,6 +667,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
+        .route("/api/tng/verify-key", post(tng_api::tng_verify_key_handler))
         .route("/api/tng/search", post(tng_api::tng_search_handler))
         .route(
             "/api/tng/fetch-cutout",
@@ -668,6 +698,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
+        .route("/api/timeseries/open", post(timeseries_api::timeseries_open_handler))
+        .route("/api/timeseries/manifest", get(timeseries_api::timeseries_manifest_handler))
+        .route("/api/timeseries/frame", post(timeseries_api::timeseries_frame_handler))
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
@@ -2041,7 +2074,7 @@ struct AnalysisRadialProfilesRequest {
     halo_meta: Option<HaloReferenceMeta>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct AnalysisRadialProfilesResponse {
     bins: Vec<RadialShellBin>,
     sector: RadialProfileSector,
@@ -2089,20 +2122,50 @@ async fn analysis_radial_profiles_handler(
     let demo_scale = req.demo_scale.clone();
     let engine_mode = req.engine_mode.clone();
     let halo_meta = req.halo_meta.clone();
+    let derived_cache = Arc::clone(&state.derived_cache);
 
-    let res = tokio::task::spawn_blocking(move || -> Result<AnalysisRadialProfilesResponse, String> {
-        let result = if let Some(scale_str) = demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let snap = GasSnapshot::load_preset(scale_str, Some(48_000)).ok_or_else(|| {
-                format!("Unsupported demo_scale '{scale_str}' (expected cgm, icm, ism, or igm)")
-            })?;
-            compute_radial_profiles(&snap, &profile_req)
-        } else {
-            let prefer_hosted_ref = engine_mode
-                .as_deref()
-                .is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"))
-                && halo_meta.is_some();
+    let prefer_hosted_ref = engine_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"))
+        && halo_meta.is_some();
 
-            if !prefer_hosted_ref {
+    let cache_query = format!(
+        "radial_profiles|bins={}|rmin={:?}|rmax={:?}|sector={:?}|r200={:?}|r500={:?}|m200={:?}|mstar={:?}",
+        profile_req.n_bins,
+        profile_req.r_min_kpc,
+        profile_req.r_max_kpc,
+        profile_req.sector,
+        profile_req.r200c_kpc,
+        profile_req.r500c_kpc,
+        profile_req.m200c_msun,
+        profile_req.mstar_msun,
+    );
+    let derived_key = if demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+        && !prefer_hosted_ref
+    {
+        loaded_opt
+            .as_ref()
+            .map(|l| AppState::derived_cache_key_for_snapshot(l, &cache_query))
+    } else {
+        None
+    };
+
+    let res = tokio::task::spawn_blocking(
+        move || -> Result<(AnalysisRadialProfilesResponse, &'static str), String> {
+            if let Some(ref key) = derived_key {
+                if let Some(cached) = derived_cache.get_json::<AnalysisRadialProfilesResponse>(key) {
+                    return Ok((cached, "HIT"));
+                }
+            }
+
+            let result = if let Some(scale_str) =
+                demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            {
+                let snap = GasSnapshot::load_preset(scale_str, Some(48_000)).ok_or_else(|| {
+                    format!("Unsupported demo_scale '{scale_str}' (expected cgm, icm, ism, or igm)")
+                })?;
+                compute_radial_profiles(&snap, &profile_req)
+            } else if !prefer_hosted_ref {
                 if let Some(loaded) = loaded_opt {
                     compute_radial_profiles(&loaded.snapshot, &profile_req)
                 } else if let Some(meta) = halo_meta {
@@ -2121,31 +2184,43 @@ async fn analysis_radial_profiles_handler(
             } else {
                 let meta = halo_meta.unwrap();
                 compute_virial_reference_profile(&meta, &profile_req)
-            }
-        };
+            };
 
-        let csv = result.to_csv();
-        let latex = result.to_apj_latex();
-        Ok(AnalysisRadialProfilesResponse {
-            bins: result.bins,
-            sector: result.sector,
-            scorecard: result.scorecard,
-            csv,
-            latex,
-            source_kind: result.source_kind,
-            snapshot_name: result.snapshot_name,
-            num_cells: result.num_cells,
-            elapsed_ms: result.elapsed_ms,
-            r200c_kpc: result.r200c_kpc,
-            r500c_kpc: result.r500c_kpc,
-            m200c_msun: result.m200c_msun,
-            redshift: result.redshift,
-        })
-    })
+            let csv = result.to_csv();
+            let latex = result.to_apj_latex();
+            let payload = AnalysisRadialProfilesResponse {
+                bins: result.bins,
+                sector: result.sector,
+                scorecard: result.scorecard,
+                csv,
+                latex,
+                source_kind: result.source_kind,
+                snapshot_name: result.snapshot_name,
+                num_cells: result.num_cells,
+                elapsed_ms: result.elapsed_ms,
+                r200c_kpc: result.r200c_kpc,
+                r500c_kpc: result.r500c_kpc,
+                m200c_msun: result.m200c_msun,
+                redshift: result.redshift,
+            };
+
+            if let Some(ref key) = derived_key {
+                let _ = derived_cache.put_json(key, &payload);
+            }
+            Ok((payload, "MISS"))
+        },
+    )
     .await;
 
     match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Ok((payload, cache_status))) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-cgs-derived-cache",
+                HeaderValue::from_static(cache_status),
+            );
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
         Ok(Err(msg)) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": msg })),

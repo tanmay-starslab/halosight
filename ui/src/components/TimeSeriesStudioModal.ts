@@ -1,0 +1,1946 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { buildZipArchive, downloadBlob, encodeAnimatedGif89a, type GifFrameInput } from '../utils/movieExport';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type TimeSeriesPresetId = 'evolving_cgm_outflow' | 'cluster_merger_shock' | 'local';
+export type TimeSeriesFieldId = 'nh' | 'temp' | 'z' | 'ovi' | 'bmag';
+export type TimeSeriesViewId = 'face' | 'edge';
+export type PlaybackMode = 'loop' | 'boomerang';
+
+interface EpochDescriptor {
+  epoch_idx: number;
+  snap_num: number;
+  redshift: number;
+  scale_factor: number;
+  lookback_gyr: number;
+  label: string;
+  path?: string;
+  applied_center_kpc: [number, number, number];
+  num_cells: number;
+}
+
+interface EpochMetrics {
+  epoch_idx: number;
+  snap_num: number;
+  redshift: number;
+  lookback_gyr: number;
+  log_mstar: number;
+  sfr_msun_yr: number;
+  central_ne_cm3: number;
+  t_sl_kev: number;
+  k0_kev_cm2: number;
+  log_n_ovi: number;
+  log_n_hi: number;
+  frb_dm_pc_cm3: number;
+  compton_y: number;
+}
+
+interface TimeSeriesSequence {
+  sequence_id: string;
+  title: string;
+  source_kind: string;
+  demo_preset?: string;
+  grid_size: number;
+  half_extent_kpc: number;
+  scale_bar_kpc: number;
+  recenter_mpb: boolean;
+  epochs: EpochDescriptor[];
+  metric_track: { epochs: EpochMetrics[] };
+}
+
+interface TimeSeriesManifestResponse {
+  sequence: TimeSeriesSequence;
+  active_field: string;
+  active_field_label: string;
+  active_field_units: string;
+  active_view: string;
+  locked_joint_bounds: [number, number];
+  cached_frames: number;
+  max_cached_frames: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_evictions: number;
+  elapsed_ms: number;
+}
+
+interface TimeSeriesFrameResponse {
+  sequence_id: string;
+  t_float: number;
+  epoch_low: number;
+  epoch_high: number;
+  alpha: number;
+  snap_num_interp: number;
+  redshift: number;
+  lookback_gyr: number;
+  field: string;
+  field_label: string;
+  field_units: string;
+  view: string;
+  size: number;
+  half_extent_kpc: number;
+  scale_bar_kpc: number;
+  locked_joint_bounds: [number, number];
+  values: number[];
+  slice_values?: number[];
+  slice_locked_bounds?: [number, number];
+  metrics: EpochMetrics;
+  cached_frames: number;
+  max_cached_frames: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_evictions: number;
+  elapsed_ms: number;
+}
+
+export interface TimeSeriesStudioModalOptions {
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+
+type RgbStop = readonly [number, number, number];
+
+const CMAP_MAGMA: readonly RgbStop[] = [
+  [8, 6, 20],
+  [54, 20, 108],
+  [124, 34, 130],
+  [192, 58, 118],
+  [244, 104, 88],
+  [254, 182, 120],
+  [253, 253, 196],
+];
+
+const CMAP_INFERNO: readonly RgbStop[] = [
+  [5, 4, 16],
+  [52, 14, 98],
+  [132, 30, 108],
+  [202, 66, 70],
+  [245, 126, 28],
+  [252, 198, 56],
+  [252, 255, 164],
+];
+
+const CMAP_VIRIDIS: readonly RgbStop[] = [
+  [36, 12, 66],
+  [59, 64, 132],
+  [38, 114, 142],
+  [33, 158, 136],
+  [94, 201, 98],
+  [184, 222, 41],
+  [253, 231, 37],
+];
+
+const CMAP_PLASMA: readonly RgbStop[] = [
+  [13, 8, 135],
+  [84, 2, 163],
+  [156, 23, 158],
+  [204, 71, 120],
+  [237, 121, 83],
+  [251, 180, 56],
+  [240, 249, 33],
+];
+
+const CMAP_BFIELD: readonly RgbStop[] = [
+  [8, 14, 32],
+  [18, 48, 96],
+  [22, 102, 148],
+  [46, 164, 178],
+  [124, 212, 184],
+  [224, 234, 156],
+  [255, 250, 224],
+];
+
+const CMAP_CIVIDIS: readonly RgbStop[] = [
+  [0, 32, 76],
+  [36, 62, 108],
+  [86, 92, 109],
+  [124, 123, 120],
+  [165, 156, 116],
+  [211, 193, 100],
+  [253, 234, 69],
+];
+
+function getFieldCmap(field: TimeSeriesFieldId, cvdSafe: boolean): readonly RgbStop[] {
+  if (cvdSafe) return CMAP_CIVIDIS;
+  switch (field) {
+    case 'nh':
+      return CMAP_MAGMA;
+    case 'temp':
+      return CMAP_INFERNO;
+    case 'z':
+      return CMAP_VIRIDIS;
+    case 'ovi':
+      return CMAP_PLASMA;
+    case 'bmag':
+      return CMAP_BFIELD;
+  }
+}
+
+function sampleRgb(stops: readonly RgbStop[], tRaw: number): [number, number, number] {
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * frac),
+    Math.round(a[1] + (b[1] - a[1]) * frac),
+    Math.round(a[2] + (b[2] - a[2]) * frac),
+  ];
+}
+
+function fmtCompact(val: number, digits = 2): string {
+  if (!Number.isFinite(val)) return 'N/A';
+  if (val === 0) return '0';
+  const abs = Math.abs(val);
+  if (abs >= 1e4 || abs < 1e-3) return val.toExponential(digits);
+  if (abs >= 100) return val.toFixed(1);
+  if (abs >= 10) return val.toFixed(2);
+  return val.toFixed(digits);
+}
+
+let stylesInjected = false;
+function ensureStyles(): void {
+  if (stylesInjected || typeof document === 'undefined') return;
+  stylesInjected = true;
+  if (document.getElementById('cgs-timeseries-studio-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-timeseries-studio-styles';
+  style.textContent = `
+    .ts-backdrop {
+      align-items: center;
+      padding: 10px;
+      z-index: 1092;
+    }
+    .ts-card {
+      width: min(1320px, calc(100vw - 20px));
+      height: min(812px, calc(100vh - 20px));
+      max-height: calc(100vh - 20px);
+      background: rgba(13, 17, 25, 0.985);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      box-shadow: 0 24px 68px rgba(0, 0, 0, 0.58);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--text-primary);
+      font-family: ${UI_SANS};
+    }
+    [data-theme='light'] .ts-card {
+      background: #faf9f5;
+      border-color: rgba(17, 19, 24, 0.18);
+      box-shadow: 0 20px 56px rgba(17, 19, 24, 0.22);
+      color: #111318;
+    }
+    .ts-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .ts-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .ts-icon-badge {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: color-mix(in srgb, var(--gold) 18%, transparent);
+      color: var(--gold);
+      flex-shrink: 0;
+    }
+    .ts-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      letter-spacing: -0.015em;
+      margin: 0;
+      white-space: nowrap;
+    }
+    .ts-pill {
+      font-size: 10.5px;
+      font-family: ${UI_MONO};
+      color: var(--text-secondary);
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    [data-theme='light'] .ts-pill {
+      background: #efede6;
+      color: #374151;
+      border-color: rgba(17, 19, 24, 0.13);
+    }
+    .ts-pill-locked {
+      color: var(--gold);
+      border-color: color-mix(in srgb, var(--gold) 45%, transparent);
+      background: color-mix(in srgb, var(--gold) 11%, transparent);
+    }
+    [data-theme='light'] .ts-pill-locked {
+      color: #8a5a00;
+      border-color: rgba(154, 103, 0, 0.32);
+      background: rgba(217, 155, 38, 0.12);
+    }
+    .ts-header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .ts-btn {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+    }
+    .ts-btn:hover:not(:disabled) {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-hover);
+    }
+    .ts-btn:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    .ts-btn-primary {
+      background: color-mix(in srgb, var(--gold) 22%, var(--bg-panel));
+      border-color: color-mix(in srgb, var(--gold) 52%, transparent);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    [data-theme='light'] .ts-btn {
+      background: #f2f0ea;
+      color: #2f3545;
+      border-color: rgba(17, 19, 24, 0.15);
+    }
+    [data-theme='light'] .ts-btn:hover:not(:disabled) {
+      background: #e7e4dc;
+      color: #111318;
+    }
+    [data-theme='light'] .ts-btn-primary {
+      background: #fff8e6;
+      border-color: rgba(154, 103, 0, 0.36);
+      color: #6b4500;
+    }
+    .ts-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-panel) 72%, transparent);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+    }
+    [data-theme='light'] .ts-subbar {
+      background: #f4f2ec;
+      border-color: rgba(17, 19, 24, 0.1);
+    }
+    .ts-controls-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .ts-select {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      color: var(--text-primary);
+      cursor: pointer;
+    }
+    [data-theme='light'] .ts-select {
+      background: #ffffff;
+      color: #111318;
+      border-color: rgba(17, 19, 24, 0.16);
+    }
+    .ts-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-hairline);
+    }
+    [data-theme='light'] .ts-seg {
+      background: #efede6;
+      border-color: rgba(17, 19, 24, 0.13);
+    }
+    .ts-seg-btn {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 3px 8px;
+      border-radius: 5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+    }
+    .ts-seg-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .ts-seg-btn.active {
+      background: color-mix(in srgb, var(--gold) 22%, var(--bg-panel));
+      border-color: color-mix(in srgb, var(--gold) 50%, transparent);
+      color: var(--text-primary);
+      font-weight: 650;
+    }
+    [data-theme='light'] .ts-seg-btn.active {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.16);
+      color: #111318;
+      box-shadow: 0 1px 2px rgba(17, 19, 24, 0.14);
+    }
+    .ts-local-drawer {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-elevated) 85%, transparent);
+      flex-shrink: 0;
+    }
+    .ts-local-drawer.open {
+      display: flex;
+    }
+    .ts-local-input {
+      flex: 1 1 auto;
+      font-size: 11px;
+      font-family: ${UI_MONO};
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-panel);
+      color: var(--text-primary);
+      min-width: 220px;
+    }
+    [data-theme='light'] .ts-local-input {
+      background: #ffffff;
+      color: #111318;
+      border-color: rgba(17, 19, 24, 0.18);
+    }
+    .ts-stage {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 10px;
+      padding: 10px 12px;
+      overflow: hidden;
+    }
+    .ts-viewport-col {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      min-height: 0;
+      min-width: 0;
+    }
+    .ts-canvas-frame {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: #070910;
+      overflow: hidden;
+    }
+    [data-theme='light'] .ts-canvas-frame {
+      border-color: rgba(17, 19, 24, 0.16);
+    }
+    .ts-main-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .ts-readout-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      font-family: ${UI_MONO};
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    [data-theme='light'] .ts-readout-strip {
+      background: #f2f0ea;
+      color: #374151;
+      border-color: rgba(17, 19, 24, 0.12);
+    }
+    .ts-readout-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .ts-readout-item b {
+      color: var(--text-primary);
+      font-weight: 650;
+    }
+    [data-theme='light'] .ts-readout-item b {
+      color: #111318;
+    }
+    .ts-readout-sep {
+      width: 1px;
+      height: 11px;
+      background: var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .ts-sparks-col {
+      display: grid;
+      grid-template-rows: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      min-height: 0;
+      min-width: 0;
+    }
+    .ts-spark-card {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-radius: 9px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-elevated) 75%, transparent);
+      padding: 6px 9px 5px;
+      overflow: hidden;
+    }
+    [data-theme='light'] .ts-spark-card {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.13);
+    }
+    .ts-spark-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+      flex-shrink: 0;
+    }
+    .ts-spark-title {
+      font-size: 11px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .ts-spark-vals {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-family: ${UI_MONO};
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .ts-spark-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .ts-swatch {
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .ts-spark-canvas-wrap {
+      flex: 1 1 auto;
+      min-height: 0;
+      position: relative;
+      cursor: ew-resize;
+    }
+    .ts-spark-canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+    .ts-transport {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 12px 10px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-panel) 84%, transparent);
+      flex-shrink: 0;
+    }
+    [data-theme='light'] .ts-transport {
+      background: #f4f2ec;
+      border-color: rgba(17, 19, 24, 0.12);
+    }
+    .ts-transport-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .ts-transport-left,
+    .ts-transport-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .ts-time-readout {
+      font-family: ${UI_MONO};
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+      padding: 3px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-elevated);
+      white-space: nowrap;
+    }
+    [data-theme='light'] .ts-time-readout {
+      background: #ffffff;
+      color: #111318;
+      border-color: rgba(17, 19, 24, 0.15);
+    }
+    .ts-scrubber-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .ts-scrubber {
+      width: 100%;
+      height: 6px;
+      accent-color: var(--gold);
+      cursor: pointer;
+      margin: 0;
+    }
+    .ts-epoch-ticks {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 2px;
+      font-family: ${UI_MONO};
+      font-size: 9.5px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-muted);
+      user-select: none;
+    }
+    [data-theme='light'] .ts-epoch-ticks {
+      color: #4b5263;
+    }
+    .ts-epoch-tick {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 1px;
+      cursor: pointer;
+      padding: 1px 3px;
+      border-radius: 4px;
+      border: none;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+    }
+    .ts-epoch-tick:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .ts-epoch-tick.active {
+      color: var(--gold);
+      font-weight: 700;
+    }
+    [data-theme='light'] .ts-epoch-tick.active {
+      color: #8a5a00;
+    }
+    .ts-tick-sub {
+      font-size: 8.5px;
+      opacity: 0.78;
+    }
+    .ts-export-status {
+      font-size: 10.5px;
+      font-family: ${UI_MONO};
+      color: var(--gold);
+      white-space: nowrap;
+    }
+    [data-theme='light'] .ts-export-status {
+      color: #8a5a00;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class TimeSeriesStudioModal {
+  readonly el: HTMLElement;
+  private openState = false;
+  private preset: TimeSeriesPresetId = 'evolving_cgm_outflow';
+  private field: TimeSeriesFieldId = 'nh';
+  private view: TimeSeriesViewId = 'edge';
+  private tFloat = 0;
+  private playing = false;
+  private playDirection = 1;
+  private playbackMode: PlaybackMode = 'loop';
+  private fps = 12;
+  private smoothSubframes = true;
+  private showOrbitHud = true;
+  private exporting = false;
+
+  private manifest: TimeSeriesManifestResponse | null = null;
+  private activeFrame: TimeSeriesFrameResponse | null = null;
+  private frameRequestSeq = 0;
+  private playTimer: number | null = null;
+  private resizeObserver: ResizeObserver | null = null;
+  private offscreenCanvas: HTMLCanvasElement;
+  private offscreenCtx: CanvasRenderingContext2D;
+
+  // DOM refs
+  private presetSelect!: HTMLSelectElement;
+  private localDrawer!: HTMLElement;
+  private localInput!: HTMLInputElement;
+  private statusPill!: HTMLElement;
+  private lockedBadge!: HTMLElement;
+  private exportStatusEl!: HTMLElement;
+  private mainCanvas!: HTMLCanvasElement;
+  private readoutStrip!: HTMLElement;
+  private sparkCanvases: HTMLCanvasElement[] = [];
+  private sparkValSlots: HTMLElement[] = [];
+  private playBtn!: HTMLButtonElement;
+  private modeBtn!: HTMLButtonElement;
+  private smoothBtn!: HTMLButtonElement;
+  private orbitBtn!: HTMLButtonElement;
+  private fpsSelect!: HTMLSelectElement;
+  private timeReadout!: HTMLElement;
+  private scrubber!: HTMLInputElement;
+  private ticksWrap!: HTMLElement;
+
+  constructor(private options: TimeSeriesStudioModalOptions = {}) {
+    ensureStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop ts-backdrop';
+    this.offscreenCanvas = document.createElement('canvas');
+    this.offscreenCtx = this.offscreenCanvas.getContext('2d')!;
+    this.renderShell();
+    this.bindEvents();
+    store.subscribe((_st, changed) => {
+      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.redrawAll();
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(): void {
+    if (this.openState) return;
+    this.openState = true;
+    this.el.classList.add('open');
+    uisfx.play('popover-open');
+    if (!this.manifest) {
+      void this.openSequence();
+    } else {
+      requestAnimationFrame(() => this.redrawAll());
+    }
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.stopPlayback();
+    this.openState = false;
+    this.el.classList.remove('open');
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+    }
+    this.options.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="ts-card" role="dialog" aria-modal="true" aria-label="Evolution Time-Series and Movie Studio">
+        <div class="ts-header">
+          <div class="ts-title-group">
+            <span class="ts-icon-badge">${iconSvg('timeseries', 15)}</span>
+            <h2 class="ts-title">Evolution Time-Series &amp; Movie Studio</h2>
+            <span class="ts-pill" data-slot="status-pill">Loading sequence...</span>
+            <span class="ts-pill ts-pill-locked" data-slot="locked-badge">Locked Range</span>
+          </div>
+          <div class="ts-header-right">
+            <span class="ts-export-status" data-slot="export-status"></span>
+            <button type="button" class="ts-btn" data-action="export-webm" title="Record WebM movie using MediaRecorder">
+              ${iconSvg('download', 12)}<span>Export WebM</span>
+            </button>
+            <button type="button" class="ts-btn ts-btn-primary" data-action="export-gif" title="Encode 256-color Animated GIF89a with burned-in HUD">
+              ${iconSvg('download', 12)}<span>Export GIF</span>
+            </button>
+            <button type="button" class="ts-btn" data-action="export-pngs" title="Export numbered PNG frames ZIP archive">
+              ${iconSvg('download', 12)}<span>Export PNGs</span>
+            </button>
+            <button type="button" class="icon-btn-flat" data-action="close" aria-label="Close Time-Series Studio" title="Close (Esc)">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </div>
+
+        <div class="ts-subbar">
+          <div class="ts-controls-row">
+            <select class="ts-select" data-slot="preset-select" aria-label="Evolution Sequence Preset">
+              <option value="evolving_cgm_outflow">Evolving CGM Outflow (z = 2.0 -&gt; 0.0)</option>
+              <option value="cluster_merger_shock">Cluster Merger Shock (z = 1.5 -&gt; 0.0)</option>
+              <option value="local">Load Local Snapshot Directory / Glob...</option>
+            </select>
+
+            <div class="ts-seg" role="group" aria-label="Physical Field">
+              <button type="button" class="ts-seg-btn active" data-field="nh">nH</button>
+              <button type="button" class="ts-seg-btn" data-field="temp">T</button>
+              <button type="button" class="ts-seg-btn" data-field="z">Z</button>
+              <button type="button" class="ts-seg-btn" data-field="ovi">O VI</button>
+              <button type="button" class="ts-seg-btn" data-field="bmag">|B|</button>
+            </div>
+
+            <div class="ts-seg" role="group" aria-label="Camera Orientation">
+              <button type="button" class="ts-seg-btn" data-view="face">Face-on</button>
+              <button type="button" class="ts-seg-btn active" data-view="edge">Edge-on</button>
+            </div>
+          </div>
+
+          <div class="ts-controls-row">
+            <button type="button" class="ts-btn" data-action="toggle-orbit" aria-pressed="true" title="Display smooth orbit angle telemetry in viewport HUD">
+              Orbit HUD: On
+            </button>
+          </div>
+        </div>
+
+        <div class="ts-local-drawer" data-slot="local-drawer">
+          <input
+            type="text"
+            class="ts-local-input"
+            data-slot="local-input"
+            placeholder="/path/to/subbox/*.hdf5 or /path/to/snapdirs/ (comma-separated paths also supported)"
+            aria-label="Local snapshot directory or glob pattern"
+          />
+          <button type="button" class="ts-btn ts-btn-primary" data-action="load-local">Load Sequence</button>
+        </div>
+
+        <div class="ts-stage">
+          <div class="ts-viewport-col">
+            <div class="ts-canvas-frame">
+              <canvas class="ts-main-canvas" data-slot="main-canvas"></canvas>
+            </div>
+            <div class="ts-readout-strip" data-slot="readout-strip"></div>
+          </div>
+
+          <div class="ts-sparks-col">
+            <div class="ts-spark-card">
+              <div class="ts-spark-head">
+                <span class="ts-spark-title">SFR &amp; log N(O VI)</span>
+                <span class="ts-spark-vals" data-spark-vals="0"></span>
+              </div>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="0">
+                <canvas class="ts-spark-canvas" data-spark-canvas="0"></canvas>
+              </div>
+            </div>
+
+            <div class="ts-spark-card">
+              <div class="ts-spark-head">
+                <span class="ts-spark-title">Central n_e &amp; T_sl</span>
+                <span class="ts-spark-vals" data-spark-vals="1"></span>
+              </div>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="1">
+                <canvas class="ts-spark-canvas" data-spark-canvas="1"></canvas>
+              </div>
+            </div>
+
+            <div class="ts-spark-card">
+              <div class="ts-spark-head">
+                <span class="ts-spark-title">FRB DM &amp; Compton-y</span>
+                <span class="ts-spark-vals" data-spark-vals="2"></span>
+              </div>
+              <div class="ts-spark-canvas-wrap" data-spark-wrap="2">
+                <canvas class="ts-spark-canvas" data-spark-canvas="2"></canvas>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="ts-transport">
+          <div class="ts-transport-row">
+            <div class="ts-transport-left">
+              <button type="button" class="ts-btn ts-btn-primary" data-action="play-pause" title="Play or Pause (Space)">
+                Play
+              </button>
+              <button type="button" class="ts-btn" data-action="step-back" title="Step Backward">Prev</button>
+              <button type="button" class="ts-btn" data-action="step-fwd" title="Step Forward">Next</button>
+              <button type="button" class="ts-btn" data-action="toggle-mode" title="Toggle Loop or Boomerang playback">
+                Mode: Loop
+              </button>
+              <select class="ts-select" data-slot="fps-select" aria-label="Playback FPS">
+                <option value="6">6 fps</option>
+                <option value="12" selected>12 fps</option>
+                <option value="24">24 fps</option>
+                <option value="30">30 fps</option>
+              </select>
+              <button type="button" class="ts-btn" data-action="toggle-smooth" aria-pressed="true" title="4x temporal subframe interpolation">
+                4x Subframes: On
+              </button>
+            </div>
+            <div class="ts-transport-right">
+              <span class="ts-time-readout" data-slot="time-readout">z = 2.00 | t_lb = 10.51 Gyr | t = 0.00 / 7.00</span>
+            </div>
+          </div>
+
+          <div class="ts-scrubber-wrap">
+            <input
+              type="range"
+              class="ts-scrubber"
+              data-slot="scrubber"
+              min="0"
+              max="7"
+              step="0.05"
+              value="0"
+              aria-label="Cosmic Time and Redshift Scrubber"
+            />
+            <div class="ts-epoch-ticks" data-slot="epoch-ticks"></div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
+    this.localDrawer = this.el.querySelector('[data-slot="local-drawer"]')!;
+    this.localInput = this.el.querySelector('[data-slot="local-input"]')!;
+    this.statusPill = this.el.querySelector('[data-slot="status-pill"]')!;
+    this.lockedBadge = this.el.querySelector('[data-slot="locked-badge"]')!;
+    this.exportStatusEl = this.el.querySelector('[data-slot="export-status"]')!;
+    this.mainCanvas = this.el.querySelector('[data-slot="main-canvas"]')!;
+    this.readoutStrip = this.el.querySelector('[data-slot="readout-strip"]')!;
+    this.sparkCanvases = [0, 1, 2].map(
+      (i) => this.el.querySelector(`[data-spark-canvas="${i}"]`)!,
+    );
+    this.sparkValSlots = [0, 1, 2].map(
+      (i) => this.el.querySelector(`[data-spark-vals="${i}"]`)!,
+    );
+    this.playBtn = this.el.querySelector('[data-action="play-pause"]')!;
+    this.modeBtn = this.el.querySelector('[data-action="toggle-mode"]')!;
+    this.smoothBtn = this.el.querySelector('[data-action="toggle-smooth"]')!;
+    this.orbitBtn = this.el.querySelector('[data-action="toggle-orbit"]')!;
+    this.fpsSelect = this.el.querySelector('[data-slot="fps-select"]')!;
+    this.timeReadout = this.el.querySelector('[data-slot="time-readout"]')!;
+    this.scrubber = this.el.querySelector('[data-slot="scrubber"]')!;
+    this.ticksWrap = this.el.querySelector('[data-slot="epoch-ticks"]')!;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) this.close();
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+
+    this.presetSelect.addEventListener('change', () => {
+      const val = this.presetSelect.value as TimeSeriesPresetId;
+      this.preset = val;
+      this.localDrawer.classList.toggle('open', val === 'local');
+      if (val !== 'local') {
+        this.stopPlayback();
+        // Default to Face-on for cluster merger shock so twin bow shocks shine immediately
+        if (val === 'cluster_merger_shock') {
+          this.view = 'face';
+          this.syncViewButtons();
+        } else if (val === 'evolving_cgm_outflow') {
+          this.view = 'edge';
+          this.syncViewButtons();
+        }
+        this.tFloat = 0;
+        void this.openSequence();
+      } else {
+        requestAnimationFrame(() => this.localInput.focus());
+      }
+    });
+
+    this.el.querySelector('[data-action="load-local"]')?.addEventListener('click', () => {
+      const raw = this.localInput.value.trim();
+      if (!raw) {
+        this.options.onNotify?.('Enter a snapshot directory or glob pattern');
+        return;
+      }
+      this.stopPlayback();
+      this.tFloat = 0;
+      if (raw.includes(',')) {
+        const paths = raw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        void this.openSequence({ paths });
+      } else {
+        void this.openSequence({ dir_glob: raw });
+      }
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.dataset.field as TimeSeriesFieldId;
+        if (f === this.field) return;
+        uisfx.play('click');
+        this.field = f;
+        this.syncFieldButtons();
+        void this.fetchFrame(this.tFloat);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const v = btn.dataset.view as TimeSeriesViewId;
+        if (v === this.view) return;
+        uisfx.play('click');
+        this.view = v;
+        this.syncViewButtons();
+        void this.fetchFrame(this.tFloat);
+      });
+    });
+
+    this.playBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.togglePlayback();
+    });
+
+    this.el.querySelector('[data-action="step-back"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.stopPlayback();
+      const step = this.smoothSubframes ? 0.25 : 1.0;
+      this.setTFloat(this.tFloat - step);
+    });
+
+    this.el.querySelector('[data-action="step-fwd"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.stopPlayback();
+      const step = this.smoothSubframes ? 0.25 : 1.0;
+      this.setTFloat(this.tFloat + step);
+    });
+
+    this.modeBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.playbackMode = this.playbackMode === 'loop' ? 'boomerang' : 'loop';
+      this.modeBtn.textContent =
+        this.playbackMode === 'loop' ? 'Mode: Loop' : 'Mode: Boomerang';
+    });
+
+    this.smoothBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.smoothSubframes = !this.smoothSubframes;
+      this.smoothBtn.setAttribute('aria-pressed', String(this.smoothSubframes));
+      this.smoothBtn.textContent = this.smoothSubframes ? '4x Subframes: On' : '4x Subframes: Off';
+      this.scrubber.step = this.smoothSubframes ? '0.05' : '1';
+    });
+
+    this.orbitBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.showOrbitHud = !this.showOrbitHud;
+      this.orbitBtn.setAttribute('aria-pressed', String(this.showOrbitHud));
+      this.orbitBtn.textContent = this.showOrbitHud ? 'Orbit HUD: On' : 'Orbit HUD: Off';
+      this.redrawMainViewport();
+    });
+
+    this.fpsSelect.addEventListener('change', () => {
+      const parsed = Number(this.fpsSelect.value);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        this.fps = parsed;
+        if (this.playing) {
+          this.stopPlayback();
+          this.startPlayback();
+        }
+      }
+    });
+
+    this.scrubber.addEventListener('input', () => {
+      this.stopPlayback();
+      const val = Number(this.scrubber.value);
+      if (Number.isFinite(val)) {
+        this.setTFloat(val);
+      }
+    });
+
+    this.el.querySelector('[data-action="export-webm"]')?.addEventListener('click', () => {
+      void this.exportWebM();
+    });
+    this.el.querySelector('[data-action="export-gif"]')?.addEventListener('click', () => {
+      void this.exportAnimatedGif();
+    });
+    this.el.querySelector('[data-action="export-pngs"]')?.addEventListener('click', () => {
+      void this.exportPngFrames();
+    });
+
+    // Click/drag directly on any sparkline to scrub cosmic time
+    this.el.querySelectorAll<HTMLElement>('[data-spark-wrap]').forEach((wrap) => {
+      let dragging = false;
+      const scrubFromPointer = (clientX: number) => {
+        const maxT = this.maxT();
+        if (maxT <= 0) return;
+        const rect = wrap.getBoundingClientRect();
+        const padL = 42;
+        const padR = 42;
+        const plotW = Math.max(10, rect.width - padL - padR);
+        const frac = Math.max(0, Math.min(1, (clientX - rect.left - padL) / plotW));
+        this.stopPlayback();
+        this.setTFloat(frac * maxT);
+      };
+      wrap.addEventListener('pointerdown', (e) => {
+        dragging = true;
+        wrap.setPointerCapture(e.pointerId);
+        scrubFromPointer(e.clientX);
+      });
+      wrap.addEventListener('pointermove', (e) => {
+        if (dragging) scrubFromPointer(e.clientX);
+      });
+      wrap.addEventListener('pointerup', () => {
+        dragging = false;
+      });
+    });
+
+    // Spacebar play/pause when modal is open
+    window.addEventListener('keydown', (e) => {
+      if (!this.openState) return;
+      const tag = (document.activeElement?.tagName ?? '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.code === 'Space') {
+        e.preventDefault();
+        this.togglePlayback();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        this.stopPlayback();
+        this.setTFloat(this.tFloat - (this.smoothSubframes ? 0.25 : 1.0));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        this.stopPlayback();
+        this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
+      }
+    });
+
+    const stage = this.el.querySelector('.ts-stage');
+    if (stage && typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.openState) this.redrawAll();
+      });
+      this.resizeObserver.observe(stage);
+    }
+  }
+
+  private maxT(): number {
+    const n = this.manifest?.sequence.epochs.length ?? 8;
+    return Math.max(0, n - 1);
+  }
+
+  private syncFieldButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.field === this.field);
+    });
+  }
+
+  private syncViewButtons(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.view === this.view);
+    });
+  }
+
+  private togglePlayback(): void {
+    if (this.playing) {
+      this.stopPlayback();
+    } else {
+      this.startPlayback();
+    }
+  }
+
+  private startPlayback(): void {
+    if (this.playing || !this.manifest) return;
+    this.playing = true;
+    this.playBtn.textContent = 'Pause';
+    const intervalMs = Math.max(25, Math.round(1000 / this.fps));
+    const step = this.smoothSubframes ? 0.25 : 1.0;
+
+    const tick = () => {
+      if (!this.playing) return;
+      const maxT = this.maxT();
+      let next = this.tFloat + step * this.playDirection;
+      if (this.playbackMode === 'loop') {
+        if (next > maxT + 1e-6) next = 0;
+        if (next < 0) next = maxT;
+      } else {
+        if (next >= maxT) {
+          next = maxT;
+          this.playDirection = -1;
+        } else if (next <= 0) {
+          next = 0;
+          this.playDirection = 1;
+        }
+      }
+      this.setTFloat(Number(next.toFixed(3)));
+      this.playTimer = window.setTimeout(tick, intervalMs);
+    };
+    this.playTimer = window.setTimeout(tick, intervalMs);
+  }
+
+  private stopPlayback(): void {
+    this.playing = false;
+    this.playBtn.textContent = 'Play';
+    if (this.playTimer !== null) {
+      window.clearTimeout(this.playTimer);
+      this.playTimer = null;
+    }
+  }
+
+  private setTFloat(raw: number): void {
+    const maxT = this.maxT();
+    this.tFloat = Math.max(0, Math.min(maxT, raw));
+    this.scrubber.value = String(this.tFloat);
+    this.updateEpochTickHighlight();
+    this.redrawSparklines();
+    void this.fetchFrame(this.tFloat);
+  }
+
+  private async openSequence(localOpts?: { paths?: string[]; dir_glob?: string }): Promise<void> {
+    this.statusPill.textContent = 'Building sequence...';
+    const body: Record<string, unknown> = {
+      field: this.field,
+      view: this.view,
+      grid_size: 96,
+      max_cached_frames: 12,
+      recenter_mpb: true,
+    };
+    if (localOpts?.paths) {
+      body.paths = localOpts.paths;
+    } else if (localOpts?.dir_glob) {
+      body.dir_glob = localOpts.dir_glob;
+    } else {
+      body.demo_preset = this.preset === 'local' ? 'evolving_cgm_outflow' : this.preset;
+    }
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/timeseries/open`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const json = (await resp.json()) as TimeSeriesManifestResponse & { error?: string };
+      if (!resp.ok || json.error) {
+        throw new Error(json.error ?? `HTTP ${resp.status}`);
+      }
+      this.manifest = json;
+      const maxT = Math.max(0, json.sequence.epochs.length - 1);
+      this.scrubber.max = String(maxT);
+      this.tFloat = Math.min(this.tFloat, maxT);
+      this.scrubber.value = String(this.tFloat);
+      this.renderEpochTicks();
+      this.updateHeaderMeta(json.locked_joint_bounds, json.active_field_units, json.cached_frames, json.max_cached_frames);
+      await this.fetchFrame(this.tFloat);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusPill.textContent = `Error: ${msg}`;
+      this.options.onNotify?.('Failed to open time-series sequence', msg);
+    }
+  }
+
+  private async fetchFrame(tVal: number): Promise<TimeSeriesFrameResponse | null> {
+    const seq = ++this.frameRequestSeq;
+    try {
+      const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          t_float: tVal,
+          field: this.field,
+          view: this.view,
+          include_slice: false,
+        }),
+      });
+      const json = (await resp.json()) as TimeSeriesFrameResponse & { error?: string };
+      if (!resp.ok || json.error) {
+        throw new Error(json.error ?? `HTTP ${resp.status}`);
+      }
+      if (seq === this.frameRequestSeq) {
+        this.activeFrame = json;
+        this.updateHeaderMeta(
+          json.locked_joint_bounds,
+          json.field_units,
+          json.cached_frames,
+          json.max_cached_frames,
+        );
+        this.updateReadouts(json);
+        this.redrawAll();
+      }
+      return json;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusPill.textContent = `Frame error: ${msg}`;
+      return null;
+    }
+  }
+
+  private updateHeaderMeta(
+    bounds: [number, number],
+    units: string,
+    cached: number,
+    maxCached: number,
+  ): void {
+    const nEpochs = this.manifest?.sequence.epochs.length ?? 0;
+    this.statusPill.textContent = `${nEpochs} epochs | Cache ${cached}/${maxCached} | MPB Locked`;
+    this.lockedBadge.textContent = `Locked [${bounds[0].toFixed(2)}, ${bounds[1].toFixed(2)}] ${units}`;
+  }
+
+  private updateReadouts(frame: TimeSeriesFrameResponse): void {
+    const maxT = this.maxT();
+    this.timeReadout.textContent = `z = ${frame.redshift.toFixed(2)} | t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr | t = ${frame.t_float.toFixed(2)} / ${maxT.toFixed(2)}`;
+
+    const m = frame.metrics;
+    this.readoutStrip.innerHTML = `
+      <span class="ts-readout-item"><span>log M*</span><b>${m.log_mstar.toFixed(2)}</b></span>
+      <span class="ts-readout-sep"></span>
+      <span class="ts-readout-item"><span>SFR</span><b>${fmtCompact(m.sfr_msun_yr, 1)}</b></span>
+      <span class="ts-readout-sep"></span>
+      <span class="ts-readout-item"><span>log N(OVI)</span><b>${m.log_n_ovi.toFixed(2)}</b></span>
+      <span class="ts-readout-sep"></span>
+      <span class="ts-readout-item"><span>T_sl</span><b>${fmtCompact(m.t_sl_kev, 2)} keV</b></span>
+      <span class="ts-readout-sep"></span>
+      <span class="ts-readout-item"><span>K_0</span><b>${fmtCompact(m.k0_kev_cm2, 1)}</b></span>
+      <span class="ts-readout-sep"></span>
+      <span class="ts-readout-item"><span>DM</span><b>${fmtCompact(m.frb_dm_pc_cm3, 0)}</b></span>
+    `;
+  }
+
+  private renderEpochTicks(): void {
+    const epochs = this.manifest?.sequence.epochs ?? [];
+    this.ticksWrap.innerHTML = epochs
+      .map(
+        (ep) => `
+          <button type="button" class="ts-epoch-tick" data-epoch-idx="${ep.epoch_idx}" title="Jump to Snap ${ep.snap_num}">
+            <span>z=${ep.redshift.toFixed(2)}</span>
+            <span class="ts-tick-sub">${ep.lookback_gyr.toFixed(1)} Gyr</span>
+          </button>
+        `,
+      )
+      .join('');
+
+    this.ticksWrap.querySelectorAll<HTMLButtonElement>('[data-epoch-idx]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.stopPlayback();
+        const idx = Number(btn.dataset.epochIdx);
+        if (Number.isFinite(idx)) this.setTFloat(idx);
+      });
+    });
+    this.updateEpochTickHighlight();
+  }
+
+  private updateEpochTickHighlight(): void {
+    const nearest = Math.round(this.tFloat);
+    this.ticksWrap.querySelectorAll<HTMLButtonElement>('[data-epoch-idx]').forEach((btn) => {
+      btn.classList.toggle('active', Number(btn.dataset.epochIdx) === nearest);
+    });
+  }
+
+  private redrawAll(): void {
+    this.redrawMainViewport();
+    this.redrawSparklines();
+  }
+
+  private renderFrameToCanvas(
+    canvas: HTMLCanvasElement,
+    frame: TimeSeriesFrameResponse,
+    targetW?: number,
+    targetH?: number,
+  ): void {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = targetW ? 1 : Math.min(2, window.devicePixelRatio || 1);
+    const cssW = targetW ?? Math.max(320, Math.round(rect.width));
+    const cssH = targetH ?? Math.max(240, Math.round(rect.height));
+    const pxW = Math.round(cssW * dpr);
+    const pxH = Math.round(cssH * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#070910';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    // Reserve right strip for crisp vertical colorbar
+    const cbMargin = 64;
+    const availW = Math.max(120, cssW - cbMargin);
+    const plotSide = Math.min(availW - 14, cssH - 16);
+    const plotX = Math.round((availW - plotSide) * 0.5);
+    const plotY = Math.round((cssH - plotSide) * 0.5);
+
+    const n = frame.size;
+    if (this.offscreenCanvas.width !== n || this.offscreenCanvas.height !== n) {
+      this.offscreenCanvas.width = n;
+      this.offscreenCanvas.height = n;
+    }
+    const imgData = this.offscreenCtx.createImageData(n, n);
+    const cmap = getFieldCmap(this.field, store.get().colorblindSafe);
+    const [lo, hi] = frame.locked_joint_bounds;
+    const invSpan = 1 / Math.max(1e-5, hi - lo);
+    const vals = frame.values;
+
+    for (let i = 0; i < n * n; i++) {
+      const v = vals[i];
+      const norm = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - lo) * invSpan)) : 0;
+      // Subtle perceptual gamma lift so diffuse CGM / shock structures stay luminous
+      const t = Math.pow(norm, 0.88);
+      const [r, g, b] = sampleRgb(cmap, t);
+      const o = i * 4;
+      imgData.data[o] = r;
+      imgData.data[o + 1] = g;
+      imgData.data[o + 2] = b;
+      imgData.data[o + 3] = 255;
+    }
+    this.offscreenCtx.putImageData(imgData, 0, 0);
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(this.offscreenCanvas, plotX, plotY, plotSide, plotSide);
+
+    // Subtle viewport border
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(plotX + 0.5, plotY + 0.5, plotSide - 1, plotSide - 1);
+
+    // Burned-in Top-Left HUD (Sequence title, z, t_lb, optional orbit angle)
+    const maxT = this.maxT();
+    const orbitDeg = maxT > 0 ? (frame.t_float / maxT) * 180.0 : 0;
+    const hudLines = [
+      `${frame.field_label} (${frame.view === 'edge' ? 'Edge-on' : 'Face-on'})`,
+      `z = ${frame.redshift.toFixed(2)} | t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr`,
+    ];
+    if (this.showOrbitHud) {
+      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)} | Orbit ${orbitDeg.toFixed(0)} deg`);
+    } else {
+      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)} | Frame ${frame.t_float.toFixed(2)}/${maxT.toFixed(1)}`);
+    }
+
+    const hudPadX = 9;
+    const hudPadY = 7;
+    const lineH = 14;
+    const hudBoxW = 248;
+    const hudBoxH = hudPadY * 2 + hudLines.length * lineH;
+    ctx.fillStyle = 'rgba(8, 11, 18, 0.72)';
+    ctx.fillRect(plotX + 8, plotY + 8, hudBoxW, hudBoxH);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.14)';
+    ctx.strokeRect(plotX + 8.5, plotY + 8.5, hudBoxW - 1, hudBoxH - 1);
+
+    ctx.textBaseline = 'top';
+    ctx.font = `600 11px ${UI_SANS}`;
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillText(hudLines[0], plotX + 8 + hudPadX, plotY + 8 + hudPadY);
+    ctx.font = `600 11px ${UI_MONO}`;
+    ctx.fillStyle = '#f6c86a';
+    ctx.fillText(hudLines[1], plotX + 8 + hudPadX, plotY + 8 + hudPadY + lineH);
+    ctx.font = `500 10px ${UI_MONO}`;
+    ctx.fillStyle = 'rgba(226, 232, 240, 0.85)';
+    ctx.fillText(hudLines[2], plotX + 8 + hudPadX, plotY + 8 + hudPadY + lineH * 2);
+
+    // Burned-in Bottom-Left physical kpc scale bar
+    const totalExtentKpc = 2 * frame.half_extent_kpc;
+    const barKpc = frame.scale_bar_kpc;
+    const barPx = Math.max(28, Math.min(plotSide * 0.4, (barKpc / totalExtentKpc) * plotSide));
+    const barX = plotX + 14;
+    const barY = plotY + plotSide - 18;
+    ctx.fillStyle = 'rgba(8, 11, 18, 0.65)';
+    ctx.fillRect(barX - 6, barY - 16, barPx + 12, 24);
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(barX, barY);
+    ctx.lineTo(barX + barPx, barY);
+    ctx.moveTo(barX, barY - 3);
+    ctx.lineTo(barX, barY + 3);
+    ctx.moveTo(barX + barPx, barY - 3);
+    ctx.lineTo(barX + barPx, barY + 3);
+    ctx.stroke();
+    ctx.font = `600 10px ${UI_MONO}`;
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(`${barKpc.toFixed(0)} kpc`, barX + barPx * 0.5, barY - 4);
+    ctx.textAlign = 'left';
+
+    // Burned-in Right Locked Global Colorbar
+    const cbX = plotX + plotSide + 12;
+    const cbW = 12;
+    const cbY = plotY + 24;
+    const cbH = Math.max(80, plotSide - 42);
+    for (let y = 0; y < cbH; y++) {
+      const frac = 1 - y / Math.max(1, cbH - 1);
+      const [r, g, b] = sampleRgb(cmap, Math.pow(frac, 0.88));
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(cbX, cbY + y, cbW, 1.5);
+    }
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
+
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const ticks = 4;
+    for (let k = 0; k <= ticks; k++) {
+      const f = k / ticks;
+      const val = hi - f * (hi - lo);
+      const ty = cbY + f * cbH;
+      ctx.fillText(val.toFixed(1), cbX + cbW + 5, ty);
+    }
+    ctx.font = `500 9px ${UI_SANS}`;
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.78)';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(frame.field_units, cbX - 2, cbY - 5);
+
+    ctx.restore();
+  }
+
+  private redrawMainViewport(): void {
+    if (!this.activeFrame) return;
+    this.renderFrameToCanvas(this.mainCanvas, this.activeFrame);
+  }
+
+  private redrawSparklines(): void {
+    const epochs = this.manifest?.sequence.metric_track.epochs;
+    if (!epochs || epochs.length === 0) return;
+
+    const isLight = store.get().theme === 'light';
+    const cvd = store.get().colorblindSafe;
+
+    const specs: Array<{
+      slot: number;
+      aLabel: string;
+      bLabel: string;
+      aColor: string;
+      bColor: string;
+      aVals: number[];
+      bVals: number[];
+      aFmt: (v: number) => string;
+      bFmt: (v: number) => string;
+    }> = [
+      {
+        slot: 0,
+        aLabel: 'SFR',
+        bLabel: 'log N(OVI)',
+        aColor: cvd ? '#e69f00' : '#f5b942',
+        bColor: cvd ? '#0072b2' : '#38bdf8',
+        aVals: epochs.map((e) => e.sfr_msun_yr),
+        bVals: epochs.map((e) => e.log_n_ovi),
+        aFmt: (v) => `${fmtCompact(v, 1)} Msun/yr`,
+        bFmt: (v) => v.toFixed(2),
+      },
+      {
+        slot: 1,
+        aLabel: 'n_e,0',
+        bLabel: 'T_sl',
+        aColor: cvd ? '#009e73' : '#34d399',
+        bColor: cvd ? '#d55e00' : '#fb7185',
+        aVals: epochs.map((e) => e.central_ne_cm3),
+        bVals: epochs.map((e) => e.t_sl_kev),
+        aFmt: (v) => `${fmtCompact(v, 3)} cm^-3`,
+        bFmt: (v) => `${fmtCompact(v, 2)} keV`,
+      },
+      {
+        slot: 2,
+        aLabel: 'FRB DM',
+        bLabel: 'Compton-y',
+        aColor: cvd ? '#56b4e9' : '#a78bfa',
+        bColor: cvd ? '#cc79a7' : '#fb923c',
+        aVals: epochs.map((e) => e.frb_dm_pc_cm3),
+        bVals: epochs.map((e) => e.compton_y),
+        aFmt: (v) => `${fmtCompact(v, 0)} pc/cm^3`,
+        bFmt: (v) => fmtCompact(v, 2),
+      },
+    ];
+
+    const n = epochs.length;
+    const maxT = Math.max(1, n - 1);
+    const tClamped = Math.max(0, Math.min(n - 1, this.tFloat));
+    const lo = Math.min(n - 1, Math.floor(tClamped));
+    const hi = Math.min(n - 1, lo + 1);
+    const alpha = tClamped - lo;
+
+    for (const sp of specs) {
+      const aCur = (1 - alpha) * sp.aVals[lo] + alpha * sp.aVals[hi];
+      const bCur = (1 - alpha) * sp.bVals[lo] + alpha * sp.bVals[hi];
+      const slotEl = this.sparkValSlots[sp.slot];
+      if (slotEl) {
+        slotEl.innerHTML = `
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.aColor}"></span><span>${sp.aLabel} ${sp.aFmt(aCur)}</span></span>
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.bColor}"></span><span>${sp.bLabel} ${sp.bFmt(bCur)}</span></span>
+        `;
+      }
+
+      const canvas = this.sparkCanvases[sp.slot];
+      if (!canvas) continue;
+      const rect = canvas.getBoundingClientRect();
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const w = Math.max(200, Math.round(rect.width));
+      const h = Math.max(68, Math.round(rect.height));
+      if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+        canvas.width = Math.round(w * dpr);
+        canvas.height = Math.round(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      const padL = 42;
+      const padR = 44;
+      const padT = 8;
+      const padB = 18;
+      const pw = Math.max(20, w - padL - padR);
+      const ph = Math.max(20, h - padT - padB);
+
+      // Subtle plot grid
+      ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.08)' : 'rgba(255, 255, 255, 0.07)';
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 2; g++) {
+        const gy = padT + (g / 2) * ph;
+        ctx.beginPath();
+        ctx.moveTo(padL, gy);
+        ctx.lineTo(padL + pw, gy);
+        ctx.stroke();
+      }
+
+      const rangeOf = (arr: number[]): [number, number] => {
+        let mn = Math.min(...arr);
+        let mx = Math.max(...arr);
+        if (!Number.isFinite(mn) || !Number.isFinite(mx)) return [0, 1];
+        if (Math.abs(mx - mn) < 1e-12) {
+          const pad = Math.abs(mn) * 0.15 + 1e-6;
+          return [mn - pad, mx + pad];
+        }
+        const pad = (mx - mn) * 0.12;
+        const loPadded = mn >= 0 ? Math.max(0, mn - pad) : mn - pad;
+        return [loPadded, mx + pad];
+      };
+
+      const [aMin, aMax] = rangeOf(sp.aVals);
+      const [bMin, bMax] = rangeOf(sp.bVals);
+
+      const xFor = (tIdx: number) => padL + (tIdx / maxT) * pw;
+      const yFor = (val: number, mn: number, mx: number) =>
+        padT + (1 - (val - mn) / Math.max(1e-12, mx - mn)) * ph;
+
+      const drawSeries = (arr: number[], mn: number, mx: number, color: string, fillAlpha: number) => {
+        ctx.beginPath();
+        for (let i = 0; i < arr.length; i++) {
+          const x = xFor(i);
+          const y = yFor(arr[i], mn, mx);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Subtle area fill under curve A
+        if (fillAlpha > 0) {
+          ctx.lineTo(xFor(arr.length - 1), padT + ph);
+          ctx.lineTo(xFor(0), padT + ph);
+          ctx.closePath();
+          ctx.fillStyle = color;
+          ctx.globalAlpha = fillAlpha;
+          ctx.fill();
+          ctx.globalAlpha = 1;
+        }
+      };
+
+      drawSeries(sp.aVals, aMin, aMax, sp.aColor, isLight ? 0.08 : 0.12);
+      drawSeries(sp.bVals, bMin, bMax, sp.bColor, 0);
+
+      // Axis min/max ticks
+      ctx.font = `500 9px ${UI_MONO}`;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'right';
+      ctx.fillStyle = sp.aColor;
+      ctx.fillText(fmtCompact(aMax, 1), padL - 5, padT + 2);
+      ctx.fillText(fmtCompact(aMin, 1), padL - 5, padT + ph - 1);
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = sp.bColor;
+      ctx.fillText(fmtCompact(bMax, 1), padL + pw + 5, padT + 2);
+      ctx.fillText(fmtCompact(bMin, 1), padL + pw + 5, padT + ph - 1);
+
+      // Cosmic-time X-axis labels
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillStyle = isLight ? '#4b5263' : '#94a3b8';
+      ctx.fillText(`z=${epochs[0].redshift.toFixed(1)}`, padL, padT + ph + 4);
+      const midIdx = Math.floor(n / 2);
+      ctx.fillText(`z=${epochs[midIdx].redshift.toFixed(1)}`, xFor(midIdx), padT + ph + 4);
+      ctx.fillText(`z=${epochs[n - 1].redshift.toFixed(1)}`, padL + pw, padT + ph + 4);
+
+      // Bold vertical playhead cursor in lockstep with cosmic-time scrubber
+      const curX = xFor(tClamped);
+      ctx.strokeStyle = isLight ? '#9a6700' : '#f6c86a';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(curX, padT - 2);
+      ctx.lineTo(curX, padT + ph + 2);
+      ctx.stroke();
+
+      // Highlight dots on both curves at current fractional t_float
+      const ay = yFor(aCur, aMin, aMax);
+      const by = yFor(bCur, bMin, bMax);
+      for (const [cy, col] of [
+        [ay, sp.aColor],
+        [by, sp.bColor],
+      ] as const) {
+        ctx.beginPath();
+        ctx.arc(curX, cy, 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.strokeStyle = isLight ? '#ffffff' : '#0b0e16';
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }
+  }
+
+  private buildExportTimestamps(): number[] {
+    const maxT = this.maxT();
+    const step = this.smoothSubframes ? 0.5 : 1.0;
+    const out: number[] = [];
+    for (let t = 0; t <= maxT + 1e-6; t += step) {
+      out.push(Number(Math.min(maxT, t).toFixed(3)));
+    }
+    return out;
+  }
+
+  private setExportBusy(busy: boolean, statusText = ''): void {
+    this.exporting = busy;
+    this.exportStatusEl.textContent = statusText;
+    this.el
+      .querySelectorAll<HTMLButtonElement>(
+        '[data-action="export-webm"], [data-action="export-gif"], [data-action="export-pngs"]',
+      )
+      .forEach((b) => {
+        b.disabled = busy;
+      });
+  }
+
+  private async fetchAllExportFrames(timestamps: number[]): Promise<TimeSeriesFrameResponse[]> {
+    const frames: TimeSeriesFrameResponse[] = [];
+    for (let i = 0; i < timestamps.length; i++) {
+      this.exportStatusEl.textContent = `Rendering ${i + 1}/${timestamps.length}...`;
+      const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          t_float: timestamps[i],
+          field: this.field,
+          view: this.view,
+          include_slice: false,
+        }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} at t=${timestamps[i]}`);
+      frames.push((await resp.json()) as TimeSeriesFrameResponse);
+    }
+    return frames;
+  }
+
+  /**
+   * 1-Click Pure-TypeScript Animated GIF89a export with burned-in z, t_lb, kpc scale bar, and colorbar.
+   */
+  async exportAnimatedGif(): Promise<Uint8Array | null> {
+    if (this.exporting || !this.manifest) return null;
+    this.stopPlayback();
+    this.setExportBusy(true, 'Preparing GIF89a...');
+    try {
+      const timestamps = this.buildExportTimestamps();
+      const frames = await this.fetchAllExportFrames(timestamps);
+      const exportW = 480;
+      const exportH = 420;
+      const scratch = document.createElement('canvas');
+      scratch.width = exportW;
+      scratch.height = exportH;
+      const sctx = scratch.getContext('2d')!;
+      const delayMs = Math.max(50, Math.round(1000 / Math.min(15, this.fps)));
+
+      const gifFrames: GifFrameInput[] = [];
+      for (let i = 0; i < frames.length; i++) {
+        this.exportStatusEl.textContent = `Encoding GIF ${i + 1}/${frames.length}...`;
+        this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
+        const rgba = sctx.getImageData(0, 0, exportW, exportH).data;
+        gifFrames.push({ rgba, delayMs });
+      }
+
+      const bytes = encodeAnimatedGif89a(exportW, exportH, gifFrames);
+      (window as unknown as Record<string, unknown>).__cgsTimeSeriesLastGifBytes = bytes;
+      const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' });
+      const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.gif`;
+      downloadBlob(fname, blob);
+      uisfx.play('select');
+      this.options.onNotify?.(
+        'Exported Animated GIF89a',
+        `${fname} (${frames.length} frames, ${(bytes.length / 1024).toFixed(1)} KB)`,
+      );
+      return bytes;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.options.onNotify?.('GIF export failed', msg);
+      return null;
+    } finally {
+      this.setExportBusy(false, '');
+    }
+  }
+
+  /**
+   * 1-Click WebM movie export using `canvas.captureStream` + `MediaRecorder`.
+   */
+  async exportWebM(): Promise<void> {
+    if (this.exporting || !this.manifest) return;
+    if (typeof MediaRecorder === 'undefined' || typeof this.mainCanvas.captureStream !== 'function') {
+      this.options.onNotify?.(
+        'WebM MediaRecorder unavailable',
+        'Use Export GIF or Export PNGs in this browser',
+      );
+      return;
+    }
+    this.stopPlayback();
+    this.setExportBusy(true, 'Recording WebM...');
+    try {
+      const timestamps = this.buildExportTimestamps();
+      const frames = await this.fetchAllExportFrames(timestamps);
+      const exportW = 640;
+      const exportH = 540;
+      const scratch = document.createElement('canvas');
+      scratch.width = exportW;
+      scratch.height = exportH;
+
+      const mimeCandidates = [
+        'video/webm;codecs=vp9',
+        'video/webm;codecs=vp8',
+        'video/webm',
+      ];
+      const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
+      const stream = scratch.captureStream(this.fps);
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+      const chunks: BlobPart[] = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      const done = new Promise<Blob>((resolve) => {
+        recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
+      });
+
+      recorder.start();
+      const frameDelay = Math.max(40, Math.round(1000 / this.fps));
+      for (let i = 0; i < frames.length; i++) {
+        this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
+        this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
+        await new Promise((r) => window.setTimeout(r, frameDelay));
+      }
+      recorder.stop();
+      const blob = await done;
+      const fname = `cgs_evolution_${this.preset}_${this.field}_${this.view}.webm`;
+      downloadBlob(fname, blob);
+      uisfx.play('select');
+      this.options.onNotify?.(
+        'Exported WebM Movie',
+        `${fname} (${frames.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.options.onNotify?.('WebM export failed', msg);
+    } finally {
+      this.setExportBusy(false, '');
+    }
+  }
+
+  /**
+   * 1-Click numbered crisp PNG frame bundle export as an uncompressed ZIP archive.
+   */
+  async exportPngFrames(): Promise<void> {
+    if (this.exporting || !this.manifest) return;
+    this.stopPlayback();
+    this.setExportBusy(true, 'Exporting PNG frames...');
+    try {
+      const timestamps = this.buildExportTimestamps();
+      const frames = await this.fetchAllExportFrames(timestamps);
+      const exportW = 720;
+      const exportH = 620;
+      const scratch = document.createElement('canvas');
+      scratch.width = exportW;
+      scratch.height = exportH;
+
+      const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
+      for (let i = 0; i < frames.length; i++) {
+        this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
+        this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
+        const pngBlob = await new Promise<Blob | null>((resolve) =>
+          scratch.toBlob((b) => resolve(b), 'image/png'),
+        );
+        if (!pngBlob) continue;
+        const buf = new Uint8Array(await pngBlob.arrayBuffer());
+        const idxStr = String(i).padStart(3, '0');
+        const zStr = frames[i].redshift.toFixed(2).replace('.', 'p');
+        zipEntries.push({
+          name: `frame_${idxStr}_z${zStr}_${this.field}_${this.view}.png`,
+          data: buf,
+        });
+      }
+
+      const zipBytes = buildZipArchive(zipEntries);
+      const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
+      const fname = `cgs_evolution_pngs_${this.preset}_${this.field}_${this.view}.zip`;
+      downloadBlob(fname, blob);
+      uisfx.play('select');
+      this.options.onNotify?.(
+        'Exported PNG Frame Bundle',
+        `${fname} (${zipEntries.length} crisp PNG frames)`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.options.onNotify?.('PNG frame export failed', msg);
+    } finally {
+      this.setExportBusy(false, '');
+    }
+  }
+}

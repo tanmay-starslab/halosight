@@ -6,9 +6,10 @@
 
 use cgs_core::{
     compute_kinematics, compute_radial_ensemble_stats, format_radial_ensemble_csv,
-    format_radial_ensemble_latex, synthesize_all_16_ions, voxelize_cube, EnsembleSightlineSample,
-    GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex, SpectrumKinematics,
-    SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
+    format_radial_ensemble_latex, synthesize_all_16_ions, synthesize_all_16_ions_scalar,
+    voxelize_cube, DerivedCacheKey, DerivedDiskCache, EnsembleSightlineSample, GasSnapshot, IonId,
+    RadialEnsembleStats, RaySpec, SpatialIndex, SpectrumKinematics, SynthesisConfig, VolumeField,
+    VolumeRequest, ENGINE_VERSION,
 };
 use cgs_server::{serve, AppState};
 use clap::{Parser, Subcommand};
@@ -46,14 +47,17 @@ enum Commands {
         #[arg(long, default_value = ".cgs-cache")]
         cache_dir: String,
     },
-    /// Run performance benchmarks for KD-tree build, native raycast + 16-ion Voigt, and N^3 TEMET voxelization.
+    /// Run performance benchmarks for KD-tree build, native raycast + 16-ion Voigt, N^3 M4 voxelization, and derived cache.
     Bench {
         /// Number of unstructured gas cells in synthetic CGM halo.
-        #[arg(short, long, default_value_t = 200_000)]
+        #[arg(short, long, default_value_t = 100_000)]
         cells: usize,
         /// Voxel cube resolution N (N^3).
         #[arg(short, long, default_value_t = 128)]
         resolution: usize,
+        /// Emit machine-readable JSON benchmark report.
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
     /// Trace a single 3D sightline and print 16-ion column densities & equivalent widths.
     Raycast {
@@ -415,18 +419,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serve(&bind, state).await?;
         }
 
-        Commands::Bench { cells, resolution } => {
-            println!("=== Cosmic Gas Studio v{ENGINE_VERSION} Benchmark ===");
+        Commands::Bench {
+            cells,
+            resolution,
+            json,
+        } => {
             let t0 = Instant::now();
             let mut snap = GasSnapshot::generate_synthetic_cgm(cells, 42);
             let eeos_count = snap.apply_eeos_cold_phase();
             let gen_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "Snapshot:   {cells} cells generated + eEOS ({eeos_count} cold cells) in {gen_ms:.2} ms"
-            );
 
             let idx = SpatialIndex::build(&snap);
-            println!("KD-Tree:    built in {:.2} ms", idx.build_ms);
 
             let ray = RaySpec {
                 origin_kpc: [25.0, 5.0, -200.0],
@@ -437,24 +440,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 redshift: Some(0.0),
             };
             let rc = idx.cast_ray(&snap, &ray);
-            println!(
-                "Raycast:    {:.2} ms ({} Voronoi cells intersected, log10(NH) = {:.2})",
-                rc.elapsed_ms,
-                rc.samples.len(),
-                rc.total_nh_cm2.max(1.0).log10()
-            );
 
-            let cfg = SynthesisConfig::default();
-            let t_v = Instant::now();
-            let spectra = synthesize_all_16_ions(&rc.samples, &cfg);
-            let voigt_ms = t_v.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "16-Ion FP64 Voigt + LSF + Noise: {:.2} ms ({} ions x {} px)",
-                voigt_ms,
-                spectra.len(),
-                cfg.num_pixels
-            );
+            // Benchmark 16-ion Voigt scalar vs 4-wide SoA batch (multiple iterations for stable timing)
+            let cfg = SynthesisConfig {
+                num_pixels: 1201,
+                ..SynthesisConfig::default()
+            };
+            let voigt_iters = 5usize;
+            // Warmup Weideman table + thread pool
+            let ref_spectra = synthesize_all_16_ions_scalar(&rc.samples, &cfg);
+            let batch_spectra = synthesize_all_16_ions(&rc.samples, &cfg);
 
+            let mut max_tau_err = 0.0_f64;
+            for (b, s) in batch_spectra.iter().zip(ref_spectra.iter()) {
+                for (&tb, &ts) in b.tau.iter().zip(s.tau.iter()) {
+                    let err = (tb - ts).abs();
+                    if err > max_tau_err {
+                        max_tau_err = err;
+                    }
+                }
+            }
+
+            let t_scalar = Instant::now();
+            for _ in 0..voigt_iters {
+                std::hint::black_box(synthesize_all_16_ions_scalar(&rc.samples, &cfg));
+            }
+            let voigt_scalar_ms = (t_scalar.elapsed().as_secs_f64() * 1000.0) / voigt_iters as f64;
+
+            let t_batch = Instant::now();
+            for _ in 0..voigt_iters {
+                std::hint::black_box(synthesize_all_16_ions(&rc.samples, &cfg));
+            }
+            let voigt_batch_ms = (t_batch.elapsed().as_secs_f64() * 1000.0) / voigt_iters as f64;
+            let voigt_speedup = voigt_scalar_ms / voigt_batch_ms.max(1e-6);
+
+            let mut vox_results = Vec::new();
+            let mut nh_cube_bytes = Vec::new();
             for field in [VolumeField::NH, VolumeField::Pth, VolumeField::K, VolumeField::Tcool] {
                 let vreq = VolumeRequest {
                     center_kpc: [0.0, 0.0, 0.0],
@@ -464,9 +485,103 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     redshift: Some(0.0),
                 };
                 let cube = voxelize_cube(&snap, &idx, &vreq);
+                if field == VolumeField::NH {
+                    nh_cube_bytes = cube.to_u8_quantized();
+                }
+                let mcells_s = (cube.active_cells_used as f64 / 1e6) / (cube.elapsed_ms / 1000.0).max(1e-6);
+                vox_results.push(serde_json::json!({
+                    "field": field.canonical_name(),
+                    "elapsed_ms": (cube.elapsed_ms * 100.0).round() / 100.0,
+                    "active_cells": cube.active_cells_used,
+                    "mcells_per_sec": (mcells_s * 100.0).round() / 100.0,
+                    "min_val": cube.min_val,
+                    "max_val": cube.max_val,
+                    "units": cube.units,
+                }));
+            }
+
+            // Benchmark persistent derived disk LRU cache write + hit latency
+            let bench_cache_dir = std::env::temp_dir().join(format!(
+                "cgs-cli-bench-cache-{}",
+                std::process::id()
+            ));
+            let dcache = DerivedDiskCache::new(&bench_cache_dir);
+            let dkey = DerivedCacheKey::from_parts(
+                "bench-demo-cgm",
+                cells as u64,
+                1,
+                format!("n={resolution}|field=nH"),
+            );
+            let t_cw = Instant::now();
+            dcache.put(&dkey, &nh_cube_bytes)?;
+            let derived_write_ms = t_cw.elapsed().as_secs_f64() * 1000.0;
+
+            let t_ch = Instant::now();
+            let hit = dcache.get(&dkey).unwrap_or_default();
+            let derived_hit_ms = t_ch.elapsed().as_secs_f64() * 1000.0;
+            let derived_bytes = hit.len();
+            let _ = std::fs::remove_dir_all(&bench_cache_dir);
+
+            let nh_elapsed_ms = vox_results[0]["elapsed_ms"].as_f64().unwrap_or(0.0);
+            let nh_mcells_s = vox_results[0]["mcells_per_sec"].as_f64().unwrap_or(0.0);
+
+            if json {
+                let report = serde_json::json!({
+                    "version": ENGINE_VERSION,
+                    "cells": cells,
+                    "eeos_cold_cells": eeos_count,
+                    "snapshot_gen_ms": (gen_ms * 100.0).round() / 100.0,
+                    "kdtree_build_ms": (idx.build_ms * 100.0).round() / 100.0,
+                    "raycast_ms": (rc.elapsed_ms * 100.0).round() / 100.0,
+                    "raycast_cells": rc.samples.len(),
+                    "voigt": {
+                        "ions": batch_spectra.len(),
+                        "pixels": cfg.num_pixels,
+                        "scalar_ms": (voigt_scalar_ms * 1000.0).round() / 1000.0,
+                        "batch_ms": (voigt_batch_ms * 1000.0).round() / 1000.0,
+                        "speedup": (voigt_speedup * 100.0).round() / 100.0,
+                        "max_tau_abs_err": max_tau_err,
+                    },
+                    "voxelization": {
+                        "resolution": resolution,
+                        "voxels": resolution * resolution * resolution,
+                        "nh_ms": nh_elapsed_ms,
+                        "nh_mcells_per_sec": nh_mcells_s,
+                        "fields": vox_results,
+                    },
+                    "derived_cache": {
+                        "payload_bytes": derived_bytes,
+                        "write_ms": (derived_write_ms * 1000.0).round() / 1000.0,
+                        "hit_ms": (derived_hit_ms * 1000.0).round() / 1000.0,
+                    }
+                });
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("=== Cosmic Gas Studio v{ENGINE_VERSION} Benchmark ===");
                 println!(
-                    "Voxelize {resolution}^3 [{:?}]: {:.2} ms ({} active cells, range [{:.2}, {:.2}] {})",
-                    field, cube.elapsed_ms, cube.active_cells_used, cube.min_val, cube.max_val, cube.units
+                    "Snapshot:     {cells} cells + eEOS ({eeos_count} cold) in {gen_ms:.2} ms"
+                );
+                println!("KD-Tree:      built in {:.2} ms", idx.build_ms);
+                println!(
+                    "Raycast:      {:.2} ms ({} Voronoi cells, log10(NH) = {:.2})",
+                    rc.elapsed_ms,
+                    rc.samples.len(),
+                    rc.total_nh_cm2.max(1.0).log10()
+                );
+                println!(
+                    "16-Ion Voigt: scalar={voigt_scalar_ms:.2} ms | batch4={voigt_batch_ms:.2} ms | speedup={voigt_speedup:.2}x (max |d_tau| = {max_tau_err:.2e})"
+                );
+                for v in &vox_results {
+                    println!(
+                        "Voxelize {resolution}^3 [{}]: {:.2} ms ({:.2} Mcells/s, {} active cells)",
+                        v["field"].as_str().unwrap_or(""),
+                        v["elapsed_ms"].as_f64().unwrap_or(0.0),
+                        v["mcells_per_sec"].as_f64().unwrap_or(0.0),
+                        v["active_cells"].as_u64().unwrap_or(0),
+                    );
+                }
+                println!(
+                    "Derived Cache: write={derived_write_ms:.2} ms | hit={derived_hit_ms:.3} ms ({derived_bytes} bytes)"
                 );
             }
         }
