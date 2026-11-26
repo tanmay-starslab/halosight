@@ -109,6 +109,32 @@ export interface DopplerRayProfile {
   vMaxKms?: number;
 }
 
+export interface AdaptiveLodBrick3D {
+  node_id: number;
+  depth: number;
+  center_kpc: [number, number, number];
+  half_size_kpc: number;
+  gradient_score: number;
+  peak_val: number;
+  is_hotspot: boolean;
+}
+
+export interface AdaptiveLodViewportState {
+  wireframeEnabled: boolean;
+  progressiveStreaming: boolean;
+  refinementMode: 'simulation_driven' | 'origin_pinned';
+  vramBudgetMb: number;
+  beerLambertStepRefKpc: number;
+  domainHalfSizeKpc: number;
+  bricks: AdaptiveLodBrick3D[];
+  focusHotspot?: {
+    node_id: number;
+    center_kpc: [number, number, number];
+    half_size_kpc: number;
+    label: string;
+  } | null;
+}
+
 function ensureCameraPresetStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(CAM_PRESET_STYLE_ID)) return;
   const style = document.createElement('style');
@@ -306,6 +332,7 @@ export class Viewport3D {
   private pendingDopplerRayEnabled: boolean | null = null;
   private pendingLocalSurvey: { entries: HostedSightlineEntry[]; activeId: string | null } | null = null;
   private pendingSubsetMask: Record<string, unknown> | null = null;
+  private pendingAdaptiveLod: AdaptiveLodViewportState | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -341,6 +368,7 @@ export class Viewport3D {
   private onDopplerProfileEventBound: (ev: Event) => void;
   private onBrushParcelEventBound: (ev: Event) => void;
   private onSubsetMaskEventBound: (ev: Event) => void;
+  private onAdaptiveLodEventBound: (ev: Event) => void;
   private onLocalResEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
   private unsubSettings: () => void;
@@ -430,6 +458,12 @@ export class Viewport3D {
       this.setSubsetMask(d);
     };
     window.addEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
+
+    this.onAdaptiveLodEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<AdaptiveLodViewportState | null>).detail ?? null;
+      if (d) this.setAdaptiveLodState(d);
+    };
+    window.addEventListener('cgs:set-adaptive-lod', this.onAdaptiveLodEventBound);
 
     this.onLocalResEventBound = (ev: Event) => {
       const d = (ev as CustomEvent<{ n?: number } | null>).detail;
@@ -923,6 +957,12 @@ export class Viewport3D {
     if (this.pendingSubsetMask) {
       this.post(this.pendingSubsetMask);
     }
+    if (this.pendingAdaptiveLod) {
+      this.post({
+        type: 'cgs:set-adaptive-lod',
+        ...this.pendingAdaptiveLod,
+      });
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -956,6 +996,19 @@ export class Viewport3D {
     };
     this.pendingSubsetMask = payload;
     this.post(payload);
+  }
+
+  /** Sync Wave 53A Adaptive Spatial LOD 3D brick wireframe overlay & streaming metadata. */
+  setAdaptiveLodState(state: AdaptiveLodViewportState): void {
+    this.pendingAdaptiveLod = state;
+    this.post({
+      type: 'cgs:set-adaptive-lod',
+      ...state,
+    });
+  }
+
+  getAdaptiveLodState(): AdaptiveLodViewportState | null {
+    return this.pendingAdaptiveLod;
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -1458,8 +1511,10 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
     window.removeEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
     window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
+    window.removeEventListener('cgs:set-adaptive-lod', this.onAdaptiveLodEventBound);
     window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
     this.pendingSubsetMask = null;
+    this.pendingAdaptiveLod = null;
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingExplorerLayer = null;

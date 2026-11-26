@@ -140,6 +140,7 @@ export interface CommandPaletteActions {
   onToggleNotebookConsole?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
+  onOpenAdaptiveLod?: () => void;
   onOpenLyaMcrt?: () => void;
   onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
@@ -548,6 +549,15 @@ export class CommandPalette {
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Adaptive Spatial LOD Studio (SVO & Brick Atlas)',
+      'Simulation-driven Sparse Voxel Octree, 18^3 ghost-apron bricks, empty-space skipping & 3D brick wireframe',
+      'adaptive spatial lod svo sparse voxel octree brick atlas ghost apron frustum streaming empty space skipping beer lambert vram hotspots wireframe',
+      32,
+      () => this.extraActions.onOpenAdaptiveLod?.(),
     );
     this.pushItem(
       items,
