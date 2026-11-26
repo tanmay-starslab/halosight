@@ -38,6 +38,11 @@ export interface TopHeaderActions {
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenFigureComposer?: () => void;
+  onApplyWorkspacePreset?: (presetId: string) => void;
+  onSaveWorkspacePreset?: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
@@ -123,6 +128,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="save-png">
                 <span>Save 3D Snapshot (PNG)</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-figure-composer">
+                <span>Publication Figure Composer…</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="check-updates">
@@ -260,6 +268,38 @@ export class TopHeader {
                   <span class="menu-check" data-layout-check="spectra"></span>
                   <span class="menu-kbd">Alt+3</span>
                 </span>
+              </button>
+              <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="preset-spectroscopy-lab">
+                <span>Preset: Spectroscopy Lab</span>
+                <span class="menu-check" data-preset-check="spectroscopy-lab"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="preset-cluster-icm-xray">
+                <span>Preset: Cluster ICM / X-Ray</span>
+                <span class="menu-check" data-preset-check="cluster-icm-xray"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="preset-catalog-explorer">
+                <span>Preset: Catalog Explorer</span>
+                <span class="menu-check" data-preset-check="catalog-explorer"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="preset-3d-presentation">
+                <span>Preset: 3D Presentation</span>
+                <span class="menu-check" data-preset-check="3d-presentation"></span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="preset-save-current">
+                <span>Save Current Layout…</span>
+              </button>
+              <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="open-figure-composer">
+                <span>Publication Figure Composer…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="undo-nav">
+                <span>Undo View / Navigation</span>
+                <span class="menu-kbd">⌘Z</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="redo-nav">
+                <span>Redo View / Navigation</span>
+                <span class="menu-kbd">⇧⌘Z</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-palette">
@@ -733,6 +773,30 @@ export class TopHeader {
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
         break;
+      case 'open-figure-composer':
+        this.actions.onOpenFigureComposer?.();
+        break;
+      case 'preset-spectroscopy-lab':
+        this.actions.onApplyWorkspacePreset?.('spectroscopy-lab');
+        break;
+      case 'preset-cluster-icm-xray':
+        this.actions.onApplyWorkspacePreset?.('cluster-icm-xray');
+        break;
+      case 'preset-catalog-explorer':
+        this.actions.onApplyWorkspacePreset?.('catalog-explorer');
+        break;
+      case 'preset-3d-presentation':
+        this.actions.onApplyWorkspacePreset?.('3d-presentation');
+        break;
+      case 'preset-save-current':
+        this.actions.onSaveWorkspacePreset?.();
+        break;
+      case 'undo-nav':
+        this.actions.onUndo?.();
+        break;
+      case 'redo-nav':
+        this.actions.onRedo?.();
+        break;
       case 'open-ifu-viewer':
         this.actions.onOpenIfuViewer?.();
         break;
@@ -839,5 +903,11 @@ export class TopHeader {
     if (!this.askBtn) return;
     this.askBtn.classList.toggle('active', open);
     this.askBtn.setAttribute('aria-expanded', String(open));
+  }
+
+  syncActivePreset(presetId: string | null): void {
+    this.el.querySelectorAll<HTMLElement>('[data-preset-check]').forEach((node) => {
+      node.textContent = presetId && node.dataset.presetCheck === presetId ? '✓' : '';
+    });
   }
 }

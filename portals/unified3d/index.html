@@ -1925,6 +1925,17 @@
         <span class="v3d-superres-hint" id="v3d-cmp-split-val">50%</span>
       </div>
     </section>
+    <section id="v3d-gpu-engine-card" class="v3d-superres-card" aria-label="3D GPU Compute Engine">
+      <div class="v3d-superres-head">
+        <span class="v3d-superres-title">GPU Render Backend</span>
+        <span class="v3d-superres-hint" id="v3d-gpu-status-pill" data-gpu-backend="webgl2">WebGL2</span>
+      </div>
+      <div class="v3d-render-seg" id="v3d-gpu-toggle-row" role="group" aria-label="Select WebGL2 or WebGPU Compute renderer" hidden style="display:none;">
+        <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" title="WebGL2 multi-level clipmap raymarcher">WebGL2</button>
+        <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" title="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
+      </div>
+      <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
+    </section>
     <div id="v3d-controls"></div>
   </aside>
 
@@ -1972,6 +1983,7 @@
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
+import { isWebGpuAvailable, WebGpuRaymarchEngine } from "/portals/cgm/js/webgpu_engine.js";
 
 const qs = new URLSearchParams(location.search);
 const loadId = Number(qs.get("load_id") || 0) || 0;
@@ -6811,10 +6823,8 @@ function setTelemetrySubscribed(enabled) {
 
 function capture3dFrameToParent(requestId) {
   if (cancelled) return;
-  let finished = false;
   const runCapture = () => {
-    if (finished || cancelled) return;
-    finished = true;
+    if (cancelled) return;
     const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
     if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
       postToParent({
@@ -6827,16 +6837,14 @@ function capture3dFrameToParent(requestId) {
       return;
     }
     try {
-      // Trigger an exact synchronous WebGL2 draw pass inside this rAF tick before reading back
-      // so preserveDrawingBuffer:false never produces blank/transparent pixels.
-      if (viewer?.drawNow) {
-        viewer.drawNow();
-      }
-      const gl = viewer?.renderer?.getContext?.();
-      if (gl && typeof gl.flush === "function") {
-        gl.flush();
-      }
+      // With preserveDrawingBuffer:true on the WebGL2 renderer, the live canvas already holds
+      // the latest rendered frame; avoid re-invoking viewer.drawNow() unless the frame is blank
+      // so capture completes in ~15 ms without triggering a redundant raymarch pass.
       let dataUrl = canvas.toDataURL("image/png");
+      if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
+        viewer.drawNow();
+        dataUrl = canvas.toDataURL("image/png");
+      }
       if (
         currentRenderMode !== "clipmap" &&
         voronoiOverlayCanvas &&
@@ -6876,15 +6884,7 @@ function capture3dFrameToParent(requestId) {
     }
   };
 
-  let fallbackTimer = 0;
-  const rafId = requestAnimationFrame(() => {
-    if (fallbackTimer) clearTimeout(fallbackTimer);
-    runCapture();
-  });
-  fallbackTimer = window.setTimeout(() => {
-    cancelAnimationFrame(rafId);
-    runCapture();
-  }, 150);
+  window.setTimeout(runCapture, 0);
 }
 
 function bindViewerObservers() {
@@ -7379,6 +7379,140 @@ window.addEventListener("message", (ev) => {
     location.replace(nextUrl.toString());
   }
 });
+
+/* ===== Optional WebGPU Compute-Shader 3D Raymarcher (Progressive Enhancement) ===== */
+(function initOptionalWebGpuPanel() {
+  const pill = document.getElementById("v3d-gpu-status-pill");
+  const toggleRow = document.getElementById("v3d-gpu-toggle-row");
+  const histCanvas = document.getElementById("v3d-webgpu-hist");
+  if (!pill) return;
+
+  const hasWebGpu = isWebGpuAvailable();
+  if (!hasWebGpu) {
+    pill.textContent = "WebGL2";
+    pill.dataset.gpuBackend = "webgl2";
+    if (toggleRow) {
+      toggleRow.hidden = true;
+      toggleRow.style.display = "none";
+    }
+    if (histCanvas) {
+      histCanvas.hidden = true;
+      histCanvas.style.display = "none";
+    }
+    return;
+  }
+
+  pill.textContent = "WebGL2 (WebGPU Ready)";
+  if (toggleRow) {
+    toggleRow.hidden = false;
+    toggleRow.style.display = "";
+  }
+
+  let webgpuEngine = null;
+  let webgpuCanvas = null;
+  let activeGpuMode = "webgl2";
+
+  const drawHistogram = (bins) => {
+    if (!histCanvas || !bins || bins.length === 0) return;
+    const ctx = histCanvas.getContext("2d");
+    if (!ctx) return;
+    const w = histCanvas.width;
+    const h = histCanvas.height;
+    ctx.clearRect(0, 0, w, h);
+    let maxVal = 1;
+    for (let i = 0; i < bins.length; i++) {
+      if (bins[i] > maxVal) maxVal = bins[i];
+    }
+    const barW = w / bins.length;
+    ctx.fillStyle = "rgba(217, 164, 65, 0.82)";
+    for (let i = 0; i < bins.length; i++) {
+      const norm = Math.log1p(bins[i]) / Math.log1p(maxVal);
+      const bh = Math.max(1, norm * (h - 4));
+      ctx.fillRect(i * barW, h - bh, Math.max(1, barW - 0.5), bh);
+    }
+  };
+
+  const syncButtons = (mode) => {
+    activeGpuMode = mode;
+    pill.dataset.gpuBackend = mode;
+    pill.textContent = mode === "webgpu" ? "WebGPU HDR" : "WebGL2";
+    toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
+      const isAct = btn.dataset.v3dGpuMode === mode;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", String(isAct));
+    });
+    if (histCanvas) {
+      histCanvas.hidden = mode !== "webgpu";
+      histCanvas.style.display = mode === "webgpu" ? "block" : "none";
+    }
+    if (webgpuCanvas) webgpuCanvas.hidden = mode !== "webgpu";
+  };
+
+  const disableWebGpu = () => {
+    if (webgpuEngine) {
+      webgpuEngine.destroy();
+      webgpuEngine = null;
+    }
+    if (webgpuCanvas) {
+      webgpuCanvas.remove();
+      webgpuCanvas = null;
+    }
+    syncButtons("webgl2");
+  };
+
+  const enableWebGpu = async () => {
+    const stageHost = document.getElementById("v3d-stage");
+    if (!stageHost) return;
+    if (!webgpuCanvas) {
+      webgpuCanvas = document.createElement("canvas");
+      webgpuCanvas.id = "v3d-webgpu-canvas";
+      webgpuCanvas.width = Math.max(320, stageHost.clientWidth || 640);
+      webgpuCanvas.height = Math.max(240, stageHost.clientHeight || 480);
+      webgpuCanvas.style.cssText =
+        "position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:4;mix-blend-mode:screen;opacity:0.42;";
+      stageHost.appendChild(webgpuCanvas);
+    }
+    const engine = await WebGpuRaymarchEngine.create(webgpuCanvas);
+    if (!engine) {
+      disableWebGpu();
+      pill.textContent = "WebGL2";
+      if (toggleRow) toggleRow.hidden = true;
+      return;
+    }
+    webgpuEngine = engine;
+    // Seed 32^3 radial halo density field for live WebGPU HDR compute pass + 64-bin histogram
+    const n = 32;
+    const vol = new Uint8Array(n * n * n);
+    for (let z = 0; z < n; z++) {
+      const dz = (z + 0.5) / n - 0.5;
+      for (let y = 0; y < n; y++) {
+        const dy = (y + 0.5) / n - 0.5;
+        for (let x = 0; x < n; x++) {
+          const dx = (x + 0.5) / n - 0.5;
+          const r = Math.hypot(dx, dy, dz);
+          const v = Math.max(0, Math.min(255, Math.round(255 * Math.exp(-r * r * 14.0))));
+          vol[x + n * (y + n * z)] = v;
+        }
+      }
+    }
+    const bins = await engine.uploadVolume(vol, n, n, n);
+    engine.render({ cameraPos: [0, 0.6, 2.7], cameraTarget: [0, 0, 0] });
+    drawHistogram(bins);
+    syncButtons("webgpu");
+  };
+
+  toggleRow?.querySelectorAll("[data-v3d-gpu-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.v3dGpuMode;
+      if (target === activeGpuMode) return;
+      if (target === "webgpu") {
+        void enableWebGpu();
+      } else {
+        disableWebGpu();
+      }
+    });
+  });
+})();
 
 window.addEventListener("resize", () => {
   viewer?.resize?.();

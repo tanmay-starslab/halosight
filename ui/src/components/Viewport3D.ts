@@ -817,6 +817,11 @@ export class Viewport3D {
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
+    if (this.pendingCaptures.size > 0) {
+      for (const reqId of this.pendingCaptures.keys()) {
+        this.postRaw({ type: 'cgs:capture-frame', requestId: reqId });
+      }
+    }
   }
 
   /** Forward Rayon-parallel local survey sightline endpoints to the 3D viewport. */
@@ -1202,7 +1207,7 @@ export class Viewport3D {
     return this.dopplerRayEnabled;
   }
 
-  captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
+  captureFrameDataUrl(timeoutMs = 5000): Promise<string | null> {
     if (!this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
     }
@@ -1216,6 +1221,9 @@ export class Viewport3D {
         }
       }, timeoutMs);
       this.pendingCaptures.set(requestId, { resolve, timer });
+      // Always send immediately so live WebGL2 frames can be captured as soon as L0 renders
+      // (even before full S1/L2 streaming completes and emits cgs-unified3d-ready).
+      // syncLiveStateAfterReady() will also replay any still-pending request once ready fires.
       this.postRaw({ type: 'cgs:capture-frame', requestId });
     });
   }
