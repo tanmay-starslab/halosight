@@ -17,6 +17,7 @@ pub mod regions_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
 
@@ -247,6 +248,7 @@ pub struct AppState {
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_timeseries: Arc<RwLock<Option<cgs_core::timeseries::TimeSeriesSession>>>,
     pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
+    pub vo_staged: Arc<RwLock<vo_api::VoStagedStore>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
@@ -289,6 +291,7 @@ impl AppState {
             active_ifu: Arc::new(RwLock::new(None)),
             active_timeseries: Arc::new(RwLock::new(None)),
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
+            vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
@@ -719,6 +722,23 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
         .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
+        .route("/api/vo/votable", post(vo_api::vo_votable_handler))
+        .route("/api/export/votable", post(vo_api::vo_votable_handler))
+        .route("/api/vo/votable/parse", post(vo_api::vo_votable_parse_handler))
+        .route("/api/vo/samp/status", get(vo_api::vo_samp_status_handler))
+        .route("/api/samp/status", get(vo_api::vo_samp_status_handler))
+        .route("/api/vo/samp/broadcast", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/vo/samp/send", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/samp/broadcast", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/vo/samp/staged/{id}", get(vo_api::vo_samp_staged_handler))
+        .route("/api/vo/temp/{id}", get(vo_api::vo_samp_staged_handler))
+        .route("/api/vo/session/export", post(vo_api::vo_session_export_handler))
+        .route("/api/session/export", post(vo_api::vo_session_export_handler))
+        .route("/api/session/bundle", post(vo_api::vo_session_export_handler))
+        .route("/api/vo/session/validate", post(vo_api::vo_session_validate_handler))
+        .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
+        .route("/api/vo/citations", post(vo_api::vo_citations_handler))
+        .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))

@@ -52,6 +52,7 @@ pub mod snapshot;
 pub mod stretch;
 pub mod survey;
 pub mod timeseries;
+pub mod vo_interop;
 pub mod voigt;
 pub mod voigt_fit;
 pub mod volume;
@@ -239,6 +240,19 @@ pub use timeseries::{
     TimeSeriesFrameResponse, TimeSeriesManifestResponse, TimeSeriesMetricTrack,
     TimeSeriesOpenRequest, TimeSeriesPreset, TimeSeriesSequence, TimeSeriesSession, TimeSeriesView,
     DEFAULT_GRID_SIZE, DEFAULT_MAX_CACHED_FRAMES, MAX_CACHED_FRAMES, MIN_CACHED_FRAMES,
+};
+pub use vo_interop::{
+    absorber_summary_rows_from_spectra, build_absorber_summary_votable,
+    build_catalog_table_votable, build_dynamic_catalog_votable, build_radial_profiles_votable,
+    build_samp_message, build_voigt_components_votable, build_xmlrpc_call, build_xmlrpc_response,
+    compute_session_fingerprint, escape_xml, export_session_bundle, generate_citations,
+    infer_column_ucd_unit, parse_samp_lockfile, parse_votable_xml, parse_xmlrpc_response,
+    unescape_xml, validate_loopback_samp_url, validate_session_bundle, voigt_rows_from_spectra,
+    write_votable_xml, AbsorberSummaryRow, BibtexEntry, CgsSessionBundleV1, CitationContext,
+    CitationsBundle, SampLockfile, SessionCameraState, SessionInstrumentState,
+    SessionSightlineState, SessionStatePayload, SessionValidationReport, VoigtComponentRow,
+    VotableCoosys, VotableDatatype, VotableDocument, VotableField, VotableParam, XmlRpcValue,
+    SESSION_BUNDLE_SCHEMA, SESSION_BUNDLE_VERSION, VOTABLE_VERSION, VOTABLE_XMLNS,
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
