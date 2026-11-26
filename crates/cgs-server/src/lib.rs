@@ -4,6 +4,7 @@ pub mod cache;
 pub mod chat;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod tng_api;
 
 use axum::{
     extract::{
@@ -226,6 +227,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
+    pub tng_api: tng_api::TngApiConfig,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -260,6 +262,7 @@ impl AppState {
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
+            tng_api: tng_api::TngApiConfig::from_env(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -295,6 +298,12 @@ impl AppState {
     /// Override the Ask Claude chat proxy state (useful for tests or custom rate limits).
     pub fn with_chat_state(mut self, chat: chat::ChatState) -> Self {
         self.chat = chat;
+        self
+    }
+
+    /// Override the IllustrisTNG Web API configuration (useful for mock-server tests).
+    pub fn with_tng_api_config(mut self, cfg: tng_api::TngApiConfig) -> Self {
+        self.tng_api = cfg;
         self
     }
 
@@ -567,6 +576,13 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
+        .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
+        .route("/api/tng/search", post(tng_api::tng_search_handler))
+        .route(
+            "/api/tng/fetch-cutout",
+            post(tng_api::tng_fetch_cutout_handler),
+        )
+        .route("/api/tng/fetch-tree", post(tng_api::tng_fetch_tree_handler))
         .route(
             "/api/simulation/cast-survey",
             post(simulation_cast_survey_handler),
