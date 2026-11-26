@@ -37,6 +37,7 @@ export type IconName =
   | 'ifu-cube'
   | 'morph-web'
   | 'shockwave'
+  | 'radio-dish'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -177,6 +178,13 @@ const SPRITE_MARKUP = `
       <path d="M6.4 4.2C9.2 5 11.2 6.3 11.2 8s-2 3-4.8 3.8"/>
       <circle cx="12.6" cy="8" r="1.5" fill="currentColor" stroke="none"/>
       <path d="M2.2 8h3.4"/>
+    </symbol>
+    <symbol id="cgs-radio-dish" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.2 4.2a6.4 6.4 0 0 0 8.6 8.6L3.2 4.2z"/>
+      <path d="M7.5 8.5l3.2-3.2"/>
+      <path d="M4.2 14h5.4M6.8 11.4V14"/>
+      <path d="M9.6 2.6a3.8 3.8 0 0 1 3.8 3.8" opacity="0.82"/>
+      <path d="M10.4 4.5a1.9 1.9 0 0 1 1.9 1.9" opacity="0.9"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>
