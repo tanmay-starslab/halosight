@@ -12,6 +12,7 @@ pub mod interop_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod mhd_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
@@ -732,6 +733,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/mhd/analyze", post(mhd_api::mhd_analyze_handler))
+        .route("/api/mhd/lic-slice", post(mhd_api::mhd_lic_slice_handler))
+        .route("/api/mhd/streamlines", post(mhd_api::mhd_streamlines_handler))
+        .route("/api/mhd/turbulence", post(mhd_api::mhd_turbulence_handler))
+        .route("/api/mhd/rm-synthesis", post(mhd_api::mhd_rm_synthesis_handler))
         .route("/api/regions/stats", post(regions_api::regions_stats_handler))
         .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
         .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))
