@@ -39,6 +39,7 @@ export type IconName =
   | 'shockwave'
   | 'timeseries'
   | 'radio-dish'
+  | 'server-cluster'
   | 'fullscreen'
   | 'exit-fullscreen'
   | 'settings'
@@ -195,6 +196,14 @@ const SPRITE_MARKUP = `
       <path d="M4.2 14h5.4M6.8 11.4V14"/>
       <path d="M9.6 2.6a3.8 3.8 0 0 1 3.8 3.8" opacity="0.82"/>
       <path d="M10.4 4.5a1.9 1.9 0 0 1 1.9 1.9" opacity="0.9"/>
+    </symbol>
+    <symbol id="cgs-server-cluster" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2.2" width="12" height="4.4" rx="1.2"/>
+      <rect x="2" y="9.4" width="12" height="4.4" rx="1.2"/>
+      <circle cx="4.6" cy="4.4" r="0.8" fill="currentColor" stroke="none"/>
+      <circle cx="4.6" cy="11.6" r="0.8" fill="currentColor" stroke="none"/>
+      <path d="M7.4 4.4h4.4M7.4 11.6h4.4"/>
+      <path d="M8 6.6v2.8"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

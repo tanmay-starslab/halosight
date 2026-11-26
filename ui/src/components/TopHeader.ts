@@ -55,6 +55,7 @@ export interface TopHeaderActions {
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenLensingPhaseSpace?: () => void;
+  onOpenRemoteCompute?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -94,6 +95,8 @@ export class TopHeader {
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
+  private computePillBtn!: HTMLButtonElement;
+  private computePillLabelEl!: HTMLElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -147,6 +150,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
                 <span class="menu-kbd">⌘O</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
+                <span>Remote SSH &amp; HPC Cluster…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-csv">
                 <span>Export Spectrum (CSV)</span>
@@ -304,6 +310,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
                 <span>Gravitational Lensing &amp; Phase-Space Lab</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
+                <span>Remote SSH &amp; HPC Cluster Compute…</span>
+              </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
@@ -445,6 +454,18 @@ export class TopHeader {
 
         <button
           type="button"
+          class="header-pill-btn header-compute-pill"
+          data-cmd="open-remote-compute"
+          data-slot="compute-pill"
+          title="Compute Target: Local Workstation — Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF)"
+          aria-label="Compute Target and Remote HPC Cluster Connector"
+        >
+          <span class="compute-status-dot" aria-hidden="true"></span>
+          <span class="compute-pill-label" data-slot="compute-pill-label">Local</span>
+        </button>
+
+        <button
+          type="button"
           class="header-pill-btn"
           data-cmd="open-disk-ism"
           data-tip-title="Disk Kinematics &amp; HI/H₂ Lab"
@@ -550,6 +571,8 @@ export class TopHeader {
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
+    this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
+    this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
 
     this.breadcrumbEl.addEventListener('click', () => {
       uisfx.play('popover-open');
@@ -964,6 +987,9 @@ export class TopHeader {
       case 'open-lensing-phase-space':
         this.actions.onOpenLensingPhaseSpace?.();
         break;
+      case 'open-remote-compute':
+        this.actions.onOpenRemoteCompute?.();
+        break;
       case 'help-docs':
       case 'help-about':
         uisfx.play('popover-open');
@@ -1054,6 +1080,30 @@ export class TopHeader {
     if (!this.askBtn) return;
     this.askBtn.classList.toggle('active', open);
     this.askBtn.setAttribute('aria-expanded', String(open));
+  }
+
+  setComputeTarget(opts: {
+    mode: 'local' | 'remote';
+    host?: string | null;
+    cpus?: number | null;
+    ramGb?: number | null;
+    jobId?: string | null;
+  }): void {
+    if (!this.computePillBtn || !this.computePillLabelEl) return;
+    const isRemote = opts.mode === 'remote' && Boolean(opts.host);
+    this.computePillBtn.classList.toggle('is-remote', isRemote);
+    if (isRemote && opts.host) {
+      this.computePillLabelEl.textContent = `Remote: ${opts.host}`;
+      const details: string[] = [`Remote SSH Cluster: ${opts.host}`];
+      if (opts.cpus) details.push(`${opts.cpus} CPUs`);
+      if (opts.ramGb) details.push(`${opts.ramGb} GB RAM`);
+      if (opts.jobId) details.push(`Job ${opts.jobId}`);
+      this.computePillBtn.title = details.join(' | ');
+    } else {
+      this.computePillLabelEl.textContent = 'Local';
+      this.computePillBtn.title =
+        'Compute Target: Local Workstation — Connect to Remote SSH or HPC Cluster (Slurm / PBS / LSF)';
+    }
   }
 
   syncActivePreset(presetId: string | null): void {
