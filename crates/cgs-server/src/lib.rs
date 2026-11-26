@@ -53,6 +53,11 @@ use cgs_core::{
         decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
         SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
+    profiles::{
+        compute_radial_profiles, compute_virial_reference_profile, CoolCoreScorecard,
+        HaloReferenceMeta, RadialProfileRequest, RadialProfileSector, RadialShellBin,
+        DEFAULT_PROFILE_BINS,
+    },
     raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec, SpatialIndex},
     roi::{
         cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
@@ -582,6 +587,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(galaxy_props_api::galaxy_kinematics_handler),
         )
         .route("/api/analysis/hih2", post(galaxy_props_api::hih2_handler))
+        .route(
+            "/api/analysis/radial-profiles",
+            post(analysis_radial_profiles_handler),
+        )
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/catalog/inspect", post(catalog_api::catalog_inspect_handler))
         .route("/api/catalog/load", post(catalog_api::catalog_load_handler))
@@ -1962,6 +1971,152 @@ async fn kinematics_thermal_decomp_handler(Json(req): Json<ThermalDecompRequest>
             }
             (StatusCode::OK, Json(ThermalDecompBatchResponse { results })).into_response()
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalysisRadialProfilesRequest {
+    #[serde(default)]
+    n_bins: Option<usize>,
+    #[serde(default)]
+    r_min_kpc: Option<f64>,
+    #[serde(default)]
+    r_max_kpc: Option<f64>,
+    #[serde(default)]
+    sector: Option<RadialProfileSector>,
+    #[serde(default)]
+    r200c_kpc: Option<f64>,
+    #[serde(default)]
+    r500c_kpc: Option<f64>,
+    #[serde(default)]
+    m200c_msun: Option<f64>,
+    #[serde(default)]
+    mstar_msun: Option<f64>,
+    #[serde(default)]
+    demo_scale: Option<String>,
+    #[serde(default)]
+    engine_mode: Option<String>,
+    #[serde(default)]
+    halo_meta: Option<HaloReferenceMeta>,
+}
+
+#[derive(Debug, Serialize)]
+struct AnalysisRadialProfilesResponse {
+    bins: Vec<RadialShellBin>,
+    sector: RadialProfileSector,
+    scorecard: CoolCoreScorecard,
+    csv: String,
+    latex: String,
+    source_kind: String,
+    snapshot_name: String,
+    num_cells: usize,
+    elapsed_ms: f64,
+    r200c_kpc: f64,
+    r500c_kpc: f64,
+    m200c_msun: f64,
+    redshift: f64,
+}
+
+async fn analysis_radial_profiles_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AnalysisRadialProfilesRequest>,
+) -> Response {
+    if let (Some(rmin), Some(rmax)) = (req.r_min_kpc, req.r_max_kpc) {
+        if !rmin.is_finite() || !rmax.is_finite() || rmin <= 0.0 || rmax <= rmin {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "r_min_kpc and r_max_kpc must be positive finite numbers with r_max_kpc > r_min_kpc"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let profile_req = RadialProfileRequest {
+        n_bins: req.n_bins.unwrap_or(DEFAULT_PROFILE_BINS),
+        r_min_kpc: req.r_min_kpc,
+        r_max_kpc: req.r_max_kpc,
+        sector: req.sector.unwrap_or_default(),
+        r200c_kpc: req.r200c_kpc,
+        r500c_kpc: req.r500c_kpc,
+        m200c_msun: req.m200c_msun,
+        mstar_msun: req.mstar_msun,
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let demo_scale = req.demo_scale.clone();
+    let engine_mode = req.engine_mode.clone();
+    let halo_meta = req.halo_meta.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<AnalysisRadialProfilesResponse, String> {
+        let result = if let Some(scale_str) = demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let snap = GasSnapshot::load_preset(scale_str, Some(48_000)).ok_or_else(|| {
+                format!("Unsupported demo_scale '{scale_str}' (expected cgm, icm, ism, or igm)")
+            })?;
+            compute_radial_profiles(&snap, &profile_req)
+        } else {
+            let prefer_hosted_ref = engine_mode
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case("hf-cloud"))
+                && halo_meta.is_some();
+
+            if !prefer_hosted_ref {
+                if let Some(loaded) = loaded_opt {
+                    compute_radial_profiles(&loaded.snapshot, &profile_req)
+                } else if let Some(meta) = halo_meta {
+                    compute_virial_reference_profile(&meta, &profile_req)
+                } else {
+                    let meta = HaloReferenceMeta {
+                        name: Some("Milky Way CGM Reference".to_string()),
+                        scale: Some("CGM".to_string()),
+                        m200c: profile_req.m200c_msun,
+                        r200c: profile_req.r200c_kpc,
+                        mstar: profile_req.mstar_msun,
+                        redshift: Some(0.0),
+                    };
+                    compute_virial_reference_profile(&meta, &profile_req)
+                }
+            } else {
+                let meta = halo_meta.unwrap();
+                compute_virial_reference_profile(&meta, &profile_req)
+            }
+        };
+
+        let csv = result.to_csv();
+        let latex = result.to_apj_latex();
+        Ok(AnalysisRadialProfilesResponse {
+            bins: result.bins,
+            sector: result.sector,
+            scorecard: result.scorecard,
+            csv,
+            latex,
+            source_kind: result.source_kind,
+            snapshot_name: result.snapshot_name,
+            num_cells: result.num_cells,
+            elapsed_ms: result.elapsed_ms,
+            r200c_kpc: result.r200c_kpc,
+            r500c_kpc: result.r500c_kpc,
+            m200c_msun: result.m200c_msun,
+            redshift: result.redshift,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Radial profile task failed: {err}")
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -12584,5 +12739,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_analysis_radial_profiles_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Hosted Virial NFW+Beta Reference when no local snapshot is loaded
+        let resp_ref = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_bins": 20,
+                            "sector": "all_sky",
+                            "halo_meta": {
+                                "name": "TNG-Cluster-001",
+                                "scale": "ICM",
+                                "m200c": 5.0e14,
+                                "r200c": 1600.0,
+                                "redshift": 0.0
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ref.status(), StatusCode::OK);
+        let j_ref: serde_json::Value = serde_json::from_slice(
+            &resp_ref.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_ref["source_kind"].as_str().unwrap(), "Virial NFW+Beta Reference");
+        assert_eq!(j_ref["bins"].as_array().unwrap().len(), 20);
+        assert!(j_ref["csv"].as_str().unwrap().starts_with("r_inner_kpc,"));
+        assert!(j_ref["latex"].as_str().unwrap().contains("\\begin{deluxetable}"));
+        assert!(j_ref["scorecard"]["min_tcool_tff"].as_f64().unwrap() > 0.0);
+
+        // 2. Open built-in demo-cgm snapshot and verify 3D Voronoi radial profiles + sector toggle
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 25000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        let resp_local = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_bins": 24,
+                            "sector": "minor_outflow"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_local.status(), StatusCode::OK);
+        let j_loc: serde_json::Value = serde_json::from_slice(
+            &resp_local.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_loc["sector"].as_str().unwrap(), "minor_outflow");
+        assert_eq!(j_loc["bins"].as_array().unwrap().len(), 24);
+        assert!(j_loc["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        assert!(j_loc["r200c_kpc"].as_f64().unwrap() > 0.0);
+        assert!(j_loc["r500c_kpc"].as_f64().unwrap() > 0.0);
+
+        // 3. Explicit demo_scale ICM check
+        let resp_icm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"demo_scale": "icm", "n_bins": 16}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_icm.status(), StatusCode::OK);
+        let j_icm: serde_json::Value = serde_json::from_slice(
+            &resp_icm.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_icm["bins"].as_array().unwrap().len(), 16);
+        assert!(j_icm["bins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["t_sl_kev"].as_f64().is_some()));
+
+        // 4. Invalid radial bounds -> 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/analysis/radial-profiles")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"r_min_kpc": 200.0, "r_max_kpc": 50.0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

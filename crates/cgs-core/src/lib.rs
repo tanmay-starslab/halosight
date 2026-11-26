@@ -34,6 +34,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
+pub mod profiles;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -109,6 +110,13 @@ pub use merger_tree::{
     planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
+};
+pub use profiles::{
+    classify_cool_core, compute_radial_profiles, compute_virial_reference_profile,
+    electron_density_cm3, infer_m200c_from_r200c, infer_r200c_from_m200c, nfw_concentration_c200,
+    nfw_enclosed_fraction, rho_crit_msun_kpc3, CoolCoreScorecard, HaloReferenceMeta,
+    RadialProfileRequest, RadialProfileResult, RadialProfileSector, RadialShellBin,
+    DEFAULT_PROFILE_BINS, MAX_PROFILE_BINS, MIN_PROFILE_BINS,
 };
 pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,

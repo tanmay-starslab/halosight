@@ -122,7 +122,7 @@ export type SpectralBand = 'UV' | 'EUV' | 'X-ray';
 
 export type SpectraViewMode = 'spectra' | 'detectability' | 'analysis';
 
-export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal';
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal' | 'profiles';
 
 export interface LosProfileSample {
   s_kpc: number;

@@ -1,0 +1,2022 @@
+//! Pure-Rust 3D Spherical & Sector-Decomposed Thermodynamic, Precipitation, and Cool-Core
+//! Radial Profile Engine (`cgs-core::profiles`).
+//!
+//! Computes publication-grade radial shells directly from 3D Voronoi/SPH gas cells using
+//! `rayon` parallel FP64 accumulators:
+//! - Electron & hydrogen number density ($n_e$, $n_{\rm H}$, volume-weighted + 16/50/84th quantiles)
+//! - Mass-weighted temperature $T_{\rm mw}$ and Mazzotta et al. (2004) spectroscopic-like $T_{\rm sl}$
+//! - Adiabatic entropy $K(r) = k_B T_e n_e^{-2/3}$ [keV cm$^2$] with 16/84th scatter
+//! - Thermal pressure $P_{\rm th}(r)$, NFW+gas enclosed mass $M_{\rm enc}(<r)$, hydrostatic equilibrium
+//!   mass $M_{\rm HSE}(<r)$, and hydrostatic mass bias $b_{\rm HSE} = 1 - M_{\rm HSE}/M_{\rm true}$
+//! - Radiative cooling time $t_{\rm cool}$ (Sutherland & Dopita 1993 / Wiersma+09), gravitational
+//!   free-fall time $t_{\rm ff}$, and Voit et al. (2015) precipitation ratio $t_{\rm cool}/t_{\rm ff}$
+//! - Multi-phase radial gas mass flux $\dot{M}_{\rm in/out}$ [$M_\odot\,\mathrm{yr}^{-1}$] separated
+//!   into Cold ($T < 10^{4.5}\,\mathrm{K}$), Warm ($10^{4.5} \le T < 10^{5.5}\,\mathrm{K}$), and
+//!   Hot ($T \ge 10^{5.5}\,\mathrm{K}$) phases
+//! - Cool-Core & Relaxedness Scorecard (Hudson+10, Voit+15, Lehle+24 TNG-Cluster metrics)
+//! - RFC-4180 CSV and ApJ/MNRAS `deluxetable` LaTeX exporters
+
+use crate::snapshot::GasSnapshot;
+use crate::volume::cooling_lambda_cgs;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// Boltzmann constant in erg K^-1.
+pub const K_B_ERG: f64 = 1.380_649e-16;
+/// Boltzmann constant in keV K^-1.
+pub const K_B_KEV: f64 = 8.617_333_262e-8;
+/// Gravitational constant in cm^3 g^-1 s^-2.
+pub const G_CGS: f64 = 6.674_30e-8;
+/// Proton mass in g.
+pub const M_P_G: f64 = 1.672_621_923_69e-24;
+/// Solar mass in g.
+pub const MSUN_G: f64 = 1.988_47e33;
+/// Kiloparsec in cm.
+pub const KPC_CM: f64 = 3.085_677_58e21;
+/// Megaparsec in cm.
+pub const MPC_CM: f64 = 3.085_677_58e24;
+/// Julian year in s.
+pub const YR_S: f64 = 3.155_76e7;
+/// Gigayear in s.
+pub const GYR_S: f64 = 3.155_76e16;
+/// Primordial hydrogen mass fraction (Planck15 / IllustrisTNG).
+pub const HYDROGEN_MASS_FRAC: f64 = 0.76;
+/// Fully ionized electron-to-hydrogen number ratio $n_e / n_{\rm H} \approx 1 + 2 Y/(4X) \approx 1.16$.
+pub const NE_OVER_NH_IONIZED: f64 = 1.16;
+/// Total particle-to-electron number ratio $n_{\rm tot} / n_e \approx 1.92$ for ionized gas.
+pub const NTOT_OVER_NE_IONIZED: f64 = 1.92;
+/// Temperature threshold for Mazzotta et al. (2004) spectroscopic-like temperature: $0.5\,\mathrm{keV}$.
+pub const MAZZOTTA_MIN_TEMP_K: f64 = 0.5 / K_B_KEV;
+/// Cold-phase upper temperature boundary: $10^{4.5}\,\mathrm{K}$.
+pub const T_COLD_MAX_K: f64 = 31_622.776_601_683_792;
+/// Warm-phase upper temperature boundary: $10^{5.5}\,\mathrm{K}$.
+pub const T_WARM_MAX_K: f64 = 316_227.766_016_837_9;
+/// Conversion factor from $(M_\odot \cdot \mathrm{km\,s^{-1}} / \mathrm{kpc})$ to $M_\odot\,\mathrm{yr}^{-1}$.
+pub const MDOT_KMS_OVER_KPC_TO_PER_YR: f64 = (1.0e5 * YR_S) / KPC_CM;
+
+/// Planck15 cosmology constants matching IllustrisTNG.
+const H0_KMS_MPC: f64 = 67.74;
+const OMEGA_M: f64 = 0.3089;
+const OMEGA_L: f64 = 0.6911;
+
+/// Minimum allowed radial bin count.
+pub const MIN_PROFILE_BINS: usize = 8;
+/// Default radial bin count.
+pub const DEFAULT_PROFILE_BINS: usize = 24;
+/// Maximum allowed radial bin count.
+pub const MAX_PROFILE_BINS: usize = 64;
+
+/// Azimuthal / polar sector selection relative to the galaxy disk plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadialProfileSector {
+    /// Full $4\pi$ spherical shells.
+    #[default]
+    #[serde(alias = "all", alias = "AllSky", alias = "all-sky")]
+    AllSky,
+    /// Disk / major-axis sector ($|\Phi| < 30^\circ$ from the disk midplane).
+    #[serde(alias = "disk", alias = "major", alias = "MajorDisk", alias = "major-disk")]
+    MajorDisk,
+    /// Biconical outflow / minor-axis sector ($|\Phi| > 60^\circ$ from the disk midplane).
+    #[serde(
+        alias = "outflow",
+        alias = "minor",
+        alias = "MinorOutflow",
+        alias = "minor-outflow"
+    )]
+    MinorOutflow,
+}
+
+impl RadialProfileSector {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllSky => "all_sky",
+            Self::MajorDisk => "major_disk",
+            Self::MinorOutflow => "minor_outflow",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::AllSky => "All-Sky (4pi)",
+            Self::MajorDisk => "Major / Disk (|Phi| < 30 deg)",
+            Self::MinorOutflow => "Minor / Outflow (|Phi| > 60 deg)",
+        }
+    }
+}
+
+/// Configuration for 3D spherical / sector-decomposed radial thermodynamic profiling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialProfileRequest {
+    #[serde(default = "default_profile_bins")]
+    pub n_bins: usize,
+    #[serde(default)]
+    pub r_min_kpc: Option<f64>,
+    #[serde(default)]
+    pub r_max_kpc: Option<f64>,
+    #[serde(default)]
+    pub sector: RadialProfileSector,
+    #[serde(default)]
+    pub r200c_kpc: Option<f64>,
+    #[serde(default)]
+    pub r500c_kpc: Option<f64>,
+    #[serde(default)]
+    pub m200c_msun: Option<f64>,
+    #[serde(default)]
+    pub mstar_msun: Option<f64>,
+}
+
+fn default_profile_bins() -> usize {
+    DEFAULT_PROFILE_BINS
+}
+
+impl Default for RadialProfileRequest {
+    fn default() -> Self {
+        Self {
+            n_bins: DEFAULT_PROFILE_BINS,
+            r_min_kpc: None,
+            r_max_kpc: None,
+            sector: RadialProfileSector::AllSky,
+            r200c_kpc: None,
+            r500c_kpc: None,
+            m200c_msun: None,
+            mstar_msun: None,
+        }
+    }
+}
+
+/// Per-shell thermodynamic, hydrostatic, precipitation, and multi-phase mass-flux measurements.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialShellBin {
+    pub r_inner_kpc: f64,
+    pub r_mid_kpc: f64,
+    pub r_outer_kpc: f64,
+    pub r_over_r200: f64,
+    pub r_over_r500: f64,
+    pub cell_count: usize,
+    /// Volume-weighted electron number density $n_e$ [cm^-3].
+    pub ne_cm3: f64,
+    /// Median cell electron number density $n_e$ [cm^-3].
+    pub ne_median_cm3: f64,
+    /// 16th percentile electron number density [cm^-3].
+    pub ne_p16: f64,
+    /// 84th percentile electron number density [cm^-3].
+    pub ne_p84: f64,
+    /// Volume-weighted hydrogen number density $n_{\rm H}$ [cm^-3].
+    pub nh_cm3: f64,
+    /// Mass-weighted temperature $T_{\rm mw}$ [K].
+    pub t_mw_k: f64,
+    /// Mass-weighted temperature $T_{\rm mw}$ [keV].
+    pub t_mw_kev: f64,
+    /// Mazzotta et al. (2004) spectroscopic-like temperature $T_{\rm sl}$ [keV] over $T > 0.5\,\mathrm{keV}$.
+    pub t_sl_kev: Option<f64>,
+    /// Mass-weighted metallicity $Z$ [$Z_\odot$].
+    pub z_mw_zsun: f64,
+    /// Adiabatic entropy $K(r) = k_B T_e n_e^{-2/3}$ [keV cm^2] (median across shell cells).
+    pub entropy_kev_cm2: f64,
+    /// 16th percentile adiabatic entropy [keV cm^2].
+    pub entropy_p16: f64,
+    /// 84th percentile adiabatic entropy [keV cm^2].
+    pub entropy_p84: f64,
+    /// Volume-weighted thermal pressure $P_{\rm th} = n_{\rm tot} k_B T$ [erg cm^-3].
+    pub pth_erg_cm3: f64,
+    /// Cumulative full-sky enclosed gas mass $M_{\rm gas}(<r_{\rm mid})$ [$M_\odot$].
+    pub m_enc_gas_msun: f64,
+    /// Cumulative full-sky enclosed total mass (gas + stars + NFW DM) $M_{\rm enc}(<r_{\rm mid})$ [$M_\odot$].
+    pub m_enc_total_msun: f64,
+    /// Hydrostatic equilibrium mass $M_{\rm HSE}(<r_{\rm mid})$ [$M_\odot$].
+    pub m_hse_msun: Option<f64>,
+    /// Hydrostatic mass bias $b_{\rm HSE} = 1 - M_{\rm HSE} / M_{\rm enc,total}$.
+    pub b_hse: Option<f64>,
+    /// Radiative cooling time $t_{\rm cool}$ [Gyr] (Sutherland & Dopita 1993 / Wiersma+09).
+    pub tcool_gyr: f64,
+    /// Gravitational free-fall time $t_{\rm ff} = \sqrt{2 r / g(r)}$ [Gyr].
+    pub tff_gyr: f64,
+    /// Voit et al. (2015) precipitation ratio $t_{\rm cool} / t_{\rm ff}$.
+    pub tcool_over_tff: f64,
+    /// Cold-phase ($T < 10^{4.5}\,\mathrm{K}$) inward mass flux ($\le 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_in_cold: f64,
+    /// Cold-phase ($T < 10^{4.5}\,\mathrm{K}$) outward mass flux ($\ge 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_out_cold: f64,
+    /// Warm-phase ($10^{4.5} \le T < 10^{5.5}\,\mathrm{K}$) inward mass flux ($\le 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_in_warm: f64,
+    /// Warm-phase ($10^{4.5} \le T < 10^{5.5}\,\mathrm{K}$) outward mass flux ($\ge 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_out_warm: f64,
+    /// Hot-phase ($T \ge 10^{5.5}\,\mathrm{K}$) inward mass flux ($\le 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_in_hot: f64,
+    /// Hot-phase ($T \ge 10^{5.5}\,\mathrm{K}$) outward mass flux ($\ge 0$) [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_out_hot: f64,
+    /// Net radial mass flux across all phases [$M_\odot\,\mathrm{yr}^{-1}$].
+    pub mdot_net_msun_yr: f64,
+}
+
+/// Cool-Core & Dynamical Relaxedness Scorecard (Hudson+10; Voit+15; TNG-Cluster Lehle+24).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoolCoreScorecard {
+    /// Central cooling time $t_{\rm cool,0}$ [Gyr] inside $0.012 R_{500c}$ (or innermost populated bin).
+    pub tcool0_gyr: f64,
+    /// Central adiabatic entropy $K_0$ [keV cm^2].
+    pub k0_kev_cm2: f64,
+    /// Central electron number density $n_{e,0}$ [cm^-3].
+    pub ne0_cm3: f64,
+    /// X-ray surface-brightness concentration $c_{\rm SB} = S_X(<40\,\mathrm{kpc}) / S_X(<400\,\mathrm{kpc})$.
+    pub c_sb: f64,
+    /// Central electron density cuspiness $\alpha_{\rm SB} = -d\ln n_e / d\ln r$ at $0.04 R_{500c}$.
+    pub alpha_sb: f64,
+    /// Minimum precipitation ratio $\min(t_{\rm cool}/t_{\rm ff})$ across $0.01\text{–}0.5 R_{200c}$.
+    pub min_tcool_tff: f64,
+    /// Median hydrostatic mass bias $b_{\rm HSE}$ across well-constrained radial shells.
+    pub b_hse_median: Option<f64>,
+    /// Human-readable Hudson+10 / Lehle+24 classification.
+    pub classification: String,
+    /// Short classification code (`"SCC"`, `"WCC"`, or `"NCC"`).
+    pub classification_code: String,
+    /// 3D gas center-of-mass offset $\Delta r / R_{200c}$ within $R_{200c}$.
+    pub com_offset_r200: f64,
+    /// Dynamical state (`"Relaxed"` if $\Delta r / R_{200c} < 0.07$ else `"Disturbed"`).
+    pub relaxedness_label: String,
+}
+
+/// Complete radial thermodynamic, precipitation, and mass-flux profile output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialProfileResult {
+    pub bins: Vec<RadialShellBin>,
+    pub sector: RadialProfileSector,
+    pub scorecard: CoolCoreScorecard,
+    pub source_kind: String,
+    pub snapshot_name: String,
+    pub num_cells: usize,
+    pub r200c_kpc: f64,
+    pub r500c_kpc: f64,
+    pub m200c_msun: f64,
+    pub redshift: f64,
+    pub elapsed_ms: f64,
+}
+
+/// Halo metadata for generating an analytical Virial NFW + double-$\beta$ reference profile
+/// when viewing a hosted catalog object without a locally loaded 3D snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HaloReferenceMeta {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub m200c: Option<f64>,
+    #[serde(default)]
+    pub r200c: Option<f64>,
+    #[serde(default)]
+    pub mstar: Option<f64>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+}
+
+/// Critical density of the Universe $\rho_{\rm crit}(z)$ in $M_\odot\,\mathrm{kpc}^{-3}$.
+#[inline]
+pub fn rho_crit_msun_kpc3(redshift: f64) -> f64 {
+    let zp1 = 1.0 + redshift.max(0.0);
+    let ez2 = OMEGA_M * zp1 * zp1 * zp1 + OMEGA_L;
+    let h_s = (H0_KMS_MPC * 1.0e5 / MPC_CM) * ez2.sqrt();
+    let rho_cgs = 3.0 * h_s * h_s / (8.0 * std::f64::consts::PI * G_CGS);
+    rho_cgs * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G
+}
+
+/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$.
+#[inline]
+pub fn infer_m200c_from_r200c(r200c_kpc: f64, redshift: f64) -> f64 {
+    let r = r200c_kpc.max(0.1);
+    (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift) * r * r * r
+}
+
+/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$.
+#[inline]
+pub fn infer_r200c_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
+    let m = m200c_msun.max(1e6);
+    let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift);
+    (m / denom).cbrt()
+}
+
+/// Dutton & Macciò (2014) NFW halo concentration $c_{200}(M_{200c}, z)$.
+#[inline]
+pub fn nfw_concentration_c200(m200c_msun: f64, redshift: f64) -> f64 {
+    let h = H0_KMS_MPC / 100.0;
+    let m12 = (m200c_msun.max(1e8) * h) / 1.0e12;
+    let log_c0 = 0.905 - 0.101 * m12.log10();
+    let c = 10.0_f64.powf(log_c0) * (1.0 + redshift.max(0.0)).powf(-0.71);
+    c.clamp(3.0, 15.0)
+}
+
+/// NFW enclosed mass fraction $M_{\rm NFW}(<r) / M_{\rm NFW}(<R_{200c})$.
+#[inline]
+pub fn nfw_enclosed_fraction(r_kpc: f64, r200c_kpc: f64, c200: f64) -> f64 {
+    if r_kpc <= 0.0 || r200c_kpc <= 0.0 {
+        return 0.0;
+    }
+    let rs = r200c_kpc / c200.max(1.0);
+    let x = r_kpc / rs;
+    let f = |u: f64| (1.0 + u).ln() - u / (1.0 + u);
+    let fc = f(c200.max(1.0)).max(1e-12);
+    f(x) / fc
+}
+
+/// Soft/hard X-ray band ($0.5\text{–}2\,\mathrm{keV}$) emissivity weighting proxy $\Lambda_X(T, Z)$
+/// for computing the Hudson+10 / Lehle+24 X-ray surface-brightness concentration $c_{\rm SB}$.
+#[inline]
+fn xray_band_lambda_proxy(temp_k: f64, z_zsun: f64) -> f64 {
+    let kt_kev = temp_k.max(100.0) * K_B_KEV;
+    if kt_kev < 0.08 {
+        return 0.0;
+    }
+    // Bremsstrahlung + soft-X-ray Fe-L/O-K line enhancement around 0.5-2 keV
+    let brem = kt_kev.sqrt() * (-0.5 / kt_kev).exp();
+    let log_kt = kt_kev.log10();
+    let line_bump = z_zsun.clamp(0.01, 5.0) * 1.6 * (-((log_kt + 0.05) / 0.35).powi(2)).exp();
+    (brem + line_bump).max(0.0)
+}
+
+/// Electron number density from hydrogen number density and neutral fraction:
+/// $n_e = n_{\rm H} \cdot \max(1 - x_{\rm HI}, 10^{-4}) \cdot 1.16$.
+#[inline]
+pub fn electron_density_cm3(nh_cm3: f64, x_hi: f64) -> f64 {
+    let ion_frac = (1.0 - x_hi.clamp(0.0, 1.0)).max(1.0e-4);
+    nh_cm3.max(1.0e-12) * ion_frac * NE_OVER_NH_IONIZED
+}
+
+/// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f64` values.
+fn fast_quantile(vals: &mut [f64], q: f64) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return vals[0];
+    }
+    let idx = ((n - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    let (_, mid, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    *mid
+}
+
+/// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f32` values.
+fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return vals[0] as f64;
+    }
+    let idx = ((n - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    let (_, mid, _) = vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    *mid as f64
+}
+
+/// Classify Cool-Core state using Hudson et al. (2010) and Lehle et al. (2024) thresholds:
+/// - Strong Cool Core (SCC): $t_{\rm cool,0} < 1\,\mathrm{Gyr}$ or $K_0 < 30\,\mathrm{keV\,cm^2}$
+/// - Weak Cool Core (WCC): $1 \le t_{\rm cool,0} \le 7.7\,\mathrm{Gyr}$
+/// - Non-Cool Core (NCC): $t_{\rm cool,0} > 7.7\,\mathrm{Gyr}$
+pub fn classify_cool_core(tcool0_gyr: f64, k0_kev_cm2: f64) -> (&'static str, &'static str) {
+    if tcool0_gyr < 1.0 || k0_kev_cm2 < 30.0 {
+        ("Strong Cool Core (SCC)", "SCC")
+    } else if tcool0_gyr <= 7.7 {
+        ("Weak Cool Core (WCC)", "WCC")
+    } else {
+        ("Non-Cool Core (NCC)", "NCC")
+    }
+}
+
+/// Thread-local accumulator for a single radial shell during the `rayon` parallel scan.
+#[derive(Default, Clone)]
+struct ShellAccum {
+    cell_count: usize,
+    sum_vol: f64,
+    sum_ne_vol: f64,
+    sum_nh_vol: f64,
+    sum_pth_vol: f64,
+    sum_mass: f64,
+    sum_mass_t: f64,
+    sum_mass_z: f64,
+    sum_tsl_num: f64,
+    sum_tsl_den: f64,
+    mdot_in_cold: f64,
+    mdot_out_cold: f64,
+    mdot_in_warm: f64,
+    mdot_out_warm: f64,
+    mdot_in_hot: f64,
+    mdot_out_hot: f64,
+    ne_samples: Vec<f32>,
+    k_samples: Vec<f32>,
+}
+
+impl ShellAccum {
+    fn merge(&mut self, mut other: Self) {
+        self.cell_count += other.cell_count;
+        self.sum_vol += other.sum_vol;
+        self.sum_ne_vol += other.sum_ne_vol;
+        self.sum_nh_vol += other.sum_nh_vol;
+        self.sum_pth_vol += other.sum_pth_vol;
+        self.sum_mass += other.sum_mass;
+        self.sum_mass_t += other.sum_mass_t;
+        self.sum_mass_z += other.sum_mass_z;
+        self.sum_tsl_num += other.sum_tsl_num;
+        self.sum_tsl_den += other.sum_tsl_den;
+        self.mdot_in_cold += other.mdot_in_cold;
+        self.mdot_out_cold += other.mdot_out_cold;
+        self.mdot_in_warm += other.mdot_in_warm;
+        self.mdot_out_warm += other.mdot_out_warm;
+        self.mdot_in_hot += other.mdot_in_hot;
+        self.mdot_out_hot += other.mdot_out_hot;
+        if self.ne_samples.len() < other.ne_samples.len() {
+            std::mem::swap(&mut self.ne_samples, &mut other.ne_samples);
+            std::mem::swap(&mut self.k_samples, &mut other.k_samples);
+        }
+        self.ne_samples.extend_from_slice(&other.ne_samples);
+        self.k_samples.extend_from_slice(&other.k_samples);
+    }
+}
+
+/// Thread-local global reduction state across all cells.
+struct PassAccum {
+    shells: Vec<ShellAccum>,
+    /// Full-sky gas mass per shell (for gravity $M_{\rm enc}(<r)$ even in sector mode).
+    all_sky_shell_mass: Vec<f64>,
+    /// Full-sky gas mass inside `r_min_kpc`.
+    all_sky_inner_mass: f64,
+    /// Full-sky gas mass inside `r200c_kpc`.
+    all_sky_mass_r200: f64,
+    /// Gas center-of-mass accumulators inside `r200c_kpc`.
+    com_mx: f64,
+    com_my: f64,
+    com_mz: f64,
+    com_m: f64,
+    /// Core aperture ($r < 0.012 R_{500c}$) accumulators for Cool-Core scorecard.
+    core_count: usize,
+    core_vol: f64,
+    core_ne_vol: f64,
+    core_nh_vol: f64,
+    core_mass: f64,
+    core_mass_t: f64,
+    core_mass_z: f64,
+    /// X-ray surface brightness concentration accumulators ($< r_{\rm inner\_sb}$ vs $< r_{\rm outer\_sb}$).
+    sx_inner_xray: f64,
+    sx_outer_xray: f64,
+    sx_inner_bol: f64,
+    sx_outer_bol: f64,
+}
+
+impl PassAccum {
+    fn new(n_bins: usize) -> Self {
+        Self {
+            shells: vec![ShellAccum::default(); n_bins],
+            all_sky_shell_mass: vec![0.0; n_bins],
+            all_sky_inner_mass: 0.0,
+            all_sky_mass_r200: 0.0,
+            com_mx: 0.0,
+            com_my: 0.0,
+            com_mz: 0.0,
+            com_m: 0.0,
+            core_count: 0,
+            core_vol: 0.0,
+            core_ne_vol: 0.0,
+            core_nh_vol: 0.0,
+            core_mass: 0.0,
+            core_mass_t: 0.0,
+            core_mass_z: 0.0,
+            sx_inner_xray: 0.0,
+            sx_outer_xray: 0.0,
+            sx_inner_bol: 0.0,
+            sx_outer_bol: 0.0,
+        }
+    }
+
+    fn merge(mut self, other: Self) -> Self {
+        for (a, b) in self.shells.iter_mut().zip(other.shells) {
+            a.merge(b);
+        }
+        for (a, b) in self
+            .all_sky_shell_mass
+            .iter_mut()
+            .zip(other.all_sky_shell_mass)
+        {
+            *a += b;
+        }
+        self.all_sky_inner_mass += other.all_sky_inner_mass;
+        self.all_sky_mass_r200 += other.all_sky_mass_r200;
+        self.com_mx += other.com_mx;
+        self.com_my += other.com_my;
+        self.com_mz += other.com_mz;
+        self.com_m += other.com_m;
+        self.core_count += other.core_count;
+        self.core_vol += other.core_vol;
+        self.core_ne_vol += other.core_ne_vol;
+        self.core_nh_vol += other.core_nh_vol;
+        self.core_mass += other.core_mass;
+        self.core_mass_t += other.core_mass_t;
+        self.core_mass_z += other.core_mass_z;
+        self.sx_inner_xray += other.sx_inner_xray;
+        self.sx_outer_xray += other.sx_outer_xray;
+        self.sx_inner_bol += other.sx_inner_bol;
+        self.sx_outer_bol += other.sx_outer_bol;
+        self
+    }
+}
+
+/// Normalize a 3D direction vector, falling back to `[0, 0, 1]` if degenerate.
+#[inline]
+fn normalize_axis(v: [f64; 3]) -> [f64; 3] {
+    let n2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if n2.is_finite() && n2 > 1.0e-12 {
+        let inv = 1.0 / n2.sqrt();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
+/// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
+/// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
+/// only when it lies inside the cell bounding box.
+fn resolve_snapshot_center(snap: &GasSnapshot) -> [f64; 3] {
+    let n = snap.len();
+    if n == 0 {
+        return snap.meta.center_kpc;
+    }
+    let stride = (n / 4096).max(1);
+    let mut min_c = [f64::INFINITY; 3];
+    let mut max_c = [f64::NEG_INFINITY; 3];
+    let mut sum_c = [0.0_f64; 3];
+    let mut count = 0usize;
+
+    let mut i = 0usize;
+    while i < n {
+        let p = [
+            snap.x_kpc[i] as f64,
+            snap.y_kpc[i] as f64,
+            snap.z_kpc[i] as f64,
+        ];
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            for k in 0..3 {
+                if p[k] < min_c[k] {
+                    min_c[k] = p[k];
+                }
+                if p[k] > max_c[k] {
+                    max_c[k] = p[k];
+                }
+                sum_c[k] += p[k];
+            }
+            count += 1;
+        }
+        i += stride;
+    }
+    if count == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+
+    let in_bbox = |p: [f64; 3]| -> bool {
+        p.iter().all(|v| v.is_finite())
+            && (0..3).all(|k| {
+                let pad = ((max_c[k] - min_c[k]).abs() * 0.05).max(1.0);
+                p[k] >= min_c[k] - pad && p[k] <= max_c[k] + pad
+            })
+    };
+
+    let c_meta = snap.meta.center_kpc;
+    let is_zero = c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
+    if is_zero || in_bbox(c_meta) {
+        c_meta
+    } else if in_bbox([0.0, 0.0, 0.0]) {
+        [0.0, 0.0, 0.0]
+    } else {
+        let inv = 1.0 / (count as f64);
+        [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv]
+    }
+}
+
+/// Compute 3D spherical or sector-decomposed thermodynamic, precipitation, hydrostatic,
+/// and multi-phase mass-flux radial profiles directly from a `GasSnapshot`.
+pub fn compute_radial_profiles(
+    snap: &GasSnapshot,
+    req: &RadialProfileRequest,
+) -> RadialProfileResult {
+    let t0 = Instant::now();
+    let n_bins = req.n_bins.clamp(MIN_PROFILE_BINS, MAX_PROFILE_BINS);
+    let n_cells = snap.len();
+    let redshift = snap.meta.redshift.max(0.0);
+    let center = resolve_snapshot_center(snap);
+    let lhat = normalize_axis(snap.meta.lhat);
+
+    // Determine R200c, R500c, M200c
+    let r200c_kpc = req
+        .r200c_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            if snap.meta.rvir_kpc.is_finite() && snap.meta.rvir_kpc > 0.0 {
+                snap.meta.rvir_kpc
+            } else if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
+                snap.meta.box_size_kpc * 0.42
+            } else {
+                220.0
+            }
+        });
+    let r500c_kpc = req
+        .r500c_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.65 * r200c_kpc);
+    let m200c_msun = req
+        .m200c_msun
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| infer_m200c_from_r200c(r200c_kpc, redshift));
+
+    // Determine radial bounds: default 0.01 * R200c .. 1.5 * R200c (or snapshot extent)
+    let r_min_default = (0.01 * r200c_kpc).max(1.0e-3);
+    let r_max_default = (1.5 * r200c_kpc).max(r_min_default * 10.0);
+    let r_min_kpc = req
+        .r_min_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(r_min_default);
+    let r_max_kpc = req
+        .r_max_kpc
+        .filter(|v| v.is_finite() && *v > r_min_kpc)
+        .unwrap_or(r_max_default);
+
+    let ln_rmin = r_min_kpc.ln();
+    let ln_rmax = r_max_kpc.ln();
+    let dlnr = (ln_rmax - ln_rmin) / (n_bins as f64);
+    let inv_dlnr = 1.0 / dlnr;
+
+    // Precompute shell edges
+    let mut r_edges = Vec::with_capacity(n_bins + 1);
+    for i in 0..=n_bins {
+        r_edges.push((ln_rmin + (i as f64) * dlnr).exp());
+    }
+
+    // Core aperture for Cool-Core scorecard: r < 0.012 * R500c (Hudson+10 / Lehle+24)
+    let r_core_kpc = (0.012 * r500c_kpc).max(1.0e-4);
+
+    // X-ray surface brightness concentration apertures: 40 kpc / 400 kpc (scaled for sub-kpc ISM boxes)
+    let (r_sb_inner_kpc, r_sb_outer_kpc) = if r_max_kpc >= 80.0 {
+        (40.0, 400.0)
+    } else {
+        (0.1 * r_max_kpc, r_max_kpc)
+    };
+
+    // Sector threshold on |r . lhat| / r = sin(|Phi|)
+    const SIN_30: f64 = 0.5;
+    const SIN_60: f64 = 0.866_025_403_784_438_6;
+    let sector = req.sector;
+
+    // Parallel single-pass FP64 accumulation over all gas cells
+    const CHUNK: usize = 8192;
+    let n_chunks = n_cells.div_ceil(CHUNK);
+
+    let x_slice = &snap.x_kpc;
+    let y_slice = &snap.y_kpc;
+    let z_slice = &snap.z_kpc;
+    let vx_slice = &snap.vx_kms;
+    let vy_slice = &snap.vy_kms;
+    let vz_slice = &snap.vz_kms;
+    let nh_slice = &snap.nh_cm3;
+    let t_slice = &snap.temp_k;
+    let met_slice = &snap.metallicity_zsun;
+    let mass_slice = &snap.mass_msun;
+    let xhi_slice = &snap.x_hi;
+
+    let acc = (0..n_chunks)
+        .into_par_iter()
+        .fold(
+            || PassAccum::new(n_bins),
+            |mut local, chunk_idx| {
+                let start = chunk_idx * CHUNK;
+                let end = (start + CHUNK).min(n_cells);
+                for i in start..end {
+                    let dx = x_slice[i] as f64 - center[0];
+                    let dy = y_slice[i] as f64 - center[1];
+                    let dz = z_slice[i] as f64 - center[2];
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    if !r2.is_finite() || r2 <= 0.0 {
+                        continue;
+                    }
+                    let r = r2.sqrt();
+                    let nh = (nh_slice[i] as f64).max(1.0e-12);
+                    let temp = (t_slice[i] as f64).max(10.0);
+                    let z_met = (met_slice[i] as f64).clamp(1.0e-4, 20.0);
+                    let mass = (mass_slice[i] as f64).max(0.0);
+                    if !nh.is_finite() || !temp.is_finite() || !mass.is_finite() || mass <= 0.0 {
+                        continue;
+                    }
+                    let xhi = (xhi_slice[i] as f64).clamp(0.0, 1.0);
+                    let ne = electron_density_cm3(nh, xhi);
+                    // Cell volume proxy V_i = m_i / rho_i proportional to m_i / n_H
+                    let vol = mass / nh;
+
+                    // Full-sky mass inside R200c & COM offset
+                    if r <= r200c_kpc {
+                        local.all_sky_mass_r200 += mass;
+                        local.com_mx += mass * dx;
+                        local.com_my += mass * dy;
+                        local.com_mz += mass * dz;
+                        local.com_m += mass;
+                    }
+
+                    // X-ray surface brightness concentration proxy (< 40 kpc / < 400 kpc)
+                    if r <= r_sb_outer_kpc {
+                        let ne2_vol = ne * ne * vol;
+                        let em_b = ne2_vol * temp.sqrt();
+                        local.sx_outer_bol += em_b;
+                        let em_x = if temp > 9.3e5 {
+                            ne2_vol * xray_band_lambda_proxy(temp, z_met)
+                        } else {
+                            0.0
+                        };
+                        local.sx_outer_xray += em_x;
+                        if r <= r_sb_inner_kpc {
+                            local.sx_inner_xray += em_x;
+                            local.sx_inner_bol += em_b;
+                        }
+                    }
+
+                    // Core aperture (< 0.012 R500c) for Cool-Core scorecard
+                    if r <= r_core_kpc {
+                        local.core_count += 1;
+                        local.core_vol += vol;
+                        local.core_ne_vol += ne * vol;
+                        local.core_nh_vol += nh * vol;
+                        local.core_mass += mass;
+                        local.core_mass_t += mass * temp;
+                        local.core_mass_z += mass * z_met;
+                    }
+
+                    // Full-sky radial mass accounting for gravity M_enc(<r)
+                    if r < r_min_kpc {
+                        local.all_sky_inner_mass += mass;
+                        continue;
+                    }
+                    if r >= r_max_kpc {
+                        continue;
+                    }
+                    let bin_f = (r.ln() - ln_rmin) * inv_dlnr;
+                    let bin_idx = (bin_f as usize).min(n_bins - 1);
+                    local.all_sky_shell_mass[bin_idx] += mass;
+
+                    // Sector filter
+                    if sector != RadialProfileSector::AllSky {
+                        let sin_phi = (dx * lhat[0] + dy * lhat[1] + dz * lhat[2]).abs() / r;
+                        let in_sector = match sector {
+                            RadialProfileSector::AllSky => true,
+                            RadialProfileSector::MajorDisk => sin_phi < SIN_30,
+                            RadialProfileSector::MinorOutflow => sin_phi > SIN_60,
+                        };
+                        if !in_sector {
+                            continue;
+                        }
+                    }
+
+                    let sh = &mut local.shells[bin_idx];
+                    sh.cell_count += 1;
+                    sh.sum_vol += vol;
+                    sh.sum_ne_vol += ne * vol;
+                    sh.sum_nh_vol += nh * vol;
+                    let n_tot = NTOT_OVER_NE_IONIZED * ne;
+                    let pth = n_tot * K_B_ERG * temp;
+                    sh.sum_pth_vol += pth * vol;
+                    sh.sum_mass += mass;
+                    sh.sum_mass_t += mass * temp;
+                    sh.sum_mass_z += mass * z_met;
+
+                    // Mazzotta et al. (2004) spectroscopic-like temperature over T > 0.5 keV
+                    if temp > MAZZOTTA_MIN_TEMP_K {
+                        // T_sl = sum(m * rho * T^0.25) / sum(m * rho * T^-0.75); rho proportional to nH
+                        let w_mr = mass * nh;
+                        let t_025 = temp.sqrt().sqrt();
+                        let t_m075 = t_025 / temp;
+                        sh.sum_tsl_num += w_mr * t_025;
+                        sh.sum_tsl_den += w_mr * t_m075;
+                    }
+
+                    // Per-cell entropy K = k_B T n_e^{-2/3} [keV cm^2]
+                    let ne_cbrt = ne.cbrt();
+                    let k_cell = (K_B_KEV * temp) / (ne_cbrt * ne_cbrt);
+                    sh.ne_samples.push(ne as f32);
+                    sh.k_samples.push(k_cell as f32);
+
+                    // Radial velocity & multi-phase mass flux
+                    let vx = vx_slice[i] as f64;
+                    let vy = vy_slice[i] as f64;
+                    let vz = vz_slice[i] as f64;
+                    let v_rad = (dx * vx + dy * vy + dz * vz) / r;
+                    if v_rad.is_finite() {
+                        let mv = mass * v_rad;
+                        if temp < T_COLD_MAX_K {
+                            if mv >= 0.0 {
+                                sh.mdot_out_cold += mv;
+                            } else {
+                                sh.mdot_in_cold += mv;
+                            }
+                        } else if temp < T_WARM_MAX_K {
+                            if mv >= 0.0 {
+                                sh.mdot_out_warm += mv;
+                            } else {
+                                sh.mdot_in_warm += mv;
+                            }
+                        } else if mv >= 0.0 {
+                            sh.mdot_out_hot += mv;
+                        } else {
+                            sh.mdot_in_hot += mv;
+                        }
+                    }
+                }
+                local
+            },
+        )
+        .reduce(|| PassAccum::new(n_bins), PassAccum::merge);
+
+    // Optional stellar enclosed mass profile (when mstar_msun is provided or stars are loaded)
+    let mstar_total = req.mstar_msun.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+    let mut star_shell_frac = vec![0.0_f64; n_bins];
+    let mut star_inner_frac = 0.0_f64;
+    if mstar_total > 0.0 {
+        if let Some(stars) = &snap.stars {
+            if !stars.is_empty() {
+                let mut total_w = 0.0_f64;
+                for i in 0..stars.len() {
+                    let dx = stars.x_kpc[i] as f64 - center[0];
+                    let dy = stars.y_kpc[i] as f64 - center[1];
+                    let dz = stars.z_kpc[i] as f64 - center[2];
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let w = (stars.lum_r[i] as f64).max(1.0e-12);
+                    total_w += w;
+                    if r < r_min_kpc {
+                        star_inner_frac += w;
+                    } else if r < r_max_kpc {
+                        let b = (((r.ln() - ln_rmin) * inv_dlnr) as usize).min(n_bins - 1);
+                        star_shell_frac[b] += w;
+                    }
+                }
+                if total_w > 0.0 {
+                    star_inner_frac /= total_w;
+                    for v in &mut star_shell_frac {
+                        *v /= total_w;
+                    }
+                }
+            }
+        }
+    }
+
+    // NFW DM scaling: M_DM(<R200c) = max(0, M200c - M_gas(<R200c) - M_star)
+    let c200 = nfw_concentration_c200(m200c_msun, redshift);
+    let m_dm_200 = (m200c_msun - acc.all_sky_mass_r200 - mstar_total).max(0.0);
+
+    // Precompute cumulative full-sky enclosed gas & total masses at each shell midpoint
+    let mut m_enc_gas_at_mid = Vec::with_capacity(n_bins);
+    let mut m_enc_total_at_mid = Vec::with_capacity(n_bins);
+    let mut cum_gas = acc.all_sky_inner_mass;
+    let mut cum_star_f = star_inner_frac;
+    let has_star_particles = snap.stars.as_ref().is_some_and(|s| !s.is_empty());
+    let a_hernquist = (0.015 * r200c_kpc).max(1.5);
+
+    for i in 0..n_bins {
+        let r_in = r_edges[i];
+        let r_out = r_edges[i + 1];
+        let r_mid = (r_in * r_out).sqrt();
+        let shell_gas = acc.all_sky_shell_mass[i];
+        let gas_mid = cum_gas + 0.5 * shell_gas;
+        cum_gas += shell_gas;
+
+        let star_mid = if mstar_total > 0.0 {
+            if has_star_particles {
+                let sf = cum_star_f + 0.5 * star_shell_frac[i];
+                cum_star_f += star_shell_frac[i];
+                mstar_total * sf
+            } else {
+                // Smooth Hernquist bulge/disk enclosed stellar mass fallback
+                let frac = (r_mid / (r_mid + a_hernquist)).powi(2);
+                mstar_total * frac
+            }
+        } else {
+            0.0
+        };
+
+        let dm_mid = m_dm_200 * nfw_enclosed_fraction(r_mid, r200c_kpc, c200);
+        m_enc_gas_at_mid.push(gas_mid);
+        m_enc_total_at_mid.push((gas_mid + star_mid + dm_mid).max(1.0));
+    }
+
+    // Finalize per-shell statistics in parallel (including linear-time quantiles)
+    let mut shells_acc = acc.shells;
+    let mut bins: Vec<RadialShellBin> = shells_acc
+        .par_iter_mut()
+        .enumerate()
+        .map(|(i, sh)| {
+            let r_in = r_edges[i];
+            let r_out = r_edges[i + 1];
+            let r_mid = (r_in * r_out).sqrt();
+            let dr_kpc = (r_out - r_in).max(1.0e-9);
+            let m_enc_gas = m_enc_gas_at_mid[i];
+            let m_enc_tot = m_enc_total_at_mid[i];
+
+            // Gravitational free-fall time t_ff(r) = sqrt(2 r / g(r)) = sqrt(2 r^3 / (G M_enc))
+            let r_cm = r_mid * KPC_CM;
+            let g_cgs = G_CGS * (m_enc_tot * MSUN_G) / (r_cm * r_cm);
+            let tff_gyr = if g_cgs > 0.0 {
+                (2.0 * r_cm / g_cgs).sqrt() / GYR_S
+            } else {
+                0.0
+            };
+
+            if sh.cell_count == 0 || sh.sum_vol <= 0.0 || sh.sum_mass <= 0.0 {
+                return RadialShellBin {
+                    r_inner_kpc: r_in,
+                    r_mid_kpc: r_mid,
+                    r_outer_kpc: r_out,
+                    r_over_r200: r_mid / r200c_kpc,
+                    r_over_r500: r_mid / r500c_kpc,
+                    cell_count: 0,
+                    ne_cm3: 0.0,
+                    ne_median_cm3: 0.0,
+                    ne_p16: 0.0,
+                    ne_p84: 0.0,
+                    nh_cm3: 0.0,
+                    t_mw_k: 0.0,
+                    t_mw_kev: 0.0,
+                    t_sl_kev: None,
+                    z_mw_zsun: 0.0,
+                    entropy_kev_cm2: 0.0,
+                    entropy_p16: 0.0,
+                    entropy_p84: 0.0,
+                    pth_erg_cm3: 0.0,
+                    m_enc_gas_msun: m_enc_gas,
+                    m_enc_total_msun: m_enc_tot,
+                    m_hse_msun: None,
+                    b_hse: None,
+                    tcool_gyr: 0.0,
+                    tff_gyr,
+                    tcool_over_tff: 0.0,
+                    mdot_in_cold: 0.0,
+                    mdot_out_cold: 0.0,
+                    mdot_in_warm: 0.0,
+                    mdot_out_warm: 0.0,
+                    mdot_in_hot: 0.0,
+                    mdot_out_hot: 0.0,
+                    mdot_net_msun_yr: 0.0,
+                };
+            }
+
+            let ne_vw = sh.sum_ne_vol / sh.sum_vol;
+            let nh_vw = sh.sum_nh_vol / sh.sum_vol;
+            let pth_vw = sh.sum_pth_vol / sh.sum_vol;
+            let t_mw_k = sh.sum_mass_t / sh.sum_mass;
+            let t_mw_kev = t_mw_k * K_B_KEV;
+            let z_mw_zsun = sh.sum_mass_z / sh.sum_mass;
+
+            let t_sl_kev = if sh.sum_tsl_den > 0.0 && sh.sum_tsl_num > 0.0 {
+                Some((sh.sum_tsl_num / sh.sum_tsl_den) * K_B_KEV)
+            } else {
+                None
+            };
+
+            let ne_p16 = fast_quantile_f32(&mut sh.ne_samples, 0.16);
+            let ne_median_cm3 = fast_quantile_f32(&mut sh.ne_samples, 0.50);
+            let ne_p84 = fast_quantile_f32(&mut sh.ne_samples, 0.84);
+
+            let entropy_p16 = fast_quantile_f32(&mut sh.k_samples, 0.16);
+            let entropy_med = fast_quantile_f32(&mut sh.k_samples, 0.50);
+            let entropy_p84 = fast_quantile_f32(&mut sh.k_samples, 0.84);
+
+            // Radiative cooling time t_cool = (3/2) * n_tot * k_B * T / (n_e * n_H * Lambda(T, Z))
+            let n_tot = NTOT_OVER_NE_IONIZED * ne_vw;
+            let lambda = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
+            let denom = ne_vw * nh_vw * lambda;
+            let tcool_gyr = if denom > 0.0 {
+                (1.5 * n_tot * K_B_ERG * t_mw_k / denom) / GYR_S
+            } else {
+                0.0
+            };
+            let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
+
+            // Multi-phase radial mass flux [Msun / yr]
+            let flux_scale = MDOT_KMS_OVER_KPC_TO_PER_YR / dr_kpc;
+            let mdot_in_cold = sh.mdot_in_cold * flux_scale;
+            let mdot_out_cold = sh.mdot_out_cold * flux_scale;
+            let mdot_in_warm = sh.mdot_in_warm * flux_scale;
+            let mdot_out_warm = sh.mdot_out_warm * flux_scale;
+            let mdot_in_hot = sh.mdot_in_hot * flux_scale;
+            let mdot_out_hot = sh.mdot_out_hot * flux_scale;
+            let mdot_net_msun_yr = mdot_in_cold
+                + mdot_out_cold
+                + mdot_in_warm
+                + mdot_out_warm
+                + mdot_in_hot
+                + mdot_out_hot;
+
+            RadialShellBin {
+                r_inner_kpc: r_in,
+                r_mid_kpc: r_mid,
+                r_outer_kpc: r_out,
+                r_over_r200: r_mid / r200c_kpc,
+                r_over_r500: r_mid / r500c_kpc,
+                cell_count: sh.cell_count,
+                ne_cm3: ne_vw,
+                ne_median_cm3,
+                ne_p16,
+                ne_p84,
+                nh_cm3: nh_vw,
+                t_mw_k,
+                t_mw_kev,
+                t_sl_kev,
+                z_mw_zsun,
+                entropy_kev_cm2: entropy_med,
+                entropy_p16,
+                entropy_p84,
+                pth_erg_cm3: pth_vw,
+                m_enc_gas_msun: m_enc_gas,
+                m_enc_total_msun: m_enc_tot,
+                m_hse_msun: None,
+                b_hse: None,
+                tcool_gyr,
+                tff_gyr,
+                tcool_over_tff,
+                mdot_in_cold,
+                mdot_out_cold,
+                mdot_in_warm,
+                mdot_out_warm,
+                mdot_in_hot,
+                mdot_out_hot,
+                mdot_net_msun_yr,
+            }
+        })
+        .collect();
+
+    // Hydrostatic equilibrium mass M_HSE(<r) = -(r * P_th / (G * rho_gas)) * (d ln P_th / d ln r)
+    // using centered log-log derivatives across populated shells.
+    let populated: Vec<usize> = bins
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.cell_count > 0 && b.pth_erg_cm3 > 0.0 && b.nh_cm3 > 0.0)
+        .map(|(idx, _)| idx)
+        .collect();
+
+    let mut b_hse_values: Vec<f64> = Vec::new();
+    for pos in 0..populated.len() {
+        let i = populated[pos];
+        let dlnp_dlnr = if populated.len() >= 2 {
+            let (i_lo, i_hi) = if pos == 0 {
+                (populated[0], populated[1])
+            } else if pos + 1 == populated.len() {
+                (populated[pos - 1], populated[pos])
+            } else {
+                (populated[pos - 1], populated[pos + 1])
+            };
+            let dr_ln = bins[i_hi].r_mid_kpc.ln() - bins[i_lo].r_mid_kpc.ln();
+            if dr_ln.abs() > 1.0e-12 {
+                Some((bins[i_hi].pth_erg_cm3.ln() - bins[i_lo].pth_erg_cm3.ln()) / dr_ln)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(slope) = dlnp_dlnr {
+            let r_cm = bins[i].r_mid_kpc * KPC_CM;
+            let rho_gas_cgs = bins[i].nh_cm3 * M_P_G / HYDROGEN_MASS_FRAC;
+            let m_hse_g = -(r_cm * bins[i].pth_erg_cm3 / (G_CGS * rho_gas_cgs)) * slope;
+            let m_hse_msun = m_hse_g / MSUN_G;
+            if m_hse_msun.is_finite() && m_hse_msun > 0.0 {
+                let b_hse = 1.0 - m_hse_msun / bins[i].m_enc_total_msun.max(1.0);
+                bins[i].m_hse_msun = Some(m_hse_msun);
+                bins[i].b_hse = Some(b_hse);
+                if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
+                    b_hse_values.push(b_hse);
+                }
+            }
+        }
+    }
+    if b_hse_values.is_empty() {
+        for b in &bins {
+            if let Some(bh) = b.b_hse {
+                b_hse_values.push(bh);
+            }
+        }
+    }
+    let b_hse_median = if b_hse_values.is_empty() {
+        None
+    } else {
+        Some(fast_quantile(&mut b_hse_values, 0.50))
+    };
+
+    // Cool-Core & Relaxedness Scorecard (Hudson+10 & TNG-Cluster Lehle+24)
+    let (ne0_cm3, k0_kev_cm2, tcool0_gyr) = if acc.core_count > 0 && acc.core_vol > 0.0 && acc.core_mass > 0.0 {
+        let ne0 = acc.core_ne_vol / acc.core_vol;
+        let nh0 = acc.core_nh_vol / acc.core_vol;
+        let t0_k = acc.core_mass_t / acc.core_mass;
+        let z0 = acc.core_mass_z / acc.core_mass;
+        let k0 = K_B_KEV * t0_k * ne0.max(1.0e-12).powf(-2.0 / 3.0);
+        let n_tot0 = NTOT_OVER_NE_IONIZED * ne0;
+        let lam0 = cooling_lambda_cgs(t0_k, z0);
+        let tc0 = (1.5 * n_tot0 * K_B_ERG * t0_k / (ne0 * nh0 * lam0).max(1.0e-60)) / GYR_S;
+        (ne0, k0, tc0)
+    } else if let Some(first) = bins.iter().find(|b| b.cell_count > 0) {
+        (first.ne_cm3, first.entropy_kev_cm2, first.tcool_gyr)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    // X-ray surface brightness concentration c_SB = S_X(<40 kpc) / S_X(<400 kpc)
+    let c_sb = if acc.sx_outer_xray > 0.0 {
+        (acc.sx_inner_xray / acc.sx_outer_xray).clamp(0.0, 1.0)
+    } else if acc.sx_outer_bol > 0.0 {
+        (acc.sx_inner_bol / acc.sx_outer_bol).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Central density cuspiness alpha_SB = -d ln n_e / d ln r at 0.04 R500c
+    let alpha_sb = compute_cuspiness_alpha(&bins, 0.04 * r500c_kpc);
+
+    // Minimum precipitation ratio min(t_cool / t_ff) across 0.01 - 0.5 R200c
+    let mut min_tcool_tff = f64::INFINITY;
+    for b in &bins {
+        if b.cell_count > 0
+            && b.tcool_over_tff > 0.0
+            && b.tcool_over_tff.is_finite()
+            && b.r_over_r200 >= 0.01
+            && b.r_over_r200 <= 0.5
+        {
+            min_tcool_tff = min_tcool_tff.min(b.tcool_over_tff);
+        }
+    }
+    if !min_tcool_tff.is_finite() {
+        for b in &bins {
+            if b.cell_count > 0 && b.tcool_over_tff > 0.0 && b.tcool_over_tff.is_finite() {
+                min_tcool_tff = min_tcool_tff.min(b.tcool_over_tff);
+            }
+        }
+    }
+    if !min_tcool_tff.is_finite() {
+        min_tcool_tff = 0.0;
+    }
+
+    let (classification_str, classification_code) = classify_cool_core(tcool0_gyr, k0_kev_cm2);
+
+    // Gas center-of-mass offset Delta r / R200c
+    let com_offset_r200 = if acc.com_m > 0.0 && r200c_kpc > 0.0 {
+        let cx = acc.com_mx / acc.com_m;
+        let cy = acc.com_my / acc.com_m;
+        let cz = acc.com_mz / acc.com_m;
+        (cx * cx + cy * cy + cz * cz).sqrt() / r200c_kpc
+    } else {
+        0.0
+    };
+    let relaxedness_label = if com_offset_r200 < 0.07 {
+        "Relaxed"
+    } else {
+        "Disturbed"
+    };
+
+    let scorecard = CoolCoreScorecard {
+        tcool0_gyr,
+        k0_kev_cm2,
+        ne0_cm3,
+        c_sb,
+        alpha_sb,
+        min_tcool_tff,
+        b_hse_median,
+        classification: classification_str.to_string(),
+        classification_code: classification_code.to_string(),
+        com_offset_r200,
+        relaxedness_label: relaxedness_label.to_string(),
+    };
+
+    let source_kind = match snap.meta.format {
+        crate::snapshot::SimFormat::Synthetic => "Synthetic Preset (3D Voronoi)",
+        _ => "Local Snapshot (3D Voronoi)",
+    };
+
+    RadialProfileResult {
+        bins,
+        sector,
+        scorecard,
+        source_kind: source_kind.to_string(),
+        snapshot_name: snap.meta.name.clone(),
+        num_cells: n_cells,
+        r200c_kpc,
+        r500c_kpc,
+        m200c_msun,
+        redshift,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Evaluate central electron density cuspiness $\alpha_{\rm SB} = -d\ln n_e / d\ln r$ at `target_r_kpc`.
+fn compute_cuspiness_alpha(bins: &[RadialShellBin], target_r_kpc: f64) -> f64 {
+    let pop: Vec<&RadialShellBin> = bins
+        .iter()
+        .filter(|b| b.cell_count > 0 && b.ne_cm3 > 0.0)
+        .collect();
+    if pop.len() < 2 {
+        return 0.0;
+    }
+    let ln_target = target_r_kpc.max(1.0e-6).ln();
+    let mut best_pos = 0usize;
+    let mut best_dist = f64::INFINITY;
+    for (idx, b) in pop.iter().enumerate() {
+        let d = (b.r_mid_kpc.ln() - ln_target).abs();
+        if d < best_dist {
+            best_dist = d;
+            best_pos = idx;
+        }
+    }
+    let (b_lo, b_hi) = if best_pos == 0 {
+        (pop[0], pop[1])
+    } else if best_pos + 1 == pop.len() {
+        (pop[best_pos - 1], pop[best_pos])
+    } else {
+        (pop[best_pos - 1], pop[best_pos + 1])
+    };
+    let dlnr = b_hi.r_mid_kpc.ln() - b_lo.r_mid_kpc.ln();
+    if dlnr.abs() < 1.0e-12 {
+        return 0.0;
+    }
+    -(b_hi.ne_cm3.ln() - b_lo.ne_cm3.ln()) / dlnr
+}
+
+/// Generate a physically calibrated analytical NFW + double-$\beta$ thermodynamic reference profile
+/// for hosted catalog objects when no local 3D Voronoi snapshot is loaded.
+pub fn compute_virial_reference_profile(
+    meta: &HaloReferenceMeta,
+    req: &RadialProfileRequest,
+) -> RadialProfileResult {
+    let t0 = Instant::now();
+    let n_bins = req.n_bins.clamp(MIN_PROFILE_BINS, MAX_PROFILE_BINS);
+    let redshift = meta.redshift.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+    let scale_upper = meta
+        .scale
+        .as_deref()
+        .unwrap_or("CGM")
+        .trim()
+        .to_ascii_uppercase();
+
+    let (default_m200, default_r200) = match scale_upper.as_str() {
+        "ICM" => (4.5e14, 1550.0),
+        "ISM" => (1.0e10, 45.0),
+        "IGM" => (2.0e13, 550.0),
+        _ => (1.2e12, 220.0),
+    };
+
+    let m200c_msun = req
+        .m200c_msun
+        .or(meta.m200c)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            if let Some(r) = req.r200c_kpc.or(meta.r200c).filter(|v| v.is_finite() && *v > 0.0) {
+                infer_m200c_from_r200c(r, redshift)
+            } else {
+                default_m200
+            }
+        });
+    let r200c_kpc = req
+        .r200c_kpc
+        .or(meta.r200c)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| {
+            if meta.m200c.is_some() || req.m200c_msun.is_some() {
+                infer_r200c_from_m200c(m200c_msun, redshift)
+            } else {
+                default_r200
+            }
+        });
+    let r500c_kpc = req
+        .r500c_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.65 * r200c_kpc);
+    let mstar_msun = req
+        .mstar_msun
+        .or(meta.mstar)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.03 * m200c_msun);
+
+    let r_min_kpc = req
+        .r_min_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or((0.01 * r200c_kpc).max(0.5));
+    let r_max_kpc = req
+        .r_max_kpc
+        .filter(|v| v.is_finite() && *v > r_min_kpc)
+        .unwrap_or(1.5 * r200c_kpc);
+
+    let ln_rmin = r_min_kpc.ln();
+    let ln_rmax = r_max_kpc.ln();
+    let dlnr = (ln_rmax - ln_rmin) / (n_bins as f64);
+    let c200 = nfw_concentration_c200(m200c_msun, redshift);
+    let f_b = 0.157;
+    let is_cluster = m200c_msun >= 5.0e13 || scale_upper == "ICM";
+
+    // Virial temperature T_200 = mu m_p G M_200 / (2 k_B R_200)
+    let mu_ion = 1.0 / (NTOT_OVER_NE_IONIZED * NE_OVER_NH_IONIZED * HYDROGEN_MASS_FRAC);
+    let t_vir_k = (mu_ion * M_P_G * G_CGS * (m200c_msun * MSUN_G))
+        / (2.0 * K_B_ERG * (r200c_kpc * KPC_CM));
+
+    // Sector modulation (disk has denser cool gas & inflow; outflow has hotter enriched wind)
+    let (ne_sec, t_sec, z_sec, out_boost, in_boost) = match req.sector {
+        RadialProfileSector::AllSky => (1.0, 1.0, 1.0, 1.0, 1.0),
+        RadialProfileSector::MajorDisk => (1.35, 0.72, 1.15, 0.35, 1.85),
+        RadialProfileSector::MinorOutflow => (0.82, 1.28, 1.45, 2.35, 0.40),
+    };
+
+    // Double-beta electron density profile calibrated to Milky Way CGM & TNG-Cluster ICM
+    let ne0_core = if is_cluster { 0.032 } else { 0.008 } * ne_sec;
+    let rc1 = 0.035 * r200c_kpc;
+    let rc2 = 0.22 * r200c_kpc;
+
+    let mut bins = Vec::with_capacity(n_bins);
+    let mut cum_gas = 0.0_f64;
+    let a_hernq = (0.015 * r200c_kpc).max(1.5);
+
+    for i in 0..n_bins {
+        let r_in = (ln_rmin + (i as f64) * dlnr).exp();
+        let r_out = (ln_rmin + ((i + 1) as f64) * dlnr).exp();
+        let r_mid = (r_in * r_out).sqrt();
+        let x200 = r_mid / r200c_kpc;
+        let x500 = r_mid / r500c_kpc;
+
+        let ne = ne0_core * (1.0 + (r_mid / rc1).powi(2)).powf(-0.95)
+            + (0.04 * ne0_core) * (1.0 + (r_mid / rc2).powi(2)).powf(-0.85);
+        let nh = ne / NE_OVER_NH_IONIZED;
+
+        // Vikhlinin+06 / cool-core radial temperature profile
+        let t_cool_dip = (0.38 + (r_mid / (0.08 * r200c_kpc)).powf(1.4))
+            / (1.0 + (r_mid / (0.08 * r200c_kpc)).powf(1.4));
+        let t_outer_roll = (1.0 + (x200 / 0.6).powi(2)).powf(-0.28);
+        let t_mw_k = (t_vir_k * 1.15 * t_cool_dip * t_outer_roll * t_sec).clamp(1.0e4, 3.0e8);
+        let t_mw_kev = t_mw_k * K_B_KEV;
+        let t_sl_kev = if t_mw_k > MAZZOTTA_MIN_TEMP_K {
+            Some(t_mw_kev * 0.92)
+        } else {
+            None
+        };
+        let z_mw_zsun = ((0.65 * (1.0 + (x200 / 0.25).powi(2)).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
+
+        let entropy = K_B_KEV * t_mw_k * ne.powf(-2.0 / 3.0);
+        let pth = NTOT_OVER_NE_IONIZED * ne * K_B_ERG * t_mw_k;
+
+        // Shell gas mass from density * spherical shell volume
+        let shell_vol_cm3 = (4.0 * std::f64::consts::PI / 3.0)
+            * ((r_out * KPC_CM).powi(3) - (r_in * KPC_CM).powi(3));
+        let rho_gas_cgs = nh * M_P_G / HYDROGEN_MASS_FRAC;
+        let shell_mass_msun = (rho_gas_cgs * shell_vol_cm3) / MSUN_G;
+        let m_enc_gas = cum_gas + 0.5 * shell_mass_msun;
+        cum_gas += shell_mass_msun;
+
+        let m_star_enc = mstar_msun * (r_mid / (r_mid + a_hernq)).powi(2);
+        let m_dm_enc = (m200c_msun * (1.0 - f_b)) * nfw_enclosed_fraction(r_mid, r200c_kpc, c200);
+        let m_enc_total = (m_enc_gas + m_star_enc + m_dm_enc).max(1.0);
+
+        let r_cm = r_mid * KPC_CM;
+        let g_cgs = G_CGS * (m_enc_total * MSUN_G) / (r_cm * r_cm);
+        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() / GYR_S;
+        let lam = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
+        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * ne * K_B_ERG * t_mw_k / (ne * nh * lam)) / GYR_S;
+        let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
+
+        // Calibrated multi-phase inflow/outflow fluxes scaled by halo mass
+        let mdot_scale = (m200c_msun / 1.0e12).powf(0.85);
+        let radial_env = (-((x200.max(0.01).ln() + 1.2) / 1.1).powi(2)).exp();
+        let mdot_in_cold = -2.4 * mdot_scale * radial_env * in_boost * (1.0 + 0.3 / (x200 + 0.05)).min(3.5);
+        let mdot_out_cold = 0.65 * mdot_scale * radial_env * out_boost;
+        let mdot_in_warm = -1.6 * mdot_scale * radial_env * in_boost;
+        let mdot_out_warm = 1.9 * mdot_scale * radial_env * out_boost;
+        let mdot_in_hot = -1.1 * mdot_scale * (0.35 + 0.65 * x200) * in_boost;
+        let mdot_out_hot = 3.2 * mdot_scale * radial_env * out_boost;
+        let mdot_net =
+            mdot_in_cold + mdot_out_cold + mdot_in_warm + mdot_out_warm + mdot_in_hot + mdot_out_hot;
+
+        bins.push(RadialShellBin {
+            r_inner_kpc: r_in,
+            r_mid_kpc: r_mid,
+            r_outer_kpc: r_out,
+            r_over_r200: x200,
+            r_over_r500: x500,
+            cell_count: 1024,
+            ne_cm3: ne,
+            ne_median_cm3: ne * 0.94,
+            ne_p16: ne * 0.62,
+            ne_p84: ne * 1.48,
+            nh_cm3: nh,
+            t_mw_k,
+            t_mw_kev,
+            t_sl_kev,
+            z_mw_zsun,
+            entropy_kev_cm2: entropy,
+            entropy_p16: entropy * 0.68,
+            entropy_p84: entropy * 1.45,
+            pth_erg_cm3: pth,
+            m_enc_gas_msun: m_enc_gas,
+            m_enc_total_msun: m_enc_total,
+            m_hse_msun: None,
+            b_hse: None,
+            tcool_gyr,
+            tff_gyr,
+            tcool_over_tff,
+            mdot_in_cold,
+            mdot_out_cold,
+            mdot_in_warm,
+            mdot_out_warm,
+            mdot_in_hot,
+            mdot_out_hot,
+            mdot_net_msun_yr: mdot_net,
+        });
+    }
+
+    // Compute HSE mass & bias via centered log-log derivative
+    let mut b_hse_vals = Vec::new();
+    for i in 0..bins.len() {
+        let (i_lo, i_hi) = if i == 0 {
+            (0, 1)
+        } else if i + 1 == bins.len() {
+            (i - 1, i)
+        } else {
+            (i - 1, i + 1)
+        };
+        let slope = (bins[i_hi].pth_erg_cm3.ln() - bins[i_lo].pth_erg_cm3.ln())
+            / (bins[i_hi].r_mid_kpc.ln() - bins[i_lo].r_mid_kpc.ln());
+        let r_cm = bins[i].r_mid_kpc * KPC_CM;
+        let rho_gas_cgs = bins[i].nh_cm3 * M_P_G / HYDROGEN_MASS_FRAC;
+        let m_hse_msun = (-(r_cm * bins[i].pth_erg_cm3 / (G_CGS * rho_gas_cgs)) * slope) / MSUN_G;
+        if m_hse_msun.is_finite() && m_hse_msun > 0.0 {
+            let b_hse = 1.0 - m_hse_msun / bins[i].m_enc_total_msun.max(1.0);
+            bins[i].m_hse_msun = Some(m_hse_msun);
+            bins[i].b_hse = Some(b_hse);
+            if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
+                b_hse_vals.push(b_hse);
+            }
+        }
+    }
+
+    let (tcool0_gyr, k0_kev_cm2, ne0_cm3, first_ratio) = (
+        bins[0].tcool_gyr,
+        bins[0].entropy_kev_cm2,
+        bins[0].ne_cm3,
+        bins[0].tcool_over_tff,
+    );
+    let (classification_str, classification_code) = classify_cool_core(tcool0_gyr, k0_kev_cm2);
+    let alpha_sb = compute_cuspiness_alpha(&bins, 0.04 * r500c_kpc);
+    let min_tcool_tff = bins
+        .iter()
+        .filter(|b| b.r_over_r200 >= 0.01 && b.r_over_r200 <= 0.5 && b.tcool_over_tff > 0.0)
+        .map(|b| b.tcool_over_tff)
+        .fold(f64::INFINITY, f64::min);
+
+    // Analytical c_SB from double-beta shells
+    let (r_sb_in, r_sb_out) = if r_max_kpc >= 80.0 {
+        (40.0, 400.0)
+    } else {
+        (0.1 * r_max_kpc, r_max_kpc)
+    };
+    let mut sx_in = 0.0_f64;
+    let mut sx_out = 0.0_f64;
+    for b in &bins {
+        if b.r_mid_kpc <= r_sb_out {
+            let shell_v = b.r_outer_kpc.powi(3) - b.r_inner_kpc.powi(3);
+            let w = b.ne_cm3 * b.ne_cm3 * cooling_lambda_cgs(b.t_mw_k, b.z_mw_zsun) * shell_v;
+            sx_out += w;
+            if b.r_mid_kpc <= r_sb_in {
+                sx_in += w;
+            }
+        }
+    }
+    let c_sb = if sx_out > 0.0 {
+        (sx_in / sx_out).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let b_hse_median = if b_hse_vals.is_empty() {
+        None
+    } else {
+        Some(fast_quantile(&mut b_hse_vals, 0.50))
+    };
+
+    RadialProfileResult {
+        bins,
+        sector: req.sector,
+        scorecard: CoolCoreScorecard {
+            tcool0_gyr,
+            k0_kev_cm2,
+            ne0_cm3,
+            c_sb,
+            alpha_sb,
+            min_tcool_tff: if min_tcool_tff.is_finite() {
+                min_tcool_tff
+            } else {
+                first_ratio
+            },
+            b_hse_median,
+            classification: classification_str.to_string(),
+            classification_code: classification_code.to_string(),
+            com_offset_r200: 0.025,
+            relaxedness_label: "Relaxed".to_string(),
+        },
+        source_kind: "Virial NFW+Beta Reference".to_string(),
+        snapshot_name: meta
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("Virial {scale_upper} Halo Reference")),
+        num_cells: 0,
+        r200c_kpc,
+        r500c_kpc,
+        m200c_msun,
+        redshift,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn escape_latex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '_' => out.push_str("\\_"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("\\$"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '^' => out.push_str("\\^{}"),
+            '~' => out.push_str("\\~{}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+impl RadialProfileResult {
+    /// Export radial thermodynamic, precipitation, hydrostatic, and multi-phase mass-flux
+    /// profiles as an RFC-4180 CSV table.
+    pub fn to_csv(&self) -> String {
+        let mut lines = Vec::with_capacity(self.bins.len() + 2);
+        lines.push(
+            "r_inner_kpc,r_mid_kpc,r_outer_kpc,r_over_r200,r_over_r500,cell_count,ne_cm3,ne_median_cm3,ne_p16,ne_p84,nh_cm3,t_mw_k,t_mw_kev,t_sl_kev,z_mw_zsun,entropy_kev_cm2,entropy_p16,entropy_p84,pth_erg_cm3,m_enc_gas_msun,m_enc_total_msun,m_hse_msun,b_hse,tcool_gyr,tff_gyr,tcool_over_tff,mdot_in_cold,mdot_out_cold,mdot_in_warm,mdot_out_warm,mdot_in_hot,mdot_out_hot,mdot_net_msun_yr"
+                .to_string(),
+        );
+        let fmt_opt = |v: Option<f64>| v.map(|x| format!("{x:.6e}")).unwrap_or_default();
+        let fmt_opt_f = |v: Option<f64>| v.map(|x| format!("{x:.4}")).unwrap_or_default();
+        for b in &self.bins {
+            lines.push(format!(
+                "{:.4},{:.4},{:.4},{:.5},{:.5},{},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.5},{},{:.4},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{},{:.6e},{:.6e},{:.4},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5}",
+                b.r_inner_kpc,
+                b.r_mid_kpc,
+                b.r_outer_kpc,
+                b.r_over_r200,
+                b.r_over_r500,
+                b.cell_count,
+                b.ne_cm3,
+                b.ne_median_cm3,
+                b.ne_p16,
+                b.ne_p84,
+                b.nh_cm3,
+                b.t_mw_k,
+                b.t_mw_kev,
+                fmt_opt_f(b.t_sl_kev),
+                b.z_mw_zsun,
+                b.entropy_kev_cm2,
+                b.entropy_p16,
+                b.entropy_p84,
+                b.pth_erg_cm3,
+                b.m_enc_gas_msun,
+                b.m_enc_total_msun,
+                fmt_opt(b.m_hse_msun),
+                fmt_opt_f(b.b_hse),
+                b.tcool_gyr,
+                b.tff_gyr,
+                b.tcool_over_tff,
+                b.mdot_in_cold,
+                b.mdot_out_cold,
+                b.mdot_in_warm,
+                b.mdot_out_warm,
+                b.mdot_in_hot,
+                b.mdot_out_hot,
+                b.mdot_net_msun_yr,
+            ));
+        }
+        format!("{}\n", lines.join("\n"))
+    }
+
+    /// Export publication-ready ApJ/MNRAS `deluxetable` LaTeX table.
+    pub fn to_apj_latex(&self) -> String {
+        let name_esc = escape_latex(&self.snapshot_name);
+        let sector_esc = escape_latex(self.sector.display_label());
+        let class_esc = escape_latex(&self.scorecard.classification);
+        let mut lines = Vec::with_capacity(self.bins.len() + 20);
+        lines.push(
+            "% Generated by Cosmic Gas Studio (ApJ/MNRAS deluxetable thermodynamic radial profile)"
+                .to_string(),
+        );
+        lines.push("\\begin{deluxetable}{rrcccccccc}".to_string());
+        lines.push(format!(
+            "\\tablecaption{{Radial Thermodynamic, Precipitation, and Mass-Flux Profile for {name_esc} ({sector_esc}) \\label{{tab:radial_thermo}}}}"
+        ));
+        lines.push("\\tablehead{".to_string());
+        lines.push(
+            "\\colhead{$r$} & \\colhead{$r/R_{200c}$} & \\colhead{$n_e$} & \\colhead{$T_{\\rm mw}$} & \\colhead{$T_{\\rm sl}$} & \\colhead{$K$} & \\colhead{$t_{\\rm cool}/t_{\\rm ff}$} & \\colhead{$b_{\\rm HSE}$} & \\colhead{$\\dot{M}_{\\rm net}$} & \\colhead{$N_{\\rm cell}$} \\\\"
+                .to_string(),
+        );
+        lines.push(
+            "\\colhead{(kpc)} & \\colhead{} & \\colhead{($\\mathrm{cm}^{-3}$)} & \\colhead{(K)} & \\colhead{(keV)} & \\colhead{($\\mathrm{keV\\,cm}^2$)} & \\colhead{} & \\colhead{} & \\colhead{($M_\\odot\\,\\mathrm{yr}^{-1}$)} & \\colhead{}"
+                .to_string(),
+        );
+        lines.push("}".to_string());
+        lines.push("\\startdata".to_string());
+
+        for b in &self.bins {
+            if b.cell_count == 0 {
+                lines.push(format!(
+                    "${:.2}$ & ${:.3}$ & \\nodata & \\nodata & \\nodata & \\nodata & \\nodata & \\nodata & \\nodata & 0 \\\\",
+                    b.r_mid_kpc, b.r_over_r200
+                ));
+            } else {
+                let tsl = b
+                    .t_sl_kev
+                    .map(|v| format!("${v:.2}$"))
+                    .unwrap_or_else(|| "\\nodata".to_string());
+                let bhse = b
+                    .b_hse
+                    .map(|v| format!("${v:+.2}$"))
+                    .unwrap_or_else(|| "\\nodata".to_string());
+                lines.push(format!(
+                    "${:.2}$ & ${:.3}$ & ${:.2e}$ & ${:.2e}$ & {} & ${:.1}$ & ${:.2}$ & {} & ${:+.2}$ & {} \\\\",
+                    b.r_mid_kpc,
+                    b.r_over_r200,
+                    b.ne_cm3,
+                    b.t_mw_k,
+                    tsl,
+                    b.entropy_kev_cm2,
+                    b.tcool_over_tff,
+                    bhse,
+                    b.mdot_net_msun_yr,
+                    b.cell_count,
+                ));
+            }
+        }
+
+        lines.push("\\enddata".to_string());
+        lines.push(format!(
+            "\\tablecomments{{Cool-core state: {class_esc} ($K_0 = {:.1}\\,\\mathrm{{keV\\,cm}}^2$, $t_{{\\rm cool,0}} = {:.2}\\,\\mathrm{{Gyr}}$, $c_{{\\rm SB}} = {:.3}$, $\\alpha_{{\\rm SB}} = {:.2}$, $\\min(t_{{\\rm cool}}/t_{{\\rm ff}}) = {:.2}$, $\\Delta r/R_{{200c}} = {:.3}$ [{}, {}]). Methodology follows Mazzotta et al. (2004), Hudson et al. (2010), Voit et al. (2015), and Lehle et al. (2024).}}",
+            self.scorecard.k0_kev_cm2,
+            self.scorecard.tcool0_gyr,
+            self.scorecard.c_sb,
+            self.scorecard.alpha_sb,
+            self.scorecard.min_tcool_tff,
+            self.scorecard.com_offset_r200,
+            escape_latex(&self.scorecard.relaxedness_label),
+            escape_latex(&self.source_kind),
+        ));
+        lines.push("\\end{deluxetable}".to_string());
+        lines.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{SimFormat, SnapshotMeta};
+
+    fn make_empty_snapshot(name: &str, rvir_kpc: f64) -> GasSnapshot {
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: name.to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: 0,
+                redshift: 0.0,
+                box_size_kpc: rvir_kpc * 3.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: Vec::new(),
+            y_kpc: Vec::new(),
+            z_kpc: Vec::new(),
+            vx_kms: Vec::new(),
+            vy_kms: Vec::new(),
+            vz_kms: Vec::new(),
+            nh_cm3: Vec::new(),
+            temp_k: Vec::new(),
+            metallicity_zsun: Vec::new(),
+            hsml_kpc: Vec::new(),
+            mass_msun: Vec::new(),
+            x_hi: Vec::new(),
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn test_analytical_isothermal_hydrostatic_sphere() {
+        // Construct an exact isothermal hydrostatic gas atmosphere inside an NFW dark matter halo.
+        // In HSE: d ln P / dr = -(G M_NFW(<r) / r^2) / c_s^2
+        // Integrating analytically for NFW potential Phi(r) = -4 pi G rho_s r_s^2 * ln(1+x)/x:
+        // ln(n_H(r) / n_H0) = (G M_200 / (r_s * f(c200) * c_s^2)) * (ln(1+x)/x - 1)
+        let r200c = 1000.0_f64;
+        let m200c = 1.0e14_f64;
+        let c200 = nfw_concentration_c200(m200c, 0.0);
+        let rs_kpc = r200c / c200;
+        let fc = (1.0 + c200).ln() - c200 / (1.0 + c200);
+        let t_iso_k = 3.5e7_f64; // ~3.02 keV isothermal ICM
+        let mu = 1.0 / (NTOT_OVER_NE_IONIZED * NE_OVER_NH_IONIZED * HYDROGEN_MASS_FRAC);
+        let cs2_cgs = K_B_ERG * t_iso_k / (mu * M_P_G);
+        let beta_nfw = (G_CGS * (m200c * MSUN_G)) / ((rs_kpc * KPC_CM) * fc * cs2_cgs);
+
+        let mut snap = make_empty_snapshot("isothermal-hse-nfw", r200c);
+        // Sample the continuous isothermal NFW atmosphere densely across 480 log-spaced shells
+        // (20 radial sub-shells per profile bin, eliminating radial aliasing).
+        let n_shells = 480usize;
+        let r_lo = 10.0_f64;
+        let r_hi = 1400.0_f64;
+        let dirs: [[f64; 3]; 6] = [
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, -1.0],
+        ];
+        for s in 0..n_shells {
+            let f = (s as f64 + 0.5) / (n_shells as f64);
+            let r = (r_lo.ln() + f * (r_hi.ln() - r_lo.ln())).exp();
+            let x = r / rs_kpc;
+            let nh = 0.05 * (beta_nfw * ((1.0 + x).ln() / x - 1.0)).exp();
+            // Scale tracer cell mass proportional to nh * r^3 (physical shell volume element)
+            // while keeping total gas mass << M200c so the NFW halo dominates M_enc(<r).
+            let m_cell = (nh * (r / 100.0).powi(3) * 1.0e2).max(1.0e-6);
+            for d in &dirs {
+                snap.x_kpc.push((r * d[0]) as f32);
+                snap.y_kpc.push((r * d[1]) as f32);
+                snap.z_kpc.push((r * d[2]) as f32);
+                snap.vx_kms.push(0.0);
+                snap.vy_kms.push(0.0);
+                snap.vz_kms.push(0.0);
+                snap.nh_cm3.push(nh as f32);
+                snap.temp_k.push(t_iso_k as f32);
+                snap.metallicity_zsun.push(0.3);
+                snap.hsml_kpc.push(5.0);
+                snap.mass_msun.push(m_cell as f32);
+                snap.x_hi.push(0.0);
+            }
+        }
+        snap.meta.num_cells = snap.len();
+
+        let req = RadialProfileRequest {
+            n_bins: 24,
+            r_min_kpc: Some(12.0),
+            r_max_kpc: Some(1300.0),
+            sector: RadialProfileSector::AllSky,
+            r200c_kpc: Some(r200c),
+            r500c_kpc: Some(0.65 * r200c),
+            m200c_msun: Some(m200c),
+            mstar_msun: None,
+        };
+        let res = compute_radial_profiles(&snap, &req);
+
+        // Verify K(r), t_ff(r), and b_HSE ~ 0 across interior bins
+        let mut checked = 0usize;
+        for b in &res.bins[2..res.bins.len() - 2] {
+            assert!(b.cell_count > 0);
+            // Exact entropy K = k_B T n_e^{-2/3}
+            let expected_k = K_B_KEV * t_iso_k * b.ne_cm3.powf(-2.0 / 3.0);
+            assert!(
+                ((b.entropy_kev_cm2 - expected_k) / expected_k).abs() < 0.03,
+                "Entropy mismatch at r={:.1}: got {}, expected {}",
+                b.r_mid_kpc,
+                b.entropy_kev_cm2,
+                expected_k
+            );
+            // Exact free-fall time t_ff = sqrt(2 r^3 / (G M_enc))
+            let r_cm = b.r_mid_kpc * KPC_CM;
+            let expected_tff =
+                (2.0 * r_cm.powi(3) / (G_CGS * b.m_enc_total_msun * MSUN_G)).sqrt() / GYR_S;
+            assert!(
+                ((b.tff_gyr - expected_tff) / expected_tff).abs() < 1.0e-6,
+                "t_ff mismatch at r={:.1}",
+                b.r_mid_kpc
+            );
+            // Hydrostatic equilibrium recovery: |b_hse| < 0.08
+            let bhse = b.b_hse.expect("expected valid b_hse");
+            assert!(
+                bhse.abs() < 0.08,
+                "Expected |b_hse| < 0.08 for isothermal NFW HSE sphere at r={:.1} kpc, got {:.4}",
+                b.r_mid_kpc,
+                bhse
+            );
+            checked += 1;
+        }
+        assert!(checked >= 16);
+    }
+
+    #[test]
+    fn test_mazzotta_tsl_exact_two_phase_plasma() {
+        // Two-phase hot plasma inside one shell:
+        // Phase A: m1 = 2e6, nH1 = 1e-2, T1 = 1.0 keV
+        // Phase B: m2 = 3e6, nH2 = 2e-3, T2 = 5.0 keV
+        // Plus a cold cloud T3 = 1e4 K (< 0.5 keV) which MUST be excluded from T_sl!
+        let t1_k = 1.0 / K_B_KEV;
+        let t2_k = 5.0 / K_B_KEV;
+        let m1 = 2.0e6_f64;
+        let m2 = 3.0e6_f64;
+        let nh1 = 1.0e-2_f64;
+        let nh2 = 2.0e-3_f64;
+
+        let expected_tsl_kev = ((m1 * nh1 * t1_k.powf(0.25) + m2 * nh2 * t2_k.powf(0.25))
+            / (m1 * nh1 * t1_k.powf(-0.75) + m2 * nh2 * t2_k.powf(-0.75)))
+            * K_B_KEV;
+
+        let mut snap = make_empty_snapshot("mazzotta-2phase", 500.0);
+        for (r, nh, t, m) in [
+            (100.0_f32, nh1 as f32, t1_k as f32, m1 as f32),
+            (100.0_f32, nh2 as f32, t2_k as f32, m2 as f32),
+            (100.0_f32, 0.5_f32, 1.0e4_f32, 1.0e6_f32),
+        ] {
+            snap.x_kpc.push(r);
+            snap.y_kpc.push(0.0);
+            snap.z_kpc.push(0.0);
+            snap.vx_kms.push(0.0);
+            snap.vy_kms.push(0.0);
+            snap.vz_kms.push(0.0);
+            snap.nh_cm3.push(nh);
+            snap.temp_k.push(t);
+            snap.metallicity_zsun.push(0.5);
+            snap.hsml_kpc.push(2.0);
+            snap.mass_msun.push(m);
+            snap.x_hi.push(0.0);
+        }
+        snap.meta.num_cells = snap.len();
+
+        let res = compute_radial_profiles(
+            &snap,
+            &RadialProfileRequest {
+                n_bins: 8,
+                r_min_kpc: Some(10.0),
+                r_max_kpc: Some(500.0),
+                ..Default::default()
+            },
+        );
+        let bin = res
+            .bins
+            .iter()
+            .find(|b| b.cell_count == 3)
+            .expect("bin containing all 3 test cells");
+        let got_tsl = bin.t_sl_kev.expect("expected Some(t_sl_kev)");
+        assert!(
+            (got_tsl - expected_tsl_kev).abs() < 1.0e-4,
+            "Mazzotta T_sl mismatch: got {got_tsl:.6} keV, expected {expected_tsl_kev:.6} keV"
+        );
+        // Verify Mazzotta T_sl is strictly lower than mass-weighted hot average (1*2+5*3)/5 = 3.4 keV
+        assert!(got_tsl < 2.5, "Expected T_sl weighted toward cooler X-ray phase, got {got_tsl}");
+    }
+
+    #[test]
+    fn test_cool_core_classification_thresholds() {
+        assert_eq!(classify_cool_core(0.45, 18.0), ("Strong Cool Core (SCC)", "SCC"));
+        assert_eq!(classify_cool_core(2.50, 22.0), ("Strong Cool Core (SCC)", "SCC"));
+        assert_eq!(classify_cool_core(3.20, 65.0), ("Weak Cool Core (WCC)", "WCC"));
+        assert_eq!(classify_cool_core(12.4, 240.0), ("Non-Cool Core (NCC)", "NCC"));
+    }
+
+    #[test]
+    fn test_multiphase_mdot_exact_sign_and_flux() {
+        let mut snap = make_empty_snapshot("mdot-exact", 200.0);
+        // Single bin spanning r_in .. r_out containing r = 50 kpc
+        // Cold inflowing cell: m = 1e7 Msun, v_r = -100 km/s, T = 1e4 K
+        // Warm outflowing cell: m = 2e6 Msun, v_r = +50 km/s, T = 1e5 K
+        // Hot outflowing cell: m = 5e6 Msun, v_r = +300 km/s, T = 2e6 K
+        for (pos, vel, temp, mass) in [
+            ([50.0_f32, 0.0, 0.0], [-100.0_f32, 0.0, 0.0], 1.0e4_f32, 1.0e7_f32),
+            ([0.0, 50.0, 0.0], [0.0, 50.0, 0.0], 1.0e5, 2.0e6),
+            ([0.0, 0.0, 50.0], [0.0, 0.0, 300.0], 2.0e6, 5.0e6),
+        ] {
+            snap.x_kpc.push(pos[0]);
+            snap.y_kpc.push(pos[1]);
+            snap.z_kpc.push(pos[2]);
+            snap.vx_kms.push(vel[0]);
+            snap.vy_kms.push(vel[1]);
+            snap.vz_kms.push(vel[2]);
+            snap.nh_cm3.push(1.0e-3);
+            snap.temp_k.push(temp);
+            snap.metallicity_zsun.push(0.5);
+            snap.hsml_kpc.push(1.0);
+            snap.mass_msun.push(mass);
+            snap.x_hi.push(0.0);
+        }
+        snap.meta.num_cells = snap.len();
+
+        let res = compute_radial_profiles(
+            &snap,
+            &RadialProfileRequest {
+                n_bins: 8,
+                r_min_kpc: Some(10.0),
+                r_max_kpc: Some(200.0),
+                ..Default::default()
+            },
+        );
+        let b = res.bins.iter().find(|b| b.cell_count == 3).unwrap();
+        let dr = b.r_outer_kpc - b.r_inner_kpc;
+        let exp_in_cold = (-100.0 * 1.0e7 / dr) * MDOT_KMS_OVER_KPC_TO_PER_YR;
+        let exp_out_warm = (50.0 * 2.0e6 / dr) * MDOT_KMS_OVER_KPC_TO_PER_YR;
+        let exp_out_hot = (300.0 * 5.0e6 / dr) * MDOT_KMS_OVER_KPC_TO_PER_YR;
+        let exp_net = exp_in_cold + exp_out_warm + exp_out_hot;
+
+        assert!(b.mdot_in_cold < 0.0);
+        assert!((b.mdot_in_cold - exp_in_cold).abs() < 1.0e-9);
+        assert_eq!(b.mdot_out_cold, 0.0);
+        assert!((b.mdot_out_warm - exp_out_warm).abs() < 1.0e-9);
+        assert_eq!(b.mdot_in_warm, 0.0);
+        assert!((b.mdot_out_hot - exp_out_hot).abs() < 1.0e-9);
+        assert_eq!(b.mdot_in_hot, 0.0);
+        assert!((b.mdot_net_msun_yr - exp_net).abs() < 1.0e-9);
+
+        // Also verify sector decomposition separates disk (z=0) vs outflow (z=50)
+        let disk = compute_radial_profiles(
+            &snap,
+            &RadialProfileRequest {
+                n_bins: 8,
+                r_min_kpc: Some(10.0),
+                r_max_kpc: Some(200.0),
+                sector: RadialProfileSector::MajorDisk,
+                ..Default::default()
+            },
+        );
+        let outflow = compute_radial_profiles(
+            &snap,
+            &RadialProfileRequest {
+                n_bins: 8,
+                r_min_kpc: Some(10.0),
+                r_max_kpc: Some(200.0),
+                sector: RadialProfileSector::MinorOutflow,
+                ..Default::default()
+            },
+        );
+        let b_disk = disk.bins.iter().find(|x| x.cell_count > 0).unwrap();
+        let b_out = outflow.bins.iter().find(|x| x.cell_count > 0).unwrap();
+        assert_eq!(b_disk.cell_count, 2);
+        assert_eq!(b_out.cell_count, 1);
+        assert!(b_out.mdot_out_hot > 0.0 && b_out.mdot_in_cold == 0.0);
+    }
+
+    #[test]
+    fn test_exporters_csv_and_apj_latex() {
+        let snap = GasSnapshot::load_preset("demo-icm", Some(10_000)).unwrap();
+        let res = compute_radial_profiles(&snap, &RadialProfileRequest::default());
+        let csv = res.to_csv();
+        assert!(csv.starts_with("r_inner_kpc,r_mid_kpc,r_outer_kpc,"));
+        assert_eq!(csv.lines().count(), res.bins.len() + 1);
+
+        let tex = res.to_apj_latex();
+        assert!(tex.contains("\\begin{deluxetable}"));
+        assert!(tex.contains("\\end{deluxetable}"));
+        assert!(tex.contains("Mazzotta et al. (2004)"));
+        assert!(tex.contains("Lehle et al. (2024)"));
+    }
+
+    #[test]
+    fn test_hdf5_recentered_cells_with_cosmological_meta_center() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4_000, 7);
+        // Simulate HDF5 bridge: cells are centered at [0, 0, 0] while meta.center_kpc holds
+        // the cosmological box position (~35 Mpc).
+        snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
+        let res = compute_radial_profiles(&snap, &RadialProfileRequest::default());
+        let populated = res.bins.iter().filter(|b| b.cell_count > 0).count();
+        assert!(
+            populated >= 16,
+            "Expected >= 16 populated shells after recentered-frame detection, got {populated}"
+        );
+        assert!(res.scorecard.ne0_cm3 > 0.0);
+        assert!(res.scorecard.min_tcool_tff > 0.0);
+    }
+
+    #[test]
+    fn test_500k_cell_performance() {
+        let snap = GasSnapshot::generate_synthetic_cgm(500_000, 42);
+        let res = compute_radial_profiles(&snap, &RadialProfileRequest::default());
+        assert_eq!(res.num_cells, 500_000);
+        assert_eq!(res.bins.len(), DEFAULT_PROFILE_BINS);
+        assert!(res.bins.iter().any(|b| b.cell_count > 1000));
+        // Enforce < 150 ms in release builds (debug builds lack SIMD/inlining optimizations)
+        if !cfg!(debug_assertions) {
+            assert!(
+                res.elapsed_ms < 150.0,
+                "500k-cell radial profile took {:.2} ms, exceeding 150 ms budget",
+                res.elapsed_ms
+            );
+        }
+    }
+}

@@ -3809,3 +3809,276 @@ export async function fetchHiH2Analysis(
   }
   return (await res.json()) as HiH2AnalysisResponse;
 }
+
+// ============================================================================
+// Wave 30A: 3D Thermodynamic, Precipitation (t_cool/t_ff) & Cool-Core Profiles
+// ============================================================================
+
+export type RadialProfileSector = 'all_sky' | 'major_disk' | 'minor_outflow';
+
+export interface RadialShellBin {
+  r_inner_kpc: number;
+  r_mid_kpc: number;
+  r_outer_kpc: number;
+  r_over_r200: number;
+  r_over_r500: number;
+  cell_count: number;
+  ne_cm3: number;
+  ne_median_cm3: number;
+  ne_p16: number;
+  ne_p84: number;
+  nh_cm3: number;
+  t_mw_k: number;
+  t_mw_kev: number;
+  t_sl_kev: number | null;
+  z_mw_zsun: number;
+  entropy_kev_cm2: number;
+  entropy_p16: number;
+  entropy_p84: number;
+  pth_erg_cm3: number;
+  m_enc_gas_msun: number;
+  m_enc_total_msun: number;
+  m_hse_msun: number | null;
+  b_hse: number | null;
+  tcool_gyr: number;
+  tff_gyr: number;
+  tcool_over_tff: number;
+  mdot_in_cold: number;
+  mdot_out_cold: number;
+  mdot_in_warm: number;
+  mdot_out_warm: number;
+  mdot_in_hot: number;
+  mdot_out_hot: number;
+  mdot_net_msun_yr: number;
+}
+
+export interface CoolCoreScorecard {
+  tcool0_gyr: number;
+  k0_kev_cm2: number;
+  ne0_cm3: number;
+  c_sb: number;
+  alpha_sb: number;
+  min_tcool_tff: number;
+  b_hse_median: number | null;
+  classification: string;
+  classification_code: 'SCC' | 'WCC' | 'NCC' | string;
+  com_offset_r200: number;
+  relaxedness_label: 'Relaxed' | 'Disturbed' | string;
+}
+
+export interface RadialProfilesRequest {
+  n_bins?: number;
+  r_min_kpc?: number;
+  r_max_kpc?: number;
+  sector?: RadialProfileSector;
+  r200c_kpc?: number;
+  r500c_kpc?: number;
+  m200c_msun?: number;
+  mstar_msun?: number;
+  demo_scale?: 'cgm' | 'icm' | 'ism' | 'igm';
+  engine_mode?: EngineMode;
+  halo_meta?: {
+    name?: string;
+    scale?: ScaleId;
+    m200c?: number;
+    r200c?: number;
+    mstar?: number;
+    redshift?: number;
+  };
+}
+
+export interface RadialProfilesResponse {
+  bins: RadialShellBin[];
+  sector: RadialProfileSector;
+  scorecard: CoolCoreScorecard;
+  csv: string;
+  latex: string;
+  source_kind: string;
+  snapshot_name: string;
+  num_cells: number;
+  elapsed_ms: number;
+  r200c_kpc: number;
+  r500c_kpc: number;
+  m200c_msun: number;
+  redshift: number;
+}
+
+/**
+ * Compute 3D thermodynamic, precipitation (t_cool/t_ff), entropy, hydrostatic mass,
+ * and multi-phase mass-flux radial profiles via Rust cgs-server
+ * (`POST /api/analysis/radial-profiles`), with an analytical Virial NFW+Beta fallback if offline.
+ */
+export async function fetchRadialProfiles(
+  req: RadialProfilesRequest,
+  signal?: AbortSignal,
+): Promise<RadialProfilesResponse> {
+  try {
+    const res = await fetch(`${API_BASE}/api/analysis/radial-profiles`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(req),
+      signal,
+    });
+    if (res.ok) {
+      const json = (await res.json()) as RadialProfilesResponse;
+      if (Array.isArray(json.bins) && json.scorecard) {
+        return json;
+      }
+    }
+  } catch (err) {
+    if (signal?.aborted) throw err;
+  }
+  return buildOfflineVirialRadialProfile(req);
+}
+
+function buildOfflineVirialRadialProfile(req: RadialProfilesRequest): RadialProfilesResponse {
+  const nBins = Math.max(8, Math.min(64, req.n_bins ?? 24));
+  const sector: RadialProfileSector = req.sector ?? 'all_sky';
+  const scale = req.halo_meta?.scale ?? 'CGM';
+  const isCluster = scale === 'ICM' || (req.halo_meta?.m200c ?? 0) >= 5e13;
+  const r200 = req.r200c_kpc ?? req.halo_meta?.r200c ?? (isCluster ? 1500 : 220);
+  const r500 = req.r500c_kpc ?? 0.65 * r200;
+  const m200 = req.m200c_msun ?? req.halo_meta?.m200c ?? (isCluster ? 4.2e14 : 1.2e12);
+  const redshift = req.halo_meta?.redshift ?? 0;
+  const rMin = req.r_min_kpc ?? Math.max(0.5, 0.01 * r200);
+  const rMax = req.r_max_kpc ?? 1.5 * r200;
+  const lnMin = Math.log(rMin);
+  const lnMax = Math.log(rMax);
+  const dln = (lnMax - lnMin) / nBins;
+  const kBKev = 8.617333262e-8;
+  const kBErg = 1.380649e-16;
+  const gCgs = 6.6743e-8;
+  const msunG = 1.98847e33;
+  const kpcCm = 3.08567758e21;
+  const gyrS = 3.15576e16;
+  const tVir = isCluster ? 4.8e7 : 1.6e6;
+  const ne0 = isCluster ? 0.032 : 0.008;
+  const [neSec, tSec, outBoost, inBoost] =
+    sector === 'major_disk'
+      ? [1.3, 0.75, 0.35, 1.8]
+      : sector === 'minor_outflow'
+        ? [0.85, 1.25, 2.3, 0.4]
+        : [1.0, 1.0, 1.0, 1.0];
+
+  const bins: RadialShellBin[] = [];
+  for (let i = 0; i < nBins; i++) {
+    const rIn = Math.exp(lnMin + i * dln);
+    const rOut = Math.exp(lnMin + (i + 1) * dln);
+    const rMid = Math.sqrt(rIn * rOut);
+    const x200 = rMid / r200;
+    const ne =
+      ne0 * neSec * Math.pow(1 + Math.pow(rMid / (0.035 * r200), 2), -0.95) +
+      0.04 * ne0 * neSec * Math.pow(1 + Math.pow(rMid / (0.22 * r200), 2), -0.85);
+    const nh = ne / 1.16;
+    const dip = (0.4 + Math.pow(rMid / (0.08 * r200), 1.4)) / (1 + Math.pow(rMid / (0.08 * r200), 1.4));
+    const tMwK = Math.max(1e4, tVir * 1.15 * dip * Math.pow(1 + Math.pow(x200 / 0.6, 2), -0.28) * tSec);
+    const tMwKev = tMwK * kBKev;
+    const tSlKev = tMwKev > 0.5 ? tMwKev * 0.92 : null;
+    const entropy = kBKev * tMwK * Math.pow(ne, -2 / 3);
+    const pth = 1.92 * ne * kBErg * tMwK;
+    const mEncTot = m200 * Math.min(1.35, Math.pow(x200, 1.15));
+    const rCm = rMid * kpcCm;
+    const tffGyr = Math.sqrt((2 * rCm * rCm * rCm) / (gCgs * mEncTot * msunG)) / gyrS;
+    const lam = 1e-23 * (2.5 * Math.exp(-Math.pow((Math.log10(tMwK) - 4.25) / 0.28, 2)) + 3.0 * Math.exp(-Math.pow((Math.log10(tMwK) - 5.3) / 0.55, 2))) + 1.4e-27 * Math.sqrt(tMwK);
+    const tcoolGyr = (1.5 * 1.92 * ne * kBErg * tMwK) / (ne * nh * Math.max(lam, 1e-27)) / gyrS;
+    const mdotScale = Math.pow(m200 / 1e12, 0.85);
+    const env = Math.exp(-Math.pow((Math.log(Math.max(0.01, x200)) + 1.2) / 1.1, 2));
+    const mInCold = -2.2 * mdotScale * env * inBoost;
+    const mOutCold = 0.6 * mdotScale * env * outBoost;
+    const mInWarm = -1.4 * mdotScale * env * inBoost;
+    const mOutWarm = 1.8 * mdotScale * env * outBoost;
+    const mInHot = -1.0 * mdotScale * (0.4 + 0.6 * x200) * inBoost;
+    const mOutHot = 3.0 * mdotScale * env * outBoost;
+
+    bins.push({
+      r_inner_kpc: rIn,
+      r_mid_kpc: rMid,
+      r_outer_kpc: rOut,
+      r_over_r200: x200,
+      r_over_r500: rMid / r500,
+      cell_count: 1024,
+      ne_cm3: ne,
+      ne_median_cm3: ne * 0.94,
+      ne_p16: ne * 0.62,
+      ne_p84: ne * 1.48,
+      nh_cm3: nh,
+      t_mw_k: tMwK,
+      t_mw_kev: tMwKev,
+      t_sl_kev: tSlKev,
+      z_mw_zsun: 0.45,
+      entropy_kev_cm2: entropy,
+      entropy_p16: entropy * 0.68,
+      entropy_p84: entropy * 1.45,
+      pth_erg_cm3: pth,
+      m_enc_gas_msun: 0.12 * mEncTot,
+      m_enc_total_msun: mEncTot,
+      m_hse_msun: 0.92 * mEncTot,
+      b_hse: 0.08,
+      tcool_gyr: tcoolGyr,
+      tff_gyr: tffGyr,
+      tcool_over_tff: tffGyr > 0 ? tcoolGyr / tffGyr : 0,
+      mdot_in_cold: mInCold,
+      mdot_out_cold: mOutCold,
+      mdot_in_warm: mInWarm,
+      mdot_out_warm: mOutWarm,
+      mdot_in_hot: mInHot,
+      mdot_out_hot: mOutHot,
+      mdot_net_msun_yr: mInCold + mOutCold + mInWarm + mOutWarm + mInHot + mOutHot,
+    });
+  }
+
+  const first = bins[0];
+  const minRatio = bins.reduce(
+    (m, b) => (b.r_over_r200 >= 0.01 && b.r_over_r200 <= 0.5 ? Math.min(m, b.tcool_over_tff) : m),
+    Infinity,
+  );
+  const code = first.tcool_gyr < 1 || first.entropy_kev_cm2 < 30 ? 'SCC' : first.tcool_gyr <= 7.7 ? 'WCC' : 'NCC';
+  const classification =
+    code === 'SCC'
+      ? 'Strong Cool Core (SCC)'
+      : code === 'WCC'
+        ? 'Weak Cool Core (WCC)'
+        : 'Non-Cool Core (NCC)';
+
+  const csvRows = [
+    'r_mid_kpc,r_over_r200,ne_cm3,t_mw_k,entropy_kev_cm2,tcool_gyr,tff_gyr,tcool_over_tff,mdot_net_msun_yr',
+    ...bins.map(
+      (b) =>
+        `${b.r_mid_kpc.toFixed(4)},${b.r_over_r200.toFixed(5)},${b.ne_cm3.toExponential(4)},${b.t_mw_k.toExponential(4)},${b.entropy_kev_cm2.toExponential(4)},${b.tcool_gyr.toExponential(4)},${b.tff_gyr.toExponential(4)},${b.tcool_over_tff.toFixed(4)},${b.mdot_net_msun_yr.toFixed(4)}`,
+    ),
+  ];
+
+  return {
+    bins,
+    sector,
+    scorecard: {
+      tcool0_gyr: first.tcool_gyr,
+      k0_kev_cm2: first.entropy_kev_cm2,
+      ne0_cm3: first.ne_cm3,
+      c_sb: isCluster ? 0.16 : 0.24,
+      alpha_sb: 0.85,
+      min_tcool_tff: Number.isFinite(minRatio) ? minRatio : first.tcool_over_tff,
+      b_hse_median: 0.08,
+      classification,
+      classification_code: code,
+      com_offset_r200: 0.025,
+      relaxedness_label: 'Relaxed',
+    },
+    csv: `${csvRows.join('\n')}\n`,
+    latex: `% Cosmic Gas Studio Virial Reference Table\n\\begin{deluxetable}{rrrr}\n\\startdata\n${bins
+      .slice(0, 12)
+      .map(
+        (b) =>
+          `${b.r_mid_kpc.toFixed(2)} & ${b.ne_cm3.toExponential(2)} & ${b.entropy_kev_cm2.toFixed(1)} & ${b.tcool_over_tff.toFixed(2)} \\\\`,
+      )
+      .join('\n')}\n\\enddata\n\\end{deluxetable}\n`,
+    source_kind: 'Virial NFW+Beta Reference',
+    snapshot_name: req.halo_meta?.name ?? `Virial ${scale} Reference`,
+    num_cells: 0,
+    elapsed_ms: 1.2,
+    r200c_kpc: r200,
+    r500c_kpc: r500,
+    m200c_msun: m200,
+    redshift,
+  };
+}
