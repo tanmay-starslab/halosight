@@ -86,6 +86,21 @@ export interface VelocityHighlightDetail {
   t?: number | null;
 }
 
+export interface DopplerRayParcel {
+  s_frac: number;
+  v_los_kms: number;
+  log_nh: number;
+  log_t?: number;
+  weight: number;
+}
+
+export interface DopplerRayProfile {
+  parcels: DopplerRayParcel[];
+  sightlineId?: string | null;
+  source?: string;
+  vMaxKms?: number;
+}
+
 function ensureCameraPresetStyles(): void {
   if (typeof document === 'undefined' || document.getElementById(CAM_PRESET_STYLE_ID)) return;
   const style = document.createElement('style');
@@ -276,6 +291,9 @@ export class Viewport3D {
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
+  private pendingDopplerRayProfile: DopplerRayProfile | null = null;
+  private dopplerRayEnabled = false;
+  private pendingDopplerRayEnabled: boolean | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -306,6 +324,9 @@ export class Viewport3D {
   private onRoiModeEventBound: (ev: Event) => void;
   private onSelectRoiEventBound: (ev: Event) => void;
   private onPartTypeLayerEventBound: (ev: Event) => void;
+  private onDopplerRayEventBound: (ev: Event) => void;
+  private onDopplerProfileEventBound: (ev: Event) => void;
+  private onBrushParcelEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -367,6 +388,26 @@ export class Viewport3D {
       this.setPartTypeLayer(d.layer, d.enabled);
     };
     window.addEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
+
+    this.onDopplerRayEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ enabled?: boolean } | null>).detail;
+      if (d && typeof d.enabled === 'boolean') {
+        this.setDopplerRayEnabled(d.enabled);
+      }
+    };
+    window.addEventListener('cgs:set-doppler-ray', this.onDopplerRayEventBound);
+
+    this.onDopplerProfileEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<DopplerRayProfile | null>).detail ?? null;
+      this.setDopplerRayProfile(d);
+    };
+    window.addEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
+
+    this.onBrushParcelEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<VelocityHighlightDetail | null>).detail ?? null;
+      this.highlightVelocity(d);
+    };
+    window.addEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -747,6 +788,14 @@ export class Viewport3D {
       }
       this.pendingPartTypeLayers.clear();
     }
+    if (this.pendingDopplerRayProfile) {
+      this.postDopplerRayProfile(this.pendingDopplerRayProfile);
+    }
+    if (this.pendingDopplerRayEnabled !== null || this.dopplerRayEnabled) {
+      const enabled = this.pendingDopplerRayEnabled ?? this.dopplerRayEnabled;
+      this.pendingDopplerRayEnabled = null;
+      this.post({ type: 'cgs:set-doppler-ray', enabled, silent: true });
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -941,6 +990,11 @@ export class Viewport3D {
         }
         window.dispatchEvent(new CustomEvent<RoiSelectionResult>('cgs:roi-selected', { detail: roi }));
       }
+    } else if (msg.type === 'cgs:doppler-ray-changed') {
+      if (typeof msg.enabled === 'boolean') {
+        this.dopplerRayEnabled = msg.enabled;
+      }
+      window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     } else if (
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
@@ -1067,6 +1121,59 @@ export class Viewport3D {
     this.post({ type: 'cgs:set-parttype-layer', layer: normalized, enabled: next });
   }
 
+  private postDopplerRayProfile(profile: DopplerRayProfile | null): void {
+    const parcels = Array.isArray(profile?.parcels)
+      ? profile.parcels
+          .filter(
+            (p) =>
+              p &&
+              Number.isFinite(p.s_frac) &&
+              Number.isFinite(p.v_los_kms) &&
+              Number.isFinite(p.log_nh) &&
+              Number.isFinite(p.weight),
+          )
+          .map((p) => ({
+            s_frac: Math.max(0, Math.min(1, Number(p.s_frac))),
+            v_los_kms: Number(p.v_los_kms),
+            log_nh: Number(p.log_nh),
+            ...(Number.isFinite(p.log_t) ? { log_t: Number(p.log_t) } : {}),
+            weight: Math.max(0, Math.min(1, Number(p.weight))),
+          }))
+      : [];
+    this.post({
+      type: 'cgs-set-doppler-ray-profile',
+      parcels,
+      sightlineId: profile?.sightlineId ?? null,
+      source: profile?.source ?? 'studio',
+      vMaxKms:
+        typeof profile?.vMaxKms === 'number' && Number.isFinite(profile.vMaxKms) && profile.vMaxKms > 0
+          ? profile.vMaxKms
+          : 250,
+    });
+  }
+
+  setDopplerRayProfile(profile: DopplerRayProfile | null): void {
+    this.pendingDopplerRayProfile = profile;
+    if (!this.iframeReady) return;
+    this.postDopplerRayProfile(profile);
+  }
+
+  setDopplerRayEnabled(enabled: boolean): void {
+    const next = Boolean(enabled);
+    this.dopplerRayEnabled = next;
+    if (!this.iframeReady) {
+      this.pendingDopplerRayEnabled = next;
+      this.postRaw({ type: 'cgs:set-doppler-ray', enabled: next });
+      return;
+    }
+    this.pendingDopplerRayEnabled = null;
+    this.post({ type: 'cgs:set-doppler-ray', enabled: next });
+  }
+
+  isDopplerRayEnabled(): boolean {
+    return this.dopplerRayEnabled;
+  }
+
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
     if (!this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
@@ -1134,6 +1241,9 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
     window.removeEventListener('cgs:select-roi', this.onSelectRoiEventBound);
     window.removeEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
+    window.removeEventListener('cgs:set-doppler-ray', this.onDopplerRayEventBound);
+    window.removeEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
+    window.removeEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingDepthBounds = null;
@@ -1142,6 +1252,9 @@ export class Viewport3D {
     this.pendingColorbarAutoRange = null;
     this.pendingRoiMode = null;
     this.pendingPartTypeLayers.clear();
+    this.pendingDopplerRayProfile = null;
+    this.pendingDopplerRayEnabled = null;
+    this.dopplerRayEnabled = false;
     this.activeCameraPreset = null;
     this.pendingRenderMode = null;
     this.activeRenderMode = 'clipmap';

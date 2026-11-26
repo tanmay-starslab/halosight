@@ -33,6 +33,7 @@ import { TopHeader } from './components/TopHeader';
 import {
   Viewport3D,
   type CameraPreset,
+  type DopplerRayProfile,
   type ProjectionMode,
   type RayPickResult,
   type RoiSelectionResult,
@@ -905,6 +906,7 @@ function bootstrap(): void {
   let activeProjectionMode: ProjectionMode = 'persp';
   let dmHaloOverlayActive = false;
   let smbhMarkerActive = false;
+  let dopplerRayActive = false;
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1469,6 +1471,20 @@ function bootstrap(): void {
     );
   };
 
+  const toggleDopplerRay = () => {
+    const next = !dopplerRayActive;
+    dopplerRayActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setDopplerRayEnabled(next);
+    showToast(
+      next ? '3D Doppler Sightline Ribbon enabled' : '3D Doppler Sightline Ribbon hidden',
+      'v_los blue-to-amber velocity ribbon with absorber beads',
+    );
+  };
+
   const switchCloudyIonizationModel = (model: 'c17-fg11' | 'c23-fg20') => {
     if (store.get().layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
@@ -1687,6 +1703,7 @@ function bootstrap(): void {
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
       onToggleDarkMatterHalo: toggleDarkMatterHaloOverlay,
       onToggleSmbhMarker: toggleSmbhMarker,
+      onToggleDopplerRay: toggleDopplerRay,
       onSwitchCloudyModel: switchCloudyIonizationModel,
       onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
@@ -1960,6 +1977,18 @@ function bootstrap(): void {
       dmHaloOverlayActive = detail.enabled;
     } else if (detail.layer === 'smbh') {
       smbhMarkerActive = detail.enabled;
+    }
+  });
+  window.addEventListener('cgs:doppler-ray-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ enabled?: boolean } | null>).detail;
+    if (detail && typeof detail.enabled === 'boolean') {
+      dopplerRayActive = detail.enabled;
+    }
+  });
+  window.addEventListener('cgs:los-profile-updated', (ev) => {
+    const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
+    if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
+      viewport.setDopplerRayProfile(detail);
     }
   });
   window.addEventListener('cgs:ion-selected', (ev) => {
