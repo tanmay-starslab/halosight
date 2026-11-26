@@ -126,6 +126,7 @@ export interface CommandPaletteActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenSubstructureLab?: () => void;
+  onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -422,6 +423,15 @@ export class CommandPalette {
       'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
       31,
       () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Dark Matter Halo & SPARC Lab',
+      'NFW / Einasto / Read+16 Core-NFW / Burkert fitter, SPARC rotation curve decomposition, RAR & cusp-core slope',
+      'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
+      31,
+      () => this.extraActions.onOpenDmHaloLab?.(),
     );
     this.pushItem(
       items,
