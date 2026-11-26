@@ -36,6 +36,7 @@ export interface TopHeaderActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenMergerHistory?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -206,6 +207,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer">
                 <span>Catalog Scaling Explorer</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
+                <span>Cosmic History &amp; Merger Tree</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -686,6 +690,9 @@ export class TopHeader {
         break;
       case 'open-scaling-explorer':
         this.actions.onOpenScalingExplorer?.();
+        break;
+      case 'open-merger-history':
+        this.actions.onOpenMergerHistory?.();
         break;
       case 'help-docs':
       case 'help-about':

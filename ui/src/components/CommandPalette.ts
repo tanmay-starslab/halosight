@@ -102,6 +102,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenMergerHistory?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -246,6 +247,15 @@ export class CommandPalette {
       'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
       29,
       () => this.extraActions.onOpenScalingExplorer?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cosmic History & Merger Tree (SubLink / SMBH)',
+      'SubLink / LHaloTree DAG, mass assembly, quenching & Weinberger+17 AGN feedback timeline',
+      'cosmic history merger tree sublink lhalotree mpb smbh agn kinetic feedback quenching eddington ex-situ',
+      29,
+      () => this.extraActions.onOpenMergerHistory?.(),
     );
     this.pushItem(
       items,

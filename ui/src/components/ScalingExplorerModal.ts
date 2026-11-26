@@ -33,6 +33,7 @@ export interface ScalingExplorerOptions {
   onPinRef?: (obj: CosmicObject) => void;
   onNotify?: (message: string, sub?: string) => void;
   onOpenCatalogManager?: () => void;
+  onOpenMergerHistory?: () => void;
   onClose?: () => void;
 }
 
@@ -716,6 +717,12 @@ export class ScalingExplorerModal {
             </div>
             <button
               type="button"
+              class="se-mini-btn"
+              data-se-open-history
+              title="Open Cosmic History &amp; Merger Tree Explorer"
+            >${iconSvg('history-tree', 12)} <span>History</span></button>
+            <button
+              type="button"
               class="icon-btn"
               data-se-close
               aria-label="Close Catalog Scaling Explorer"
@@ -856,6 +863,10 @@ export class ScalingExplorerModal {
 
     this.el.querySelector('[data-se-close]')?.addEventListener('click', () => {
       this.close();
+    });
+
+    this.el.querySelector('[data-se-open-history]')?.addEventListener('click', () => {
+      this.opts.onOpenMergerHistory?.();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
