@@ -15,12 +15,14 @@ import type {
   ThemeMode,
   TransferPresetId,
   TransferState,
+  UiMode,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
 export const WORKSPACE_STORAGE_KEY = 'cgs_workspace_v1';
+export const UI_MODE_STORAGE_KEY = 'cgs.uiMode';
 const LEGACY_THEME_KEY = 'cgs-theme';
 
 export interface PersistedWorkspaceState {
@@ -28,6 +30,7 @@ export interface PersistedWorkspaceState {
   objectId: string;
   theme: ThemeMode;
   layoutMode: LayoutMode;
+  uiMode?: UiMode;
   soundMuted: boolean;
   colorblindSafe?: boolean;
 }
@@ -42,6 +45,10 @@ function isValidLayout(v: unknown): v is LayoutMode {
 
 function isValidTheme(v: unknown): v is ThemeMode {
   return v === 'dark' || v === 'light';
+}
+
+function isValidUiMode(v: unknown): v is UiMode {
+  return v === 'research' || v === 'explorer';
 }
 
 function parseBoolFlag(raw: string | null): boolean | undefined {
@@ -81,6 +88,11 @@ export function parseWorkspaceHash(
     out.theme = rawTheme;
   }
 
+  const rawMode = (params.get('mode') ?? params.get('uiMode') ?? '').trim().toLowerCase();
+  if (isValidUiMode(rawMode)) {
+    out.uiMode = rawMode;
+  }
+
   const mutedFlag = parseBoolFlag(params.get('muted'));
   if (mutedFlag !== undefined) {
     out.soundMuted = mutedFlag;
@@ -98,6 +110,27 @@ export function buildWorkspaceHash(
   ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'>,
 ): string {
   return `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
+}
+
+function readQueryUiMode(): UiMode | undefined {
+  try {
+    if (typeof window === 'undefined') return undefined;
+    const raw = (new URLSearchParams(window.location.search).get('mode') ?? '').trim().toLowerCase();
+    if (isValidUiMode(raw)) return raw;
+  } catch {
+    // ignore URL errors
+  }
+  return undefined;
+}
+
+function readPersistedUiMode(): UiMode | undefined {
+  try {
+    const saved = localStorage.getItem(UI_MODE_STORAGE_KEY);
+    if (isValidUiMode(saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return undefined;
 }
 
 function readLegacyTheme(): ThemeMode | undefined {
@@ -130,6 +163,9 @@ function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
     }
     if (isValidLayout(parsed.layoutMode)) {
       out.layoutMode = parsed.layoutMode;
+    }
+    if (isValidUiMode(parsed.uiMode)) {
+      out.uiMode = parsed.uiMode;
     }
     if (typeof parsed.soundMuted === 'boolean') {
       out.soundMuted = parsed.soundMuted;
@@ -180,14 +216,18 @@ function resolveInitialWorkspace(): {
   scale: ScaleId;
   theme: ThemeMode;
   layoutMode: LayoutMode;
+  uiMode: UiMode;
   soundMuted: boolean;
   colorblindSafe: boolean;
 } {
   const hashState = parseWorkspaceHash();
   const savedState = readPersistedWorkspace();
+  const queryUiMode = readQueryUiMode();
+  const persistedUiMode = readPersistedUiMode();
 
   const theme: ThemeMode = hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
   const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
+  const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';
   const colorblindSafe: boolean = Boolean(savedState.colorblindSafe);
 
   let hasQuerySfx = false;
@@ -229,6 +269,7 @@ function resolveInitialWorkspace(): {
     scale: object.scale,
     theme,
     layoutMode,
+    uiMode,
     soundMuted,
     colorblindSafe,
   };
@@ -249,6 +290,7 @@ export class StudioStore {
 
     document.documentElement.setAttribute('data-theme', initial.theme);
     document.documentElement.setAttribute('data-cvd', String(initial.colorblindSafe));
+    document.documentElement.dataset.uiMode = initial.uiMode;
     if (uisfx.isEnabled() === initial.soundMuted) {
       uisfx.setEnabled(!initial.soundMuted);
     }
@@ -256,6 +298,7 @@ export class StudioStore {
     this.customRayActive = isLocal;
     this.state = {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
+      uiMode: initial.uiMode,
       layoutMode: initial.layoutMode,
       theme: initial.theme,
       colorblindSafe: initial.colorblindSafe,
@@ -356,12 +399,21 @@ export class StudioStore {
 
   getShareableUrl(): string {
     const hash = this.getShareableHash();
-    if (typeof window === 'undefined') return hash;
-    const base =
-      window.location.origin && window.location.origin !== 'null'
-        ? `${window.location.origin}${window.location.pathname}${window.location.search}`
-        : window.location.href.split('#')[0];
-    return `${base}${hash}`;
+    if (typeof window === 'undefined') return `?mode=${encodeURIComponent(this.state.uiMode)}${hash}`;
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.set('mode', this.state.uiMode);
+      url.hash = hash;
+      return url.toString();
+    } catch {
+      const base =
+        window.location.origin && window.location.origin !== 'null'
+          ? `${window.location.origin}${window.location.pathname}`
+          : window.location.href.split('#')[0].split('?')[0];
+      const sp = new URLSearchParams(window.location.search);
+      sp.set('mode', this.state.uiMode);
+      return `${base}?${sp.toString()}${hash}`;
+    }
   }
 
   private persistWorkspace(syncHash: boolean): void {
@@ -370,12 +422,14 @@ export class StudioStore {
       objectId: this.state.activeObject.id,
       theme: this.state.theme,
       layoutMode: this.state.layoutMode,
+      uiMode: this.state.uiMode,
       soundMuted: !uisfx.isEnabled(),
       colorblindSafe: this.state.colorblindSafe,
     };
 
     try {
       localStorage.setItem(WORKSPACE_STORAGE_KEY, JSON.stringify(payload));
+      localStorage.setItem(UI_MODE_STORAGE_KEY, this.state.uiMode);
       localStorage.setItem(LEGACY_THEME_KEY, this.state.theme);
     } catch {
       // ignore storage quota / privacy mode errors
@@ -388,12 +442,18 @@ export class StudioStore {
       typeof window.history?.replaceState === 'function'
     ) {
       const nextHash = this.getShareableHash();
-      if (window.location.hash !== nextHash) {
+      const sp = new URLSearchParams(window.location.search);
+      const hadModeParam = sp.has('mode');
+      if (this.state.uiMode === 'explorer' || hadModeParam) {
+        sp.set('mode', this.state.uiMode);
+      }
+      const nextSearch = sp.toString() ? `?${sp.toString()}` : '';
+      if (window.location.hash !== nextHash || window.location.search !== nextSearch) {
         try {
           window.history.replaceState(
             window.history.state,
             '',
-            `${window.location.pathname}${window.location.search}${nextHash}`,
+            `${window.location.pathname}${nextSearch}${nextHash}`,
           );
         } catch {
           // ignore restricted history environments
@@ -420,6 +480,9 @@ export class StudioStore {
       }
       if (parsed.layoutMode && parsed.layoutMode !== this.state.layoutMode) {
         patch.layoutMode = parsed.layoutMode;
+      }
+      if (parsed.uiMode && parsed.uiMode !== this.state.uiMode) {
+        patch.uiMode = parsed.uiMode;
       }
       if (Object.keys(patch).length > 0) {
         this.patch(patch);
@@ -469,11 +532,16 @@ export class StudioStore {
       document.documentElement.setAttribute('data-cvd', String(this.state.colorblindSafe));
     }
 
+    if (changed.has('uiMode')) {
+      document.documentElement.dataset.uiMode = this.state.uiMode;
+    }
+
     if (
       changed.has('activeScale') ||
       changed.has('activeObject') ||
       changed.has('theme') ||
       changed.has('layoutMode') ||
+      changed.has('uiMode') ||
       changed.has('colorblindSafe')
     ) {
       this.persistWorkspace(true);
@@ -482,6 +550,17 @@ export class StudioStore {
     for (const listener of this.listeners) {
       listener(this.state, changed);
     }
+  }
+
+  setUiMode(mode: UiMode): void {
+    if (this.state.uiMode === mode) return;
+    this.patch({ uiMode: mode });
+  }
+
+  toggleUiMode(): UiMode {
+    const next: UiMode = this.state.uiMode === 'explorer' ? 'research' : 'explorer';
+    this.patch({ uiMode: next });
+    return next;
   }
 
   selectObject(obj: CosmicObject): void {

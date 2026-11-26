@@ -137,6 +137,7 @@ export interface CommandPaletteActions {
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
+  onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
 
 export class CommandPalette {
@@ -262,6 +263,36 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
+      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('explorer');
+        } else {
+          store.setUiMode('explorer');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Research Mode (Full Observatory)',
+      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('research');
+        } else {
+          store.setUiMode('research');
+        }
+      },
+    );
     this.pushItem(
       items,
       'Actions',
