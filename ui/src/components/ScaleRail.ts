@@ -13,11 +13,13 @@ const STAR_FILLED_SVG = iconSvg('star-filled', 13);
 const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
 const SCATTER_EXPLORER_SVG = iconSvg('scatter', 13);
 const HISTORY_TREE_SVG = iconSvg('history-tree', 13);
+const IFU_CUBE_SVG = iconSvg('ifu-cube', 13);
 const MORPH_WEB_SVG = iconSvg('morph-web', 13);
 
 export interface ScaleRailActions {
   onOpenScalingExplorer?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
@@ -144,6 +146,13 @@ export class ScaleRail {
               title="Cosmic History &amp; Merger Tree (SubLink / SMBH)"
               aria-label="Open Cosmic History &amp; Merger Tree"
             >${HISTORY_TREE_SVG}</button>
+            <button
+              type="button"
+              class="rail-explorer-btn"
+              data-open-ifu-viewer
+              title="3D FITS IFU Moment-Map Viewer (MUSE / KCWI / iMaNGA / ALMA / VLA)"
+              aria-label="Open 3D FITS IFU Moment-Map Viewer"
+            >${IFU_CUBE_SVG}</button>
             <button
               type="button"
               class="rail-explorer-btn"
@@ -283,6 +292,10 @@ export class ScaleRail {
 
     this.el.querySelector('[data-open-merger-history]')?.addEventListener('click', () => {
       this.actions.onOpenMergerHistory?.();
+    });
+
+    this.el.querySelector('[data-open-ifu-viewer]')?.addEventListener('click', () => {
+      this.actions.onOpenIfuViewer?.();
     });
 
     this.el.querySelector('[data-open-morph-env]')?.addEventListener('click', () => {

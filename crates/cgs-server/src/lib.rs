@@ -5,6 +5,7 @@ pub mod catalog_api;
 pub mod chat;
 pub mod galaxy_props_api;
 pub mod history_api;
+pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
@@ -235,6 +236,7 @@ pub struct AppState {
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
+    pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -272,6 +274,7 @@ impl AppState {
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
+            active_ifu: Arc::new(RwLock::new(None)),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -606,6 +609,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route(
+            "/api/trident/load-lightray",
+            post(interop_api::trident_load_lightray_handler),
+        )
+        .route("/api/ifu/load", post(interop_api::ifu_load_handler))
+        .route("/api/ifu/moments", post(interop_api::ifu_moments_handler))
+        .route("/api/ifu/spaxel", post(interop_api::ifu_spaxel_handler))
+        .route("/api/volume/push-raw", post(interop_api::volume_push_raw_handler))
         .route(
             "/api/analysis/morphology",
             post(morph_env_api::morphology_analysis_handler),
@@ -3566,7 +3577,10 @@ pub struct IonSpectrumWithKinematics {
     pub kinematics: SpectrumKinematics,
 }
 
-fn attach_kinematics(spectra: Vec<IonSpectrum>, snr: f64) -> Vec<IonSpectrumWithKinematics> {
+pub(crate) fn attach_kinematics(
+    spectra: Vec<IonSpectrum>,
+    snr: f64,
+) -> Vec<IonSpectrumWithKinematics> {
     spectra
         .into_iter()
         .map(|spectrum| {
