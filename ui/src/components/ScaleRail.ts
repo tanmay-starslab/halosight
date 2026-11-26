@@ -17,6 +17,36 @@ const HISTORY_TREE_SVG = iconSvg('history-tree', 13);
 const IFU_CUBE_SVG = iconSvg('ifu-cube', 13);
 const MORPH_WEB_SVG = iconSvg('morph-web', 13);
 
+const SCALE_TOOLTIPS: Record<
+  ScaleId,
+  { title: string; body: string; physics: string; shortcut: string }
+> = {
+  ISM: {
+    title: 'ISM — Interstellar Medium',
+    body: 'Parsec-scale turbulent molecular clouds, supernovae, and multiphase disk slabs.',
+    physics: 'L ~ 1 pc to 1 kpc  |  n_H ~ 10⁻¹–10⁴ cm⁻³  |  TIGRESS / STARFORGE',
+    shortcut: 'Shift+1',
+  },
+  CGM: {
+    title: 'CGM — Circumgalactic Medium',
+    body: 'Galactic halos spanning disk-halo interfaces, inflows, and biconical outflows.',
+    physics: 'L ~ 10–300 kpc  |  T ~ 10⁴–10⁶.⁵ K  |  TNG50 / FIRE-2 / SIMBA / EAGLE',
+    shortcut: 'Shift+2',
+  },
+  ICM: {
+    title: 'ICM — Intracluster Medium',
+    body: 'Massive virialized galaxy clusters, cool cores, AGN cavities, and accretion shocks.',
+    physics: 'L ~ 0.1–5 Mpc  |  T ~ 10⁷–10⁸ K  |  TNG-Cluster / X-ray & SZ',
+    shortcut: 'Shift+3',
+  },
+  IGM: {
+    title: 'IGM — Intergalactic Medium',
+    body: 'Large-scale cosmic web filaments, WHIM bridges, and cosmological voids.',
+    physics: 'L ~ 5–100 Mpc  |  n_H ~ 10⁻⁶–10⁻⁴ cm⁻³  |  CAMELS / Cosmic Web',
+    shortcut: 'Shift+4',
+  },
+};
+
 export interface ScaleRailActions {
   onOpenScalingExplorer?: () => void;
   onOpenMergerHistory?: () => void;
@@ -138,42 +168,60 @@ export class ScaleRail {
               type="button"
               class="rail-explorer-btn"
               data-open-scaling-explorer
-              title="Catalog Scaling Explorer (901 objects)"
+              data-tip-title="Catalog Scaling Explorer"
+              data-tip="Interactive cross-suite scatter explorer across all 901 galaxies, halos, and clusters."
+              data-tip-physics="SHMR (M_* vs M_200c)  |  SFMS  |  R_200c &amp; Redshift"
+              data-tip-placement="right"
               aria-label="Open Catalog Scaling Explorer (901 objects)"
             >${SCATTER_EXPLORER_SVG}</button>
             <button
               type="button"
               class="rail-explorer-btn"
               data-open-merger-history
-              title="Cosmic History &amp; Merger Tree (SubLink / SMBH)"
+              data-tip-title="Cosmic History &amp; Merger Tree"
+              data-tip="Trace SubLink / LHaloTree progenitor DAGs, mass assembly, and AGN quenching history."
+              data-tip-physics="Weinberger+17 Kinetic AGN  |  Eddington Ratio  |  Ex-situ f_*"
+              data-tip-placement="right"
               aria-label="Open Cosmic History &amp; Merger Tree"
             >${HISTORY_TREE_SVG}</button>
             <button
               type="button"
               class="rail-explorer-btn"
               data-open-ifu-viewer
-              title="3D FITS IFU Moment-Map Viewer (MUSE / KCWI / iMaNGA / ALMA / VLA)"
+              data-tip-title="3D FITS IFU Moment-Map Viewer"
+              data-tip="Inspect MUSE, KCWI, iMaNGA, ALMA, and VLA data cubes with Moment-0/1/2 maps and spaxels."
+              data-tip-physics="M₀ Flux  |  M₁ Velocity [km/s]  |  M₂ Dispersion σ"
+              data-tip-placement="right"
               aria-label="Open 3D FITS IFU Moment-Map Viewer"
             >${IFU_CUBE_SVG}</button>
             <button
               type="button"
               class="rail-explorer-btn"
               data-open-morph-env
-              title="Optical Morphology, UVJ &amp; Cosmic Web (CAS / Gini-M20 / T-Web)"
+              data-tip-title="Optical Morphology, UVJ &amp; Cosmic Web"
+              data-tip="Measure non-parametric optical structure, quiescent UVJ diagram, and 3D tidal-web classification."
+              data-tip-physics="CAS  |  Lotz+04 Gini-M₂₀  |  Sérsic n  |  T-Web Eigenvalues"
+              data-tip-placement="right"
               aria-label="Open Optical Morphology, UVJ &amp; Cosmic Web"
             >${MORPH_WEB_SVG}</button>
             <button
               type="button"
               class="rail-explorer-btn"
               data-open-multimessenger
-              title="Multi-Messenger Maps &amp; X-Ray Microcalorimeter Studio"
+              data-tip-title="Multi-Messenger &amp; X-Ray Studio"
+              data-tip="Inspect 2×2 X-ray surface brightness, Compton-y, FRB DM, Faraday RM, and microcalorimeter spectra."
+              data-tip-physics="XRISM Resolve  |  Athena X-IFU  |  LEM  |  tSZ / kSZ / FRB"
+              data-tip-placement="right"
               aria-label="Open Multi-Messenger Maps and X-Ray Microcalorimeter Studio"
             >${iconSvg('explainer', 13)}</button>
             <button
               type="button"
               class="rail-explorer-btn"
               data-open-shocks-cavities
-              title="Shocks, Jellyfish &amp; X-Ray Cavities Lab"
+              data-tip-title="Shocks, Jellyfish &amp; X-Ray Cavities"
+              data-tip="Analyze 3D Mach shock dissipation, Gunn &amp; Gott ram-pressure stripping, and AGN bubble energetics."
+              data-tip-physics="Rankine-Hugoniot M  |  P_ram = ρ v²  |  P_cav = 4pV / t_buoy"
+              data-tip-placement="right"
               aria-label="Open Shocks, Jellyfish and X-Ray Cavities Lab"
             >${iconSvg('shockwave', 13)}</button>
             <button
@@ -185,13 +233,29 @@ export class ScaleRail {
             >${iconSvg('radio-dish', 13)}</button>
           </div>
         </div>
-        <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
+        <button
+          type="button"
+          class="icon-btn-flat rail-collapse-btn"
+          data-action="collapse"
+          data-tip-title="Collapse or Expand Sidebar"
+          data-tip="Toggle the Cosmic Atlas rail between full catalog view and compact 48px scale strip."
+          data-tip-shortcut="⌘B"
+          aria-label="Toggle Object Sidebar"
+        >
           ${iconSvg('chevron-left', 14)}
         </button>
       </div>
 
       <div class="rail-top-actions rail-hide-collapsed">
-        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5" title="Open local simulation snapshot, multi-file snapdir, FITS 3D cube, or NPZ (⌘O)">
+        <button
+          type="button"
+          class="rail-local-hdf5-btn"
+          data-action="open-hdf5"
+          data-tip-title="Open Local Simulation or TNG Cutout"
+          data-tip="Load HDF5 snapshots, multi-file snapdirs, FITS 3D cubes, NPZ volumes, or fetch via IllustrisTNG API."
+          data-tip-shortcut="⌘O"
+          data-tip-placement="right"
+        >
           Open Simulation…
         </button>
       </div>
@@ -204,6 +268,9 @@ export class ScaleRail {
           class="studio-input"
           data-slot="object-search"
           placeholder="Search halo, suite, cluster…"
+          data-tip-title="Filter Atlas Objects"
+          data-tip="Filter objects by subhalo ID, simulation suite, name, or stellar/halo mass. Press Esc to clear."
+          data-tip-placement="right"
           aria-label="Filter objects"
         />
 
@@ -212,6 +279,9 @@ export class ScaleRail {
             class="rail-select"
             data-suite-filter
             data-slot="suite-select"
+            data-tip-title="Filter by Simulation Suite"
+            data-tip="Restrict the object list to a specific hydrodynamic suite (TNG50, FIRE-2, SIMBA, EAGLE, etc.)."
+            data-tip-placement="right"
             aria-label="Filter by simulation suite"
           >
             <option value="ALL">All Suites</option>
@@ -223,13 +293,22 @@ export class ScaleRail {
             data-suite="${FAVORITES_DATA_SUITE}"
             data-slot="favorites-toggle"
             aria-pressed="false"
-            title="Show bookmarked objects across all scales"
+            data-tip-title="Bookmarked Saved Objects"
+            data-tip="Toggle cross-scale view of your starred favorite halos, clusters, and local snapshots."
+            data-tip-shortcut="F"
+            data-tip-placement="right"
           >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
         </div>
 
         <div class="rail-objects-header">
           <span class="rail-object-count" data-slot="object-count">507 galaxies</span>
-          <select class="rail-sort-select" data-slot="sort-select" aria-label="Sort objects">
+          <select
+            class="rail-sort-select"
+            data-slot="sort-select"
+            data-tip-title="Sort Atlas List"
+            data-tip="Order catalog objects by default curated sequence, descending mass (M_* or M_200c), or name."
+            aria-label="Sort objects"
+          >
             <option value="default">Default</option>
             <option value="mass-desc">Mass ↓</option>
             <option value="name-asc">Name</option>
@@ -353,7 +432,12 @@ export class ScaleRail {
         btn.className = `rail-scale-pill${isActive ? ' active' : ''}`;
         btn.dataset.scale = scaleId;
         btn.setAttribute('aria-pressed', String(isActive));
-        btn.title = `${meta.name} (${meta.rangeLabel})`;
+        const tipInfo = SCALE_TOOLTIPS[scaleId];
+        btn.dataset.tipTitle = tipInfo.title;
+        btn.dataset.tip = `${tipInfo.body} (${scaleCount} objects)`;
+        btn.dataset.tipPhysics = tipInfo.physics;
+        btn.dataset.tipShortcut = tipInfo.shortcut;
+        btn.dataset.tipPlacement = 'right';
 
         if (state.railCollapsed) {
           btn.innerHTML = `<span class="scale-badge">${meta.id}</span>`;
@@ -427,9 +511,12 @@ export class ScaleRail {
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
-    this.savedToggleBtn.title = isSavedMode
-      ? 'Return to all objects in this scale'
-      : `Show ${savedCount} bookmarked objects across all scales`;
+    this.savedToggleBtn.dataset.tipTitle = isSavedMode
+      ? 'Viewing Saved Bookmarks'
+      : `Bookmarked Saved Objects (${savedCount})`;
+    this.savedToggleBtn.dataset.tip = isSavedMode
+      ? 'Click to return to all objects in the active cosmic scale.'
+      : `Show ${savedCount} bookmarked objects across all scales.`;
 
     const q = state.searchQuery.trim().toLowerCase();
     const sourcePool = isSavedMode ? savedAll : allForScale;
