@@ -1,0 +1,1292 @@
+import { copyTextToClipboard } from '../lib/kinematics';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type ComposerLayoutId = 'quad-2x2' | 'hero-1x2' | 'strip-3col';
+export type JournalPresetId = 'apj-double' | 'apj-single' | 'mnras-double';
+export type ComposerTheme = 'light' | 'dark';
+export type ComposerPanelKind = '3d-stage' | 'voigt-spectra' | 'radial-analysis' | 'metadata-summary';
+
+export interface ComposerPanelSlot {
+  kind: ComposerPanelKind;
+  title: string;
+  tag: string;
+}
+
+export interface FigureComposerContext {
+  scale: string;
+  galaxyLabel: string;
+  suite: string;
+  fieldLabel: string;
+  bKpc: number;
+  rVirKpc: number;
+  redshift: number;
+  resolvingPower: number;
+  snr: number;
+  theme: 'dark' | 'light';
+  topIons: Array<{ label: string; logN: number; ewMa?: number }>;
+  capture3dDataUrl: () => Promise<string | null>;
+  captureSpectraCanvas: () => HTMLCanvasElement | null;
+  captureAnalysisCanvas: () => HTMLCanvasElement | null;
+}
+
+export interface FigureComposerOptions {
+  getContext: () => FigureComposerContext;
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+interface JournalSpec {
+  id: JournalPresetId;
+  label: string;
+  shortLabel: string;
+  widthIn: number;
+  latexEnv: 'figure*' | 'figure';
+  aspectHeightRatio: Record<ComposerLayoutId, number>;
+}
+
+const JOURNAL_SPECS: Record<JournalPresetId, JournalSpec> = {
+  'apj-double': {
+    id: 'apj-double',
+    label: 'ApJ Double (7.1 in)',
+    shortLabel: 'ApJ 7.1"',
+    widthIn: 7.1,
+    latexEnv: 'figure*',
+    aspectHeightRatio: {
+      'quad-2x2': 0.72,
+      'hero-1x2': 0.62,
+      'strip-3col': 0.44,
+    },
+  },
+  'apj-single': {
+    id: 'apj-single',
+    label: 'ApJ Single (3.5 in)',
+    shortLabel: 'ApJ 3.5"',
+    widthIn: 3.5,
+    latexEnv: 'figure',
+    aspectHeightRatio: {
+      'quad-2x2': 0.92,
+      'hero-1x2': 0.82,
+      'strip-3col': 0.56,
+    },
+  },
+  'mnras-double': {
+    id: 'mnras-double',
+    label: 'MNRAS Double (6.9 in)',
+    shortLabel: 'MNRAS 6.9"',
+    widthIn: 6.9,
+    latexEnv: 'figure*',
+    aspectHeightRatio: {
+      'quad-2x2': 0.74,
+      'hero-1x2': 0.64,
+      'strip-3col': 0.45,
+    },
+  },
+};
+
+const LAYOUT_SPECS: Record<ComposerLayoutId, { label: string; slotCount: number }> = {
+  'quad-2x2': { label: '2×2 Quad', slotCount: 4 },
+  'hero-1x2': { label: '1+2 Hero', slotCount: 3 },
+  'strip-3col': { label: '3-Column Strip', slotCount: 3 },
+};
+
+const STYLE_ID = 'cgs-figure-composer-styles';
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) {
+      c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(buf: Uint8Array, start: number, end: number): number {
+  let c = 0xffffffff;
+  for (let i = start; i < end; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
+  if (
+    pngBytes.length < 33 ||
+    pngBytes[0] !== 0x89 ||
+    pngBytes[1] !== 0x50 ||
+    pngBytes[2] !== 0x4e ||
+    pngBytes[3] !== 0x47
+  ) {
+    return pngBytes;
+  }
+  const ppm = Math.round(dpi / 0.0254);
+  const phys = new Uint8Array(21);
+  const dv = new DataView(phys.buffer);
+  dv.setUint32(0, 9, false);
+  phys[4] = 0x70;
+  phys[5] = 0x48;
+  phys[6] = 0x59;
+  phys[7] = 0x73;
+  dv.setUint32(8, ppm, false);
+  dv.setUint32(12, ppm, false);
+  phys[16] = 1;
+  dv.setUint32(17, crc32(phys, 4, 17), false);
+
+  const out = new Uint8Array(pngBytes.length + 21);
+  out.set(pngBytes.subarray(0, 33), 0);
+  out.set(phys, 33);
+  out.set(pngBytes.subarray(33), 54);
+  return out;
+}
+
+function escapeXml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function escapeLatexText(str: string): string {
+  return str
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/_/g, '\\_')
+    .replace(/%/g, '\\%')
+    .replace(/&/g, '\\&')
+    .replace(/#/g, '\\#')
+    .replace(/\$/g, '\\$');
+}
+
+function sanitizeSlug(raw: string): string {
+  return (
+    raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'figure'
+  );
+}
+
+function formatNum(val: number, digits = 1): string {
+  if (!Number.isFinite(val)) return '0';
+  return val.toFixed(digits);
+}
+
+function loadImage(dataUrl: string | null): Promise<HTMLImageElement | null> {
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function triggerDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+function ensureComposerStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .composer-backdrop {
+      align-items: center;
+      padding: 16px;
+    }
+    .composer-card {
+      width: min(1020px, calc(100vw - 28px));
+      max-height: calc(100vh - 32px);
+      background: var(--bg-glass-strong);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      border: 1px solid var(--border-strong);
+      border-radius: 14px;
+      box-shadow: var(--shadow-modal);
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .modal-backdrop.open .composer-card {
+      animation: modal-glass-in 210ms var(--ease-flow) both;
+    }
+    .composer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .composer-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }
+    .composer-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+    .composer-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: grid;
+      grid-template-columns: minmax(0, 1.45fr) minmax(260px, 0.85fr);
+      gap: 14px;
+    }
+    @media (max-width: 820px) {
+      .composer-body {
+        grid-template-columns: 1fr;
+      }
+    }
+    .composer-stage-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .composer-controls-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .composer-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .composer-preview-wrap {
+      position: relative;
+      width: 100%;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-canvas);
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 8px;
+    }
+    .composer-preview-canvas {
+      display: block;
+      max-width: 100%;
+      max-height: 410px;
+      width: auto;
+      height: auto;
+      border-radius: 4px;
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+    }
+    .composer-group {
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      background: var(--bg-canvas);
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .composer-group-title {
+      font-size: 11.5px;
+      font-weight: 650;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .composer-slot-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .composer-slot-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 7px;
+      border-radius: 7px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+    }
+    .composer-slot-tag-input {
+      width: 42px;
+      height: 24px;
+      padding: 0 5px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 600;
+      text-align: center;
+    }
+    .composer-slot-name {
+      flex: 1;
+      min-width: 0;
+      font-size: 12px;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .composer-swap-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-solid);
+      color: var(--text-secondary);
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .composer-swap-btn:hover:not(:disabled) {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .composer-swap-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+    .composer-input,
+    .composer-textarea,
+    .composer-select {
+      width: 100%;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 12px;
+      padding: 6px 8px;
+      box-sizing: border-box;
+    }
+    .composer-textarea {
+      resize: vertical;
+      min-height: 58px;
+      line-height: 1.4;
+    }
+    .composer-latex-pre {
+      margin: 0;
+      padding: 8px 9px;
+      max-height: 128px;
+      overflow: auto;
+      border-radius: 7px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-solid);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 10.8px;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+      user-select: text;
+    }
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+      flex-shrink: 0;
+    }
+    .composer-footer-meta {
+      font-size: 11.8px;
+      color: var(--text-muted);
+    }
+    .composer-footer-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+interface PanelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export class FigureComposerModal {
+  readonly el: HTMLElement;
+
+  private readonly opts: FigureComposerOptions;
+  private openState = false;
+  private layout: ComposerLayoutId = 'quad-2x2';
+  private journal: JournalPresetId = 'apj-double';
+  private figTheme: ComposerTheme = 'light';
+  private panels: ComposerPanelSlot[] = [
+    { kind: '3d-stage', title: '3D Volume Stage', tag: '(a)' },
+    { kind: 'voigt-spectra', title: '16-Ion Voigt Spectra', tag: '(b)' },
+    { kind: 'radial-analysis', title: 'Radial / Phase Profile', tag: '(c)' },
+    { kind: 'metadata-summary', title: 'Observables & Caption', tag: '(d)' },
+  ];
+  private figureTitle = '';
+  private figureCaption = '';
+
+  private previewCanvas!: HTMLCanvasElement;
+  private slotListEl!: HTMLElement;
+  private titleInputEl!: HTMLInputElement;
+  private captionInputEl!: HTMLTextAreaElement;
+  private latexPreEl!: HTMLElement;
+  private footerMetaEl!: HTMLElement;
+  private statusEl!: HTMLElement;
+
+  private cached3dDataUrl: string | null = null;
+  private cached3dImg: HTMLImageElement | null = null;
+  private cachedSpectraCanvas: HTMLCanvasElement | null = null;
+  private cachedAnalysisCanvas: HTMLCanvasElement | null = null;
+  private lastCtx: FigureComposerContext | null = null;
+
+  constructor(opts: FigureComposerOptions) {
+    this.opts = opts;
+    ensureComposerStyles();
+
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop composer-backdrop';
+    this.el.dataset.figureComposer = 'true';
+    this.el.setAttribute('aria-hidden', 'true');
+
+    this.renderShell();
+    this.bindEvents();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div
+        class="composer-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="cgs-composer-title"
+        tabindex="-1"
+      >
+        <div class="composer-header">
+          <div>
+            <div id="cgs-composer-title" class="composer-title">Publication Multi-Panel Figure Composer</div>
+            <div class="composer-subtitle mono" data-slot="composer-sub">ApJ / MNRAS Multi-Panel Builder (300 DPI PNG | Vector SVG | LaTeX)</div>
+          </div>
+          <button type="button" class="icon-btn" data-composer-close aria-label="Close Figure Composer" title="Close (Esc)">
+            ${iconSvg('close', 14)}
+          </button>
+        </div>
+
+        <div class="composer-body">
+          <div class="composer-stage-col">
+            <div class="composer-toolbar">
+              <div class="segmented" role="group" aria-label="Figure layout template">
+                <button type="button" class="segmented-btn active" data-composer-layout="quad-2x2" aria-pressed="true">2×2 Quad</button>
+                <button type="button" class="segmented-btn" data-composer-layout="hero-1x2" aria-pressed="false">1+2 Hero</button>
+                <button type="button" class="segmented-btn" data-composer-layout="strip-3col" aria-pressed="false">3-Column Strip</button>
+              </div>
+              <div class="segmented" role="group" aria-label="Figure paper theme">
+                <button type="button" class="segmented-btn active" data-composer-theme="light" aria-pressed="true">Light Journal</button>
+                <button type="button" class="segmented-btn" data-composer-theme="dark" aria-pressed="false">Dark Slide</button>
+              </div>
+              <button type="button" class="mini-pill-btn" data-composer-refresh title="Re-capture live 3D viewport and plots">
+                ${iconSvg('refresh', 12)}<span>Refresh</span>
+              </button>
+            </div>
+
+            <div class="composer-preview-wrap">
+              <canvas
+                class="composer-preview-canvas"
+                width="1065"
+                height="768"
+                data-composer-preview
+                aria-label="Multi-panel publication figure preview"
+              ></canvas>
+            </div>
+
+            <div class="composer-group">
+              <div class="composer-group-title">Auto-Generated LaTeX Figure Snippet</div>
+              <pre class="composer-latex-pre" data-composer-latex></pre>
+            </div>
+          </div>
+
+          <div class="composer-controls-col">
+            <div class="composer-group">
+              <div class="composer-group-title">Journal Width Preset</div>
+              <select class="composer-select mono" data-composer-journal aria-label="Journal width preset">
+                <option value="apj-double" selected>ApJ Double Column (7.1 in / 2130 px @ 300 DPI)</option>
+                <option value="apj-single">ApJ Single Column (3.5 in / 1050 px @ 300 DPI)</option>
+                <option value="mnras-double">MNRAS Double Column (6.9 in / 2070 px @ 300 DPI)</option>
+              </select>
+            </div>
+
+            <div class="composer-group">
+              <div class="composer-group-title">Panels &amp; Labels (Swap / Reorder)</div>
+              <div class="composer-slot-list" data-composer-slots></div>
+            </div>
+
+            <div class="composer-group">
+              <div class="composer-group-title">Title &amp; Publication Caption</div>
+              <input
+                type="text"
+                class="composer-input"
+                data-composer-title-input
+                placeholder="Figure title..."
+                aria-label="Figure title"
+              />
+              <textarea
+                class="composer-textarea"
+                data-composer-caption-input
+                placeholder="ApJ / MNRAS figure caption..."
+                aria-label="Figure caption"
+              ></textarea>
+            </div>
+          </div>
+        </div>
+
+        <div class="composer-footer">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;flex-wrap:wrap;">
+            <span class="composer-footer-meta mono" data-composer-meta></span>
+            <span class="composer-footer-meta mono" data-composer-status role="status" aria-live="polite" style="color:var(--emerald);"></span>
+          </div>
+          <div class="composer-footer-actions">
+            <button type="button" class="mini-pill-btn" style="height:30px;padding:0 12px;" data-composer-copy-latex>Copy LaTeX Figure</button>
+            <button type="button" class="mini-pill-btn" style="height:30px;padding:0 12px;" data-composer-export-svg>Export Vector SVG</button>
+            <button type="button" class="primary-btn" style="height:30px;padding:0 14px;" data-composer-export-png>Export 300 DPI PNG</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.previewCanvas = this.el.querySelector('[data-composer-preview]')!;
+    this.slotListEl = this.el.querySelector('[data-composer-slots]')!;
+    this.titleInputEl = this.el.querySelector('[data-composer-title-input]')!;
+    this.captionInputEl = this.el.querySelector('[data-composer-caption-input]')!;
+    this.latexPreEl = this.el.querySelector('[data-composer-latex]')!;
+    this.footerMetaEl = this.el.querySelector('[data-composer-meta]')!;
+    this.statusEl = this.el.querySelector('[data-composer-status]')!;
+  }
+
+  private bindEvents(): void {
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) this.close();
+    });
+    this.el.querySelector('[data-composer-close]')?.addEventListener('click', () => this.close());
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-composer-layout]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.composerLayout as ComposerLayoutId;
+        if (next && next !== this.layout) {
+          this.layout = next;
+          uisfx.play('select');
+          this.syncControlsUi();
+          this.renderSlotsUi();
+          this.redrawAll();
+        }
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-composer-theme]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.composerTheme as ComposerTheme;
+        if (next && next !== this.figTheme) {
+          this.figTheme = next;
+          uisfx.play('select');
+          this.syncControlsUi();
+          this.redrawAll();
+        }
+      });
+    });
+
+    this.el.querySelector<HTMLSelectElement>('[data-composer-journal]')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value as JournalPresetId;
+      if (val in JOURNAL_SPECS) {
+        this.journal = val;
+        uisfx.play('select');
+        this.redrawAll();
+      }
+    });
+
+    this.el.querySelector('[data-composer-refresh]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.captureSourcesAndRedraw();
+    });
+
+    this.titleInputEl.addEventListener('input', () => {
+      this.figureTitle = this.titleInputEl.value;
+      this.redrawAll();
+    });
+
+    this.captionInputEl.addEventListener('input', () => {
+      this.figureCaption = this.captionInputEl.value;
+      this.updateLatexPreview();
+    });
+
+    this.el.querySelector('[data-composer-copy-latex]')?.addEventListener('click', () => {
+      void this.copyLatexSnippet();
+    });
+    this.el.querySelector('[data-composer-export-svg]')?.addEventListener('click', () => {
+      this.exportVectorSvg();
+    });
+    this.el.querySelector('[data-composer-export-png]')?.addEventListener('click', () => {
+      void this.export300DpiPng();
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(): void {
+    this.openState = true;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    uisfx.play('popover-open');
+
+    const ctx = this.opts.getContext();
+    this.lastCtx = ctx;
+    this.figureTitle = `${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale}, z = ${formatNum(ctx.redshift, 2)})`;
+    this.figureCaption =
+      `Multi-panel Cosmic Gas Studio synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
+      `R_200c = ${formatNum(ctx.rVirKpc, 0)} kpc) along sightline b = ${formatNum(ctx.bKpc, 1)} kpc ` +
+      `(R = ${Math.round(ctx.resolvingPower)}, S/N = ${Math.round(ctx.snr)}). ` +
+      `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.`;
+
+    this.titleInputEl.value = this.figureTitle;
+    this.captionInputEl.value = this.figureCaption;
+    this.statusEl.textContent = '';
+
+    this.syncControlsUi();
+    this.renderSlotsUi();
+    void this.captureSourcesAndRedraw();
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private syncControlsUi(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-composer-layout]').forEach((btn) => {
+      const active = btn.dataset.composerLayout === this.layout;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    this.el.querySelectorAll<HTMLButtonElement>('[data-composer-theme]').forEach((btn) => {
+      const active = btn.dataset.composerTheme === this.figTheme;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    const jSel = this.el.querySelector<HTMLSelectElement>('[data-composer-journal]');
+    if (jSel) jSel.value = this.journal;
+  }
+
+  private renderSlotsUi(): void {
+    const activeCount = LAYOUT_SPECS[this.layout].slotCount;
+    this.slotListEl.innerHTML = '';
+    for (let i = 0; i < activeCount; i++) {
+      const slot = this.panels[i];
+      const row = document.createElement('div');
+      row.className = 'composer-slot-row';
+      row.innerHTML = `
+        <input type="text" class="composer-slot-tag-input mono" value="${escapeXml(slot.tag)}" data-slot-tag="${i}" aria-label="Panel ${i + 1} label" />
+        <span class="composer-slot-name">${escapeXml(slot.title)}</span>
+        <button type="button" class="composer-swap-btn" data-swap-left="${i}" ${i === 0 ? 'disabled' : ''} title="Move panel earlier" aria-label="Move panel ${i + 1} left">←</button>
+        <button type="button" class="composer-swap-btn" data-swap-right="${i}" ${i === activeCount - 1 ? 'disabled' : ''} title="Move panel later" aria-label="Move panel ${i + 1} right">→</button>
+      `;
+      row.querySelector<HTMLInputElement>('[data-slot-tag]')?.addEventListener('input', (ev) => {
+        this.panels[i].tag = (ev.target as HTMLInputElement).value;
+        this.redrawAll();
+      });
+      row.querySelector<HTMLButtonElement>('[data-swap-left]')?.addEventListener('click', () => {
+        if (i > 0) {
+          this.swapPanels(i - 1, i);
+        }
+      });
+      row.querySelector<HTMLButtonElement>('[data-swap-right]')?.addEventListener('click', () => {
+        if (i < activeCount - 1) {
+          this.swapPanels(i, i + 1);
+        }
+      });
+      this.slotListEl.appendChild(row);
+    }
+  }
+
+  private swapPanels(a: number, b: number): void {
+    const tmp = this.panels[a];
+    this.panels[a] = this.panels[b];
+    this.panels[b] = tmp;
+    // Keep canonical (a)(b)(c)(d) tags ordered sequentially when swapping
+    const tags = ['(a)', '(b)', '(c)', '(d)'];
+    for (let i = 0; i < this.panels.length; i++) {
+      if (tags.includes(this.panels[i].tag)) {
+        this.panels[i].tag = tags[i];
+      }
+    }
+    uisfx.play('click');
+    this.renderSlotsUi();
+    this.redrawAll();
+  }
+
+  private async captureSourcesAndRedraw(): Promise<void> {
+    const ctx = this.opts.getContext();
+    this.lastCtx = ctx;
+    this.cachedSpectraCanvas = ctx.captureSpectraCanvas();
+    this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas();
+    try {
+      this.cached3dDataUrl = await ctx.capture3dDataUrl();
+      this.cached3dImg = await loadImage(this.cached3dDataUrl);
+    } catch {
+      this.cached3dDataUrl = null;
+      this.cached3dImg = null;
+    }
+    this.redrawAll();
+  }
+
+  private getOutputDimensions(dpi: number): { width: number; height: number } {
+    const spec = JOURNAL_SPECS[this.journal];
+    const width = Math.round(spec.widthIn * dpi);
+    const height = Math.round(width * spec.aspectHeightRatio[this.layout]);
+    return { width, height };
+  }
+
+  private computePanelRects(w: number, h: number): PanelRect[] {
+    const pad = Math.round(w * 0.022);
+    const headerH = Math.round(h * 0.075);
+    const footerH = Math.round(h * 0.045);
+    const gap = Math.round(w * 0.016);
+    const innerX = pad;
+    const innerY = pad + headerH;
+    const innerW = w - pad * 2;
+    const innerH = h - pad * 2 - headerH - footerH;
+
+    if (this.layout === 'quad-2x2') {
+      const pw = Math.floor((innerW - gap) / 2);
+      const ph = Math.floor((innerH - gap) / 2);
+      return [
+        { x: innerX, y: innerY, w: pw, h: ph },
+        { x: innerX + pw + gap, y: innerY, w: pw, h: ph },
+        { x: innerX, y: innerY + ph + gap, w: pw, h: ph },
+        { x: innerX + pw + gap, y: innerY + ph + gap, w: pw, h: ph },
+      ];
+    }
+    if (this.layout === 'hero-1x2') {
+      const leftW = Math.floor((innerW - gap) * 0.56);
+      const rightW = innerW - gap - leftW;
+      const rightH = Math.floor((innerH - gap) / 2);
+      return [
+        { x: innerX, y: innerY, w: leftW, h: innerH },
+        { x: innerX + leftW + gap, y: innerY, w: rightW, h: rightH },
+        { x: innerX + leftW + gap, y: innerY + rightH + gap, w: rightW, h: innerH - rightH - gap },
+      ];
+    }
+    // strip-3col
+    const pw = Math.floor((innerW - gap * 2) / 3);
+    return [
+      { x: innerX, y: innerY, w: pw, h: innerH },
+      { x: innerX + pw + gap, y: innerY, w: pw, h: innerH },
+      { x: innerX + (pw + gap) * 2, y: innerY, w: innerW - (pw + gap) * 2, h: innerH },
+    ];
+  }
+
+  private renderFigureToCanvas(canvas: HTMLCanvasElement, w: number, h: number): void {
+    canvas.width = w;
+    canvas.height = h;
+    const g = canvas.getContext('2d');
+    if (!g) return;
+
+    const ctx = this.lastCtx ?? this.opts.getContext();
+    const isLight = this.figTheme === 'light';
+    const bg = isLight ? '#ffffff' : '#090a0e';
+    const panelBg = isLight ? '#f8f8f6' : '#11131a';
+    const ink = isLight ? '#14151a' : '#f2f3f5';
+    const muted = isLight ? '#4f5563' : '#9aa1b0';
+    const border = isLight ? '#cbd1dc' : '#2b3040';
+    const accent = isLight ? '#9c6c15' : '#d9a441';
+    const scale = w / 1065;
+
+    g.fillStyle = bg;
+    g.fillRect(0, 0, w, h);
+
+    // Header title bar
+    const pad = Math.round(w * 0.022);
+    g.fillStyle = ink;
+    g.font = `600 ${Math.round(16 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+    g.textBaseline = 'top';
+    g.fillText(this.figureTitle || ctx.galaxyLabel, pad, pad);
+
+    g.fillStyle = muted;
+    g.font = `500 ${Math.round(11 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+    const subtitle = `${ctx.scale}  |  ${ctx.suite}  |  b = ${formatNum(ctx.bKpc, 1)} kpc  |  R200c = ${formatNum(ctx.rVirKpc, 0)} kpc  |  z = ${formatNum(ctx.redshift, 2)}`;
+    g.fillText(subtitle, pad, pad + Math.round(21 * scale));
+
+    const rects = this.computePanelRects(w, h);
+    const activeCount = LAYOUT_SPECS[this.layout].slotCount;
+
+    for (let i = 0; i < activeCount; i++) {
+      const slot = this.panels[i];
+      const r = rects[i];
+
+      g.fillStyle = slot.kind === '3d-stage' ? '#05070b' : panelBg;
+      g.fillRect(r.x, r.y, r.w, r.h);
+
+      this.drawPanelContent(g, slot, r, ctx, scale, { isLight, ink, muted, border, accent });
+
+      // Crisp panel border
+      g.strokeStyle = border;
+      g.lineWidth = Math.max(1, Math.round(1.2 * scale));
+      g.strokeRect(r.x + 0.5, r.y + 0.5, r.w - 1, r.h - 1);
+
+      // Panel label tag badge (a), (b), (c), (d)
+      const tagText = `${slot.tag} ${slot.title}`;
+      g.font = `650 ${Math.round(11 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      const tw = g.measureText(tagText).width;
+      const bx = r.x + Math.round(8 * scale);
+      const by = r.y + Math.round(8 * scale);
+      const bw = Math.round(tw + 14 * scale);
+      const bh = Math.round(20 * scale);
+      g.fillStyle = slot.kind === '3d-stage' ? 'rgba(9, 10, 14, 0.78)' : isLight ? 'rgba(255,255,255,0.92)' : 'rgba(15,17,24,0.86)';
+      g.fillRect(bx, by, bw, bh);
+      g.strokeStyle = slot.kind === '3d-stage' ? 'rgba(255,255,255,0.22)' : border;
+      g.lineWidth = Math.max(1, 0.8 * scale);
+      g.strokeRect(bx, by, bw, bh);
+      g.fillStyle = slot.kind === '3d-stage' ? '#f5f6f8' : ink;
+      g.textBaseline = 'middle';
+      g.fillText(tagText, bx + Math.round(7 * scale), by + bh * 0.52);
+    }
+
+    // Footer provenance line
+    g.fillStyle = muted;
+    g.font = `500 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+    g.textBaseline = 'bottom';
+    const journalSpec = JOURNAL_SPECS[this.journal];
+    g.fillText(
+      `Cosmic Gas Studio  |  ${journalSpec.label}  |  300 DPI Publication Composite`,
+      pad,
+      h - Math.round(pad * 0.5),
+    );
+  }
+
+  private drawPanelContent(
+    g: CanvasRenderingContext2D,
+    slot: ComposerPanelSlot,
+    r: PanelRect,
+    ctx: FigureComposerContext,
+    scale: number,
+    pal: { isLight: boolean; ink: string; muted: string; border: string; accent: string },
+  ): void {
+    const innerPad = Math.round(10 * scale);
+    const topClear = Math.round(32 * scale);
+
+    if (slot.kind === '3d-stage') {
+      if (this.cached3dImg && this.cached3dImg.naturalWidth > 0) {
+        const iw = this.cached3dImg.naturalWidth;
+        const ih = this.cached3dImg.naturalHeight;
+        const ratio = Math.min(r.w / iw, r.h / ih);
+        const dw = iw * ratio;
+        const dh = ih * ratio;
+        g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+      } else {
+        // Clean synthetic halo projection fallback if WebGL readback is unavailable
+        const cx = r.x + r.w * 0.5;
+        const cy = r.y + r.h * 0.52;
+        const rad = Math.min(r.w, r.h) * 0.36;
+        const grad = g.createRadialGradient(cx, cy, rad * 0.05, cx, cy, rad);
+        grad.addColorStop(0, 'rgba(253, 214, 118, 0.92)');
+        grad.addColorStop(0.35, 'rgba(208, 92, 54, 0.65)');
+        grad.addColorStop(0.75, 'rgba(65, 25, 88, 0.32)');
+        grad.addColorStop(1, 'rgba(5, 7, 11, 0)');
+        g.fillStyle = grad;
+        g.fillRect(r.x, r.y, r.w, r.h);
+      }
+
+      // Scale bar (bottom-left)
+      const barW = Math.round(r.w * 0.22);
+      const barX = r.x + innerPad;
+      const barY = r.y + r.h - Math.round(18 * scale);
+      g.fillStyle = '#ffffff';
+      g.fillRect(barX, barY, barW, Math.max(2, Math.round(2.5 * scale)));
+      g.font = `600 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.textBaseline = 'bottom';
+      const scaleLenKpc = Math.max(10, Math.round((ctx.rVirKpc * 0.5) / 10) * 10);
+      g.fillText(`${scaleLenKpc} kpc`, barX, barY - Math.round(4 * scale));
+
+      // Colorbar (bottom-right)
+      const cbW = Math.round(r.w * 0.28);
+      const cbH = Math.max(6, Math.round(8 * scale));
+      const cbX = r.x + r.w - innerPad - cbW;
+      const cbY = r.y + r.h - Math.round(22 * scale);
+      const cbGrad = g.createLinearGradient(cbX, cbY, cbX + cbW, cbY);
+      cbGrad.addColorStop(0, '#0a0719');
+      cbGrad.addColorStop(0.33, '#61196e');
+      cbGrad.addColorStop(0.67, '#cf4d36');
+      cbGrad.addColorStop(1, '#fcf29f');
+      g.fillStyle = cbGrad;
+      g.fillRect(cbX, cbY, cbW, cbH);
+      g.strokeStyle = 'rgba(255,255,255,0.45)';
+      g.lineWidth = Math.max(1, 0.8 * scale);
+      g.strokeRect(cbX, cbY, cbW, cbH);
+      g.fillStyle = '#e5e7eb';
+      g.font = `500 ${Math.round(9 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.textBaseline = 'bottom';
+      g.fillText(ctx.fieldLabel, cbX, cbY - Math.round(3 * scale));
+      return;
+    }
+
+    if (slot.kind === 'voigt-spectra') {
+      if (this.cachedSpectraCanvas && this.cachedSpectraCanvas.width > 0 && this.cachedSpectraCanvas.height > 0) {
+        this.drawFitCanvas(g, this.cachedSpectraCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
+      } else {
+        this.drawSchematicSpectra(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
+      }
+      return;
+    }
+
+    if (slot.kind === 'radial-analysis') {
+      if (this.cachedAnalysisCanvas && this.cachedAnalysisCanvas.width > 0 && this.cachedAnalysisCanvas.height > 0) {
+        this.drawFitCanvas(g, this.cachedAnalysisCanvas, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad);
+      } else {
+        this.drawSchematicRadialProfile(g, r.x + innerPad, r.y + topClear, r.w - innerPad * 2, r.h - topClear - innerPad, ctx, scale, pal);
+      }
+      return;
+    }
+
+    // metadata-summary panel
+    const x0 = r.x + Math.round(14 * scale);
+    let y = r.y + Math.round(38 * scale);
+    const lineH = Math.round(18 * scale);
+    const rows: Array<[string, string]> = [
+      ['Target Halo', `${ctx.galaxyLabel} (${ctx.suite})`],
+      ['Cosmic Scale', `${ctx.scale}  |  z = ${formatNum(ctx.redshift, 2)}`],
+      ['Impact Param', `b = ${formatNum(ctx.bKpc, 1)} kpc (${formatNum(ctx.bKpc / Math.max(1, ctx.rVirKpc), 2)} R200c)`],
+      ['Virial Radius', `R200c = ${formatNum(ctx.rVirKpc, 1)} kpc`],
+      ['Spectrograph', `R = ${Math.round(ctx.resolvingPower)}  |  S/N = ${Math.round(ctx.snr)}`],
+      ['Active Field', ctx.fieldLabel],
+    ];
+    for (const [k, v] of rows) {
+      g.fillStyle = pal.muted;
+      g.font = `600 ${Math.round(10.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.textBaseline = 'top';
+      g.fillText(k, x0, y);
+      g.fillStyle = pal.ink;
+      g.font = `500 ${Math.round(10.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.fillText(v, x0 + Math.round(92 * scale), y);
+      y += lineH;
+    }
+
+    if (ctx.topIons.length > 0 && y + lineH * 2 < r.y + r.h) {
+      y += Math.round(6 * scale);
+      g.fillStyle = pal.accent;
+      g.font = `650 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.fillText('Dominant Absorbers (log10 N / cm^-2)', x0, y);
+      y += Math.round(16 * scale);
+      const maxShow = Math.min(4, ctx.topIons.length);
+      for (let k = 0; k < maxShow && y + lineH < r.y + r.h; k++) {
+        const ion = ctx.topIons[k];
+        g.fillStyle = pal.ink;
+        g.font = `500 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+        g.fillText(`${ion.label}:  log N = ${formatNum(ion.logN, 2)}`, x0, y);
+        y += Math.round(15 * scale);
+      }
+    }
+  }
+
+  private drawFitCanvas(
+    g: CanvasRenderingContext2D,
+    src: HTMLCanvasElement,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+  ): void {
+    const ratio = Math.min(w / src.width, h / src.height);
+    const dw = src.width * ratio;
+    const dh = src.height * ratio;
+    g.drawImage(src, x + (w - dw) * 0.5, y + (h - dh) * 0.5, dw, dh);
+  }
+
+  private drawSchematicSpectra(
+    g: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    ctx: FigureComposerContext,
+    scale: number,
+    pal: { ink: string; muted: string; border: string; accent: string },
+  ): void {
+    const ions = ctx.topIons.length >= 3 ? ctx.topIons.slice(0, 3) : [
+      { label: 'H I 1216', logN: 15.8 },
+      { label: 'C IV 1548', logN: 13.9 },
+      { label: 'O VI 1032', logN: 14.3 },
+    ];
+    const rowH = h / ions.length;
+    ions.forEach((ion, idx) => {
+      const ry = y + idx * rowH;
+      const baseLine = ry + rowH * 0.28;
+      const depth = rowH * 0.56;
+      g.strokeStyle = pal.border;
+      g.lineWidth = Math.max(1, 0.8 * scale);
+      g.beginPath();
+      g.moveTo(x, baseLine);
+      g.lineTo(x + w, baseLine);
+      g.stroke();
+
+      g.strokeStyle = idx === 0 ? pal.accent : idx === 1 ? '#3b82f6' : '#10b981';
+      g.lineWidth = Math.max(1.2, 1.5 * scale);
+      g.beginPath();
+      const nPts = 80;
+      const center = 0.45 + idx * 0.05;
+      for (let p = 0; p <= nPts; p++) {
+        const t = p / nPts;
+        const dv = (t - center) / 0.06;
+        const dip = Math.exp(-dv * dv) * (0.55 + 0.12 * idx);
+        const px = x + t * w;
+        const py = baseLine + dip * depth;
+        if (p === 0) g.moveTo(px, py);
+        else g.lineTo(px, py);
+      }
+      g.stroke();
+
+      g.fillStyle = pal.ink;
+      g.font = `600 ${Math.round(9.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+      g.textBaseline = 'top';
+      g.fillText(`${ion.label} (log N = ${formatNum(ion.logN, 2)})`, x + Math.round(4 * scale), ry + Math.round(4 * scale));
+    });
+  }
+
+  private drawSchematicRadialProfile(
+    g: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    ctx: FigureComposerContext,
+    scale: number,
+    pal: { ink: string; muted: string; border: string; accent: string },
+  ): void {
+    const axL = x + Math.round(32 * scale);
+    const axB = y + h - Math.round(22 * scale);
+    const axW = Math.max(20, w - Math.round(40 * scale));
+    const axH = Math.max(20, h - Math.round(32 * scale));
+
+    g.strokeStyle = pal.border;
+    g.lineWidth = Math.max(1, scale);
+    g.beginPath();
+    g.moveTo(axL, y + Math.round(6 * scale));
+    g.lineTo(axL, axB);
+    g.lineTo(axL + axW, axB);
+    g.stroke();
+
+    // Smooth radial density falloff curve
+    g.strokeStyle = pal.accent;
+    g.lineWidth = Math.max(1.5, 2 * scale);
+    g.beginPath();
+    for (let i = 0; i <= 40; i++) {
+      const t = i / 40;
+      const val = Math.pow(1 - t * 0.78, 1.35);
+      const px = axL + t * axW;
+      const py = axB - val * axH * 0.85 - axH * 0.08;
+      if (i === 0) g.moveTo(px, py);
+      else g.lineTo(px, py);
+    }
+    g.stroke();
+
+    g.fillStyle = pal.muted;
+    g.font = `500 ${Math.round(9.5 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
+    g.textBaseline = 'top';
+    g.fillText(`r / R200c (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`, axL + axW * 0.25, axB + Math.round(5 * scale));
+  }
+
+  buildLatexSnippet(): string {
+    const ctx = this.lastCtx ?? this.opts.getContext();
+    const spec = JOURNAL_SPECS[this.journal];
+    const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}`);
+    const env = spec.latexEnv;
+    const widthSpec = env === 'figure*' ? '\\textwidth' : '\\columnwidth';
+    const captionEsc = escapeLatexText(this.figureCaption.trim() || this.figureTitle);
+
+    return [
+      `\\begin{${env}}[htbp]`,
+      `  \\centering`,
+      `  \\includegraphics[width=${widthSpec}]{cgs_${slug}.pdf}`,
+      `  \\caption{${captionEsc}}`,
+      `  \\label{fig:${slug}}`,
+      `\\end{${env}}`,
+    ].join('\n');
+  }
+
+  buildVectorSvg(): string {
+    const ctx = this.lastCtx ?? this.opts.getContext();
+    const { width: w, height: h } = this.getOutputDimensions(150);
+    const isLight = this.figTheme === 'light';
+    const bg = isLight ? '#ffffff' : '#090a0e';
+    const panelBg = isLight ? '#f8f8f6' : '#11131a';
+    const ink = isLight ? '#14151a' : '#f2f3f5';
+    const muted = isLight ? '#4f5563' : '#9aa1b0';
+    const border = isLight ? '#cbd1dc' : '#2b3040';
+    const pad = Math.round(w * 0.022);
+    const rects = this.computePanelRects(w, h);
+    const activeCount = LAYOUT_SPECS[this.layout].slotCount;
+
+    const panelSvgChunks: string[] = [];
+    for (let i = 0; i < activeCount; i++) {
+      const slot = this.panels[i];
+      const r = rects[i];
+
+      let imgDataUrl: string | null = null;
+      if (slot.kind === '3d-stage' && this.cached3dDataUrl) {
+        imgDataUrl = this.cached3dDataUrl;
+      } else if (slot.kind === 'voigt-spectra' && this.cachedSpectraCanvas) {
+        try {
+          imgDataUrl = this.cachedSpectraCanvas.toDataURL('image/png');
+        } catch {
+          imgDataUrl = null;
+        }
+      } else if (slot.kind === 'radial-analysis' && this.cachedAnalysisCanvas) {
+        try {
+          imgDataUrl = this.cachedAnalysisCanvas.toDataURL('image/png');
+        } catch {
+          imgDataUrl = null;
+        }
+      }
+
+      const fill = slot.kind === '3d-stage' ? '#05070b' : panelBg;
+      const parts: string[] = [];
+      parts.push(`<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="${fill}" stroke="${border}" stroke-width="1.2" />`);
+      if (imgDataUrl) {
+        parts.push(
+          `<image x="${r.x + 6}" y="${r.y + 28}" width="${Math.max(10, r.w - 12)}" height="${Math.max(10, r.h - 34)}" preserveAspectRatio="xMidYMid meet" href="${imgDataUrl}" />`,
+        );
+      } else if (slot.kind === 'metadata-summary') {
+        const metaLines = [
+          `Target: ${ctx.galaxyLabel} (${ctx.suite})`,
+          `Scale: ${ctx.scale} | z = ${formatNum(ctx.redshift, 2)}`,
+          `Impact: b = ${formatNum(ctx.bKpc, 1)} kpc (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`,
+          `Instrument: R = ${Math.round(ctx.resolvingPower)} | S/N = ${Math.round(ctx.snr)}`,
+          `Field: ${ctx.fieldLabel}`,
+        ];
+        metaLines.forEach((line, idx) => {
+          parts.push(
+            `<text x="${r.x + 14}" y="${r.y + 52 + idx * 20}" fill="${ink}" font-size="11.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(line)}</text>`,
+          );
+        });
+      }
+
+      if (slot.kind === '3d-stage') {
+        const barW = Math.round(r.w * 0.22);
+        const barX = r.x + 12;
+        const barY = r.y + r.h - 18;
+        const scaleLenKpc = Math.max(10, Math.round((ctx.rVirKpc * 0.5) / 10) * 10);
+        parts.push(`<rect x="${barX}" y="${barY}" width="${barW}" height="3" fill="#ffffff" />`);
+        parts.push(
+          `<text x="${barX}" y="${barY - 5}" fill="#ffffff" font-size="10.5" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${scaleLenKpc} kpc</text>`,
+        );
+        const cbW = Math.round(r.w * 0.28);
+        const cbX = r.x + r.w - 12 - cbW;
+        const cbY = r.y + r.h - 22;
+        parts.push(
+          `<rect x="${cbX}" y="${cbY}" width="${cbW}" height="8" fill="url(#cgsInfernoGrad)" stroke="rgba(255,255,255,0.5)" stroke-width="0.8" />`,
+        );
+        parts.push(
+          `<text x="${cbX}" y="${cbY - 4}" fill="#e5e7eb" font-size="9.5" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(ctx.fieldLabel)}</text>`,
+        );
+      }
+
+      const tagText = `${slot.tag} ${slot.title}`;
+      const badgeBg = slot.kind === '3d-stage' ? 'rgba(9,10,14,0.82)' : isLight ? '#ffffff' : '#12151f';
+      const badgeInk = slot.kind === '3d-stage' ? '#f5f6f8' : ink;
+      parts.push(`<rect x="${r.x + 8}" y="${r.y + 8}" width="${Math.max(96, tagText.length * 7.2 + 16)}" height="20" rx="3" fill="${badgeBg}" stroke="${border}" stroke-width="0.8" />`);
+      parts.push(
+        `<text x="${r.x + 15}" y="${r.y + 22}" fill="${badgeInk}" font-size="11" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(tagText)}</text>`,
+      );
+
+      panelSvgChunks.push(`<g data-panel="${escapeXml(slot.kind)}">${parts.join('')}</g>`);
+    }
+
+    const subtitle = `${ctx.scale} | ${ctx.suite} | b = ${formatNum(ctx.bKpc, 1)} kpc | R200c = ${formatNum(ctx.rVirKpc, 0)} kpc | z = ${formatNum(ctx.redshift, 2)}`;
+
+    return [
+      `<?xml version="1.0" encoding="UTF-8"?>`,
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`,
+      `<defs><linearGradient id="cgsInfernoGrad" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0a0719"/><stop offset="33%" stop-color="#61196e"/><stop offset="67%" stop-color="#cf4d36"/><stop offset="100%" stop-color="#fcf29f"/></linearGradient></defs>`,
+      `<rect width="${w}" height="${h}" fill="${bg}" />`,
+      `<text x="${pad}" y="${pad + 16}" fill="${ink}" font-size="16" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(this.figureTitle || ctx.galaxyLabel)}</text>`,
+      `<text x="${pad}" y="${pad + 33}" fill="${muted}" font-size="11" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(subtitle)}</text>`,
+      ...panelSvgChunks,
+      `<text x="${pad}" y="${h - Math.round(pad * 0.45)}" fill="${muted}" font-size="10" font-family="-apple-system, Helvetica, Arial, sans-serif">${escapeXml(`Cosmic Gas Studio | ${JOURNAL_SPECS[this.journal].label} | Vector SVG`)}</text>`,
+      `</svg>`,
+    ].join('\n');
+  }
+
+  private updateLatexPreview(): void {
+    this.latexPreEl.textContent = this.buildLatexSnippet();
+  }
+
+  private redrawAll(): void {
+    const previewDims = this.getOutputDimensions(150);
+    const fullDims = this.getOutputDimensions(300);
+    this.renderFigureToCanvas(this.previewCanvas, previewDims.width, previewDims.height);
+    this.updateLatexPreview();
+    const spec = JOURNAL_SPECS[this.journal];
+    this.footerMetaEl.textContent = `${fullDims.width} × ${fullDims.height} px @ 300 DPI  |  ${spec.shortLabel}  |  ${LAYOUT_SPECS[this.layout].label}`;
+  }
+
+  private async copyLatexSnippet(): Promise<void> {
+    const tex = this.buildLatexSnippet();
+    const ok = await copyTextToClipboard(tex);
+    uisfx.play(ok ? 'select' : 'click');
+    this.statusEl.textContent = ok ? 'Copied LaTeX figure snippet' : 'LaTeX ready in preview box';
+    this.opts.onNotify?.('Copied LaTeX figure snippet', JOURNAL_SPECS[this.journal].shortLabel);
+  }
+
+  private exportVectorSvg(): void {
+    const ctx = this.lastCtx ?? this.opts.getContext();
+    const svg = this.buildVectorSvg();
+    const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
+    triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `cgs_${slug}.svg`);
+    uisfx.play('select');
+    this.statusEl.textContent = `Exported cgs_${slug}.svg`;
+    this.opts.onNotify?.('Exported Vector SVG figure', `cgs_${slug}.svg`);
+  }
+
+  private async export300DpiPng(): Promise<void> {
+    const ctx = this.lastCtx ?? this.opts.getContext();
+    const { width, height } = this.getOutputDimensions(300);
+    const off = document.createElement('canvas');
+    this.renderFigureToCanvas(off, width, height);
+    const blob = await new Promise<Blob | null>((resolve) => off.toBlob(resolve, 'image/png'));
+    if (!blob) return;
+    const rawBytes = new Uint8Array(await blob.arrayBuffer());
+    const withDpi = injectPngDpi(rawBytes, 300);
+    const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
+    triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `cgs_${slug}_300dpi.png`);
+    uisfx.play('select');
+    this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
+    this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);
+  }
+}

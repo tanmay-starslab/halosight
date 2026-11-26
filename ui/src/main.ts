@@ -15,6 +15,10 @@ import {
 import { CommandPalette } from './components/CommandPalette';
 import { DiskIsmModal } from './components/DiskIsmModal';
 import { ExportModal, type ExportContext } from './components/ExportModal';
+import {
+  FigureComposerModal,
+  type FigureComposerContext,
+} from './components/FigureComposerModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
@@ -58,6 +62,17 @@ import {
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { store } from './state/store';
+import {
+  isEditableShortcutTarget,
+  UndoHistoryStack,
+  type UndoSnapshot,
+} from './state/undoHistory';
+import {
+  getActiveWorkspacePresetId,
+  getWorkspacePresetById,
+  saveCustomWorkspacePreset,
+  setActiveWorkspacePresetId,
+} from './state/workspacePresets';
 import type {
   CosmicObject,
   FieldId,
@@ -855,6 +870,11 @@ function bootstrap(): void {
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
   let openDiskIsmLab = (): void => {};
   let openMergerHistory = (): void => {};
+  let openFigureComposer = (): void => {};
+  let applyWorkspacePreset = (_presetId: string): void => {};
+  let saveCurrentWorkspaceLayout = (): void => {};
+  let performUndo = (): void => {};
+  let performRedo = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -879,6 +899,11 @@ function bootstrap(): void {
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenDiskIsm: () => openDiskIsmLab(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenFigureComposer: () => openFigureComposer(),
+    onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
+    onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
+    onUndo: () => performUndo(),
+    onRedo: () => performRedo(),
   });
 
   const showToast = createToastController(root);
@@ -926,8 +951,10 @@ function bootstrap(): void {
   let smbhMarkerActive = false;
   let dopplerRayActive = false;
   const history = new NavigationHistory(50);
+  const undoStack = new UndoHistoryStack(50);
+  let lastCameraPreset: CameraPreset = 'iso';
 
-  // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
+  // Seed initial navigation & undo snapshots so Alt+ArrowLeft and Cmd+Z immediately restore starting view
   {
     const initialSt = store.get();
     history.push({
@@ -935,7 +962,16 @@ function bootstrap(): void {
       galaxyId: initialSt.activeObject.id,
       label: initialSt.activeObject.name,
     });
+    undoStack.push({
+      scale: initialSt.activeScale,
+      objectId: initialSt.activeObject.id,
+      objectLabel: initialSt.activeObject.name,
+      sightlineId: store.getSelectedSightlineId(),
+      rightTab: getActiveRightTab(spectra.el),
+      splitMode: initialSt.layoutMode,
+    });
   }
+  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const getExportContext = (): ExportContext => {
     const st = store.get();
@@ -1124,7 +1160,68 @@ function bootstrap(): void {
   const exportModal = new ExportModal({
     getContext: getExportContext,
     onImportSession: handleImportSession,
+    onOpenFigureComposer: () => openFigureComposer(),
   });
+
+  const getFigureComposerContext = (): FigureComposerContext => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    const rVirKpc = (obj.r200c ?? halfBoxPhys) * toKpc;
+    const topIons = spectra
+      .getActiveSpectra()
+      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
+      .sort((a, b) => b.logNTotal - a.logNTotal)
+      .slice(0, 6)
+      .map((s) => ({
+        label: s.label || s.ionId,
+        logN: s.logNTotal,
+      }));
+    return {
+      scale: st.activeScale,
+      galaxyLabel: obj.name,
+      suite: obj.suite,
+      fieldLabel: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
+      bKpc,
+      rVirKpc,
+      redshift: obj.redshift,
+      resolvingPower: st.spectraControls.rUV,
+      snr: st.spectraControls.snr,
+      theme: st.theme,
+      topIons,
+      capture3dDataUrl: () => viewport.captureFrameDataUrl(2500),
+      captureSpectraCanvas: () => {
+        const c = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
+        return c && c.width > 0 && c.height > 0 ? c : null;
+      },
+      captureAnalysisCanvas: () => {
+        const canvases = Array.from(spectra.el.querySelectorAll<HTMLCanvasElement>('.analysis-canvas'));
+        return canvases.find((c) => !c.hidden && c.width > 0 && c.height > 0) ?? canvases.find((c) => c.width > 0 && c.height > 0) ?? null;
+      },
+    };
+  };
+
+  const figureComposerModal = new FigureComposerModal({
+    getContext: getFigureComposerContext,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+
+  openFigureComposer = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    figureComposerModal.open();
+  };
 
   const getAskContext = (): AskStudioContext => {
     const st = store.get();
@@ -1616,6 +1713,7 @@ function bootstrap(): void {
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     scalingExplorerModal.open(mode);
   };
@@ -1629,6 +1727,7 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     mergerHistoryModal.open();
   };
@@ -1642,6 +1741,7 @@ function bootstrap(): void {
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     explainerModal.open(initialCase);
   };
@@ -1663,6 +1763,7 @@ function bootstrap(): void {
     }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     askDrawer.open();
     header.setAskOpen(true);
@@ -1677,6 +1778,7 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     shortcutsModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     exportModal.open(mode);
   };
@@ -1694,6 +1796,7 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
     store.closeAllModals();
     shortcutsModal.open();
   };
@@ -1746,6 +1849,126 @@ function bootstrap(): void {
       return;
     }
     void restoreHistoryEntry(entry, 'forward');
+  };
+
+  const pushCurrentUndoSnapshot = (extra?: Partial<Omit<UndoSnapshot, 'timestamp'>>) => {
+    if (undoStack.isRestoring()) return;
+    const st = store.get();
+    undoStack.push({
+      scale: extra?.scale ?? st.activeScale,
+      objectId: extra?.objectId ?? st.activeObject.id,
+      objectLabel: extra?.objectLabel ?? st.activeObject.name,
+      sightlineIdx: extra?.sightlineIdx,
+      sightlineId: extra?.sightlineId !== undefined ? extra.sightlineId : store.getSelectedSightlineId(),
+      rightTab: extra?.rightTab ?? getActiveRightTab(spectra.el),
+      splitMode: extra?.splitMode ?? st.layoutMode,
+    });
+  };
+
+  const restoreUndoSnapshot = async (
+    snap: UndoSnapshot,
+    kind: 'undo' | 'redo',
+  ): Promise<void> => {
+    await undoStack.runWithoutRecording(async () => {
+      await history.runWithoutRecording(async () => {
+        const st = store.get();
+        const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+        const targetObj =
+          allObjs.find((o) => o.id === snap.objectId) ??
+          allObjs.find((o) => o.scale === snap.scale) ??
+          null;
+        if (targetObj && targetObj.id !== st.activeObject.id) {
+          store.selectObject(targetObj);
+        } else if (snap.scale !== st.activeScale) {
+          jumpToScale(snap.scale);
+        }
+        if (snap.splitMode !== store.get().layoutMode) {
+          store.patch({ layoutMode: snap.splitMode });
+        }
+        if (snap.rightTab !== getActiveRightTab(spectra.el)) {
+          setActiveRightTab(spectra.el, snap.rightTab);
+        }
+        if (typeof snap.sightlineIdx === 'number' && Number.isFinite(snap.sightlineIdx)) {
+          spectra.selectHostedSightline({ index: snap.sightlineIdx }, { dispatchEvent: false });
+        } else if (snap.sightlineId) {
+          spectra.selectHostedSightline({ sid: snap.sightlineId }, { dispatchEvent: false });
+        }
+      });
+    });
+    uisfx.play('select');
+    const prefix = kind === 'undo' ? 'Undid' : 'Redid';
+    showToast(`${prefix} -> ${snap.objectLabel}`, `${snap.scale} | ${snap.rightTab} | ${snap.splitMode}`);
+  };
+
+  performUndo = () => {
+    const snap = undoStack.undo();
+    if (!snap) {
+      uisfx.play('click');
+      showToast('Nothing to undo');
+      return;
+    }
+    void restoreUndoSnapshot(snap, 'undo');
+  };
+
+  performRedo = () => {
+    const snap = undoStack.redo();
+    if (!snap) {
+      uisfx.play('click');
+      showToast('Nothing to redo');
+      return;
+    }
+    void restoreUndoSnapshot(snap, 'redo');
+  };
+
+  applyWorkspacePreset = (presetId: string) => {
+    const preset = getWorkspacePresetById(presetId);
+    if (!preset) return;
+    uisfx.play('select');
+    const st = store.get();
+    if (preset.preferredScale && preset.preferredScale !== st.activeScale) {
+      jumpToScale(preset.preferredScale);
+    }
+    const patch: Partial<typeof st> = {
+      layoutMode: preset.layoutMode,
+      theme: preset.theme,
+      railCollapsed: preset.railCollapsed,
+    };
+    if (preset.activeField) patch.activeField = preset.activeField;
+    if (typeof preset.autoOrbit === 'boolean') patch.autoOrbit = preset.autoOrbit;
+    store.patch(patch);
+    if (preset.layoutMode === 'split') {
+      split.setRatio(preset.splitRatio, true);
+    }
+    setActiveRightTab(spectra.el, preset.rightTab);
+    lastCameraPreset = preset.cameraPreset;
+    viewport.setCameraPreset(preset.cameraPreset);
+    setActiveWorkspacePresetId(preset.id);
+    header.syncActivePreset(preset.id);
+    pushCurrentUndoSnapshot({
+      rightTab: preset.rightTab,
+      splitMode: preset.layoutMode,
+    });
+    showToast(`Workspace: ${preset.name}`, `${preset.layoutMode} | ${preset.rightTab} | ${preset.theme}`);
+  };
+
+  saveCurrentWorkspaceLayout = () => {
+    const st = store.get();
+    const curTab = getActiveRightTab(spectra.el);
+    const saved = saveCustomWorkspacePreset({
+      name: `Saved ${st.activeScale} (${curTab})`,
+      description: `${st.layoutMode} (${Math.round(split.getRatio() * 100)}%) | ${curTab} | ${st.theme} | ${lastCameraPreset}`,
+      layoutMode: st.layoutMode,
+      splitRatio: split.getRatio(),
+      rightTab: curTab,
+      theme: st.theme,
+      cameraPreset: lastCameraPreset,
+      railCollapsed: st.railCollapsed,
+      autoOrbit: st.autoOrbit,
+    });
+    header.syncActivePreset(saved.id);
+    palette.refreshPresets();
+    uisfx.play('select');
+    showToast('Saved workspace preset', saved.name);
   };
 
   const toggleCurrentFavorite = () => {
@@ -1817,6 +2040,7 @@ function bootstrap(): void {
 
   const applyCameraPreset = (preset: CameraPreset) => {
     uisfx.play('click');
+    lastCameraPreset = preset;
     viewport.setCameraPreset(preset);
   };
 
@@ -2122,6 +2346,11 @@ function bootstrap(): void {
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
       onOpenMergerHistory: () => openMergerHistory(),
+      onOpenFigureComposer: () => openFigureComposer(),
+      onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
+      onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
+      onUndo: () => performUndo(),
+      onRedo: () => performRedo(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2382,6 +2611,7 @@ function bootstrap(): void {
     helpModal.el,
     helpModal.updateEl,
     exportModal.el,
+    figureComposerModal.el,
     shortcutsModal.el,
     explainerModal.el,
     scalingExplorerModal.el,
@@ -2458,8 +2688,8 @@ function bootstrap(): void {
     }
   });
   window.addEventListener('cgs:select-sightline', (ev) => {
-    if (history.isNavigating()) return;
-    const detail = (ev as CustomEvent<{ index?: number; objectId?: string } | null>).detail;
+    if (history.isNavigating() || undoStack.isRestoring()) return;
+    const detail = (ev as CustomEvent<{ index?: number; objectId?: string; id?: string } | null>).detail;
     const idx = detail?.index;
     if (typeof idx !== 'number' || !Number.isFinite(idx)) return;
     const cur = store.get();
@@ -2470,6 +2700,22 @@ function bootstrap(): void {
       sightlineIdx: Math.trunc(idx),
       label: cur.activeObject.name,
     });
+    pushCurrentUndoSnapshot({
+      sightlineIdx: Math.trunc(idx),
+      sightlineId: detail?.id ?? store.getSelectedSightlineId(),
+    });
+  });
+
+  // Track right-pane tab switches (spectra / analysis / detectability) into the Undo/Redo stack
+  spectra.el.addEventListener('click', (ev) => {
+    const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-view]');
+    if (!btn) return;
+    const raw = btn.dataset.view;
+    if (raw === 'spectra' || raw === 'analysis' || raw === 'detectability') {
+      requestAnimationFrame(() => {
+        pushCurrentUndoSnapshot({ rightTab: raw });
+      });
+    }
   });
 
   store.subscribe((state, changed) => {
@@ -2492,6 +2738,9 @@ function bootstrap(): void {
         galaxyId: state.activeObject.id,
         label: state.activeObject.name,
       });
+      pushCurrentUndoSnapshot();
+    } else if (changed.has('layoutMode')) {
+      pushCurrentUndoSnapshot();
     }
     if (changed.has('telemetry')) {
       perfHud.updateMemoryMb(state.telemetry.memoryMb);
@@ -2503,6 +2752,7 @@ function bootstrap(): void {
       state.updateModalOpen
     ) {
       if (exportModal.isOpen()) exportModal.close({ silent: true });
+      if (figureComposerModal.isOpen()) figureComposerModal.close({ silent: true });
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
@@ -2615,10 +2865,31 @@ function bootstrap(): void {
         Boolean(target?.isContentEditable));
     const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
 
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === 'z') {
+      if (!isInput && !isEditableShortcutTarget(e.target)) {
+        e.preventDefault();
+        if (e.shiftKey) {
+          performRedo();
+        } else {
+          performUndo();
+        }
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'y') {
+      if (!isInput && !isEditableShortcutTarget(e.target)) {
+        e.preventDefault();
+        performRedo();
+      }
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'k') {
       e.preventDefault();
       const next = !store.get().paletteOpen;
       exportModal.close({ silent: true });
+      figureComposerModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
@@ -2722,6 +2993,10 @@ function bootstrap(): void {
         exportModal.close();
         return;
       }
+      if (figureComposerModal.isOpen()) {
+        figureComposerModal.close();
+        return;
+      }
       if (roiBundlePanel.isVisible()) {
         uisfx.play('popover-close');
         roiBundlePanel.close();
@@ -2754,6 +3029,7 @@ function bootstrap(): void {
         st.helpModalOpen ||
         st.updateModalOpen ||
         exportModal.isOpen() ||
+        figureComposerModal.isOpen() ||
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
         diskIsmModal.isModalOpen() ||
@@ -2776,6 +3052,7 @@ function bootstrap(): void {
       st.helpModalOpen ||
       st.updateModalOpen ||
       exportModal.isOpen() ||
+      figureComposerModal.isOpen() ||
       shortcutsModal.isOpen() ||
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||

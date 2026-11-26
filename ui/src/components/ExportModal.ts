@@ -31,6 +31,7 @@ export interface ExportContext {
 export interface ExportModalOptions {
   getContext: () => ExportContext;
   onImportSession: (session: Record<string, unknown>) => Promise<void> | void;
+  onOpenFigureComposer?: () => void;
   onClose?: () => void;
 }
 
@@ -853,12 +854,20 @@ export class ExportModal {
                 </div>
               </div>
 
-              <button
-                type="button"
-                class="mini-pill-btn"
-                data-export-refresh
-                title="Re-capture active 3D stage and spectral plots"
-              >${iconSvg('refresh', 12)}<span>Refresh Capture</span></button>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <button
+                  type="button"
+                  class="mini-pill-btn"
+                  data-open-figure-composer
+                  title="Open 2×2 / 1+2 / 3-Column ApJ &amp; MNRAS Multi-Panel Figure Composer (300 DPI PNG, Vector SVG, LaTeX)"
+                >Compose Multi-Panel Figure</button>
+                <button
+                  type="button"
+                  class="mini-pill-btn"
+                  data-export-refresh
+                  title="Re-capture active 3D stage and spectral plots"
+                >${iconSvg('refresh', 12)}<span>Refresh Capture</span></button>
+              </div>
             </div>
 
             <div class="export-preview-frame">
@@ -1103,6 +1112,11 @@ export class ExportModal {
 
     this.el.querySelector('[data-export-close]')?.addEventListener('click', () => {
       this.close();
+    });
+
+    this.el.querySelector('[data-open-figure-composer]')?.addEventListener('click', () => {
+      this.close({ silent: true });
+      this.opts.onOpenFigureComposer?.();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {

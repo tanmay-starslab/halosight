@@ -26,6 +26,7 @@ pub mod atlas;
 pub mod catalog;
 pub mod clipmap;
 pub mod compare;
+pub mod derived_cache;
 pub mod diagnostics;
 pub mod emissivity;
 pub mod galaxy_props;
@@ -60,6 +61,9 @@ pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
     CompareResult, CompareUnitFamily, SubpixelShift2D,
+};
+pub use derived_cache::{
+    sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
 };
 pub use diagnostics::{
     flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
@@ -147,7 +151,9 @@ pub use survey::{
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
-    synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
+    synthesize_all_16_ions_scalar, synthesize_ion_spectrum, synthesize_ion_spectrum_scalar,
+    voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
+    VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,

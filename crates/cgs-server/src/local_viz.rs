@@ -972,6 +972,31 @@ fn maybe_spawn_prewarm_levels(
     });
 }
 
+const DERIVED_VIZ_MAGIC: &[u8; 4] = b"CGDV";
+
+fn encode_derived_level(entry: &CachedLocalVizLevel) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + entry.gz.len());
+    out.extend_from_slice(DERIVED_VIZ_MAGIC);
+    out.extend_from_slice(&entry.z1.to_le_bytes());
+    out.extend_from_slice(&entry.z2.to_le_bytes());
+    out.extend_from_slice(&entry.gz);
+    out
+}
+
+fn decode_derived_level(raw: &[u8], stretch: StretchMode) -> Option<CachedLocalVizLevel> {
+    if raw.len() < 13 || &raw[0..4] != DERIVED_VIZ_MAGIC {
+        return None;
+    }
+    let z1 = f32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+    let z2 = f32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    Some(CachedLocalVizLevel {
+        gz: raw[12..].to_vec(),
+        z1,
+        z2,
+        stretch,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn get_or_compute_cached_level(
     state: &AppState,
@@ -988,7 +1013,7 @@ async fn get_or_compute_cached_level(
     } else {
         format!("{canonical_key}:{}", stretch.as_str())
     };
-    let cache_key: LocalVizCacheKey = (ver, cache_field_key, n, level_idx);
+    let cache_key: LocalVizCacheKey = (ver, cache_field_key.clone(), n, level_idx);
     if let Ok(mut guard) = state.local_viz_cache.write() {
         let (hit, expired_evicted) = guard.get_tracked(&cache_key);
         if expired_evicted > 0 {
@@ -1004,10 +1029,36 @@ async fn get_or_compute_cached_level(
         }
     }
 
+    // Check persistent derived disk LRU cache (<cache_dir>/derived/) for < 50 ms repeat opens
+    let derived_query = format!(
+        "local_viz|field={cache_field_key}|n={n}|lvl={level_idx}|box={:.4}",
+        loaded.snapshot.meta.box_size_kpc
+    );
+    let derived_key = AppState::derived_cache_key_for_snapshot(&loaded, &derived_query);
+    if let Some(raw_disk) = state.derived_cache.get(&derived_key) {
+        if let Some(decoded) = decode_derived_level(&raw_disk, stretch) {
+            let byte_size = decoded.gz.len();
+            let entry = Arc::new(decoded);
+            if let Ok(mut guard) = state.local_viz_cache.write() {
+                let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+                if evicted > 0 {
+                    state.add_local_viz_evictions(evicted as u64);
+                }
+            }
+            state.inc_disk_cache_hit();
+            if level_idx == 0 {
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+            }
+            return Ok((entry, "DISK-HIT"));
+        }
+    }
+
     state.inc_local_viz_miss();
     let loaded_for_worker = Arc::clone(&loaded);
     let counters = state.counters.clone();
     let key_for_worker = canonical_key.clone();
+    let derived_cache = Arc::clone(&state.derived_cache);
+    let derived_key_for_worker = derived_key;
 
     let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
         let (entry, elapsed_ms) = compute_single_level_gz(
@@ -1018,6 +1069,8 @@ async fn get_or_compute_cached_level(
             level_idx,
             stretch,
         )?;
+        let blob = encode_derived_level(&entry);
+        let _ = derived_cache.put(&derived_key_for_worker, &blob);
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(elapsed_ms);
             c.total_voxelizations += 1;

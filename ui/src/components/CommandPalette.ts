@@ -8,6 +8,7 @@ import {
   SCALES,
 } from '../data/catalog';
 import { store } from '../state/store';
+import { listWorkspacePresets } from '../state/workspacePresets';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -104,6 +105,11 @@ export interface CommandPaletteActions {
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenFigureComposer?: () => void;
+  onApplyWorkspacePreset?: (presetId: string) => void;
+  onSaveWorkspacePreset?: () => void;
+  onUndo?: () => void;
+  onRedo?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -522,6 +528,53 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Publication Figure Composer',
+      '2×2 Quad / 1+2 Hero / 3-Col ApJ & MNRAS Builder (300 DPI PNG, Vector SVG, LaTeX)',
+      'publication figure composer multi-panel 2x2 quad hero strip apj mnras svg png 300 dpi latex',
+      29,
+      () => this.extraActions.onOpenFigureComposer?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Undo Navigation / View',
+      '⌘Z / Ctrl+Z — Step back across object, sightline, scale, and tab changes',
+      'undo history back cmd+z ctrl+z revert previous view',
+      27,
+      () => this.extraActions.onUndo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Redo Navigation / View',
+      '⇧⌘Z / Ctrl+Y — Re-apply undone object, sightline, scale, or tab change',
+      'redo history forward shift+cmd+z ctrl+y',
+      26,
+      () => this.extraActions.onRedo?.(),
+    );
+    for (const preset of listWorkspacePresets()) {
+      this.pushItem(
+        items,
+        'Workspace Presets',
+        `Workspace Preset: ${preset.name}`,
+        preset.description,
+        `workspace preset layout ${preset.name} ${preset.id} ${preset.theme} ${preset.layoutMode} ${preset.rightTab}`,
+        27,
+        () => this.extraActions.onApplyWorkspacePreset?.(preset.id),
+      );
+    }
+    this.pushItem(
+      items,
+      'Workspace Presets',
+      'Save Current Workspace Layout',
+      'Persist active split ratio, right tab, theme, and camera view in localStorage',
+      'save workspace preset layout custom localStorage snapshot',
+      25,
+      () => this.extraActions.onSaveWorkspacePreset?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Export Publication Figure / Session',
       '⌘⇧E / ⌘S — 2×/3× PNG Composite & .cgs-session.json',
       'export publication figure png journal paper save load session json',
@@ -665,6 +718,10 @@ export class CommandPalette {
     }
 
     this.items = items;
+  }
+
+  refreshPresets(): void {
+    this.rebuildCatalogItems();
   }
 
   private filterAndRender(query: string): void {
