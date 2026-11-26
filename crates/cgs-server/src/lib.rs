@@ -1,6 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod cache;
+pub mod chat;
 pub mod live_rpc;
 pub mod local_viz;
 
@@ -223,6 +224,7 @@ pub struct AppState {
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
+    pub chat: chat::ChatState,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -256,6 +258,7 @@ impl AppState {
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
+            chat: chat::ChatState::from_env(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -285,6 +288,12 @@ impl AppState {
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
     pub fn with_live_token(mut self, token: impl Into<String>) -> Self {
         self.live_rpc = self.live_rpc.with_token(token);
+        self
+    }
+
+    /// Override the Ask Claude chat proxy state (useful for tests or custom rate limits).
+    pub fn with_chat_state(mut self, chat: chat::ChatState) -> Self {
+        self.chat = chat;
         self
     }
 
@@ -530,6 +539,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
 
     let api = Router::new()
         .route("/api/health", get(health_handler))
+        .route("/api/chat", post(chat::chat_post_handler))
+        .route("/api/chat/status", get(chat::chat_status_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/stats", get(stats_handler))
@@ -648,13 +659,15 @@ struct HealthResponse {
     status: &'static str,
     engine: &'static str,
     version: &'static str,
+    chat: chat::ChatHealthFragment,
 }
 
-async fn health_handler() -> Json<HealthResponse> {
+async fn health_handler(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         engine: "cgs-core-rust",
         version: ENGINE_VERSION,
+        chat: state.chat.health_fragment(),
     })
 }
 
@@ -7513,7 +7526,11 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
-    axum::serve(listener, router).await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
 }
 
 #[cfg(test)]
