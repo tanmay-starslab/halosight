@@ -1,6 +1,6 @@
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
-import type { LayoutMode, ScaleId, StudioState } from '../types';
+import type { LayoutMode, ScaleId, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -53,18 +53,24 @@ export interface TopHeaderActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenCosmicRays?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
+  onOpenLyaMcrt?: () => void;
+  onSetUiMode?: (mode: UiMode) => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -100,6 +106,7 @@ function ensureTopHeaderStyles(): void {
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
+  private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
   private breadcrumbEl!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
@@ -143,6 +150,7 @@ export class TopHeader {
         >
           <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
           <span class="brand-title">Cosmic Gas Studio</span>
+          <span class="explorer-mode-badge" aria-hidden="true">Explorer</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
@@ -248,6 +256,10 @@ export class TopHeader {
                 <span data-label="theme-mode">Switch to Light Alabaster</span>
                 <span class="menu-kbd">T</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-ui-mode">
+                <span data-label="ui-mode-toggle">Switch to Explorer Mode</span>
+                <span class="menu-kbd">⇧E</span>
+              </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
                 <span>Studio Settings…</span>
@@ -318,6 +330,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
@@ -334,11 +349,20 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
@@ -367,6 +391,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-substructure-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Substructure &amp; Satellites Lab (SHMF / TBTF)</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-shocks-cavities">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>3D Shocks, RPS &amp; X-Ray Cavities</span></span>
@@ -489,6 +516,32 @@ export class TopHeader {
       ></button>
 
       <div class="header-right">
+        <div
+          class="segmented ui-mode-segmented"
+          role="group"
+          aria-label="Workspace mode"
+          data-ui-mode-toggle
+        >
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="explorer"
+            aria-pressed="false"
+            data-tip-title="Explorer Mode (Guided 3D Discovery)"
+            data-tip="Calm full-bleed 3D universe discovery with plain-English stories, visual layers, camera presets, and interactive starlight beams."
+            data-tip-shortcut="Shift+E"
+          >Explorer</button>
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="research"
+            aria-pressed="true"
+            data-tip-title="Research Mode (Full Observatory)"
+            data-tip="Complete astrophysics studio with 901 galaxies & clusters, 19 labs, Voigt/MCMC fitting, and multi-panel spectroscopy."
+            data-tip-shortcut="Shift+E"
+          >Research</button>
+        </div>
+
         <div class="segmented" role="group" aria-label="Workspace layout">
           <button
             class="segmented-btn"
@@ -639,6 +692,21 @@ export class TopHeader {
       uisfx.play('popover-open');
       store.closeAllModals();
       store.patch({ paletteOpen: true });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ui-mode-btn]').forEach((btn) => {
+      const mode = btn.dataset.uiModeBtn as UiMode;
+      this.uiModeBtns.set(mode, btn);
+      btn.addEventListener('click', () => {
+        if (store.get().uiMode !== mode) {
+          uisfx.play('select');
+          if (this.actions.onSetUiMode) {
+            this.actions.onSetUiMode(mode);
+          } else {
+            store.setUiMode(mode);
+          }
+        }
+      });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
@@ -949,6 +1017,16 @@ export class TopHeader {
         uisfx.play('click');
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
+      case 'toggle-ui-mode': {
+        uisfx.play('select');
+        const nextMode: UiMode = st.uiMode === 'explorer' ? 'research' : 'explorer';
+        if (this.actions.onSetUiMode) {
+          this.actions.onSetUiMode(nextMode);
+        } else {
+          store.setUiMode(nextMode);
+        }
+        break;
+      }
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
@@ -1042,6 +1120,9 @@ export class TopHeader {
       case 'open-mhd-topology':
         this.actions.onOpenMhdTopology?.();
         break;
+      case 'open-frb-tomography':
+        this.actions.onOpenFrbTomography?.();
+        break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
         break;
@@ -1078,6 +1159,9 @@ export class TopHeader {
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
         break;
+      case 'open-substructure-lab':
+        this.actions.onOpenSubstructureLab?.();
+        break;
       case 'open-dm-halo-lab':
         this.actions.onOpenDmHaloLab?.();
         break;
@@ -1090,8 +1174,17 @@ export class TopHeader {
       case 'open-starforge-gmc':
         this.actions.onOpenStarforgeGmc?.();
         break;
+      case 'open-cosmic-rays':
+        this.actions.onOpenCosmicRays?.();
+        break;
+      case 'open-chem-evo':
+        this.actions.onOpenChemEvo?.();
+        break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-lya-mcrt':
+        this.actions.onOpenLyaMcrt?.();
         break;
       case 'help-docs':
       case 'help-about':
@@ -1112,6 +1205,18 @@ export class TopHeader {
   private sync(state: StudioState): void {
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
+    }
+
+    for (const [mode, btn] of this.uiModeBtns) {
+      const active = state.uiMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+
+    const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');
+    if (uiModeMenuLabel) {
+      uiModeMenuLabel.textContent =
+        state.uiMode === 'explorer' ? 'Switch to Research Mode' : 'Switch to Explorer Mode';
     }
 
     const obj = state.activeObject;

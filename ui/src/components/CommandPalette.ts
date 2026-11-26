@@ -119,20 +119,26 @@ export interface CommandPaletteActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenStarforgeGmc?: () => void;
+  onOpenCosmicRays?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenLyaMcrt?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
+  onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
 
 export class CommandPalette {
@@ -258,6 +264,36 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
+      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('explorer');
+        } else {
+          store.setUiMode('explorer');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Research Mode (Full Observatory)',
+      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('research');
+        } else {
+          store.setUiMode('research');
+        }
+      },
+    );
     this.pushItem(
       items,
       'Actions',
@@ -418,6 +454,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Substructure & Satellites Lab (SHMF / TBTF / 3D Planes)',
+      'SHMF vs Aquarius/ELVIS/TNG50, Satellite LF vs MW/M31/SAGA, Too-Big-to-Fail & 3D Plane MC p-value',
+      'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
+      31,
+      () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Dark Matter Halo & SPARC Lab',
       'NFW / Einasto / Read+16 Core-NFW / Burkert fitter, SPARC rotation curve decomposition, RAR & cusp-core slope',
       'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
@@ -454,11 +499,47 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Cosmic Ray Transport & Non-Thermal Feedback Studio',
+      'Radial P_CR/P_th support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t_cool/t_ff & O VI / Mg II boost',
+      'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
+      32,
+      () => this.extraActions.onOpenCosmicRays?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Chemical Evolution & Nucleosynthesis Lab',
+      '[alpha/Fe] vs [Fe/H] APOGEE knee, [N/O] & [C/O] vs JWST GN-z11, Peeples+14 CGM metal budget & CCSN/SN Ia/AGB yields',
+      'chemical evolution nucleosynthesis yields alpha/fe fe/h apogee dr17 knee snia dtd maoz mannucci ccsn agb vms n/o c/o jwst gn-z11 ceers-1019 glass-z12 sdss peeples14 cgm metal budget missing metals closed box rk4',
+      31,
+      () => this.extraActions.onOpenChemEvo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Remote SSH & HPC Cluster Compute',
       'Connect to Slurm / PBS / LSF / Direct SSH compute nodes with CPU, RAM, GPU sliders & auto-tunnel',
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
+      'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
+      'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
+      31,
+      () => this.extraActions.onOpenLyaMcrt?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'FRB Tomography, Macquart Relation & Missing Baryons',
+      'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
+      'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
+      31,
+      () => this.extraActions.onOpenFrbTomography?.(),
     );
     this.pushItem(
       items,
