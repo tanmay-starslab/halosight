@@ -46,6 +46,7 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { RadialProfilesPanel } from './RadialProfilesPanel';
 
 export interface AnalysisIonOption {
   key: AnalysisIonKey;
@@ -345,7 +346,7 @@ function ensureAnalysisStyles(): void {
   document.head.appendChild(style);
 }
 
-export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal';
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal' | 'profiles';
 type AnalysisPhaseColorMode = PhaseColorMode | 'fion';
 
 export interface LosProfileSample {
@@ -2082,6 +2083,9 @@ export class AnalysisView {
   private compareModesSepEl!: HTMLElement;
   private analysisRetryBarEl!: HTMLElement;
   private analysisRetryMsgEl!: HTMLElement;
+  private secondaryToolbarRowEl!: HTMLElement;
+  private profilesHostEl!: HTMLElement;
+  private profilesPanel!: RadialProfilesPanel;
 
   private radialPoints: RadialSightlinePoint[] = [];
   private radialIsEstimated = false;
@@ -2704,10 +2708,23 @@ export class AnalysisView {
   setVisible(visible: boolean): void {
     this.isVisible = visible;
     this.el.hidden = !visible;
+    this.profilesPanel.setVisible(visible && this.analysisMode === 'profiles');
     if (visible) {
-      this.ensureDataLoaded();
-      this.rebuildPlotsData();
-      requestAnimationFrame(() => this.resize());
+      if (this.analysisMode === 'profiles') {
+        if (this.lastUpdate) {
+          this.profilesPanel.update({
+            object: this.lastUpdate.state.activeObject,
+            engineMode: this.lastUpdate.state.engineMode,
+            theme: this.lastUpdate.state.theme,
+            lastSource: this.lastUpdate.lastSource,
+          });
+        }
+        requestAnimationFrame(() => this.profilesPanel.resize());
+      } else {
+        this.ensureDataLoaded();
+        this.rebuildPlotsData();
+        requestAnimationFrame(() => this.resize());
+      }
     } else {
       this.hoveredLosIdx = null;
       this.clearLosVelocityHighlight();
@@ -2768,10 +2785,20 @@ export class AnalysisView {
 
     this.syncComparisonUi();
     this.syncCloudyToggleUi();
+    this.profilesPanel.update({
+      object: payload.state.activeObject,
+      engineMode: payload.state.engineMode,
+      theme: payload.state.theme,
+      lastSource: payload.lastSource,
+    });
     if (this.isVisible) {
-      this.ensureDataLoaded(nextRayKey !== prevRayKey);
-      this.rebuildPlotsData();
-      this.draw();
+      if (this.analysisMode === 'profiles') {
+        this.profilesPanel.draw();
+      } else {
+        this.ensureDataLoaded(nextRayKey !== prevRayKey);
+        this.rebuildPlotsData();
+        this.draw();
+      }
     } else {
       this.rebuildLosProfile();
     }
@@ -2780,6 +2807,10 @@ export class AnalysisView {
 
   resize(): void {
     if (!this.isVisible) return;
+    if (this.analysisMode === 'profiles') {
+      this.profilesPanel.resize();
+      return;
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
@@ -2832,6 +2863,7 @@ export class AnalysisView {
               <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) and Multi-Ion Ratios">Covering &amp; Ratios</button>
               <button type="button" class="segmented-btn" data-analysis-mode="los" title="1D Line-of-Sight Physical Gas State (n_H, T) and Kinematics (v_los, Z)">LOS Profile</button>
               <button type="button" class="segmented-btn" data-analysis-mode="azimuthal" title="Azimuthal CGM Bimodality: Polar Sky Map and Major-Axis vs. Minor-Axis Profile">Azimuthal</button>
+              <button type="button" class="segmented-btn" data-analysis-mode="profiles" title="3D Thermodynamic, Precipitation (t_cool/t_ff), Entropy and Multi-Phase Mass Flux Radial Profiles">Profiles</button>
             </div>
           </div>
 
@@ -3037,6 +3069,7 @@ export class AnalysisView {
           <button type="button" class="mini-pill-btn" data-analysis-retry>Retry</button>
         </div>
       </div>
+      <div class="radial-profiles-host" data-slot="profiles-host" hidden style="display:none;flex:1;min-width:0;min-height:0;flex-direction:column;"></div>
     `;
 
     this.ionFieldEl = this.el.querySelector('[data-slot="ion-field"]')!;
@@ -3092,15 +3125,27 @@ export class AnalysisView {
     this.phaseCanvas = this.el.querySelector('[data-slot="phase-canvas"]')!;
     this.phaseCtx = this.phaseCanvas.getContext('2d')!;
     this.tooltipEl = this.el.querySelector('[data-slot="analysis-tooltip"]')!;
+    this.secondaryToolbarRowEl = this.el.querySelector('.analysis-toolbar-row.is-secondary')!;
+    this.profilesHostEl = this.el.querySelector('[data-slot="profiles-host"]')!;
+    this.profilesPanel = new RadialProfilesPanel();
+    this.profilesHostEl.appendChild(this.profilesPanel.el);
   }
 
   private syncToolbarForMode(): void {
     const isFc = this.analysisMode === 'fc-ion';
     const isLos = this.analysisMode === 'los';
     const isAz = this.analysisMode === 'azimuthal';
+    const isProfiles = this.analysisMode === 'profiles';
     const isRadial = this.analysisMode === 'radial-phase';
 
     this.gridEl.dataset.mode = this.analysisMode;
+    this.gridEl.hidden = isProfiles;
+    this.gridEl.style.display = isProfiles ? 'none' : '';
+    this.secondaryToolbarRowEl.hidden = isProfiles;
+    this.secondaryToolbarRowEl.style.display = isProfiles ? 'none' : '';
+    this.profilesHostEl.hidden = !isProfiles;
+    this.profilesHostEl.style.display = isProfiles ? 'flex' : 'none';
+    this.profilesPanel.setVisible(this.isVisible && isProfiles);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
@@ -3188,13 +3233,15 @@ export class AnalysisView {
       btn.addEventListener('click', () => {
         const rawMode = btn.dataset.analysisMode;
         const mode: AnalysisSubMode =
-          rawMode === 'azimuthal'
-            ? 'azimuthal'
-            : rawMode === 'fc-ion'
-              ? 'fc-ion'
-              : rawMode === 'los'
-                ? 'los'
-                : 'radial-phase';
+          rawMode === 'profiles'
+            ? 'profiles'
+            : rawMode === 'azimuthal'
+              ? 'azimuthal'
+              : rawMode === 'fc-ion'
+                ? 'fc-ion'
+                : rawMode === 'los'
+                  ? 'los'
+                  : 'radial-phase';
         if (mode === this.analysisMode) return;
         uisfx.play('select');
         this.analysisMode = mode;
@@ -3212,6 +3259,18 @@ export class AnalysisView {
         this.hideTooltip();
         this.syncToolbarForMode();
         this.syncThresholdSliderBounds();
+        if (mode === 'profiles') {
+          if (this.lastUpdate) {
+            this.profilesPanel.update({
+              object: this.lastUpdate.state.activeObject,
+              engineMode: this.lastUpdate.state.engineMode,
+              theme: this.lastUpdate.state.theme,
+              lastSource: this.lastUpdate.lastSource,
+            });
+          }
+          requestAnimationFrame(() => this.profilesPanel.resize());
+          return;
+        }
         if (mode === 'azimuthal') {
           this.refreshAzimuthalProfile();
         } else if (mode === 'fc-ion') {
@@ -9913,17 +9972,23 @@ export class AnalysisView {
     if (!offCtx) return;
 
     offCtx.setTransform(scale, 0, 0, scale, 0, 0);
-    this.renderToContext(offCtx, baseW, baseH, true);
+    if (this.analysisMode === 'profiles') {
+      this.profilesPanel.renderExportToCanvas(offCtx, baseW, baseH);
+    } else {
+      this.renderToContext(offCtx, baseW, baseH, true);
+    }
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =
-      this.analysisMode === 'azimuthal'
-        ? `cosmic-gas-studio_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
-        : this.analysisMode === 'los'
-          ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
-          : this.analysisMode === 'fc-ion'
-            ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
-            : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
+      this.analysisMode === 'profiles'
+        ? `cosmic-gas-studio_radial_profiles_${safeObj}_2x.png`
+        : this.analysisMode === 'azimuthal'
+          ? `cosmic-gas-studio_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
+          : this.analysisMode === 'los'
+            ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
+            : this.analysisMode === 'fc-ion'
+              ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
+              : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
 
     off.toBlob((blob) => {
       if (!blob) return;
@@ -9949,6 +10014,7 @@ export class AnalysisView {
     this.cloudyAbort?.abort();
     this.cloudyRatioAbort?.abort();
     this.azimuthalAbort?.abort();
+    this.profilesPanel.destroy();
     this.resizeObserver.disconnect();
   }
 }

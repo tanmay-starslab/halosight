@@ -1,0 +1,1714 @@
+import {
+  fetchRadialProfiles,
+  type CoolCoreScorecard,
+  type RadialProfileSector,
+  type RadialProfilesRequest,
+  type RadialProfilesResponse,
+  type RadialShellBin,
+} from '../api/client';
+import type { CosmicObject, EngineMode, ThemeMode } from '../types';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+const STYLES_ID = 'cgs-radial-profiles-w30a-styles';
+const UI_SANS =
+  '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Helvetica Neue", system-ui, sans-serif';
+const UI_MONO =
+  'ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace';
+const K_B_KEV = 8.617333262e-8;
+
+type XAxisMode = 'r200' | 'kpc';
+type PanelId = 'density-temp' | 'entropy' | 'precipitation' | 'mdot';
+
+interface PanelPalette {
+  isLight: boolean;
+  cardBg: string;
+  plotBg: string;
+  border: string;
+  grid: string;
+  axis: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  neLine: string;
+  neBand: string;
+  tempLine: string;
+  tslLine: string;
+  entropyLine: string;
+  entropyBand: string;
+  acceptFill: string;
+  acceptStroke: string;
+  precipLine: string;
+  voitBandFill: string;
+  voitBandStroke: string;
+  voitLine10: string;
+  coldLine: string;
+  warmLine: string;
+  hotLine: string;
+  netLine: string;
+  zeroLine: string;
+  crosshair: string;
+}
+
+function readPalette(isLight: boolean): PanelPalette {
+  if (isLight) {
+    return {
+      isLight: true,
+      cardBg: '#fcfcf9',
+      plotBg: '#f6f6f1',
+      border: 'rgba(17, 19, 24, 0.14)',
+      grid: 'rgba(17, 19, 24, 0.085)',
+      axis: 'rgba(17, 19, 24, 0.34)',
+      textPrimary: '#111318',
+      textSecondary: '#2c313c',
+      textMuted: '#4b515e',
+      neLine: '#0369a1',
+      neBand: 'rgba(3, 105, 161, 0.14)',
+      tempLine: '#b45309',
+      tslLine: '#be123c',
+      entropyLine: '#6d28d9',
+      entropyBand: 'rgba(109, 40, 217, 0.14)',
+      acceptFill: 'rgba(154, 101, 8, 0.10)',
+      acceptStroke: 'rgba(154, 101, 8, 0.45)',
+      precipLine: '#047857',
+      voitBandFill: 'rgba(180, 83, 9, 0.13)',
+      voitBandStroke: 'rgba(180, 83, 9, 0.36)',
+      voitLine10: '#9a3412',
+      coldLine: '#0284c7',
+      warmLine: '#b45309',
+      hotLine: '#dc2626',
+      netLine: 'rgba(17, 19, 24, 0.72)',
+      zeroLine: 'rgba(17, 19, 24, 0.42)',
+      crosshair: 'rgba(154, 101, 8, 0.65)',
+    };
+  }
+  return {
+    isLight: false,
+    cardBg: '#101218',
+    plotBg: '#0a0c10',
+    border: 'rgba(255, 255, 255, 0.10)',
+    grid: 'rgba(255, 255, 255, 0.075)',
+    axis: 'rgba(255, 255, 255, 0.28)',
+    textPrimary: '#f4f5f7',
+    textSecondary: '#c0c6d2',
+    textMuted: '#8d96a8',
+    neLine: '#38bdf8',
+    neBand: 'rgba(56, 189, 248, 0.17)',
+    tempLine: '#f59e0b',
+    tslLine: '#fb7185',
+    entropyLine: '#a78bfa',
+    entropyBand: 'rgba(167, 139, 250, 0.17)',
+    acceptFill: 'rgba(220, 168, 67, 0.11)',
+    acceptStroke: 'rgba(220, 168, 67, 0.46)',
+    precipLine: '#34d399',
+    voitBandFill: 'rgba(245, 158, 11, 0.14)',
+    voitBandStroke: 'rgba(245, 158, 11, 0.40)',
+    voitLine10: '#fbbf24',
+    coldLine: '#38bdf8',
+    warmLine: '#f59e0b',
+    hotLine: '#fb7185',
+    netLine: 'rgba(244, 245, 247, 0.78)',
+    zeroLine: 'rgba(255, 255, 255, 0.36)',
+    crosshair: 'rgba(242, 207, 128, 0.72)',
+  };
+}
+
+function ensureStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLES_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLES_ID;
+  style.textContent = `
+    .radial-profiles-root {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--canvas-bg);
+      color: var(--text-primary);
+      font-family: ${UI_SANS};
+      position: relative;
+      overflow: hidden;
+    }
+    .rp-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 4px 10px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .rp-header-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex-shrink: 0;
+    }
+    .rp-header-group.is-right {
+      flex-shrink: 1;
+      overflow: hidden;
+    }
+    .rp-seg {
+      display: inline-flex;
+      align-items: center;
+      height: 24px;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+      gap: 1px;
+      flex-shrink: 0;
+    }
+    .rp-seg-btn {
+      height: 18px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .rp-seg-btn:hover {
+      color: var(--text-primary);
+    }
+    .rp-seg-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      border: 1px solid var(--accent-border);
+      font-weight: 600;
+    }
+    .rp-cc-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 23px;
+      padding: 0 7px;
+      border-radius: 6px;
+      font-size: 10.5px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .rp-cc-pill.is-scc {
+      border-color: rgba(52, 211, 153, 0.45);
+      background: rgba(16, 185, 129, 0.14);
+      color: #34d399;
+    }
+    [data-theme='light'] .rp-cc-pill.is-scc {
+      border-color: rgba(4, 120, 87, 0.40);
+      background: rgba(16, 185, 129, 0.12);
+      color: #047857;
+    }
+    .rp-cc-pill.is-wcc {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .rp-cc-pill.is-ncc {
+      border-color: rgba(251, 113, 133, 0.45);
+      background: rgba(244, 63, 94, 0.14);
+      color: #fb7185;
+    }
+    [data-theme='light'] .rp-cc-pill.is-ncc {
+      border-color: rgba(190, 18, 60, 0.40);
+      background: rgba(244, 63, 94, 0.11);
+      color: #be123c;
+    }
+    .rp-source-tag {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 7px;
+      border-radius: 5px;
+      font-size: 10.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-secondary);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rp-export-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .rp-export-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+      background: var(--bg-active);
+    }
+    .rp-export-btn.is-done {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .rp-grid {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(2, minmax(0, 1fr));
+      gap: 7px;
+      padding: 7px 8px;
+      position: relative;
+      overflow: hidden;
+    }
+    .rp-card {
+      position: relative;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 9px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
+      overflow: hidden;
+      display: flex;
+    }
+    .rp-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+    }
+    .rp-scorecard {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 6px;
+      padding: 5px 8px;
+      background: var(--bg-chrome);
+      border-top: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+      min-width: 0;
+    }
+    .rp-metrics-row {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px 5px;
+      min-width: 0;
+      flex: 1 1 auto;
+    }
+    .rp-metric {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 3.5px;
+      padding: 1.5px 6px;
+      border-radius: 5px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+      font-size: 10.5px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .rp-metric-k {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+    .rp-metric-v {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .rp-relax-tag {
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      margin-left: 2px;
+    }
+    .rp-relax-tag.is-relaxed {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+    }
+    [data-theme='light'] .rp-relax-tag.is-relaxed {
+      background: rgba(4, 120, 87, 0.12);
+      color: #047857;
+    }
+    .rp-relax-tag.is-disturbed {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fbbf24;
+    }
+    [data-theme='light'] .rp-relax-tag.is-disturbed {
+      background: rgba(180, 83, 9, 0.12);
+      color: #b45309;
+    }
+    .rp-prov {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      flex-shrink: 0;
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      cursor: help;
+    }
+    .rp-prov:hover {
+      color: var(--text-primary);
+      border-color: var(--border-hairline);
+      background: var(--bg-hover);
+    }
+    .rp-tooltip {
+      position: absolute;
+      pointer-events: none;
+      z-index: 30;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--bg-glass-strong);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-float);
+      color: var(--text-primary);
+      font-family: ${UI_MONO};
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre-line;
+      opacity: 0;
+      transition: opacity 90ms ease;
+      max-width: 280px;
+    }
+    .rp-tooltip.visible {
+      opacity: 1;
+    }
+    .rp-loading-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent, var(--gold), transparent);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 140ms ease;
+    }
+    .rp-loading-bar.active {
+      opacity: 1;
+    }
+    @container (max-width: 680px) {
+      .rp-source-tag {
+        display: none;
+      }
+      .rp-header {
+        padding: 4px 6px;
+        gap: 4px;
+      }
+      .rp-seg-btn {
+        padding: 0 5px;
+        font-size: 10.5px;
+      }
+      .rp-cc-pill {
+        padding: 0 6px;
+        font-size: 10px;
+      }
+      .rp-export-btn {
+        padding: 0 5.5px;
+        font-size: 10.5px;
+      }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+interface PlotRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+interface ChartPlotMeta {
+  rect: PlotRect;
+  xMin: number;
+  xMax: number;
+  logX: boolean;
+}
+
+export interface RadialProfilesPanelUpdate {
+  object: CosmicObject;
+  engineMode: EngineMode;
+  theme: ThemeMode;
+  lastSource: 'rust-local' | 'hf-cloud' | 'synthetic';
+}
+
+function fmtSci(val: number, digits = 2): string {
+  if (!Number.isFinite(val) || val <= 0) return '--';
+  if (val >= 0.01 && val < 1000) return val.toFixed(digits);
+  return val.toExponential(digits - 1);
+}
+
+function fmtCompact(val: number, digits = 1): string {
+  if (!Number.isFinite(val)) return '--';
+  const a = Math.abs(val);
+  if (a >= 1000) return val.toExponential(1);
+  if (a >= 100) return val.toFixed(0);
+  if (a >= 10) return val.toFixed(digits);
+  if (a >= 0.1) return val.toFixed(Math.max(digits, 2));
+  if (a === 0) return '0';
+  return val.toExponential(1);
+}
+
+function triggerDownload(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export class RadialProfilesPanel {
+  readonly el: HTMLElement;
+
+  private sector: RadialProfileSector = 'all_sky';
+  private xAxisMode: XAxisMode = 'r200';
+  private isVisible = false;
+  private lastUpdate: RadialProfilesPanelUpdate | null = null;
+  private lastFetchKey: string | null = null;
+  private data: RadialProfilesResponse | null = null;
+  private abortCtrl: AbortController | null = null;
+  private hoveredBinIdx: number | null = null;
+  private hoveredPanel: PanelId | null = null;
+
+  private loadingEl!: HTMLElement;
+  private ccPillEl!: HTMLElement;
+  private sourceTagEl!: HTMLElement;
+  private csvBtnEl!: HTMLButtonElement;
+  private latexBtnEl!: HTMLButtonElement;
+  private gridEl!: HTMLElement;
+  private tooltipEl!: HTMLElement;
+  private scorecardMetricsEl!: HTMLElement;
+
+  private canvases!: Record<PanelId, HTMLCanvasElement>;
+  private ctxs!: Record<PanelId, CanvasRenderingContext2D>;
+  private plotMetas: Partial<Record<PanelId, ChartPlotMeta>> = {};
+  private resizeObserver: ResizeObserver;
+
+  constructor() {
+    ensureStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'radial-profiles-root';
+    this.render();
+    this.bindEvents();
+
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.isVisible) this.resize();
+    });
+    this.resizeObserver.observe(this.gridEl);
+  }
+
+  private render(): void {
+    const provTitle = [
+      'Methodology & Literature Provenance:',
+      'T_sl: Mazzotta et al. (2004, MNRAS 354, 10) spectroscopic-like temperature (T > 0.5 keV)',
+      'K(r) & ACCEPT envelope: Cavagnolo et al. (2009, ApJS 182, 12); Voit et al. (2005)',
+      't_cool/t_ff precipitation band (5-20): Voit et al. (2015, Nature 519, 203)',
+      'Cool-Core & Relaxedness (K0, t_cool,0, c_SB, alpha_SB, Delta r/R200c): Hudson et al. (2010); Lehle et al. (2024, TNG-Cluster)',
+    ].join('\n');
+
+    this.el.innerHTML = `
+      <div class="rp-loading-bar" data-rp-loading></div>
+      <div class="rp-header" data-rp-header>
+        <div class="rp-header-group">
+          <div class="rp-seg" role="group" aria-label="Spherical or azimuthal sector">
+            <button type="button" class="rp-seg-btn active" data-rp-sector="all_sky" title="Full 4pi spherical shells">All</button>
+            <button type="button" class="rp-seg-btn" data-rp-sector="major_disk" title="Disk / major-axis sector (|Phi| < 30 deg)">Disk</button>
+            <button type="button" class="rp-seg-btn" data-rp-sector="minor_outflow" title="Biconical outflow / minor-axis sector (|Phi| > 60 deg)">Outflow</button>
+          </div>
+          <div class="rp-seg" role="group" aria-label="Radial X-axis units">
+            <button type="button" class="rp-seg-btn active" data-rp-xaxis="r200" title="Normalize radius by virial radius R200c">r / R200c</button>
+            <button type="button" class="rp-seg-btn" data-rp-xaxis="kpc" title="Physical galactocentric radius in kpc">r [kpc]</button>
+          </div>
+        </div>
+        <div class="rp-header-group is-right">
+          <span class="rp-cc-pill" data-rp-cc-pill title="Hudson+10 / Lehle+24 Cool-Core classification">Computing profile...</span>
+          <span class="rp-source-tag" data-rp-source-tag title="Profile data source and Rust compute latency">--</span>
+          <button type="button" class="rp-export-btn" data-rp-export="csv" title="Download RFC-4180 CSV radial profile table">
+            ${iconSvg('download', 11)}
+            <span>CSV</span>
+          </button>
+          <button type="button" class="rp-export-btn" data-rp-export="latex" title="Download ApJ/MNRAS deluxetable LaTeX table">
+            ${iconSvg('download', 11)}
+            <span>LaTeX</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="rp-grid" data-rp-grid>
+        <div class="rp-card">
+          <canvas class="rp-canvas" data-rp-canvas="density-temp" aria-label="Electron Density and Temperature Radial Profile"></canvas>
+        </div>
+        <div class="rp-card">
+          <canvas class="rp-canvas" data-rp-canvas="entropy" aria-label="Adiabatic Entropy K(r) Radial Profile"></canvas>
+        </div>
+        <div class="rp-card">
+          <canvas class="rp-canvas" data-rp-canvas="precipitation" aria-label="Precipitation Ratio t_cool over t_ff Radial Profile"></canvas>
+        </div>
+        <div class="rp-card">
+          <canvas class="rp-canvas" data-rp-canvas="mdot" aria-label="Multi-Phase Radial Mass Flux Mdot Profile"></canvas>
+        </div>
+        <div class="rp-tooltip" data-rp-tooltip aria-hidden="true"></div>
+      </div>
+
+      <div class="rp-scorecard" data-rp-scorecard>
+        <div class="rp-metrics-row" data-rp-metrics></div>
+        <span class="rp-prov" title="${provTitle}">Hudson+10 / Voit+15 / Mazzotta+04 / Lehle+24</span>
+      </div>
+    `;
+
+    this.loadingEl = this.el.querySelector('[data-rp-loading]')!;
+    this.ccPillEl = this.el.querySelector('[data-rp-cc-pill]')!;
+    this.sourceTagEl = this.el.querySelector('[data-rp-source-tag]')!;
+    this.csvBtnEl = this.el.querySelector('[data-rp-export="csv"]')!;
+    this.latexBtnEl = this.el.querySelector('[data-rp-export="latex"]')!;
+    this.gridEl = this.el.querySelector('[data-rp-grid]')!;
+    this.tooltipEl = this.el.querySelector('[data-rp-tooltip]')!;
+    this.scorecardMetricsEl = this.el.querySelector('[data-rp-metrics]')!;
+
+    const c1 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="density-temp"]')!;
+    const c2 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="entropy"]')!;
+    const c3 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="precipitation"]')!;
+    const c4 = this.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="mdot"]')!;
+
+    this.canvases = {
+      'density-temp': c1,
+      entropy: c2,
+      precipitation: c3,
+      mdot: c4,
+    };
+    this.ctxs = {
+      'density-temp': c1.getContext('2d')!,
+      entropy: c2.getContext('2d')!,
+      precipitation: c3.getContext('2d')!,
+      mdot: c4.getContext('2d')!,
+    };
+  }
+
+  private bindEvents(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-rp-sector]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = (btn.dataset.rpSector as RadialProfileSector) || 'all_sky';
+        if (next === this.sector) return;
+        uisfx.play('select');
+        this.sector = next;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-rp-sector]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.rpSector === next);
+        });
+        this.hoveredBinIdx = null;
+        this.hideTooltip();
+        this.refresh(true);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-rp-xaxis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next: XAxisMode = btn.dataset.rpXaxis === 'kpc' ? 'kpc' : 'r200';
+        if (next === this.xAxisMode) return;
+        uisfx.play('select');
+        this.xAxisMode = next;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-rp-xaxis]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.rpXaxis === next);
+        });
+        this.draw();
+      });
+    });
+
+    this.csvBtnEl.addEventListener('click', () => {
+      if (!this.data) return;
+      uisfx.play('click');
+      const slug = this.safeSlug();
+      triggerDownload(
+        `cosmic-gas-studio_radial_profile_${slug}_${this.sector}.csv`,
+        this.data.csv,
+        'text/csv;charset=utf-8',
+      );
+      this.flashExportButton(this.csvBtnEl, 'CSV');
+    });
+
+    this.latexBtnEl.addEventListener('click', () => {
+      if (!this.data) return;
+      uisfx.play('click');
+      const slug = this.safeSlug();
+      triggerDownload(
+        `cosmic-gas-studio_radial_profile_${slug}_${this.sector}.tex`,
+        this.data.latex,
+        'application/x-tex;charset=utf-8',
+      );
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(this.data.latex).catch(() => {});
+      }
+      this.flashExportButton(this.latexBtnEl, 'LaTeX');
+    });
+
+    const panelIds: PanelId[] = ['density-temp', 'entropy', 'precipitation', 'mdot'];
+    for (const pid of panelIds) {
+      const canvas = this.canvases[pid];
+      canvas.addEventListener('pointermove', (e) => this.handlePointerMove(pid, canvas, e));
+      canvas.addEventListener('pointerleave', () => {
+        if (this.hoveredBinIdx !== null || this.hoveredPanel !== null) {
+          this.hoveredBinIdx = null;
+          this.hoveredPanel = null;
+          this.hideTooltip();
+          this.draw();
+        }
+      });
+    }
+  }
+
+  private flashExportButton(btn: HTMLButtonElement, label: string): void {
+    const span = btn.querySelector('span');
+    btn.classList.add('is-done');
+    if (span) span.textContent = 'Saved';
+    window.setTimeout(() => {
+      btn.classList.remove('is-done');
+      if (span) span.textContent = label;
+    }, 1100);
+  }
+
+  private safeSlug(): string {
+    const raw = this.lastUpdate?.object.id || this.data?.snapshot_name || 'halo';
+    return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+  }
+
+  setVisible(visible: boolean): void {
+    const changed = this.isVisible !== visible;
+    this.isVisible = visible;
+    if (visible) {
+      if (changed || !this.data) {
+        this.refresh(false);
+      }
+      requestAnimationFrame(() => this.resize());
+    } else {
+      this.hoveredBinIdx = null;
+      this.hoveredPanel = null;
+      this.hideTooltip();
+    }
+  }
+
+  update(payload: RadialProfilesPanelUpdate): void {
+    const prevKey = this.buildKey(this.lastUpdate);
+    const nextKey = this.buildKey(payload);
+    const themeChanged = this.lastUpdate?.theme !== payload.theme;
+    this.lastUpdate = payload;
+    if (!this.isVisible) return;
+    if (prevKey !== nextKey || !this.data) {
+      this.refresh(false);
+    } else if (themeChanged) {
+      this.draw();
+    }
+  }
+
+  private buildKey(u: RadialProfilesPanelUpdate | null): string {
+    if (!u) return '';
+    return [
+      u.engineMode,
+      u.lastSource,
+      u.object.id,
+      u.object.hdf5Path ?? '',
+      u.object.cells,
+      this.sector,
+    ].join('|');
+  }
+
+  refresh(force: boolean): void {
+    const u = this.lastUpdate;
+    if (!u) return;
+    const key = this.buildKey(u);
+    if (!force && this.lastFetchKey === key && this.data) {
+      this.draw();
+      return;
+    }
+    this.lastFetchKey = key;
+    this.abortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
+    this.loadingEl.classList.add('active');
+
+    const obj = u.object;
+    const req: RadialProfilesRequest = {
+      n_bins: 24,
+      sector: this.sector,
+      engine_mode: u.engineMode,
+      r200c_kpc: obj.r200c && obj.r200c > 0 ? obj.r200c : undefined,
+      m200c_msun: obj.m200c && obj.m200c > 0 ? obj.m200c : undefined,
+      mstar_msun: obj.mstar && obj.mstar > 0 ? obj.mstar : undefined,
+      halo_meta: {
+        name: obj.name,
+        scale: obj.scale,
+        m200c: obj.m200c,
+        r200c: obj.r200c,
+        mstar: obj.mstar,
+        redshift: obj.redshift,
+      },
+    };
+
+    fetchRadialProfiles(req, ctrl.signal)
+      .then((res) => {
+        if (ctrl.signal.aborted) return;
+        this.data = res;
+        this.loadingEl.classList.remove('active');
+        this.syncHeaderAndScorecard(res);
+        this.resize();
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+        this.loadingEl.classList.remove('active');
+      });
+  }
+
+  private syncHeaderAndScorecard(res: RadialProfilesResponse): void {
+    const sc: CoolCoreScorecard = res.scorecard;
+    const code = sc.classification_code || 'WCC';
+    this.ccPillEl.classList.remove('is-scc', 'is-wcc', 'is-ncc');
+    this.ccPillEl.classList.add(
+      code === 'SCC' ? 'is-scc' : code === 'NCC' ? 'is-ncc' : 'is-wcc',
+    );
+    this.ccPillEl.textContent = `${code} | tc/tff ${fmtCompact(sc.min_tcool_tff, 1)} | K0 ${fmtCompact(sc.k0_kev_cm2, 1)}`;
+    this.ccPillEl.title = `${sc.classification} | min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 2)} | t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`;
+
+    const isLocal = res.source_kind.toLowerCase().includes('voronoi');
+    const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
+    const msStr = res.elapsed_ms < 10 ? res.elapsed_ms.toFixed(1) : Math.round(res.elapsed_ms).toString();
+    this.sourceTagEl.textContent = `${shortSrc} | ${msStr} ms`;
+    this.sourceTagEl.title = `${res.source_kind} | ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''} | Computed in ${res.elapsed_ms.toFixed(1)} ms`;
+
+    const relaxCls = sc.relaxedness_label === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
+    const bhseStr = sc.b_hse_median != null && Number.isFinite(sc.b_hse_median)
+      ? `${sc.b_hse_median >= 0 ? '+' : ''}${sc.b_hse_median.toFixed(2)}`
+      : '--';
+
+    this.scorecardMetricsEl.innerHTML = `
+      <span class="rp-metric" title="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">K0</span><span class="rp-metric-v">${fmtCompact(sc.k0_kev_cm2, 1)} keV cm2</span></span>
+      <span class="rp-metric" title="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">t_cool,0</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
+      <span class="rp-metric" title="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">c_SB</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
+      <span class="rp-metric" title="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">alpha_SB</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
+      <span class="rp-metric" title="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">min t_c/t_ff</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
+      <span class="rp-metric" title="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">dr/R200c</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
+      <span class="rp-metric" title="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">b_HSE</span><span class="rp-metric-v">${bhseStr}</span></span>
+    `;
+  }
+
+  resize(): void {
+    if (!this.isVisible) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const panelIds: PanelId[] = ['density-temp', 'entropy', 'precipitation', 'mdot'];
+    for (const pid of panelIds) {
+      const c = this.canvases[pid];
+      const w = c.clientWidth;
+      const h = c.clientHeight;
+      if (w > 0 && h > 0) {
+        c.width = Math.round(w * dpr);
+        c.height = Math.round(h * dpr);
+        this.ctxs[pid].setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+    }
+    this.draw();
+  }
+
+  private getXVal(b: RadialShellBin): number {
+    return this.xAxisMode === 'r200' ? Math.max(1e-4, b.r_over_r200) : Math.max(1e-3, b.r_mid_kpc);
+  }
+
+  private getXLabel(): string {
+    return this.xAxisMode === 'r200' ? 'r / R200c' : 'r [kpc]';
+  }
+
+  private getPopulatedBins(): Array<{ idx: number; bin: RadialShellBin }> {
+    if (!this.data) return [];
+    const out: Array<{ idx: number; bin: RadialShellBin }> = [];
+    for (let i = 0; i < this.data.bins.length; i++) {
+      const b = this.data.bins[i];
+      if (b.cell_count > 0) out.push({ idx: i, bin: b });
+    }
+    return out;
+  }
+
+  draw(): void {
+    if (!this.isVisible) return;
+    const isLight =
+      this.lastUpdate?.theme === 'light' ||
+      (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light');
+    const pal = readPalette(isLight);
+
+    const panels: PanelId[] = ['density-temp', 'entropy', 'precipitation', 'mdot'];
+    for (const pid of panels) {
+      const c = this.canvases[pid];
+      const ctx = this.ctxs[pid];
+      const w = c.clientWidth;
+      const h = c.clientHeight;
+      if (w <= 0 || h <= 0) continue;
+      ctx.save();
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = pal.cardBg;
+      ctx.fillRect(0, 0, w, h);
+      this.plotMetas[pid] = this.drawPanel(ctx, pid, { x: 0, y: 0, w, h }, pal, false);
+      ctx.restore();
+    }
+  }
+
+  /** Render full 2x2 publication composite for AnalysisView 2x Retina PNG export. */
+  renderExportToCanvas(ctx: CanvasRenderingContext2D, width: number, height: number): void {
+    const isLight =
+      this.lastUpdate?.theme === 'light' ||
+      (typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light');
+    const pal = readPalette(isLight);
+    ctx.save();
+    ctx.fillStyle = isLight ? '#ebebe5' : '#07080b';
+    ctx.fillRect(0, 0, width, height);
+
+    const headerH = 34;
+    const footerH = 26;
+    const pad = 10;
+    const gap = 8;
+
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = `600 13px ${UI_SANS}`;
+    const title = this.data
+      ? `${this.data.snapshot_name} | ${this.data.source_kind} | ${this.data.scorecard.classification}`
+      : 'Radial Thermodynamic Profiles';
+    ctx.fillText(title, pad + 2, 22);
+
+    const availW = width - pad * 2 - gap;
+    const availH = height - headerH - footerH - pad - gap;
+    const cellW = availW * 0.5;
+    const cellH = availH * 0.5;
+    const layout: Array<[PanelId, number, number]> = [
+      ['density-temp', pad, headerH],
+      ['entropy', pad + cellW + gap, headerH],
+      ['precipitation', pad, headerH + cellH + gap],
+      ['mdot', pad + cellW + gap, headerH + cellH + gap],
+    ];
+
+    for (const [pid, x, y] of layout) {
+      ctx.save();
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.border;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(x, y, cellW, cellH, 8);
+      ctx.fill();
+      ctx.stroke();
+      ctx.clip();
+      this.drawPanel(ctx, pid, { x, y, w: cellW, h: cellH }, pal, true);
+      ctx.restore();
+    }
+
+    if (this.data) {
+      const sc = this.data.scorecard;
+      ctx.fillStyle = pal.textSecondary;
+      ctx.font = `500 11px ${UI_MONO}`;
+      const foot = `K0=${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2 | t_cool,0=${fmtCompact(sc.tcool0_gyr, 2)} Gyr | c_SB=${sc.c_sb.toFixed(3)} | alpha_SB=${sc.alpha_sb.toFixed(2)} | min(t_cool/t_ff)=${fmtCompact(sc.min_tcool_tff, 1)} | dr/R200c=${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
+      ctx.fillText(foot, pad + 2, height - 9);
+    }
+    ctx.restore();
+  }
+
+  private drawPanel(
+    ctx: CanvasRenderingContext2D,
+    pid: PanelId,
+    box: PlotRect,
+    pal: PanelPalette,
+    isExport: boolean,
+  ): ChartPlotMeta {
+    const compact = box.w < 360 || box.h < 200;
+    const padL = pid === 'mdot' ? (compact ? 48 : 54) : compact ? 44 : 50;
+    const padR = pid === 'density-temp' ? (compact ? 42 : 48) : compact ? 12 : 16;
+    const padT = compact ? 24 : 28;
+    const padB = compact ? 26 : 30;
+    const rect: PlotRect = {
+      x: box.x + padL,
+      y: box.y + padT,
+      w: Math.max(40, box.w - padL - padR),
+      h: Math.max(40, box.h - padT - padB),
+    };
+
+    // Plot interior background
+    ctx.fillStyle = pal.plotBg;
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+
+    const pop = this.getPopulatedBins();
+    if (!this.data || pop.length === 0) {
+      ctx.fillStyle = pal.textMuted;
+      ctx.font = `500 11.5px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No populated radial shells in this sector', rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+      ctx.textAlign = 'left';
+      return { rect, xMin: -2, xMax: 0.2, logX: true };
+    }
+
+    const xLogs = pop.map(({ bin }) => Math.log10(this.getXVal(bin)));
+    const xMin = Math.min(...xLogs) - 0.06;
+    const xMax = Math.max(...xLogs) + 0.06;
+    const mapX = (lx: number) => rect.x + ((lx - xMin) / Math.max(1e-6, xMax - xMin)) * rect.w;
+
+    // Vertical log-x gridlines & ticks
+    const tickLo = Math.ceil(xMin);
+    const tickHi = Math.floor(xMax);
+    const xTicks: number[] = [];
+    for (let p = tickLo; p <= tickHi; p++) {
+      xTicks.push(p);
+    }
+    if (xTicks.length < 3) {
+      const steps = 4;
+      xTicks.length = 0;
+      for (let k = 0; k <= steps; k++) {
+        xTicks.push(xMin + ((xMax - xMin) * k) / steps);
+      }
+    }
+
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = 1;
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    for (const lx of xTicks) {
+      const sx = mapX(lx);
+      if (sx < rect.x + 2 || sx > rect.x + rect.w - 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(sx, rect.y);
+      ctx.lineTo(sx, rect.y + rect.h);
+      ctx.stroke();
+      const val = Math.pow(10, lx);
+      const lbl = val >= 100 ? Math.round(val).toString() : val >= 1 ? val.toFixed(1) : val.toFixed(2);
+      ctx.fillText(lbl, sx, rect.y + rect.h + (compact ? 11 : 12));
+    }
+    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_SANS}`;
+    ctx.fillText(this.getXLabel(), rect.x + rect.w * 0.5, rect.y + rect.h + (compact ? 22 : 24));
+    ctx.textAlign = 'left';
+
+    if (pid === 'density-temp') {
+      this.drawDensityTemp(ctx, rect, box, pop, xMin, xMax, mapX, pal, compact);
+    } else if (pid === 'entropy') {
+      this.drawEntropy(ctx, rect, box, pop, xMin, xMax, mapX, pal, compact);
+    } else if (pid === 'precipitation') {
+      this.drawPrecipitation(ctx, rect, box, pop, xMin, xMax, mapX, pal, compact);
+    } else {
+      this.drawMdot(ctx, rect, box, pop, xMin, xMax, mapX, pal, compact);
+    }
+
+    // Plot frame border
+    ctx.strokeStyle = pal.axis;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+
+    // Synchronized vertical hover crosshair across all 4 panels
+    if (!isExport && this.hoveredBinIdx !== null && this.data.bins[this.hoveredBinIdx]) {
+      const hb = this.data.bins[this.hoveredBinIdx];
+      if (hb.cell_count > 0) {
+        const sx = mapX(Math.log10(this.getXVal(hb)));
+        if (sx >= rect.x && sx <= rect.x + rect.w) {
+          ctx.save();
+          ctx.strokeStyle = pal.crosshair;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(sx, rect.y);
+          ctx.lineTo(sx, rect.y + rect.h);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
+    return { rect, xMin, xMax, logX: true };
+  }
+
+  private drawDensityTemp(
+    ctx: CanvasRenderingContext2D,
+    rect: PlotRect,
+    box: PlotRect,
+    pop: Array<{ idx: number; bin: RadialShellBin }>,
+    _xMin: number,
+    _xMax: number,
+    mapX: (lx: number) => number,
+    pal: PanelPalette,
+    compact: boolean,
+  ): void {
+    const neLogs = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_cm3)));
+    const neLo = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p16 || bin.ne_cm3)));
+    const neHi = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p84 || bin.ne_cm3)));
+    let yNeMin = Math.floor(Math.min(...neLogs, ...neLo) - 0.3);
+    let yNeMax = Math.ceil(Math.max(...neLogs, ...neHi) + 0.3);
+    if (yNeMax - yNeMin < 2) {
+      yNeMin -= 1;
+      yNeMax += 1;
+    }
+
+    const tLogs = pop.map(({ bin }) => Math.log10(Math.max(100, bin.t_mw_k)));
+    const tslLogs = pop
+      .filter(({ bin }) => bin.t_sl_kev != null && bin.t_sl_kev > 0)
+      .map(({ bin }) => Math.log10(Math.max(100, (bin.t_sl_kev as number) / K_B_KEV)));
+    let yTMin = Math.floor(Math.min(...tLogs, ...(tslLogs.length ? tslLogs : tLogs)) - 0.3);
+    let yTMax = Math.ceil(Math.max(...tLogs, ...(tslLogs.length ? tslLogs : tLogs)) + 0.3);
+    if (yTMax - yTMin < 1.5) {
+      yTMin -= 0.75;
+      yTMax += 0.75;
+    }
+
+    const mapYNe = (v: number) => rect.y + rect.h - ((v - yNeMin) / (yNeMax - yNeMin)) * rect.h;
+    const mapYT = (v: number) => rect.y + rect.h - ((v - yTMin) / (yTMax - yTMin)) * rect.h;
+
+    // Horizontal grid & Left Y ticks (log10 ne)
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    const nTicks = 4;
+    for (let k = 0; k <= nTicks; k++) {
+      const f = k / nTicks;
+      const sy = rect.y + rect.h - f * rect.h;
+      ctx.strokeStyle = pal.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rect.x, sy);
+      ctx.lineTo(rect.x + rect.w, sy);
+      ctx.stroke();
+
+      const neVal = yNeMin + f * (yNeMax - yNeMin);
+      ctx.fillStyle = pal.neLine;
+      ctx.textAlign = 'right';
+      ctx.fillText(neVal.toFixed(1), rect.x - 5, sy + 3.5);
+
+      const tVal = yTMin + f * (yTMax - yTMin);
+      ctx.fillStyle = pal.tempLine;
+      ctx.textAlign = 'left';
+      ctx.fillText(tVal.toFixed(1), rect.x + rect.w + 5, sy + 3.5);
+    }
+
+    // Clipped curves
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+
+    // ne 16-84% shaded band
+    if (pop.length >= 2) {
+      ctx.fillStyle = pal.neBand;
+      ctx.beginPath();
+      for (let i = 0; i < pop.length; i++) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapYNe(neHi[i]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      for (let i = pop.length - 1; i >= 0; i--) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapYNe(neLo[i]);
+        ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // ne solid curve
+    ctx.strokeStyle = pal.neLine;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pop.forEach(({ bin }, i) => {
+      const sx = mapX(Math.log10(this.getXVal(bin)));
+      const sy = mapYNe(neLogs[i]);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+
+    // T_mw solid curve
+    ctx.strokeStyle = pal.tempLine;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    pop.forEach(({ bin }, i) => {
+      const sx = mapX(Math.log10(this.getXVal(bin)));
+      const sy = mapYT(tLogs[i]);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+
+    // Mazzotta+04 T_sl dashed curve (when > 0.5 keV cells exist)
+    const hasTsl = tslLogs.length >= 2;
+    if (hasTsl) {
+      ctx.save();
+      ctx.strokeStyle = pal.tslLine;
+      ctx.lineWidth = 1.7;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      let started = false;
+      for (const { bin } of pop) {
+        if (bin.t_sl_kev != null && bin.t_sl_kev > 0) {
+          const sx = mapX(Math.log10(this.getXVal(bin)));
+          const sy = mapYT(Math.log10(bin.t_sl_kev / K_B_KEV));
+          if (!started) {
+            ctx.moveTo(sx, sy);
+            started = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
+        } else {
+          started = false;
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.restore();
+
+    // Header title & compact inline legend
+    ctx.textAlign = 'left';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
+    ctx.fillText(compact ? 'Density & Temp' : 'Density ne & Temperature T', box.x + 10, box.y + (compact ? 15 : 17));
+
+    ctx.textAlign = 'right';
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    const legY = box.y + (compact ? 15 : 17);
+    let legX = box.x + box.w - 10;
+    if (hasTsl) {
+      ctx.fillStyle = pal.tslLine;
+      ctx.fillText('T_sl', legX, legY);
+      legX -= 30;
+    }
+    ctx.fillStyle = pal.tempLine;
+    ctx.fillText('T_mw', legX, legY);
+    legX -= 34;
+    ctx.fillStyle = pal.neLine;
+    ctx.fillText('ne', legX, legY);
+
+    // Rotated Y-axis titles
+    ctx.save();
+    ctx.fillStyle = pal.neLine;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
+    ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('log10 ne [cm^-3]', 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.fillStyle = pal.tempLine;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
+    ctx.translate(box.x + box.w - 9, rect.y + rect.h * 0.5);
+    ctx.rotate(Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('log10 T [K]', 0, 0);
+    ctx.restore();
+    ctx.textAlign = 'left';
+  }
+
+  private drawEntropy(
+    ctx: CanvasRenderingContext2D,
+    rect: PlotRect,
+    box: PlotRect,
+    pop: Array<{ idx: number; bin: RadialShellBin }>,
+    _xMin: number,
+    _xMax: number,
+    mapX: (lx: number) => number,
+    pal: PanelPalette,
+    compact: boolean,
+  ): void {
+    const kLogs = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_kev_cm2)));
+    const kLo = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_p16 || bin.entropy_kev_cm2)));
+    const kHi = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_p84 || bin.entropy_kev_cm2)));
+
+    // Self-similar ACCEPT (Cavagnolo+09 / Voit+05) CC/NCC reference envelope
+    const m200 = this.data?.m200c_msun || 1.2e12;
+    const kScale = 550.0 * Math.pow(Math.max(1e9, m200) / 5.0e14, 2.0 / 3.0);
+    const acceptCC = pop.map(({ bin }) =>
+      Math.log10(Math.max(1e-4, kScale * (0.03 + 1.1 * Math.pow(Math.max(1e-3, bin.r_over_r500), 1.1)))),
+    );
+    const acceptNCC = pop.map(({ bin }) =>
+      Math.log10(Math.max(1e-4, kScale * (0.30 + 1.1 * Math.pow(Math.max(1e-3, bin.r_over_r500), 1.1)))),
+    );
+
+    let yMin = Math.floor(Math.min(...kLogs, ...kLo, ...acceptCC) - 0.25);
+    let yMax = Math.ceil(Math.max(...kLogs, ...kHi, ...acceptNCC) + 0.25);
+    if (yMax - yMin < 1.8) {
+      yMin -= 0.9;
+      yMax += 0.9;
+    }
+    const mapY = (v: number) => rect.y + rect.h - ((v - yMin) / (yMax - yMin)) * rect.h;
+
+    // Horizontal grid & Y ticks
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    const nTicks = 4;
+    for (let k = 0; k <= nTicks; k++) {
+      const f = k / nTicks;
+      const sy = rect.y + rect.h - f * rect.h;
+      ctx.strokeStyle = pal.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rect.x, sy);
+      ctx.lineTo(rect.x + rect.w, sy);
+      ctx.stroke();
+
+      const val = yMin + f * (yMax - yMin);
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'right';
+      ctx.fillText(val.toFixed(1), rect.x - 5, sy + 3.5);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+
+    // ACCEPT CC/NCC reference envelope
+    if (pop.length >= 2) {
+      ctx.fillStyle = pal.acceptFill;
+      ctx.beginPath();
+      for (let i = 0; i < pop.length; i++) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapY(acceptNCC[i]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      for (let i = pop.length - 1; i >= 0; i--) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapY(acceptCC[i]);
+        ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.save();
+      ctx.strokeStyle = pal.acceptStroke;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      pop.forEach(({ bin }, i) => {
+        const sx = mapX(Math.log10(this.getXVal(bin)));
+        const sy = mapY(acceptCC[i]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 16-84% entropy scatter band
+    if (pop.length >= 2) {
+      ctx.fillStyle = pal.entropyBand;
+      ctx.beginPath();
+      for (let i = 0; i < pop.length; i++) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapY(kHi[i]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      for (let i = pop.length - 1; i >= 0; i--) {
+        const sx = mapX(Math.log10(this.getXVal(pop[i].bin)));
+        const sy = mapY(kLo[i]);
+        ctx.lineTo(sx, sy);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Median entropy K(r) line
+    ctx.strokeStyle = pal.entropyLine;
+    ctx.lineWidth = 2.1;
+    ctx.beginPath();
+    pop.forEach(({ bin }, i) => {
+      const sx = mapX(Math.log10(this.getXVal(bin)));
+      const sy = mapY(kLogs[i]);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.stroke();
+    ctx.restore();
+
+    // Header & legend
+    ctx.textAlign = 'left';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
+    ctx.fillText('Adiabatic Entropy K(r)', box.x + 10, box.y + (compact ? 15 : 17));
+
+    ctx.textAlign = 'right';
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_MONO}`;
+    ctx.fillStyle = pal.acceptStroke;
+    ctx.fillText('ACCEPT r^1.1', box.x + box.w - 10, box.y + (compact ? 15 : 17));
+
+    ctx.save();
+    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
+    ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('log10 K [keV cm^2]', 0, 0);
+    ctx.restore();
+    ctx.textAlign = 'left';
+  }
+
+  private drawPrecipitation(
+    ctx: CanvasRenderingContext2D,
+    rect: PlotRect,
+    box: PlotRect,
+    pop: Array<{ idx: number; bin: RadialShellBin }>,
+    _xMin: number,
+    _xMax: number,
+    mapX: (lx: number) => number,
+    pal: PanelPalette,
+    compact: boolean,
+  ): void {
+    const valid = pop.filter(({ bin }) => bin.tcool_over_tff > 0 && Number.isFinite(bin.tcool_over_tff));
+    const rLogs = valid.map(({ bin }) => Math.log10(bin.tcool_over_tff));
+
+    // Always include Voit+15 precipitation band [5..20] => log10 [0.70..1.30]
+    let yMin = Math.min(0.2, ...(rLogs.length ? rLogs : [0.5])) - 0.25;
+    let yMax = Math.max(1.6, ...(rLogs.length ? rLogs : [1.5])) + 0.25;
+    yMin = Math.max(-2.5, Math.floor(yMin * 2) / 2);
+    yMax = Math.min(4.0, Math.ceil(yMax * 2) / 2);
+    const mapY = (v: number) => rect.y + rect.h - ((v - yMin) / Math.max(0.5, yMax - yMin)) * rect.h;
+
+    // Grid & Y ticks
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    const nTicks = 4;
+    for (let k = 0; k <= nTicks; k++) {
+      const f = k / nTicks;
+      const sy = rect.y + rect.h - f * rect.h;
+      ctx.strokeStyle = pal.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(rect.x, sy);
+      ctx.lineTo(rect.x + rect.w, sy);
+      ctx.stroke();
+
+      const lv = yMin + f * (yMax - yMin);
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'right';
+      ctx.fillText(lv.toFixed(1), rect.x - 5, sy + 3.5);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+
+    // Voit+15 Precipitation Band (t_cool / t_ff in [5, 20])
+    const sy5 = mapY(Math.log10(5));
+    const sy20 = mapY(Math.log10(20));
+    const sy10 = mapY(1.0);
+    ctx.fillStyle = pal.voitBandFill;
+    ctx.fillRect(rect.x, sy20, rect.w, sy5 - sy20);
+    ctx.strokeStyle = pal.voitBandStroke;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(rect.x, sy20);
+    ctx.lineTo(rect.x + rect.w, sy20);
+    ctx.moveTo(rect.x, sy5);
+    ctx.lineTo(rect.x + rect.w, sy5);
+    ctx.stroke();
+
+    // t_cool / t_ff = 10 critical threshold line
+    ctx.save();
+    ctx.strokeStyle = pal.voitLine10;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    ctx.moveTo(rect.x, sy10);
+    ctx.lineTo(rect.x + rect.w, sy10);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.fillStyle = pal.voitLine10;
+    ctx.font = `600 ${compact ? 8.5 : 9.5}px ${UI_MONO}`;
+    ctx.textAlign = 'right';
+    ctx.fillText('Voit+15 (5-20)', rect.x + rect.w - 5, sy20 + 10);
+    ctx.textAlign = 'left';
+    ctx.fillText('= 10', rect.x + 4, sy10 - 3);
+
+    // Main t_cool / t_ff curve
+    if (valid.length > 0) {
+      ctx.strokeStyle = pal.precipLine;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      let minIdx = 0;
+      let minVal = Infinity;
+      valid.forEach(({ bin }, i) => {
+        const sx = mapX(Math.log10(this.getXVal(bin)));
+        const sy = mapY(rLogs[i]);
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+        if (bin.r_over_r200 >= 0.01 && bin.r_over_r200 <= 0.5 && bin.tcool_over_tff < minVal) {
+          minVal = bin.tcool_over_tff;
+          minIdx = i;
+        }
+      });
+      ctx.stroke();
+
+      // Highlight minimum point
+      const mb = valid[minIdx].bin;
+      const msx = mapX(Math.log10(this.getXVal(mb)));
+      const msy = mapY(rLogs[minIdx]);
+      ctx.fillStyle = pal.precipLine;
+      ctx.beginPath();
+      ctx.arc(msx, msy, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Title
+    ctx.textAlign = 'left';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
+    ctx.fillText('Precipitation Index t_cool / t_ff', box.x + 10, box.y + (compact ? 15 : 17));
+
+    ctx.save();
+    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
+    ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('log10 (t_cool / t_ff)', 0, 0);
+    ctx.restore();
+    ctx.textAlign = 'left';
+  }
+
+  private drawMdot(
+    ctx: CanvasRenderingContext2D,
+    rect: PlotRect,
+    box: PlotRect,
+    pop: Array<{ idx: number; bin: RadialShellBin }>,
+    _xMin: number,
+    _xMax: number,
+    mapX: (lx: number) => number,
+    pal: PanelPalette,
+    compact: boolean,
+  ): void {
+    let maxAbs = 0.2;
+    for (const { bin } of pop) {
+      maxAbs = Math.max(
+        maxAbs,
+        Math.abs(bin.mdot_in_cold),
+        Math.abs(bin.mdot_out_cold),
+        Math.abs(bin.mdot_in_warm),
+        Math.abs(bin.mdot_out_warm),
+        Math.abs(bin.mdot_in_hot),
+        Math.abs(bin.mdot_out_hot),
+        Math.abs(bin.mdot_net_msun_yr),
+      );
+    }
+
+    // Sym-log scaling: asinh(y / yLin) gives smooth linear resolution around 0 + log reach at large fluxes
+    const yLin = Math.max(0.05, maxAbs * 0.08);
+    const sMax = Math.asinh(maxAbs * 1.18 / yLin);
+    const mapY = (val: number) => {
+      const s = Math.asinh(val / yLin);
+      return rect.y + rect.h * 0.5 - (s / Math.max(1e-6, sMax)) * (rect.h * 0.46);
+    };
+
+    const yZero = mapY(0);
+
+    // Symmetrical ticks around 0
+    const tickVals = [-maxAbs, -maxAbs * 0.2, 0, maxAbs * 0.2, maxAbs];
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_MONO}`;
+    for (const tv of tickVals) {
+      const sy = mapY(tv);
+      if (sy < rect.y + 4 || sy > rect.y + rect.h - 4) continue;
+      ctx.strokeStyle = tv === 0 ? pal.zeroLine : pal.grid;
+      ctx.lineWidth = tv === 0 ? 1.25 : 1;
+      ctx.beginPath();
+      ctx.moveTo(rect.x, sy);
+      ctx.lineTo(rect.x + rect.w, sy);
+      ctx.stroke();
+
+      ctx.fillStyle = tv === 0 ? pal.textPrimary : pal.textMuted;
+      ctx.textAlign = 'right';
+      const lbl = tv === 0 ? '0' : `${tv > 0 ? '+' : ''}${Math.abs(tv) >= 10 ? Math.round(tv).toString() : tv.toFixed(1)}`;
+      ctx.fillText(lbl, rect.x - 5, sy + 3);
+    }
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+
+    const drawSeries = (getter: (b: RadialShellBin) => number, color: string, width: number, dashed = false) => {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      if (dashed) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      pop.forEach(({ bin }, i) => {
+        const sx = mapX(Math.log10(this.getXVal(bin)));
+        const sy = mapY(getter(bin));
+        if (i === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    // Outflows (> 0) and Inflows (< 0) per temperature phase
+    drawSeries((b) => b.mdot_out_cold, pal.coldLine, 1.8);
+    drawSeries((b) => b.mdot_in_cold, pal.coldLine, 1.8);
+    drawSeries((b) => b.mdot_out_warm, pal.warmLine, 1.6);
+    drawSeries((b) => b.mdot_in_warm, pal.warmLine, 1.6);
+    drawSeries((b) => b.mdot_out_hot, pal.hotLine, 1.8);
+    drawSeries((b) => b.mdot_in_hot, pal.hotLine, 1.8);
+    drawSeries((b) => b.mdot_net_msun_yr, pal.netLine, 1.4, true);
+
+    // Outflow / Inflow side labels
+    ctx.font = `600 ${compact ? 8.5 : 9}px ${UI_SANS}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'left';
+    ctx.fillText('+Outflow', rect.x + 5, rect.y + 11);
+    ctx.fillText('-Inflow', rect.x + 5, rect.y + rect.h - 5);
+    ctx.restore();
+
+    // Header & legend
+    ctx.textAlign = 'left';
+    ctx.fillStyle = pal.textPrimary;
+    ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
+    ctx.fillText(compact ? 'Mass Flux' : 'Multi-Phase Mass Flux', box.x + 10, box.y + (compact ? 15 : 17));
+
+    ctx.textAlign = 'right';
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_MONO}`;
+    const ly = box.y + (compact ? 15 : 17);
+    let lx = box.x + box.w - 10;
+    ctx.fillStyle = pal.netLine;
+    ctx.fillText('Net', lx, ly);
+    lx -= 28;
+    ctx.fillStyle = pal.hotLine;
+    ctx.fillText('Hot', lx, ly);
+    lx -= 28;
+    ctx.fillStyle = pal.warmLine;
+    ctx.fillText('Warm', lx, ly);
+    lx -= 34;
+    ctx.fillStyle = pal.coldLine;
+    ctx.fillText('Cold', lx, ly);
+
+    ctx.save();
+    ctx.fillStyle = pal.textSecondary;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
+    ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.fillText('Mdot [Msun/yr]', 0, 0);
+    ctx.restore();
+    ctx.textAlign = 'left';
+    void yZero;
+  }
+
+  private handlePointerMove(pid: PanelId, canvas: HTMLCanvasElement, e: PointerEvent): void {
+    if (!this.data) return;
+    const meta = this.plotMetas[pid];
+    if (!meta) return;
+
+    const cRect = canvas.getBoundingClientRect();
+    const px = e.clientX - cRect.left;
+    const py = e.clientY - cRect.top;
+    if (
+      px < meta.rect.x ||
+      px > meta.rect.x + meta.rect.w ||
+      py < meta.rect.y ||
+      py > meta.rect.y + meta.rect.h
+    ) {
+      if (this.hoveredBinIdx !== null) {
+        this.hoveredBinIdx = null;
+        this.hoveredPanel = null;
+        this.hideTooltip();
+        this.draw();
+      }
+      return;
+    }
+
+    const frac = (px - meta.rect.x) / Math.max(1, meta.rect.w);
+    const targetLogX = meta.xMin + frac * (meta.xMax - meta.xMin);
+    let bestIdx: number | null = null;
+    let bestDist = Infinity;
+    for (let i = 0; i < this.data.bins.length; i++) {
+      const b = this.data.bins[i];
+      if (b.cell_count <= 0) continue;
+      const d = Math.abs(Math.log10(this.getXVal(b)) - targetLogX);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx === null) {
+      this.hideTooltip();
+      return;
+    }
+
+    const changed = this.hoveredBinIdx !== bestIdx || this.hoveredPanel !== pid;
+    this.hoveredBinIdx = bestIdx;
+    this.hoveredPanel = pid;
+    if (changed) this.draw();
+
+    const b = this.data.bins[bestIdx];
+    const lines = [
+      `r = ${fmtCompact(b.r_mid_kpc, 1)} kpc (${b.r_over_r200.toFixed(3)} R200c) | N=${b.cell_count.toLocaleString()}`,
+      `ne = ${fmtSci(b.ne_cm3, 2)} cm^-3 | T_mw = ${fmtSci(b.t_mw_k, 2)} K${b.t_sl_kev != null ? ` | T_sl = ${b.t_sl_kev.toFixed(2)} keV` : ''}`,
+      `K = ${fmtCompact(b.entropy_kev_cm2, 1)} keV cm^2 | t_cool/t_ff = ${fmtCompact(b.tcool_over_tff, 2)} (${fmtCompact(b.tcool_gyr, 2)}/${fmtCompact(b.tff_gyr, 2)} Gyr)`,
+      `Mdot [Msun/yr] Cold ${b.mdot_in_cold.toFixed(1)}/+${b.mdot_out_cold.toFixed(1)} | Hot ${b.mdot_in_hot.toFixed(1)}/+${b.mdot_out_hot.toFixed(1)} | Net ${b.mdot_net_msun_yr >= 0 ? '+' : ''}${b.mdot_net_msun_yr.toFixed(1)}`,
+    ];
+    if (b.b_hse != null && Number.isFinite(b.b_hse)) {
+      lines.push(`b_HSE = ${b.b_hse >= 0 ? '+' : ''}${b.b_hse.toFixed(2)} | M_enc = ${fmtSci(b.m_enc_total_msun, 2)} Msun`);
+    }
+
+    this.showTooltip(canvas, px, py, lines.join('\n'));
+  }
+
+  private showTooltip(canvas: HTMLCanvasElement, sx: number, sy: number, text: string): void {
+    const gridRect = this.gridEl.getBoundingClientRect();
+    const cRect = canvas.getBoundingClientRect();
+    const gx = cRect.left - gridRect.left + sx;
+    const gy = cRect.top - gridRect.top + sy;
+
+    this.tooltipEl.textContent = text;
+    this.tooltipEl.classList.add('visible');
+    this.tooltipEl.setAttribute('aria-hidden', 'false');
+
+    const wrapW = this.gridEl.clientWidth;
+    const wrapH = this.gridEl.clientHeight;
+    const tipW = this.tooltipEl.offsetWidth || 260;
+    const tipH = this.tooltipEl.offsetHeight || 74;
+
+    const tipX = gx + 14 + tipW <= wrapW - 8 ? gx + 14 : Math.max(8, gx - tipW - 14);
+    const tipY = gy - tipH - 10 >= 8 ? gy - tipH - 10 : Math.min(wrapH - tipH - 8, gy + 14);
+    this.tooltipEl.style.left = `${Math.round(tipX)}px`;
+    this.tooltipEl.style.top = `${Math.round(tipY)}px`;
+  }
+
+  private hideTooltip(): void {
+    this.tooltipEl.classList.remove('visible');
+    this.tooltipEl.setAttribute('aria-hidden', 'true');
+  }
+
+  destroy(): void {
+    this.abortCtrl?.abort();
+    this.resizeObserver.disconnect();
+  }
+}
