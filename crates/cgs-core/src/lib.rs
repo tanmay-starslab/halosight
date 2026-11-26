@@ -10,8 +10,9 @@
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
 //! - [`kinematics`]: Observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
-//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag) and
-//!   exact Voigt Curve-of-Growth solver (`curve_of_growth_ew_ma`, `compute_cog_curves`).
+//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag; full &
+//!   windowed via `compute_windowed_kinematics`) and exact Voigt Curve-of-Growth solver
+//!   (`curve_of_growth_ew_ma`, `compute_cog_curves`).
 //! - [`emissivity`]: Scientifically exact CLOUDY c17.03 12-line volume emissivity & surface
 //!   brightness engine (`Ha_6563` through `FeXXV_1.85`).
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
@@ -26,6 +27,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod raycast;
+pub mod roi;
 pub mod snapshot;
 pub mod voigt;
 pub mod volume;
@@ -42,11 +44,16 @@ pub use ionization::{
     IonId, IonSpec, ALL_IONS, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
-    compute_cog_curves, compute_kinematics, curve_of_growth_ew_ma, CogCurve, CogResponse,
-    SpectrumKinematics, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN, C_KMS,
-    DEFAULT_COG_B_KMS,
+    compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
+    CogCurve, CogResponse, SpectrumKinematics, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX,
+    COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use roi::{
+    cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
+    compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
+    sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

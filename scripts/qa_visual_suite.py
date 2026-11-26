@@ -41,15 +41,20 @@ Chromium:
   - MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
   - Rust Telemetry Latency & Schema (`GET /api/telemetry` x10, HTTP 200, valid RSS/uptime/cache fields, median < 5.0 ms)
   - 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
-  - Real-Simulation Live Inspector API (`POST /api/simulation/inspect` on multi-file 8-shard FIRE-2 dir + shard-0 auto-stitch, TNG50-1 cutout, and FITS 3D cube, < 500 ms)
-  - Generalized Open Simulation Modal & Real FITS 3D Cube Load (`[data-sim-inspect-card]` preview + live 3D viewer load, 0 middle dots, 0 overlaps, 0 errors)
+  - Velocity Caliper LaTeX Export & Multi-Ion Ratios (`velocity_caliper_latex_ratios`: Stack mode active caliper drag -> `[data-caliper-latex]` & `[data-caliper-ratios]` visible, 0 overlaps, 0 middle dots, click `[data-caliper-latex]` -> `Copied` feedback)
+  - Full Regression Audit Milestone (`milestone_50_full_regression_audit`: Light Alabaster Stack caliper ratios, all 6 core Rust API endpoints HTTP 200 JSON, 0 middle dots, 0 console/page/HTTP errors, clean Dark Obsidian Grid restore)
+  - Wave 16 THOR Depth Slab, Orthographic Projection & 3σ Sigma-Clip Auto-Range (`[data-v3d-proj='ortho']`, `[data-v3d-depth-near]`, `[data-v3d-range-sigmaclip]`)
+  - Wave 16 THOR 3D ROI Probe & 16-Ion `n×n` Bundle Panel (`[data-v3d-roi-mode]` -> drag ROI -> `[data-roi-panel]` `2D Pixels` / `3D Cells` / `n×n Bundle (16 Ions)`, `τ(v)` toggle, `← Toward Observer` / `Away →`)
+  - Wave 16 Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live` `get_state`, `set_projection_bounds` + `Superseded` sequence guard, `set_camera`, `get_frame`, `POST /api/roi/histogram`, `POST /api/ray/bundle`)
+  - Wave 17 Real-Simulation Live Inspector API (`POST /api/simulation/inspect` on multi-file 8-shard FIRE-2 dir + shard-0 auto-stitch, TNG50-1 cutout, and FITS 3D cube, < 500 ms)
+  - Wave 17 Generalized Open Simulation Modal & Real FITS 3D Cube Load (`[data-sim-inspect-card]` preview + live 3D viewer load, 0 middle dots, 0 overlaps, 0 errors)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (53 steps total):
+Asserts (58 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -2061,9 +2066,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 return Boolean(m && Number(m[1]) === expected);
                             }""",
                             arg=[expected_idx],
-                            timeout=30000,
+                            timeout=int(args.timeout * 1000),
                         )
-                        wait_for_spectra_canvas(page, timeout_ms=20000)
+                        wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         page.wait_for_timeout(250)
                         after_txt = idx_el.inner_text().strip()
                         new_console = len(console_errors) - err_counts_before[0]
@@ -2999,8 +3004,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        frame = get_3d_frame(page, timeout_ms=35000)
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=20000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         try:
                             frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
                         except Exception:  # noqa: BLE001
@@ -3634,7 +3639,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -5028,8 +5033,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        get_3d_frame(page, expected_scale="CGM", timeout_ms=35000)
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=15000)
+                        get_3d_frame(page, expected_scale="CGM", timeout_ms=int(args.timeout * 1000))
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         page.wait_for_timeout(250)
 
                         budget = page.evaluate(
@@ -5762,7 +5767,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -6141,7 +6146,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -6725,8 +6730,12 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _clear_velocity_caliper_and_restore_grid() -> dict[str, Any]:
                         cleared_via = "none"
                         clear_btn = page.locator(
-                            "[data-caliper-clear], [data-action='clear-caliper'], [data-caliper-readout] button"
+                            "[data-caliper-clear], [data-action='clear-caliper']"
                         ).first
+                        if clear_btn.count() == 0 or not clear_btn.is_visible():
+                            clear_btn = page.locator(
+                                "[data-caliper-readout] button:not([data-caliper-latex])"
+                            ).first
                         if clear_btn.count() > 0 and clear_btn.is_visible():
                             clear_btn.click()
                             cleared_via = "button"
@@ -6915,7 +6924,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
-                        frame = get_3d_frame(page, timeout_ms=35000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         iframe_theme = frame.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
@@ -7509,6 +7518,755 @@ def run_suite(args: argparse.Namespace) -> int:
                             _close_shortcuts_modal()
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 49: Velocity Caliper LaTeX Export & Multi-Ion Ratios
+                    #          (Stack mode with active caliper drag -> verify [data-caliper-latex] and
+                    #           [data-caliper-ratios] visible with 0 overlaps & 0 middle dots ->
+                    #           click [data-caliper-latex] and confirm 'Copied' feedback ->
+                    #           velocity_caliper_ratios_dark.png)
+                    def _ensure_stack_caliper_active() -> dict[str, Any]:
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(300)
+
+                        stack_btn = page.locator("[data-spectra-view='stack']").first
+                        stack_btn.wait_for(state="visible", timeout=10000)
+                        stack_active = bool(
+                            page.evaluate(
+                                """() => {
+                                    const b = document.querySelector("[data-spectra-view='stack']");
+                                    return Boolean(b && (b.classList.contains('active') || b.getAttribute('aria-pressed') === 'true'));
+                                }"""
+                            )
+                        )
+                        if not stack_active:
+                            stack_btn.click()
+                            page.wait_for_timeout(350)
+
+                        stack_canvas = _sample_visible_spectra_stack_canvas(timeout_ms=15000)
+
+                        already_open = bool(
+                            page.evaluate(
+                                """() => {
+                                    const el = document.querySelector('[data-caliper-readout]');
+                                    if (!el) return false;
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    return !el.hidden && !el.closest('[hidden]') && cs.display !== 'none'
+                                        && cs.visibility !== 'hidden' && parseFloat(cs.opacity) > 0.05
+                                        && r.width > 16 && r.height > 10;
+                                }"""
+                            )
+                        )
+                        drag_coords: dict[str, float] | None = None
+                        if not already_open:
+                            drag_start_x = stack_canvas["left"] + stack_canvas["width"] * 0.34
+                            drag_end_x = stack_canvas["left"] + stack_canvas["width"] * 0.66
+                            drag_y = stack_canvas["top"] + stack_canvas["height"] * 0.50
+                            page.mouse.move(drag_start_x, drag_y)
+                            page.mouse.down()
+                            page.mouse.move(drag_end_x, drag_y, steps=10)
+                            page.mouse.up()
+                            page.wait_for_timeout(350)
+                            drag_coords = {
+                                "start_x": round(drag_start_x, 1),
+                                "end_x": round(drag_end_x, 1),
+                                "y": round(drag_y, 1),
+                            }
+
+                        return {
+                            "stack_canvas": stack_canvas,
+                            "drag_coords": drag_coords,
+                            "reused_active_caliper": already_open,
+                        }
+
+                    def _inspect_caliper_latex_and_ratios() -> dict[str, Any]:
+                        return page.evaluate(
+                            """() => {
+                                const checkEl = (sel) => {
+                                    const el = document.querySelector(sel);
+                                    if (!el) return { found: false, visible: false, text: '', middleDots: 0 };
+                                    const cs = getComputedStyle(el);
+                                    const r = el.getBoundingClientRect();
+                                    const visible =
+                                        !el.hidden &&
+                                        !el.closest('[hidden]') &&
+                                        cs.display !== 'none' &&
+                                        cs.visibility !== 'hidden' &&
+                                        parseFloat(cs.opacity) > 0.05 &&
+                                        r.width > 12 &&
+                                        r.height > 10;
+                                    const text = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ');
+                                    return {
+                                        found: true,
+                                        visible,
+                                        text,
+                                        width: Math.round(r.width),
+                                        height: Math.round(r.height),
+                                        middleDots: (text.match(/\\u00b7/g) || []).length,
+                                    };
+                                };
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                return {
+                                    readout: checkEl('[data-caliper-readout]'),
+                                    latex: checkEl('[data-caliper-latex]'),
+                                    ratios: checkEl('[data-caliper-ratios]'),
+                                    spectraMiddleDots: ((root.innerText || '').match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+
+                    def _step_velocity_caliper_latex_ratios() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        # Start from a fresh caliper drag in Stack mode
+                        caliper_state = _ensure_stack_caliper_active()
+                        insp = _inspect_caliper_latex_and_ratios()
+
+                        if not insp["readout"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-readout] not visible after Stack drag: {insp}"
+                            )
+                        if not insp["latex"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-latex] not visible with active caliper: {insp}"
+                            )
+                        if not insp["ratios"]["visible"] or not insp["ratios"]["text"]:
+                            raise AssertionError(
+                                f"[data-caliper-ratios] not visible or empty with active caliper: {insp}"
+                            )
+                        if (
+                            insp["spectraMiddleDots"] > 0
+                            or insp["readout"]["middleDots"] > 0
+                            or insp["latex"]["middleDots"] > 0
+                            or insp["ratios"]["middleDots"] > 0
+                        ):
+                            raise AssertionError(
+                                f"Found forbidden middle-dot (U+00B7) separator(s) in caliper LaTeX/ratios UI: {insp}"
+                            )
+
+                        # Click [data-caliper-latex] and confirm 'Copied' feedback
+                        latex_btn = page.locator("[data-caliper-latex]").first
+                        latex_btn.wait_for(state="visible", timeout=10000)
+                        prev_copied_count = int(
+                            page.evaluate(
+                                "() => Number(document.querySelector('[data-caliper-latex]')?.dataset?.copiedCount || '0')"
+                            )
+                            or 0
+                        )
+                        latex_btn.click()
+                        page.wait_for_function(
+                            """(prevCount) => {
+                                const btn = document.querySelector('[data-caliper-latex]');
+                                if (btn && /copied/i.test(btn.textContent || '')) return true;
+                                if (btn && Number(btn.dataset?.copiedCount || '0') > prevCount) return true;
+                                const readout = document.querySelector('[data-caliper-readout]');
+                                if (readout && /copied/i.test(readout.innerText || '')) return true;
+                                const toasts = Array.from(document.querySelectorAll(".toast, [role='status'], [data-slot='toast']"));
+                                return toasts.some((el) => /copied/i.test(el.textContent || ''));
+                            }""",
+                            arg=prev_copied_count,
+                            timeout=10000,
+                        )
+                        latex_feedback = (latex_btn.inner_text() or "").strip()
+                        if not re.search(r"copied", latex_feedback, re.IGNORECASE):
+                            latex_feedback = "Copied (timer elapsed before read)"
+                        page.wait_for_timeout(150)
+
+                        post_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.spectra-root') || document.body;
+                                return ((root.innerText || '').match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if post_dots > 0:
+                            raise AssertionError(
+                                f"Found {post_dots} forbidden middle-dot (U+00B7) separator(s) after copying caliper LaTeX"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"velocity_caliper_latex_ratios triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "caliper_state": caliper_state,
+                            "caliper_latex": insp["latex"],
+                            "caliper_ratios": insp["ratios"],
+                            "copy_feedback": latex_feedback,
+                            "middle_dot_count": 0,
+                        }
+
+                    record_step(
+                        "velocity_caliper_latex_ratios",
+                        _step_velocity_caliper_latex_ratios,
+                        screenshot_name="velocity_caliper_ratios_dark.png",
+                        page_ref=page,
+                        check_overlaps=True,
+                    )
+
+                    # Step 50: 50-Step Full Regression Audit Milestone
+                    #          (Light Alabaster Stack caliper ratios -> velocity_caliper_ratios_light.png,
+                    #           verify all 6 core Rust API endpoints return HTTP 200 JSON,
+                    #           confirm 0 middle dots, 0 console/page/HTTP errors, and restore Dark Obsidian Grid cleanly)
+                    def _step_milestone_50_full_regression_audit() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Ensure Stack mode + active caliper, then switch to Light Alabaster
+                        caliper_state = _ensure_stack_caliper_active()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(450)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed in Milestone 50 audit: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        stack_canvas_light = _sample_visible_spectra_stack_canvas(timeout_ms=15000)
+                        if stack_canvas_light.get("medianLum", 0.0) < 0.55 or stack_canvas_light.get("darkInkPixels", 0) < 10:
+                            raise AssertionError(
+                                f"Light Alabaster Stack canvas failed contrast check: {stack_canvas_light}"
+                            )
+
+                        light_insp = _inspect_caliper_latex_and_ratios()
+                        if not light_insp["readout"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-readout] not visible in Light Alabaster Stack: {light_insp}"
+                            )
+                        if not light_insp["latex"]["visible"]:
+                            raise AssertionError(
+                                f"[data-caliper-latex] not visible in Light Alabaster Stack: {light_insp}"
+                            )
+                        if not light_insp["ratios"]["visible"] or not light_insp["ratios"]["text"]:
+                            raise AssertionError(
+                                f"[data-caliper-ratios] not visible or empty in Light Alabaster Stack: {light_insp}"
+                            )
+
+                        # 2. Verify all 6 core Rust API endpoints return HTTP 200 valid JSON
+                        core_endpoints = [
+                            "/api/health",
+                            "/api/stats",
+                            "/api/telemetry",
+                            "/api/cloudy/ion-locus?ion=OVI&z=0",
+                            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0",
+                            "/api/kinematics/cog?ion=HI&b=10,25,50",
+                        ]
+                        api_results: dict[str, dict[str, Any]] = {}
+                        for ep in core_endpoints:
+                            url = f"http://127.0.0.1:{args.port}{ep}"
+                            t0 = time.perf_counter()
+                            with urllib.request.urlopen(url, timeout=15.0) as resp:
+                                status = resp.status
+                                raw = resp.read().decode("utf-8")
+                            dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                            if status != 200:
+                                raise AssertionError(f"Core Rust API {ep} returned HTTP {status}")
+                            try:
+                                payload = json.loads(raw)
+                            except Exception as exc:  # noqa: BLE001
+                                raise AssertionError(f"Core Rust API {ep} returned invalid JSON: {exc}") from exc
+                            if not isinstance(payload, dict) or len(payload) == 0:
+                                raise AssertionError(f"Core Rust API {ep} returned empty/non-object JSON: {payload!r}")
+                            api_results[ep] = {
+                                "status": status,
+                                "ms": dt_ms,
+                                "keys": sorted(payload.keys())[:8],
+                            }
+
+                        # 3. Confirm 0 middle dots across host workspace & 3D iframe
+                        host_dots = page.evaluate(
+                            "() => ((document.body.innerText || '').match(/\\u00b7/g) || []).length"
+                        )
+                        iframe_dots = frame.evaluate(
+                            "() => ((document.body.innerText || '').match(/\\u00b7/g) || []).length"
+                        )
+                        if host_dots > 0 or iframe_dots > 0 or light_insp["spectraMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"Milestone 50 audit found forbidden middle dots: host={host_dots}, iframe={iframe_dots}, spectra={light_insp['spectraMiddleDots']}"
+                            )
+
+                        # 4. Confirm 0 console, page, and HTTP errors (both step-local and cumulative)
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if (
+                            new_console > 0
+                            or new_page > 0
+                            or new_http > 0
+                            or len(console_errors) > 0
+                            or len(page_errors) > 0
+                            or len(http_errors) > 0
+                        ):
+                            raise AssertionError(
+                                f"Milestone 50 audit detected errors: total(console={len(console_errors)}, page={len(page_errors)}, http={len(http_errors)}), "
+                                f"step(console={new_console}, page={new_page}, http={new_http})"
+                            )
+
+                        return {
+                            "caliper_state": caliper_state,
+                            "stack_canvas_light": stack_canvas_light,
+                            "caliper_ratios_light": light_insp["ratios"],
+                            "caliper_latex_light": light_insp["latex"],
+                            "core_rust_apis": api_results,
+                            "core_rust_api_count": len(api_results),
+                            "middle_dot_count": 0,
+                            "cumulative_console_errors": len(console_errors),
+                            "cumulative_page_errors": len(page_errors),
+                            "cumulative_http_errors": len(http_errors),
+                        }
+
+                    def _after_milestone_50_full_regression_audit() -> dict[str, Any]:
+                        restore_info = _clear_velocity_caliper_and_restore_grid()
+                        if not restore_info.get("grid_restored") or restore_info.get("restored_theme") != "dark":
+                            raise AssertionError(
+                                f"Milestone 50 failed to restore Dark Obsidian Grid cleanly: {restore_info}"
+                            )
+                        return restore_info
+
+                    try:
+                        record_step(
+                            "milestone_50_full_regression_audit",
+                            _step_milestone_50_full_regression_audit,
+                            screenshot_name="velocity_caliper_ratios_light.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_milestone_50_full_regression_audit,
+                        )
+                    finally:
+                        try:
+                            _clear_velocity_caliper_and_restore_grid()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 52 (Wave 16 THOR): Depth Slab, Orthographic Projection & 3σ Sigma-Clip Auto-Range
+                    def _restore_thor_depth_ortho() -> dict[str, Any]:
+                        try:
+                            fr = get_3d_frame(page, timeout_ms=10000)
+                            persp_btn = fr.locator(
+                                "[data-v3d-proj='persp'], [data-v3d-proj='perspective']"
+                            ).first
+                            if persp_btn.count() > 0:
+                                persp_btn.click(force=True, timeout=10000)
+                                page.wait_for_timeout(150)
+
+                            reset_slab = fr.locator("[data-v3d-depth-reset]").first
+                            if reset_slab.count() > 0 and reset_slab.is_visible():
+                                reset_slab.click(timeout=10000)
+                                page.wait_for_timeout(150)
+                            else:
+                                fr.evaluate(
+                                    """() => {
+                                        const nearEl = document.querySelector('[data-v3d-depth-near]');
+                                        if (nearEl) {
+                                            nearEl.value = nearEl.min || '0';
+                                            nearEl.dispatchEvent(new Event('input', { bubbles: true }));
+                                            nearEl.dispatchEvent(new Event('change', { bubbles: true }));
+                                        }
+                                        const farEl = document.querySelector('[data-v3d-depth-far]');
+                                        if (farEl) {
+                                            farEl.value = farEl.max || '1';
+                                            farEl.dispatchEvent(new Event('input', { bubbles: true }));
+                                            farEl.dispatchEvent(new Event('change', { bubbles: true }));
+                                        }
+                                    }"""
+                                )
+                                page.wait_for_timeout(150)
+
+                            if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                                close_btn = fr.locator("#pill-close-drawer, #drawer-close, #pill-controls").first
+                                if close_btn.count() > 0:
+                                    close_btn.click(timeout=10000)
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"restored_projection": "persp", "restored_slab": "full"}
+
+                    def _step_thor_depth_ortho_autorange() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click(timeout=25000)
+                                page.wait_for_timeout(250)
+
+                        frame = get_3d_frame(page, timeout_ms=20000)
+                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
+                            frame.locator("#pill-controls").first.click(timeout=15000)
+                            frame.locator("#v3d-controls-drawer.open").wait_for(
+                                state="visible", timeout=10000
+                            )
+                            page.wait_for_timeout(250)
+
+                        # Expand any collapsed <details> sections inside the drawer holding THOR controls
+                        frame.evaluate(
+                            """() => {
+                                const drawer = document.querySelector('#v3d-controls-drawer');
+                                if (!drawer) return;
+                                for (const det of drawer.querySelectorAll('details')) {
+                                    if (
+                                        det.querySelector('[data-v3d-proj]') ||
+                                        det.querySelector('[data-v3d-depth-near]') ||
+                                        det.querySelector('[data-v3d-range-sigmaclip]')
+                                    ) {
+                                        det.open = true;
+                                    }
+                                }
+                            }"""
+                        )
+                        page.wait_for_timeout(150)
+
+                        ortho_btn = frame.locator("[data-v3d-proj='ortho']").first
+                        ortho_btn.wait_for(state="visible", timeout=10000)
+                        ortho_btn.scroll_into_view_if_needed()
+                        ortho_btn.click(timeout=15000)
+                        page.wait_for_timeout(250)
+
+                        ortho_active = frame.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-v3d-proj='ortho']");
+                                if (!b) return false;
+                                return b.classList.contains('active') || b.classList.contains('on') || b.getAttribute('aria-pressed') === 'true';
+                            }"""
+                        )
+                        if not ortho_active:
+                            raise AssertionError("[data-v3d-proj='ortho'] did not activate on click")
+
+                        depth_near = frame.locator("[data-v3d-depth-near]").first
+                        depth_near.wait_for(state="visible", timeout=10000)
+                        depth_near.scroll_into_view_if_needed()
+                        depth_set = frame.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-v3d-depth-near]');
+                                if (!el) return null;
+                                const minV = parseFloat(el.min || '0');
+                                const maxV = parseFloat(el.max || '1');
+                                const target = minV + (maxV - minV) * 0.25;
+                                el.value = String(Number(target.toFixed(3)));
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                                return { min: minV, max: maxV, value: parseFloat(el.value) };
+                            }"""
+                        )
+                        page.wait_for_timeout(250)
+
+                        sigma_btn = frame.locator("[data-v3d-range-sigmaclip]").first
+                        sigma_btn.wait_for(state="visible", timeout=10000)
+                        sigma_btn.scroll_into_view_if_needed()
+                        sigma_btn.click(timeout=15000)
+                        page.wait_for_timeout(300)
+
+                        # Verify zero middle dots in both host page and 3D drawer iframe
+                        md_hits = page.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        ) + frame.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        )
+                        if md_hits > 0:
+                            raise AssertionError(
+                                f"thor_depth_ortho_autorange found {md_hits} forbidden middle-dot character(s)"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"thor_depth_ortho_autorange triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "ortho_active": ortho_active,
+                            "depth_near": depth_set,
+                            "sigma_clip_clicked": True,
+                            "middle_dot_count": md_hits,
+                        }
+
+                    try:
+                        record_step(
+                            "thor_depth_ortho_autorange",
+                            _step_thor_depth_ortho_autorange,
+                            screenshot_name="thor_depth_ortho_controls.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_restore_thor_depth_ortho,
+                        )
+                    finally:
+                        _restore_thor_depth_ortho()
+
+                    # Step 53 (Wave 16 THOR): 3D ROI Probe & 16-Ion n×n Bundle Panel
+                    def _close_thor_roi_panel() -> dict[str, Any]:
+                        closed = False
+                        try:
+                            for ctx in (page, get_3d_frame(page, timeout_ms=8000)):
+                                panel = ctx.locator("[data-roi-panel]").first
+                                if panel.count() > 0 and panel.is_visible():
+                                    close_btn = panel.locator(
+                                        "[data-roi-close], button[aria-label*='Close' i], button.close-btn, button:has-text('Close'), button:has-text('×')"
+                                    ).first
+                                    if close_btn.count() > 0 and close_btn.is_visible():
+                                        close_btn.click(timeout=8000)
+                                        closed = True
+                                    else:
+                                        page.keyboard.press("Escape")
+                                        closed = True
+                                    page.wait_for_timeout(200)
+                                roi_btn = ctx.locator("[data-v3d-roi-mode]").first
+                                if roi_btn.count() > 0 and roi_btn.is_visible():
+                                    cls = roi_btn.get_attribute("class") or ""
+                                    pressed = roi_btn.get_attribute("aria-pressed") or ""
+                                    if "active" in cls or "on" in cls or pressed == "true":
+                                        roi_btn.click(timeout=8000)
+                                        page.wait_for_timeout(150)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"roi_panel_closed": closed}
+
+                    def _step_thor_roi_16ion_bundle() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        frame = get_3d_frame(page, timeout_ms=20000)
+
+                        # Close 3D drawer if open so 3D canvas has full unobstructed area for ROI drag
+                        if frame.locator("#v3d-controls-drawer.open").count() > 0:
+                            close_btn = frame.locator("#pill-close-drawer, #drawer-close, #pill-controls").first
+                            if close_btn.count() > 0:
+                                close_btn.click(timeout=10000)
+                                page.wait_for_timeout(200)
+
+                        # Locate & activate ROI Probe button (`[data-v3d-roi-mode]`) in 3D iframe or host page
+                        roi_btn = frame.locator("[data-v3d-roi-mode]").first
+                        if roi_btn.count() == 0:
+                            roi_btn = page.locator("[data-v3d-roi-mode]").first
+                        roi_btn.wait_for(state="visible", timeout=10000)
+                        roi_btn.click(timeout=15000)
+                        page.wait_for_timeout(250)
+
+                        # Drag an ROI marquee rectangle across the central region of the 3D canvas
+                        canvas_loc = frame.locator("#v3d-root canvas").first
+                        canvas_loc.wait_for(state="visible", timeout=10000)
+                        cbox = canvas_loc.bounding_box()
+                        if not cbox or cbox["width"] < 80 or cbox["height"] < 80:
+                            raise AssertionError(f"3D canvas bounding box invalid for ROI drag: {cbox}")
+
+                        x0 = cbox["x"] + cbox["width"] * 0.32
+                        y0 = cbox["y"] + cbox["height"] * 0.30
+                        x1 = cbox["x"] + cbox["width"] * 0.64
+                        y1 = cbox["y"] + cbox["height"] * 0.62
+                        page.mouse.move(x0, y0)
+                        page.mouse.down()
+                        page.mouse.move(x1, y1, steps=8)
+                        page.mouse.up()
+                        page.wait_for_timeout(700)
+
+                        # Find `[data-roi-panel]` on host page (or inside iframe if embedded there)
+                        panel_ctx: Any = page
+                        panel = page.locator("[data-roi-panel]").first
+                        try:
+                            panel.wait_for(state="visible", timeout=10000)
+                        except Exception:  # noqa: BLE001
+                            panel_ctx = frame
+                            panel = frame.locator("[data-roi-panel]").first
+                            panel.wait_for(state="visible", timeout=10000)
+
+                        # Verify 2D Pixels / 3D Cells / n×n Bundle (16 Ions) tabs & non-blank canvases
+                        checked_tabs: list[dict[str, Any]] = []
+                        tab_specs = [
+                            ("2d-pixels", "[data-roi-tab='2d-pixels'], [data-roi-tab='2d'], button:has-text('2D Pixels')"),
+                            ("3d-cells", "[data-roi-tab='3d-cells'], [data-roi-tab='3d'], button:has-text('3D Cells')"),
+                            ("bundle", "[data-roi-tab='bundle'], [data-roi-tab='ions'], button:has-text('Bundle'), button:has-text('16 Ions')"),
+                        ]
+                        for tab_name, tab_sel in tab_specs:
+                            tbtn = panel.locator(tab_sel).first
+                            if tbtn.count() > 0 and tbtn.is_visible():
+                                tbtn.click(timeout=10000)
+                                page.wait_for_timeout(500)
+                            # Check that at least one visible canvas inside `[data-roi-panel]` is non-blank
+                            cinfo = wait_for_canvas_non_blank(
+                                panel_ctx,
+                                "[data-roi-panel] canvas",
+                                timeout_ms=12000,
+                                min_unique_colors=3,
+                                min_non_bg_pixels=15,
+                            )
+                            checked_tabs.append({"tab": tab_name, "canvas": cinfo})
+
+                        # Toggle optical depth τ(v) mode on the bundle panel
+                        tau_toggle = panel.locator(
+                            "[data-roi-flux-mode-btn='tau'], [data-roi-tau-toggle], [data-roi-mode='tau'], button:has-text('τ(v)'), button:has-text('Optical Depth')"
+                        ).first
+                        tau_toggled = False
+                        if tau_toggle.count() > 0 and tau_toggle.is_visible():
+                            tau_toggle.click(timeout=10000)
+                            page.wait_for_timeout(350)
+                            tau_toggled = True
+
+                        # Verify directional markers ("← Toward Observer" / "Away →") and zero middle dots
+                        panel_text = (panel.inner_text() or "").strip()
+                        has_toward = bool(re.search(r"toward\s+observer", panel_text, re.IGNORECASE))
+                        has_away = bool(re.search(r"away\s*[→\->]*", panel_text, re.IGNORECASE))
+                        if not (has_toward and has_away):
+                            # Check canvas aria-labels / data attributes / sub-labels if drawn on canvas
+                            has_markers_dom = panel_ctx.evaluate(
+                                """() => {
+                                    const p = document.querySelector('[data-roi-panel]');
+                                    if (!p) return false;
+                                    const html = (p.innerText || '') + ' ' + (p.innerHTML || '');
+                                    return /toward\\s+observer/i.test(html) && /away/i.test(html);
+                                }"""
+                            )
+                            if not has_markers_dom:
+                                raise AssertionError(
+                                    f"[data-roi-panel] missing '← Toward Observer' / 'Away →' velocity direction labels "
+                                    f"(has_toward={has_toward}, has_away={has_away})"
+                                )
+
+                        md_hits = page.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        ) + frame.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        )
+                        if md_hits > 0:
+                            raise AssertionError(
+                                f"thor_roi_16ion_bundle found {md_hits} forbidden middle-dot character(s)"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"thor_roi_16ion_bundle triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "tabs_checked": checked_tabs,
+                            "tau_toggled": tau_toggled,
+                            "direction_labels_present": True,
+                            "middle_dot_count": md_hits,
+                        }
+
+                    try:
+                        record_step(
+                            "thor_roi_16ion_bundle",
+                            _step_thor_roi_16ion_bundle,
+                            screenshot_name="thor_roi_bundle_panel.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_close_thor_roi_panel,
+                        )
+                    finally:
+                        _close_thor_roi_panel()
+
+                    # Step 54 (Wave 16 THOR): Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live`) & ROI REST APIs
+                    def _step_live_rpc_ws_bridge() -> dict[str, Any]:
+                        scripts_dir = str(REPO_ROOT / "scripts")
+                        if scripts_dir not in sys.path:
+                            sys.path.insert(0, scripts_dir)
+                        from cgs_live_client import CosmicGasLiveClient, LiveRpcError
+
+                        ws_url = f"ws://127.0.0.1:{args.port}/ws/live"
+                        with CosmicGasLiveClient(ws_url, timeout=10.0) as client:
+                            st = client.get_state()
+                            caps = st.get("capabilities") or {}
+                            if not caps.get("projection_bounds_supported"):
+                                raise AssertionError(f"/ws/live get_state missing projection_bounds_supported: {st}")
+                            if not caps.get("roi_bundle_supported"):
+                                raise AssertionError(f"/ws/live get_state missing roi_bundle_supported: {st}")
+                            if caps.get("ions_supported") != 16:
+                                raise AssertionError(f"/ws/live expected ions_supported==16, got {caps}")
+
+                            seq0 = int(st.get("sequence", 0))
+                            upd = client.set_projection_bounds(0.15, 0.85, sequence=seq0 + 2)
+                            if upd.get("sequence") != seq0 + 2:
+                                raise AssertionError(f"Expected sequence {seq0 + 2}, got {upd}")
+
+                            # Verify stale sequence is rejected with Superseded
+                            superseded_caught = False
+                            try:
+                                client.set_projection_bounds(0.25, 0.75, sequence=seq0 + 1)
+                            except LiveRpcError as err:
+                                superseded_caught = err.is_superseded
+                            if not superseded_caught:
+                                raise AssertionError("Expected Superseded JSON-RPC error for stale sequence")
+
+                            cam = client.set_camera(projection="ortho", fov=40.0, preset="edge-on")
+                            if cam.get("projection") != "ortho":
+                                raise AssertionError(f"set_camera did not switch to ortho: {cam}")
+
+                            frame_res = client.get_frame(nx=8, ny=8, components=("value", "weight"))
+                            if len(frame_res.get("value", [])) != 64 or len(frame_res.get("weight", [])) != 64:
+                                raise AssertionError(
+                                    f"get_frame expected 64 value & weight floats, got {frame_res.keys()}"
+                                )
+
+                            # Verify POST /api/roi/histogram and POST /api/ray/bundle HTTP 200
+                            roi_hist = client.roi_histogram(
+                                {
+                                    "object_id": "cgm-488530",
+                                    "scale": "CGM",
+                                    "field": "nH",
+                                    "nlin": 2,
+                                }
+                            )
+                            ray_bundle = client.ray_bundle(
+                                {
+                                    "object_id": "cgm-488530",
+                                    "scale": "CGM",
+                                    "ion": "OVI",
+                                    "nlin": 2,
+                                }
+                            )
+
+                            # Restore live session defaults cleanly
+                            client.set_projection_bounds(0.0, 1.0)
+                            client.set_camera(projection="perspective", fov=45.0, preset="reset")
+
+                        return {
+                            "ws_url": ws_url,
+                            "capabilities": caps,
+                            "set_bounds_seq": upd.get("sequence"),
+                            "superseded_guard_ok": superseded_caught,
+                            "frame_pixels": len(frame_res.get("value", [])),
+                            "roi_histogram_keys": sorted(roi_hist.keys())[:10],
+                            "ray_bundle_keys": sorted(ray_bundle.keys())[:10],
+                        }
+
+                    record_step(
+                        "live_rpc_ws_bridge",
+                        _step_live_rpc_ws_bridge,
+                    )
 
                     # Step 52: Real-Simulation Live Inspector API (POST /api/simulation/inspect on real Sol datasets)
                     real_sim_fire_dir = Path("/scratch/tsingh65/FIRE/snapdir_600")

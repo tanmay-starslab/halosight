@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+"""Zero-dependency Python client for Cosmic Gas Studio's `/ws/live` JSON-RPC 2.0 bridge
+and ROI / Ray-Bundle REST APIs.
+
+Designed for Jupyter notebooks, automated pipelines, and MCP agents driving an open
+Cosmic Gas Studio desktop/browser session in real time.
+
+Usage:
+    from cgs_live_client import CosmicGasLiveClient
+
+    with CosmicGasLiveClient("ws://127.0.0.1:8790/ws/live") as client:
+        state = client.get_state()
+        client.set_projection_bounds(0.15, 0.85, sequence=state["sequence"] + 1)
+        client.set_camera(projection="ortho", fov=35.0, preset="edge-on")
+        frame = client.get_frame(nx=32, ny=32, components=("value", "weight"))
+
+CLI self-test:
+    python3 scripts/cgs_live_client.py --self-test
+    python3 scripts/cgs_live_client.py --self-test --url ws://127.0.0.1:8790/ws/live
+"""
+
+from __future__ import annotations
+
+import argparse
+import array
+import base64
+import hashlib
+import http.client
+import json
+import os
+import socket
+import ssl
+import struct
+import sys
+import threading
+import urllib.parse
+from typing import Any, Iterable
+
+_WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class LiveRpcError(RuntimeError):
+    """Raised when the `/ws/live` JSON-RPC 2.0 server returns an error object."""
+
+    def __init__(self, code: int, message: str, data: Any = None) -> None:
+        super().__init__(f"JSON-RPC error {code}: {message}")
+        self.code = code
+        self.message = message
+        self.data = data
+
+    @property
+    def is_superseded(self) -> bool:
+        return self.code == -32001 or self.message == "Superseded"
+
+
+class _MinimalWebSocket:
+    """Zero-dependency RFC 6455 client WebSocket over stdlib `socket`/`ssl`."""
+
+    def __init__(
+        self,
+        url: str,
+        token: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("ws", "wss"):
+            raise ValueError(f"Expected ws:// or wss:// URL, got {url!r}")
+        self.scheme = parsed.scheme
+        self.host = parsed.hostname or "127.0.0.1"
+        self.port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        path = parsed.path or "/ws/live"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        self.path = path
+        self.token = token
+        self.timeout = timeout
+        self._sock: socket.socket | None = None
+        self._buf = bytearray()
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+        if self.scheme == "wss":
+            ctx = ssl.create_default_context()
+            raw_sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+        raw_sock.settimeout(self.timeout)
+        self._sock = raw_sock
+
+        key_bytes = os.urandom(16)
+        sec_key = base64.b64encode(key_bytes).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
+        ).decode("ascii")
+
+        headers = [
+            f"GET {self.path} HTTP/1.1",
+            f"Host: {self.host}:{self.port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {sec_key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if self.token:
+            headers.append(f"Authorization: Bearer {self.token}")
+        handshake = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
+        self._sock.sendall(handshake)
+
+        # Read HTTP upgrade response headers
+        while b"\r\n\r\n" not in self._buf:
+            chunk = self._sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("WebSocket handshake closed before response headers")
+            self._buf.extend(chunk)
+
+        sep = self._buf.index(b"\r\n\r\n")
+        header_block = bytes(self._buf[:sep]).decode("latin-1")
+        del self._buf[: sep + 4]
+
+        lines = header_block.split("\r\n")
+        status_line = lines[0] if lines else ""
+        parts = status_line.split(" ", 2)
+        status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+        if status_code != 101:
+            self.close()
+            raise PermissionError(
+                f"WebSocket upgrade rejected with HTTP {status_code}: {status_line}"
+            )
+
+        resp_headers: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_headers[k.strip().lower()] = v.strip()
+
+        got_accept = resp_headers.get("sec-websocket-accept", "")
+        if got_accept != expected_accept:
+            self.close()
+            raise ConnectionError("Invalid Sec-WebSocket-Accept header during handshake")
+
+    def _read_exact(self, n: int) -> bytes:
+        assert self._sock is not None
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket connection closed unexpectedly")
+            self._buf.extend(chunk)
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        assert self._sock is not None
+        header = bytearray()
+        header.append(0x80 | (opcode & 0x0F))
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        mask = os.urandom(4)
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self) -> str:
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length) if length > 0 else b""
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # Close
+                self.close()
+                raise ConnectionError("WebSocket closed by server")
+            if opcode == 0x9:  # Ping -> Pong
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:  # Pong
+                continue
+            if opcode in (0x1, 0x2, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8")
+
+    def close(self) -> None:
+        if self._sock is not None:
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                self._sock.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._sock = None
+
+
+def decode_f32_le_base64(b64_str: str) -> list[float]:
+    """Decode a little-endian float32 base64 plane into a Python list of floats."""
+    raw = base64.b64decode(b64_str)
+    arr = array.array("f")
+    arr.frombytes(raw)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return list(arr)
+
+
+class CosmicGasLiveClient:
+    """Jupyter / MCP helper driving Cosmic Gas Studio over `/ws/live` JSON-RPC 2.0 and REST."""
+
+    def __init__(
+        self,
+        url: str = "ws://127.0.0.1:8790/ws/live",
+        *,
+        token: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        self.url = url
+        self.token = token if token is not None else os.environ.get("CGS_LIVE_TOKEN") or None
+        self.timeout = timeout
+        self._ws: _MinimalWebSocket | None = None
+        self._next_id = 1
+        self.notifications: list[dict[str, Any]] = []
+
+        parsed = urllib.parse.urlparse(url)
+        self._http_scheme = "https" if parsed.scheme == "wss" else "http"
+        self._host = parsed.hostname or "127.0.0.1"
+        self._port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+
+    def connect(self) -> CosmicGasLiveClient:
+        if self._ws is None:
+            ws = _MinimalWebSocket(self.url, token=self.token, timeout=self.timeout)
+            ws.connect()
+            self._ws = ws
+        return self
+
+    def close(self) -> None:
+        if self._ws is not None:
+            self._ws.close()
+            self._ws = None
+
+    def __enter__(self) -> CosmicGasLiveClient:
+        return self.connect()
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        """Send a JSON-RPC 2.0 request and wait for the matching response `id`."""
+        if self._ws is None:
+            self.connect()
+        assert self._ws is not None
+
+        req_id = self._next_id
+        self._next_id += 1
+        req = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params or {},
+        }
+        self._ws.send_text(json.dumps(req))
+
+        while True:
+            raw = self._ws.recv_text()
+            msg = json.loads(raw)
+            if msg.get("id") == req_id:
+                if "error" in msg and msg["error"] is not None:
+                    err = msg["error"]
+                    raise LiveRpcError(
+                        int(err.get("code", -32000)),
+                        str(err.get("message", "Unknown JSON-RPC error")),
+                        err.get("data"),
+                    )
+                return msg.get("result")
+            # Buffer server-pushed notifications (`connected`, `state_updated`, etc.)
+            self.notifications.append(msg)
+
+    def get_state(self) -> dict[str, Any]:
+        return self.rpc("get_state")
+
+    def set_projection_bounds(
+        self,
+        start_dist: float,
+        dist_max: float,
+        *,
+        sequence: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "start_dist": float(start_dist),
+            "dist_max": float(dist_max),
+        }
+        if sequence is not None:
+            params["sequence"] = int(sequence)
+        return self.rpc("set_projection_bounds", params)
+
+    def set_camera(
+        self,
+        *,
+        preset: str | None = None,
+        projection: str | None = None,
+        fov: float | None = None,
+        azimuth: float | None = None,
+        elevation: float | None = None,
+        distance: float | None = None,
+        sequence: int | None = None,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if preset is not None:
+            params["preset"] = preset
+        if projection is not None:
+            params["projection"] = projection
+        if fov is not None:
+            params["fov"] = float(fov)
+        if azimuth is not None:
+            params["azimuth"] = float(azimuth)
+        if elevation is not None:
+            params["elevation"] = float(elevation)
+        if distance is not None:
+            params["distance"] = float(distance)
+        if sequence is not None:
+            params["sequence"] = int(sequence)
+        return self.rpc("set_camera", params)
+
+    def get_frame(
+        self,
+        *,
+        nx: int = 32,
+        ny: int = 32,
+        field: str | None = None,
+        components: Iterable[str] = ("value", "weight"),
+        sequence: int | None = None,
+        include_data: bool = True,
+        decode_arrays: bool = True,
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "nx": int(nx),
+            "ny": int(ny),
+            "components": list(components),
+            "include_data": bool(include_data),
+        }
+        if field is not None:
+            params["field"] = field
+        if sequence is not None:
+            params["sequence"] = int(sequence)
+        res: dict[str, Any] = self.rpc("get_frame", params)
+        if decode_arrays:
+            if "value_f32_b64" in res:
+                res["value"] = decode_f32_le_base64(res["value_f32_b64"])
+            if "weight_f32_b64" in res:
+                res["weight"] = decode_f32_le_base64(res["weight_f32_b64"])
+        return res
+
+    def _http_json(
+        self, method: str, path: str, payload: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        conn_cls = (
+            http.client.HTTPSConnection
+            if self._http_scheme == "https"
+            else http.client.HTTPConnection
+        )
+        conn = conn_cls(self._host, self._port, timeout=self.timeout)
+        try:
+            headers = {"Accept": "application/json"}
+            if self.token:
+                headers["Authorization"] = f"Bearer {self.token}"
+            body: bytes | None = None
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(payload).encode("utf-8")
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if resp.status >= 400:
+                raise RuntimeError(
+                    f"{method} {path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
+                )
+            return json.loads(raw.decode("utf-8"))
+        finally:
+            conn.close()
+
+    def health(self) -> dict[str, Any]:
+        return self._http_json("GET", "/api/health")
+
+    def roi_histogram(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call `POST /api/roi/histogram` for 3D ROI cell distributions."""
+        return self._http_json("POST", "/api/roi/histogram", payload)
+
+    def ray_bundle(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Call `POST /api/ray/bundle` for n x n 16-ion sightline bundles."""
+        return self._http_json("POST", "/api/ray/bundle", payload)
+
+
+def _run_offline_mock_self_test() -> None:
+    """Spin up an in-process RFC 6455 mock server to self-test the Python client standalone."""
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", 0))
+    port = server_sock.getsockname()[1]
+    server_sock.listen(2)
+
+    state: dict[str, Any] = {
+        "sequence": 0,
+        "scale": "CGM",
+        "halo": "cgm-488530",
+        "projection": "perspective",
+        "depth_bounds": {"start_dist": 0.0, "dist_max": 1.0},
+        "camera": {
+            "preset": "iso",
+            "projection": "perspective",
+            "fov": 45.0,
+            "azimuth": 38.0,
+            "elevation": 26.0,
+            "distance": 1.85,
+            "start_dist": 0.0,
+            "dist_max": 1.0,
+        },
+        "capabilities": {
+            "projection_bounds_supported": True,
+            "roi_bundle_supported": True,
+            "ions_supported": 16,
+        },
+    }
+
+    def _send_server_text(conn: socket.socket, text: str) -> None:
+        data = text.encode("utf-8")
+        hdr = bytearray([0x81])
+        if len(data) < 126:
+            hdr.append(len(data))
+        elif len(data) < 65536:
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", len(data)))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", len(data)))
+        conn.sendall(bytes(hdr) + data)
+
+    def _recv_exact(conn: socket.socket, n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = conn.recv(n - len(buf))
+            if not chunk:
+                raise EOFError
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _serve_once() -> None:
+        conn, _ = server_sock.accept()
+        try:
+            raw = b""
+            while b"\r\n\r\n" not in raw:
+                raw += conn.recv(4096)
+            key = ""
+            for line in raw.decode("latin-1").split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            accept = base64.b64encode(
+                hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()
+            ).decode("ascii")
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                ).encode("ascii")
+            )
+            while True:
+                try:
+                    b1, b2 = _recv_exact(conn, 2)
+                except EOFError:
+                    break
+                opcode = b1 & 0x0F
+                if opcode == 0x8:
+                    break
+                length = b2 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", _recv_exact(conn, 2))[0]
+                mask = _recv_exact(conn, 4) if (b2 & 0x80) else b""
+                payload = _recv_exact(conn, length)
+                if mask:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                req = json.loads(payload.decode("utf-8"))
+                rid = req["id"]
+                method = req["method"]
+                params = req.get("params") or {}
+                if method == "get_state":
+                    resp = {"jsonrpc": "2.0", "id": rid, "result": state}
+                elif method == "set_projection_bounds":
+                    seq = params.get("sequence")
+                    if seq is not None and seq <= state["sequence"]:
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "error": {"code": -32001, "message": "Superseded"},
+                        }
+                    else:
+                        state["depth_bounds"] = {
+                            "start_dist": params["start_dist"],
+                            "dist_max": params["dist_max"],
+                        }
+                        state["sequence"] = seq if seq is not None else state["sequence"] + 1
+                        resp = {
+                            "jsonrpc": "2.0",
+                            "id": rid,
+                            "result": {
+                                "status": "ok",
+                                "sequence": state["sequence"],
+                                "depth_bounds": state["depth_bounds"],
+                            },
+                        }
+                elif method == "get_frame":
+                    vals = struct.pack("<4f", -3.5, -2.1, -1.0, -4.2)
+                    wts = struct.pack("<4f", 1.0, 2.0, 3.0, 4.0)
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "result": {
+                            "status": "ok",
+                            "sequence": state["sequence"],
+                            "nx": 2,
+                            "ny": 2,
+                            "value_f32_b64": base64.b64encode(vals).decode("ascii"),
+                            "weight_f32_b64": base64.b64encode(wts).decode("ascii"),
+                        },
+                    }
+                else:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": rid,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                _send_server_text(conn, json.dumps(resp))
+        finally:
+            conn.close()
+            server_sock.close()
+
+    t = threading.Thread(target=_serve_once, daemon=True)
+    t.start()
+
+    with CosmicGasLiveClient(f"ws://127.0.0.1:{port}/ws/live") as client:
+        st = client.get_state()
+        assert st["capabilities"]["projection_bounds_supported"] is True
+        assert st["capabilities"]["ions_supported"] == 16
+
+        res = client.set_projection_bounds(0.15, 0.85, sequence=2)
+        assert res["sequence"] == 2
+        assert abs(res["depth_bounds"]["start_dist"] - 0.15) < 1e-9
+
+        superseded = False
+        try:
+            client.set_projection_bounds(0.2, 0.7, sequence=1)
+        except LiveRpcError as err:
+            superseded = err.is_superseded
+        assert superseded, "Expected Superseded error on stale sequence"
+
+        frame = client.get_frame(nx=2, ny=2)
+        assert len(frame["value"]) == 4
+        assert abs(frame["value"][0] - (-3.5)) < 1e-5
+        assert abs(frame["weight"][3] - 4.0) < 1e-5
+
+    t.join(timeout=2.0)
+
+
+def _run_live_self_test(url: str, token: str | None) -> None:
+    with CosmicGasLiveClient(url, token=token) as client:
+        st = client.get_state()
+        caps = st.get("capabilities") or {}
+        assert caps.get("projection_bounds_supported") is True, f"Bad capabilities: {caps}"
+        assert caps.get("roi_bundle_supported") is True, f"Bad capabilities: {caps}"
+        assert caps.get("ions_supported") == 16, f"Bad ions_supported: {caps}"
+
+        seq0 = int(st.get("sequence", 0))
+        upd = client.set_projection_bounds(0.15, 0.85, sequence=seq0 + 2)
+        assert upd["sequence"] == seq0 + 2
+        assert abs(upd["depth_bounds"]["start_dist"] - 0.15) < 1e-9
+        assert abs(upd["depth_bounds"]["dist_max"] - 0.85) < 1e-9
+
+        superseded = False
+        try:
+            client.set_projection_bounds(0.25, 0.75, sequence=seq0 + 1)
+        except LiveRpcError as err:
+            superseded = err.is_superseded
+        assert superseded, "Expected Superseded error on stale sequence"
+
+        cam = client.set_camera(projection="ortho", fov=38.0, preset="edge-on")
+        assert cam["projection"] == "ortho"
+
+        frame = client.get_frame(nx=8, ny=8, components=("value", "weight"))
+        assert frame["nx"] == 8 and frame["ny"] == 8
+        assert len(frame["value"]) == 64
+        assert len(frame["weight"]) == 64
+
+        # Restore defaults cleanly
+        client.set_projection_bounds(0.0, 1.0)
+        client.set_camera(projection="perspective", fov=45.0, preset="reset")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Cosmic Gas Studio Live JSON-RPC 2.0 WebSocket Client"
+    )
+    parser.add_argument(
+        "--url",
+        default=None,
+        help="Live WebSocket URL (e.g. ws://127.0.0.1:8790/ws/live). Omit in --self-test for offline mock.",
+    )
+    parser.add_argument(
+        "--token",
+        default=None,
+        help="Optional CGS_LIVE_TOKEN bearer secret (defaults to CGS_LIVE_TOKEN env var).",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run self-test against --url (or standalone loopback mock if --url omitted).",
+    )
+    args = parser.parse_args()
+
+    if args.self_test:
+        if args.url:
+            _run_live_self_test(args.url, args.token)
+            print(f"PASS: live self-test succeeded against {args.url}")
+        else:
+            _run_offline_mock_self_test()
+            print("PASS: standalone offline RFC 6455 + JSON-RPC self-test succeeded")
+        return 0
+
+    target = args.url or "ws://127.0.0.1:8790/ws/live"
+    with CosmicGasLiveClient(target, token=args.token) as client:
+        print(json.dumps(client.get_state(), indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

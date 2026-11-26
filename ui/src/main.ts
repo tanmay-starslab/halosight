@@ -6,18 +6,26 @@ import {
   getPhysicalRayBounds,
   openNativeSnapshot,
 } from './api/client';
+import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { PerfHud } from './components/PerfHud';
+import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
-import { Viewport3D, type CameraPreset, type RayPickResult } from './components/Viewport3D';
+import {
+  Viewport3D,
+  type CameraPreset,
+  type ProjectionMode,
+  type RayPickResult,
+  type RoiSelectionResult,
+} from './components/Viewport3D';
 import { CATALOG_OBJECTS } from './data/catalog';
 import {
   formatObservatoryWindow,
@@ -848,6 +856,18 @@ function bootstrap(): void {
   const helpModal = new HelpModal();
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
+  const roiBundlePanel = new RoiBundlePanel({
+    getActiveObject: () => store.get().activeObject,
+    getEngineMode: () => store.get().engineMode,
+    getHostedSightlines: () => spectra.getAnalysisView().getActiveCatalogEntries(),
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    onClose: () => {
+      roiModeActive = false;
+      viewport.setRoiMode(false);
+    },
+  });
+  let roiModeActive = false;
+  let activeProjectionMode: ProjectionMode = 'persp';
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1168,6 +1188,110 @@ function bootstrap(): void {
     viewport.setCameraPreset(preset);
   };
 
+  const toggleRoiProbe = () => {
+    const next = !roiModeActive;
+    roiModeActive = next;
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setRoiMode(next);
+    if (next) {
+      roiBundlePanel.setActiveObject(store.get().activeObject, store.get().engineMode);
+      roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
+      roiBundlePanel.open();
+      showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
+    } else {
+      showToast('3D ROI Probe paused');
+    }
+  };
+
+  const toggleProjectionMode = () => {
+    const next: ProjectionMode = activeProjectionMode === 'ortho' ? 'persp' : 'ortho';
+    activeProjectionMode = next;
+    uisfx.play('select');
+    viewport.setProjection(next);
+    liveRpcClient.pushUiState({ projection: next === 'ortho' ? 'ortho' : 'perspective' });
+    showToast(
+      next === 'ortho' ? 'Orthographic 3D Camera' : 'Perspective 3D Camera',
+      next === 'ortho' ? 'Zero-parallax parallel projection' : 'Perspective FOV projection',
+    );
+  };
+
+  const resetDepthSlab = () => {
+    uisfx.play('click');
+    viewport.setDepthBounds(0, 1);
+    liveRpcClient.pushUiState({ start_dist: 0, dist_max: 1 });
+    showToast('Reset 3D depth slab', 'Full range 0% to 100%');
+  };
+
+  const expandRoiBinsToSamples = (roi: RoiSelectionResult): number[] | undefined => {
+    const stats = roi.stats;
+    if (!stats || !Array.isArray(stats.bins) || stats.bins.length === 0) return undefined;
+    const total = stats.bins.reduce((acc, c) => acc + (Number.isFinite(c) && c > 0 ? c : 0), 0);
+    if (total <= 0) return undefined;
+    const lo = Number.isFinite(stats.fieldLo) ? stats.fieldLo : 0;
+    const hi = Number.isFinite(stats.fieldHi) && stats.fieldHi > lo ? stats.fieldHi : lo + 1;
+    const nBins = stats.bins.length;
+    const targetCount = Math.min(total, 1200);
+    const scale = targetCount / total;
+    const out: number[] = [];
+    for (let i = 0; i < nBins; i += 1) {
+      const rawCount = stats.bins[i];
+      if (!Number.isFinite(rawCount) || rawCount <= 0) continue;
+      const count = Math.max(1, Math.round(rawCount * scale));
+      const b0 = lo + (i / nBins) * (hi - lo);
+      const b1 = lo + ((i + 1) / nBins) * (hi - lo);
+      for (let k = 0; k < count; k += 1) {
+        const frac = (k + 0.5) / count;
+        out.push(b0 + frac * (b1 - b0));
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  const handleViewportRoiSelected = (roi: RoiSelectionResult) => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const halfPhys = Math.max(1e-3, obj.boxSize * 0.5);
+    const nxMin = Math.min(roi.nx0, roi.nx1);
+    const nxMax = Math.max(roi.nx0, roi.nx1);
+    const nyMin = Math.min(roi.ny0, roi.ny1);
+    const nyMax = Math.max(roi.ny0, roi.ny1);
+
+    const cx = 0.5 * (nxMin + nxMax) * halfPhys;
+    const cy = 0.5 * (nyMin + nyMax) * halfPhys;
+    const wSpan =
+      typeof roi.widthKpc === 'number' && Number.isFinite(roi.widthKpc) && roi.widthKpc > 0
+        ? roi.widthKpc
+        : Math.max(1e-3, (nxMax - nxMin) * halfPhys);
+    const hSpan =
+      typeof roi.heightKpc === 'number' && Number.isFinite(roi.heightKpc) && roi.heightKpc > 0
+        ? roi.heightKpc
+        : Math.max(1e-3, (nyMax - nyMin) * halfPhys);
+
+    const db0 = Array.isArray(roi.depthBounds) && Number.isFinite(roi.depthBounds[0]) ? roi.depthBounds[0] : 0;
+    const db1 = Array.isArray(roi.depthBounds) && Number.isFinite(roi.depthBounds[1]) ? roi.depthBounds[1] : 1;
+
+    const payload: RoiBoxPayload = {
+      x0_kpc: cx - wSpan * 0.5,
+      x1_kpc: cx + wSpan * 0.5,
+      y0_kpc: cy - hSpan * 0.5,
+      y1_kpc: cy + hSpan * 0.5,
+      depth_start_frac: db0,
+      depth_end_frac: db1,
+      pixelValues: expandRoiBinsToSamples(roi),
+      fieldLabel: roi.field || st.activeField || 'log nH',
+      fieldUnit: roi.mode === 'emission' ? 'log SB' : 'dex',
+    };
+
+    roiBundlePanel.setActiveObject(obj, st.engineMode);
+    roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
+    roiBundlePanel.setRoiBox(payload, { openPanel: true });
+    uisfx.play('popover-open');
+    showToast(
+      'ROI Probe updated',
+      `${wSpan.toFixed(0)} × ${hSpan.toFixed(0)} ${obj.unit}`,
+    );
+  };
+
   const copy12IonLatexTable = () => {
     void spectra.copyLatexTable().then(() => {
       showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
@@ -1273,6 +1397,7 @@ function bootstrap(): void {
   };
 
   viewport.onRayPick(handleViewportRayPick);
+  viewport.onRoiSelected(handleViewportRoiSelected);
 
   const palette = new CommandPalette(
     () => {
@@ -1284,6 +1409,9 @@ function bootstrap(): void {
       onOpenExport: () => openExportStudio('figure'),
       onTogglePerfHud: togglePerfHud,
       onCameraPreset: applyCameraPreset,
+      onToggleRoiProbe: toggleRoiProbe,
+      onToggleProjection: toggleProjectionMode,
+      onResetDepthSlab: resetDepthSlab,
       onCopyLatexTable: copy12IonLatexTable,
       onOpenShortcuts: toggleShortcutsModal,
       onHistoryBack: navigateHistoryBack,
@@ -1502,9 +1630,11 @@ function bootstrap(): void {
     exportModal.el,
     shortcutsModal.el,
     perfHud.el,
+    roiBundlePanel.el,
   );
 
   installModalFocusTrap();
+  initLiveRpcSync();
 
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
@@ -1514,6 +1644,30 @@ function bootstrap(): void {
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
+  });
+  window.addEventListener('cgs:roi-mode-state', (ev) => {
+    const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
+    if (detail && typeof detail.active === 'boolean') {
+      roiModeActive = detail.active;
+    }
+  });
+  window.addEventListener('cgs:projection-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ mode?: string } | null>).detail;
+    if (detail && typeof detail.mode === 'string') {
+      activeProjectionMode = detail.mode === 'ortho' ? 'ortho' : 'persp';
+      liveRpcClient.pushUiState({
+        projection: activeProjectionMode === 'ortho' ? 'ortho' : 'perspective',
+      });
+    }
+  });
+  window.addEventListener('cgs:depth-bounds-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ startFrac?: number; endFrac?: number } | null>).detail;
+    if (detail && Number.isFinite(detail.startFrac) && Number.isFinite(detail.endFrac)) {
+      liveRpcClient.pushUiState({
+        start_dist: Number(detail.startFrac),
+        dist_max: Number(detail.endFrac),
+      });
+    }
   });
   window.addEventListener('cgs:ion-selected', (ev) => {
     const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
@@ -1550,6 +1704,7 @@ function bootstrap(): void {
       if (!isLocal) {
         spectra.getAnalysisView().setLosProfile(null);
       }
+      roiBundlePanel.setActiveObject(state.activeObject, state.engineMode);
     }
     if (changed.has('activeObject') || changed.has('activeScale')) {
       history.push({
@@ -1722,6 +1877,11 @@ function bootstrap(): void {
         exportModal.close();
         return;
       }
+      if (roiBundlePanel.isVisible()) {
+        uisfx.play('popover-close');
+        roiBundlePanel.close();
+        return;
+      }
       if (e.fromIframe) {
         const zoomClose = document.querySelector<HTMLButtonElement>(
           '.ion-zoom-backdrop.open [data-action="close"]',
@@ -1888,6 +2048,9 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
       e.preventDefault();
       void copyShareableLink();
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'b') {
+      e.preventDefault();
+      toggleRoiProbe();
     }
   };
 

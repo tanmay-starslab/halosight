@@ -10,6 +10,59 @@ const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
+export type ProjectionMode = 'persp' | 'ortho';
+
+export interface DepthBounds {
+  startFrac: number;
+  endFrac: number;
+}
+
+export interface ColorbarAutoRangeOptions {
+  auto?: boolean;
+  sigmaClip?: boolean;
+  smooth?: boolean;
+  snap?: boolean;
+}
+
+export interface RoiPixelStats {
+  sampleCount: number;
+  nonBgCount: number;
+  min: number;
+  max: number;
+  mean: number;
+  std: number;
+  p16: number;
+  p50: number;
+  p84: number;
+  sigmaClipMean: number;
+  sigmaClipStd: number;
+  bins: number[];
+  fieldLo: number;
+  fieldHi: number;
+  fieldMean: number;
+  fieldP50: number;
+  fieldP16: number;
+  fieldP84: number;
+}
+
+export interface RoiSelectionResult {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  nx0: number;
+  ny0: number;
+  nx1: number;
+  ny1: number;
+  widthKpc?: number;
+  heightKpc?: number;
+  depthBounds?: [number, number];
+  projection?: ProjectionMode;
+  fov?: number;
+  field?: string;
+  mode?: string;
+  stats?: RoiPixelStats;
+}
 
 export interface RayPickResult {
   nx: number;
@@ -39,7 +92,7 @@ function ensureCameraPresetStyles(): void {
 .cgs-cam-preset-pill {
   position: absolute;
   left: 12px;
-  top: 200px;
+  top: 246px;
   z-index: 15;
   display: flex;
   flex-direction: column;
@@ -162,12 +215,18 @@ export class Viewport3D {
   private ignoreNextOrbitSync = false;
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private pendingCameraPreset: CameraPreset | null = null;
+  private pendingDepthBounds: DepthBounds | null = null;
+  private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
+  private pendingFov: number | null = null;
+  private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
+  private pendingRoiMode: boolean | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
@@ -179,6 +238,12 @@ export class Viewport3D {
   >();
   private onMessageBound: (ev: MessageEvent) => void;
   private onHighlightVelocityBound: (ev: Event) => void;
+  private onDepthBoundsEventBound: (ev: Event) => void;
+  private onProjectionEventBound: (ev: Event) => void;
+  private onFovEventBound: (ev: Event) => void;
+  private onColorbarAutoRangeEventBound: (ev: Event) => void;
+  private onRoiModeEventBound: (ev: Event) => void;
+  private onSelectRoiEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -191,6 +256,48 @@ export class Viewport3D {
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
+
+    this.onDepthBoundsEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ startFrac?: number; endFrac?: number; near?: number; far?: number } | null>).detail;
+      if (!d) return;
+      const s = Number.isFinite(Number(d.startFrac)) ? Number(d.startFrac) : Number(d.near ?? 0);
+      const e = Number.isFinite(Number(d.endFrac)) ? Number(d.endFrac) : Number(d.far ?? 1);
+      this.setDepthBounds(s, e);
+    };
+    window.addEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
+
+    this.onProjectionEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ mode?: string; fov?: number } | null>).detail;
+      if (!d || typeof d.mode !== 'string') return;
+      const mode: ProjectionMode = d.mode === 'ortho' || d.mode === 'orthographic' ? 'ortho' : 'persp';
+      this.setProjection(mode, Number.isFinite(Number(d.fov)) ? Number(d.fov) : undefined);
+    };
+    window.addEventListener('cgs:set-projection', this.onProjectionEventBound);
+
+    this.onFovEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ fov?: number } | null>).detail;
+      if (d && Number.isFinite(Number(d.fov))) this.setFov(Number(d.fov));
+    };
+    window.addEventListener('cgs:set-fov', this.onFovEventBound);
+
+    this.onColorbarAutoRangeEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<ColorbarAutoRangeOptions | null>).detail;
+      if (d) this.setColorbarAutoRange(d);
+    };
+    window.addEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
+
+    this.onRoiModeEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ active?: boolean } | null>).detail;
+      if (d && typeof d.active === 'boolean') this.setRoiMode(d.active);
+    };
+    window.addEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
+
+    this.onSelectRoiEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ nx0?: number; ny0?: number; nx1?: number; ny1?: number } | null>).detail;
+      if (!d) return;
+      this.selectRoi(Number(d.nx0 ?? -0.25), Number(d.ny0 ?? -0.25), Number(d.nx1 ?? 0.25), Number(d.ny1 ?? 0.25));
+    };
+    window.addEventListener('cgs:select-roi', this.onSelectRoiEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -386,7 +493,7 @@ export class Viewport3D {
     // Left-docked camera rail (left: 12px, width: 48px) always clears the left-docked
     // controls drawer (left: 68px); hide only if viewport height cannot fit the vertical rail.
     const height = this.el.clientHeight || 0;
-    const hideForTinyHeight = height > 0 && height < 340;
+    const hideForTinyHeight = height > 0 && height < 390;
     this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
@@ -457,6 +564,31 @@ export class Viewport3D {
       const preset = this.pendingCameraPreset;
       this.pendingCameraPreset = null;
       this.post({ type: 'cgs:camera-preset', preset, silent: true });
+    }
+    if (this.pendingDepthBounds) {
+      const db = this.pendingDepthBounds;
+      this.pendingDepthBounds = null;
+      this.post({ type: 'cgs:set-depth-bounds', startFrac: db.startFrac, endFrac: db.endFrac });
+    }
+    if (this.pendingProjection) {
+      const proj = this.pendingProjection;
+      this.pendingProjection = null;
+      this.post({ type: 'cgs:set-projection', mode: proj.mode, fov: proj.fov });
+    }
+    if (this.pendingFov !== null) {
+      const fov = this.pendingFov;
+      this.pendingFov = null;
+      this.post({ type: 'cgs:set-fov', fov });
+    }
+    if (this.pendingColorbarAutoRange) {
+      const cb = this.pendingColorbarAutoRange;
+      this.pendingColorbarAutoRange = null;
+      this.post({ type: 'cgs:colorbar-autorange', ...cb });
+    }
+    if (this.pendingRoiMode !== null) {
+      const active = this.pendingRoiMode;
+      this.pendingRoiMode = null;
+      this.post({ type: 'cgs:set-roi-mode', active, silent: true });
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
@@ -606,6 +738,48 @@ export class Viewport3D {
     } else if (msg.type === 'cgs-drawer-state') {
       this.drawerOpen = Boolean(msg.open);
       this.updatePresetPillVisibility();
+    } else if (msg.type === 'cgs:roi-selected') {
+      const nx0 = Number(msg.nx0);
+      const ny0 = Number(msg.ny0);
+      const nx1 = Number(msg.nx1);
+      const ny1 = Number(msg.ny1);
+      if (Number.isFinite(nx0) && Number.isFinite(ny0) && Number.isFinite(nx1) && Number.isFinite(ny1)) {
+        const roi: RoiSelectionResult = {
+          x0: Number(msg.x0) || 0,
+          y0: Number(msg.y0) || 0,
+          x1: Number(msg.x1) || 0,
+          y1: Number(msg.y1) || 0,
+          nx0,
+          ny0,
+          nx1,
+          ny1,
+          widthKpc: Number.isFinite(Number(msg.widthKpc)) ? Number(msg.widthKpc) : undefined,
+          heightKpc: Number.isFinite(Number(msg.heightKpc)) ? Number(msg.heightKpc) : undefined,
+          depthBounds: Array.isArray(msg.depthBounds) && msg.depthBounds.length === 2
+            ? [Number(msg.depthBounds[0]) || 0, Number(msg.depthBounds[1]) || 1]
+            : undefined,
+          projection: msg.projection === 'ortho' ? 'ortho' : 'persp',
+          fov: Number.isFinite(Number(msg.fov)) ? Number(msg.fov) : undefined,
+          field: typeof msg.field === 'string' ? msg.field : undefined,
+          mode: typeof msg.mode === 'string' ? msg.mode : undefined,
+          stats: msg.stats && typeof msg.stats === 'object' ? (msg.stats as RoiPixelStats) : undefined,
+        };
+        for (const cb of this.roiListeners) {
+          try {
+            cb(roi);
+          } catch {
+            // isolate ROI listeners
+          }
+        }
+        window.dispatchEvent(new CustomEvent<RoiSelectionResult>('cgs:roi-selected', { detail: roi }));
+      }
+    } else if (
+      msg.type === 'cgs:roi-mode-state' ||
+      msg.type === 'cgs:depth-bounds-changed' ||
+      msg.type === 'cgs:projection-changed' ||
+      msg.type === 'cgs:colorbar-autorange-changed'
+    ) {
+      window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     }
   }
 
@@ -628,6 +802,68 @@ export class Viewport3D {
     return () => {
       this.rayPickListeners.delete(cb);
     };
+  }
+
+  onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {
+    this.roiListeners.add(cb);
+    return () => {
+      this.roiListeners.delete(cb);
+    };
+  }
+
+  setDepthBounds(startFrac: number, endFrac: number): void {
+    const s = Math.max(0, Math.min(0.99, Number.isFinite(startFrac) ? startFrac : 0));
+    const e = Math.max(s + 0.01, Math.min(1, Number.isFinite(endFrac) ? endFrac : 1));
+    if (!this.iframeReady) {
+      this.pendingDepthBounds = { startFrac: s, endFrac: e };
+      return;
+    }
+    this.pendingDepthBounds = null;
+    this.post({ type: 'cgs:set-depth-bounds', startFrac: s, endFrac: e });
+  }
+
+  setProjection(mode: ProjectionMode, fov?: number): void {
+    const next: ProjectionMode = mode === 'ortho' ? 'ortho' : 'persp';
+    const nextFov = fov !== undefined && Number.isFinite(fov) ? Math.max(15, Math.min(90, fov)) : undefined;
+    if (!this.iframeReady) {
+      this.pendingProjection = { mode: next, fov: nextFov };
+      return;
+    }
+    this.pendingProjection = null;
+    this.post({ type: 'cgs:set-projection', mode: next, ...(nextFov !== undefined ? { fov: nextFov } : {}) });
+  }
+
+  setFov(fov: number): void {
+    const v = Math.max(15, Math.min(90, Number.isFinite(fov) ? fov : 22));
+    if (!this.iframeReady) {
+      this.pendingFov = v;
+      return;
+    }
+    this.pendingFov = null;
+    this.post({ type: 'cgs:set-fov', fov: v });
+  }
+
+  setColorbarAutoRange(opts: ColorbarAutoRangeOptions): void {
+    if (!this.iframeReady) {
+      this.pendingColorbarAutoRange = { ...opts };
+      return;
+    }
+    this.pendingColorbarAutoRange = null;
+    this.post({ type: 'cgs:colorbar-autorange', ...opts });
+  }
+
+  setRoiMode(active: boolean): void {
+    const next = Boolean(active);
+    if (!this.iframeReady) {
+      this.pendingRoiMode = next;
+      return;
+    }
+    this.pendingRoiMode = null;
+    this.post({ type: 'cgs:set-roi-mode', active: next });
+  }
+
+  selectRoi(nx0: number, ny0: number, nx1: number, ny1: number): void {
+    this.post({ type: 'cgs:select-roi', nx0, ny0, nx1, ny1 });
   }
 
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
@@ -690,8 +926,19 @@ export class Viewport3D {
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
+    window.removeEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
+    window.removeEventListener('cgs:set-projection', this.onProjectionEventBound);
+    window.removeEventListener('cgs:set-fov', this.onFovEventBound);
+    window.removeEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
+    window.removeEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
+    window.removeEventListener('cgs:select-roi', this.onSelectRoiEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
+    this.pendingDepthBounds = null;
+    this.pendingProjection = null;
+    this.pendingFov = null;
+    this.pendingColorbarAutoRange = null;
+    this.pendingRoiMode = null;
     this.activeCameraPreset = null;
     this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
@@ -701,6 +948,7 @@ export class Viewport3D {
     this.pendingCaptures.clear();
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
+    this.roiListeners.clear();
     this.telemetrySubscribed = false;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
