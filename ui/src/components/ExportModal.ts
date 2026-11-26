@@ -1,9 +1,17 @@
+import {
+  computeRadialEnsembleStats,
+  copyTextToClipboard,
+  formatRadialEnsembleCsv,
+  formatRadialEnsembleLatex,
+  type EnsembleSightlineSample,
+  type RadialEnsembleStats,
+} from '../lib/kinematics';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 export type ExportTheme = 'dark' | 'light';
 export type ExportResolution = 2 | 3;
-export type ExportModalMode = 'figure' | 'session';
+export type ExportModalMode = 'figure' | 'ensemble' | 'session';
 
 export interface ExportContext {
   scale: string;
@@ -530,6 +538,159 @@ function ensureExportModalStyles(): void {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    .export-ensemble-card {
+      display: flex;
+      flex-direction: column;
+      gap: 11px;
+      padding: 13px 14px;
+      border: 1px solid var(--border-hairline);
+      border-radius: 11px;
+      background: var(--bg-canvas);
+    }
+    .export-ensemble-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .export-ensemble-title {
+      font-size: 13.5px;
+      font-weight: 650;
+      color: var(--text-primary);
+      letter-spacing: -0.01em;
+    }
+    .export-ensemble-badge {
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 6px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      white-space: nowrap;
+    }
+    .export-ensemble-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px 14px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+    }
+    .export-ensemble-field {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .export-ensemble-field-label {
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .export-ensemble-select,
+    .export-ensemble-input {
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-size: 12px;
+      font-weight: 600;
+      outline: none;
+    }
+    .export-ensemble-select:focus,
+    .export-ensemble-input:focus {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 2px var(--focus-ring-soft);
+    }
+    .export-ensemble-input {
+      width: 78px;
+    }
+    .export-ensemble-table-wrap {
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+      overflow-x: auto;
+      background: var(--bg-surface-solid);
+    }
+    .export-ensemble-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    .export-ensemble-table th,
+    .export-ensemble-table td {
+      padding: 6px 10px;
+      text-align: right;
+      border-bottom: 1px solid var(--border-hairline);
+      white-space: nowrap;
+    }
+    .export-ensemble-table th:first-child,
+    .export-ensemble-table td:first-child {
+      text-align: left;
+    }
+    .export-ensemble-table thead th {
+      font-size: 11px;
+      font-weight: 650;
+      color: var(--text-muted);
+      background: var(--bg-surface-2);
+    }
+    .export-ensemble-table tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .export-ensemble-table tfoot td {
+      font-weight: 650;
+      color: var(--text-primary);
+      border-top: 1px solid var(--border-strong);
+      border-bottom: none;
+      background: var(--bg-surface-2);
+    }
+    .export-ensemble-latex-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .export-ensemble-latex-cap {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+    .export-ensemble-latex {
+      margin: 0;
+      padding: 9px 11px;
+      max-height: 146px;
+      overflow: auto;
+      border-radius: 8px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-solid);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+      white-space: pre;
+      user-select: text;
+    }
+    .export-ensemble-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .export-ensemble-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -541,6 +702,7 @@ export class ExportModal {
   private cardEl!: HTMLElement;
   private subtitleEl!: HTMLElement;
   private figurePanelEl!: HTMLElement;
+  private ensemblePanelEl!: HTMLElement;
   private sessionPanelEl!: HTMLElement;
   private previewCanvas!: HTMLCanvasElement;
   private previewOverlayEl!: HTMLElement;
@@ -550,6 +712,16 @@ export class ExportModal {
   private exportCatalogBtn!: HTMLButtonElement;
   private catalogStatusEl!: HTMLElement;
   private catalogMetaEl!: HTMLElement;
+  private ensembleBadgeEl!: HTMLElement;
+  private ensembleIonSelectEl!: HTMLSelectElement;
+  private ensembleThreshInputEl!: HTMLInputElement;
+  private ensembleMaxBInputEl!: HTMLInputElement;
+  private ensembleBinsSelectEl!: HTMLSelectElement;
+  private ensembleTableBodyEl!: HTMLElement;
+  private ensembleTableFootEl!: HTMLElement;
+  private ensembleLatexPreEl!: HTMLElement;
+  private ensembleStatusEl!: HTMLElement;
+  private ensembleCopyLatexBtn!: HTMLButtonElement;
   private sessionSummaryEl!: HTMLElement;
   private sessionStatusEl!: HTMLElement;
   private fileInputEl!: HTMLInputElement;
@@ -558,6 +730,11 @@ export class ExportModal {
   private activeMode: ExportModalMode = 'figure';
   private figureTheme: ExportTheme = 'dark';
   private resolution: ExportResolution = 2;
+  private ensembleIon = 'OVI';
+  private ensembleThreshold = 13.5;
+  private ensembleMaxBKpc: number | null = null;
+  private ensembleBinCount = 5;
+  private ensembleCopyTimer: number | null = null;
   private previewReqId = 0;
   private cached3dDataUrl: string | null = null;
   private cached3dImg: HTMLImageElement | null = null;
@@ -605,6 +782,13 @@ export class ExportModal {
                 aria-selected="true"
                 data-export-mode="figure"
               >Publication Figure</button>
+              <button
+                type="button"
+                class="export-mode-btn"
+                role="tab"
+                aria-selected="false"
+                data-export-mode="ensemble"
+              >Halo Ensemble</button>
               <button
                 type="button"
                 class="export-mode-btn"
@@ -698,6 +882,124 @@ export class ExportModal {
           <section
             class="export-panel"
             role="tabpanel"
+            aria-label="Halo Ensemble Table"
+            data-export-panel="ensemble"
+            hidden
+          >
+            <div class="export-ensemble-card" data-halo-ensemble-card>
+              <div class="export-ensemble-head">
+                <div class="export-ensemble-title">Halo Ensemble Table</div>
+                <span class="export-ensemble-badge mono" data-ensemble-badge>0 sightlines</span>
+              </div>
+
+              <div class="export-ensemble-controls">
+                <label class="export-ensemble-field">
+                  <span class="export-ensemble-field-label">Ion</span>
+                  <select class="export-ensemble-select mono" data-ensemble-ion aria-label="Ensemble ion">
+                    <option value="OVI">OVI</option>
+                  </select>
+                </label>
+
+                <label class="export-ensemble-field">
+                  <span class="export-ensemble-field-label">log N &ge;</span>
+                  <input
+                    type="number"
+                    class="export-ensemble-input mono"
+                    data-ensemble-thresh
+                    value="13.5"
+                    step="0.25"
+                    min="8"
+                    max="22"
+                    aria-label="Covering fraction column density threshold"
+                  />
+                </label>
+
+                <label class="export-ensemble-field">
+                  <span class="export-ensemble-field-label">Max b [kpc]</span>
+                  <input
+                    type="number"
+                    class="export-ensemble-input mono"
+                    data-ensemble-max-b
+                    placeholder="All"
+                    step="10"
+                    min="0"
+                    aria-label="Optional maximum impact parameter in kpc"
+                  />
+                </label>
+
+                <label class="export-ensemble-field">
+                  <span class="export-ensemble-field-label">Bins</span>
+                  <select class="export-ensemble-select mono" data-ensemble-bins aria-label="Radial bin count">
+                    <option value="4">4 bins</option>
+                    <option value="5" selected>5 bins</option>
+                    <option value="6">6 bins</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="export-ensemble-table-wrap">
+                <table class="export-ensemble-table mono" data-ensemble-table>
+                  <thead>
+                    <tr>
+                      <th>b [kpc]</th>
+                      <th>N<sub>rays</sub></th>
+                      <th>Median log N</th>
+                      <th>IQR [p<sub>25</sub>, p<sub>75</sub>]</th>
+                      <th>f<sub>c</sub> (68% Wilson CI)</th>
+                    </tr>
+                  </thead>
+                  <tbody data-ensemble-tbody></tbody>
+                  <tfoot data-ensemble-tfoot></tfoot>
+                </table>
+              </div>
+
+              <div class="export-ensemble-latex-wrap">
+                <div class="export-ensemble-latex-cap">
+                  <span>ApJ AASTeX deluxetable Preview</span>
+                  <span class="mono">68% Wilson CI</span>
+                </div>
+                <pre class="export-ensemble-latex" data-ensemble-latex-preview></pre>
+              </div>
+
+              <div class="export-ensemble-actions">
+                <div class="export-ensemble-btn-row">
+                  <button
+                    type="button"
+                    class="primary-btn"
+                    style="height:29px;padding:0 12px;font-size:12px;"
+                    data-ensemble-copy-latex
+                    title="Copy ready-to-paste ApJ deluxetable LaTeX to clipboard"
+                  >Copy ApJ LaTeX</button>
+                  <button
+                    type="button"
+                    class="mini-pill-btn"
+                    style="height:29px;padding:0 11px;font-size:12px;"
+                    data-ensemble-download-tex
+                    title="Download ApJ deluxetable .tex file"
+                  >Download .tex</button>
+                  <button
+                    type="button"
+                    class="mini-pill-btn"
+                    style="height:29px;padding:0 11px;font-size:12px;"
+                    data-ensemble-download-radial-csv
+                    title="Download binned radial summary table as CSV"
+                  >Radial Stats CSV</button>
+                  <button
+                    type="button"
+                    class="mini-pill-btn"
+                    style="height:29px;padding:0 11px;font-size:12px;"
+                    data-ensemble-download-catalog-csv
+                    title="Download filtered full sightline catalog CSV"
+                  >Full Sightline Catalog CSV</button>
+                </div>
+                <span class="export-status mono" data-ensemble-status role="status" aria-live="polite"></span>
+              </div>
+            </div>
+          </section>
+
+          <section
+            class="export-panel"
+            role="tabpanel"
             aria-label="Research Session JSON"
             data-export-panel="session"
             hidden
@@ -767,6 +1069,7 @@ export class ExportModal {
     this.cardEl = this.el.querySelector('.export-card')!;
     this.subtitleEl = this.el.querySelector('[data-slot="subtitle"]')!;
     this.figurePanelEl = this.el.querySelector('[data-export-panel="figure"]')!;
+    this.ensemblePanelEl = this.el.querySelector('[data-export-panel="ensemble"]')!;
     this.sessionPanelEl = this.el.querySelector('[data-export-panel="session"]')!;
     this.previewCanvas = this.el.querySelector('[data-export-preview]')!;
     this.previewOverlayEl = this.el.querySelector('[data-slot="preview-overlay"]')!;
@@ -776,6 +1079,16 @@ export class ExportModal {
     this.exportCatalogBtn = this.el.querySelector('[data-export-catalog-csv]')!;
     this.catalogStatusEl = this.el.querySelector('[data-export-catalog-status]')!;
     this.catalogMetaEl = this.el.querySelector('[data-catalog-export-meta]')!;
+    this.ensembleBadgeEl = this.el.querySelector('[data-ensemble-badge]')!;
+    this.ensembleIonSelectEl = this.el.querySelector('[data-ensemble-ion]')!;
+    this.ensembleThreshInputEl = this.el.querySelector('[data-ensemble-thresh]')!;
+    this.ensembleMaxBInputEl = this.el.querySelector('[data-ensemble-max-b]')!;
+    this.ensembleBinsSelectEl = this.el.querySelector('[data-ensemble-bins]')!;
+    this.ensembleTableBodyEl = this.el.querySelector('[data-ensemble-tbody]')!;
+    this.ensembleTableFootEl = this.el.querySelector('[data-ensemble-tfoot]')!;
+    this.ensembleLatexPreEl = this.el.querySelector('[data-ensemble-latex-preview]')!;
+    this.ensembleStatusEl = this.el.querySelector('[data-ensemble-status]')!;
+    this.ensembleCopyLatexBtn = this.el.querySelector('[data-ensemble-copy-latex]')!;
     this.sessionSummaryEl = this.el.querySelector('[data-session-summary]')!;
     this.sessionStatusEl = this.el.querySelector('[data-session-status]')!;
     this.fileInputEl = this.el.querySelector('[data-session-load-input]')!;
@@ -794,12 +1107,68 @@ export class ExportModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.exportMode === 'session' ? 'session' : 'figure';
+        const raw = btn.dataset.exportMode;
+        const mode: ExportModalMode =
+          raw === 'session' ? 'session' : raw === 'ensemble' ? 'ensemble' : 'figure';
         if (mode !== this.activeMode) {
           uisfx.play('select');
           this.setMode(mode);
         }
       });
+    });
+
+    this.ensembleIonSelectEl.addEventListener('change', () => {
+      this.ensembleIon = this.ensembleIonSelectEl.value || 'OVI';
+      uisfx.play('select');
+      this.renderEnsemblePanel(this.opts.getContext());
+    });
+
+    this.ensembleThreshInputEl.addEventListener('input', () => {
+      const val = Number(this.ensembleThreshInputEl.value);
+      if (Number.isFinite(val)) {
+        this.ensembleThreshold = val;
+        this.renderEnsemblePanel(this.opts.getContext());
+      }
+    });
+
+    this.ensembleMaxBInputEl.addEventListener('input', () => {
+      const raw = this.ensembleMaxBInputEl.value.trim();
+      if (!raw) {
+        this.ensembleMaxBKpc = null;
+      } else {
+        const val = Number(raw);
+        this.ensembleMaxBKpc = Number.isFinite(val) && val > 0 ? val : null;
+      }
+      this.renderEnsemblePanel(this.opts.getContext());
+    });
+
+    this.ensembleBinsSelectEl.addEventListener('change', () => {
+      const n = Number(this.ensembleBinsSelectEl.value);
+      if (Number.isFinite(n) && n >= 2 && n <= 12) {
+        this.ensembleBinCount = Math.round(n);
+        uisfx.play('select');
+        this.renderEnsemblePanel(this.opts.getContext());
+      }
+    });
+
+    this.ensembleCopyLatexBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.copyEnsembleLatex();
+    });
+
+    this.el.querySelector('[data-ensemble-download-tex]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.downloadEnsembleTex();
+    });
+
+    this.el.querySelector('[data-ensemble-download-radial-csv]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.downloadEnsembleRadialCsv();
+    });
+
+    this.el.querySelector('[data-ensemble-download-catalog-csv]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.downloadEnsembleCatalogCsv();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-theme]').forEach((btn) => {
@@ -883,9 +1252,11 @@ export class ExportModal {
     this.updateHeaderSubtitle(ctx);
     this.updateFigureMetaLine();
     this.renderSessionSummary(ctx);
+    this.renderEnsemblePanel(ctx);
     this.setFigureStatus('');
     this.setSessionStatus('');
     this.setCatalogStatus('');
+    this.setEnsembleStatus('');
 
     this.openState = true;
     this.el.classList.add('open');
@@ -941,6 +1312,8 @@ export class ExportModal {
       } else {
         this.drawPreviewFromCache();
       }
+    } else if (mode === 'ensemble') {
+      this.renderEnsemblePanel(ctx);
     } else {
       this.renderSessionSummary(ctx);
     }
@@ -948,6 +1321,10 @@ export class ExportModal {
 
   dispose(): void {
     document.removeEventListener('keydown', this.onKeyDownBound, true);
+    if (this.ensembleCopyTimer !== null) {
+      window.clearTimeout(this.ensembleCopyTimer);
+      this.ensembleCopyTimer = null;
+    }
     this.el.remove();
   }
 
@@ -998,15 +1375,18 @@ export class ExportModal {
 
   private syncModeUI(): void {
     const isFigure = this.activeMode === 'figure';
+    const isEnsemble = this.activeMode === 'ensemble';
+    const isSession = this.activeMode === 'session';
     this.figurePanelEl.hidden = !isFigure;
-    this.sessionPanelEl.hidden = isFigure;
+    this.ensemblePanelEl.hidden = !isEnsemble;
+    this.sessionPanelEl.hidden = !isSession;
     this.figureStatusEl.hidden = !isFigure;
-    this.sessionStatusEl.hidden = isFigure;
+    this.sessionStatusEl.hidden = !isSession;
     const saveBtn = this.el.querySelector<HTMLButtonElement>('[data-session-save]');
     if (saveBtn) {
-      saveBtn.className = isFigure ? 'mini-pill-btn' : 'primary-btn';
-      saveBtn.style.height = isFigure ? '28px' : '';
-      saveBtn.style.padding = isFigure ? '0 11px' : '';
+      saveBtn.className = isSession ? 'primary-btn' : 'mini-pill-btn';
+      saveBtn.style.height = isSession ? '' : '28px';
+      saveBtn.style.padding = isSession ? '' : '0 11px';
     }
     this.downloadPngBtn.className = isFigure ? 'primary-btn' : 'mini-pill-btn';
     this.downloadPngBtn.style.height = isFigure ? '' : '28px';
@@ -1066,6 +1446,231 @@ export class ExportModal {
     this.catalogStatusEl.hidden = text.length === 0;
     this.catalogStatusEl.classList.toggle('is-ok', tone === 'ok');
     this.catalogStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private setEnsembleStatus(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    this.ensembleStatusEl.textContent = text;
+    this.ensembleStatusEl.classList.toggle('is-ok', tone === 'ok');
+    this.ensembleStatusEl.classList.toggle('is-error', tone === 'error');
+  }
+
+  private extractEnsembleIons(rows: Array<Record<string, string | number>>): string[] {
+    const preferredOrder = [
+      'HI',
+      'MgII',
+      'SiII',
+      'CII',
+      'SiIII',
+      'CIII',
+      'SiIV',
+      'CIV',
+      'NV',
+      'OVI',
+      'NeVIII',
+      'MgX',
+      'OVII',
+      'OVIII',
+      'NeIX',
+      'FeXVII',
+      'FeXXV',
+    ];
+    const found = new Set<string>();
+    for (const row of rows) {
+      if (!row || typeof row !== 'object') continue;
+      for (const key of Object.keys(row)) {
+        if (key.startsWith('logN_') && key.length > 5) {
+          found.add(key.slice(5));
+        }
+      }
+    }
+    const ordered: string[] = [];
+    for (const ion of preferredOrder) {
+      if (found.has(ion)) {
+        ordered.push(ion);
+        found.delete(ion);
+      }
+    }
+    for (const rest of Array.from(found).sort()) {
+      ordered.push(rest);
+    }
+    return ordered.length > 0 ? ordered : ['OVI'];
+  }
+
+  private computeEnsembleExport(ctx: ExportContext): {
+    totalRows: number;
+    filteredRows: Array<Record<string, string | number>>;
+    availableIons: string[];
+    ion: string;
+    stats: RadialEnsembleStats;
+    latex: string;
+    radialCsv: string;
+  } {
+    const allRows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
+    const availableIons = this.extractEnsembleIons(allRows);
+    if (!availableIons.includes(this.ensembleIon)) {
+      this.ensembleIon = availableIons.includes('OVI') ? 'OVI' : availableIons[0];
+    }
+    const ion = this.ensembleIon;
+    const maxB = this.ensembleMaxBKpc;
+
+    const filteredRows = allRows.filter((row) => {
+      if (!row || typeof row !== 'object') return false;
+      const bVal = Number(row.b_kpc);
+      if (!Number.isFinite(bVal) || bVal < 0) return false;
+      if (maxB !== null && bVal > maxB) return false;
+      return true;
+    });
+
+    const colKey = `logN_${ion}`;
+    const samples: EnsembleSightlineSample[] = filteredRows.map((row) => {
+      const bKpc = Number(row.b_kpc);
+      const rawLogN = row[colKey];
+      const logN =
+        rawLogN !== '' && rawLogN !== null && rawLogN !== undefined && Number.isFinite(Number(rawLogN))
+          ? Number(rawLogN)
+          : 0;
+      return { bKpc, logN };
+    });
+
+    const maxSampleB = samples.reduce((acc, s) => Math.max(acc, s.bKpc), 0);
+    const upperB =
+      maxB !== null && maxB > 0
+        ? maxB
+        : maxSampleB > 0
+          ? Math.ceil(maxSampleB / 10) * 10
+          : Math.max(50, Math.round(ctx.rVirKpc || 200));
+    const nBins = Math.max(2, Math.min(12, this.ensembleBinCount));
+    const edges = Array.from({ length: nBins + 1 }, (_, i) => (i * upperB) / nBins);
+
+    const stats = computeRadialEnsembleStats(
+      ctx.galaxyLabel,
+      ion,
+      samples,
+      edges,
+      this.ensembleThreshold,
+    );
+    const latex = formatRadialEnsembleLatex(stats);
+    const radialCsv = formatRadialEnsembleCsv(stats);
+
+    return {
+      totalRows: allRows.length,
+      filteredRows,
+      availableIons,
+      ion,
+      stats,
+      latex,
+      radialCsv,
+    };
+  }
+
+  private renderEnsemblePanel(ctx: ExportContext): void {
+    const data = this.computeEnsembleExport(ctx);
+
+    // Sync Ion dropdown options without resetting focus unnecessarily
+    const prevOpts = Array.from(this.ensembleIonSelectEl.options).map((o) => o.value);
+    const optsChanged =
+      prevOpts.length !== data.availableIons.length ||
+      prevOpts.some((v, idx) => v !== data.availableIons[idx]);
+    if (optsChanged) {
+      this.ensembleIonSelectEl.innerHTML = data.availableIons
+        .map((ion) => `<option value="${ion}">${ion}</option>`)
+        .join('');
+    }
+    if (this.ensembleIonSelectEl.value !== data.ion) {
+      this.ensembleIonSelectEl.value = data.ion;
+    }
+
+    const filterTag =
+      this.ensembleMaxBKpc !== null ? `b <= ${formatKpc(this.ensembleMaxBKpc)} kpc` : 'All impact radii';
+    this.ensembleBadgeEl.textContent = `${data.filteredRows.length} / ${data.totalRows} sightlines  |  ${filterTag}`;
+
+    const fmtBinEdge = (v: number) => (Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1));
+    const fmtFcCell = (fc: number, lo: number, hi: number) => {
+      const hiErr = Math.max(0, hi - fc);
+      const loErr = Math.max(0, fc - lo);
+      return `${fc.toFixed(2)} (+${hiErr.toFixed(2)} / -${loErr.toFixed(2)})`;
+    };
+
+    if (data.stats.bins.length === 0) {
+      this.ensembleTableBodyEl.innerHTML =
+        '<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:12px;">No sightlines available for this halo</td></tr>';
+    } else {
+      this.ensembleTableBodyEl.innerHTML = data.stats.bins
+        .map((bin) => {
+          const bStr = `${fmtBinEdge(bin.bMinKpc)}–${fmtBinEdge(bin.bMaxKpc)}`;
+          if (bin.nRays === 0 || bin.medianLogN === null || bin.p25LogN === null || bin.p75LogN === null) {
+            return `<tr><td>${bStr}</td><td>0</td><td>—</td><td>—</td><td>—</td></tr>`;
+          }
+          return `<tr><td>${bStr}</td><td>${bin.nRays}</td><td>${bin.medianLogN.toFixed(2)}</td><td>[${bin.p25LogN.toFixed(2)}, ${bin.p75LogN.toFixed(2)}]</td><td>${fmtFcCell(bin.coveringFraction, bin.fcCi68Lo, bin.fcCi68Hi)}</td></tr>`;
+        })
+        .join('');
+    }
+
+    if (
+      data.stats.totalRays === 0 ||
+      data.stats.overallMedianLogN === null ||
+      data.stats.overallP25LogN === null ||
+      data.stats.overallP75LogN === null
+    ) {
+      this.ensembleTableFootEl.innerHTML = '<tr><td>All</td><td>0</td><td>—</td><td>—</td><td>—</td></tr>';
+    } else {
+      this.ensembleTableFootEl.innerHTML = `<tr><td>All</td><td>${data.stats.totalRays}</td><td>${data.stats.overallMedianLogN.toFixed(2)}</td><td>[${data.stats.overallP25LogN.toFixed(2)}, ${data.stats.overallP75LogN.toFixed(2)}]</td><td>${fmtFcCell(data.stats.overallCoveringFraction, data.stats.overallFcCi68Lo, data.stats.overallFcCi68Hi)}</td></tr>`;
+    }
+
+    this.ensembleLatexPreEl.textContent = data.latex;
+  }
+
+  private async copyEnsembleLatex(): Promise<void> {
+    const ctx = this.opts.getContext();
+    const data = this.computeEnsembleExport(ctx);
+    const ok = await copyTextToClipboard(data.latex);
+    if (ok) {
+      this.setEnsembleStatus(`Copied ApJ deluxetable (${data.ion}) ✓`, 'ok');
+      const prev = this.ensembleCopyLatexBtn.textContent;
+      this.ensembleCopyLatexBtn.textContent = 'Copied ✓';
+      if (this.ensembleCopyTimer !== null) window.clearTimeout(this.ensembleCopyTimer);
+      this.ensembleCopyTimer = window.setTimeout(() => {
+        this.ensembleCopyLatexBtn.textContent = prev || 'Copy ApJ LaTeX';
+        this.ensembleCopyTimer = null;
+      }, 1800);
+    } else {
+      this.setEnsembleStatus('Clipboard unavailable — use Download .tex', 'error');
+    }
+  }
+
+  private downloadEnsembleTex(): void {
+    const ctx = this.opts.getContext();
+    const data = this.computeEnsembleExport(ctx);
+    const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
+    const ionSlug = sanitizeFilenameSlug(data.ion);
+    const filename = `cosmic-gas-ensemble-${slug}-${ionSlug}.tex`;
+    triggerBlobDownload(new Blob([`${data.latex}\n`], { type: 'application/x-tex;charset=utf-8' }), filename);
+    this.setEnsembleStatus(`Saved ${filename} ✓`, 'ok');
+  }
+
+  private downloadEnsembleRadialCsv(): void {
+    const ctx = this.opts.getContext();
+    const data = this.computeEnsembleExport(ctx);
+    const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
+    const ionSlug = sanitizeFilenameSlug(data.ion);
+    const filename = `cosmic-gas-radial-stats-${slug}-${ionSlug}.csv`;
+    triggerBlobDownload(new Blob([data.radialCsv], { type: 'text/csv;charset=utf-8' }), filename);
+    this.setEnsembleStatus(`Saved ${filename} ✓`, 'ok');
+  }
+
+  private downloadEnsembleCatalogCsv(): void {
+    const ctx = this.opts.getContext();
+    const data = this.computeEnsembleExport(ctx);
+    if (data.filteredRows.length === 0) {
+      this.setEnsembleStatus('No sightlines match the current max b filter', 'error');
+      return;
+    }
+    const { csv } = buildCatalogCsv(data.filteredRows);
+    const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
+    const bTag = this.ensembleMaxBKpc !== null ? `-b${Math.round(this.ensembleMaxBKpc)}kpc` : '';
+    const filename = `cosmic-gas-catalog-${slug}${bTag}.csv`;
+    triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
+    this.setEnsembleStatus(`Exported ${data.filteredRows.length} sightlines CSV ✓`, 'ok');
   }
 
   private updateCatalogMeta(ctx: ExportContext): void {

@@ -364,6 +364,297 @@ export function formatLatexTable(
   return lines.join('\n');
 }
 
+export interface EnsembleSightlineSample {
+  bKpc: number;
+  logN: number;
+}
+
+export interface RadialEnsembleBin {
+  bMinKpc: number;
+  bMaxKpc: number;
+  nRays: number;
+  nDetected: number;
+  medianLogN: number | null;
+  p25LogN: number | null;
+  p75LogN: number | null;
+  iqrLogN: number | null;
+  coveringFraction: number;
+  fcCi68Lo: number;
+  fcCi68Hi: number;
+}
+
+export interface RadialEnsembleStats {
+  haloName: string;
+  ion: string;
+  logNThreshold: number;
+  totalRays: number;
+  totalDetected: number;
+  overallMedianLogN: number | null;
+  overallP25LogN: number | null;
+  overallP75LogN: number | null;
+  overallCoveringFraction: number;
+  overallFcCi68Lo: number;
+  overallFcCi68Hi: number;
+  bins: RadialEnsembleBin[];
+}
+
+/**
+ * Exact 68% (1-sigma, z = 1.0) Wilson score confidence interval [lo, hi]
+ * for a binomial covering fraction k / n (matching `cgs_core::wilson_ci68`).
+ */
+export function wilsonCi68(k: number, n: number): [number, number] {
+  if (!(n > 0)) return [0, 0];
+  const clampedK = Math.max(0, Math.min(n, k));
+  const p = clampedK / n;
+  const z = 1.0;
+  const z2 = z * z;
+  const denom = 1.0 + z2 / n;
+  const center = (p + z2 / (2 * n)) / denom;
+  const rad = Math.sqrt(Math.max(0, (p * (1 - p)) / n + z2 / (4 * n * n)));
+  const half = (z * rad) / denom;
+  return [Math.max(0, Math.min(1, center - half)), Math.max(0, Math.min(1, center + half))];
+}
+
+function linearSortedQuantile(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const qc = Math.max(0, Math.min(1, q));
+  const pos = qc * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(sorted.length - 1, lo + 1);
+  const frac = pos - lo;
+  return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+}
+
+/**
+ * Compute radial ensemble summary statistics (median log N, IQR [p25, p75],
+ * and covering fraction f_c with 68% Wilson CI) matching `cgs_core::compute_radial_ensemble_stats`.
+ */
+export function computeRadialEnsembleStats(
+  haloName: string,
+  ion: string,
+  samples: ReadonlyArray<EnsembleSightlineSample>,
+  binEdgesKpc: ReadonlyArray<number>,
+  logNThreshold: number,
+): RadialEnsembleStats {
+  const valid = samples.filter((s) => Number.isFinite(s.bKpc) && s.bKpc >= 0);
+
+  let edges = binEdgesKpc
+    .filter((e) => Number.isFinite(e) && e >= 0)
+    .slice()
+    .sort((a, b) => a - b)
+    .filter((e, idx, arr) => idx === 0 || Math.abs(e - arr[idx - 1]) > 1e-9);
+
+  if (edges.length < 2) {
+    const maxB = valid.reduce((acc, s) => Math.max(acc, s.bKpc), 0);
+    const top = maxB > 0 ? Math.ceil(maxB / 10) * 10 : 250;
+    const nAuto = 5;
+    edges = Array.from({ length: nAuto + 1 }, (_, i) => (i * top) / nAuto);
+  }
+
+  const nBins = edges.length - 1;
+  const bins: RadialEnsembleBin[] = [];
+  const allLogN: number[] = [];
+  let totalRays = 0;
+  let totalDetected = 0;
+
+  for (let i = 0; i < nBins; i++) {
+    const bMin = edges[i];
+    const bMax = edges[i + 1];
+    const isLast = i + 1 === nBins;
+    const vals: number[] = [];
+    let nDet = 0;
+
+    for (const s of valid) {
+      const inBin = isLast ? s.bKpc >= bMin && s.bKpc <= bMax + 1e-9 : s.bKpc >= bMin && s.bKpc < bMax;
+      if (!inBin) continue;
+      const ln = Number.isFinite(s.logN) ? s.logN : 0;
+      vals.push(ln);
+      allLogN.push(ln);
+      if (ln >= logNThreshold) nDet += 1;
+    }
+
+    const nRays = vals.length;
+    totalRays += nRays;
+    totalDetected += nDet;
+
+    if (nRays > 0) {
+      vals.sort((a, b) => a - b);
+      const p25 = linearSortedQuantile(vals, 0.25);
+      const med = linearSortedQuantile(vals, 0.5);
+      const p75 = linearSortedQuantile(vals, 0.75);
+      const fc = nDet / nRays;
+      const [lo, hi] = wilsonCi68(nDet, nRays);
+      bins.push({
+        bMinKpc: bMin,
+        bMaxKpc: bMax,
+        nRays,
+        nDetected: nDet,
+        medianLogN: med,
+        p25LogN: p25,
+        p75LogN: p75,
+        iqrLogN: p75 - p25,
+        coveringFraction: fc,
+        fcCi68Lo: lo,
+        fcCi68Hi: hi,
+      });
+    } else {
+      bins.push({
+        bMinKpc: bMin,
+        bMaxKpc: bMax,
+        nRays: 0,
+        nDetected: 0,
+        medianLogN: null,
+        p25LogN: null,
+        p75LogN: null,
+        iqrLogN: null,
+        coveringFraction: 0,
+        fcCi68Lo: 0,
+        fcCi68Hi: 0,
+      });
+    }
+  }
+
+  let overallMed: number | null = null;
+  let overallP25: number | null = null;
+  let overallP75: number | null = null;
+  let overallFc = 0;
+  let overallLo = 0;
+  let overallHi = 0;
+
+  if (totalRays > 0) {
+    allLogN.sort((a, b) => a - b);
+    overallP25 = linearSortedQuantile(allLogN, 0.25);
+    overallMed = linearSortedQuantile(allLogN, 0.5);
+    overallP75 = linearSortedQuantile(allLogN, 0.75);
+    overallFc = totalDetected / totalRays;
+    [overallLo, overallHi] = wilsonCi68(totalDetected, totalRays);
+  }
+
+  return {
+    haloName: haloName.trim(),
+    ion: ion.trim(),
+    logNThreshold,
+    totalRays,
+    totalDetected,
+    overallMedianLogN: overallMed,
+    overallP25LogN: overallP25,
+    overallP75LogN: overallP75,
+    overallCoveringFraction: overallFc,
+    overallFcCi68Lo: overallLo,
+    overallFcCi68Hi: overallHi,
+    bins,
+  };
+}
+
+function fmtBinEdgeKpc(v: number): string {
+  return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1);
+}
+
+function fmtWilsonLatex(fc: number, lo: number, hi: number): string {
+  const errHi = Math.max(0, hi - fc);
+  const errLo = Math.max(0, fc - lo);
+  return `$${fc.toFixed(2)}^{+${errHi.toFixed(2)}}_{-${errLo.toFixed(2)}}$`;
+}
+
+/**
+ * Format radial ensemble statistics as a ready-to-paste ApJ AASTeX `deluxetable`
+ * matching `cgs_core::format_radial_ensemble_latex`.
+ */
+export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
+  const haloEsc = escapeLatex(stats.haloName || 'Halo Ensemble');
+  const ionEsc = escapeLatex(stats.ion || 'Ion');
+  const labelSlug = (stats.ion || 'ion').replace(/[^a-zA-Z0-9]+/g, '').toLowerCase() || 'ion';
+
+  const lines: string[] = [
+    '% Generated by Cosmic Gas Studio (ApJ deluxetable radial ensemble summary)',
+    '\\begin{deluxetable}{crccc}',
+    `\\tablecaption{Radial ${ionEsc} Column Density and Covering Fraction Summary for ${haloEsc} \\label{tab:radial_${labelSlug}}}`,
+    '\\tablehead{',
+    `\\colhead{$b$} & \\colhead{$N_{\\rm rays}$} & \\colhead{Median $\\log N$} & \\colhead{IQR $[p_{25}, p_{75}]$} & \\colhead{$f_c$ ($\\log N \\ge ${stats.logNThreshold.toFixed(2)}$)} \\\\`,
+    '\\colhead{(kpc)} & \\colhead{} & \\colhead{(cm$^{-2}$)} & \\colhead{(cm$^{-2}$)} & \\colhead{(68\\% Wilson CI)}',
+    '}',
+    '\\startdata',
+  ];
+
+  for (const bin of stats.bins) {
+    const bRange = `$${fmtBinEdgeKpc(bin.bMinKpc)}\\text{--}${fmtBinEdgeKpc(bin.bMaxKpc)}$`;
+    if (bin.nRays === 0 || bin.medianLogN === null || bin.p25LogN === null || bin.p75LogN === null) {
+      lines.push(`${bRange} & 0 & \\nodata & \\nodata & \\nodata \\\\`);
+    } else {
+      const fcStr = fmtWilsonLatex(bin.coveringFraction, bin.fcCi68Lo, bin.fcCi68Hi);
+      lines.push(
+        `${bRange} & ${bin.nRays} & $${bin.medianLogN.toFixed(2)}$ & $[${bin.p25LogN.toFixed(2)},\\,${bin.p75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+      );
+    }
+  }
+
+  lines.push('\\hline');
+  if (
+    stats.totalRays === 0 ||
+    stats.overallMedianLogN === null ||
+    stats.overallP25LogN === null ||
+    stats.overallP75LogN === null
+  ) {
+    lines.push('All & 0 & \\nodata & \\nodata & \\nodata \\\\');
+  } else {
+    const fcStr = fmtWilsonLatex(
+      stats.overallCoveringFraction,
+      stats.overallFcCi68Lo,
+      stats.overallFcCi68Hi,
+    );
+    lines.push(
+      `All & ${stats.totalRays} & $${stats.overallMedianLogN.toFixed(2)}$ & $[${stats.overallP25LogN.toFixed(2)},\\,${stats.overallP75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+    );
+  }
+
+  lines.push('\\enddata');
+  lines.push(
+    `\\tablecomments{Radial ensemble statistics for ${ionEsc} across ${haloEsc}. Covering fraction $f_c$ is evaluated at $\\log_{10}(N / \\mathrm{cm}^{-2}) \\ge ${stats.logNThreshold.toFixed(2)}$ with 68\\% ($1\\sigma$) Wilson score confidence intervals.}`,
+  );
+  lines.push('\\end{deluxetable}');
+  return lines.join('\n');
+}
+
+function escapeCsvStr(val: string): string {
+  if (/[",\r\n]/.test(val)) {
+    return `"${val.replace(/"/g, '""')}"`;
+  }
+  return val;
+}
+
+/**
+ * Format radial ensemble statistics as RFC-4180 CSV matching `cgs_core::format_radial_ensemble_csv`.
+ */
+export function formatRadialEnsembleCsv(stats: RadialEnsembleStats): string {
+  const header =
+    'halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays,n_detected,median_log_n,p25_log_n,p75_log_n,iqr_log_n,covering_fraction,fc_ci68_lo,fc_ci68_hi';
+  const haloCsv = escapeCsvStr(stats.haloName);
+  const ionCsv = escapeCsvStr(stats.ion);
+  const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(4) : '');
+
+  const rows = stats.bins.map((bin) =>
+    [
+      haloCsv,
+      ionCsv,
+      stats.logNThreshold.toFixed(4),
+      bin.bMinKpc.toFixed(3),
+      bin.bMaxKpc.toFixed(3),
+      String(bin.nRays),
+      String(bin.nDetected),
+      fmtOpt(bin.medianLogN),
+      fmtOpt(bin.p25LogN),
+      fmtOpt(bin.p75LogN),
+      fmtOpt(bin.iqrLogN),
+      bin.coveringFraction.toFixed(4),
+      bin.fcCi68Lo.toFixed(4),
+      bin.fcCi68Hi.toFixed(4),
+    ].join(','),
+  );
+
+  return `${[header, ...rows].join('\r\n')}\r\n`;
+}
+
 /**
  * Copy text to the system clipboard with a safe DOM textarea fallback for
  * non-secure or headless browser contexts where `navigator.clipboard` is unavailable.

@@ -7704,3 +7704,156 @@ input[type='range'].studio-range:focus-visible {
     display: none;
   }
 }
+
+/* ===== Wave 24B: Multi-Instrument LSF Comparison Overlay in IonZoomModal ===== */
+.ion-zoom-lsf-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 4px 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ion-zoom-lsf-picker.is-active {
+  border-color: rgba(20, 217, 176, 0.52);
+  background: rgba(20, 217, 176, 0.10);
+}
+
+[data-theme='light'] .ion-zoom-lsf-picker.is-active {
+  border-color: rgba(0, 134, 99, 0.52);
+  background: rgba(0, 134, 99, 0.09);
+}
+
+.ion-zoom-lsf-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.ion-zoom-lsf-picker.is-active .ion-zoom-lsf-label {
+  color: #2dd4bf;
+}
+
+[data-theme='light'] .ion-zoom-lsf-picker.is-active .ion-zoom-lsf-label {
+  color: #007a5a;
+}
+
+.ion-zoom-lsf-select {
+  height: 20px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+
+.ion-zoom-lsf-select option {
+  background: var(--bg-surface-solid);
+  color: var(--text-primary);
+}
+
+.ion-zoom-lsf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 6px 16px;
+  border-bottom: 1px solid rgba(20, 217, 176, 0.28);
+  background: rgba(20, 217, 176, 0.08);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+[data-theme='light'] .ion-zoom-lsf-bar {
+  border-bottom-color: rgba(0, 134, 99, 0.28);
+  background: rgba(0, 134, 99, 0.075);
+}
+
+.ion-zoom-lsf-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ion-zoom-lsf-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px dashed #14d9b0;
+  flex-shrink: 0;
+}
+
+[data-theme='light'] .ion-zoom-lsf-swatch {
+  border-top-color: #008663;
+}
+
+.ion-zoom-lsf-tag {
+  font-weight: 650;
+  color: #2dd4bf;
+}
+
+[data-theme='light'] .ion-zoom-lsf-tag {
+  color: #007a5a;
+}
+
+.ion-zoom-lsf-sep {
+  display: inline-block;
+  width: 1px;
+  height: 11px;
+  background: var(--border-strong);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.ion-zoom-lsf-metrics strong {
+  color: var(--text-primary);
+  font-weight: 650;
+}
+
+.ion-zoom-lsf-delta {
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 650;
+  background: rgba(20, 217, 176, 0.14);
+  border: 1px solid rgba(20, 217, 176, 0.38);
+  color: #5eead4;
+}
+
+[data-theme='light'] .ion-zoom-lsf-delta {
+  background: rgba(0, 134, 99, 0.12);
+  border-color: rgba(0, 134, 99, 0.36);
+  color: #00664b;
+}
+
+.ion-zoom-lsf-clear {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.ion-zoom-lsf-clear:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
