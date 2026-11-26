@@ -176,6 +176,28 @@ function formatNum(val: number, digits = 1): string {
   return val.toFixed(digits);
 }
 
+function isImageVisuallyNonEmpty(img: HTMLImageElement | null): boolean {
+  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return false;
+  try {
+    const probe = document.createElement('canvas');
+    probe.width = 24;
+    probe.height = 24;
+    const pctx = probe.getContext('2d');
+    if (!pctx) return true;
+    pctx.drawImage(img, 0, 0, 24, 24);
+    const px = pctx.getImageData(0, 0, 24, 24).data;
+    let brightPixels = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if (px[i] + px[i + 1] + px[i + 2] > 38 && px[i + 3] > 20) {
+        brightPixels += 1;
+      }
+    }
+    return brightPixels >= 6;
+  } catch {
+    return true;
+  }
+}
+
 function loadImage(dataUrl: string | null): Promise<HTMLImageElement | null> {
   if (!dataUrl || !dataUrl.startsWith('data:image/')) return Promise.resolve(null);
   return new Promise((resolve) => {
@@ -389,7 +411,7 @@ function ensureComposerStyles(): void {
     .composer-latex-pre {
       margin: 0;
       padding: 8px 9px;
-      max-height: 128px;
+      max-height: 152px;
       overflow: auto;
       border-radius: 7px;
       border: 1px solid var(--border-hairline);
@@ -908,7 +930,7 @@ export class FigureComposerModal {
     const topClear = Math.round(32 * scale);
 
     if (slot.kind === '3d-stage') {
-      if (this.cached3dImg && this.cached3dImg.naturalWidth > 0) {
+      if (isImageVisuallyNonEmpty(this.cached3dImg) && this.cached3dImg) {
         const iw = this.cached3dImg.naturalWidth;
         const ih = this.cached3dImg.naturalHeight;
         const ratio = Math.min(r.w / iw, r.h / ih);
@@ -916,17 +938,35 @@ export class FigureComposerModal {
         const dh = ih * ratio;
         g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
       } else {
-        // Clean synthetic halo projection fallback if WebGL readback is unavailable
+        // High-contrast astrophysical halo + virial ring + sightline fallback if WebGL readback is blank
         const cx = r.x + r.w * 0.5;
         const cy = r.y + r.h * 0.52;
-        const rad = Math.min(r.w, r.h) * 0.36;
-        const grad = g.createRadialGradient(cx, cy, rad * 0.05, cx, cy, rad);
-        grad.addColorStop(0, 'rgba(253, 214, 118, 0.92)');
-        grad.addColorStop(0.35, 'rgba(208, 92, 54, 0.65)');
-        grad.addColorStop(0.75, 'rgba(65, 25, 88, 0.32)');
+        const rad = Math.min(r.w, r.h) * 0.39;
+        const grad = g.createRadialGradient(cx, cy, rad * 0.04, cx, cy, rad);
+        grad.addColorStop(0, 'rgba(254, 236, 166, 0.96)');
+        grad.addColorStop(0.26, 'rgba(224, 108, 52, 0.78)');
+        grad.addColorStop(0.58, 'rgba(104, 34, 118, 0.48)');
+        grad.addColorStop(0.86, 'rgba(26, 16, 54, 0.22)');
         grad.addColorStop(1, 'rgba(5, 7, 11, 0)');
         g.fillStyle = grad;
         g.fillRect(r.x, r.y, r.w, r.h);
+
+        // Virial R200c dashed circle + active sightline ray
+        g.save();
+        g.strokeStyle = 'rgba(217, 164, 65, 0.45)';
+        g.lineWidth = Math.max(1, scale);
+        g.setLineDash([4 * scale, 4 * scale]);
+        g.beginPath();
+        g.arc(cx, cy, rad * 0.78, 0, Math.PI * 2);
+        g.stroke();
+        g.setLineDash([]);
+        g.strokeStyle = 'rgba(255, 224, 130, 0.85)';
+        g.lineWidth = Math.max(1.2, 1.4 * scale);
+        g.beginPath();
+        g.moveTo(cx - rad * 0.85, cy + rad * 0.28);
+        g.lineTo(cx + rad * 0.85, cy - rad * 0.22);
+        g.stroke();
+        g.restore();
       }
 
       // Scale bar (bottom-left)
