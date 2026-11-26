@@ -193,7 +193,7 @@ See [Makefile](Makefile) for `make test`, `make qa`, `make bench`, `make desktop
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System invariants (C1–C6), crate/UI map, binary wire contracts &amp; ADRs 1–7 |
 | [USEOFDATA.md](USEOFDATA.md) | ApJ/JOSS provenance, simulation DOIs, CLOUDY c17.03 quantization &amp; physical limits |
 | [DEMO.md](DEMO.md) | Timed 2-minute AAS / referee conference demo script &amp; click sequence |
-| [docs/QA.md](docs/QA.md) | 60-step Playwright visual regression, accessibility &amp; SSD cache QA harness |
+| [docs/QA.md](docs/QA.md) | 62-step Playwright visual regression, accessibility &amp; SSD cache QA harness |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom-first fixes for macOS Gatekeeper, HDF5 bridge, WebGL2, and port conflicts |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Developer workflow, repo invariants (`portals/` sync, zero middle dots) &amp; PR checklist |
 

@@ -51,6 +51,8 @@ Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--ho
 | `/api/local-viz/stars/{level}/{file}` | `GET` | Gzipped `S0–S4` RGBA8 star+dust cubes (`R=q_i, G=q_r, B=q_g, A=q_dust`). |
 | `/api/local-viz/luts/luts.json` | `GET` | Local transfer-function LUT metadata. |
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
+| `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
+| `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
 
 ---
 

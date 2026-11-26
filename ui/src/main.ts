@@ -1302,6 +1302,17 @@ function bootstrap(): void {
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
   };
 
+  const toggleVoronoiSuperres = () => {
+    const cur = viewport.getRenderMode();
+    const next = cur === 'clipmap' ? 'voronoi' : 'clipmap';
+    viewport.setRenderMode(next);
+    uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
+    showToast(
+      next === 'voronoi' ? 'Native Voronoi Super-Res' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Rust SALSA Voronoi projection' : 'WebGL2 multi-level volume',
+    );
+  };
+
   const applyCameraPreset = (preset: CameraPreset) => {
     uisfx.play('click');
     viewport.setCameraPreset(preset);
@@ -1536,6 +1547,7 @@ function bootstrap(): void {
       onHistoryBack: navigateHistoryBack,
       onHistoryForward: navigateHistoryForward,
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
+      onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
     },

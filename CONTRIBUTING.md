@@ -47,7 +47,7 @@ Every pull request must preserve these six repository invariants:
 | :--- | :--- | :--- |
 | Rust lint & unit tests | `make test` | `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` |
 | Full CI parity | `make check` | Rust clippy + Rust tests + `tsc --noEmit` + `vite build` |
-| 60-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Ask Chat & 5-Case Explainer |
+| 62-step Playwright QA | `make qa` | All 4 scales, Dark/Light contrast, `0` middle dots, `0` overlaps down to `1024 × 700`, `< 10 ms` SSD cache, `/ws/live`, Native Voronoi Super-Res, Ask Chat & 5-Case Explainer |
 | Core engine benchmark | `make bench` | Release-mode KD-tree, SALSA raycast, 16-ion Voigt, and $N^3$ voxelization throughput |
 
 ---

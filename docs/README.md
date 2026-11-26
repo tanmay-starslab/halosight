@@ -11,7 +11,7 @@ Find the right guide by what you want to do.
 | Call REST endpoints, script `/ws/live` from Python/Jupyter, or run `cgs-cli` | **[docs/API.md](API.md)** |
 | Understand crate layout, invariants (C1–C6), binary wire formats, and ADRs | **[ARCHITECTURE.md](../ARCHITECTURE.md)** |
 | Run a 2-minute live conference or referee demonstration | **[DEMO.md](../DEMO.md)** |
-| Run or extend the 60-step Playwright visual regression &amp; a11y suite | **[docs/QA.md](QA.md)** |
+| Run or extend the 62-step Playwright visual regression &amp; a11y suite | **[docs/QA.md](QA.md)** |
 | Fix macOS Gatekeeper, HDF5 bridge, WebGL2, cache, or port issues | **[docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md)** |
 | Contribute code, build desktop installers, or check PR invariants | **[CONTRIBUTING.md](../CONTRIBUTING.md)** and **[Makefile](../Makefile)** |
 | Inspect offline SVG brand tokens, icons, and paired architecture diagrams | **[assets/brand/README.md](../assets/brand/README.md)** |

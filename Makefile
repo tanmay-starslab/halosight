@@ -20,7 +20,7 @@ help:
 	@echo "  make dev      Build UI if needed and start cgs-server on http://127.0.0.1:$(PORT)"
 	@echo "  make check    Full CI parity: cargo clippy (-D warnings), cargo test, tsc + vite build"
 	@echo "  make test     Run Rust workspace tests and clippy lints"
-	@echo "  make qa       Run 60-step Playwright visual regression, a11y & SSD cache suite"
+	@echo "  make qa       Run 62-step Playwright visual regression, a11y & SSD cache suite"
 	@echo "  make bench    Run release-mode cgs-cli physics & voxelization benchmarks"
 	@echo "  make desktop  Build native Tauri 2.0 desktop installer bundle"
 	@echo "  make icons    Regenerate supersampled native OS app icons (PNG, ICO, ICNS)"
