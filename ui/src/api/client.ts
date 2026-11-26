@@ -179,12 +179,30 @@ export interface HealthResponse {
   version?: string;
 }
 
+export interface SubvolumeFilterOptions {
+  center_kpc?: [number, number, number];
+  radius_kpc?: number;
+  max_cells?: number;
+}
+
+export interface StreamingLoadStats {
+  shards_total: number;
+  shards_read: number;
+  shards_skipped: number;
+  raw_cells_scanned: number;
+  cells_loaded: number;
+  cropped_by_radius: boolean;
+  strided_by_budget: boolean;
+  elapsed_ms: number;
+}
+
 export interface SnapshotOpenResponse {
   ok: boolean;
   object: CosmicObject;
   latencyMs: number;
   source: 'rust-local' | 'synthetic';
   message?: string;
+  streamingStats?: StreamingLoadStats;
 }
 
 function hashSeed(str: string): number {
@@ -326,6 +344,7 @@ export async function inspectSimulation(path: string): Promise<SimulationInspect
 export async function openNativeSnapshot(
   pathOrPreset: string,
   presetObject?: CosmicObject,
+  filter?: SubvolumeFilterOptions,
 ): Promise<SnapshotOpenResponse> {
   const t0 = performance.now();
   const lowerPath = pathOrPreset.toLowerCase();
@@ -339,14 +358,23 @@ export async function openNativeSnapshot(
         ? 'Multi-File HDF5'
         : 'Local HDF5';
 
+  const filterFields: Record<string, unknown> = {};
+  if (filter?.center_kpc) filterFields.center_kpc = filter.center_kpc;
+  if (typeof filter?.radius_kpc === 'number' && Number.isFinite(filter.radius_kpc) && filter.radius_kpc > 0) {
+    filterFields.radius_kpc = filter.radius_kpc;
+  }
+  if (typeof filter?.max_cells === 'number' && Number.isFinite(filter.max_cells) && filter.max_cells > 0) {
+    filterFields.max_cells = Math.round(filter.max_cells);
+  }
+
   const postOpen = async (endpoint: string) =>
     fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(
         endpoint === '/api/snapshot/open'
-          ? { path_or_preset: pathOrPreset }
-          : { path: pathOrPreset },
+          ? { path_or_preset: pathOrPreset, ...filterFields }
+          : { path: pathOrPreset, ...filterFields },
       ),
     });
 
@@ -378,11 +406,16 @@ export async function openNativeSnapshot(
         cells: Number(meta.num_cells ?? data.cells ?? 100_000),
         hdf5Path: pathOrPreset,
       };
+      const streamingStats: StreamingLoadStats | undefined =
+        data.streaming_stats && typeof data.streaming_stats === 'object'
+          ? (data.streaming_stats as StreamingLoadStats)
+          : undefined;
       return {
         ok: true,
         object: { ...base, cells: Number(meta.num_cells ?? data.cells ?? base.cells), hdf5Path: pathOrPreset },
         latencyMs,
         source: 'rust-local',
+        streamingStats,
       };
     }
   } catch {

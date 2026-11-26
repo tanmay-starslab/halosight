@@ -25,9 +25,13 @@ use cgs_core::{
         evaluate_all_emissivities, CloudyEmissivitiesResponse, CLOUDY_PROVENANCE, EMISSION_LINES,
     },
     io::{
+        filter_snapshot_subvolume,
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
-        multifile::{resolve_snapshot_shards, FileFormat},
+        multifile::{
+            load_hdf5_subvolume, load_multifile_subvolume, resolve_snapshot_shards, FileFormat,
+            StreamingLoadStats, SubvolumeFilter,
+        },
         schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
         SimulationManifest,
     },
@@ -408,6 +412,7 @@ impl AppState {
             source,
             kdtree_build_ms: build_ms,
             meta,
+            streaming_stats: None,
         }
     }
 
@@ -1713,11 +1718,35 @@ pub struct SnapshotOpenRequest {
     #[serde(alias = "path")]
     pub path_or_preset: String,
     /// Optional cell count for synthetic demo presets or max-cells cap for huge snapshots.
-    #[serde(default, alias = "max_cells")]
+    #[serde(default)]
     pub num_cells: Option<usize>,
+    /// Optional cell budget cap for bounded-RAM streaming (accepted alongside or instead of `num_cells`).
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = auto dense center).
+    #[serde(default)]
+    pub center_kpc: Option<[f64; 3]>,
+    /// Optional spherical subvolume crop radius in physical kpc.
+    #[serde(default)]
+    pub radius_kpc: Option<f64>,
     /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
     #[serde(default)]
     pub bbox: Option<[f64; 6]>,
+}
+
+impl SnapshotOpenRequest {
+    fn effective_max_cells(&self) -> Option<usize> {
+        self.max_cells.or(self.num_cells)
+    }
+
+    fn subvolume_filter(&self) -> SubvolumeFilter {
+        SubvolumeFilter {
+            center_kpc: self.center_kpc,
+            radius_kpc: self.radius_kpc,
+            max_cells: self.effective_max_cells(),
+        }
+        .sanitized()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1726,6 +1755,8 @@ pub struct SnapshotOpenResponse {
     pub source: String,
     pub kdtree_build_ms: f64,
     pub meta: SnapshotMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_stats: Option<StreamingLoadStats>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1769,6 +1800,12 @@ pub struct SimulationOpenRequest {
     /// Backward-compatible alias for `max_cells`.
     #[serde(default)]
     pub num_cells: Option<usize>,
+    /// Optional spherical subvolume crop center `[x, y, z]` in physical kpc (`None` = auto dense center).
+    #[serde(default)]
+    pub center_kpc: Option<[f64; 3]>,
+    /// Optional spherical subvolume crop radius in physical kpc.
+    #[serde(default)]
+    pub radius_kpc: Option<f64>,
     /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
     #[serde(default)]
     pub bbox: Option<[f64; 6]>,
@@ -1791,6 +1828,15 @@ impl SimulationOpenRequest {
     fn effective_max_cells(&self) -> Option<usize> {
         self.max_cells.or(self.num_cells)
     }
+
+    fn subvolume_filter(&self) -> SubvolumeFilter {
+        SubvolumeFilter {
+            center_kpc: self.center_kpc,
+            radius_kpc: self.radius_kpc,
+            max_cells: self.effective_max_cells(),
+        }
+        .sanitized()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1804,6 +1850,8 @@ pub struct SimulationOpenResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fits_dims: Option<[usize; 3]>,
     pub local_viz_manifest_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_stats: Option<StreamingLoadStats>,
 }
 
 fn resolve_python_executable() -> String {
@@ -2038,16 +2086,29 @@ fn run_bridge_inspect(
 fn load_hdf5_via_bridge_generalized(
     path: &std::path::Path,
     display_name: String,
-    max_cells: Option<usize>,
+    subvolume: &SubvolumeFilter,
     bbox: Option<[f64; 6]>,
-) -> Result<GasSnapshot, String> {
+    shards_total: usize,
+) -> Result<(GasSnapshot, StreamingLoadStats), String> {
+    if bbox.is_none() {
+        return load_hdf5_subvolume(path, subvolume).map_err(|e| e.to_string());
+    }
+
+    let t0 = Instant::now();
     let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
         "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
     })?;
+    let clean = subvolume.sanitized();
     let mut cmd = std::process::Command::new(resolve_python_executable());
-    cmd.arg(&bridge).arg(path);
-    if let Some(cap) = max_cells {
+    cmd.arg(&bridge).arg(path).arg("--emit-stats");
+    if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
+    }
+    if let Some([cx, cy, cz]) = clean.center_kpc {
+        cmd.arg("--center").arg(format!("{cx},{cy},{cz}"));
+    }
+    if let Some(r) = clean.radius_kpc {
+        cmd.arg("--radius").arg(format!("{r}"));
     }
     if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
         cmd.arg("--bbox")
@@ -2059,14 +2120,34 @@ fn load_hdf5_via_bridge_generalized(
     let output = cmd
         .output()
         .map_err(|e| format!("Failed to launch python3 HDF5 bridge: {e}"))?;
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(err.trim().to_string());
+        return Err(stderr_text.trim().to_string());
     }
     let mut snap = GasSnapshot::read_cgs1(std::io::Cursor::new(output.stdout), display_name)
         .map_err(|e| e.to_string())?;
     snap.apply_eeos_cold_phase();
-    Ok(snap)
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let parsed_stats = stderr_text.lines().rev().find_map(|line| {
+        line.trim()
+            .strip_prefix("CGS_STREAM_STATS:")
+            .and_then(|json| serde_json::from_str::<StreamingLoadStats>(json.trim()).ok())
+    });
+    let mut stats = parsed_stats.unwrap_or(StreamingLoadStats {
+        shards_total,
+        shards_read: shards_total,
+        shards_skipped: 0,
+        raw_cells_scanned: snap.len(),
+        cells_loaded: snap.len(),
+        cropped_by_radius: clean.radius_kpc.is_some(),
+        strided_by_budget: clean.max_cells.is_some(),
+        elapsed_ms,
+    });
+    stats.shards_total = shards_total;
+    stats.cells_loaded = snap.len();
+    stats.elapsed_ms = elapsed_ms;
+    Ok((snap, stats))
 }
 
 /// Convert a pure-Rust 2D/3D/4D `FitsCube3D` directly into a `GasSnapshot` so radio/IFU
@@ -2427,17 +2508,42 @@ async fn simulation_inspect_handler(Json(req): Json<SimulationInspectRequest>) -
 fn open_simulation_blocking(
     state: &AppState,
     target: String,
-    max_cells: Option<usize>,
+    subvolume: SubvolumeFilter,
     bbox: Option<[f64; 6]>,
 ) -> Result<SimulationOpenResponse, String> {
     let clean = target.trim().to_string();
     if clean.is_empty() {
         return Err("Missing 'path' parameter".to_string());
     }
+    let filter = subvolume.sanitized();
 
     // 1. Instant built-in synthetic presets
-    if let Some(preset_snap) = GasSnapshot::load_preset(&clean, max_cells) {
-        let base = state.load_snapshot_blocking(preset_snap, clean);
+    if let Some(preset_snap) = GasSnapshot::load_preset(&clean, filter.max_cells) {
+        let (final_snap, stats) = if filter.radius_kpc.is_some() {
+            filter_snapshot_subvolume(&preset_snap, &filter)
+        } else {
+            let n = preset_snap.len();
+            (
+                preset_snap,
+                StreamingLoadStats {
+                    shards_total: 1,
+                    shards_read: 1,
+                    shards_skipped: 0,
+                    raw_cells_scanned: n,
+                    cells_loaded: n,
+                    cropped_by_radius: false,
+                    strided_by_budget: false,
+                    elapsed_ms: 0.0,
+                },
+            )
+        };
+        if final_snap.is_empty() {
+            return Err(
+                "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for auto halo center)"
+                    .to_string(),
+            );
+        }
+        let base = state.load_snapshot_blocking(final_snap, clean);
         return Ok(SimulationOpenResponse {
             status: base.status,
             source: base.source,
@@ -2447,6 +2553,7 @@ fn open_simulation_blocking(
             meta: base.meta,
             fits_dims: None,
             local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+            streaming_stats: Some(stats),
         });
     }
 
@@ -2455,36 +2562,57 @@ fn open_simulation_blocking(
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
     let shard_count = shard_set.shards.len();
 
-    let (snap, format_label, fits_dims) = match shard_set.format {
+    let (snap, format_label, fits_dims, streaming_stats) = match shard_set.format {
         FileFormat::Fits => {
+            let t0 = Instant::now();
             let cube = load_fits_cube(&shard_set.shards[0]).map_err(|e| e.to_string())?;
             let dims = [cube.nx, cube.ny, cube.nz];
-            let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, max_cells);
-            (snap, "fits".to_string(), Some(dims))
+            let raw_voxels = cube.nx.saturating_mul(cube.ny).saturating_mul(cube.nz);
+            let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, filter.max_cells);
+            let (snap, stats) = if filter.radius_kpc.is_some() {
+                filter_snapshot_subvolume(&snap, &filter)
+            } else {
+                let loaded = snap.len();
+                (
+                    snap,
+                    StreamingLoadStats {
+                        shards_total: 1,
+                        shards_read: 1,
+                        shards_skipped: 0,
+                        raw_cells_scanned: raw_voxels,
+                        cells_loaded: loaded,
+                        cropped_by_radius: false,
+                        strided_by_budget: loaded < raw_voxels,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    },
+                )
+            };
+            (snap, "fits".to_string(), Some(dims), Some(stats))
         }
         FileFormat::Hdf5 => {
-            let snap = load_hdf5_via_bridge_generalized(
+            let (snap, stats) = load_hdf5_via_bridge_generalized(
                 &path,
                 shard_set.display_name.clone(),
-                max_cells,
+                &filter,
                 bbox,
+                shard_count,
             )?;
             let fmt = if shard_set.is_multifile {
                 "hdf5-multifile".to_string()
             } else {
                 "hdf5".to_string()
             };
-            (snap, fmt, None)
+            (snap, fmt, None, Some(stats))
         }
         FileFormat::Npz => {
-            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
-                .map_err(|e| e.to_string())?;
-            (snap, "npz".to_string(), None)
+            let (snap, stats) =
+                load_multifile_subvolume(&shard_set.shards[0], &filter).map_err(|e| e.to_string())?;
+            (snap, "npz".to_string(), None, Some(stats))
         }
         FileFormat::CgsSnap => {
-            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
-                .map_err(|e| e.to_string())?;
-            (snap, "cgs1".to_string(), None)
+            let (snap, stats) =
+                load_multifile_subvolume(&shard_set.shards[0], &filter).map_err(|e| e.to_string())?;
+            (snap, "cgs1".to_string(), None, Some(stats))
         }
         FileFormat::Npy => {
             return Err(
@@ -2497,6 +2625,13 @@ fn open_simulation_blocking(
         }
     };
 
+    if snap.is_empty() {
+        return Err(
+            "Zero gas cells matched the requested region crop (try a larger radius or leave Center blank for auto halo center)"
+                .to_string(),
+        );
+    }
+
     let base = state.load_snapshot_blocking(snap, clean);
     Ok(SimulationOpenResponse {
         status: base.status,
@@ -2507,6 +2642,7 @@ fn open_simulation_blocking(
         meta: base.meta,
         fits_dims,
         local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+        streaming_stats,
     })
 }
 
@@ -2516,10 +2652,10 @@ async fn simulation_open_handler(
 ) -> Response {
     let state_clone = state.clone();
     let target = req.effective_path();
-    let max_cells = req.effective_max_cells();
+    let subvolume = req.subvolume_filter();
     let bbox = req.bbox;
     let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state_clone, target, max_cells, bbox)
+        open_simulation_blocking(&state_clone, target, subvolume, bbox)
     })
     .await;
 
@@ -2543,8 +2679,11 @@ async fn snapshot_open_handler(
     Json(req): Json<SnapshotOpenRequest>,
 ) -> Response {
     let state_clone = state.clone();
+    let subvolume = req.subvolume_filter();
+    let target = req.path_or_preset;
+    let bbox = req.bbox;
     let res = tokio::task::spawn_blocking(move || {
-        open_simulation_blocking(&state_clone, req.path_or_preset, req.num_cells, req.bbox)
+        open_simulation_blocking(&state_clone, target, subvolume, bbox)
     })
     .await;
 
@@ -11171,5 +11310,98 @@ mod tests {
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
         assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+    }
+
+    #[tokio::test]
+    async fn test_api_simulation_and_snapshot_open_subvolume_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-subvolume-open-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state);
+
+        // 1. Backwards-compatible call without subvolume fields
+        let resp_compat = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_compat.status(), StatusCode::OK);
+        let j_compat: serde_json::Value = serde_json::from_slice(
+            &resp_compat.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_compat["meta"]["num_cells"], 2000);
+        assert_eq!(j_compat["streaming_stats"]["cells_loaded"], 2000);
+        assert_eq!(j_compat["streaming_stats"]["cropped_by_radius"], false);
+
+        // 2. Spherical radius crop + center_kpc + max_cells via /api/simulation/open
+        let resp_crop = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path": "demo-cgm",
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "radius_kpc": 80.0,
+                            "max_cells": 4000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_crop.status(), StatusCode::OK);
+        let j_crop: serde_json::Value = serde_json::from_slice(
+            &resp_crop.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let cropped_n = j_crop["meta"]["num_cells"].as_u64().unwrap();
+        assert!(cropped_n > 0 && cropped_n < 4000);
+        assert_eq!(j_crop["streaming_stats"]["cropped_by_radius"], true);
+        assert_eq!(j_crop["streaming_stats"]["cells_loaded"], cropped_n);
+
+        // 3. Same optional parameters accepted on /api/snapshot/open
+        let resp_snap = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "path_or_preset": "demo-cgm",
+                            "radius_kpc": 100.0,
+                            "max_cells": 3000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_snap.status(), StatusCode::OK);
+        let j_snap: serde_json::Value = serde_json::from_slice(
+            &resp_snap.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let snap_n = j_snap["meta"]["num_cells"].as_u64().unwrap();
+        assert!(snap_n > 0 && snap_n < 3000);
+        assert_eq!(j_snap["streaming_stats"]["cropped_by_radius"], true);
     }
 }

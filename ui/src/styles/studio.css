@@ -2196,6 +2196,243 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   color: #f87171;
 }
 
+/* Wave 23A: Collapsible Region & Memory Budget controls in Open Simulation modal */
+.sim-modal-card > * {
+  flex-shrink: 0;
+}
+
+.sim-region-details {
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: 10px;
+  background: var(--bg-canvas);
+  overflow: visible;
+  transition: border-color 140ms var(--ease-flow), background-color 140ms var(--ease-flow);
+}
+
+.sim-region-details.is-large-box {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--bg-surface-2) 84%, var(--accent-soft) 16%);
+}
+
+.sim-region-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  cursor: pointer;
+  user-select: none;
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.sim-region-details[open] .sim-region-summary {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+.sim-region-summary::-webkit-details-marker {
+  display: none;
+}
+
+.sim-region-summary:hover {
+  background: color-mix(in srgb, var(--bg-hover) 70%, var(--accent-soft) 30%);
+}
+
+.sim-region-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.sim-region-caret {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--text-muted);
+  transition: transform 140ms var(--ease-flow);
+}
+
+.sim-region-details[open] .sim-region-caret {
+  transform: rotate(90deg);
+  color: var(--accent-text);
+}
+
+.sim-region-summary-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.sim-region-details.is-large-box .sim-region-summary-badge {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.sim-region-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 11px 11px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.sim-region-hint {
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.sim-region-hint[hidden] {
+  display: none !important;
+}
+
+.sim-region-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sim-region-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.sim-region-subhint {
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: 0;
+  margin-left: 4px;
+  color: var(--text-muted);
+}
+
+.sim-region-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.sim-region-pill {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 120ms var(--ease-flow), background-color 120ms var(--ease-flow), color 120ms var(--ease-flow);
+}
+
+.sim-region-pill:hover {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+}
+
+.sim-region-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
+.sim-region-inputs-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 0.9fr) minmax(0, 2.1fr);
+  gap: 8px;
+  align-items: end;
+}
+
+.sim-region-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sim-region-xyz {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.sim-region-num {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  width: 100%;
+  min-width: 0;
+}
+
+[data-theme='light'] .sim-region-details {
+  background: rgba(255, 255, 253, 0.96);
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .sim-region-summary {
+  background: rgba(244, 244, 239, 0.96);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .sim-region-summary-badge {
+  background: rgba(255, 255, 253, 0.95);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .sim-region-pill {
+  background: rgba(244, 244, 239, 0.95);
+  border-color: rgba(17, 19, 24, 0.16);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .sim-region-pill.is-active {
+  background: rgba(180, 122, 22, 0.14);
+  border-color: rgba(160, 102, 12, 0.45);
+  color: #7c4a03;
+}
+
+[data-theme='light'] .sim-region-hint {
+  background: rgba(180, 122, 22, 0.10);
+  border-color: rgba(160, 102, 12, 0.38);
+  color: #2c2008;
+}
+
+[data-theme='light'] .hdf5-feedback.is-error {
+  color: #b91c1c;
+}
+
+@media (max-width: 600px) {
+  .sim-region-inputs-row {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* Help & Documentation Modal */
 .help-card {
   width: min(840px, calc(100vw - 32px));

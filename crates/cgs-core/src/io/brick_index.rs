@@ -104,6 +104,37 @@ impl SpatialBrick {
             0.5 * (self.bbox_min[2] + self.bbox_max[2]),
         ]
     }
+
+    /// Squared minimum Euclidean distance from `center` to this brick's AABB,
+    /// respecting optional cubic periodic boundary conditions of side `box_size`.
+    #[inline]
+    pub fn min_dist_sq_periodic(&self, center: [f32; 3], box_size: Option<f32>) -> f32 {
+        let periodic = box_size.filter(|l| l.is_finite() && *l > 0.0);
+        let mut dist2 = 0.0f32;
+        for axis in 0..3 {
+            let c = center[axis];
+            let lo = self.bbox_min[axis];
+            let hi = self.bbox_max[axis];
+            let axis_dist = |shift: f32| -> f32 {
+                let s_lo = lo + shift;
+                let s_hi = hi + shift;
+                if c < s_lo {
+                    s_lo - c
+                } else if c > s_hi {
+                    c - s_hi
+                } else {
+                    0.0
+                }
+            };
+            let d = if let Some(l) = periodic {
+                axis_dist(0.0).min(axis_dist(l)).min(axis_dist(-l))
+            } else {
+                axis_dist(0.0)
+            };
+            dist2 += d * d;
+        }
+        dist2
+    }
 }
 
 /// Morton-ordered out-of-core spatial directory of bricks across all shards of a simulation.
@@ -183,21 +214,56 @@ impl BrickDirectory {
 
         self.query_frustum_aabb(qmin, qmax)
             .into_iter()
-            .filter(|b| {
-                let mut dist2 = 0.0f32;
-                for axis in 0..3 {
-                    let c = center[axis];
-                    if c < b.bbox_min[axis] {
-                        let d = b.bbox_min[axis] - c;
-                        dist2 += d * d;
-                    } else if c > b.bbox_max[axis] {
-                        let d = c - b.bbox_max[axis];
-                        dist2 += d * d;
-                    }
-                }
-                dist2 <= r2
-            })
+            .filter(|b| b.min_dist_sq_periodic(center, None) <= r2)
             .collect()
+    }
+
+    /// Return all spatial bricks intersecting a sphere `(center, radius)`, handling
+    /// cubic periodic box wrapping when `box_size` is `Some(L)` with `L > 0`.
+    pub fn query_sphere_periodic(
+        &self,
+        center: [f32; 3],
+        radius: f32,
+        box_size: Option<f32>,
+    ) -> Vec<&SpatialBrick> {
+        let periodic = box_size.filter(|l| l.is_finite() && *l > 0.0);
+        if periodic.is_none() {
+            return self.query_sphere(center, radius);
+        }
+        let r = radius.max(0.0);
+        let r2 = r * r;
+        self.bricks
+            .iter()
+            .filter(|b| b.min_dist_sq_periodic(center, periodic) <= r2)
+            .collect()
+    }
+
+    /// Query matching bricks and sorted unique shard indices intersecting a sphere
+    /// `(center_kpc, radius_kpc)` with optional periodic `box_size_kpc`.
+    pub fn query_shards_for_sphere(
+        &self,
+        center_kpc: [f64; 3],
+        radius_kpc: f64,
+        box_size_kpc: Option<f64>,
+    ) -> (Vec<u32>, Vec<SpatialBrick>) {
+        let c32 = [
+            center_kpc[0] as f32,
+            center_kpc[1] as f32,
+            center_kpc[2] as f32,
+        ];
+        let r32 = radius_kpc.max(0.0) as f32;
+        let box32 = box_size_kpc
+            .filter(|l| l.is_finite() && *l > 0.0)
+            .map(|l| l as f32);
+        let hits: Vec<SpatialBrick> = self
+            .query_sphere_periodic(c32, r32, box32)
+            .into_iter()
+            .copied()
+            .collect();
+        let mut shard_ids: Vec<u32> = hits.iter().map(|b| b.shard_idx).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        (shard_ids, hits)
     }
 
     /// Serialize this brick directory into the compact little-endian `.cgs-idx` binary format.
@@ -418,5 +484,48 @@ mod tests {
         assert_eq!(&bytes[..4], CGS_IDX_MAGIC);
         let decoded = BrickDirectory::from_bytes(&bytes).unwrap();
         assert_eq!(decoded, dir);
+    }
+
+    #[test]
+    fn test_brick_directory_periodic_sphere_and_shard_culling() {
+        let domain_min = [0.0, 0.0, 0.0];
+        let domain_max = [1000.0, 1000.0, 1000.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([25.0, 500.0, 500.0], domain_min, domain_max),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 500,
+                bbox_min: [0.0, 450.0, 450.0],
+                bbox_max: [50.0, 550.0, 550.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([975.0, 500.0, 500.0], domain_min, domain_max),
+                shard_idx: 3,
+                cell_offset: 0,
+                cell_count: 500,
+                bbox_min: [950.0, 450.0, 450.0],
+                bbox_max: [1000.0, 550.0, 550.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([500.0, 500.0, 500.0], domain_min, domain_max),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 500,
+                bbox_min: [450.0, 450.0, 450.0],
+                bbox_max: [550.0, 550.0, 550.0],
+            },
+        ];
+        let dir = BrickDirectory::new(domain_min, domain_max, 4, bricks);
+
+        // Non-periodic query near x=10 only hits shard 0
+        let (non_periodic_shards, _) = dir.query_shards_for_sphere([10.0, 500.0, 500.0], 40.0, None);
+        assert_eq!(non_periodic_shards, vec![0]);
+
+        // Periodic query near x=10 with L=1000 wraps across x=0/1000 to include shard 3, while skipping shard 1 & 2!
+        let (periodic_shards, hits) =
+            dir.query_shards_for_sphere([10.0, 500.0, 500.0], 40.0, Some(1000.0));
+        assert_eq!(periodic_shards, vec![0, 3]);
+        assert_eq!(hits.len(), 2);
     }
 }

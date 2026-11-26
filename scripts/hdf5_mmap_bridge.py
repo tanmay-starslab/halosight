@@ -45,7 +45,7 @@ UNIT_LENGTH_CM = 3.085678e21  # 1 kpc in cm
 UNIT_VEL_CMS = 1.0e5          # 1 km/s in cm/s
 MSUN_G = 1.98847e33
 
-SLAB_ROWS = 2_000_000
+SLAB_ROWS = 524_288
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
 
 
@@ -619,16 +619,173 @@ def _parse_bbox(raw: Optional[str]) -> Optional[tuple[float, float, float, float
     return vals  # type: ignore[return-value]
 
 
-def _plan_shard_slices(n_sh: int, target_for_shard: Optional[int], step: int) -> list[tuple[int, int, int]]:
+def _parse_center(raw: Optional[str]) -> Optional[tuple[float, float, float]]:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 3:
+        raise ValueError(f"--center requires 3 comma-separated floats (x,y,z), got: {raw}")
+    return (float(parts[0]), float(parts[1]), float(parts[2]))
+
+
+def _parse_shards(raw: Optional[str]) -> Optional[set[int]]:
+    if not raw:
+        return None
+    out: set[int] = set()
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if tok:
+            out.add(int(tok))
+    return out
+
+
+def _parse_brick_ranges(raw: Optional[str]) -> Optional[dict[int, list[tuple[int, int]]]]:
+    if not raw:
+        return None
+    out: dict[int, list[tuple[int, int]]] = {}
+    for tok in raw.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        parts = tok.split(":")
+        if len(parts) != 3:
+            raise ValueError(f"Invalid --brick-ranges entry '{tok}', expected shard:offset:count")
+        sh_idx, off, cnt = int(parts[0]), int(parts[1]), int(parts[2])
+        if cnt > 0:
+            out.setdefault(sh_idx, []).append((off, off + cnt))
+    for sh_idx, spans in out.items():
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        for s0, s1 in spans:
+            if merged and s0 <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], s1))
+            else:
+                merged.append((s0, s1))
+        out[sh_idx] = merged
+    return out
+
+
+def _periodic_diff(coords, center, periodic_box: float):
+    import numpy as np
+
+    d = coords - center
+    if periodic_box > 0.0:
+        half_box = 0.5 * periodic_box
+        d = np.remainder(d + half_box, periodic_box) - half_box
+    return d
+
+
+def _estimate_dense_center(
+    shards: list[str],
+    active_shard_indices: list[int],
+    shard_counts: list[int],
+    coord_scale: float,
+    mass_scale_msun: float,
+    rho_to_cgs: float,
+    m0_default: float,
+):
+    """Fast bounded-RAM scout pass (< 50 ms typical) to locate the densest halo center."""
+    import numpy as np
+
+    total_active = sum(shard_counts[i] for i in active_shard_indices)
+    sample_coords = []
+    sample_weights = []
+
+    if total_active <= 524_288:
+        # Small cutout: exact dense center from all active cells in one pass
+        for idx in active_shard_indices:
+            n_sh = shard_counts[idx]
+            if n_sh <= 0:
+                continue
+            with _open_h5(shards[idx]) as sf:
+                pt0 = sf["PartType0"]
+                c = np.asarray(pt0["Coordinates"][:], dtype=np.float64) * coord_scale
+                rho_key = _first_present(pt0, ("Density", "Densities"))
+                mass_key = _first_present(pt0, ("Masses", "Mass"))
+                rho = (
+                    np.asarray(pt0[rho_key][:], dtype=np.float64) * rho_to_cgs
+                    if rho_key is not None
+                    else np.ones(c.shape[0], dtype=np.float64)
+                )
+                mass = (
+                    np.asarray(pt0[mass_key][:], dtype=np.float64) * mass_scale_msun
+                    if mass_key is not None
+                    else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
+                )
+                sample_coords.append(c)
+                sample_weights.append(np.maximum(mass * rho, 0.0))
+    else:
+        # Large multi-million snapshot: sample compact contiguous mini-blocks (gzip-chunk-friendly)
+        pick_shards = active_shard_indices[: min(4, len(active_shard_indices))]
+        block_len = 8_192
+        n_blocks = 4
+        for idx in pick_shards:
+            n_sh = shard_counts[idx]
+            if n_sh <= 0:
+                continue
+            with _open_h5(shards[idx]) as sf:
+                pt0 = sf["PartType0"]
+                rho_key = _first_present(pt0, ("Density", "Densities"))
+                mass_key = _first_present(pt0, ("Masses", "Mass"))
+                max_start = max(0, n_sh - block_len)
+                for bi in range(n_blocks):
+                    s0 = int(round(bi * max_start / max(1, n_blocks - 1)))
+                    s1 = min(n_sh, s0 + block_len)
+                    c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64) * coord_scale
+                    rho = (
+                        np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
+                        if rho_key is not None
+                        else np.ones(c.shape[0], dtype=np.float64)
+                    )
+                    mass = (
+                        np.asarray(pt0[mass_key][s0:s1], dtype=np.float64) * mass_scale_msun
+                        if mass_key is not None
+                        else np.full(c.shape[0], m0_default * mass_scale_msun, dtype=np.float64)
+                    )
+                    sample_coords.append(c)
+                    sample_weights.append(np.maximum(mass * rho, 0.0))
+
+    if not sample_coords:
+        return np.zeros(3, dtype=np.float64)
+    all_c = np.concatenate(sample_coords, axis=0)
+    all_w = np.concatenate(sample_weights, axis=0)
+    n = all_c.shape[0]
+    if n >= 32:
+        k_top = max(16, int(0.005 * n))
+        top_idx = np.argpartition(all_w, -k_top)[-k_top:]
+        w_top = all_w[top_idx]
+        w_sum = float(np.sum(w_top))
+        if w_sum > 0.0:
+            return np.sum(all_c[top_idx] * w_top[:, None], axis=0) / w_sum
+    return np.median(all_c, axis=0)
+
+
+def _plan_shard_slices(
+    n_sh: int,
+    target_for_shard: Optional[int],
+    step: int,
+    chunk_rows: int = SLAB_ROWS,
+    ranges: Optional[list[tuple[int, int]]] = None,
+) -> list[tuple[int, int, int]]:
     """
     Plan memory-safe, Lustre/gzip-chunk-friendly read slices `(start, end, local_stride)` for a shard.
-    - When `step > 16` (heavy subsampling of 50M–136M+ cell snapshots), sample evenly-spaced
-      contiguous mini-blocks so gzip-chunked HDF5 files decompress only a handful of chunks
-      instead of scanning the entire multi-GB dataset.
-    - Otherwise read contiguous slabs of `SLAB_ROWS` and stride in memory (`local_stride`).
+    - When explicit `.cgs-idx` brick `ranges` are provided, only those intervals are chunked.
+    - When `step > 16` (heavy subsampling of 50M–136M+ cell snapshots without spatial crop),
+      sample evenly-spaced contiguous mini-blocks so gzip-chunked HDF5 files decompress only
+      a handful of chunks instead of scanning the entire multi-GB dataset.
+    - Otherwise read contiguous slabs of `chunk_rows` and stride in memory (`local_stride`).
     """
     if n_sh <= 0:
         return []
+    chunk_rows = max(1024, int(chunk_rows))
+    if ranges:
+        out_r: list[tuple[int, int, int]] = []
+        for r0, r1 in ranges:
+            c0 = max(0, min(n_sh, r0))
+            c1 = max(c0, min(n_sh, r1))
+            for s0 in range(c0, c1, chunk_rows):
+                out_r.append((s0, min(c1, s0 + chunk_rows), step))
+        return out_r
     if target_for_shard is not None and step > 16 and target_for_shard < n_sh:
         n_blocks = min(8, max(1, target_for_shard // 256))
         block_len = max(1, (target_for_shard + n_blocks - 1) // n_blocks)
@@ -643,7 +800,7 @@ def _plan_shard_slices(n_sh: int, target_for_shard: Optional[int], step: int) ->
             if s1 > s0:
                 out.append((s0, s1, 1))
         return out
-    return [(s0, min(n_sh, s0 + SLAB_ROWS), step) for s0 in range(0, n_sh, SLAB_ROWS)]
+    return [(s0, min(n_sh, s0 + chunk_rows), step) for s0 in range(0, n_sh, chunk_rows)]
 
 
 def _load_stars_multifile(
@@ -656,12 +813,18 @@ def _load_stars_multifile(
     rot_mat,
     max_stars: Optional[int] = None,
     bbox: Optional[tuple[float, float, float, float, float, float]] = None,
+    radius_kpc: Optional[float] = None,
+    periodic_box: float = 0.0,
+    active_shard_indices: Optional[list[int]] = None,
+    chunk_rows: int = SLAB_ROWS,
 ) -> Optional[dict]:
     """Stream & stitch PartType4 stars across 1..N shards with memory-safe slab reading."""
     import numpy as np
 
+    indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
     shard_counts: list[int] = []
-    for sp in shards:
+    for idx in indices:
+        sp = shards[idx]
         with _open_h5(sp) as sf:
             if "PartType4" in sf and "Coordinates" in sf["PartType4"]:
                 shard_counts.append(int(sf["PartType4"]["Coordinates"].shape[0]))
@@ -671,23 +834,36 @@ def _load_stars_multifile(
     if total_raw == 0:
         return None
 
-    step = max(1, total_raw // max_stars) if (max_stars is not None and bbox is None and total_raw > max_stars) else 1
+    has_spatial_filter = bbox is not None or radius_kpc is not None
+    step = (
+        max(1, total_raw // max_stars)
+        if (max_stars is not None and not has_spatial_filter and total_raw > max_stars)
+        else 1
+    )
+    radius_sq = (radius_kpc * radius_kpc) if radius_kpc is not None else None
 
     coords_chunks = []
     hsml_chunks = []
     lg_chunks = []
     lr_chunks = []
     li_chunks = []
+    retained_stars = 0
 
-    for sp, n_sh in zip(shards, shard_counts):
+    for idx, n_sh in zip(indices, shard_counts):
         if n_sh == 0:
             continue
+        sp = shards[idx]
         target_sh = (
             max(1, int(round(max_stars * (n_sh / total_raw))))
-            if (max_stars is not None and bbox is None and total_raw > max_stars)
+            if (max_stars is not None and not has_spatial_filter and total_raw > max_stars)
             else None
         )
-        plan = _plan_shard_slices(n_sh, target_sh, 1 if bbox is not None else step)
+        plan = _plan_shard_slices(
+            n_sh,
+            target_sh,
+            1 if has_spatial_filter else step,
+            chunk_rows=chunk_rows,
+        )
         with _open_h5(sp) as sf:
             pt4 = sf["PartType4"]
             sft_key = _first_present(pt4, ("GFM_StellarFormationTime", "StellarFormationTime", "BirthScaleFactors"))
@@ -711,6 +887,13 @@ def _load_stars_multifile(
                         & (c_raw[:, 1] >= ymin) & (c_raw[:, 1] <= ymax)
                         & (c_raw[:, 2] >= zmin) & (c_raw[:, 2] <= zmax)
                     )
+                    if not np.any(mask):
+                        continue
+
+                if radius_sq is not None:
+                    d_st = _periodic_diff(c_raw, center, periodic_box)
+                    dist2 = d_st[:, 0] * d_st[:, 0] + d_st[:, 1] * d_st[:, 1] + d_st[:, 2] * d_st[:, 2]
+                    mask &= dist2 <= radius_sq
                     if not np.any(mask):
                         continue
 
@@ -762,6 +945,20 @@ def _load_stars_multifile(
                 lg_chunks.append(lum_g)
                 lr_chunks.append(lum_r)
                 li_chunks.append(lum_i)
+                retained_stars += ns
+
+                if max_stars is not None and retained_stars >= max_stars * 2:
+                    coords_all = np.concatenate(coords_chunks, axis=0)[::2]
+                    hsml_all = np.concatenate(hsml_chunks, axis=0)[::2]
+                    lg_all = np.concatenate(lg_chunks, axis=0)[::2]
+                    lr_all = np.concatenate(lr_chunks, axis=0)[::2]
+                    li_all = np.concatenate(li_chunks, axis=0)[::2]
+                    coords_chunks = [coords_all]
+                    hsml_chunks = [hsml_all]
+                    lg_chunks = [lg_all]
+                    lr_chunks = [lr_all]
+                    li_chunks = [li_all]
+                    retained_stars = coords_all.shape[0]
 
     if not coords_chunks:
         return None
@@ -773,14 +970,15 @@ def _load_stars_multifile(
     li_all = np.concatenate(li_chunks, axis=0)
 
     if max_stars is not None and coords_all.shape[0] > max_stars:
-        sub = max(1, coords_all.shape[0] // max_stars)
+        sub = max(1, (coords_all.shape[0] + max_stars - 1) // max_stars)
         coords_all = coords_all[::sub]
         hsml_all = hsml_all[::sub]
         lg_all = lg_all[::sub]
         lr_all = lr_all[::sub]
         li_all = li_all[::sub]
 
-    coords_rot = (coords_all - center) @ rot_mat.T
+    coords_rel = _periodic_diff(coords_all, center, periodic_box)
+    coords_rot = coords_rel @ rot_mat.T
     return {
         "x_kpc": np.ascontiguousarray(coords_rot[:, 0], dtype="<f4"),
         "y_kpc": np.ascontiguousarray(coords_rot[:, 1], dtype="<f4"),
@@ -796,17 +994,26 @@ def load_parttype0_multifile(
     path: str,
     max_cells: Optional[int] = None,
     bbox: Optional[tuple[float, float, float, float, float, float]] = None,
-) -> tuple[dict, dict, Optional[dict]]:
+    center_kpc: Optional[tuple[float, float, float]] = None,
+    radius_kpc: Optional[float] = None,
+    selected_shards: Optional[set[int]] = None,
+    brick_ranges: Optional[dict[int, list[tuple[int, int]]]] = None,
+    chunk_rows: int = SLAB_ROWS,
+) -> tuple[dict, dict, Optional[dict], dict]:
     """
-    Memory-safe, schema-agnostic single-file & multi-file HDF5 loader.
-    Streams slabs across all discovered shards so 58M–136M+ cell snapshots never OOM.
+    Memory-safe, schema-agnostic single-file & multi-file HDF5 subvolume streamer.
+    Streams bounded chunks across selected shards with periodic box wrapping, spherical radius
+    crop, `.cgs-idx` brick skipping, and in-place deterministic striding when `max_cells` is set
+    so 58M–136M+ cell snapshots never OOM.
     """
     import numpy as np
 
+    t_start = time.perf_counter()
     shards, _ = discover_hdf5_shards(path)
     if not shards:
         raise FileNotFoundError(f"No HDF5 snapshot files found at: {path}")
 
+    shards_total = len(shards)
     primary = shards[0]
     with _open_h5(primary) as f0:
         sim_code, code_type = detect_sim_code(f0, primary)
@@ -836,20 +1043,54 @@ def load_parttype0_multifile(
 
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
 
-    # Metadata-only pass across shards to count total gas cells
-    shard_counts: list[int] = []
-    for sp in shards:
-        with _open_h5(sp) as sf:
+    periodic_box = header_box_kpc if (header_box_kpc is not None and header_box_kpc > 0.0) else 0.0
+
+    # Determine active shard indices (respecting .cgs-idx shard/brick culling before touching bulk files)
+    active_shard_indices: list[int] = []
+    for idx in range(shards_total):
+        if selected_shards is not None and idx not in selected_shards:
+            continue
+        if brick_ranges is not None and idx not in brick_ranges:
+            continue
+        active_shard_indices.append(idx)
+
+    # Metadata-only pass across active shards to read dataset lengths
+    shard_counts: list[int] = [0] * shards_total
+    for idx in active_shard_indices:
+        with _open_h5(shards[idx]) as sf:
             if "PartType0" in sf and "Coordinates" in sf["PartType0"]:
-                shard_counts.append(int(sf["PartType0"]["Coordinates"].shape[0]))
-            else:
-                shard_counts.append(0)
+                shard_counts[idx] = int(sf["PartType0"]["Coordinates"].shape[0])
 
-    n_total = sum(shard_counts)
+    n_total = sum(shard_counts[idx] for idx in active_shard_indices)
     if n_total == 0:
-        raise ValueError(f"No PartType0 gas cells found in: {path}")
+        raise ValueError(f"No PartType0 gas cells found in active shards for: {path}")
 
-    step = max(1, n_total // max_cells) if (max_cells is not None and bbox is None and n_total > max_cells) else 1
+    # Resolve sphere center when radius_kpc is specified
+    sphere_center = None
+    radius_sq = None
+    if radius_kpc is not None and radius_kpc > 0.0:
+        radius_sq = float(radius_kpc) * float(radius_kpc)
+        if center_kpc is not None:
+            sphere_center = np.array(center_kpc, dtype=np.float64)
+        elif cutout_center is not None:
+            sphere_center = cutout_center
+        else:
+            sphere_center = _estimate_dense_center(
+                shards,
+                active_shard_indices,
+                shard_counts,
+                coord_scale,
+                mass_scale_msun,
+                rho_to_cgs,
+                m0_default,
+            )
+
+    has_spatial_filter = bbox is not None or radius_sq is not None
+    step = (
+        max(1, n_total // max_cells)
+        if (max_cells is not None and not has_spatial_filter and n_total > max_cells)
+        else 1
+    )
 
     coords_parts = []
     vels_parts = []
@@ -859,17 +1100,34 @@ def load_parttype0_multifile(
     hsml_parts = []
     mass_parts = []
     xhi_parts = []
-    global_off = 0
 
-    for sp, n_sh in zip(shards, shard_counts):
+    shards_read = 0
+    raw_cells_scanned = 0
+    retained_count = 0
+    dynamic_stride = 1
+    cropped_by_radius = False
+    strided_by_budget = step > 1
+
+    for idx in active_shard_indices:
+        n_sh = shard_counts[idx]
         if n_sh == 0:
             continue
+        shards_read += 1
+        sp = shards[idx]
         target_sh = (
             max(1, int(round(max_cells * (n_sh / n_total))))
-            if (max_cells is not None and bbox is None and n_total > max_cells)
+            if (max_cells is not None and not has_spatial_filter and n_total > max_cells)
             else None
         )
-        plan = _plan_shard_slices(n_sh, target_sh, 1 if bbox is not None else step)
+        sh_ranges = brick_ranges.get(idx) if brick_ranges is not None else None
+        plan = _plan_shard_slices(
+            n_sh,
+            target_sh,
+            1 if has_spatial_filter else step,
+            chunk_rows=chunk_rows,
+            ranges=sh_ranges,
+        )
+
         with _open_h5(sp) as sf:
             pt0 = sf["PartType0"]
             vel_key = _first_present(pt0, ("Velocities",))
@@ -886,10 +1144,12 @@ def load_parttype0_multifile(
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
                 if local_stride > 1:
                     c_raw = c_raw[::local_stride]
-                c_raw = c_raw * coord_scale
                 if c_raw.shape[0] == 0:
                     continue
+                raw_cells_scanned += int(c_raw.shape[0])
+                c_raw = c_raw * coord_scale
 
+                mask = None
                 if bbox is not None:
                     xmin, ymin, zmin, xmax, ymax, zmax = bbox
                     mask = (
@@ -899,20 +1159,65 @@ def load_parttype0_multifile(
                     )
                     if not np.any(mask):
                         continue
-                    c_sel = c_raw[mask]
+
+                if radius_sq is not None and sphere_center is not None:
+                    d_vec = _periodic_diff(c_raw, sphere_center, periodic_box)
+                    dist2 = (
+                        d_vec[:, 0] * d_vec[:, 0]
+                        + d_vec[:, 1] * d_vec[:, 1]
+                        + d_vec[:, 2] * d_vec[:, 2]
+                    )
+                    s_mask = dist2 <= radius_sq
+                    if not np.all(s_mask):
+                        cropped_by_radius = True
+                    mask = s_mask if mask is None else (mask & s_mask)
+                    if not np.any(mask):
+                        continue
+
+                # Sub-slice optimization: only read other datasets across the matching row span [lo, hi)
+                if mask is not None:
+                    nz = np.flatnonzero(mask)
+                    lo = int(nz[0])
+                    hi = int(nz[-1]) + 1
+                    sub_mask = mask[lo:hi]
+                    if dynamic_stride > 1:
+                        # Apply bounded-RAM dynamic stride deterministically to incoming selected rows
+                        nz_sel = nz[::dynamic_stride]
+                        if nz_sel.shape[0] == 0:
+                            continue
+                        lo = int(nz_sel[0])
+                        hi = int(nz_sel[-1]) + 1
+                        sub_mask = np.zeros(hi - lo, dtype=bool)
+                        sub_mask[nz_sel - lo] = True
+                        strided_by_budget = True
+                    c_sel = c_raw[lo:hi][sub_mask]
+                    field_s0 = s0 + lo * local_stride
+                    field_s1 = min(s1, s0 + (hi - 1) * local_stride + 1)
                 else:
-                    mask = None
-                    c_sel = c_raw
+                    sub_mask = None
+                    if dynamic_stride > 1:
+                        c_sel = c_raw[::dynamic_stride]
+                        strided_by_budget = True
+                    else:
+                        c_sel = c_raw
+                    field_s0 = s0
+                    field_s1 = s1
 
                 ns = c_sel.shape[0]
+                if ns == 0:
+                    continue
 
                 def read_field(key: Optional[str]):
                     if key is None:
                         return None
-                    arr = np.asarray(pt0[key][s0:s1], dtype=np.float64)
+                    arr = np.asarray(pt0[key][field_s0:field_s1], dtype=np.float64)
                     if local_stride > 1:
                         arr = arr[::local_stride]
-                    return arr[mask] if mask is not None else arr
+                    if sub_mask is not None:
+                        return arr[sub_mask]
+                    if dynamic_stride > 1:
+                        return arr[::dynamic_stride]
+                    return arr
 
                 v_sel = read_field(vel_key)
                 if v_sel is not None:
@@ -976,9 +1281,34 @@ def load_parttype0_multifile(
                 hsml_parts.append(h_sel)
                 mass_parts.append(m_sel)
                 xhi_parts.append(xhi_sel)
+                retained_count += ns
+
+                # Bounded-RAM in-place compaction whenever retained cells reach 2 * max_cells
+                if max_cells is not None and retained_count >= max(2, max_cells * 2):
+                    coords_c = np.concatenate(coords_parts, axis=0)[::2]
+                    vels_c = np.concatenate(vels_parts, axis=0)[::2]
+                    nh_c = np.concatenate(nh_parts, axis=0)[::2]
+                    temp_c = np.concatenate(temp_parts, axis=0)[::2]
+                    z_c = np.concatenate(z_parts, axis=0)[::2]
+                    hsml_c = np.concatenate(hsml_parts, axis=0)[::2]
+                    mass_c = np.concatenate(mass_parts, axis=0)[::2]
+                    xhi_c = np.concatenate(xhi_parts, axis=0)[::2]
+                    coords_parts = [coords_c]
+                    vels_parts = [vels_c]
+                    nh_parts = [nh_c]
+                    temp_parts = [temp_c]
+                    z_parts = [z_c]
+                    hsml_parts = [hsml_c]
+                    mass_parts = [mass_c]
+                    xhi_parts = [xhi_c]
+                    retained_count = int(coords_c.shape[0])
+                    dynamic_stride *= 2
+                    strided_by_budget = True
 
     if not coords_parts:
-        raise ValueError(f"Zero gas cells selected (check --bbox={bbox} for {path})")
+        raise ValueError(
+            f"Zero gas cells selected (check --center={center_kpc}, --radius={radius_kpc}, --bbox={bbox} for {path})"
+        )
 
     coords = np.concatenate(coords_parts, axis=0)
     vels = np.concatenate(vels_parts, axis=0)
@@ -990,7 +1320,7 @@ def load_parttype0_multifile(
     x_hi = np.concatenate(xhi_parts, axis=0)
 
     if max_cells is not None and coords.shape[0] > max_cells:
-        sub = max(1, coords.shape[0] // max_cells)
+        sub = max(1, (coords.shape[0] + max_cells - 1) // max_cells)
         coords = coords[::sub]
         vels = vels[::sub]
         nh_cm3 = nh_cm3[::sub]
@@ -999,15 +1329,29 @@ def load_parttype0_multifile(
         hsml_kpc = hsml_kpc[::sub]
         masses_msun = masses_msun[::sub]
         x_hi = x_hi[::sub]
+        if coords.shape[0] > max_cells:
+            coords = coords[:max_cells]
+            vels = vels[:max_cells]
+            nh_cm3 = nh_cm3[:max_cells]
+            temp_k = temp_k[:max_cells]
+            z_zsun = z_zsun[:max_cells]
+            hsml_kpc = hsml_kpc[:max_cells]
+            masses_msun = masses_msun[:max_cells]
+            x_hi = x_hi[:max_cells]
+        strided_by_budget = True
 
     n = coords.shape[0]
 
     # Center & cutout extent
-    if bbox is not None:
+    if sphere_center is not None:
+        center = sphere_center
+    elif bbox is not None:
         center = np.array(
             [0.5 * (bbox[0] + bbox[3]), 0.5 * (bbox[1] + bbox[4]), 0.5 * (bbox[2] + bbox[5])],
             dtype=np.float64,
         )
+    elif center_kpc is not None:
+        center = np.array(center_kpc, dtype=np.float64)
     elif cutout_center is not None:
         center = cutout_center
     elif n >= 100:
@@ -1022,12 +1366,15 @@ def load_parttype0_multifile(
     else:
         center = np.median(coords, axis=0)
 
-    coords = coords - center
+    coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
     r_p999 = float(np.percentile(r_all, 99.9)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
-    if bbox is not None:
+    if radius_kpc is not None and radius_kpc > 0.0:
+        box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
+        rvir_kpc = max(min(r_p90, float(radius_kpc) * 0.85), 1.0)
+    elif bbox is not None:
         box_size_kpc = max(bbox[3] - bbox[0], bbox[4] - bbox[1], bbox[5] - bbox[2], 1.0)
         rvir_kpc = min(r_p90, box_size_kpc * 0.35)
     elif cutout_half_kpc is not None and cutout_half_kpc > 0.0:
@@ -1079,6 +1426,10 @@ def load_parttype0_multifile(
         rot_mat=rot_mat,
         max_stars=max_cells,
         bbox=bbox,
+        radius_kpc=radius_kpc,
+        periodic_box=periodic_box,
+        active_shard_indices=active_shard_indices,
+        chunk_rows=chunk_rows,
     )
 
     meta = {
@@ -1106,7 +1457,17 @@ def load_parttype0_multifile(
         "mass_msun": np.ascontiguousarray(masses_msun, dtype="<f4"),
         "x_hi": np.ascontiguousarray(x_hi, dtype="<f4"),
     }
-    return meta, arrays, stars
+    stats = {
+        "shards_total": int(shards_total),
+        "shards_read": int(shards_read),
+        "shards_skipped": int(max(0, shards_total - shards_read)),
+        "raw_cells_scanned": int(raw_cells_scanned),
+        "cells_loaded": int(n),
+        "cropped_by_radius": bool(cropped_by_radius),
+        "strided_by_budget": bool(strided_by_budget),
+        "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
+    }
+    return meta, arrays, stars, stats
 
 
 def write_cgs1(
@@ -1200,6 +1561,41 @@ def main() -> int:
         help="Optional spatial frustum crop 'xmin,ymin,zmin,xmax,ymax,zmax' in physical kpc",
     )
     parser.add_argument(
+        "--center",
+        type=str,
+        default=None,
+        help="Optional spherical crop center 'x,y,z' in physical kpc",
+    )
+    parser.add_argument(
+        "--radius",
+        type=float,
+        default=None,
+        help="Optional spherical crop radius in physical kpc",
+    )
+    parser.add_argument(
+        "--shards",
+        type=str,
+        default=None,
+        help="Optional comma-separated shard indices to read (skipping non-intersecting shards)",
+    )
+    parser.add_argument(
+        "--brick-ranges",
+        type=str,
+        default=None,
+        help="Optional comma-separated 'shard:offset:count' brick ranges from .cgs-idx",
+    )
+    parser.add_argument(
+        "--chunk-rows",
+        type=int,
+        default=SLAB_ROWS,
+        help="Bounded streaming chunk size in gas cells (default: 524288)",
+    )
+    parser.add_argument(
+        "--emit-stats",
+        action="store_true",
+        help="Emit CGS_STREAM_STATS JSON telemetry line to stderr",
+    )
+    parser.add_argument(
         "--unix-socket",
         type=str,
         default=None,
@@ -1263,12 +1659,26 @@ def main() -> int:
 
     try:
         bbox = _parse_bbox(args.bbox)
-        meta, arrays, stars = load_parttype0_multifile(
-            target, max_cells=args.max_cells, bbox=bbox
+        center_kpc = _parse_center(args.center)
+        selected_shards = _parse_shards(args.shards)
+        brick_ranges = _parse_brick_ranges(args.brick_ranges)
+        meta, arrays, stars, stats = load_parttype0_multifile(
+            target,
+            max_cells=args.max_cells,
+            bbox=bbox,
+            center_kpc=center_kpc,
+            radius_kpc=args.radius,
+            selected_shards=selected_shards,
+            brick_ranges=brick_ranges,
+            chunk_rows=args.chunk_rows,
         )
     except Exception as exc:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {exc}\n")
         return 1
+
+    if args.emit_stats:
+        sys.stderr.write(f"CGS_STREAM_STATS:{json.dumps(stats)}\n")
+        sys.stderr.flush()
 
     if args.unix_socket:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:

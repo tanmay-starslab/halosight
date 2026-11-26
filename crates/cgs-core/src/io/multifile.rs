@@ -8,11 +8,113 @@
 //! Sidecar files (such as `.hdf5.ewah`, `.cgs-idx`, `.txt`) are cleanly ignored, and shards
 //! are strictly sorted numerically (`0, 1, ..., 9, 10, 11`), never lexicographically.
 
+use super::brick_index::{BrickDirectory, SpatialBrick};
 use super::IoError;
+use crate::snapshot::{
+    find_hdf5_bridge_script, resolve_python_executable, GasSnapshot, SimFormat, SnapshotError,
+    SnapshotMeta, StarParticles,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+/// Default bounded chunk size for out-of-core subvolume streaming (`262,144` cells/chunk).
+pub const DEFAULT_STREAM_CHUNK_CELLS: usize = 262_144;
+
+/// Spatial region crop and memory budget parameters for out-of-core subvolume streaming.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SubvolumeFilter {
+    /// Optional 3D spherical crop center `[x, y, z]` in physical kpc (`None` = auto dense center / origin).
+    #[serde(default)]
+    pub center_kpc: Option<[f64; 3]>,
+    /// Optional 3D spherical crop radius in physical kpc (`None` = full box / cutout).
+    #[serde(default)]
+    pub radius_kpc: Option<f64>,
+    /// Optional upper bound on loaded gas cells (deterministic striding when exceeded).
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+}
+
+impl SubvolumeFilter {
+    /// Return a cleaned filter with non-finite/non-positive radii or zero budgets stripped.
+    pub fn sanitized(&self) -> Self {
+        let center_kpc = self
+            .center_kpc
+            .filter(|c| c.iter().all(|v| v.is_finite()));
+        let radius_kpc = self
+            .radius_kpc
+            .filter(|r| r.is_finite() && *r > 0.0);
+        let max_cells = self.max_cells.filter(|&m| m > 0);
+        Self {
+            center_kpc,
+            radius_kpc,
+            max_cells,
+        }
+    }
+
+    /// Returns `true` when either a spatial radius crop or a cell budget is active.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        let s = self.sanitized();
+        s.radius_kpc.is_some() || s.max_cells.is_some()
+    }
+}
+
+/// Extraction telemetry emitted by bounded-RAM subvolume loaders.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StreamingLoadStats {
+    pub shards_total: usize,
+    pub shards_read: usize,
+    pub shards_skipped: usize,
+    pub raw_cells_scanned: usize,
+    pub cells_loaded: usize,
+    pub cropped_by_radius: bool,
+    pub strided_by_budget: bool,
+    pub elapsed_ms: f64,
+}
+
+/// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrickCullPlan {
+    pub index_path: PathBuf,
+    pub total_shards: usize,
+    pub selected_shards: Vec<u32>,
+    pub skipped_shards: usize,
+    pub matching_bricks: Vec<SpatialBrick>,
+}
+
+/// Minimum-image displacement along a single periodic axis in `[-L/2, L/2)`.
+/// When `box_size_kpc <= 0` or non-finite, returns `delta` unchanged.
+#[inline]
+pub fn periodic_delta(delta: f64, box_size_kpc: f64) -> f64 {
+    if box_size_kpc.is_finite() && box_size_kpc > 0.0 {
+        let half = 0.5 * box_size_kpc;
+        (delta + half).rem_euclid(box_size_kpc) - half
+    } else {
+        delta
+    }
+}
+
+/// Minimum-image 3D displacement vector `pos - center` with optional periodic wrapping.
+#[inline]
+pub fn periodic_displacement(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64) -> [f64; 3] {
+    [
+        periodic_delta(pos[0] - center[0], box_size_kpc),
+        periodic_delta(pos[1] - center[1], box_size_kpc),
+        periodic_delta(pos[2] - center[2], box_size_kpc),
+    ]
+}
+
+/// Squared minimum-image 3D Euclidean distance between `pos` and `center`.
+#[inline]
+pub fn periodic_dist_sq(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64) -> f64 {
+    let [dx, dy, dz] = periodic_displacement(pos, center, box_size_kpc);
+    dx * dx + dy * dy + dz * dz
+}
 
 /// File container format inferred from file extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -332,6 +434,708 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
     Err(IoError::NoShardsFound(dir.to_path_buf()))
 }
 
+/// Discover an optional `.cgs-idx` Morton brick directory sidecar alongside a snapshot file or snapdir.
+pub fn find_sidecar_index(shard_set: &SnapshotShardSet) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if shard_set.root_path.is_dir() {
+        candidates.push(
+            shard_set
+                .root_path
+                .join(format!("{}.cgs-idx", shard_set.display_name)),
+        );
+        candidates.push(shard_set.root_path.join("index.cgs-idx"));
+    } else {
+        let mut with_appended = shard_set.root_path.as_os_str().to_os_string();
+        with_appended.push(".cgs-idx");
+        candidates.push(PathBuf::from(with_appended));
+        candidates.push(shard_set.root_path.with_extension("cgs-idx"));
+        if let Some(parent) = shard_set.root_path.parent() {
+            candidates.push(parent.join(format!("{}.cgs-idx", shard_set.display_name)));
+        }
+    }
+    if let Some(first_shard) = shard_set.shards.first() {
+        let mut shard_appended = first_shard.as_os_str().to_os_string();
+        shard_appended.push(".cgs-idx");
+        candidates.push(PathBuf::from(shard_appended));
+        if let Some(parent) = first_shard.parent() {
+            candidates.push(parent.join(format!("{}.cgs-idx", shard_set.display_name)));
+        }
+    }
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Consult a `.cgs-idx` Morton brick directory (if present alongside `shard_set`) to determine
+/// which shards and contiguous brick ranges intersect the requested spherical subvolume.
+pub fn plan_brick_index_culling(
+    shard_set: &SnapshotShardSet,
+    filter: &SubvolumeFilter,
+    box_size_kpc: Option<f64>,
+) -> Option<BrickCullPlan> {
+    let clean = filter.sanitized();
+    let radius = clean.radius_kpc?;
+    let center = clean.center_kpc?;
+    let index_path = find_sidecar_index(shard_set)?;
+    let dir = BrickDirectory::read_from_file(&index_path).ok()?;
+
+    // Infer periodic box extent from a cubic BrickDirectory domain when caller did not supply one.
+    let inferred_box = box_size_kpc.or_else(|| {
+        let sx = (dir.domain_max[0] - dir.domain_min[0]) as f64;
+        let sy = (dir.domain_max[1] - dir.domain_min[1]) as f64;
+        let sz = (dir.domain_max[2] - dir.domain_min[2]) as f64;
+        if sx > 0.0 && (sx - sy).abs() <= 1e-2 * sx.max(1.0) && (sx - sz).abs() <= 1e-2 * sx.max(1.0) {
+            Some(sx)
+        } else {
+            None
+        }
+    });
+
+    let (selected_shards, matching_bricks) =
+        dir.query_shards_for_sphere(center, radius, inferred_box);
+    let total_shards = shard_set.shards.len().max(dir.shard_count as usize);
+    let skipped_shards = total_shards.saturating_sub(selected_shards.len());
+
+    Some(BrickCullPlan {
+        index_path,
+        total_shards,
+        selected_shards,
+        skipped_shards,
+        matching_bricks,
+    })
+}
+
+/// Bounded-RAM streaming SoA accumulator that ingests fixed-size chunks, applies optional
+/// periodic spherical radius cropping, and deterministically compacts when `max_cells` is exceeded.
+#[derive(Debug, Clone)]
+pub struct SubvolumeChunkAccumulator {
+    center_kpc: [f64; 3],
+    radius_sq_kpc: Option<f64>,
+    box_size_kpc: f64,
+    max_cells: Option<usize>,
+    effective_stride: usize,
+    seen_accepted: usize,
+    raw_cells_scanned: usize,
+    cropped_by_radius: bool,
+    strided_by_budget: bool,
+    x_kpc: Vec<f32>,
+    y_kpc: Vec<f32>,
+    z_kpc: Vec<f32>,
+    vx_kms: Vec<f32>,
+    vy_kms: Vec<f32>,
+    vz_kms: Vec<f32>,
+    nh_cm3: Vec<f32>,
+    temp_k: Vec<f32>,
+    metallicity_zsun: Vec<f32>,
+    hsml_kpc: Vec<f32>,
+    mass_msun: Vec<f32>,
+    x_hi: Vec<f32>,
+}
+
+impl SubvolumeChunkAccumulator {
+    /// Construct a bounded-RAM streaming accumulator for the given filter and periodic box size.
+    pub fn new(filter: &SubvolumeFilter, box_size_kpc: f64) -> Self {
+        let clean = filter.sanitized();
+        let cap_hint = clean
+            .max_cells
+            .map(|m| m.min(DEFAULT_STREAM_CHUNK_CELLS))
+            .unwrap_or(0);
+        Self {
+            center_kpc: clean.center_kpc.unwrap_or([0.0, 0.0, 0.0]),
+            radius_sq_kpc: clean.radius_kpc.map(|r| r * r),
+            box_size_kpc: if box_size_kpc.is_finite() && box_size_kpc > 0.0 {
+                box_size_kpc
+            } else {
+                0.0
+            },
+            max_cells: clean.max_cells,
+            effective_stride: 1,
+            seen_accepted: 0,
+            raw_cells_scanned: 0,
+            cropped_by_radius: false,
+            strided_by_budget: false,
+            x_kpc: Vec::with_capacity(cap_hint),
+            y_kpc: Vec::with_capacity(cap_hint),
+            z_kpc: Vec::with_capacity(cap_hint),
+            vx_kms: Vec::with_capacity(cap_hint),
+            vy_kms: Vec::with_capacity(cap_hint),
+            vz_kms: Vec::with_capacity(cap_hint),
+            nh_cm3: Vec::with_capacity(cap_hint),
+            temp_k: Vec::with_capacity(cap_hint),
+            metallicity_zsun: Vec::with_capacity(cap_hint),
+            hsml_kpc: Vec::with_capacity(cap_hint),
+            mass_msun: Vec::with_capacity(cap_hint),
+            x_hi: Vec::with_capacity(cap_hint),
+        }
+    }
+
+    /// Number of currently retained cells in the accumulator.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.x_kpc.len()
+    }
+
+    /// Returns `true` if no cells have been retained yet.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.x_kpc.is_empty()
+    }
+
+    /// Compact retained arrays by a deterministic factor `step` (`>= 2`) in place to keep peak RAM bounded.
+    fn compact_by(&mut self, step: usize) {
+        if step <= 1 || self.x_kpc.len() <= 1 {
+            return;
+        }
+        let mut write_idx = 0usize;
+        let len = self.x_kpc.len();
+        let mut read_idx = 0usize;
+        while read_idx < len {
+            self.x_kpc[write_idx] = self.x_kpc[read_idx];
+            self.y_kpc[write_idx] = self.y_kpc[read_idx];
+            self.z_kpc[write_idx] = self.z_kpc[read_idx];
+            self.vx_kms[write_idx] = self.vx_kms[read_idx];
+            self.vy_kms[write_idx] = self.vy_kms[read_idx];
+            self.vz_kms[write_idx] = self.vz_kms[read_idx];
+            self.nh_cm3[write_idx] = self.nh_cm3[read_idx];
+            self.temp_k[write_idx] = self.temp_k[read_idx];
+            self.metallicity_zsun[write_idx] = self.metallicity_zsun[read_idx];
+            self.hsml_kpc[write_idx] = self.hsml_kpc[read_idx];
+            self.mass_msun[write_idx] = self.mass_msun[read_idx];
+            self.x_hi[write_idx] = self.x_hi[read_idx];
+            write_idx += 1;
+            read_idx += step;
+        }
+        self.x_kpc.truncate(write_idx);
+        self.y_kpc.truncate(write_idx);
+        self.z_kpc.truncate(write_idx);
+        self.vx_kms.truncate(write_idx);
+        self.vy_kms.truncate(write_idx);
+        self.vz_kms.truncate(write_idx);
+        self.nh_cm3.truncate(write_idx);
+        self.temp_k.truncate(write_idx);
+        self.metallicity_zsun.truncate(write_idx);
+        self.hsml_kpc.truncate(write_idx);
+        self.mass_msun.truncate(write_idx);
+        self.x_hi.truncate(write_idx);
+        self.strided_by_budget = true;
+    }
+
+    /// Ingest one bounded chunk of gas cells, filtering by periodic sphere radius and
+    /// compacting deterministically whenever retained cells exceed `2 * max_cells`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chunk(
+        &mut self,
+        x: &[f32],
+        y: &[f32],
+        z: &[f32],
+        vx: &[f32],
+        vy: &[f32],
+        vz: &[f32],
+        nh: &[f32],
+        temp: &[f32],
+        z_met: &[f32],
+        hsml: &[f32],
+        mass: &[f32],
+        x_hi: &[f32],
+    ) {
+        let n = x.len();
+        self.raw_cells_scanned = self.raw_cells_scanned.saturating_add(n);
+        let shift_coords = self.radius_sq_kpc.is_some()
+            || self.center_kpc != [0.0, 0.0, 0.0];
+
+        for i in 0..n {
+            let (ox, oy, oz) = if shift_coords {
+                let [dx, dy, dz] = periodic_displacement(
+                    [x[i] as f64, y[i] as f64, z[i] as f64],
+                    self.center_kpc,
+                    self.box_size_kpc,
+                );
+                if let Some(r2) = self.radius_sq_kpc {
+                    if dx * dx + dy * dy + dz * dz > r2 {
+                        self.cropped_by_radius = true;
+                        continue;
+                    }
+                }
+                (dx as f32, dy as f32, dz as f32)
+            } else {
+                (x[i], y[i], z[i])
+            };
+
+            let accepted_idx = self.seen_accepted;
+            self.seen_accepted = self.seen_accepted.saturating_add(1);
+            if self.effective_stride > 1 && !accepted_idx.is_multiple_of(self.effective_stride) {
+                self.strided_by_budget = true;
+                continue;
+            }
+
+            self.x_kpc.push(ox);
+            self.y_kpc.push(oy);
+            self.z_kpc.push(oz);
+            self.vx_kms.push(vx[i]);
+            self.vy_kms.push(vy[i]);
+            self.vz_kms.push(vz[i]);
+            self.nh_cm3.push(nh[i]);
+            self.temp_k.push(temp[i]);
+            self.metallicity_zsun.push(z_met[i]);
+            self.hsml_kpc.push(hsml[i]);
+            self.mass_msun.push(mass[i]);
+            self.x_hi.push(x_hi[i]);
+
+            if let Some(budget) = self.max_cells {
+                let threshold = budget.saturating_mul(2).max(2);
+                if self.x_kpc.len() >= threshold {
+                    self.compact_by(2);
+                    self.effective_stride = self.effective_stride.saturating_mul(2);
+                }
+            }
+        }
+    }
+
+    /// Finalize into a `GasSnapshot` + `StreamingLoadStats`, enforcing `cells_loaded <= max_cells`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish(
+        mut self,
+        mut meta: SnapshotMeta,
+        stars: Option<StarParticles>,
+        shards_total: usize,
+        shards_read: usize,
+        shards_skipped: usize,
+        elapsed_ms: f64,
+    ) -> (GasSnapshot, StreamingLoadStats) {
+        if let Some(budget) = self.max_cells {
+            if self.x_kpc.len() > budget {
+                let step = self.x_kpc.len().div_ceil(budget).max(2);
+                self.compact_by(step);
+            }
+            if self.x_kpc.len() > budget {
+                self.x_kpc.truncate(budget);
+                self.y_kpc.truncate(budget);
+                self.z_kpc.truncate(budget);
+                self.vx_kms.truncate(budget);
+                self.vy_kms.truncate(budget);
+                self.vz_kms.truncate(budget);
+                self.nh_cm3.truncate(budget);
+                self.temp_k.truncate(budget);
+                self.metallicity_zsun.truncate(budget);
+                self.hsml_kpc.truncate(budget);
+                self.mass_msun.truncate(budget);
+                self.x_hi.truncate(budget);
+                self.strided_by_budget = true;
+            }
+        }
+
+        let cells_loaded = self.x_kpc.len();
+        meta.num_cells = cells_loaded;
+        if let Some(r2) = self.radius_sq_kpc {
+            let r = r2.sqrt();
+            meta.box_size_kpc = (2.0 * r).max(1.0);
+            meta.rvir_kpc = r.max(1.0);
+        }
+        if self.center_kpc != [0.0, 0.0, 0.0] {
+            meta.center_kpc = self.center_kpc;
+        }
+
+        let filtered_stars = stars.and_then(|st| {
+            let shift_coords = self.radius_sq_kpc.is_some()
+                || self.center_kpc != [0.0, 0.0, 0.0];
+            let mut sx = Vec::new();
+            let mut sy = Vec::new();
+            let mut sz = Vec::new();
+            let mut sh = Vec::new();
+            let mut slg = Vec::new();
+            let mut slr = Vec::new();
+            let mut sli = Vec::new();
+            for i in 0..st.len() {
+                let (ox, oy, oz) = if shift_coords {
+                    let [dx, dy, dz] = periodic_displacement(
+                        [st.x_kpc[i] as f64, st.y_kpc[i] as f64, st.z_kpc[i] as f64],
+                        self.center_kpc,
+                        self.box_size_kpc,
+                    );
+                    if let Some(r2) = self.radius_sq_kpc {
+                        if dx * dx + dy * dy + dz * dz > r2 {
+                            continue;
+                        }
+                    }
+                    (dx as f32, dy as f32, dz as f32)
+                } else {
+                    (st.x_kpc[i], st.y_kpc[i], st.z_kpc[i])
+                };
+                sx.push(ox);
+                sy.push(oy);
+                sz.push(oz);
+                sh.push(st.hsml_kpc[i]);
+                slg.push(st.lum_g[i]);
+                slr.push(st.lum_r[i]);
+                sli.push(st.lum_i[i]);
+            }
+            if sx.is_empty() {
+                None
+            } else {
+                Some(StarParticles {
+                    x_kpc: sx,
+                    y_kpc: sy,
+                    z_kpc: sz,
+                    hsml_kpc: sh,
+                    lum_g: slg,
+                    lum_r: slr,
+                    lum_i: sli,
+                })
+            }
+        });
+
+        let mut snap = GasSnapshot {
+            meta,
+            x_kpc: self.x_kpc,
+            y_kpc: self.y_kpc,
+            z_kpc: self.z_kpc,
+            vx_kms: self.vx_kms,
+            vy_kms: self.vy_kms,
+            vz_kms: self.vz_kms,
+            nh_cm3: self.nh_cm3,
+            temp_k: self.temp_k,
+            metallicity_zsun: self.metallicity_zsun,
+            hsml_kpc: self.hsml_kpc,
+            mass_msun: self.mass_msun,
+            x_hi: self.x_hi,
+            stars: filtered_stars,
+        };
+        snap.apply_eeos_cold_phase();
+
+        let stats = StreamingLoadStats {
+            shards_total,
+            shards_read,
+            shards_skipped,
+            raw_cells_scanned: self.raw_cells_scanned,
+            cells_loaded,
+            cropped_by_radius: self.cropped_by_radius,
+            strided_by_budget: self.strided_by_budget,
+            elapsed_ms,
+        };
+        (snap, stats)
+    }
+}
+
+/// Apply a [`SubvolumeFilter`] to an in-memory [`GasSnapshot`] in bounded chunks,
+/// handling periodic box wrapping and deterministic `max_cells` striding.
+pub fn filter_snapshot_subvolume(
+    snap: &GasSnapshot,
+    filter: &SubvolumeFilter,
+) -> (GasSnapshot, StreamingLoadStats) {
+    let t0 = Instant::now();
+    let clean = filter.sanitized();
+    let mut acc = SubvolumeChunkAccumulator::new(&clean, snap.meta.box_size_kpc);
+    let n = snap.len();
+    let mut start = 0usize;
+    while start < n {
+        let end = (start + DEFAULT_STREAM_CHUNK_CELLS).min(n);
+        acc.push_chunk(
+            &snap.x_kpc[start..end],
+            &snap.y_kpc[start..end],
+            &snap.z_kpc[start..end],
+            &snap.vx_kms[start..end],
+            &snap.vy_kms[start..end],
+            &snap.vz_kms[start..end],
+            &snap.nh_cm3[start..end],
+            &snap.temp_k[start..end],
+            &snap.metallicity_zsun[start..end],
+            &snap.hsml_kpc[start..end],
+            &snap.mass_msun[start..end],
+            &snap.x_hi[start..end],
+        );
+        start = end;
+    }
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    acc.finish(snap.meta.clone(), snap.stars.clone(), 1, 1, 0, elapsed_ms)
+}
+
+fn empty_snapshot_for_skipped_subvolume(
+    name: String,
+    filter: &SubvolumeFilter,
+    format: SimFormat,
+) -> GasSnapshot {
+    let clean = filter.sanitized();
+    let radius = clean.radius_kpc.unwrap_or(100.0);
+    GasSnapshot {
+        meta: SnapshotMeta {
+            name,
+            format,
+            num_cells: 0,
+            redshift: 0.0,
+            box_size_kpc: (2.0 * radius).max(1.0),
+            center_kpc: clean.center_kpc.unwrap_or([0.0, 0.0, 0.0]),
+            rvir_kpc: radius.max(1.0),
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        },
+        x_kpc: Vec::new(),
+        y_kpc: Vec::new(),
+        z_kpc: Vec::new(),
+        vx_kms: Vec::new(),
+        vy_kms: Vec::new(),
+        vz_kms: Vec::new(),
+        nh_cm3: Vec::new(),
+        temp_k: Vec::new(),
+        metallicity_zsun: Vec::new(),
+        hsml_kpc: Vec::new(),
+        mass_msun: Vec::new(),
+        x_hi: Vec::new(),
+        stars: None,
+    }
+}
+
+/// Parse optional `CGS_STREAM_STATS:{...}` flat JSON telemetry emitted on stderr by the HDF5 bridge
+/// without adding a `serde_json` dependency to `cgs-core`.
+fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
+    const PREFIX: &str = "CGS_STREAM_STATS:";
+    let json_str = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.trim().strip_prefix(PREFIX))?
+        .trim();
+    let inner = json_str.strip_prefix('{')?.strip_suffix('}')?;
+    let mut stats = StreamingLoadStats::default();
+    let mut parsed_any = false;
+    for pair in inner.split(',') {
+        let Some((raw_k, raw_v)) = pair.split_once(':') else {
+            continue;
+        };
+        let key = raw_k.trim().trim_matches('"');
+        let val = raw_v.trim().trim_matches('"');
+        match key {
+            "shards_total" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    stats.shards_total = v;
+                    parsed_any = true;
+                }
+            }
+            "shards_read" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    stats.shards_read = v;
+                    parsed_any = true;
+                }
+            }
+            "shards_skipped" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    stats.shards_skipped = v;
+                    parsed_any = true;
+                }
+            }
+            "raw_cells_scanned" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    stats.raw_cells_scanned = v;
+                    parsed_any = true;
+                }
+            }
+            "cells_loaded" => {
+                if let Ok(v) = val.parse::<usize>() {
+                    stats.cells_loaded = v;
+                    parsed_any = true;
+                }
+            }
+            "cropped_by_radius" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    stats.cropped_by_radius = v;
+                    parsed_any = true;
+                }
+            }
+            "strided_by_budget" => {
+                if let Ok(v) = val.parse::<bool>() {
+                    stats.strided_by_budget = v;
+                    parsed_any = true;
+                }
+            }
+            "elapsed_ms" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    stats.elapsed_ms = v;
+                    parsed_any = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    parsed_any.then_some(stats)
+}
+
+/// Bounded-RAM out-of-core HDF5 subvolume loader (single-file & multi-file `snapdir_*`).
+///
+/// 1. Resolves all numerically sorted shards via [`resolve_snapshot_shards`].
+/// 2. Checks for a `.cgs-idx` Morton brick sidecar via [`plan_brick_index_culling`] and skips
+///    all non-intersecting bricks/shards before opening bulk HDF5 datasets.
+/// 3. Streams `PartType0/Coordinates` in bounded chunks with periodic box wrapping, spatial
+///    spherical rejection, and deterministic `max_cells` striding so huge 58M–127M+ cell boxes
+///    never allocate full-box arrays in RAM.
+pub fn load_hdf5_subvolume(
+    path: &Path,
+    filter: &SubvolumeFilter,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    let t0 = Instant::now();
+    let shard_set = resolve_snapshot_shards(path)
+        .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+    if shard_set.format != FileFormat::Hdf5 {
+        return Err(SnapshotError::UnsupportedExtension(format!(
+            "{:?}",
+            shard_set.format
+        )));
+    }
+
+    let clean = filter.sanitized();
+    let shards_total = shard_set.shards.len();
+    let cull_plan = plan_brick_index_culling(&shard_set, &clean, None);
+
+    // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere, skip ALL shards immediately!
+    if let Some(plan) = &cull_plan {
+        if plan.matching_bricks.is_empty() {
+            let snap = empty_snapshot_for_skipped_subvolume(
+                shard_set.display_name.clone(),
+                &clean,
+                SimFormat::Gadget4,
+            );
+            let stats = StreamingLoadStats {
+                shards_total,
+                shards_read: 0,
+                shards_skipped: shards_total,
+                raw_cells_scanned: 0,
+                cells_loaded: 0,
+                cropped_by_radius: true,
+                strided_by_budget: false,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+            return Ok((snap, stats));
+        }
+    }
+
+    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(
+            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
+        )
+    })?;
+
+    let python = resolve_python_executable();
+    let mut cmd = Command::new(&python);
+    cmd.arg(&bridge_script).arg(path).arg("--emit-stats");
+
+    if let Some([cx, cy, cz]) = clean.center_kpc {
+        cmd.arg("--center").arg(format!("{cx},{cy},{cz}"));
+    }
+    if let Some(r) = clean.radius_kpc {
+        cmd.arg("--radius").arg(format!("{r}"));
+    }
+    if let Some(cap) = clean.max_cells {
+        cmd.arg("--max-cells").arg(cap.to_string());
+    }
+    if let Some(plan) = &cull_plan {
+        if !plan.selected_shards.is_empty() && plan.selected_shards.len() < shards_total {
+            let list = plan
+                .selected_shards
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg("--shards").arg(list);
+        }
+        if !plan.matching_bricks.is_empty() {
+            let ranges = plan
+                .matching_bricks
+                .iter()
+                .map(|b| format!("{}:{}:{}", b.shard_idx, b.cell_offset, b.cell_count))
+                .collect::<Vec<_>>()
+                .join(",");
+            cmd.arg("--brick-ranges").arg(ranges);
+        }
+    }
+
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = cmd.output().map_err(|e| {
+        SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
+    })?;
+
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
+    }
+
+    let mut snap =
+        GasSnapshot::read_cgs1(Cursor::new(output.stdout), shard_set.display_name.clone())?;
+    snap.apply_eeos_cold_phase();
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut stats = parse_bridge_streaming_stats(&stderr_text).unwrap_or_else(|| {
+        let shards_read = cull_plan
+            .as_ref()
+            .map(|p| p.selected_shards.len().min(shards_total))
+            .unwrap_or(shards_total);
+        StreamingLoadStats {
+            shards_total,
+            shards_read,
+            shards_skipped: shards_total.saturating_sub(shards_read),
+            raw_cells_scanned: snap.len(),
+            cells_loaded: snap.len(),
+            cropped_by_radius: clean.radius_kpc.is_some(),
+            strided_by_budget: clean.max_cells.is_some_and(|m| snap.len() <= m),
+            elapsed_ms,
+        }
+    });
+    stats.shards_total = shards_total;
+    stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
+    stats.cells_loaded = snap.len();
+    stats.elapsed_ms = elapsed_ms;
+
+    Ok((snap, stats))
+}
+
+/// Generalized multi-file / single-file subvolume loader supporting HDF5 (single & `snapdir_*`),
+/// `.cgs-snap` (`CGS1`), and `.npz` archives with `.cgs-idx` culling and bounded-RAM filtering.
+pub fn load_multifile_subvolume(
+    path: &Path,
+    filter: &SubvolumeFilter,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    let t0 = Instant::now();
+    let shard_set = resolve_snapshot_shards(path)
+        .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+
+    match shard_set.format {
+        FileFormat::Hdf5 => load_hdf5_subvolume(path, filter),
+        FileFormat::CgsSnap => {
+            let clean = filter.sanitized();
+            if let Some(plan) = plan_brick_index_culling(&shard_set, &clean, None) {
+                if plan.matching_bricks.is_empty() {
+                    let snap = empty_snapshot_for_skipped_subvolume(
+                        shard_set.display_name.clone(),
+                        &clean,
+                        SimFormat::CgsBinary,
+                    );
+                    let stats = StreamingLoadStats {
+                        shards_total: shard_set.shards.len(),
+                        shards_read: 0,
+                        shards_skipped: shard_set.shards.len(),
+                        raw_cells_scanned: 0,
+                        cells_loaded: 0,
+                        cropped_by_radius: true,
+                        strided_by_budget: false,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    };
+                    return Ok((snap, stats));
+                }
+            }
+            let raw = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
+            stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Ok((snap, stats))
+        }
+        FileFormat::Npz => {
+            let clean = filter.sanitized();
+            let raw = GasSnapshot::load_npz_file(&shard_set.shards[0])?;
+            let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
+            stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            Ok((snap, stats))
+        }
+        other => Err(SnapshotError::UnsupportedExtension(format!("{other:?}"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +1223,160 @@ mod tests {
         assert_eq!(npz_set.format, FileFormat::Npz);
         assert!(!npz_set.is_multifile);
         assert_eq!(npz_set.shards.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_subvolume_spatial_radius_crop() {
+        let snap = GasSnapshot::generate_synthetic_cgm(4_000, 99);
+        let filter = SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(80.0),
+            max_cells: None,
+        };
+        let (cropped, stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(stats.cropped_by_radius);
+        assert!(!stats.strided_by_budget);
+        assert_eq!(stats.raw_cells_scanned, 4_000);
+        assert_eq!(stats.cells_loaded, cropped.len());
+        assert!(!cropped.is_empty() && cropped.len() < snap.len());
+
+        // Every loaded cell must lie within 80 kpc of origin
+        for i in 0..cropped.len() {
+            let r = (cropped.x_kpc[i].powi(2)
+                + cropped.y_kpc[i].powi(2)
+                + cropped.z_kpc[i].powi(2))
+            .sqrt();
+            assert!(r <= 80.0 + 1e-3, "cell {i} at r={r} exceeds 80 kpc");
+        }
+    }
+
+    #[test]
+    fn test_subvolume_periodic_box_edge_wrap() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 1);
+        snap.meta.box_size_kpc = 1000.0;
+        // Cell 0 near x=12, Cell 1 wrapped across x=0/1000 at x=992 (dist 18 from x=10),
+        // Cell 2 wrapped on y & z at (995, 990, 995) (dist sqrt(15^2+20^2+15^2) = 29.15 from (10,10,10)),
+        // Cell 3 far away at (500, 500, 500)
+        snap.x_kpc = vec![12.0, 992.0, 995.0, 500.0];
+        snap.y_kpc = vec![10.0, 10.0, 990.0, 500.0];
+        snap.z_kpc = vec![10.0, 10.0, 995.0, 500.0];
+
+        let filter = SubvolumeFilter {
+            center_kpc: Some([10.0, 10.0, 10.0]),
+            radius_kpc: Some(35.0),
+            max_cells: None,
+        };
+        let (cropped, stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert_eq!(cropped.len(), 3, "periodic wrap should keep 3 cells and drop (500,500,500)");
+        assert!(stats.cropped_by_radius);
+        assert!((cropped.x_kpc[0] - 2.0).abs() < 1e-4);
+        assert!((cropped.x_kpc[1] - (-18.0)).abs() < 1e-4);
+        assert!((cropped.x_kpc[2] - (-15.0)).abs() < 1e-4);
+        assert!((cropped.y_kpc[2] - (-20.0)).abs() < 1e-4);
+        assert!((cropped.z_kpc[2] - (-15.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_subvolume_max_cells_stride_budget_bounded_ram() {
+        let snap = GasSnapshot::generate_synthetic_cgm(10_000, 123);
+        let filter = SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells: Some(1_000),
+        };
+        let (cropped, stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(stats.strided_by_budget);
+        assert!(!stats.cropped_by_radius);
+        assert_eq!(stats.raw_cells_scanned, 10_000);
+        assert!(!cropped.is_empty() && cropped.len() <= 1_000);
+        assert_eq!(stats.cells_loaded, cropped.len());
+    }
+
+    #[test]
+    fn test_cgs_idx_brick_and_shard_skipping() {
+        use super::super::brick_index::{morton3_from_pos, BrickDirectory, SpatialBrick};
+        let dir = make_temp_dir("cgs_idx_skip");
+        // Create 4 dummy HDF5 shards + a .cgs-idx sidecar where shards 0..3 occupy separate quadrants
+        for idx in 0..4u32 {
+            let p = dir.join(format!("snap_100.{idx}.hdf5"));
+            let mut f = fs::File::create(&p).unwrap();
+            f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [1000.0, 1000.0, 1000.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([100.0, 100.0, 100.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 1000,
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [200.0, 200.0, 200.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([500.0, 500.0, 500.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 1000,
+                bbox_min: [400.0, 400.0, 400.0],
+                bbox_max: [600.0, 600.0, 600.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([900.0, 900.0, 900.0], dmin, dmax),
+                shard_idx: 2,
+                cell_offset: 0,
+                cell_count: 1000,
+                bbox_min: [800.0, 800.0, 800.0],
+                bbox_max: [1000.0, 1000.0, 1000.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([900.0, 100.0, 100.0], dmin, dmax),
+                shard_idx: 3,
+                cell_offset: 0,
+                cell_count: 1000,
+                bbox_min: [800.0, 0.0, 0.0],
+                bbox_max: [1000.0, 200.0, 200.0],
+            },
+        ];
+        let bdir = BrickDirectory::new(dmin, dmax, 4, bricks);
+        bdir.write_to_file(&dir.join("snap_100.cgs-idx")).unwrap();
+
+        let shard_set = resolve_snapshot_shards(&dir).unwrap();
+        // Query center at (500, 500, 500), radius 50 -> only shard 1 intersects; shards 0, 2, 3 are skipped!
+        let plan = plan_brick_index_culling(
+            &shard_set,
+            &SubvolumeFilter {
+                center_kpc: Some([500.0, 500.0, 500.0]),
+                radius_kpc: Some(50.0),
+                max_cells: None,
+            },
+            Some(1000.0),
+        )
+        .expect("should find .cgs-idx sidecar");
+        assert_eq!(plan.total_shards, 4);
+        assert_eq!(plan.selected_shards, vec![1]);
+        assert_eq!(plan.skipped_shards, 3);
+        assert_eq!(plan.matching_bricks.len(), 1);
+
+        // Query completely empty void at (250, 750, 500), radius 20 -> skips ALL 4 shards without even launching HDF5 bridge!
+        let (empty_snap, empty_stats) = load_hdf5_subvolume(
+            &dir,
+            &SubvolumeFilter {
+                center_kpc: Some([250.0, 750.0, 500.0]),
+                radius_kpc: Some(20.0),
+                max_cells: None,
+            },
+        )
+        .expect("empty brick cull should short-circuit cleanly");
+        assert!(empty_snap.is_empty());
+        assert_eq!(empty_stats.shards_total, 4);
+        assert_eq!(empty_stats.shards_read, 0);
+        assert_eq!(empty_stats.shards_skipped, 4);
+        assert_eq!(empty_stats.raw_cells_scanned, 0);
+        assert!(empty_stats.cropped_by_radius);
 
         let _ = fs::remove_dir_all(&dir);
     }
