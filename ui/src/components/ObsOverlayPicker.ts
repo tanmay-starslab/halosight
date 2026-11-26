@@ -498,7 +498,10 @@ export class ObsOverlayPicker {
     this.btnEl.setAttribute('data-obs-picker', opts.label.toLowerCase().replace(/\s+/g, '-'));
     this.btnEl.setAttribute('aria-haspopup', 'true');
     this.btnEl.setAttribute('aria-expanded', 'false');
-    this.btnEl.title = 'Overlay literature observational benchmarks or upload custom CSV/TSV';
+    this.btnEl.dataset.tipTitle = 'Observational Benchmarks Overlay';
+    this.btnEl.dataset.tip =
+      'Overlay published HST/COS, ACCEPT, or Planck literature datasets or upload a custom CSV/TSV.';
+    this.btnEl.dataset.tipPhysics = 'COS-Halos  |  COS-GASS  |  ACCEPT  |  KS-test scorecard';
 
     this.popoverEl = document.createElement('div');
     this.popoverEl.className = 'obs-popover';
