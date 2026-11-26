@@ -136,6 +136,7 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
@@ -546,6 +547,15 @@ export class CommandPalette {
       'blind absorption line finder vpfit linetools continuum matched filter doublet redshift ranker bic voigt deblender mgii civ siiv ovi nv feii',
       31,
       () => this.extraActions.onOpenBlindFinder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Live Python & Jupyter Console Drawer',
+      '⇧⌘J / Ctrl+` — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
+      31,
+      () => this.extraActions.onToggleNotebookConsole?.(),
     );
     this.pushItem(
       items,

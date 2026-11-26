@@ -46,6 +46,7 @@ import { VoigtLabModal } from './components/VoigtLabModal';
 import { BlindFinderModal } from './components/BlindFinderModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
 import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
@@ -938,6 +939,7 @@ function bootstrap(): void {
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
+  let toggleNotebookConsole = (_snippetId?: string): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
   let openArchiveCollector = (): void => {};
@@ -1008,6 +1010,7 @@ function bootstrap(): void {
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onToggleNotebookConsole: () => toggleNotebookConsole(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenPerfProfiler: () => openPerfProfiler(),
     onOpenArchiveCollector: () => openArchiveCollector(),
@@ -1826,6 +1829,11 @@ function bootstrap(): void {
         case 'merger_history':
           openMergerHistory();
           return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
+        case 'notebook_console':
+        case 'python_console':
+        case 'jupyter':
+          toggleNotebookConsole(tabHint);
+          return { ok: true, lab, opened: 'Live Python & Jupyter Console' };
         case 'starforge':
         case 'starforge_gmc':
           openStarforgeGmc();
@@ -2184,6 +2192,28 @@ function bootstrap(): void {
     },
   });
 
+  const notebookConsoleDrawer = new NotebookConsoleDrawer({
+    getContext: () => {
+      const ctx = getAskContext();
+      const st = store.get();
+      return {
+        object_id: st.activeObject.id,
+        object_name: ctx.galaxyName,
+        scale: ctx.scale,
+        suite: ctx.suite,
+        redshift: ctx.redshift,
+        b_kpc: ctx.bKpc,
+        sightline_id: ctx.sightlineId ?? null,
+        active_field: ctx.activeField,
+      };
+    },
+    apiBase: API_BASE,
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onClose: () => {
+      header.setNotebookConsoleOpen(false);
+    },
+  });
+
   // Register EVERY studio modal, lab dialog, drawer, and overlay with centralized ModalManager
   // for guaranteed mutual exclusion, LIFO Escape dismissal, shortcut suppression, and focus restoration.
   modalManager.register({
@@ -2453,6 +2483,15 @@ function bootstrap(): void {
     },
   });
   modalManager.register({
+    id: 'notebookConsole',
+    el: notebookConsoleDrawer.el,
+    isOpen: () => notebookConsoleDrawer.isOpen(),
+    close: (opts) => {
+      notebookConsoleDrawer.close(opts);
+      header.setNotebookConsoleOpen(false);
+    },
+  });
+  modalManager.register({
     id: 'roiBundle',
     el: roiBundlePanel.el,
     nonExclusive: true,
@@ -2662,6 +2701,17 @@ function bootstrap(): void {
     modalManager.open('askDrawer', () => {
       askDrawer.open();
       header.setAskOpen(true);
+    });
+  };
+
+  toggleNotebookConsole = (snippetId?: string) => {
+    if (!snippetId && notebookConsoleDrawer.isOpen()) {
+      modalManager.close('notebookConsole');
+      return;
+    }
+    modalManager.open('notebookConsole', () => {
+      notebookConsoleDrawer.open(snippetId);
+      header.setNotebookConsoleOpen(true);
     });
   };
 
@@ -3270,6 +3320,7 @@ function bootstrap(): void {
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onToggleNotebookConsole: () => toggleNotebookConsole(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenPerfProfiler: () => openPerfProfiler(),
       onOpenArchiveCollector: () => openArchiveCollector(),
@@ -3592,6 +3643,7 @@ function bootstrap(): void {
     archiveCollectorModal.el,
     macroRecorderModal.el,
     askDrawer.el,
+    notebookConsoleDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
@@ -3905,6 +3957,15 @@ function bootstrap(): void {
       if (spectra.isSightlineFinderOpen()) {
         modalManager.noteOpened('sightlineFinder');
       }
+      return;
+    }
+
+    if (
+      ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') ||
+      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === '`' || e.code === 'Backquote'))
+    ) {
+      e.preventDefault();
+      toggleNotebookConsole();
       return;
     }
 

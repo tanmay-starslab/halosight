@@ -1,0 +1,790 @@
+import { API_BASE } from '../api/client';
+import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export interface NotebookStudioContext {
+  object_id: string;
+  object_name: string;
+  scale: string;
+  suite: string;
+  redshift: number;
+  b_kpc: number;
+  sightline_id?: string | null;
+  active_field?: string;
+}
+
+export interface NotebookConsoleDrawerOptions {
+  getContext: () => NotebookStudioContext;
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+  apiBase?: string;
+}
+
+interface NotebookStatusPayload {
+  execution_enabled: boolean;
+  execution_policy: string;
+  loopback_only: boolean;
+  timeout_secs: number;
+  max_output_bytes: number;
+  redacted_env_vars: string[];
+  python_available: boolean;
+  python_binary: string;
+  python_version: string | null;
+  jupyter_available: boolean;
+  jupyter_version: string | null;
+  numpy_available: boolean;
+  astropy_available: boolean;
+  matplotlib_available: boolean;
+  sdk_available: boolean;
+  sdk_version: string;
+  sdk_path: string;
+  server_url: string;
+  connect_snippet: string;
+  security_badge: string;
+}
+
+interface NotebookSnippetItem {
+  id: string;
+  title: string;
+  category: string;
+  description: string;
+  produces_plot: boolean;
+  code: string;
+}
+
+interface CapturedPlotImage {
+  mime: string;
+  data_base64: string;
+  filename: string;
+  bytes: number;
+}
+
+interface NotebookExecuteResponse {
+  ok: boolean;
+  exit_code: number | null;
+  timed_out: boolean;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  images: CapturedPlotImage[];
+  elapsed_ms: number;
+  python_version: string | null;
+  security_mode: string;
+  error?: string;
+}
+
+interface CellHistoryEntry {
+  index: number;
+  code: string;
+  summary: string;
+  result: NotebookExecuteResponse;
+  ranAt: string;
+}
+
+const FALLBACK_SNIPPETS: NotebookSnippetItem[] = [
+  {
+    id: 'ovi_column_profile',
+    title: 'Extract O VI Column Profile',
+    category: 'CGM Radial Physics',
+    description:
+      'Query radial thermodynamic shells via CgsClient and plot log n_H(r) and log T(r) across the O VI ionization window.',
+    produces_plot: true,
+    code: [
+      '# Extract Radial CGM Profiles & O VI Ionization Window',
+      'prof = cgs.radial_profiles(n_bins=20)',
+      'shells = prof.get("shells") or prof.get("bins") or []',
+      'print(f"Loaded {len(shells)} radial shells from CGS Rust engine")',
+    ].join('\n'),
+  },
+  {
+    id: 'voigt_multiplet_plot',
+    title: 'Plot Multi-Ion Voigt Components',
+    category: 'Spectroscopy',
+    description:
+      'Fit the HST/COS O VI 1032 A doublet with the damped Levenberg-Marquardt Voigt solver and plot flux + model.',
+    produces_plot: true,
+    code: [
+      '# Multi-Component Joint Voigt Fit (HST/COS O VI 1032 A)',
+      'spec = cgs.voigt_parse_spectrum(preset="demo_cos_ovi")',
+      'print("Parsed points:", len(spec.get("vel_kms", [])))',
+    ].join('\n'),
+  },
+  {
+    id: 'multisim_entropy_compare',
+    title: 'Compare TNG50 vs FIRE-2 Radial Entropy',
+    category: 'Cross-Suite Comparison',
+    description:
+      'Compare TNG50-1 and FIRE-2 radial gas entropy profiles K(r/R_200c) with KS and Wasserstein-1 discrepancy metrics.',
+    produces_plot: true,
+    code: [
+      '# Synchronized TNG50-1 vs FIRE-2 Multi-Simulation Entropy Comparison',
+      'cmp_res = cgs.multisim_compare(field="K", grid_size=48, n_radial_bins=16)',
+      'print("Metrics:", cmp_res.get("metrics", {}))',
+    ].join('\n'),
+  },
+  {
+    id: 'tng50_mw_analogs',
+    title: 'Query TNG50 Milky Way Analogs',
+    category: 'Catalogs & Disk/ISM',
+    description:
+      'Inspect TNG50 multi-category search fields, CGS atlas coverage, and Milky Way-like disk kinematics + HI/H2 fractions.',
+    produces_plot: false,
+    code: [
+      '# Inspect TNG50 Search Schema, CGS Atlas & Disk/ISM Kinematics',
+      'cat = cgs.catalogs()',
+      'print("Atlases:", len(cat.get("atlases", [])))',
+    ].join('\n'),
+  },
+  {
+    id: 'vo_votable_bibtex',
+    title: 'Export IVOA VOTable & BibTeX',
+    category: 'Virtual Observatory',
+    description:
+      'Generate an IVOA VOTable 1.4 component table and context-aware ADS BibTeX entries for the active session.',
+    produces_plot: false,
+    code: [
+      '# Export IVOA VOTable 1.4 & Context-Aware AAS BibTeX',
+      'vot = cgs.vo_votable(kind="components", response_format="json", suite="TNG50-1")',
+      'print("VOTable XML bytes:", len(vot.get("xml", "")))',
+    ].join('\n'),
+  },
+];
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // fallback below
+    }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', 'true');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    ta.style.pointerEvents = 'none';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function summarizeCodeLine(code: string): string {
+  const lines = code
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith('#'));
+  const first = lines[0] ?? code.trim().split(/\r?\n/)[0] ?? 'cell';
+  return first.length > 52 ? `${first.slice(0, 49)}...` : first;
+}
+
+export class NotebookConsoleDrawer {
+  readonly el: HTMLElement;
+  private openState = false;
+  private dockMode: 'side' | 'bottom' = 'side';
+  private running = false;
+  private cellCounter = 1;
+  private status: NotebookStatusPayload | null = null;
+  private snippets: NotebookSnippetItem[] = [...FALLBACK_SNIPPETS];
+  private activeSnippetId: string | null = null;
+  private history: CellHistoryEntry[] = [];
+  private activeResult: NotebookExecuteResponse | null = null;
+  private activeResultIndex = 0;
+
+  private editorEl!: HTMLTextAreaElement;
+  private promptLabelEl!: HTMLElement;
+  private ctxBadgeEl!: HTMLElement;
+  private envPillsEl!: HTMLElement;
+  private securityBadgeEl!: HTMLElement;
+  private snippetStripEl!: HTMLElement;
+  private snippetDescEl!: HTMLElement;
+  private runBtn!: HTMLButtonElement;
+  private dockBtn!: HTMLButtonElement;
+  private outputStatusEl!: HTMLElement;
+  private outputBodyEl!: HTMLElement;
+  private historyListEl!: HTMLElement;
+
+  constructor(private readonly options: NotebookConsoleDrawerOptions) {
+    this.el = document.createElement('aside');
+    this.el.className = 'nb-drawer nb-dock-side';
+    this.el.dataset.slot = 'notebook-console-drawer';
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-label', 'Live Python and Jupyter Console');
+    this.el.hidden = true;
+    this.render();
+    this.bindEvents();
+  }
+
+  private apiBase(): string {
+    return this.options.apiBase ?? API_BASE;
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(snippetId?: string): void {
+    const wasOpen = this.openState;
+    this.openState = true;
+    this.el.hidden = false;
+    this.el.classList.add('open');
+    this.syncContextBadge();
+    if (!wasOpen) {
+      uisfx.play('popover-open');
+    }
+    void this.refreshStatusAndSnippets(snippetId);
+    requestAnimationFrame(() => {
+      this.editorEl?.focus({ preventScroll: true });
+    });
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.hidden = true;
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+    }
+    this.options.onClose?.();
+  }
+
+  toggle(): void {
+    if (this.openState) {
+      this.close();
+    } else {
+      this.open();
+    }
+  }
+
+  private render(): void {
+    this.el.innerHTML = `
+      <div class="nb-header">
+        <div class="nb-title-row">
+          <div class="nb-title-group">
+            <span class="nb-title-icon">${iconSvg('terminal', 15)}</span>
+            <h2 class="nb-title">Live Python &amp; Jupyter Console</h2>
+            <span class="nb-sdk-pill mono">cgs_client v2.0</span>
+          </div>
+          <div class="nb-header-actions">
+            <button
+              type="button"
+              class="nb-btn nb-btn-subtle"
+              data-action="toggle-dock"
+              title="Toggle Side or Bottom Console Dock"
+            >Dock: Bottom</button>
+            <button
+              type="button"
+              class="nb-icon-close"
+              data-action="close"
+              aria-label="Close Python Console"
+              title="Close (Esc)"
+            >${iconSvg('close', 14)}</button>
+          </div>
+        </div>
+        <div class="nb-meta-row">
+          <span class="nb-security-badge mono" data-slot="security-badge">
+            ${iconSvg('shield-check', 12)}
+            <span>Loopback Local Python | Env Secrets Redacted</span>
+          </span>
+          <div class="nb-env-pills mono" data-slot="env-pills">
+            <span class="nb-env-pill">Probing Python...</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="nb-snippets-section">
+        <div class="nb-snippets-head">
+          <span class="nb-section-label">Astrophysics Starter Cells</span>
+          <button
+            type="button"
+            class="nb-btn nb-btn-ghost"
+            data-action="copy-connect"
+            title="Copy ready-to-paste JupyterLab CgsClient connection snippet"
+          >Copy Jupyter Connect Snippet</button>
+        </div>
+        <div class="nb-snippet-strip" data-slot="snippet-strip"></div>
+        <div class="nb-snippet-desc" data-slot="snippet-desc"></div>
+      </div>
+
+      <div class="nb-editor-section">
+        <div class="nb-editor-bar">
+          <div class="nb-editor-left">
+            <span class="nb-prompt-tag mono" data-slot="prompt-label">In [1]:</span>
+            <span class="nb-ctx-pill mono" data-slot="ctx-badge"></span>
+          </div>
+          <div class="nb-editor-right">
+            <button
+              type="button"
+              class="nb-btn nb-btn-subtle"
+              data-action="insert-ctx"
+              title="Insert active galaxy and sightline context variables into editor"
+            >Insert Context</button>
+            <button
+              type="button"
+              class="nb-btn nb-btn-subtle"
+              data-action="clear-output"
+              title="Clear console output"
+            >Clear</button>
+            <button
+              type="button"
+              class="nb-btn nb-btn-primary"
+              data-action="run-cell"
+              title="Execute Python cell (Shift+Enter)"
+            >Run Cell (Shift+Enter)</button>
+          </div>
+        </div>
+        <textarea
+          class="nb-editor mono"
+          data-slot="editor"
+          spellcheck="false"
+          autocomplete="off"
+          autocapitalize="off"
+          aria-label="Python notebook cell editor"
+          placeholder="# Pre-injected: cgs (CgsClient v2) and ctx (active studio object &amp; sightline)&#10;print(cgs.health())"
+        ></textarea>
+      </div>
+
+      <div class="nb-output-section">
+        <div class="nb-output-head">
+          <span class="nb-section-label">Execution Output</span>
+          <span class="nb-output-status mono" data-slot="output-status">Ready | Shift+Enter to run | 15s cap | 256 KB max</span>
+        </div>
+        <div class="nb-output-body" data-slot="output-body">
+          <div class="nb-empty-state">
+            Select an astrophysics snippet above or write Python using pre-injected <code>cgs</code> (<code>CgsClient</code>) and <code>ctx</code>, then press <kbd>Shift+Enter</kbd>.
+          </div>
+        </div>
+      </div>
+
+      <div class="nb-history-section">
+        <div class="nb-history-head">
+          <span class="nb-section-label">Cell History</span>
+          <span class="nb-history-hint mono">Click any cell to reload</span>
+        </div>
+        <div class="nb-history-list" data-slot="history-list">
+          <div class="nb-history-empty">No cells executed yet in this session.</div>
+        </div>
+      </div>
+    `;
+
+    this.editorEl = this.el.querySelector('[data-slot="editor"]')!;
+    this.promptLabelEl = this.el.querySelector('[data-slot="prompt-label"]')!;
+    this.ctxBadgeEl = this.el.querySelector('[data-slot="ctx-badge"]')!;
+    this.envPillsEl = this.el.querySelector('[data-slot="env-pills"]')!;
+    this.securityBadgeEl = this.el.querySelector('[data-slot="security-badge"]')!;
+    this.snippetStripEl = this.el.querySelector('[data-slot="snippet-strip"]')!;
+    this.snippetDescEl = this.el.querySelector('[data-slot="snippet-desc"]')!;
+    this.runBtn = this.el.querySelector('[data-action="run-cell"]')!;
+    this.dockBtn = this.el.querySelector('[data-action="toggle-dock"]')!;
+    this.outputStatusEl = this.el.querySelector('[data-slot="output-status"]')!;
+    this.outputBodyEl = this.el.querySelector('[data-slot="output-body"]')!;
+    this.historyListEl = this.el.querySelector('[data-slot="history-list"]')!;
+
+    this.renderSnippets();
+    this.selectSnippet(this.snippets[0]?.id ?? null, false);
+  }
+
+  private bindEvents(): void {
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.dockBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.dockMode = this.dockMode === 'side' ? 'bottom' : 'side';
+      this.el.classList.toggle('nb-dock-side', this.dockMode === 'side');
+      this.el.classList.toggle('nb-dock-bottom', this.dockMode === 'bottom');
+      this.dockBtn.textContent = this.dockMode === 'side' ? 'Dock: Bottom' : 'Dock: Side';
+    });
+
+    this.runBtn.addEventListener('click', () => {
+      void this.executeCurrentCell();
+    });
+
+    this.el.querySelector('[data-action="clear-output"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.activeResult = null;
+      this.outputStatusEl.textContent = 'Cleared | Shift+Enter to run | 15s cap | 256 KB max';
+      this.outputStatusEl.className = 'nb-output-status mono';
+      this.outputBodyEl.innerHTML = `
+        <div class="nb-empty-state">
+          Output cleared. Press <kbd>Shift+Enter</kbd> to execute the active Python cell.
+        </div>
+      `;
+    });
+
+    this.el.querySelector('[data-action="copy-connect"]')?.addEventListener('click', () => {
+      const origin =
+        this.status?.server_url ||
+        (typeof window !== 'undefined' && window.location.origin.startsWith('http')
+          ? window.location.origin
+          : 'http://127.0.0.1:8790');
+      const snippet =
+        this.status?.connect_snippet ||
+        `from cgs_live_client import CgsClient\ncgs = CgsClient("${origin}")\nprint(cgs.health())`;
+      void copyToClipboard(snippet).then((ok) => {
+        uisfx.play(ok ? 'select' : 'click');
+        this.options.onNotify?.(
+          ok ? 'Copied Jupyter Connect Snippet' : 'Jupyter Connect Snippet ready',
+          origin,
+        );
+      });
+    });
+
+    this.el.querySelector('[data-action="insert-ctx"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      const ctx = this.options.getContext();
+      const block = [
+        `# Active CGS Studio Context`,
+        `object_id = ${JSON.stringify(ctx.object_id)}`,
+        `scale = ${JSON.stringify(ctx.scale)}`,
+        `suite = ${JSON.stringify(ctx.suite)}`,
+        `b_kpc = ${Number.isFinite(ctx.b_kpc) ? ctx.b_kpc.toFixed(2) : '50.00'}`,
+        `z_target = ${Number.isFinite(ctx.redshift) ? ctx.redshift.toFixed(4) : '0.0000'}`,
+        `print(f"Active Target: {object_id} ({scale} | {suite}) at b = {b_kpc} kpc, z = {z_target}")`,
+        '',
+      ].join('\n');
+      const existing = this.editorEl.value;
+      this.editorEl.value = existing.trim().length > 0 ? `${block}\n${existing}` : block;
+      this.editorEl.focus();
+    });
+
+    this.editorEl.addEventListener('keydown', (e) => {
+      if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        void this.executeCurrentCell();
+        return;
+      }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const start = this.editorEl.selectionStart;
+        const end = this.editorEl.selectionEnd;
+        const val = this.editorEl.value;
+        this.editorEl.value = `${val.slice(0, start)}    ${val.slice(end)}`;
+        this.editorEl.selectionStart = start + 4;
+        this.editorEl.selectionEnd = start + 4;
+      }
+    });
+  }
+
+  private syncContextBadge(): void {
+    const ctx = this.options.getContext();
+    const bLabel = Number.isFinite(ctx.b_kpc) ? `${ctx.b_kpc.toFixed(1)} kpc` : '0 kpc';
+    this.ctxBadgeEl.textContent = `${ctx.scale} | ${ctx.object_name} | b = ${bLabel}`;
+  }
+
+  private async refreshStatusAndSnippets(preferredSnippetId?: string): Promise<void> {
+    const base = this.apiBase();
+
+    const loadSnippets = fetch(`${base}/api/notebook/snippets`)
+      .then(async (res) => {
+        if (!res.ok) return;
+        const parsed = (await res.json()) as { snippets?: NotebookSnippetItem[] };
+        if (Array.isArray(parsed.snippets) && parsed.snippets.length > 0) {
+          this.snippets = parsed.snippets;
+          this.renderSnippets();
+          if (preferredSnippetId) {
+            this.selectSnippet(preferredSnippetId, true);
+          } else if (
+            !this.activeSnippetId ||
+            this.editorEl.value.trim() === '' ||
+            FALLBACK_SNIPPETS.some((f) => f.code === this.editorEl.value.trim())
+          ) {
+            this.selectSnippet(this.activeSnippetId ?? this.snippets[0].id, false);
+          }
+        }
+      })
+      .catch(() => {
+        if (preferredSnippetId) {
+          this.selectSnippet(preferredSnippetId, true);
+        }
+      });
+
+    const loadStatus = fetch(`${base}/api/notebook/status`)
+      .then(async (res) => {
+        if (!res.ok) {
+          this.envPillsEl.innerHTML = `<span class="nb-env-pill is-warn">Local Server Offline</span>`;
+          return;
+        }
+        this.status = (await res.json()) as NotebookStatusPayload;
+        this.renderStatus();
+      })
+      .catch(() => {
+        this.envPillsEl.innerHTML = `<span class="nb-env-pill is-warn">Local Server Offline</span>`;
+      });
+
+    await Promise.all([loadSnippets, loadStatus]);
+  }
+
+  private renderStatus(): void {
+    const st = this.status;
+    if (!st) return;
+
+    const badgeText = st.security_badge || 'Loopback Local Python | Env Secrets Redacted';
+    this.securityBadgeEl.innerHTML = `${iconSvg('shield-check', 12)} <span>${escapeHtml(badgeText)}</span>`;
+    this.securityBadgeEl.classList.toggle('is-blocked', !st.execution_enabled);
+
+    const pills: string[] = [];
+    pills.push(
+      st.python_available
+        ? `<span class="nb-env-pill is-ok">Python ${escapeHtml(st.python_version ?? '3')}</span>`
+        : `<span class="nb-env-pill is-warn">Python Unavailable</span>`,
+    );
+    pills.push(
+      `<span class="nb-env-pill ${st.numpy_available ? 'is-ok' : ''}">NumPy${st.numpy_available ? ' OK' : ''}</span>`,
+    );
+    pills.push(
+      `<span class="nb-env-pill ${st.astropy_available ? 'is-ok' : ''}">Astropy${st.astropy_available ? ' OK' : ''}</span>`,
+    );
+    pills.push(
+      `<span class="nb-env-pill ${st.matplotlib_available ? 'is-ok' : ''}">Matplotlib${st.matplotlib_available ? ' OK' : ''}</span>`,
+    );
+    if (st.jupyter_available) {
+      pills.push(`<span class="nb-env-pill is-ok">Jupyter</span>`);
+    }
+    this.envPillsEl.innerHTML = pills.join('');
+  }
+
+  private renderSnippets(): void {
+    this.snippetStripEl.innerHTML = '';
+    for (const snip of this.snippets) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'nb-snippet-chip';
+      btn.dataset.snippetId = snip.id;
+      btn.classList.toggle('active', snip.id === this.activeSnippetId);
+      btn.innerHTML = `
+        <span class="nb-chip-title">${formatMathHtml(snip.title)}</span>
+        ${snip.produces_plot ? '<span class="nb-chip-plot mono">PNG</span>' : ''}
+      `;
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        this.selectSnippet(snip.id, true);
+      });
+      this.snippetStripEl.appendChild(btn);
+    }
+  }
+
+  private selectSnippet(id: string | null, focusEditor: boolean): void {
+    const found = this.snippets.find((s) => s.id === id) ?? this.snippets[0] ?? null;
+    if (!found) return;
+    this.activeSnippetId = found.id;
+    this.editorEl.value = found.code;
+    this.snippetDescEl.innerHTML = `<span class="nb-desc-cat mono">${escapeHtml(found.category)}</span> ${formatMathHtml(found.description)}`;
+    this.snippetStripEl.querySelectorAll<HTMLButtonElement>('.nb-snippet-chip').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.snippetId === found.id);
+    });
+    if (focusEditor) {
+      this.editorEl.focus({ preventScroll: true });
+    }
+  }
+
+  async executeCurrentCell(): Promise<void> {
+    if (this.running) return;
+    const code = this.editorEl.value;
+    if (!code.trim()) {
+      this.options.onNotify?.('Code cell is empty', 'Select a snippet or type Python code');
+      return;
+    }
+
+    this.running = true;
+    const runIdx = this.cellCounter;
+    this.promptLabelEl.textContent = `In [${runIdx}]:`;
+    this.runBtn.disabled = true;
+    this.runBtn.textContent = 'Running...';
+    this.outputStatusEl.textContent = `Running In [${runIdx}] | Loopback Local Python...`;
+    this.outputStatusEl.className = 'nb-output-status mono is-running';
+    this.syncContextBadge();
+    uisfx.play('click');
+
+    const ctx = this.options.getContext();
+    try {
+      const resp = await fetch(`${this.apiBase()}/api/notebook/execute`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code,
+          timeout_secs: 15,
+          context: ctx,
+        }),
+      });
+      const data = (await resp.json()) as NotebookExecuteResponse;
+      if (!resp.ok) {
+        const errPayload: NotebookExecuteResponse = {
+          ok: false,
+          exit_code: null,
+          timed_out: false,
+          stdout: '',
+          stderr: data.error || `HTTP ${resp.status} executing Python cell`,
+          truncated: false,
+          images: [],
+          elapsed_ms: 0,
+          python_version: this.status?.python_version ?? null,
+          security_mode: data.security_mode || 'blocked',
+        };
+        this.recordAndRenderResult(runIdx, code, errPayload);
+      } else {
+        this.recordAndRenderResult(runIdx, code, data);
+      }
+      this.cellCounter += 1;
+      this.promptLabelEl.textContent = `In [${this.cellCounter}]:`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const failPayload: NotebookExecuteResponse = {
+        ok: false,
+        exit_code: null,
+        timed_out: false,
+        stdout: '',
+        stderr: `NetworkError: Unable to reach local CGS Python bridge (${msg})`,
+        truncated: false,
+        images: [],
+        elapsed_ms: 0,
+        python_version: null,
+        security_mode: 'offline',
+      };
+      this.recordAndRenderResult(runIdx, code, failPayload);
+    } finally {
+      this.running = false;
+      this.runBtn.disabled = false;
+      this.runBtn.textContent = 'Run Cell (Shift+Enter)';
+    }
+  }
+
+  private recordAndRenderResult(
+    index: number,
+    code: string,
+    result: NotebookExecuteResponse,
+  ): void {
+    this.activeResult = result;
+    this.activeResultIndex = index;
+    const now = new Date();
+    const ranAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    this.history.unshift({
+      index,
+      code,
+      summary: summarizeCodeLine(code),
+      result,
+      ranAt,
+    });
+    if (this.history.length > 20) {
+      this.history.length = 20;
+    }
+    this.renderOutput(index, result);
+    this.renderHistory();
+    uisfx.play(result.ok ? 'select' : 'click');
+  }
+
+  private renderOutput(index: number, res: NotebookExecuteResponse): void {
+    const msStr = `${Math.round(res.elapsed_ms)} ms`;
+    const exitStr = res.timed_out
+      ? 'Timed Out'
+      : res.exit_code !== null
+        ? `Exit ${res.exit_code}`
+        : 'Error';
+    const imgStr = res.images.length > 0 ? ` | ${res.images.length} PNG` : '';
+    const truncStr = res.truncated ? ' | Truncated 256 KB' : '';
+    this.outputStatusEl.textContent = `Out [${index}] | ${exitStr} | ${msStr}${imgStr}${truncStr}`;
+    this.outputStatusEl.className = `nb-output-status mono ${res.ok ? 'is-ok' : 'is-err'}`;
+
+    const parts: string[] = [];
+
+    if (res.stdout && res.stdout.length > 0) {
+      parts.push(`
+        <div class="nb-stream-block nb-stdout-block">
+          <div class="nb-stream-label mono">stdout</div>
+          <pre class="nb-stream-pre mono">${escapeHtml(res.stdout)}</pre>
+        </div>
+      `);
+    }
+
+    if (res.stderr && res.stderr.length > 0) {
+      parts.push(`
+        <div class="nb-stream-block nb-stderr-block">
+          <div class="nb-stream-label mono">stderr</div>
+          <pre class="nb-stream-pre mono">${escapeHtml(res.stderr)}</pre>
+        </div>
+      `);
+    }
+
+    if (res.images && res.images.length > 0) {
+      const cards = res.images
+        .map(
+          (img, idx) => `
+          <figure class="nb-plot-card">
+            <div class="nb-plot-bar">
+              <span class="mono">Figure ${idx + 1} | ${escapeHtml(img.filename)} (${(img.bytes / 1024).toFixed(1)} KB)</span>
+              <a
+                class="nb-btn nb-btn-subtle"
+                href="data:${escapeHtml(img.mime)};base64,${img.data_base64}"
+                download="${escapeHtml(img.filename)}"
+              >Download PNG</a>
+            </div>
+            <div class="nb-plot-frame">
+              <img
+                class="nb-plot-img"
+                src="data:${escapeHtml(img.mime)};base64,${img.data_base64}"
+                alt="Matplotlib Figure ${idx + 1}"
+              />
+            </div>
+          </figure>
+        `,
+        )
+        .join('');
+      parts.push(`<div class="nb-plots-grid">${cards}</div>`);
+    }
+
+    if (parts.length === 0) {
+      parts.push(`
+        <div class="nb-empty-state">
+          Cell completed cleanly (${exitStr} in ${msStr}) with no stdout or plot output.
+        </div>
+      `);
+    }
+
+    this.outputBodyEl.innerHTML = parts.join('');
+  }
+
+  private renderHistory(): void {
+    if (this.history.length === 0) {
+      this.historyListEl.innerHTML = `<div class="nb-history-empty">No cells executed yet in this session.</div>`;
+      return;
+    }
+    this.historyListEl.innerHTML = '';
+    for (const entry of this.history) {
+      const item = document.createElement('button');
+      item.type = 'button';
+      item.className = 'nb-history-item';
+      item.classList.toggle('active', entry.index === this.activeResultIndex && this.activeResult === entry.result);
+      item.innerHTML = `
+        <span class="nb-hist-idx mono">In [${entry.index}]</span>
+        <span class="nb-hist-code mono">${escapeHtml(entry.summary)}</span>
+        <span class="nb-hist-meta mono">
+          <span class="nb-hist-badge ${entry.result.ok ? 'is-ok' : 'is-err'}">${entry.result.ok ? 'OK' : 'ERR'}</span>
+          ${entry.result.images.length > 0 ? '<span class="nb-hist-png">PNG</span>' : ''}
+          <span>${Math.round(entry.result.elapsed_ms)} ms</span>
+          <span>${escapeHtml(entry.ranAt)}</span>
+        </span>
+      `;
+      item.addEventListener('click', () => {
+        uisfx.play('click');
+        this.editorEl.value = entry.code;
+        this.activeResult = entry.result;
+        this.activeResultIndex = entry.index;
+        this.renderOutput(entry.index, entry.result);
+        this.renderHistory();
+      });
+      this.historyListEl.appendChild(item);
+    }
+  }
+}

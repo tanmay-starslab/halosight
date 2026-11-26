@@ -46,7 +46,8 @@ export type IconName =
   | 'exit-fullscreen'
   | 'settings'
   | 'eye'
-  | 'eye-off';
+  | 'eye-off'
+  | 'terminal';
 
 const SPRITE_ID = 'cgs-icon-sprite';
 
@@ -239,6 +240,11 @@ const SPRITE_MARKUP = `
       <path d="M6.5 6.6a2 2 0 0 0 2.9 2.9"/>
       <path d="M4.2 4.3C2.6 5.4 1.6 8 1.6 8s2.4 4 6.4 4c1.3 0 2.4-.3 3.4-.9"/>
       <path d="M6.6 4.2A7 7 0 0 1 8 4c4 0 6.4 4 6.4 4s-.7 1.2-1.9 2.3"/>
+    </symbol>
+    <symbol id="cgs-terminal" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="1.8" y="2.4" width="12.4" height="11.2" rx="1.8"/>
+      <path d="M4.4 6.2L6.8 8.2L4.4 10.2"/>
+      <path d="M8.2 10.2h3.4"/>
     </symbol>
   </defs>
 </svg>

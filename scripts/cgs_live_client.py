@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Zero-dependency Python client for Cosmic Gas Studio's `/ws/live` JSON-RPC 2.0 bridge
-and ROI / Ray-Bundle REST APIs.
+"""Cosmic Gas Studio Python SDK v2 (`cgs_live_client.py`) — Zero-dependency
+full-observatory REST & `/ws/live` JSON-RPC 2.0 client.
 
-Designed for Jupyter notebooks, automated pipelines, and MCP agents driving an open
-Cosmic Gas Studio desktop/browser session in real time.
+Designed for Jupyter notebooks, the embedded CGS Notebook Console Drawer,
+automated astrophysics pipelines, and MCP agents driving an open Cosmic Gas
+Studio workstation session in real time.
 
 Usage:
-    from cgs_live_client import CosmicGasLiveClient
+    from cgs_live_client import CgsClient
 
-    with CosmicGasLiveClient("ws://127.0.0.1:8790/ws/live") as client:
+    cgs = CgsClient("http://127.0.0.1:8790")
+    print(cgs.health())
+    prof = cgs.radial_profiles(n_bins=20)
+    fit = cgs.voigt_fit({...})
+
+    # Live WebSocket JSON-RPC 2.0 control:
+    with CgsClient("ws://127.0.0.1:8790/ws/live") as client:
         state = client.get_state()
-        client.set_projection_bounds(0.15, 0.85, sequence=state["sequence"] + 1)
+        client.set_3d_field("OVI")
         client.set_camera(projection="ortho", fov=35.0, preset="edge-on")
         frame = client.get_frame(nx=32, ny=32, components=("value", "weight"))
 
@@ -25,6 +32,7 @@ import argparse
 import array
 import base64
 import hashlib
+import html
 import http.client
 import json
 import os
@@ -34,8 +42,9 @@ import struct
 import sys
 import threading
 import urllib.parse
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
+SDK_VERSION = "2.0.0"
 _WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
@@ -51,6 +60,123 @@ class LiveRpcError(RuntimeError):
     @property
     def is_superseded(self) -> bool:
         return self.code == -32001 or self.message == "Superseded"
+
+
+class CgsResult(dict):
+    """Dict-compatible observatory result with optional NumPy, Astropy & JupyterLab HTML helpers.
+
+    Subclasses `dict` directly so every standard dictionary access (`res["key"]`,
+    `json.dumps(res)`, `.get(...)`) works seamlessly while adding scientific adapters.
+    """
+
+    def __init__(
+        self,
+        data: dict[str, Any] | None = None,
+        *,
+        title: str = "CGS Result",
+        endpoint: str = "",
+    ) -> None:
+        super().__init__(data or {})
+        self._cgs_title = title
+        self._cgs_endpoint = endpoint
+
+    def to_numpy(self, key: str | None = None) -> Any:
+        """Convert a numeric sequence key (or all top-level numeric arrays) to `numpy.ndarray`."""
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "numpy is required for .to_numpy(). Install with `pip install numpy`."
+            ) from exc
+
+        if key is not None:
+            if key not in self:
+                raise KeyError(f"Key {key!r} not found in result")
+            return np.asarray(self[key])
+
+        arrays: dict[str, Any] = {}
+        for k, v in self.items():
+            if isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v):
+                arrays[k] = np.asarray(v, dtype=float)
+        return arrays
+
+    def to_astropy_table(self, key: str | None = None) -> Any:
+        """Convert list-of-dicts rows or parallel numeric arrays into an `astropy.table.Table`."""
+        try:
+            from astropy.table import Table  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "astropy is required for .to_astropy_table(). Install with `pip install astropy`."
+            ) from exc
+
+        target: Any = self[key] if key is not None else None
+        if target is None:
+            for candidate in ("shells", "bins", "components", "rows", "entries", "lines", "matches"):
+                val = self.get(candidate)
+                if isinstance(val, list) and val and isinstance(val[0], dict):
+                    target = val
+                    break
+
+        if isinstance(target, list) and target and isinstance(target[0], dict):
+            return Table(rows=target)
+
+        # Fallback: collect equal-length top-level numeric/string lists
+        cols: dict[str, list[Any]] = {}
+        ref_len: int | None = None
+        for k, v in self.items():
+            if isinstance(v, list) and v and not isinstance(v[0], (dict, list)):
+                if ref_len is None:
+                    ref_len = len(v)
+                if len(v) == ref_len:
+                    cols[k] = v
+        if cols:
+            return Table(cols)
+        return Table([{"key": str(k), "value": str(v)[:120]} for k, v in self.items()])
+
+    def to_quantity(self, key: str, unit: str) -> Any:
+        """Return `astropy.units.Quantity` for a numeric scalar or array field."""
+        try:
+            import astropy.units as u  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise ImportError(
+                "astropy is required for .to_quantity(). Install with `pip install astropy`."
+            ) from exc
+        if key not in self:
+            raise KeyError(f"Key {key!r} not found in result")
+        return self[key] * u.Unit(unit)
+
+    def _repr_html_(self) -> str:
+        """Rich JupyterLab HTML summary card (escaped, theme-neutral)."""
+        title = html.escape(self._cgs_title)
+        endpoint = html.escape(self._cgs_endpoint)
+        rows_html: list[str] = []
+        for k, v in list(self.items())[:12]:
+            key_s = html.escape(str(k))
+            if isinstance(v, list):
+                val_s = f"list[{len(v)}]"
+            elif isinstance(v, dict):
+                val_s = f"dict({len(v)} keys)"
+            elif isinstance(v, float):
+                val_s = f"{v:.4g}"
+            else:
+                val_s = html.escape(str(v)[:96])
+            rows_html.append(
+                f"<tr><td style='padding:3px 10px;font-family:monospace;opacity:0.8'>{key_s}</td>"
+                f"<td style='padding:3px 10px;font-family:monospace'>{val_s}</td></tr>"
+            )
+        ep_badge = (
+            f" <span style='font-size:11px;opacity:0.7;font-family:monospace'>{endpoint}</span>"
+            if endpoint
+            else ""
+        )
+        return (
+            "<div style='border:1px solid rgba(148,163,184,0.35);border-radius:8px;"
+            "padding:10px 12px;max-width:640px;font-family:system-ui,sans-serif;font-size:12px'>"
+            f"<div style='font-weight:600;margin-bottom:6px'>{title}{ep_badge}</div>"
+            "<table style='border-collapse:collapse;width:100%'>"
+            + "".join(rows_html)
+            + "</table></div>"
+        )
 
 
 class _MinimalWebSocket:
@@ -104,7 +230,6 @@ class _MinimalWebSocket:
         handshake = ("\r\n".join(headers) + "\r\n\r\n").encode("ascii")
         self._sock.sendall(handshake)
 
-        # Read HTTP upgrade response headers
         while b"\r\n\r\n" not in self._buf:
             chunk = self._sock.recv(4096)
             if not chunk:
@@ -221,27 +346,54 @@ def decode_f32_le_base64(b64_str: str) -> list[float]:
     return list(arr)
 
 
+def encode_f32_le_base64(values: Sequence[float]) -> str:
+    """Encode a sequence of floats into a little-endian float32 base64 payload."""
+    arr = array.array("f", (float(v) for v in values))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return base64.b64encode(arr.tobytes()).decode("ascii")
+
+
+def _clean_payload(mapping: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in mapping.items() if v is not None}
+
+
 class CosmicGasLiveClient:
-    """Jupyter / MCP helper driving Cosmic Gas Studio over `/ws/live` JSON-RPC 2.0 and REST."""
+    """Full-Observatory v2 Python SDK for Cosmic Gas Studio (REST + `/ws/live` JSON-RPC 2.0)."""
+
+    sdk_version: str = SDK_VERSION
 
     def __init__(
         self,
-        url: str = "ws://127.0.0.1:8790/ws/live",
+        url: str = "http://127.0.0.1:8790",
         *,
         token: str | None = None,
-        timeout: float = 10.0,
+        timeout: float = 30.0,
     ) -> None:
-        self.url = url
+        raw_url = url.strip() or "http://127.0.0.1:8790"
+        if "://" not in raw_url:
+            raw_url = f"http://{raw_url}"
+        parsed = urllib.parse.urlparse(raw_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https", "ws", "wss"):
+            raise ValueError(f"Unsupported CGS server URL scheme: {url!r}")
+
+        self._host = parsed.hostname or "127.0.0.1"
+        is_tls = scheme in ("https", "wss")
+        self._port = parsed.port or (443 if is_tls else 80)
+        self._http_scheme = "https" if is_tls else "http"
+        ws_scheme = "wss" if is_tls else "ws"
+        ws_path = parsed.path if (scheme in ("ws", "wss") and parsed.path) else "/ws/live"
+        if parsed.query and scheme in ("ws", "wss"):
+            ws_path = f"{ws_path}?{parsed.query}"
+
+        self.base_url = f"{self._http_scheme}://{self._host}:{self._port}"
+        self.url = f"{ws_scheme}://{self._host}:{self._port}{ws_path}"
         self.token = token if token is not None else os.environ.get("CGS_LIVE_TOKEN") or None
         self.timeout = timeout
         self._ws: _MinimalWebSocket | None = None
         self._next_id = 1
         self.notifications: list[dict[str, Any]] = []
-
-        parsed = urllib.parse.urlparse(url)
-        self._http_scheme = "https" if parsed.scheme == "wss" else "http"
-        self._host = parsed.hostname or "127.0.0.1"
-        self._port = parsed.port or (443 if parsed.scheme == "wss" else 80)
 
     def connect(self) -> CosmicGasLiveClient:
         if self._ws is None:
@@ -261,8 +413,12 @@ class CosmicGasLiveClient:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
+    # ------------------------------------------------------------------
+    # Live JSON-RPC 2.0 WebSocket Control
+    # ------------------------------------------------------------------
+
     def rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
-        """Send a JSON-RPC 2.0 request and wait for the matching response `id`."""
+        """Send a JSON-RPC 2.0 request over `/ws/live` and wait for matching `id`."""
         if self._ws is None:
             self.connect()
         assert self._ws is not None
@@ -288,11 +444,13 @@ class CosmicGasLiveClient:
                         str(err.get("message", "Unknown JSON-RPC error")),
                         err.get("data"),
                     )
-                return msg.get("result")
-            # Buffer server-pushed notifications (`connected`, `state_updated`, etc.)
+                res = msg.get("result")
+                if isinstance(res, dict):
+                    return CgsResult(res, title=f"RPC {method}", endpoint="/ws/live")
+                return res
             self.notifications.append(msg)
 
-    def get_state(self) -> dict[str, Any]:
+    def get_state(self) -> CgsResult:
         return self.rpc("get_state")
 
     def set_projection_bounds(
@@ -301,7 +459,7 @@ class CosmicGasLiveClient:
         dist_max: float,
         *,
         sequence: int | None = None,
-    ) -> dict[str, Any]:
+    ) -> CgsResult:
         params: dict[str, Any] = {
             "start_dist": float(start_dist),
             "dist_max": float(dist_max),
@@ -320,23 +478,71 @@ class CosmicGasLiveClient:
         elevation: float | None = None,
         distance: float | None = None,
         sequence: int | None = None,
-    ) -> dict[str, Any]:
-        params: dict[str, Any] = {}
-        if preset is not None:
-            params["preset"] = preset
-        if projection is not None:
-            params["projection"] = projection
-        if fov is not None:
-            params["fov"] = float(fov)
-        if azimuth is not None:
-            params["azimuth"] = float(azimuth)
-        if elevation is not None:
-            params["elevation"] = float(elevation)
-        if distance is not None:
-            params["distance"] = float(distance)
-        if sequence is not None:
-            params["sequence"] = int(sequence)
+    ) -> CgsResult:
+        params = _clean_payload(
+            {
+                "preset": preset,
+                "projection": projection,
+                "fov": float(fov) if fov is not None else None,
+                "azimuth": float(azimuth) if azimuth is not None else None,
+                "elevation": float(elevation) if elevation is not None else None,
+                "distance": float(distance) if distance is not None else None,
+                "sequence": int(sequence) if sequence is not None else None,
+            }
+        )
         return self.rpc("set_camera", params)
+
+    def set_3d_field(
+        self,
+        field: str,
+        *,
+        scale: str | None = None,
+        halo: str | None = None,
+        object_id: str | None = None,
+        sequence: int | None = None,
+    ) -> CgsResult:
+        """Switch the active 3D volume field (e.g. `nH`, `T`, `Z`, `OVI`, `K`) via live RPC."""
+        params = _clean_payload(
+            {
+                "field": str(field),
+                "scale": scale,
+                "halo": halo,
+                "object_id": object_id,
+                "sequence": int(sequence) if sequence is not None else None,
+            }
+        )
+        return self.rpc("set_field", params)
+
+    def open_lab(self, lab: str, *, tab: str | None = None) -> CgsResult:
+        """Broadcast an `open_lab` directive over `/ws/live` to open an observatory modal in the UI."""
+        params = _clean_payload({"lab": str(lab), "tab": tab})
+        return self.rpc("open_lab", params)
+
+    def set_sightline(
+        self,
+        *,
+        impact_b_kpc: float | None = None,
+        azimuth_deg: float | None = None,
+        inclination_deg: float | None = None,
+        sightline_id: str | None = None,
+        cast_now: bool = False,
+    ) -> CgsResult:
+        """Update the active sightline geometry via `/ws/live` (and optionally cast via REST)."""
+        params = _clean_payload(
+            {
+                "impact_b_kpc": float(impact_b_kpc) if impact_b_kpc is not None else None,
+                "azimuth_deg": float(azimuth_deg) if azimuth_deg is not None else None,
+                "inclination_deg": float(inclination_deg) if inclination_deg is not None else None,
+                "sightline_id": sightline_id,
+            }
+        )
+        if cast_now:
+            return self.cast_ray(
+                impact_b_kpc=impact_b_kpc if impact_b_kpc is not None else 50.0,
+                azimuth_deg=azimuth_deg if azimuth_deg is not None else 0.0,
+                inclination_deg=inclination_deg if inclination_deg is not None else 45.0,
+            )
+        return self.rpc("set_sightline", params)
 
     def get_frame(
         self,
@@ -348,7 +554,7 @@ class CosmicGasLiveClient:
         sequence: int | None = None,
         include_data: bool = True,
         decode_arrays: bool = True,
-    ) -> dict[str, Any]:
+    ) -> CgsResult:
         params: dict[str, Any] = {
             "nx": int(nx),
             "ny": int(ny),
@@ -359,7 +565,7 @@ class CosmicGasLiveClient:
             params["field"] = field
         if sequence is not None:
             params["sequence"] = int(sequence)
-        res: dict[str, Any] = self.rpc("get_frame", params)
+        res = self.rpc("get_frame", params)
         if decode_arrays:
             if "value_f32_b64" in res:
                 res["value"] = decode_f32_le_base64(res["value_f32_b64"])
@@ -367,9 +573,19 @@ class CosmicGasLiveClient:
                 res["weight"] = decode_f32_le_base64(res["weight_f32_b64"])
         return res
 
+    # ------------------------------------------------------------------
+    # Low-Level HTTP JSON Transport
+    # ------------------------------------------------------------------
+
     def _http_json(
-        self, method: str, path: str, payload: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        title: str | None = None,
+    ) -> CgsResult:
         conn_cls = (
             http.client.HTTPSConnection
             if self._http_scheme == "https"
@@ -380,6 +596,8 @@ class CosmicGasLiveClient:
             headers = {"Accept": "application/json"}
             if self.token:
                 headers["Authorization"] = f"Bearer {self.token}"
+            if extra_headers:
+                headers.update(extra_headers)
             body: bytes | None = None
             if payload is not None:
                 headers["Content-Type"] = "application/json"
@@ -391,20 +609,417 @@ class CosmicGasLiveClient:
                 raise RuntimeError(
                     f"{method} {path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
                 )
-            return json.loads(raw.decode("utf-8"))
+            text = raw.decode("utf-8")
+            parsed = json.loads(text) if text.strip() else {}
+            if isinstance(parsed, dict):
+                return CgsResult(parsed, title=title or f"{method} {path}", endpoint=path)
+            return CgsResult({"data": parsed}, title=title or f"{method} {path}", endpoint=path)
         finally:
             conn.close()
 
-    def health(self) -> dict[str, Any]:
-        return self._http_json("GET", "/api/health")
+    # ------------------------------------------------------------------
+    # Core Server, Atlas, Snapshots & Sightline Raycasting
+    # ------------------------------------------------------------------
 
-    def roi_histogram(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def health(self) -> CgsResult:
+        return self._http_json("GET", "/api/health", title="Server Health")
+
+    def telemetry(self) -> CgsResult:
+        return self._http_json("GET", "/api/telemetry", title="Server Telemetry")
+
+    def catalogs(self) -> CgsResult:
+        return self._http_json("GET", "/api/catalogs", title="Cosmic Atlas Catalogs")
+
+    def ions(self) -> CgsResult:
+        return self._http_json("GET", "/api/ions", title="16-Ion Catalog")
+
+    def emission_lines(self) -> CgsResult:
+        return self._http_json("GET", "/api/emission-lines", title="CLOUDY Emission Lines")
+
+    def cloudy_models(self) -> CgsResult:
+        return self._http_json("GET", "/api/cloudy/models", title="CLOUDY Ionization Grids")
+
+    def open_snapshot(self, path_or_preset: str, **kwargs: Any) -> CgsResult:
+        payload = {"path_or_preset": path_or_preset, **kwargs}
+        return self._http_json("POST", "/api/snapshot/open", payload, title="Open Snapshot")
+
+    def cast_ray(
+        self,
+        *,
+        impact_b_kpc: float = 50.0,
+        azimuth_deg: float = 0.0,
+        inclination_deg: float = 45.0,
+        **kwargs: Any,
+    ) -> CgsResult:
+        payload = {
+            "impact_b_kpc": float(impact_b_kpc),
+            "azimuth_deg": float(azimuth_deg),
+            "inclination_deg": float(inclination_deg),
+            **kwargs,
+        }
+        return self._http_json("POST", "/api/ray/cast", payload, title="Sightline Ray Cast")
+
+    def spectrum(self, payload: dict[str, Any] | None = None) -> CgsResult:
+        if payload is None:
+            return self._http_json("GET", "/api/spectrum", title="16-Ion Absorption Spectrum")
+        return self._http_json("POST", "/api/spectrum", payload, title="16-Ion Absorption Spectrum")
+
+    def roi_histogram(self, payload: dict[str, Any]) -> CgsResult:
         """Call `POST /api/roi/histogram` for 3D ROI cell distributions."""
-        return self._http_json("POST", "/api/roi/histogram", payload)
+        return self._http_json("POST", "/api/roi/histogram", payload, title="3D ROI Histogram")
 
-    def ray_bundle(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def ray_bundle(self, payload: dict[str, Any]) -> CgsResult:
         """Call `POST /api/ray/bundle` for n x n 16-ion sightline bundles."""
-        return self._http_json("POST", "/api/ray/bundle", payload)
+        return self._http_json("POST", "/api/ray/bundle", payload, title="16-Ion Ray Bundle")
+
+    # ------------------------------------------------------------------
+    # Waves 28B–42A Full-Observatory Typed API Methods
+    # ------------------------------------------------------------------
+
+    def radial_profiles(
+        self,
+        *,
+        n_bins: int = 24,
+        r_min_kpc: float | None = None,
+        r_max_kpc: float | None = None,
+        sector: str | None = None,
+        r200c_kpc: float | None = None,
+        r500c_kpc: float | None = None,
+        m200c_msun: float | None = None,
+        mstar_msun: float | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/analysis/radial-profiles` for thermodynamic & Voit+15 radial shells."""
+        payload = _clean_payload(
+            {
+                "n_bins": int(n_bins),
+                "r_min_kpc": r_min_kpc,
+                "r_max_kpc": r_max_kpc,
+                "sector": sector,
+                "r200c_kpc": r200c_kpc,
+                "r500c_kpc": r500c_kpc,
+                "m200c_msun": m200c_msun,
+                "mstar_msun": mstar_msun,
+                **kwargs,
+            }
+        )
+        return self._http_json(
+            "POST", "/api/analysis/radial-profiles", payload, title="Radial Profiles"
+        )
+
+    def disk_ism(
+        self,
+        *,
+        aperture_kpc: float | None = None,
+        m200c_msun: float | None = None,
+        radial_bins: int | None = None,
+        subhalo_id: int | None = None,
+        fallback_preset: str | None = None,
+        include_hih2: bool = False,
+        h2_model: str = "BR06",
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/analysis/galaxy-kinematics` (and optionally `POST /api/analysis/hih2`)."""
+        payload = _clean_payload(
+            {
+                "aperture_kpc": aperture_kpc,
+                "m200c_msun": m200c_msun,
+                "radial_bins": radial_bins,
+                "subhalo_id": subhalo_id,
+                "fallback_preset": fallback_preset,
+                **kwargs,
+            }
+        )
+        kin = self._http_json(
+            "POST", "/api/analysis/galaxy-kinematics", payload, title="Disk/ISM Kinematics"
+        )
+        if include_hih2:
+            hih2_res = self.hih2(
+                model=h2_model,
+                subhalo_id=subhalo_id,
+                fallback_preset=fallback_preset,
+            )
+            return CgsResult(
+                {"kinematics": dict(kin), "hih2": dict(hih2_res)},
+                title="Disk/ISM Kinematics & HI/H2",
+                endpoint="/api/analysis/galaxy-kinematics",
+            )
+        return kin
+
+    def hih2(
+        self,
+        *,
+        model: str = "BR06",
+        pixel_kpc: float | None = None,
+        max_radius_kpc: float | None = None,
+        subhalo_id: int | None = None,
+        fallback_preset: str | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/analysis/hih2` for BR06/K13/GK11 HI/H2 partitioning & KS law."""
+        payload = _clean_payload(
+            {
+                "model": model,
+                "pixel_kpc": pixel_kpc,
+                "max_radius_kpc": max_radius_kpc,
+                "subhalo_id": subhalo_id,
+                "fallback_preset": fallback_preset,
+                **kwargs,
+            }
+        )
+        return self._http_json("POST", "/api/analysis/hih2", payload, title="HI/H2 & KS Lab")
+
+    def multi_messenger(
+        self,
+        *,
+        preset: str | None = None,
+        nx: int | None = None,
+        ny: int | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/projections/map` for X-Ray SB, Compton-y, FRB DM & Faraday RM maps."""
+        payload = _clean_payload({"preset": preset, "nx": nx, "ny": ny, **kwargs})
+        return self._http_json(
+            "POST", "/api/projections/map", payload, title="Multi-Messenger Maps"
+        )
+
+    def xray_microcalorimeter(
+        self,
+        *,
+        instrument: str = "XRISM",
+        exposure_ks: float = 100.0,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/xray/microcalorimeter` for mock XRISM / Athena X-IFU / LEM spectra."""
+        payload = _clean_payload(
+            {"instrument": instrument, "exposure_ks": float(exposure_ks), **kwargs}
+        )
+        return self._http_json(
+            "POST", "/api/xray/microcalorimeter", payload, title="X-Ray Microcalorimeter"
+        )
+
+    def morph_env(self, *, mode: str = "morphology", **kwargs: Any) -> CgsResult:
+        """Call `POST /api/analysis/morphology` and/or `POST /api/analysis/environment`."""
+        mode_l = mode.strip().lower()
+        if mode_l == "environment":
+            return self._http_json(
+                "POST", "/api/analysis/environment", dict(kwargs), title="Cosmic Web Environment"
+            )
+        if mode_l == "both":
+            morph = self._http_json(
+                "POST", "/api/analysis/morphology", dict(kwargs), title="Optical Morphology"
+            )
+            env = self._http_json(
+                "POST", "/api/analysis/environment", dict(kwargs), title="Cosmic Web Environment"
+            )
+            return CgsResult(
+                {"morphology": dict(morph), "environment": dict(env)},
+                title="Morphology & Cosmic Web",
+                endpoint="/api/analysis/morphology",
+            )
+        return self._http_json(
+            "POST", "/api/analysis/morphology", dict(kwargs), title="Optical Morphology"
+        )
+
+    def shocks_cavities(self, *, mode: str = "shocks", **kwargs: Any) -> CgsResult:
+        """Call `/api/shocks/analyze`, `/api/rps/analyze`, or `/api/xray/cavities`."""
+        mode_l = mode.strip().lower()
+        if mode_l == "rps":
+            return self.rps_analyze(**kwargs)
+        if mode_l == "cavities":
+            return self.xray_cavities(**kwargs)
+        return self._http_json("POST", "/api/shocks/analyze", dict(kwargs), title="Shocks Analysis")
+
+    def rps_analyze(self, **kwargs: Any) -> CgsResult:
+        return self._http_json("POST", "/api/rps/analyze", dict(kwargs), title="Ram-Pressure RPS")
+
+    def xray_cavities(self, **kwargs: Any) -> CgsResult:
+        return self._http_json("POST", "/api/xray/cavities", dict(kwargs), title="X-Ray Cavities")
+
+    def radio_observatory(self, *, mode: str = "synchrotron", **kwargs: Any) -> CgsResult:
+        """Call `POST /api/radio/synchrotron` (or `POST /api/radio/hi21cm` when `mode='hi21cm'`)."""
+        if mode.strip().lower() in ("hi21cm", "21cm", "hi"):
+            return self.radio_hi21cm(**kwargs)
+        return self._http_json(
+            "POST", "/api/radio/synchrotron", dict(kwargs), title="Radio Synchrotron"
+        )
+
+    def radio_hi21cm(self, **kwargs: Any) -> CgsResult:
+        return self._http_json("POST", "/api/radio/hi21cm", dict(kwargs), title="HI 21 cm & BTFR")
+
+    def timeseries(self, *, action: str = "manifest", **kwargs: Any) -> CgsResult:
+        """Interact with Multi-Epoch Time-Series Studio (`manifest`, `open`, or `frame`)."""
+        act = action.strip().lower()
+        if act == "open":
+            return self._http_json(
+                "POST", "/api/timeseries/open", dict(kwargs), title="Time-Series Open"
+            )
+        if act == "frame":
+            return self._http_json(
+                "POST", "/api/timeseries/frame", dict(kwargs), title="Time-Series Frame"
+            )
+        return self._http_json("GET", "/api/timeseries/manifest", title="Time-Series Manifest")
+
+    def lensing(self, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/lensing/analyze` for 2D FFT convergence, shear, Einstein rings & arcs."""
+        return self._http_json(
+            "POST", "/api/lensing/analyze", dict(kwargs), title="Gravitational Lensing"
+        )
+
+    def lensing_raytrace(self, **kwargs: Any) -> CgsResult:
+        return self._http_json(
+            "POST", "/api/lensing/raytrace", dict(kwargs), title="Lensing Raytrace"
+        )
+
+    def phase_space(self, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/phase-space/analyze` for Rhee+17 cluster phase-space infall lab."""
+        return self._http_json(
+            "POST", "/api/phase-space/analyze", dict(kwargs), title="Cluster Phase-Space"
+        )
+
+    def voigt_fit(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/voigt/fit` for damped Levenberg-Marquardt Voigt multiplet fitting."""
+        body = {**(payload or {}), **kwargs}
+        return self._http_json("POST", "/api/voigt/fit", body, title="Voigt LM Fit")
+
+    def voigt_aod(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/voigt/aod` for Savage & Sembach (1991) N_a(v) saturation analysis."""
+        body = {**(payload or {}), **kwargs}
+        return self._http_json("POST", "/api/voigt/aod", body, title="Apparent Optical Depth")
+
+    def voigt_parse_spectrum(self, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/voigt/parse-spectrum` to parse 1D FITS/ASCII or load a demo doublet."""
+        return self._http_json(
+            "POST", "/api/voigt/parse-spectrum", dict(kwargs), title="Parsed 1D Spectrum"
+        )
+
+    def voigt_line_catalog(
+        self,
+        *,
+        obs_wave_a: float | None = None,
+        z: float | None = None,
+        tol_a: float | None = None,
+    ) -> CgsResult:
+        """Call `GET /api/voigt/line-catalog` for the 54-line rest-wavelength atomic catalog."""
+        q = _clean_payload({"obs_wave_a": obs_wave_a, "z": z, "tol_a": tol_a})
+        qs = f"?{urllib.parse.urlencode(q)}" if q else ""
+        return self._http_json("GET", f"/api/voigt/line-catalog{qs}", title="Atomic Line Catalog")
+
+    def nebular_sed(self, *, mode: str = "full", **kwargs: Any) -> CgsResult:
+        """Call `POST /api/nebular-sed/analyze` (or `mode='bpt'` / `mode='sed'`)."""
+        mode_l = mode.strip().lower()
+        if mode_l == "bpt":
+            return self._http_json("POST", "/api/nebular/bpt", dict(kwargs), title="Nebular BPT")
+        if mode_l == "sed":
+            return self._http_json("POST", "/api/nebular/sed", dict(kwargs), title="UV-ALMA SED")
+        return self._http_json(
+            "POST", "/api/nebular-sed/analyze", dict(kwargs), title="JWST/ALMA Nebular & SED"
+        )
+
+    def multisim_compare(
+        self,
+        *,
+        sim_a: dict[str, Any] | None = None,
+        sim_b: dict[str, Any] | None = None,
+        field: str = "nH",
+        grid_size: int = 48,
+        n_radial_bins: int = 16,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/compare/multisim` for synchronized dual-sim comparison & KS/EMD."""
+        payload = _clean_payload(
+            {
+                "sim_a": sim_a,
+                "sim_b": sim_b,
+                "field": field,
+                "grid_size": int(grid_size),
+                "n_radial_bins": int(n_radial_bins),
+                **kwargs,
+            }
+        )
+        return self._http_json(
+            "POST", "/api/compare/multisim", payload, title="Multi-Sim Comparison"
+        )
+
+    def tng_simulations(self) -> CgsResult:
+        return self._http_json("GET", "/api/tng/simulations", title="IllustrisTNG Simulations")
+
+    def tng_search_fields(self) -> CgsResult:
+        return self._http_json("GET", "/api/tng/search-fields", title="TNG Search Fields")
+
+    def tng_search(
+        self,
+        *,
+        simulation: str = "TNG50-1",
+        snapshot: int = 99,
+        filters: dict[str, Any] | None = None,
+        limit: int = 10,
+        api_key: str | None = None,
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/tng/search` to query IllustrisTNG subhalos."""
+        payload = _clean_payload(
+            {
+                "simulation": simulation,
+                "snapshot": int(snapshot),
+                "filters": filters or {},
+                "limit": int(limit),
+                **kwargs,
+            }
+        )
+        extra_headers = {"X-TNG-API-Key": api_key} if api_key else None
+        return self._http_json(
+            "POST",
+            "/api/tng/search",
+            payload,
+            extra_headers=extra_headers,
+            title="IllustrisTNG Search",
+        )
+
+    def vo_votable(
+        self,
+        *,
+        kind: str = "components",
+        response_format: str = "json",
+        **kwargs: Any,
+    ) -> CgsResult:
+        """Call `POST /api/vo/votable` to export IVOA VOTable 1.4 XML + metadata."""
+        payload = {"kind": kind, "response_format": response_format, **kwargs}
+        return self._http_json("POST", "/api/vo/votable", payload, title="IVOA VOTable 1.4")
+
+    def vo_citations(self, **kwargs: Any) -> CgsResult:
+        """Call `POST /api/vo/citations` for context-aware ADS BibTeX & AAS Methods."""
+        return self._http_json("POST", "/api/vo/citations", dict(kwargs), title="Auto-BibTeX")
+
+    def remote_status(self) -> CgsResult:
+        """Call `GET /api/remote/status` for active local vs. Remote SSH/HPC cluster target."""
+        return self._http_json("GET", "/api/remote/status", title="Remote Compute Status")
+
+    # ------------------------------------------------------------------
+    # Wave 46B Notebook Bridge Helpers
+    # ------------------------------------------------------------------
+
+    def notebook_status(self) -> CgsResult:
+        return self._http_json("GET", "/api/notebook/status", title="Notebook Bridge Status")
+
+    def notebook_snippets(self) -> CgsResult:
+        return self._http_json("GET", "/api/notebook/snippets", title="Notebook Snippets")
+
+    def notebook_execute(
+        self,
+        code: str,
+        *,
+        timeout_secs: int | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> CgsResult:
+        payload = _clean_payload(
+            {"code": code, "timeout_secs": timeout_secs, "context": context}
+        )
+        return self._http_json("POST", "/api/notebook/execute", payload, title="Notebook Execution")
+
+
+class CgsClient(CosmicGasLiveClient):
+    """Canonical v2 entry point (`from cgs_live_client import CgsClient`)."""
 
 
 def _run_offline_mock_self_test() -> None:
@@ -554,7 +1169,7 @@ def _run_offline_mock_self_test() -> None:
     t = threading.Thread(target=_serve_once, daemon=True)
     t.start()
 
-    with CosmicGasLiveClient(f"ws://127.0.0.1:{port}/ws/live") as client:
+    with CgsClient(f"ws://127.0.0.1:{port}/ws/live") as client:
         st = client.get_state()
         assert st["capabilities"]["projection_bounds_supported"] is True
         assert st["capabilities"]["ions_supported"] == 16
@@ -579,7 +1194,7 @@ def _run_offline_mock_self_test() -> None:
 
 
 def _run_live_self_test(url: str, token: str | None) -> None:
-    with CosmicGasLiveClient(url, token=token) as client:
+    with CgsClient(url, token=token) as client:
         st = client.get_state()
         caps = st.get("capabilities") or {}
         assert caps.get("projection_bounds_supported") is True, f"Bad capabilities: {caps}"
@@ -607,19 +1222,18 @@ def _run_live_self_test(url: str, token: str | None) -> None:
         assert len(frame["value"]) == 64
         assert len(frame["weight"]) == 64
 
-        # Restore defaults cleanly
         client.set_projection_bounds(0.0, 1.0)
         client.set_camera(projection="perspective", fov=45.0, preset="reset")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Cosmic Gas Studio Live JSON-RPC 2.0 WebSocket Client"
+        description="Cosmic Gas Studio Python SDK v2 (REST + Live JSON-RPC 2.0)"
     )
     parser.add_argument(
         "--url",
         default=None,
-        help="Live WebSocket URL (e.g. ws://127.0.0.1:8790/ws/live). Omit in --self-test for offline mock.",
+        help="Server URL (e.g. http://127.0.0.1:8790 or ws://127.0.0.1:8790/ws/live).",
     )
     parser.add_argument(
         "--token",
@@ -643,7 +1257,7 @@ def main() -> int:
         return 0
 
     target = args.url or "ws://127.0.0.1:8790/ws/live"
-    with CosmicGasLiveClient(target, token=args.token) as client:
+    with CgsClient(target, token=args.token) as client:
         print(json.dumps(client.get_state(), indent=2))
     return 0
 
