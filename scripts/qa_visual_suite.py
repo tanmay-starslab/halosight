@@ -51,7 +51,7 @@ Chromium:
   - Wave 18 Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
   - Wave 18 Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
   - Wave 19A Ask Chat Drawer (`[data-action='toggle-ask']`, `[data-ask-drawer]`, `[data-ask-input]`, `[data-ask-send]`, 0 overlaps & 0 middle dots)
-  - Wave 19A 5-Case Interactive Spectrum Explainer Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, `ism`/`cgm`/`icm`/`igm`/`voronoi`, live `[data-explainer-canvas]`, Dark Obsidian & Light Alabaster contrast)
+  - Wave 21A Authentic Offline "How an Absorption Spectrum Is Made" Story Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, local `[data-explainer-frame]` Full Story default + 5 original cases, Full Screen mode, Dark Obsidian & Light Alabaster contrast)
   - Analysis Phase Diagram CLOUDY f_ion Color Mode (`analysis_fion_color_mode`: CGM Analysis Radial & Phase -> `[data-phase-color='fion']` -> non-blank Phase canvas with 0 middle dots & 0 overlaps in Dark Obsidian `analysis_fion_color_dark.png` and Light Alabaster `analysis_fion_color_light.png` with WCAG contrast, then restore Dark Obsidian)
   - Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
   - Wave 19B CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher (`GET /api/cloudy/models`, `[data-cloudy-model]`, Phase Diagram & Covering/Ratios CIE/PIE live updates, 0 overlaps, 0 errors)
@@ -9180,9 +9180,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         _close_ask_chat_drawer()
 
-                    # Step 62 (Wave 19A): 5-Case Interactive Spectrum Explainer Modal
-                    #          (`ism`, `cgm`, `icm`, `igm`, `voronoi`, live `[data-explainer-canvas]`,
-                    #           0 overlaps & 0 middle dots, Dark Obsidian + Light Alabaster contrast)
+                    # Step 62 (Wave 21A): Authentic Offline "How an Absorption Spectrum Is Made" Story Modal
+                    #          (Full Story default, 5 original cases accessible via built-in picker/cards,
+                    #           Full Screen mode, 0 overlaps & 0 middle dots, Dark Obsidian + Light Alabaster)
                     def _open_explainer_modal_ui() -> str:
                         direct = page.locator("[data-action='open-explainer']").first
                         if direct.count() > 0 and direct.is_visible():
@@ -9233,87 +9233,80 @@ def run_suite(args: argparse.Namespace) -> int:
                         opened_via = _open_explainer_modal_ui()
                         modal = page.locator("[data-explainer-modal]").first
                         modal.wait_for(state="visible", timeout=45000)
-                        page.wait_for_timeout(350)
 
-                        # Verify dialog ARIA role & all 5 case buttons
-                        expected_cases = ["ism", "cgm", "icm", "igm", "voronoi"]
+                        # Wait for authentic local story iframe to boot and expose window.__story
+                        page.wait_for_function(
+                            """() => {
+                                const f = document.querySelector('[data-explainer-frame]');
+                                if (!f || !f.contentWindow || !f.contentDocument) return false;
+                                const g = f.contentDocument.getElementById('gate');
+                                return Boolean(g && !g.hidden && f.contentWindow.__story && f.contentWindow.__story.ready);
+                            }""",
+                            timeout=30000,
+                        )
+                        page.wait_for_timeout(600)
+
+                        # Verify dialog ARIA role, local iframe URL (Full Story default), and Full Screen button
                         structure = page.evaluate(
-                            """(cases) => {
+                            """() => {
                                 const m = document.querySelector('[data-explainer-modal]');
                                 if (!m) return { ok: false, reason: 'missing-modal' };
                                 const dlg = m.querySelector('[role="dialog"]');
-                                const caseStates = {};
-                                const caseRects = [];
-                                for (const id of cases) {
-                                    const btn = m.querySelector(`[data-explainer-case="${id}"]`);
-                                    const r = btn ? btn.getBoundingClientRect() : null;
-                                    const vis = Boolean(btn && r && r.width > 20 && r.height > 16);
-                                    caseStates[id] = vis;
-                                    if (vis && r) caseRects.push({ id, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
-                                }
-                                let caseOverlaps = 0;
-                                for (let i = 0; i < caseRects.length; i++) {
-                                    for (let j = i + 1; j < caseRects.length; j++) {
-                                        const a = caseRects[i], b = caseRects[j];
-                                        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1.5 &&
-                                            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1.5) {
-                                            caseOverlaps++;
-                                        }
-                                    }
-                                }
+                                const fsBtn = m.querySelector('[data-explainer-fullscreen]');
+                                const frame = m.querySelector('[data-explainer-frame]');
+                                const src = frame ? frame.getAttribute('src') || '' : '';
+                                const r = frame ? frame.getBoundingClientRect() : null;
                                 return {
-                                    ok: Boolean(dlg && dlg.getAttribute('aria-modal') === 'true' && Object.values(caseStates).every(Boolean) && caseOverlaps === 0),
+                                    ok: Boolean(
+                                        dlg &&
+                                        dlg.getAttribute('aria-modal') === 'true' &&
+                                        fsBtn &&
+                                        frame &&
+                                        src.startsWith('/portals/learn/how-a-spectrum-is-made/index.html') &&
+                                        !src.includes('story=') &&
+                                        r && r.width > 400 && r.height > 300
+                                    ),
                                     hasDialogRole: Boolean(dlg),
                                     ariaModal: dlg ? dlg.getAttribute('aria-modal') : null,
-                                    caseStates,
-                                    caseOverlaps,
+                                    hasFullscreenBtn: Boolean(fsBtn),
+                                    frameSrc: src,
+                                    frameW: r ? Math.round(r.width) : 0,
+                                    frameH: r ? Math.round(r.height) : 0,
                                 };
-                            }""",
-                            expected_cases,
+                            }"""
                         )
                         if not structure.get("ok"):
                             raise AssertionError(
-                                f"spectrum_explainer_5cases failed modal/5-case verification: {structure}"
+                                f"spectrum_explainer_5cases failed modal/local-story verification: {structure}"
                             )
 
-                        # Verify initial canvas is non-blank
-                        initial_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=12000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
+                        # Verify the authentic story lists the 5 original case cards on the Full Story gate
+                        gate_cases = page.evaluate(
+                            """() => {
+                                const d = document.querySelector('[data-explainer-frame]')?.contentDocument;
+                                return d ? [...d.querySelectorAll('.sg-sc[data-story]')].map(e => e.getAttribute('data-story')) : [];
+                            }"""
                         )
+                        expected_cases = {"clean", "multiphase", "damped", "empty", "hot"}
+                        if not expected_cases.issubset(set(gate_cases)):
+                            raise AssertionError(
+                                f"Authentic story gate missing original cases: found={gate_cases}"
+                            )
 
-                        # Switch to ICM case & verify live canvas re-renders cleanly
-                        icm_btn = modal.locator("[data-explainer-case='icm']").first
-                        icm_btn.click(timeout=30000)
+                        # Toggle Full Screen on and back off to verify full-viewport expansion
+                        fs_btn = modal.locator("[data-explainer-fullscreen]").first
+                        fs_btn.click(timeout=20000)
                         page.wait_for_timeout(250)
-                        icm_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=20000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
-                        )
-
-                        # Switch to SALSA Voronoi case & verify live canvas + stage tabs
-                        vor_btn = modal.locator("[data-explainer-case='voronoi']").first
-                        vor_btn.click(timeout=30000)
+                        fs_box = modal.locator("[data-explainer-dialog]").first.bounding_box()
+                        vp = page.viewport_size or {"width": 1440, "height": 900}
+                        if not fs_box or fs_box["width"] < vp["width"] - 2 or fs_box["height"] < vp["height"] - 2:
+                            raise AssertionError(
+                                f"Full Screen did not expand to viewport: box={fs_box}, vp={vp}"
+                            )
+                        fs_btn.click(timeout=20000)
                         page.wait_for_timeout(250)
-                        stage_voigt = modal.locator("[data-explainer-stage='4']").first
-                        if stage_voigt.count() > 0 and stage_voigt.is_visible():
-                            stage_voigt.click(timeout=30000)
-                            page.wait_for_timeout(200)
-                        voronoi_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=20000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
-                        )
 
-                        # Verify zero middle dots/bullets inside modal and host body
+                        # Verify zero middle dots/bullets inside modal chrome and host body
                         dark_dots = page.evaluate(
                             """() => {
                                 const m = document.querySelector('[data-explainer-modal]');
@@ -9341,9 +9334,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         return {
                             "opened_via": opened_via,
                             "structure": structure,
-                            "initial_canvas": initial_canvas,
-                            "icm_canvas": icm_canvas,
-                            "voronoi_canvas": voronoi_canvas,
+                            "gate_cases": gate_cases,
+                            "fullscreen_box": fs_box,
                             "middle_dot_count_dark": 0,
                         }
 
@@ -9367,8 +9359,16 @@ def run_suite(args: argparse.Namespace) -> int:
                         _open_explainer_modal_ui()
                         modal = page.locator("[data-explainer-modal]").first
                         modal.wait_for(state="visible", timeout=45000)
-                        modal.locator("[data-explainer-case='voronoi']").first.click(timeout=30000)
-                        page.wait_for_timeout(350)
+                        page.wait_for_function(
+                            """() => {
+                                const f = document.querySelector('[data-explainer-frame]');
+                                if (!f || !f.contentWindow || !f.contentDocument) return false;
+                                const g = f.contentDocument.getElementById('gate');
+                                return Boolean(g && !g.hidden && f.contentWindow.__story && f.contentWindow.__story.ready);
+                            }""",
+                            timeout=30000,
+                        )
+                        page.wait_for_timeout(400)
 
                         light_contrast = page.evaluate(
                             """() => {
@@ -9402,51 +9402,14 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const cardBgLum = relLum(bg.r, bg.g, bg.b);
                                 const cardFgLum = relLum(fg.r, fg.g, fg.b);
                                 const cardContrast = contrastRatio(cardBgLum, cardFgLum);
-
-                                const canvas = card.querySelector('[data-explainer-canvas]');
-                                let canvasCheck = { ok: false, reason: 'missing-canvas' };
-                                if (canvas && canvas.width > 0 && canvas.height > 0) {
-                                    const ctx = canvas.getContext('2d');
-                                    if (ctx) {
-                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
-                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
-                                        const lums = [];
-                                        const colors = new Set();
-                                        let darkInkPixels = 0;
-                                        for (let y = 0; y < canvas.height; y += stepY) {
-                                            for (let x = 0; x < canvas.width; x += stepX) {
-                                                const off = (y * canvas.width + x) * 4;
-                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
-                                                if (pa < 20) continue;
-                                                const lum = relLum(pr, pg, pb);
-                                                lums.push(lum);
-                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
-                                                if (lum < 0.45) darkInkPixels++;
-                                            }
-                                        }
-                                        lums.sort((a, b) => a - b);
-                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
-                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
-                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
-                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
-                                        canvasCheck = {
-                                            medianLum: +medianLum.toFixed(3),
-                                            p90Lum: +p90Lum.toFixed(3),
-                                            p01Lum: +p01Lum.toFixed(3),
-                                            inkContrast: +inkContrast.toFixed(2),
-                                            darkInkPixels,
-                                            uniqueColors: colors.size,
-                                            ok: medianLum > 0.55 && p90Lum > 0.65 && darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 3,
-                                        };
-                                    }
-                                }
+                                const frame = card.querySelector('[data-explainer-frame]');
+                                const fr = frame ? frame.getBoundingClientRect() : null;
                                 return {
                                     cardBgLum: +cardBgLum.toFixed(3),
                                     cardFgLum: +cardFgLum.toFixed(3),
                                     cardContrast: +cardContrast.toFixed(2),
-                                    canvas: canvasCheck,
-                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && canvasCheck.ok,
+                                    frameVisible: Boolean(fr && fr.width > 400 && fr.height > 300),
+                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && Boolean(fr && fr.width > 400 && fr.height > 300),
                                 };
                             }"""
                         )
