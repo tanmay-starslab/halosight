@@ -18,13 +18,17 @@
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
 //!   (`Pth`, `K`, `EM`, `tcool`, `Mach`) and exact CLOUDY c17.03 line emission cubes.
 //! - [`atlas`]: Unified 4-scale Hugging Face Atlas registry (ISM, CGM, ICM, IGM) + disk cache.
+//! - [`io`]: Pure-Rust multi-format, multi-file shard discovery, FITS 2D/3D/4D cube parser,
+//!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
 pub mod clipmap;
 pub mod emissivity;
+pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod raycast;
+pub mod roi;
 pub mod snapshot;
 pub mod voigt;
 pub mod volume;
@@ -48,6 +52,11 @@ pub use kinematics::{
     COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use roi::{
+    cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
+    compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
+    sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

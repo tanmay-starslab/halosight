@@ -102,7 +102,9 @@ The unified 3D volumetric stage, 16-ion Spectra pane, and Analysis diagnostics s
   5. `Clouds (2D)` (`clouds` — true 2D `value × |∇v|` gradient-magnitude transfer function)
 - **Shading & Controls:** Opacity/Gain (`0.2–4.0`), Floor Cut (`0.0–0.6`), Gamma (`0.4–2.5`), Blinn-Phong Headlight Shading (`uShade`, `0–1`), and 2D Gradient Scale (`uGradMax`).
 - **Colormaps (`colormaps.js`):** `Inferno`, `Viridis`, `Plasma`, `Magma`, `Cividis`, `TNG Dusk`, `Ice`, `Coolwarm`, and `Grayscale`.
-- **Z-Slice / Clipping Plane:** Toggle interactive Z-clipping (`uSliceEnabled`, `uSlicePos`) or switch to `2D Slice` render mode.
+- **Z-Slice / Depth-Slab Clipping & Orthographic Camera:** Toggle interactive Z-clipping (`uSliceEnabled`, `uSlicePos`), clip raymarch integration along the line of sight in real time with **Near / Far Depth Slab** sliders (`uDepthBounds`, `[0.00, 1.00]`, zero reload), switch seamlessly between **Perspective (`FOV 15°–90°`)** and zero-parallax **Orthographic** projection (`uOrtho`, `uCamDir`, scale-matched via `hVis`), and auto-range colorbars via **Auto**, iterative **`3σ Clip`**, and **Smooth EMA** (with instant field-change snapping to prevent yellow-flash artifacts).
+- **Interactive 3D ROI Probe (`B` / `Alt+Drag`, `#roi-bundle-panel`) & 16-Ion `n×n` Sightline Bundles:** Activate **ROI Probe** (`[data-v3d-roi-mode]`, hotkey `B`, or `Alt+Drag` anytime) to draw a gold dashed ROI marquee over the 3D stage and inspect live **2D Pixels** framebuffer statistics, **3D Cells** ($\log n_{\mathrm{H}}$, $\log T$, $\log Z/Z_\odot$ via `POST /api/roi/histogram`), and `rayon`-parallel **$3\times 3 / 5\times 5 / 8\times 8$ 16-Ion Sightline Bundles** (`POST /api/ray/bundle`) with Flux $F(v)$ / Optical Depth $\tau(v)$ toggle, covering fraction $f_c(> N_{\mathrm{th}})$, `← Toward Observer` / `Away →` directional velocity markers, and 1-click CSV export.
+- **Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live` & `scripts/cgs_live_client.py`):** Script or inspect a live Cosmic Gas Studio window from Python/Jupyter/MCP via `CosmicGasLiveClient` (`get_state`, `set_projection_bounds`, `set_camera`, `get_frame` float32 `(value, weight)` projection planes, monotonic `sequence` `Superseded` `-32001` rejection, optional `CGS_LIVE_TOKEN` auth).
 - **Hands-Free (Head & Hand Tracking) & Orbit:** Press `H` or click **Hands-Free** (dock or `View → Hands-Free (Head & Hand)`) for local on-device webcam head-parallax & hand-gesture orbit/zoom; press `O` for continuous auto-orbit and `R` to re-center.
 
 ---
@@ -144,18 +146,20 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 
 ---
 
-## 7. Local HDF5 Snapshot Loading & Window Drag-and-Drop
+## 7. Generalized Open Simulation Browser, Live Inspector & Window Drag-and-Drop
 
-Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-bar **HDF5** pill, the left-rail **+ Open Local HDF5** button (with built-in server-side local file browser via `GET /api/fs/list`), or **window-wide `.hdf5` / `.h5` drag-and-drop**:
+Open local simulations, multi-file snapshot directories, cutouts, FITS 3D cubes, and NPZ volumes via **File → Open Simulation / Snapshot…**, the top-right **`Open Sim`** toolbar button, the left-rail **`Open Simulation…`** button (with built-in server-side file browser via `GET /api/fs/list`), or **window-wide `.hdf5, .h5, .fits, .fit, .npz` drag-and-drop**:
 
-- **Window `.hdf5` / `.h5` Drag-and-Drop:** Drag any `.hdf5` or `.h5` simulation file anywhere over the Cosmic Gas Studio window to reveal the full-window glass drop overlay. In desktop/Tauri builds with native file paths, dropping streams the snapshot directly into the local Rust KD-tree & CLOUDY c17.03 engine; in standard browsers (which mask local directory paths for security), dropping opens the Local HDF5 modal pre-filled with the filename alongside the interactive local directory browser.
-- **Supported Simulation Formats:** **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
+- **Live Simulation Preview Card (`POST /api/simulation/inspect`):** Clicking any multi-file snapshot directory (e.g. `snapdir_600` showing `8 shards  8.4 GB`), shard-0 chunk (`snapshot_600.0.hdf5`, automatically stitched across all shards), single `.hdf5`/`.h5` cutout, `.fits`/`.fit` 3D cube, or `.npz`/`.npy` volume populates `[data-sim-inspect-card]` in `< 150 ms` with the detected simulation code (`AREPO / TNG`, `GIZMO / FIRE-2`, `FITS 3D Cube`, etc.), shard count, total size on disk, redshift $z$, box size or cube dimensions, **All PartType Counts** (`Gas`, `Dark Matter`, `Stars`, `Black Holes`), and detected fields.
+- **Generalized Loader (`POST /api/simulation/open`):** Clicking **Open Simulation** loads the inspected dataset directly into the unified 3D + Spectra workspace (with graceful fallback to `/api/hdf5/open` and `/api/snapshot/open`).
+- **Window Drag-and-Drop (`.hdf5, .h5, .fits, .fit, .npz`):** Drag any supported simulation file anywhere over the Cosmic Gas Studio window to reveal the full-window glass drop overlay. In desktop/Tauri builds with native file paths, dropping streams directly into the local Rust KD-tree & CLOUDY c17.03 engine; in standard browsers (which mask local directory paths for security), dropping opens the Open Simulation modal pre-filled with the filename alongside the interactive local browser.
+- **Supported Formats & Simulation Codes:** **IllustrisTNG / AREPO**, **FIRE-2 / GIZMO**, **SIMBA**, **EAGLE**, **SWIFT**, **Auriga**, **Enzo / FOGGIE**, **Athena++**, **FITS 3D Cubes**, and **NPZ / NPY**.
 
 ---
 
-## 8. 55-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 60-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 55-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 60-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -167,7 +171,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after `1024 × 700` and `1280 × 800` viewport checks)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 55-step unified suite verifies:**
+**What the 60-step unified suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -213,10 +217,17 @@ Optional flags:
     - `canvas_focus_shortcut_forward`: Clicks the 3D WebGL `<canvas>` inside the iframe, verifies `v` toggles Stack/Grid and `?` opens `[data-shortcuts-modal]` (`canvas_shortcut_forward.png`), then closes cleanly via `Escape`.
     - `velocity_caliper_latex_ratios`: In Stack mode with an active velocity caliper drag, verifies `[data-caliper-latex]` and `[data-caliper-ratios]` are visible with `0` overlaps & `0` middle dots, clicks `[data-caliper-latex]` and confirms `Copied` feedback (`velocity_caliper_ratios_dark.png`).
     - `milestone_50_full_regression_audit`: Verifies Light Alabaster Stack caliper ratios (`velocity_caliper_ratios_light.png`), verifies all 6 core Rust API endpoints (`/api/health`, `/api/stats`, `/api/telemetry`, `/api/cloudy/ion-locus?ion=OVI&z=0`, `/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0`, `/api/kinematics/cog?ion=HI&b=10,25,50`) return HTTP 200 JSON, confirms `0` middle dots across host + 3D iframe and `0` console/page/HTTP errors, and restores Dark Obsidian Grid cleanly.
-14. Exercises **Wave 18 Native Voronoi Super-Resolution (Steps 54–55)**:
+14. Exercises **Wave 16 THOR Live Display Trilogy (Steps 54–56)**:
+    - `thor_depth_ortho_autorange`: Opens `#v3d-controls-drawer`, switches to `[data-v3d-proj='ortho']`, adjusts `[data-v3d-depth-near]`, clicks `[data-v3d-range-sigmaclip]`, asserts `0` middle dots & `0` overlaps (`thor_depth_ortho_controls.png`), and restores perspective & full depth slab.
+    - `thor_roi_16ion_bundle`: Activates `[data-v3d-roi-mode]`, drags a 3D ROI marquee on the WebGL2 canvas, verifies `[data-roi-panel]` opens with non-blank canvases across `2D Pixels`, `3D Cells`, and `n×n Bundle (16 Ions)`, toggles `τ(v)`, asserts `← Toward Observer` / `Away →` labels, `0` middle dots & `0` overlaps (`thor_roi_bundle_panel.png`), and closes cleanly.
+    - `live_rpc_ws_bridge`: Drives `/ws/live` via `scripts/cgs_live_client.py` verifying `get_state` capabilities, `set_projection_bounds`, stale-sequence `Superseded` rejection, `set_camera`, `get_frame` (`value` + `weight` float32 decode), `POST /api/roi/histogram`, and `POST /api/ray/bundle`.
+15. Exercises **Wave 17 Generalized Open Simulation Live Inspector & Real FITS 3D Cube Load (Steps 57–58)**:
+    - `open_simulation_inspect_real`: Calls `POST /api/simulation/inspect` on real Sol datasets when present (`/scratch/tsingh65/FIRE/snapdir_600` 8-shard FIRE-2, `/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5` shard-0 auto-stitch, `/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5` TNG50-1 cutout, and `/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits` FITS 3D cube), asserting HTTP 200, `shard_count == 8` from both dir and shard-0, `PartType0/1/4 > 0`, and `< 500 ms` inspect latency.
+    - `open_simulation_modal_fits_load`: Opens the `Open Simulation` modal, inspects a real FITS 3D cube or TNG50 cutout in `[data-sim-inspect-card]` with `0` overlaps & `0` middle dots (`open_simulation_inspect.png`), and loads the real FITS 3D cube into the live 3D viewer (`open_simulation_fits_3d.png`) with `0` console/page/HTTP errors.
+16. Exercises **Wave 18 Native Voronoi Super-Resolution (Steps 59–60)**:
     - `voronoi_superres_api_benchmark`: Benchmarks `POST /api/local-viz/superres` at `stride=4` and `stride=1` (`demo_voronoi=True`), asserting HTTP 200, exact `f32` byte length, finite non-uniform values, and `elapsed_ms < 500 ms`.
     - `voronoi_superres_3d_overlay`: Opens the left-docked `3D Controls` drawer, activates `[data-v3d-render-mode='voronoi']`, waits for non-blank `#v3d-voronoi-overlay` Voronoi cells + visible `[data-v3d-superres-badge]` with `0` overlaps & `0` middle dots (`voronoi_superres_dark.png`), and switches cleanly back to `[data-v3d-render-mode='clipmap']`.
-15. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **55 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+17. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **60 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
@@ -233,6 +244,7 @@ Press **`?`** anywhere (outside text inputs — including while focused inside t
 | `1` / `2` / `3` | Split / 3D Focus / Spectra Focus |
 | `F` / `E` / `R` | 3D Camera Face-On / Edge-On / Re-center |
 | `Shift+Click` (3D) | Aim Live Quasar Sightline at Impact Parameter |
+| `B` / `Alt+Drag` (3D) | Toggle 3D ROI Probe & Drag Box for Histograms & `n×n` 16-Ion Bundle |
 | `Shift+Drag` (Ion Zoom) | Measure Custom-Window $W_r$ & $\log_{10} N_{\mathrm{AOD}}$ Caliper |
 | `O` | Toggle Hands-Free Auto-Orbit |
 | `H` | Toggle Hands-Free Webcam Head & Hand Tracking |

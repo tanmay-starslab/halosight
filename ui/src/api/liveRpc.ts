@@ -1,0 +1,476 @@
+/**
+ * Lightweight browser WebSocket client syncing `/ws/live` JSON-RPC 2.0 commands
+ * between external Python / Jupyter / MCP controllers and the open Cosmic Gas Studio UI.
+ */
+
+import { API_BASE } from './client';
+import { store } from '../state/store';
+import type { FieldId, ScaleId } from '../types';
+
+export interface LiveProjectionBounds {
+  start_dist: number;
+  dist_max: number;
+}
+
+export interface LiveCameraState {
+  preset?: string | null;
+  projection: 'perspective' | 'ortho';
+  fov: number;
+  azimuth: number;
+  elevation: number;
+  distance: number;
+  start_dist: number;
+  dist_max: number;
+}
+
+export interface LiveCapabilities {
+  projection_bounds_supported: boolean;
+  roi_bundle_supported: boolean;
+  ions_supported: number;
+  auth_enabled: boolean;
+  protocol: string;
+  engine: string;
+  version: string;
+}
+
+export interface LiveSessionState {
+  sequence: number;
+  scale: string;
+  halo: string;
+  object_id: string;
+  field: string;
+  projection: 'perspective' | 'ortho';
+  camera: LiveCameraState;
+  depth_bounds: LiveProjectionBounds;
+  capabilities: LiveCapabilities;
+  connected_clients: number;
+}
+
+export interface LiveRpcErrorData {
+  code: number;
+  message: string;
+  data?: unknown;
+}
+
+export class LiveRpcError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
+
+  constructor(err: LiveRpcErrorData) {
+    super(err.message);
+    this.name = 'LiveRpcError';
+    this.code = err.code;
+    this.data = err.data;
+  }
+
+  get isSuperseded(): boolean {
+    return this.code === -32001 || this.message === 'Superseded';
+  }
+}
+
+type StateUpdateListener = (change: string, state: LiveSessionState) => void;
+
+const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
+
+function resolveLiveWsUrl(explicitToken?: string): string {
+  if (typeof window === 'undefined') {
+    return 'ws://127.0.0.1:8790/ws/live';
+  }
+  const base = API_BASE
+    ? API_BASE.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
+    : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}`;
+
+  let token = explicitToken?.trim() || '';
+  if (!token) {
+    try {
+      const q = new URLSearchParams(window.location.search).get('live_token');
+      if (q && q.trim()) token = q.trim();
+    } catch {
+      // ignore
+    }
+  }
+  if (!token) {
+    try {
+      const saved = window.localStorage.getItem('cgs_live_token');
+      if (saved && saved.trim()) token = saved.trim();
+    } catch {
+      // ignore
+    }
+  }
+
+  return token ? `${base}/ws/live?token=${encodeURIComponent(token)}` : `${base}/ws/live`;
+}
+
+function postTo3DStage(payload: Record<string, unknown>): void {
+  if (typeof document === 'undefined') return;
+  const iframe = document.querySelector<HTMLIFrameElement>('iframe.local3d-iframe');
+  if (iframe?.contentWindow) {
+    try {
+      iframe.contentWindow.postMessage(payload, '*');
+    } catch {
+      // ignore cross-frame posting errors during teardown
+    }
+  }
+}
+
+export class LiveRpcClient {
+  private ws: WebSocket | null = null;
+  private nextId = 1;
+  private reconnectDelayMs = 1500;
+  private reconnectTimer: number | null = null;
+  private stopped = true;
+  private token?: string;
+  private lastState: LiveSessionState | null = null;
+  private listeners = new Set<StateUpdateListener>();
+  private pending = new Map<
+    number,
+    {
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+      timer: number;
+    }
+  >();
+
+  connect(token?: string): void {
+    if (typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+    if (token !== undefined) this.token = token;
+    this.stopped = false;
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    this.openSocket();
+  }
+
+  disconnect(): void {
+    this.stopped = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close(1000, 'client_disconnect');
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.rejectAllPending(new Error('LiveRpcClient disconnected'));
+  }
+
+  isConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  getLastState(): LiveSessionState | null {
+    return this.lastState;
+  }
+
+  onStateUpdate(listener: StateUpdateListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  async call<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+    timeoutMs = 10000,
+  ): Promise<T> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      throw new Error(`LiveRpcClient is not connected (method=${method})`);
+    }
+    const id = this.nextId++;
+    const payload = JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method,
+      params,
+    });
+
+    return new Promise<T>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`JSON-RPC timeout after ${timeoutMs}ms (${method})`));
+      }, timeoutMs);
+
+      this.pending.set(id, {
+        resolve: (v) => resolve(v as T),
+        reject,
+        timer,
+      });
+
+      try {
+        this.ws!.send(payload);
+      } catch (err) {
+        window.clearTimeout(timer);
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  getState(): Promise<LiveSessionState> {
+    return this.call<LiveSessionState>('get_state', {});
+  }
+
+  setProjectionBounds(
+    startDist: number,
+    distMax: number,
+    sequence?: number,
+  ): Promise<{ status: string; sequence: number; depth_bounds: LiveProjectionBounds }> {
+    const params: Record<string, unknown> = {
+      start_dist: startDist,
+      dist_max: distMax,
+    };
+    if (sequence !== undefined) params.sequence = sequence;
+    return this.call('set_projection_bounds', params);
+  }
+
+  setCamera(params: {
+    preset?: string;
+    projection?: 'perspective' | 'ortho';
+    fov?: number;
+    azimuth?: number;
+    elevation?: number;
+    distance?: number;
+    sequence?: number;
+  }): Promise<{ status: string; sequence: number; projection: string; camera: LiveCameraState }> {
+    return this.call('set_camera', params as Record<string, unknown>);
+  }
+
+  getFrame(params: {
+    nx?: number;
+    ny?: number;
+    field?: string;
+    components?: ('value' | 'weight')[];
+    sequence?: number;
+    include_data?: boolean;
+  } = {}): Promise<Record<string, unknown>> {
+    return this.call('get_frame', params as Record<string, unknown>);
+  }
+
+  pushUiState(partial: {
+    scale?: string;
+    halo?: string;
+    object_id?: string;
+    field?: string;
+    projection?: string;
+    start_dist?: number;
+    dist_max?: number;
+  }): void {
+    if (!this.isConnected()) return;
+    try {
+      this.ws!.send(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'sync_ui_state',
+          params: partial,
+        }),
+      );
+    } catch {
+      // ignore transient socket errors
+    }
+  }
+
+  private openSocket(): void {
+    const url = resolveLiveWsUrl(this.token);
+    let sock: WebSocket;
+    try {
+      sock = new WebSocket(url);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+    this.ws = sock;
+
+    sock.addEventListener('open', () => {
+      this.reconnectDelayMs = 1500;
+      const cur = store.get();
+      this.pushUiState({
+        scale: cur.activeScale,
+        halo: cur.activeObject.id,
+        object_id: cur.activeObject.id,
+        field: cur.activeField,
+      });
+    });
+
+    sock.addEventListener('message', (ev) => {
+      if (typeof ev.data !== 'string') return;
+      this.handleMessage(ev.data);
+    });
+
+    sock.addEventListener('close', () => {
+      if (this.ws === sock) {
+        this.ws = null;
+      }
+      this.rejectAllPending(new Error('LiveRpcClient socket closed'));
+      if (!this.stopped) {
+        this.scheduleReconnect();
+      }
+    });
+
+    sock.addEventListener('error', () => {
+      // Close event handles reconnect cleanly without noisy console errors
+    });
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(15000, Math.round(this.reconnectDelayMs * 1.6));
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped) this.openSocket();
+    }, delay);
+  }
+
+  private rejectAllPending(err: Error): void {
+    for (const [, entry] of this.pending) {
+      window.clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private handleMessage(raw: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    // Response to an outbound request
+    if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
+      const entry = this.pending.get(msg.id)!;
+      this.pending.delete(msg.id);
+      window.clearTimeout(entry.timer);
+      if (msg.error && typeof msg.error === 'object') {
+        entry.reject(new LiveRpcError(msg.error as LiveRpcErrorData));
+      } else {
+        entry.resolve(msg.result);
+      }
+      return;
+    }
+
+    // Inbound server push notification
+    const method = typeof msg.method === 'string' ? msg.method : '';
+    const params = (msg.params && typeof msg.params === 'object' ? msg.params : {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (method === 'connected' && params.state && typeof params.state === 'object') {
+      this.lastState = params.state as LiveSessionState;
+      return;
+    }
+
+    if (method === 'state_updated' && params.state && typeof params.state === 'object') {
+      const change = typeof params.change === 'string' ? params.change : 'unknown';
+      const nextState = params.state as LiveSessionState;
+      this.lastState = nextState;
+      this.applyStateToStudio(change, nextState);
+      for (const listener of this.listeners) {
+        try {
+          listener(change, nextState);
+        } catch {
+          // isolate subscriber failures
+        }
+      }
+    }
+  }
+
+  private applyStateToStudio(change: string, state: LiveSessionState): void {
+    if (change === 'projection_bounds' || change === 'resync') {
+      const near = state.depth_bounds.start_dist;
+      const far = state.depth_bounds.dist_max;
+      postTo3DStage({
+        type: 'cgs:set-depth-bounds',
+        startFrac: near,
+        endFrac: far,
+        near,
+        far,
+      });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('cgs:set-depth-bounds', {
+            detail: { startFrac: near, endFrac: far, near, far },
+          }),
+        );
+        window.dispatchEvent(
+          new CustomEvent('cgs:live-depth-bounds', {
+            detail: { start_dist: near, dist_max: far, sequence: state.sequence },
+          }),
+        );
+      }
+    }
+
+    if (change === 'camera' || change === 'resync') {
+      const cam = state.camera;
+      const projMode = cam.projection === 'ortho' ? 'ortho' : 'persp';
+      if (cam.preset) {
+        postTo3DStage({ type: 'cgs:camera-preset', preset: cam.preset });
+      }
+      postTo3DStage({
+        type: 'cgs:set-projection',
+        mode: projMode,
+        fov: cam.fov,
+      });
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('cgs:set-projection', {
+            detail: { mode: projMode, fov: cam.fov },
+          }),
+        );
+        if (Number.isFinite(cam.fov)) {
+          window.dispatchEvent(
+            new CustomEvent('cgs:set-fov', {
+              detail: { fov: cam.fov },
+            }),
+          );
+        }
+        window.dispatchEvent(
+          new CustomEvent('cgs:live-camera', {
+            detail: { camera: cam, projection: state.projection, sequence: state.sequence },
+          }),
+        );
+      }
+    }
+
+    if (change === 'field') {
+      const upperScale = state.scale.toUpperCase() as ScaleId;
+      if (VALID_SCALES.has(upperScale) && store.get().activeScale !== upperScale) {
+        store.patch({ activeScale: upperScale });
+      }
+      if (state.field && store.get().activeField !== state.field) {
+        store.patch({ activeField: state.field as FieldId });
+      }
+    }
+  }
+}
+
+export const liveRpcClient = new LiveRpcClient();
+
+/**
+ * Connect `/ws/live` and subscribe to Studio state changes for two-way live sync.
+ * Returns a teardown callback.
+ */
+export function initLiveRpcSync(token?: string): () => void {
+  liveRpcClient.connect(token);
+  const unsub = store.subscribe((state, changed) => {
+    if (changed.has('activeScale') || changed.has('activeObject') || changed.has('activeField')) {
+      liveRpcClient.pushUiState({
+        scale: state.activeScale,
+        halo: state.activeObject.id,
+        object_id: state.activeObject.id,
+        field: state.activeField,
+      });
+    }
+  });
+  return () => {
+    unsub();
+    liveRpcClient.disconnect();
+  };
+}

@@ -1512,6 +1512,48 @@ button {
   font-size: 12px;
 }
 
+@media (max-width: 1180px) {
+  .studio-shell .spectra-toolbar {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+
+  .studio-shell .spectra-row-primary {
+    gap: 4px 6px;
+    min-height: 24px;
+  }
+
+  .studio-shell .spectra-view-tabs .segmented-btn {
+    height: 22px;
+    padding: 0 6px;
+    font-size: 11.5px;
+  }
+
+  .studio-shell .spectra-row-context {
+    padding-top: 4px;
+    gap: 3px 4px;
+  }
+
+  .studio-shell .spectra-context-left,
+  .studio-shell .spectra-context-right {
+    gap: 3px;
+  }
+
+  .studio-shell .spectra-row-context .segmented-btn {
+    height: 21px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  .studio-shell .spectra-row-context .spectra-telemetry-pill,
+  .studio-shell .spectra-row-context .mini-pill-btn {
+    height: 21px;
+    padding: 0 6px;
+    font-size: 10.5px;
+    gap: 4px;
+  }
+}
+
 .spectra-toolbar-row {
   display: flex;
   align-items: center;
@@ -3942,31 +3984,38 @@ input[type='range'].studio-range:focus-visible {
   .studio-shell .spectra-row-primary {
     flex-wrap: nowrap;
     gap: 4px 6px;
+    min-height: 24px;
   }
 
   .studio-shell .spectra-view-tabs .segmented-btn {
     height: 22px;
     padding: 0 6px;
-    font-size: 11px;
+    font-size: 11.5px;
   }
 
   .studio-shell .spectra-row-context {
     padding-top: 4px;
-    gap: 4px 5px;
+    gap: 3px 4px;
+    justify-content: flex-start;
   }
 
-  .studio-shell .spectra-row-context .segmented-btn,
-  .spectra-toolbar .segmented-btn {
-    height: 22px;
-    padding: 0 5.5px;
-    font-size: 11px;
+  .studio-shell .spectra-context-left,
+  .studio-shell .spectra-context-right {
+    display: contents;
   }
 
-  .studio-shell .spectra-row-context .spectra-telemetry-pill,
-  .spectra-telemetry-pill {
-    height: 24px;
+  .spectra-toolbar .segmented-btn,
+  .studio-shell .spectra-row-context .segmented-btn {
+    height: 21px;
+    padding: 0 5px;
+    font-size: 10.5px;
+  }
+
+  .spectra-telemetry-pill,
+  .studio-shell .spectra-row-context .spectra-telemetry-pill {
+    height: 21px;
     padding: 0 6px;
-    font-size: 11px;
+    font-size: 10.5px;
     gap: 4px;
   }
 
@@ -3994,18 +4043,17 @@ input[type='range'].studio-range:focus-visible {
     gap: 3px;
   }
 
-  .studio-shell .spectra-row-context .mini-pill-btn,
-  .spectra-toolbar .mini-pill-btn {
-    height: 22px;
+  .spectra-toolbar .mini-pill-btn,
+  .studio-shell .spectra-row-context .mini-pill-btn {
+    height: 21px;
     padding: 0 6px;
-    font-size: 11px;
-    gap: 3px;
+    font-size: 10.5px;
   }
 
   .studio-shell .sightline-scrubber {
-    height: 24px;
+    height: 22px;
     padding: 1px 4px 1px 2px;
-    gap: 1px;
+    gap: 2px;
   }
 
   .studio-shell .sightline-scrubber button {
@@ -4015,11 +4063,14 @@ input[type='range'].studio-range:focus-visible {
     font-size: 11px;
   }
 
-  .studio-shell .sightline-scrubber-index,
-  .studio-shell .sightline-scrubber-b,
-  .studio-shell .sightline-scrubber > span:not(.v-sep) {
-    font-size: 10.5px;
+  .studio-shell .sightline-scrubber-index {
+    font-size: 10px;
     padding: 0 2px;
+  }
+
+  .studio-shell .sightline-scrubber .v-sep,
+  .studio-shell .sightline-scrubber-b {
+    display: none;
   }
 
   .spectra-inspector-bar {
@@ -4294,7 +4345,7 @@ input[type='range'].studio-range:focus-visible {
 
 .viewport-root .cgs-cam-preset-pill {
   position: absolute;
-  top: 200px;
+  top: 246px;
   left: 12px;
   z-index: 15;
   display: flex;
@@ -4524,7 +4575,7 @@ input[type='range'].studio-range:focus-visible {
 
 @media (max-width: 1180px) {
   .viewport-root .cgs-cam-preset-pill {
-    top: 200px;
+    top: 246px;
     left: 12px;
     padding: 5px 4px;
     gap: 3px;
@@ -5706,6 +5757,109 @@ input[type='range'].studio-range:focus-visible {
     padding: 0 7px;
     font-size: 11px;
   }
+
+  #roi-bundle-panel {
+    width: min(416px, calc(100vw - 24px));
+    max-height: min(490px, calc(100vh - 88px));
+    right: 12px;
+    bottom: 36px;
+  }
+
+  #roi-bundle-panel .roi-canvas-well {
+    height: 184px;
+  }
+
+  #roi-bundle-panel .roi-stats-grid {
+    gap: 5px;
+  }
+
+  #roi-bundle-panel .roi-stat-card {
+    padding: 5px 7px;
+  }
+}
+
+/* ===== Wave 16 THOR: 3D ROI Probe & 16-Ion n×n Bundle Panel (3-Tier Apple HIG) ===== */
+#roi-bundle-panel {
+  font-family: var(--font-sans);
+  background: var(--bg-glass-strong);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float), var(--glass-specular);
+  color: var(--text-primary);
+}
+
+#roi-bundle-panel .roi-tab-btn,
+#roi-bundle-panel .roi-pill-btn,
+#roi-bundle-panel .roi-action-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  font-family: var(--font-sans);
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+#roi-bundle-panel .roi-tab-btn.is-active,
+#roi-bundle-panel .roi-pill-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+#roi-bundle-panel .roi-action-btn {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+#roi-bundle-panel .roi-action-btn:hover {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--bg-hover));
+  border-color: var(--accent-border);
+}
+
+#roi-bundle-panel .roi-select,
+#roi-bundle-panel .roi-thresh-input {
+  font-family: var(--font-sans);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+}
+
+#roi-bundle-panel .roi-code-chip {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] #roi-bundle-panel {
+  background: rgba(250, 250, 248, 0.92);
+  border-color: rgba(17, 19, 24, 0.16);
+  box-shadow:
+    0 18px 42px rgba(17, 19, 24, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] #roi-bundle-panel .roi-tabs,
+[data-theme='light'] #roi-bundle-panel .roi-pill-group,
+[data-theme='light'] #roi-bundle-panel .roi-stat-card,
+[data-theme='light'] #roi-bundle-panel .roi-select,
+[data-theme='light'] #roi-bundle-panel .roi-thresh-input {
+  background: rgba(238, 237, 232, 0.92);
+  border-color: rgba(17, 19, 24, 0.12);
+}
+
+[data-theme='light'] #roi-bundle-panel .roi-canvas-well {
+  background: #ebebe5;
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] #roi-bundle-panel .roi-hover-readout {
+  background: rgba(250, 250, 248, 0.94);
+  border-color: rgba(17, 19, 24, 0.15);
+  color: #111318;
 }
 
 /* ===== Wave 15: Synchronized Velocity Stack Toggle & Interactive Drag Caliper ===== */
@@ -6067,6 +6221,224 @@ input[type='range'].studio-range:focus-visible {
   color: var(--accent-text);
 }
 
+/* ===== Wave 17: Generalized Open Simulation Inspector Card, Shard Badges & PartType Chips ===== */
+
+[data-sim-inspect-card] {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--accent-border);
+  background: color-mix(in srgb, var(--bg-surface-2) 86%, var(--accent-soft) 14%);
+  box-shadow: var(--glass-specular);
+  font-family: var(--font-sans);
+  color: var(--text-primary);
+}
+
+[data-sim-inspect-card][hidden] {
+  display: none !important;
+}
+
+[data-sim-inspect-card].is-loading {
+  border-color: var(--border-hairline);
+  background: var(--bg-surface-2);
+}
+
+[data-sim-inspect-card].is-error {
+  border-color: rgba(248, 113, 113, 0.48);
+  background: rgba(248, 113, 113, 0.08);
+}
+
+[data-sim-inspect-card] .sim-inspect-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+[data-sim-inspect-card] .sim-inspect-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+[data-sim-inspect-card] .sim-code-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+[data-sim-inspect-card] .sim-inspect-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+[data-sim-inspect-card] .sim-inspect-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+[data-sim-inspect-card] .sim-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+[data-sim-inspect-card] .sim-meta-pill.is-latency {
+  color: var(--text-muted);
+}
+
+[data-sim-inspect-card] .sim-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+[data-sim-inspect-card] .sim-stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  min-width: 0;
+}
+
+[data-sim-inspect-card] .sim-stat-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[data-sim-inspect-card] .sim-stat-val {
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[data-sim-inspect-card] .sim-stat-val.is-zero {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+[data-sim-inspect-card] .sim-field-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  background: var(--bg-hover);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+[data-sim-inspect-card] .sim-inspect-path {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sim-inspect-btn:focus-visible,
+.hdf5-fs-inline-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft), var(--glass-specular);
+}
+
+/* Light Alabaster Parity for Generalized Open Simulation Modal & Inspector */
+[data-theme='light'] [data-sim-inspect-card] {
+  background: rgba(255, 255, 253, 0.96);
+  border-color: rgba(154, 101, 8, 0.36);
+  box-shadow:
+    0 4px 16px rgba(15, 18, 26, 0.06),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] [data-sim-inspect-card].is-loading {
+  background: rgba(250, 250, 247, 0.96);
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] [data-sim-inspect-card].is-error {
+  background: rgba(220, 38, 38, 0.06);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+
+[data-theme='light'] [data-sim-inspect-card] .sim-stat-tile,
+[data-theme='light'] [data-sim-inspect-card] .sim-meta-pill {
+  background: rgba(244, 244, 239, 0.96);
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] [data-sim-inspect-card] .sim-field-chip {
+  background: rgba(17, 19, 24, 0.045);
+  border-color: rgba(17, 19, 24, 0.14);
+  color: var(--text-secondary);
+}
+
+[data-theme='light'] .hdf5-fs-size-badge,
+[data-theme='light'] .hdf5-fs-inline-btn {
+  background: rgba(255, 255, 253, 0.94);
+  border-color: rgba(17, 19, 24, 0.16);
+}
+
+[data-theme='light'] .hdf5-fs-kind-badge {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+@media (max-width: 600px) {
+  [data-sim-inspect-card] .sim-stats-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .scale-rail,
   .split-pane,
@@ -6093,6 +6465,10 @@ input[type='range'].studio-range:focus-visible {
   .cgs-cam-preset-btn,
   .cgs-superres-pill,
   .obs-ion-row,
+  #roi-bundle-panel,
+  #roi-bundle-panel .roi-tab-btn,
+  #roi-bundle-panel .roi-pill-btn,
+  #roi-bundle-panel .roi-action-btn,
   [data-cloudy-contour-toggle],
   [data-cloudy-ratio-toggle],
   [data-cache-clear],

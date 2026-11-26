@@ -43,15 +43,20 @@ Chromium:
   - 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
   - Velocity Caliper LaTeX Export & Multi-Ion Ratios (`velocity_caliper_latex_ratios`: Stack mode active caliper drag -> `[data-caliper-latex]` & `[data-caliper-ratios]` visible, 0 overlaps, 0 middle dots, click `[data-caliper-latex]` -> `Copied` feedback)
   - Full Regression Audit Milestone (`milestone_50_full_regression_audit`: Light Alabaster Stack caliper ratios, all 6 core Rust API endpoints HTTP 200 JSON, 0 middle dots, 0 console/page/HTTP errors, clean Dark Obsidian Grid restore)
-  - Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
-  - Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
+  - Wave 16 THOR Depth Slab, Orthographic Projection & 3σ Sigma-Clip Auto-Range (`[data-v3d-proj='ortho']`, `[data-v3d-depth-near]`, `[data-v3d-range-sigmaclip]`)
+  - Wave 16 THOR 3D ROI Probe & 16-Ion `n×n` Bundle Panel (`[data-v3d-roi-mode]` -> drag ROI -> `[data-roi-panel]` `2D Pixels` / `3D Cells` / `n×n Bundle (16 Ions)`, `τ(v)` toggle, `← Toward Observer` / `Away →`)
+  - Wave 16 Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live` `get_state`, `set_projection_bounds` + `Superseded` sequence guard, `set_camera`, `get_frame`, `POST /api/roi/histogram`, `POST /api/ray/bundle`)
+  - Wave 17 Real-Simulation Live Inspector API (`POST /api/simulation/inspect` on multi-file 8-shard FIRE-2 dir + shard-0 auto-stitch, TNG50-1 cutout, and FITS 3D cube, < 500 ms)
+  - Wave 17 Generalized Open Simulation Modal & Real FITS 3D Cube Load (`[data-sim-inspect-card]` preview + live 3D viewer load, 0 middle dots, 0 overlaps, 0 errors)
+  - Wave 18 Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
+  - Wave 18 Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (55 steps total — Unified Master + Wave 18 Native Voronoi Super-Res):
+Asserts (60 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -2068,9 +2073,9 @@ def run_suite(args: argparse.Namespace) -> int:
                                 return Boolean(m && Number(m[1]) === expected);
                             }""",
                             arg=[expected_idx],
-                            timeout=30000,
+                            timeout=int(args.timeout * 1000),
                         )
-                        wait_for_spectra_canvas(page, timeout_ms=20000)
+                        wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         page.wait_for_timeout(250)
                         after_txt = idx_el.inner_text().strip()
                         new_console = len(console_errors) - err_counts_before[0]
@@ -2181,10 +2186,12 @@ def run_suite(args: argparse.Namespace) -> int:
                         after_screenshot=_after_favorites_bookmark,
                     )
 
-                    # Step 10f: Local HDF5 File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
+                    # Step 10f: Local Simulation File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
                     def _step_hdf5_file_browser() -> dict[str, Any]:
                         page.locator("[data-action='open-hdf5']").click()
-                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog = page.locator(
+                            "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                        ).first
                         dialog.wait_for(state="visible", timeout=10000)
                         browser_panel = dialog.locator("[data-slot='fs-browser']")
                         browser_panel.wait_for(state="visible", timeout=10000)
@@ -2204,6 +2211,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const rows = Array.from(dlg.querySelectorAll("[data-slot='fs-entries'] button[data-fs-path]"));
                                 const dirs = rows.filter((r) => r.dataset.fsKind === 'dir').length;
                                 const hdf5 = rows.filter((r) => r.dataset.fsKind === 'hdf5').length;
+                                const simLoadable = rows.filter((r) => r.dataset.simLoadable === 'true').length;
                                 const shortcuts = Array.from(dlg.querySelectorAll("[data-slot='fs-shortcuts'] button"))
                                     .map((b) => (b.textContent || '').trim());
                                 const currentDir = (dlg.querySelector("[data-slot='fs-current-dir']")?.textContent || '').trim();
@@ -2213,20 +2221,23 @@ def run_suite(args: argparse.Namespace) -> int:
                                     entry_count: rows.length,
                                     dir_count: dirs,
                                     hdf5_count: hdf5,
+                                    sim_loadable_count: simLoadable,
                                     shortcuts,
                                     has_up_button: hasUp,
                                 };
                             }"""
                         )
                         if fs_info["entry_count"] < 1:
-                            raise AssertionError("HDF5 file browser populated 0 entries from GET /api/fs/list")
+                            raise AssertionError("Open Simulation file browser populated 0 entries from GET /api/fs/list")
                         if not fs_info["has_up_button"]:
-                            raise AssertionError("HDF5 file browser missing ↑ Up button")
+                            raise AssertionError("Open Simulation file browser missing ↑ Up button")
                         return fs_info
 
                     def _after_hdf5_file_browser() -> dict[str, Any]:
                         page.keyboard.press("Escape")
-                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog = page.locator(
+                            "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                        ).first
                         dialog.wait_for(state="hidden", timeout=5000)
                         page.wait_for_timeout(200)
                         return {"closed_with_esc": True}
@@ -2850,7 +2861,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     if hdf5_path is not None and hdf5_path.exists():
                         def _step_local_hdf5() -> dict[str, Any]:
                             page.locator("[data-action='open-hdf5']").click()
-                            dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                            dialog = page.locator(
+                                "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                            ).first
                             dialog.wait_for(state="visible")
                             dialog.locator("[data-slot='path-input']").fill(str(hdf5_path))
                             dialog.locator("[data-action='submit-path']").click()
@@ -2998,8 +3011,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.set_viewport_size(compact_viewport)
                         page.wait_for_timeout(500)
 
-                        frame = get_3d_frame(page, timeout_ms=35000)
-                        spec_info = wait_for_spectra_canvas(page, timeout_ms=20000)
+                        frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        spec_info = wait_for_spectra_canvas(page, timeout_ms=int(args.timeout * 1000))
                         try:
                             frame.locator("#v3d-stage .v3d-leg").wait_for(state="visible", timeout=5000)
                         except Exception:  # noqa: BLE001
@@ -7854,6 +7867,766 @@ def run_suite(args: argparse.Namespace) -> int:
                             _clear_velocity_caliper_and_restore_grid()
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 52 (Wave 16 THOR): Depth Slab, Orthographic Projection & 3σ Sigma-Clip Auto-Range
+                    def _restore_thor_depth_ortho() -> dict[str, Any]:
+                        try:
+                            fr = get_3d_frame(page, timeout_ms=10000)
+                            persp_btn = fr.locator(
+                                "[data-v3d-proj='persp'], [data-v3d-proj='perspective']"
+                            ).first
+                            if persp_btn.count() > 0:
+                                persp_btn.click(force=True, timeout=10000)
+                                page.wait_for_timeout(150)
+
+                            reset_slab = fr.locator("[data-v3d-depth-reset]").first
+                            if reset_slab.count() > 0 and reset_slab.is_visible():
+                                reset_slab.click(timeout=10000)
+                                page.wait_for_timeout(150)
+                            else:
+                                fr.evaluate(
+                                    """() => {
+                                        const nearEl = document.querySelector('[data-v3d-depth-near]');
+                                        if (nearEl) {
+                                            nearEl.value = nearEl.min || '0';
+                                            nearEl.dispatchEvent(new Event('input', { bubbles: true }));
+                                            nearEl.dispatchEvent(new Event('change', { bubbles: true }));
+                                        }
+                                        const farEl = document.querySelector('[data-v3d-depth-far]');
+                                        if (farEl) {
+                                            farEl.value = farEl.max || '1';
+                                            farEl.dispatchEvent(new Event('input', { bubbles: true }));
+                                            farEl.dispatchEvent(new Event('change', { bubbles: true }));
+                                        }
+                                    }"""
+                                )
+                                page.wait_for_timeout(150)
+
+                            if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                                close_btn = fr.locator("#pill-close-drawer, #drawer-close, #pill-controls").first
+                                if close_btn.count() > 0:
+                                    close_btn.click(timeout=10000)
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"restored_projection": "persp", "restored_slab": "full"}
+
+                    def _step_thor_depth_ortho_autorange() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click(timeout=25000)
+                                page.wait_for_timeout(250)
+
+                        frame = get_3d_frame(page, timeout_ms=20000)
+                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
+                            frame.locator("#pill-controls").first.click(timeout=15000)
+                            frame.locator("#v3d-controls-drawer.open").wait_for(
+                                state="visible", timeout=10000
+                            )
+                            page.wait_for_timeout(250)
+
+                        # Expand any collapsed <details> sections inside the drawer holding THOR controls
+                        frame.evaluate(
+                            """() => {
+                                const drawer = document.querySelector('#v3d-controls-drawer');
+                                if (!drawer) return;
+                                for (const det of drawer.querySelectorAll('details')) {
+                                    if (
+                                        det.querySelector('[data-v3d-proj]') ||
+                                        det.querySelector('[data-v3d-depth-near]') ||
+                                        det.querySelector('[data-v3d-range-sigmaclip]')
+                                    ) {
+                                        det.open = true;
+                                    }
+                                }
+                            }"""
+                        )
+                        page.wait_for_timeout(150)
+
+                        ortho_btn = frame.locator("[data-v3d-proj='ortho']").first
+                        ortho_btn.wait_for(state="visible", timeout=10000)
+                        ortho_btn.scroll_into_view_if_needed()
+                        ortho_btn.click(timeout=15000)
+                        page.wait_for_timeout(250)
+
+                        ortho_active = frame.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-v3d-proj='ortho']");
+                                if (!b) return false;
+                                return b.classList.contains('active') || b.classList.contains('on') || b.getAttribute('aria-pressed') === 'true';
+                            }"""
+                        )
+                        if not ortho_active:
+                            raise AssertionError("[data-v3d-proj='ortho'] did not activate on click")
+
+                        depth_near = frame.locator("[data-v3d-depth-near]").first
+                        depth_near.wait_for(state="visible", timeout=10000)
+                        depth_near.scroll_into_view_if_needed()
+                        depth_set = frame.evaluate(
+                            """() => {
+                                const el = document.querySelector('[data-v3d-depth-near]');
+                                if (!el) return null;
+                                const minV = parseFloat(el.min || '0');
+                                const maxV = parseFloat(el.max || '1');
+                                const target = minV + (maxV - minV) * 0.25;
+                                el.value = String(Number(target.toFixed(3)));
+                                el.dispatchEvent(new Event('input', { bubbles: true }));
+                                el.dispatchEvent(new Event('change', { bubbles: true }));
+                                return { min: minV, max: maxV, value: parseFloat(el.value) };
+                            }"""
+                        )
+                        page.wait_for_timeout(250)
+
+                        sigma_btn = frame.locator("[data-v3d-range-sigmaclip]").first
+                        sigma_btn.wait_for(state="visible", timeout=10000)
+                        sigma_btn.scroll_into_view_if_needed()
+                        sigma_btn.click(timeout=15000)
+                        page.wait_for_timeout(300)
+
+                        # Verify zero middle dots in both host page and 3D drawer iframe
+                        md_hits = page.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        ) + frame.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        )
+                        if md_hits > 0:
+                            raise AssertionError(
+                                f"thor_depth_ortho_autorange found {md_hits} forbidden middle-dot character(s)"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"thor_depth_ortho_autorange triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "ortho_active": ortho_active,
+                            "depth_near": depth_set,
+                            "sigma_clip_clicked": True,
+                            "middle_dot_count": md_hits,
+                        }
+
+                    try:
+                        record_step(
+                            "thor_depth_ortho_autorange",
+                            _step_thor_depth_ortho_autorange,
+                            screenshot_name="thor_depth_ortho_controls.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_restore_thor_depth_ortho,
+                        )
+                    finally:
+                        _restore_thor_depth_ortho()
+
+                    # Step 53 (Wave 16 THOR): 3D ROI Probe & 16-Ion n×n Bundle Panel
+                    def _close_thor_roi_panel() -> dict[str, Any]:
+                        closed = False
+                        try:
+                            for ctx in (page, get_3d_frame(page, timeout_ms=8000)):
+                                panel = ctx.locator("[data-roi-panel]").first
+                                if panel.count() > 0 and panel.is_visible():
+                                    close_btn = panel.locator(
+                                        "[data-roi-close], button[aria-label*='Close' i], button.close-btn, button:has-text('Close'), button:has-text('×')"
+                                    ).first
+                                    if close_btn.count() > 0 and close_btn.is_visible():
+                                        close_btn.click(timeout=8000)
+                                        closed = True
+                                    else:
+                                        page.keyboard.press("Escape")
+                                        closed = True
+                                    page.wait_for_timeout(200)
+                                roi_btn = ctx.locator("[data-v3d-roi-mode]").first
+                                if roi_btn.count() > 0 and roi_btn.is_visible():
+                                    cls = roi_btn.get_attribute("class") or ""
+                                    pressed = roi_btn.get_attribute("aria-pressed") or ""
+                                    if "active" in cls or "on" in cls or pressed == "true":
+                                        roi_btn.click(timeout=8000)
+                                        page.wait_for_timeout(150)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"roi_panel_closed": closed}
+
+                    def _step_thor_roi_16ion_bundle() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        frame = get_3d_frame(page, timeout_ms=20000)
+
+                        # Close 3D drawer if open so 3D canvas has full unobstructed area for ROI drag
+                        if frame.locator("#v3d-controls-drawer.open").count() > 0:
+                            close_btn = frame.locator("#pill-close-drawer, #drawer-close, #pill-controls").first
+                            if close_btn.count() > 0:
+                                close_btn.click(timeout=10000)
+                                page.wait_for_timeout(200)
+
+                        # Locate & activate ROI Probe button (`[data-v3d-roi-mode]`) in 3D iframe or host page
+                        roi_btn = frame.locator("[data-v3d-roi-mode]").first
+                        if roi_btn.count() == 0:
+                            roi_btn = page.locator("[data-v3d-roi-mode]").first
+                        roi_btn.wait_for(state="visible", timeout=10000)
+                        roi_btn.click(timeout=15000)
+                        page.wait_for_timeout(250)
+
+                        # Drag an ROI marquee rectangle across the central region of the 3D canvas
+                        canvas_loc = frame.locator("#v3d-root canvas").first
+                        canvas_loc.wait_for(state="visible", timeout=10000)
+                        cbox = canvas_loc.bounding_box()
+                        if not cbox or cbox["width"] < 80 or cbox["height"] < 80:
+                            raise AssertionError(f"3D canvas bounding box invalid for ROI drag: {cbox}")
+
+                        x0 = cbox["x"] + cbox["width"] * 0.32
+                        y0 = cbox["y"] + cbox["height"] * 0.30
+                        x1 = cbox["x"] + cbox["width"] * 0.64
+                        y1 = cbox["y"] + cbox["height"] * 0.62
+                        page.mouse.move(x0, y0)
+                        page.mouse.down()
+                        page.mouse.move(x1, y1, steps=8)
+                        page.mouse.up()
+                        page.wait_for_timeout(700)
+
+                        # Find `[data-roi-panel]` on host page (or inside iframe if embedded there)
+                        panel_ctx: Any = page
+                        panel = page.locator("[data-roi-panel]").first
+                        try:
+                            panel.wait_for(state="visible", timeout=10000)
+                        except Exception:  # noqa: BLE001
+                            panel_ctx = frame
+                            panel = frame.locator("[data-roi-panel]").first
+                            panel.wait_for(state="visible", timeout=10000)
+
+                        # Verify 2D Pixels / 3D Cells / n×n Bundle (16 Ions) tabs & non-blank canvases
+                        checked_tabs: list[dict[str, Any]] = []
+                        tab_specs = [
+                            ("2d-pixels", "[data-roi-tab='2d-pixels'], [data-roi-tab='2d'], button:has-text('2D Pixels')"),
+                            ("3d-cells", "[data-roi-tab='3d-cells'], [data-roi-tab='3d'], button:has-text('3D Cells')"),
+                            ("bundle", "[data-roi-tab='bundle'], [data-roi-tab='ions'], button:has-text('Bundle'), button:has-text('16 Ions')"),
+                        ]
+                        for tab_name, tab_sel in tab_specs:
+                            tbtn = panel.locator(tab_sel).first
+                            if tbtn.count() > 0 and tbtn.is_visible():
+                                tbtn.click(timeout=10000)
+                                page.wait_for_timeout(500)
+                            # Check that at least one visible canvas inside `[data-roi-panel]` is non-blank
+                            cinfo = wait_for_canvas_non_blank(
+                                panel_ctx,
+                                "[data-roi-panel] canvas",
+                                timeout_ms=12000,
+                                min_unique_colors=3,
+                                min_non_bg_pixels=15,
+                            )
+                            checked_tabs.append({"tab": tab_name, "canvas": cinfo})
+
+                        # Toggle optical depth τ(v) mode on the bundle panel
+                        tau_toggle = panel.locator(
+                            "[data-roi-flux-mode-btn='tau'], [data-roi-tau-toggle], [data-roi-mode='tau'], button:has-text('τ(v)'), button:has-text('Optical Depth')"
+                        ).first
+                        tau_toggled = False
+                        if tau_toggle.count() > 0 and tau_toggle.is_visible():
+                            tau_toggle.click(timeout=10000)
+                            page.wait_for_timeout(350)
+                            tau_toggled = True
+
+                        # Verify directional markers ("← Toward Observer" / "Away →") and zero middle dots
+                        panel_text = (panel.inner_text() or "").strip()
+                        has_toward = bool(re.search(r"toward\s+observer", panel_text, re.IGNORECASE))
+                        has_away = bool(re.search(r"away\s*[→\->]*", panel_text, re.IGNORECASE))
+                        if not (has_toward and has_away):
+                            # Check canvas aria-labels / data attributes / sub-labels if drawn on canvas
+                            has_markers_dom = panel_ctx.evaluate(
+                                """() => {
+                                    const p = document.querySelector('[data-roi-panel]');
+                                    if (!p) return false;
+                                    const html = (p.innerText || '') + ' ' + (p.innerHTML || '');
+                                    return /toward\\s+observer/i.test(html) && /away/i.test(html);
+                                }"""
+                            )
+                            if not has_markers_dom:
+                                raise AssertionError(
+                                    f"[data-roi-panel] missing '← Toward Observer' / 'Away →' velocity direction labels "
+                                    f"(has_toward={has_toward}, has_away={has_away})"
+                                )
+
+                        md_hits = page.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        ) + frame.evaluate(
+                            "() => ((document.body?.innerText || '').match(/\\u00B7/g) || []).length"
+                        )
+                        if md_hits > 0:
+                            raise AssertionError(
+                                f"thor_roi_16ion_bundle found {md_hits} forbidden middle-dot character(s)"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"thor_roi_16ion_bundle triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "tabs_checked": checked_tabs,
+                            "tau_toggled": tau_toggled,
+                            "direction_labels_present": True,
+                            "middle_dot_count": md_hits,
+                        }
+
+                    try:
+                        record_step(
+                            "thor_roi_16ion_bundle",
+                            _step_thor_roi_16ion_bundle,
+                            screenshot_name="thor_roi_bundle_panel.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_close_thor_roi_panel,
+                        )
+                    finally:
+                        _close_thor_roi_panel()
+
+                    # Step 54 (Wave 16 THOR): Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live`) & ROI REST APIs
+                    def _step_live_rpc_ws_bridge() -> dict[str, Any]:
+                        scripts_dir = str(REPO_ROOT / "scripts")
+                        if scripts_dir not in sys.path:
+                            sys.path.insert(0, scripts_dir)
+                        from cgs_live_client import CosmicGasLiveClient, LiveRpcError
+
+                        ws_url = f"ws://127.0.0.1:{args.port}/ws/live"
+                        with CosmicGasLiveClient(ws_url, timeout=10.0) as client:
+                            st = client.get_state()
+                            caps = st.get("capabilities") or {}
+                            if not caps.get("projection_bounds_supported"):
+                                raise AssertionError(f"/ws/live get_state missing projection_bounds_supported: {st}")
+                            if not caps.get("roi_bundle_supported"):
+                                raise AssertionError(f"/ws/live get_state missing roi_bundle_supported: {st}")
+                            if caps.get("ions_supported") != 16:
+                                raise AssertionError(f"/ws/live expected ions_supported==16, got {caps}")
+
+                            seq0 = int(st.get("sequence", 0))
+                            upd = client.set_projection_bounds(0.15, 0.85, sequence=seq0 + 2)
+                            if upd.get("sequence") != seq0 + 2:
+                                raise AssertionError(f"Expected sequence {seq0 + 2}, got {upd}")
+
+                            # Verify stale sequence is rejected with Superseded
+                            superseded_caught = False
+                            try:
+                                client.set_projection_bounds(0.25, 0.75, sequence=seq0 + 1)
+                            except LiveRpcError as err:
+                                superseded_caught = err.is_superseded
+                            if not superseded_caught:
+                                raise AssertionError("Expected Superseded JSON-RPC error for stale sequence")
+
+                            cam = client.set_camera(projection="ortho", fov=40.0, preset="edge-on")
+                            if cam.get("projection") != "ortho":
+                                raise AssertionError(f"set_camera did not switch to ortho: {cam}")
+
+                            frame_res = client.get_frame(nx=8, ny=8, components=("value", "weight"))
+                            if len(frame_res.get("value", [])) != 64 or len(frame_res.get("weight", [])) != 64:
+                                raise AssertionError(
+                                    f"get_frame expected 64 value & weight floats, got {frame_res.keys()}"
+                                )
+
+                            # Verify POST /api/roi/histogram and POST /api/ray/bundle HTTP 200
+                            roi_hist = client.roi_histogram(
+                                {
+                                    "object_id": "cgm-488530",
+                                    "scale": "CGM",
+                                    "field": "nH",
+                                    "nlin": 2,
+                                }
+                            )
+                            ray_bundle = client.ray_bundle(
+                                {
+                                    "object_id": "cgm-488530",
+                                    "scale": "CGM",
+                                    "ion": "OVI",
+                                    "nlin": 2,
+                                }
+                            )
+
+                            # Restore live session defaults cleanly
+                            client.set_projection_bounds(0.0, 1.0)
+                            client.set_camera(projection="perspective", fov=45.0, preset="reset")
+
+                        return {
+                            "ws_url": ws_url,
+                            "capabilities": caps,
+                            "set_bounds_seq": upd.get("sequence"),
+                            "superseded_guard_ok": superseded_caught,
+                            "frame_pixels": len(frame_res.get("value", [])),
+                            "roi_histogram_keys": sorted(roi_hist.keys())[:10],
+                            "ray_bundle_keys": sorted(ray_bundle.keys())[:10],
+                        }
+
+                    record_step(
+                        "live_rpc_ws_bridge",
+                        _step_live_rpc_ws_bridge,
+                    )
+
+                    # Step 52: Real-Simulation Live Inspector API (POST /api/simulation/inspect on real Sol datasets)
+                    real_sim_fire_dir = Path("/scratch/tsingh65/FIRE/snapdir_600")
+                    real_sim_fire_shard0 = Path("/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5")
+                    real_sim_tng50 = Path("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5")
+                    real_sim_fits = Path(
+                        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits"
+                    )
+
+                    def _extract_sim_inspect_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+                        header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
+                        shards_val = (
+                            payload.get("shard_count")
+                            if payload.get("shard_count") is not None
+                            else payload.get("num_shards")
+                            if payload.get("num_shards") is not None
+                            else payload.get("num_files")
+                        )
+                        if shards_val is None:
+                            for list_key in ("shards", "shard_paths"):
+                                if isinstance(payload.get(list_key), list):
+                                    shards_val = len(payload[list_key])
+                                    break
+                        if shards_val is None and header.get("num_files_per_snapshot") is not None:
+                            shards_val = header.get("num_files_per_snapshot")
+                        shard_count = int(shards_val) if isinstance(shards_val, (int, float)) else 1
+
+                        pt = {0: 0, 1: 0, 4: 0, 5: 0}
+
+                        def _record_pt(idx: int, val: Any) -> None:
+                            if idx not in pt:
+                                return
+                            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                                pt[idx] = max(pt[idx], int(val))
+                            elif isinstance(val, dict):
+                                for ck in ("count", "num_particles", "total", "n", "length"):
+                                    cv = val.get(ck)
+                                    if isinstance(cv, (int, float)) and not isinstance(cv, bool) and cv >= 0:
+                                        pt[idx] = max(pt[idx], int(cv))
+
+                        for src_key in (
+                            "part_types",
+                            "part_counts",
+                            "parttype_counts",
+                            "part_type_counts",
+                            "particle_counts",
+                            "particles",
+                        ):
+                            src = payload.get(src_key)
+                            if isinstance(src, dict):
+                                for k, v in src.items():
+                                    kl = str(k).lower()
+                                    if kl in ("parttype0", "0", "gas", "cells"):
+                                        _record_pt(0, v)
+                                    elif kl in ("parttype1", "1", "dm", "dark_matter", "darkmatter"):
+                                        _record_pt(1, v)
+                                    elif kl in ("parttype4", "4", "stars", "star"):
+                                        _record_pt(4, v)
+                                    elif kl in ("parttype5", "5", "bh", "black_holes", "blackholes"):
+                                        _record_pt(5, v)
+                            elif isinstance(src, list):
+                                for item in src:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    lbl = str(
+                                        item.get("type")
+                                        or item.get("part_type")
+                                        or item.get("name")
+                                        or item.get("label")
+                                        or item.get("id")
+                                        or ""
+                                    ).lower()
+                                    if "parttype0" in lbl or lbl == "0" or "gas" in lbl:
+                                        _record_pt(0, item)
+                                    elif "parttype1" in lbl or lbl == "1" or "dark" in lbl or lbl == "dm":
+                                        _record_pt(1, item)
+                                    elif "parttype4" in lbl or lbl == "4" or "star" in lbl:
+                                        _record_pt(4, item)
+                                    elif "parttype5" in lbl or lbl == "5" or "black" in lbl or lbl == "bh":
+                                        _record_pt(5, item)
+
+                        npt = payload.get("num_part_total") or header.get("num_part_total")
+                        if isinstance(npt, list):
+                            for idx in (0, 1, 4, 5):
+                                if idx < len(npt):
+                                    _record_pt(idx, npt[idx])
+
+                        for k in ("parttype0_count", "part_type_0", "gas_count", "num_gas", "num_cells"):
+                            if payload.get(k) is not None:
+                                _record_pt(0, payload.get(k))
+                        for k in ("parttype1_count", "part_type_1", "dm_count", "dark_matter_count", "num_dm"):
+                            if payload.get(k) is not None:
+                                _record_pt(1, payload.get(k))
+                        for k in ("parttype4_count", "part_type_4", "star_count", "stars_count", "num_stars"):
+                            if payload.get(k) is not None:
+                                _record_pt(4, payload.get(k))
+                        for k in ("parttype5_count", "part_type_5", "bh_count", "black_hole_count", "num_bh"):
+                            if payload.get(k) is not None:
+                                _record_pt(5, payload.get(k))
+
+                        return {
+                            "shard_count": shard_count,
+                            "parttype0": pt[0],
+                            "parttype1": pt[1],
+                            "parttype4": pt[4],
+                            "parttype5": pt[5],
+                            "code": payload.get("code")
+                            or payload.get("sim_code")
+                            or payload.get("simulation_code")
+                            or payload.get("detected_code")
+                            or payload.get("format"),
+                        }
+
+                    real_inspect_targets: list[tuple[str, Path, dict[str, Any]]] = [
+                        ("fire2_snapdir", real_sim_fire_dir, {"expect_shards": 8, "expect_pt014": True}),
+                        ("fire2_shard0", real_sim_fire_shard0, {"expect_shards": 8, "expect_pt014": True}),
+                        ("tng50_cutout", real_sim_tng50, {"expect_pt014": True}),
+                        ("fits_3d_cube", real_sim_fits, {"expect_fits": True}),
+                    ]
+                    present_inspect_targets = [t for t in real_inspect_targets if t[1].exists()]
+
+                    if present_inspect_targets:
+                        def _step_open_simulation_inspect_real() -> dict[str, Any]:
+                            limit_ms = 500.0
+                            results: dict[str, Any] = {}
+                            conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=15.0)
+                            try:
+                                for label, target_path, checks in present_inspect_targets:
+                                    req_body = json.dumps({"path": str(target_path)}).encode("utf-8")
+                                    t0 = time.perf_counter()
+                                    conn.request(
+                                        "POST",
+                                        "/api/simulation/inspect",
+                                        body=req_body,
+                                        headers={"Content-Type": "application/json"},
+                                    )
+                                    resp = conn.getresponse()
+                                    raw_body = resp.read()
+                                    dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                    if resp.status != 200:
+                                        raise AssertionError(
+                                            f"POST /api/simulation/inspect ({label}: {target_path}) returned HTTP {resp.status}: "
+                                            f"{raw_body.decode('utf-8', errors='replace')[:240]}"
+                                        )
+                                    if dt_ms >= limit_ms:
+                                        raise AssertionError(
+                                            f"POST /api/simulation/inspect ({label}) latency {dt_ms:.2f} ms >= {limit_ms:.0f} ms limit"
+                                        )
+                                    payload = json.loads(raw_body.decode("utf-8"))
+                                    metrics = _extract_sim_inspect_metrics(payload)
+
+                                    if "expect_shards" in checks and metrics["shard_count"] != checks["expect_shards"]:
+                                        raise AssertionError(
+                                            f"Inspect ({label}) expected shard_count == {checks['expect_shards']}, "
+                                            f"got {metrics['shard_count']} (payload keys={sorted(payload.keys())})"
+                                        )
+                                    if checks.get("expect_pt014"):
+                                        for pt_key in ("parttype0", "parttype1", "parttype4"):
+                                            if metrics[pt_key] <= 0:
+                                                raise AssertionError(
+                                                    f"Inspect ({label}) expected {pt_key} > 0, got {metrics}"
+                                                )
+                                    if checks.get("expect_fits"):
+                                        code_str = str(metrics.get("code") or "").lower()
+                                        has_shape = any(
+                                            payload.get(k) is not None
+                                            for k in (
+                                                "grid_dims",
+                                                "fits_header",
+                                                "shape",
+                                                "cube_shape",
+                                                "dimensions",
+                                                "naxis_dims",
+                                                "num_voxels",
+                                                "voxel_count",
+                                            )
+                                        )
+                                        if "fits" not in code_str and not has_shape:
+                                            raise AssertionError(
+                                                f"Inspect ({label}) missing FITS 3D cube metadata: {payload}"
+                                            )
+
+                                    results[label] = {
+                                        "path": str(target_path),
+                                        "latency_ms": dt_ms,
+                                        **metrics,
+                                    }
+                            finally:
+                                conn.close()
+                            return {"limit_ms": limit_ms, "inspected": results}
+
+                        record_step(
+                            "open_simulation_inspect_real",
+                            _step_open_simulation_inspect_real,
+                        )
+                    else:
+                        steps.append(
+                            StepResult(
+                                name="open_simulation_inspect_real",
+                                status="skipped",
+                                duration_ms=0.0,
+                                details={"reason": "No real Sol simulation datasets present on disk"},
+                            )
+                        )
+                        print("  [SKIP] open_simulation_inspect_real (real Sol datasets not present)")
+
+                    # Step 53: Open Simulation Modal Inspect Preview & Real FITS 3D Cube Load
+                    modal_inspect_target = (
+                        real_sim_fits
+                        if real_sim_fits.exists()
+                        else (real_sim_tng50 if real_sim_tng50.exists() else None)
+                    )
+                    if modal_inspect_target is not None:
+                        def _step_open_simulation_modal_fits_load() -> dict[str, Any]:
+                            err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                                page.wait_for_timeout(300)
+
+                            split_btn = page.locator("[data-layout='split']").first
+                            if split_btn.count() > 0 and split_btn.is_visible():
+                                if "active" not in (split_btn.get_attribute("class") or ""):
+                                    split_btn.click(timeout=25000)
+                                    page.wait_for_timeout(250)
+
+                            # Verify generalized toolbar & rail button labels
+                            top_open_btn = page.locator(".header-right [data-cmd='open-hdf5']").first
+                            top_open_btn.wait_for(state="visible", timeout=10000)
+                            top_btn_text = (top_open_btn.inner_text() or "").strip()
+                            if "Open Sim" not in top_btn_text:
+                                raise AssertionError(f"Expected top-right button 'Open Sim', got {top_btn_text!r}")
+
+                            rail_open_btn = page.locator("[data-action='open-hdf5']").first
+                            rail_open_btn.wait_for(state="visible", timeout=10000)
+                            rail_btn_text = (rail_open_btn.inner_text() or "").strip()
+                            if "Open Simulation" not in rail_btn_text:
+                                raise AssertionError(f"Expected ScaleRail button 'Open Simulation…', got {rail_btn_text!r}")
+
+                            rail_open_btn.click(timeout=15000)
+                            dialog = page.locator(
+                                "[data-sim-modal], [role='dialog'][aria-label='Open Simulation']"
+                            ).first
+                            dialog.wait_for(state="visible", timeout=10000)
+
+                            dialog.locator("[data-slot='path-input']").fill(str(modal_inspect_target))
+                            dialog.locator("[data-action='inspect-path']").click(timeout=10000)
+
+                            inspect_card = dialog.locator("[data-sim-inspect-card]").first
+                            page.wait_for_function(
+                                """() => {
+                                    const card = document.querySelector("[data-sim-inspect-card]");
+                                    return Boolean(card && !card.hidden && card.dataset.inspectState === 'ready');
+                                }""",
+                                timeout=15000,
+                            )
+                            page.wait_for_timeout(250)
+
+                            card_audit = dialog.evaluate(
+                                """(dlg) => {
+                                    const card = dlg.querySelector("[data-sim-inspect-card]");
+                                    const dlgTxt = (dlg.innerText || '').trim();
+                                    const cardTxt = (card?.innerText || '').trim();
+                                    const codeBadge = (card?.querySelector("[data-sim-code]")?.textContent || '').trim();
+                                    return {
+                                        modal_middle_dots: (dlgTxt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                        card_middle_dots: (cardTxt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                        code_badge: codeBadge,
+                                        card_text_len: cardTxt.length,
+                                    };
+                                }"""
+                            )
+                            if card_audit["modal_middle_dots"] > 0 or card_audit["card_middle_dots"] > 0:
+                                raise AssertionError(
+                                    f"Open Simulation modal/inspect card contains forbidden middle dots: {card_audit}"
+                                )
+                            if not card_audit["code_badge"]:
+                                raise AssertionError(
+                                    f"[data-sim-inspect-card] missing detected simulation code badge: {card_audit}"
+                                )
+
+                            inspect_overlaps = check_layout_overlaps(page, "open_simulation_inspect")
+                            if inspect_overlaps:
+                                overlap_violations.extend(inspect_overlaps)
+                                raise AssertionError(
+                                    f"Open Simulation inspect modal has overlaps: {inspect_overlaps[:3]}"
+                                )
+
+                            inspect_shot_path = out_dir / "open_simulation_inspect.png"
+                            page.screenshot(path=str(inspect_shot_path), full_page=False)
+
+                            # Load dataset into live 3D viewer
+                            dialog.locator("[data-action='submit-path']").click(timeout=15000)
+                            dialog.wait_for(state="hidden", timeout=max(45000, int(args.timeout * 1000)))
+
+                            page.locator(".header-breadcrumb .crumb-src").first.wait_for(
+                                state="visible", timeout=20000
+                            )
+                            frame = get_3d_frame(page, timeout_ms=max(45000, int(args.timeout * 1000)))
+                            canvas_loc = frame.locator("#v3d-root canvas").first
+                            canvas_loc.wait_for(state="visible", timeout=25000)
+                            frame.locator("#v3d-stage .v3d-leg").wait_for(
+                                state="visible", timeout=20000
+                            )
+                            stage_text = (frame.locator("#v3d-stage").inner_text() or "").strip()
+                            if "3D data not available" in stage_text:
+                                raise AssertionError(
+                                    f"3D viewer failed to render FITS cube: {stage_text[:200]}"
+                                )
+                            cbox = canvas_loc.bounding_box()
+                            if not cbox or cbox["width"] < 60 or cbox["height"] < 60:
+                                raise AssertionError(
+                                    f"3D canvas invalid after loading {modal_inspect_target.name}: {cbox}"
+                                )
+                            page.wait_for_timeout(400)
+
+                            new_console = len(console_errors) - err_counts_before[0]
+                            new_page = len(page_errors) - err_counts_before[1]
+                            new_http = len(http_errors) - err_counts_before[2]
+                            if new_console > 0 or new_page > 0 or new_http > 0:
+                                raise AssertionError(
+                                    f"open_simulation_modal_fits_load triggered errors: "
+                                    f"console={new_console}, page={new_page}, http={new_http}"
+                                )
+
+                            return {
+                                "target_path": str(modal_inspect_target),
+                                "inspect_screenshot": "open_simulation_inspect.png",
+                                "card_audit": card_audit,
+                                "top_button": top_btn_text,
+                                "rail_button": rail_btn_text,
+                                "breadcrumb": page.locator(".header-breadcrumb").inner_text().strip(),
+                                "iframe_url": frame.url,
+                                "canvas_box": cbox,
+                            }
+
+                        record_step(
+                            "open_simulation_modal_fits_load",
+                            _step_open_simulation_modal_fits_load,
+                            screenshot_name="open_simulation_fits_3d.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                        )
+                    else:
+                        steps.append(
+                            StepResult(
+                                name="open_simulation_modal_fits_load",
+                                status="skipped",
+                                duration_ms=0.0,
+                                details={"reason": "No real FITS cube or TNG50 cutout present on disk"},
+                            )
+                        )
+                        print("  [SKIP] open_simulation_modal_fits_load (real FITS/TNG50 dataset not present)")
 
                     # Step 54 (Wave 18): Native Voronoi Super-Res API Benchmark
                     #          (POST /api/local-viz/superres with stride=4 and stride=1, demo_voronoi=True ->

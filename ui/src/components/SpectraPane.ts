@@ -1399,7 +1399,7 @@ function ensureObservatoryStyles(): void {
     }
     @media (max-width: 1180px) {
       .spectra-toolbar {
-        padding: 5px 8px;
+        padding: 4px 8px;
         gap: 4px;
       }
       .spectra-row-primary {
@@ -1407,14 +1407,14 @@ function ensureObservatoryStyles(): void {
         min-height: 24px;
       }
       .spectra-view-tabs .segmented-btn {
-        font-size: 11px;
+        font-size: 11.5px;
         height: 22px;
         padding: 0 6px;
       }
       .spectra-root .sightline-scrubber {
-        height: 24px;
+        height: 22px;
         padding: 1px 4px 1px 2px;
-        gap: 1px;
+        gap: 2px;
       }
       .spectra-root .sightline-scrubber button {
         min-width: 16px;
@@ -1425,12 +1425,12 @@ function ensureObservatoryStyles(): void {
       .spectra-root .sightline-scrubber-index,
       .spectra-root .sightline-scrubber-b,
       .spectra-root .sightline-b-solo {
-        font-size: 10.5px;
+        font-size: 10px;
         padding: 0 2px;
       }
       .spectra-row-context {
         padding-top: 4px;
-        gap: 4px 5px;
+        gap: 3px 4px;
         justify-content: flex-start;
       }
       .spectra-context-left,
@@ -1660,6 +1660,10 @@ export class SpectraPane {
 
   getAnalysisView(): AnalysisView {
     return this.analysisView;
+  }
+
+  getActiveSpectra(): IonSpectrum[] {
+    return this.spectra;
   }
 
   getSpectraViewMode(): SpectraLayoutMode {
@@ -2167,9 +2171,9 @@ export class SpectraPane {
       <div class="spectra-toolbar">
         <div class="spectra-row-primary">
           <div class="segmented spectra-view-tabs" role="group" aria-label="Spectra view mode">
-            <button class="segmented-btn active" data-view="spectra">Spectra</button>
-            <button class="segmented-btn" data-view="detectability">Detectability</button>
-            <button class="segmented-btn" data-view="analysis">Analysis</button>
+            <button class="segmented-btn pane-tab active" data-view="spectra">Spectra</button>
+            <button class="segmented-btn pane-tab" data-view="detectability">Detectability</button>
+            <button class="segmented-btn pane-tab" data-view="analysis">Analysis</button>
           </div>
 
           <div class="spectra-scrubber-group">

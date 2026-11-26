@@ -136,7 +136,7 @@ export class TopHeader {
             <button class="menu-trigger" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Local HDF5 Snapshot…</span>
+                <span>Open Simulation / Snapshot…</span>
                 <span class="menu-kbd">⌘O</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-csv">
@@ -226,7 +226,7 @@ export class TopHeader {
                 <span class="menu-check" data-scale-check="IGM"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Local HDF5…</span>
+                <span>Open Simulation…</span>
                 <span class="menu-kbd">⌘O</span>
               </button>
               <div class="menu-divider"></div>
@@ -301,6 +301,14 @@ export class TopHeader {
           <button class="segmented-btn" data-layout="3d" title="3D Focus (Alt+2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (Alt+3)">Spectra</button>
         </div>
+
+        <button
+          type="button"
+          class="header-pill-btn"
+          data-cmd="open-hdf5"
+          title="Open Simulation, Snapshot, Multi-File Snapdir, or FITS 3D Cube (⌘O)"
+          aria-label="Open Simulation"
+        >Open Sim</button>
 
         <button class="icon-btn" data-action="open-update" title="Check for Updates" aria-label="Check for Updates">
           ${UPDATE_ICON_SVG}
@@ -687,6 +695,12 @@ export class TopHeader {
 
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+    const localPathLower = (obj.hdf5Path ?? '').toLowerCase();
+    const localBadge = /\.(fits|fit|fts)$/.test(localPathLower)
+      ? 'Local FITS'
+      : /\.(npz|npy)$/.test(localPathLower)
+        ? 'Local NPZ'
+        : 'Local HDF5';
     this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
@@ -694,7 +708,7 @@ export class TopHeader {
         <span class="crumb-sep" aria-hidden="true"></span>
         <span class="crumb-name">${obj.name}</span>${
           isLocal
-            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">Local HDF5</span>`
+            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">${localBadge}</span>`
             : ''
         }
       </span>

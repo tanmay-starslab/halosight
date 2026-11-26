@@ -37,6 +37,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['O'], description: 'Toggle Auto-Orbit' },
       { keys: ['H'], description: 'Hands-Free Head & Hand' },
       { keys: ['Shift+Click'], description: 'Aim 3D Sightline' },
+      { keys: ['B', 'Alt+Drag'], description: '3D ROI Probe & n×n Bundle' },
       { keys: ['Drag', 'Scroll'], description: 'Orbit & Zoom' },
     ],
   },
