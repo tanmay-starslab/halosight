@@ -16,6 +16,7 @@ import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import { TngApiTab, type TngOpenCutoutPayload } from './TngApiTab';
 
 interface FsEntry {
   name: string;
@@ -959,11 +960,12 @@ export class Hdf5Modal {
   private fsUpBtn!: HTMLButtonElement;
   private fsCurrentDirEl!: HTMLElement;
   private fsEntriesEl!: HTMLElement;
+  private localPanelEl!: HTMLElement;
+  private tngTab!: TngApiTab;
+  private activeTab: 'local' | 'tng' | 'catalogs' = 'local';
 
   // Wave 29A Supplementary Catalog tab elements
-  private activeTab: 'snapshots' | 'catalogs' = 'snapshots';
   private catTabBadgeEl!: HTMLElement;
-  private snapshotsPaneEl!: HTMLElement;
   private catalogsPaneEl!: HTMLElement;
   private catPathInput!: HTMLInputElement;
   private catSnapInput!: HTMLInputElement;
@@ -1006,9 +1008,12 @@ export class Hdf5Modal {
           this.feedbackEl.classList.remove('is-error');
           void this.browseDir(this.currentDir ?? undefined);
           void this.refreshAttachedCatalogs();
+          void this.tngTab.refreshMetadata();
           requestAnimationFrame(() => {
             if (this.activeTab === 'catalogs') {
               this.catPathInput.focus();
+            } else if (this.activeTab === 'tng') {
+              this.tngTab.focusPrimaryInput();
             } else {
               this.pathInput.focus();
             }
@@ -1018,17 +1023,24 @@ export class Hdf5Modal {
     });
   }
 
-  setActiveTab(tab: 'snapshots' | 'catalogs'): void {
+  setActiveTab(tab: 'local' | 'tng' | 'catalogs'): void {
     this.activeTab = tab;
+    this.localPanelEl.hidden = tab !== 'local';
+    this.tngTab.el.hidden = tab !== 'tng';
+    this.catalogsPaneEl.hidden = tab !== 'catalogs';
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       const active = btn.dataset.simTab === tab;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-selected', String(active));
     });
-    this.snapshotsPaneEl.hidden = tab !== 'snapshots';
-    this.catalogsPaneEl.hidden = tab !== 'catalogs';
     if (tab === 'catalogs') {
       void this.refreshAttachedCatalogs();
+      requestAnimationFrame(() => this.catPathInput.focus());
+    } else if (tab === 'tng') {
+      void this.tngTab.refreshMetadata();
+      requestAnimationFrame(() => this.tngTab.focusPrimaryInput());
+    } else {
+      requestAnimationFrame(() => this.pathInput.focus());
     }
   }
 
@@ -1061,23 +1073,47 @@ export class Hdf5Modal {
           <div>
             <div class="sim-modal-title">Open Simulation &amp; Catalogs</div>
             <div class="sim-modal-sub">
-              Snapshots, multi-file snapdirs, FITS 3D cubes, NPZ &amp; TNG / CAESAR / FIRE-2 / EAGLE supplementary catalogs
+              Snapshots, multi-file snapdirs, FITS 3D cubes, direct TNG Web API &amp; supplementary catalogs
             </div>
           </div>
           <button type="button" class="icon-btn" data-action="close" aria-label="Close">${iconSvg('close', 14)}</button>
         </div>
 
-        <div class="sim-modal-tabs" role="tablist" aria-label="Simulation or Supplementary Catalog loader">
-          <button type="button" class="sim-modal-tab is-active" role="tab" aria-selected="true" data-sim-tab="snapshots">
-            <span>Simulation Snapshots</span>
+        <div class="sim-modal-tabs" role="tablist" aria-label="Simulation or catalog source">
+          <button
+            type="button"
+            class="sim-modal-tab is-active"
+            role="tab"
+            aria-selected="true"
+            data-sim-tab="local"
+          >
+            ${iconSvg('folder', 13)}
+            <span>Local Files</span>
           </button>
-          <button type="button" class="sim-modal-tab" role="tab" aria-selected="false" data-sim-tab="catalogs">
+          <button
+            type="button"
+            class="sim-modal-tab"
+            role="tab"
+            aria-selected="false"
+            data-sim-tab="tng"
+          >
+            ${iconSvg('download', 13)}
+            <span>Fetch from TNG API</span>
+          </button>
+          <button
+            type="button"
+            class="sim-modal-tab"
+            role="tab"
+            aria-selected="false"
+            data-sim-tab="catalogs"
+          >
+            ${iconSvg('scatter', 13)}
             <span>Supplementary Catalogs</span>
             <span class="sim-tab-badge mono" data-slot="cat-tab-badge" hidden>0</span>
           </button>
         </div>
 
-        <div class="sim-pane" data-sim-pane="snapshots">
+        <div class="sim-local-panel" data-sim-panel="local">
         <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
           <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop a simulation file or snapdir (.hdf5, .h5, .fits, .fit, .npz)</div>
           <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++, and FITS 3D cubes</div>
@@ -1188,9 +1224,10 @@ export class Hdf5Modal {
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
           <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
-
         <div class="mono hdf5-feedback" data-slot="feedback"></div>
         </div>
+
+        <div data-slot="tng-tab-host"></div>
 
         <div class="sim-pane" data-sim-pane="catalogs" hidden>
           <div class="cat-intro-note">
@@ -1258,6 +1295,13 @@ export class Hdf5Modal {
       </div>
     `;
 
+    this.localPanelEl = this.el.querySelector('[data-sim-panel="local"]')!;
+    this.tngTab = new TngApiTab({
+      onOpenCutout: (payload) => this.openTngCutout(payload),
+    });
+    const tngHost = this.el.querySelector('[data-slot="tng-tab-host"]');
+    tngHost?.replaceWith(this.tngTab.el);
+
     this.pathInput = this.el.querySelector('[data-slot="path-input"]')!;
     this.dropzone = this.el.querySelector('[data-slot="dropzone"]')!;
     this.inspectCardEl = this.el.querySelector('[data-sim-inspect-card]')!;
@@ -1276,7 +1320,6 @@ export class Hdf5Modal {
     this.fsEntriesEl = this.el.querySelector('[data-slot="fs-entries"]')!;
 
     this.catTabBadgeEl = this.el.querySelector('[data-slot="cat-tab-badge"]')!;
-    this.snapshotsPaneEl = this.el.querySelector('[data-sim-pane="snapshots"]')!;
     this.catalogsPaneEl = this.el.querySelector('[data-sim-pane="catalogs"]')!;
     this.catPathInput = this.el.querySelector('[data-slot="cat-path-input"]')!;
     this.catSnapInput = this.el.querySelector('[data-slot="cat-snapshot-input"]')!;
@@ -1289,7 +1332,9 @@ export class Hdf5Modal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.simTab === 'catalogs' ? 'catalogs' : 'snapshots';
+        const raw = btn.dataset.simTab;
+        const next: 'local' | 'tng' | 'catalogs' =
+          raw === 'catalogs' ? 'catalogs' : raw === 'tng' ? 'tng' : 'local';
         uisfx.play('click');
         this.setActiveTab(next);
       });
@@ -2095,7 +2140,29 @@ export class Hdf5Modal {
     return { ok: false, status: res.status, error: detail };
   }
 
-  private async openPath(path: string, preset?: CosmicObject): Promise<void> {
+  private async openTngCutout(payload: TngOpenCutoutPayload): Promise<void> {
+    this.pathInput.value = payload.path;
+    const isCluster = payload.sim.startsWith('TNG-Cluster') || payload.sim.startsWith('TNG300');
+    const scale: ScaleId = isCluster ? 'ICM' : 'CGM';
+    const mstarText =
+      payload.meta && typeof payload.meta.log_mstar === 'number'
+        ? `log M* = ${payload.meta.log_mstar.toFixed(2)}`
+        : `Snap ${payload.snap}`;
+    const tngOverride: Partial<CosmicObject> = {
+      name: `${payload.sim} Subhalo ${payload.subhaloId}`,
+      suite: `${payload.sim} (TNG API)`,
+      scale,
+      redshift: payload.meta?.redshift ?? 0.0,
+      massLabel: mstarText,
+    };
+    await this.openPath(payload.path, undefined, tngOverride);
+  }
+
+  private async openPath(
+    path: string,
+    preset?: CosmicObject,
+    objectOverride?: Partial<CosmicObject>,
+  ): Promise<void> {
     const filter = preset ? {} : this.getSubvolumeFilter();
     const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
@@ -2118,8 +2185,9 @@ export class Hdf5Modal {
           primary.data,
           elapsed,
         );
+        const merged = objectOverride ? { ...object, ...objectOverride } : object;
         const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
-        this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
+        this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
         return;
       }
 
@@ -2133,13 +2201,15 @@ export class Hdf5Modal {
             hdf5Fallback.data,
             elapsed,
           );
+          const merged = objectOverride ? { ...object, ...objectOverride } : object;
           const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
-          this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
+          this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
           return;
         }
         if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
           const res = await openNativeSnapshot(path, undefined, filter);
-          this.commitLoadedSnapshot(res.object, res.latencyMs, res.streamingStats, filter);
+          const merged = objectOverride ? { ...res.object, ...objectOverride } : res.object;
+          this.commitLoadedSnapshot(merged, res.latencyMs, res.streamingStats, filter);
           return;
         }
         throw new Error(hdf5Fallback.error);
@@ -2149,6 +2219,9 @@ export class Hdf5Modal {
     } catch (err) {
       this.feedbackEl.classList.add('is-error');
       this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
+      if (objectOverride) {
+        throw err;
+      }
     }
   }
 

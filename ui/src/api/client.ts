@@ -3151,7 +3151,7 @@ async function readApiError(res: Response): Promise<string> {
     const json = (await res.json()) as { error?: string };
     if (json.error) detail = json.error;
   } catch {
-    // ignore parse failure
+    // ignore JSON parse errors
   }
   return detail;
 }
@@ -3237,4 +3237,223 @@ export async function clearSupplementaryCatalogs(): Promise<void> {
     catalogs: [],
     columns: [],
   });
+}
+
+// ============================================================================
+// Wave 29B: Direct IllustrisTNG Web API Connector & SSD Write-Through Cache
+// ============================================================================
+
+export interface TngCosmology {
+  name: string;
+  h: number;
+  omega_m: number;
+  omega_lambda: number;
+  omega_b: number;
+}
+
+export interface TngRedshiftPreset {
+  snap: number;
+  redshift: number;
+  label: string;
+}
+
+export interface TngSimulationInfo {
+  name: string;
+  box_size_mpc_h: number;
+  box_size_mpc: number;
+  m_baryon_msun: number | null;
+  m_dm_msun: number;
+  is_dark: boolean;
+  scale: ScaleId;
+  description: string;
+}
+
+export interface TngSubhaloMeta {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  redshift: number | null;
+  log_mstar: number | null;
+  log_mtot: number | null;
+  log_mgas: number | null;
+  log_mbh: number | null;
+  sfr: number | null;
+  primary_flag: boolean | null;
+  halfmassrad_stars_ckpc_h: number | null;
+  len_gas: number | null;
+  len_stars: number | null;
+  len_dm: number | null;
+  pos_ckpc_h: [number, number, number] | null;
+}
+
+export interface CachedTngCutout {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  path: string;
+  size_bytes: number;
+  has_mpb: boolean;
+  mpb_path: string | null;
+  meta: TngSubhaloMeta | null;
+}
+
+export interface TngSimulationsResponse {
+  simulations: TngSimulationInfo[];
+  redshift_presets: TngRedshiftPreset[];
+  cosmology: TngCosmology;
+  has_server_key: boolean;
+  cached_cutouts: CachedTngCutout[];
+}
+
+export interface TngSearchRequest {
+  sim: string;
+  snap: number;
+  log_mstar_min?: number;
+  log_mstar_max?: number;
+  sfr_min?: number;
+  sfr_max?: number;
+  log_mbh_min?: number;
+  primary_only?: boolean;
+  limit?: number;
+  order_by?: string;
+}
+
+export interface TngSearchRow {
+  id: number;
+  sim: string;
+  snap: number;
+  log_mstar: number | null;
+  mass_log_msun: number | null;
+  sfr: number | null;
+  log_mbh: number | null;
+  mass_gas: number | null;
+  log_mgas: number | null;
+  primary_flag: boolean | null;
+  cached: boolean;
+}
+
+export interface TngSearchResponse {
+  sim: string;
+  snap: number;
+  count: number;
+  results: TngSearchRow[];
+  elapsed_ms: number;
+}
+
+export interface TngFetchCutoutRequest {
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  fields_preset?: 'standard' | 'full' | 'gas_only';
+  force_refresh?: boolean;
+  auto_open?: boolean;
+  max_cells?: number;
+}
+
+export interface TngFetchCutoutResponse {
+  status: string;
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  fields_preset: string;
+  cutout_path: string;
+  meta: TngSubhaloMeta;
+  cached: boolean;
+  bytes: number;
+  elapsed_ms: number;
+  auto_open: boolean;
+  max_cells: number | null;
+  has_mpb: boolean;
+}
+
+export interface TngFetchTreeResponse {
+  status: string;
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  mpb_path: string;
+  cached: boolean;
+  bytes: number;
+  elapsed_ms: number;
+}
+
+function buildTngHeaders(apiKey?: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const trimmed = apiKey?.trim();
+  if (trimmed) {
+    headers['X-TNG-API-Key'] = trimmed;
+  }
+  return headers;
+}
+
+async function parseTngError(res: Response): Promise<string> {
+  return readApiError(res);
+}
+
+/**
+ * Fetch supported IllustrisTNG simulations, redshift presets, server API key presence,
+ * and locally cached SSD cutouts via `GET /api/tng/simulations`.
+ */
+export async function fetchTngSimulations(): Promise<TngSimulationsResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/simulations`);
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngSimulationsResponse;
+}
+
+/**
+ * Search IllustrisTNG subhalos by stellar mass, SFR, BH mass, and central status
+ * via `POST /api/tng/search`.
+ */
+export async function searchTngSubhalos(
+  req: TngSearchRequest,
+  apiKey?: string,
+): Promise<TngSearchResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/search`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngSearchResponse;
+}
+
+/**
+ * Stream and atomically cache a TNG `cutout.hdf5` + `meta.json` via `POST /api/tng/fetch-cutout`.
+ */
+export async function fetchTngCutout(
+  req: TngFetchCutoutRequest,
+  apiKey?: string,
+): Promise<TngFetchCutoutResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/fetch-cutout`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngFetchCutoutResponse;
+}
+
+/**
+ * Stream and atomically cache a SubLink main progenitor branch (`mpb.hdf5`)
+ * via `POST /api/tng/fetch-tree`.
+ */
+export async function fetchTngTree(
+  req: { sim: string; snap: number; subhalo_id: number; force_refresh?: boolean },
+  apiKey?: string,
+): Promise<TngFetchTreeResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/fetch-tree`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngFetchTreeResponse;
 }
