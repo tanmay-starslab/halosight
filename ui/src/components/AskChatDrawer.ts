@@ -120,10 +120,10 @@ const REMOTE_TIMEOUT_MS = 28000;
 const MAX_TOOL_ROUNDS = 4;
 
 export const ASK_STARTER_PROMPTS = [
-  'Explain this sightline',
-  'Why is O VI detected here?',
-  'How are synthetic spectra made?',
-  'Compare CIE vs PIE ionization',
+  'Explain this sightline across UV, EUV, and X-ray ions',
+  'Why is O VI detected here (CIE vs PIE)?',
+  'Open the JWST/ALMA Nebular BPT & SED Observatory',
+  'Compare TNG50, FIRE-2, and SIMBA CGM halos',
 ] as const;
 
 const FOCUSABLE_SELECTOR = [
@@ -632,6 +632,29 @@ function describeToolAction(name: string, input: Record<string, unknown>): strin
       return 'Updated sightline geometry';
     case 'get_page_state':
       return 'Read live studio state';
+    case 'open_lab': {
+      const lab = typeof input.lab === 'string' ? input.lab : '';
+      const labLabels: Record<string, string> = {
+        disk_ism: 'Disk & ISM HI/H2 Lab',
+        multi_messenger: 'Multi-Messenger X-ray/SZ/FRB Lab',
+        morph_env: 'Morphology & Cosmic Web Lab',
+        ifu: '3D FITS IFU Viewer',
+        shocks_cavities: 'Shocks & AGN Cavities Lab',
+        radio: 'Radio / HI 21cm Observatory',
+        timeseries: 'Time-Series Evolution Studio',
+        composer: 'Publication Figure Composer',
+        lensing: 'Gravitational Lensing & Infall Lab',
+        voigt_lab: 'Interactive Voigt Lab',
+        jwst_alma: 'JWST/ALMA Nebular & SED Observatory',
+        multisim_compare: 'Multi-Simulation Comparator',
+        remote_compute: 'Remote SSH / HPC Compute',
+        vo_interop: 'Virtual Observatory (VOTable & SAMP)',
+        settings: 'Studio Settings',
+        scaling_explorer: 'Catalog Scaling Explorer',
+        merger_history: 'Merger History & SMBH Timeline',
+      };
+      return `Opened ${labLabels[lab] ?? (lab.replace(/_/g, ' ') || 'Studio Lab')}`;
+    }
     default:
       return name.replace(/_/g, ' ');
   }
@@ -2114,7 +2137,7 @@ export class AskChatDrawer {
     const lead = document.createElement('p');
     lead.className = 'ask-empty-lead';
     lead.textContent =
-      'Ask about your active sightline, ionization physics, CLOUDY c17.03, Voigt profiles, or observatory detectability across ISM, CGM, ICM, and IGM scales.';
+      'Full-observatory assistant across all 11 simulation suites (TNG50/100/300, TNG-Cluster, FIRE-2, SIMBA, EAGLE, Auriga, CAMELS, TIGRESS, STARFORGE), 3D MHD/SZ/emission fields, Voigt spectra, and all 17 science labs.';
 
     const chipHeading = document.createElement('h3');
     chipHeading.className = 'ask-empty-heading';
@@ -2173,7 +2196,7 @@ export class AskChatDrawer {
     this.inputEl.className = 'ask-input';
     this.inputEl.rows = 1;
     this.inputEl.setAttribute('data-ask-input', '');
-    this.inputEl.placeholder = 'Ask about this sightline, ions, Voigt fits, or CIE vs PIE…';
+    this.inputEl.placeholder = 'Ask about sightlines, 3D fields, or open any lab…';
 
     this.sendBtnEl = document.createElement('button');
     this.sendBtnEl.type = 'submit';

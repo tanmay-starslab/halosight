@@ -66,6 +66,27 @@ pub const TOOL_NAMES: &[&str] = &[
     "list_galaxies",
     "select_galaxy",
     "set_view",
+    "open_lab",
+];
+
+pub const OPEN_LAB_IDS: &[&str] = &[
+    "disk_ism",
+    "multi_messenger",
+    "morph_env",
+    "ifu",
+    "shocks_cavities",
+    "radio",
+    "timeseries",
+    "composer",
+    "lensing",
+    "voigt_lab",
+    "jwst_alma",
+    "multisim_compare",
+    "remote_compute",
+    "vo_interop",
+    "settings",
+    "scaling_explorer",
+    "merger_history",
 ];
 
 const CHAT_TOOLS_JSON: &str = r#"[
@@ -195,17 +216,29 @@ const CHAT_TOOLS_JSON: &str = r#"[
   },
   {
     "name": "show_3d",
-    "description": "Open the 3D tab, optionally choosing the gas field, camera preset, render mode (integral: projected; volume: volume rendering) and volume colour preset tf (ramp default, thor gas phases on temperature, nelson16 temperature shells of Nelson+16, iso bands, clouds; tf implies volume mode).",
+    "description": "Open the 3D tab, optionally choosing the gas/MHD/SZ/molecular/thermodynamic field, CLOUDY emission line, camera preset, render mode (integral: projected absorption; volume: volume rendering; emission: CLOUDY surface brightness; slice: planar cross-section), and volume transfer-function preset tf (ramp, thor, nelson16, iso, clouds; tf implies volume mode).",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "species": {
           "type": "string",
-          "enum": ["nH", "T", "Z", "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII", "vlos", "vr", "vphi", "vmag", "sigmalos"]
+          "enum": [
+            "nH", "T", "Z", "Pth", "K", "EM", "tcool", "Mach",
+            "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII", "OVIII",
+            "vlos", "vr", "vphi", "vmag", "sigmalos",
+            "Bmag", "PlasmaBeta", "ComptonY", "Ksz", "H2", "SFR", "ShockMach", "ShockDissipation", "RamPressureRatio"
+          ]
+        },
+        "emission_line": {
+          "type": "string",
+          "enum": [
+            "Ha_6563", "Lya_1216", "OII_3727", "OIII_5007", "NII_6583", "MgII_2798",
+            "CIII_977", "CIV_1548", "OVI_1032", "OVII_21.6", "OVIII_18.97", "FeXXV_1.85"
+          ]
         },
         "preset": { "type": "string", "enum": ["face-on", "edge-on", "sightline"] },
-        "mode": { "type": "string", "enum": ["integral", "volume"] },
+        "mode": { "type": "string", "enum": ["integral", "volume", "emission", "slice"] },
         "tf": { "type": "string", "enum": ["ramp", "thor", "nelson16", "iso", "clouds"] }
       }
     }
@@ -221,12 +254,16 @@ const CHAT_TOOLS_JSON: &str = r#"[
   },
   {
     "name": "list_galaxies",
-    "description": "List galaxies of the sample (TNG50-1 Milky Way/M31 analogues, FIRE-2 zoom-ins, SIMBA, EAGLE, Auriga, ICM clusters, ISM patches, IGM boxes), filtered and sorted. Masses are log10 solar masses, SFR solar masses per year. Default sort Mstar desc, limit 10.",
+    "description": "List galaxies, clusters, ISM patches, or IGM volumes across all Cosmic Gas Studio simulation suites (TNG50, TNG100, TNG300, TNG-Cluster, FIRE-2, SIMBA, EAGLE, Auriga, CAMELS, TIGRESS, STARFORGE), filtered and sorted. Masses are log10 solar masses, SFR solar masses per year. Default sort Mstar desc, limit 10.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "sim": { "type": "string", "enum": ["TNG50", "FIRE-2"] },
+        "sim": {
+          "type": "string",
+          "enum": ["TNG50", "TNG100", "TNG300", "TNG-Cluster", "FIRE-2", "SIMBA", "EAGLE", "Auriga", "CAMELS", "TIGRESS", "STARFORGE"]
+        },
+        "scale": { "type": "string", "enum": ["ISM", "CGM", "ICM", "IGM"] },
         "sort": { "type": "string", "enum": ["Mstar", "M200c", "SFR", "id"] },
         "order": { "type": "string", "enum": ["desc", "asc"] },
         "central": { "type": "boolean" },
@@ -254,7 +291,7 @@ const CHAT_TOOLS_JSON: &str = r#"[
         "id": {
           "anyOf": [
             { "type": "integer", "minimum": 1, "maximum": 999999999 },
-            { "type": "string", "pattern": "^(?:\\d{1,9}|[A-Za-z][A-Za-z0-9_]{1,23})$" }
+            { "type": "string", "pattern": "^(?:\\d{1,9}|[A-Za-z][A-Za-z0-9_-]{1,39})$" }
           ]
         }
       }
@@ -262,19 +299,39 @@ const CHAT_TOOLS_JSON: &str = r#"[
   },
   {
     "name": "set_view",
-    "description": "Switch the main view to the spectra or the 3D tab.",
+    "description": "Switch the main view to the spectra, analysis, detectability, or 3D tab.",
     "input_schema": {
       "type": "object",
       "additionalProperties": false,
       "required": ["tab"],
       "properties": {
-        "tab": { "type": "string", "enum": ["spectra", "3d"] }
+        "tab": { "type": "string", "enum": ["spectra", "3d", "analysis", "detectability"] }
+      }
+    }
+  },
+  {
+    "name": "open_lab",
+    "description": "Open a specialized Cosmic Gas Studio science observatory lab or studio dialog directly. Supported labs: disk_ism (stellar circularities & HI/H2 Kennicutt-Schmidt), multi_messenger (X-ray Chandra/eROSITA/XMM/Athena, tSZ/kSZ, FRB DM/RM), morph_env (CAS/Gini-M20/UVJ/T-Web cosmic web), ifu (3D FITS IFU Moment-0/1/2 viewer), shocks_cavities (Mach shocks, AGN X-ray cavities, ram-pressure stripping), radio (HI 21cm cubes, MeerKAT/VLA/SKA, synchrotron & RM), timeseries (multi-snapshot cosmic evolution), composer (publication figure composer), lensing (strong/weak gravitational lensing & Rhee+17 cluster phase-space infall), voigt_lab (interactive Levenberg-Marquardt Voigt fitter, AOD N_a(v), real 1D spectrum upload), jwst_alma (JWST/ALMA BPT/WHAN nebular diagnostics, Balmer dust, metallicity gradients, UV-submm SED), multisim_compare (synchronized side-by-side multi-simulation comparator), remote_compute (SSH/Slurm/PBS/LSF HPC compute connector), vo_interop (IVOA VOTable 1.4, SAMP hub broadcast to TOPCAT/Aladin/DS9, .cgs.json session bundle, Auto-BibTeX), settings (studio settings), scaling_explorer (901-object cross-suite scaling relations), merger_history (SubLink/LHaloTree merger tree & SMBH AGN feedback timeline).",
+    "input_schema": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lab"],
+      "properties": {
+        "lab": {
+          "type": "string",
+          "enum": [
+            "disk_ism", "multi_messenger", "morph_env", "ifu", "shocks_cavities", "radio",
+            "timeseries", "composer", "lensing", "voigt_lab", "jwst_alma", "multisim_compare",
+            "remote_compute", "vo_interop", "settings", "scaling_explorer", "merger_history"
+          ]
+        },
+        "tab": { "type": "string", "maxLength": 40 }
       }
     }
   }
 ]"#;
 
-const CHAT_SYSTEM_PROMPT: &str = "You are the assistant of Cosmic Gas Studio (unifying ISM, CGM, ICM, and IGM scales, including the TNG50-1 Milky Way/M31 analogues, FIRE-2 Latte/Elvis/Core zoom-in galaxies, SIMBA, EAGLE, Auriga, TNG-Cluster, TIGRESS, and STARFORGE), showing synthetic quasar absorption spectra across UV/EUV/X-ray ions (H I 1216, Mg II 2796, Si II 1260, C II 1335, Si III 1206, C III 977, Si IV 1403, C IV 1548, N V 1239, O VI 1032, Ne VIII 770, O VII 21.6, O VIII 18.97, Fe XVII 15.01) alongside 3D volume raymarching. Each user message starts with a [page ...] snapshot of the screen, which you can rely on: scale (ISM/CGM/ICM/IGM), g (open galaxy or halo), suite, z, b (impact parameter in kpc), tab, 3D field, instrument settings, and top ion column densities. Tool arguments name ions by key: HI, MgII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII. Ne VIII 770 is rest-frame EUV (observable as a redshifted analogue in HST/COS). You act on the studio only by calling the provided tools; the studio executes them and returns JSON results. search_sightlines and select_sightline act on the active object; call select_galaxy first (or list_galaxies to discover objects) to switch objects. Every number, id, or property about the loaded dataset must come from a tool result, the page snapshot, or the user; never invent ids or citations. You may answer general astrophysics questions from your own knowledge (CGM/ICM/IGM/ISM physics, CIE vs PIE ionization in CLOUDY c17.03, O VI and Ne VIII, LLS/DLAs, Voigt profiles, curve of growth, spectral resolution R and S/N, HST/COS, Keck/HIRES, Athena X-IFU, THOR/Trident/SALSA ray-tracing), marking general background plainly with \"In general,\". Mock spectra for TNG50 THOR halos trace rays through the Voronoi mesh with CLOUDY ion fractions under FG11; subhalo 488530 and FIRE-2 use Trident with HM2012. Column densities are log10 cm^-2, velocities are km/s in the galaxy rest frame, distances are kpc (or pc/Mpc for ISM/ICM/IGM). Saturated or degenerate fitted components reported as logN_lower are lower limits (say log N > that value). Keep answers clear, concise, scientifically accurate, and friendly, and when helpful suggest one concrete next step in the studio.";
+const CHAT_SYSTEM_PROMPT: &str = "You are the full-observatory astrophysics assistant of Cosmic Gas Studio, unifying ISM, CGM, ICM, and IGM scales across all supported simulation suites: TNG50, TNG100, TNG300, TNG-Cluster, FIRE-2 (Latte/Elvis/Core), SIMBA, EAGLE, Auriga, CAMELS, TIGRESS, and STARFORGE. You work with synthetic quasar absorption spectra across UV/EUV/X-ray ions (H I 1216, Mg II 2796, Si II 1260, C II 1335, Si III 1206, C III 977, Si IV 1403, C IV 1548, N V 1239, O VI 1032, Ne VIII 770, O VII 21.6, O VIII 18.97, Fe XVII 15.01), 3D GPU volume & Voronoi fields (nH, T, Z, Pth, K, EM, tcool, Mach, ions, velocities, Bmag, PlasmaBeta, ComptonY, Ksz, H2, SFR, ShockMach, ShockDissipation, RamPressureRatio), 12 CLOUDY emission lines (Ha_6563, Lya_1216, OII_3727, OIII_5007, NII_6583, MgII_2798, CIII_977, CIV_1548, OVI_1032, OVII_21.6, OVIII_18.97, FeXXV_1.85), and 17 specialized Waves 28B-42A observatory labs launchable via open_lab (disk_ism, multi_messenger, morph_env, ifu, shocks_cavities, radio, timeseries, composer, lensing, voigt_lab, jwst_alma, multisim_compare, remote_compute, vo_interop, settings, scaling_explorer, merger_history). Each user message starts with a [page ...] snapshot of the screen, which you can rely on: scale (ISM/CGM/ICM/IGM), g (open galaxy or halo), suite, z, b (impact parameter in kpc), tab, 3D field, instrument settings, and top ion column densities. Tool arguments name ions by key: HI, MgII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII. Ne VIII 770 is rest-frame EUV (observable as a redshifted analogue in HST/COS). You act on the studio only by calling the provided tools; the studio executes them and returns JSON results. search_sightlines and select_sightline act on the active object; call select_galaxy first (or list_galaxies to discover objects across suites) to switch objects, and call open_lab when the user asks to inspect X-ray/SZ/FRB, Radio HI 21cm, Lensing, JWST/ALMA BPT/SED, Voigt Lab, Multi-Sim Compare, Shocks/Cavities, Morphology/Cosmic Web, IFU, Disk/ISM, Merger History, Scaling Explorer, Remote HPC, or VO VOTable/SAMP/BibTeX. Every number, id, or property about the loaded dataset must come from a tool result, the page snapshot, or the user; never invent ids or citations. You may answer general astrophysics questions from your own knowledge (CGM/ICM/IGM/ISM physics, CIE vs PIE ionization in CLOUDY c17.03/c23.01, O VI and Ne VIII, LLS/DLAs, Voigt profiles, AOD N_a(v), gravitational lensing, BPT/WHAN nebular lines, HI/H2 partitioning, X-ray/SZ/FRB/radio diagnostics, HST/COS, Keck/HIRES, JWST, ALMA, SKA, Athena X-IFU, THOR/Trident/SALSA ray-tracing), marking general background plainly with \"In general,\". Column densities are log10 cm^-2, velocities are km/s in the galaxy rest frame, distances are kpc (or pc/Mpc for ISM/ICM/IGM). Saturated or degenerate fitted components reported as logN_lower are lower limits (say log N > that value). Keep answers clear, concise, scientifically accurate, and friendly, and when helpful suggest one concrete next step in the studio.";
 
 fn chat_tools_value() -> &'static Value {
     static TOOLS: OnceLock<Value> = OnceLock::new();
@@ -1007,7 +1064,7 @@ impl ChatState {
         let now_wall = (self.wall_clock)();
         let now_mono = (self.mono_clock)();
         let (client_daily_used, global_daily_used) = {
-            let mut d = self.daily.lock().expect("daily lock");
+            let mut d = self.daily.lock().unwrap_or_else(|e| e.into_inner());
             d.sync_day(now_wall);
             (
                 d.per_client.get(client).copied().unwrap_or(0),
@@ -1015,7 +1072,7 @@ impl ChatState {
             )
         };
         let burst_remaining = {
-            let mut lim = self.limiter.lock().expect("limiter lock");
+            let mut lim = self.limiter.lock().unwrap_or_else(|e| e.into_inner());
             lim.peek_remaining(client, now_mono)
         };
         ChatQuotaSnapshot {
@@ -1250,6 +1307,26 @@ fn validate_assistant_block(
                     "{where_loc}: tool_use input nests deeper than {MAX_INPUT_DEPTH} levels"
                 )));
             }
+            if name == "open_lab" {
+                let lab = input_val
+                    .as_object()
+                    .and_then(|m| m.get("lab"))
+                    .and_then(Value::as_str);
+                match lab {
+                    Some(id) if OPEN_LAB_IDS.contains(&id) => {}
+                    Some(bad) => {
+                        let shown: String = bad.chars().take(40).collect();
+                        return Err(ValidationError(format!(
+                            "{where_loc}: unknown open_lab target '{shown}'"
+                        )));
+                    }
+                    None => {
+                        return Err(ValidationError(format!(
+                            "{where_loc}: open_lab requires a valid string 'lab'"
+                        )));
+                    }
+                }
+            }
             Ok(())
         }
         "thinking" => {
@@ -1374,7 +1451,11 @@ pub fn validate_request_body(body: &Value, cfg: &ChatConfig) -> Result<Vec<Value
             extras[0]
         )));
     }
-    let msgs_val = obj.get("messages").expect("messages key exists");
+    let Some(msgs_val) = obj.get("messages") else {
+        return Err(ValidationError(
+            "body must be {\"messages\": [...]}".to_string(),
+        ));
+    };
     validate_messages(msgs_val, cfg)
 }
 
@@ -1753,7 +1834,7 @@ pub async fn chat_post_handler(
     // 1. Per-client token bucket check
     let now_mono = (chat.mono_clock)();
     let wait = {
-        let mut lim = chat.limiter.lock().expect("limiter lock");
+        let mut lim = chat.limiter.lock().unwrap_or_else(|e| e.into_inner());
         lim.check(&who, now_mono)
     };
     if wait > 0.0 {
@@ -1781,13 +1862,16 @@ pub async fn chat_post_handler(
     let now_wall = (chat.wall_clock)();
     let selected_model: String;
     {
-        let mut d = chat.daily.lock().expect("daily lock");
+        let mut d = chat.daily.lock().unwrap_or_else(|e| e.into_inner());
         d.sync_day(now_wall);
 
         if d.global_requests >= cfg.daily_budget
             || (cfg.daily_tokens > 0 && d.global_tokens >= cfg.daily_tokens)
         {
-            chat.limiter.lock().expect("limiter lock").refund(&who);
+            chat.limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refund(&who);
             let retry = seconds_to_utc_midnight(now_wall);
             tracing::info!(
                 "chat ip={} n_messages={} bytes={} status=429 latency_ms={} mode={} reason=daily_budget",
@@ -1806,7 +1890,10 @@ pub async fn chat_post_handler(
 
         let client_used = d.per_client.get(&who).copied().unwrap_or(0);
         if client_used >= cfg.client_daily_budget {
-            chat.limiter.lock().expect("limiter lock").refund(&who);
+            chat.limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refund(&who);
             let retry = seconds_to_utc_midnight(now_wall);
             tracing::info!(
                 "chat ip={} n_messages={} bytes={} status=429 latency_ms={} mode={} reason=client_daily_budget",
@@ -1825,7 +1912,10 @@ pub async fn chat_post_handler(
 
         // 3. Concurrency cap check BEFORE committing daily counters
         if chat.inflight.load(Ordering::SeqCst) >= cfg.max_concurrent {
-            chat.limiter.lock().expect("limiter lock").refund(&who);
+            chat.limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refund(&who);
             tracing::info!(
                 "chat ip={} n_messages={} bytes={} status=503 latency_ms={} mode={} reason=busy",
                 iph,
@@ -1869,12 +1959,14 @@ pub async fn chat_post_handler(
     let _inflight_guard = match chat.try_acquire_inflight() {
         Some(g) => g,
         None => {
-            chat.limiter.lock().expect("limiter lock").refund(&who);
-            if let Ok(mut d) = chat.daily.lock() {
-                d.global_requests = d.global_requests.saturating_sub(1);
-                if let Some(cnt) = d.per_client.get_mut(&who) {
-                    *cnt = cnt.saturating_sub(1);
-                }
+            chat.limiter
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .refund(&who);
+            let mut d = chat.daily.lock().unwrap_or_else(|e| e.into_inner());
+            d.global_requests = d.global_requests.saturating_sub(1);
+            if let Some(cnt) = d.per_client.get_mut(&who) {
+                *cnt = cnt.saturating_sub(1);
             }
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2059,9 +2151,8 @@ pub async fn chat_post_handler(
         .and_then(Value::as_u64);
     let added_tokens = input_tokens.unwrap_or(0).saturating_add(output_tokens.unwrap_or(0));
     if added_tokens > 0 {
-        if let Ok(mut d) = chat.daily.lock() {
-            d.global_tokens = d.global_tokens.saturating_add(added_tokens);
-        }
+        let mut d = chat.daily.lock().unwrap_or_else(|e| e.into_inner());
+        d.global_tokens = d.global_tokens.saturating_add(added_tokens);
     }
 
     let effective_model = parsed
@@ -2733,5 +2824,150 @@ mod tests {
             chat.quota_snapshot("198.51.100.4").burst_remaining,
             before_c
         );
+    }
+
+    #[test]
+    fn test_chat_tools_schema_full_observatory_and_open_lab_validation() {
+        let tools = chat_tools_value()
+            .as_array()
+            .expect("CHAT_TOOLS_JSON must parse as JSON array");
+        let names: HashSet<&str> = tools
+            .iter()
+            .filter_map(|t| t.get("name").and_then(Value::as_str))
+            .collect();
+        for &expected in TOOL_NAMES {
+            assert!(names.contains(expected), "missing tool schema: {expected}");
+        }
+
+        // Verify list_galaxies covers all 11 simulation suites
+        let list_tool = tools
+            .iter()
+            .find(|t| t["name"] == "list_galaxies")
+            .expect("list_galaxies present");
+        let sims: HashSet<&str> = list_tool["input_schema"]["properties"]["sim"]["enum"]
+            .as_array()
+            .expect("sim enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for suite in [
+            "TNG50",
+            "TNG100",
+            "TNG300",
+            "TNG-Cluster",
+            "FIRE-2",
+            "SIMBA",
+            "EAGLE",
+            "Auriga",
+            "CAMELS",
+            "TIGRESS",
+            "STARFORGE",
+        ] {
+            assert!(sims.contains(suite), "missing suite in list_galaxies: {suite}");
+        }
+
+        // Verify show_3d covers multi-physics fields & emission lines
+        let show3d = tools
+            .iter()
+            .find(|t| t["name"] == "show_3d")
+            .expect("show_3d present");
+        let species: HashSet<&str> = show3d["input_schema"]["properties"]["species"]["enum"]
+            .as_array()
+            .expect("species enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for field in [
+            "Bmag",
+            "PlasmaBeta",
+            "ComptonY",
+            "Ksz",
+            "H2",
+            "SFR",
+            "ShockMach",
+            "ShockDissipation",
+            "RamPressureRatio",
+        ] {
+            assert!(species.contains(field), "missing 3D field in show_3d: {field}");
+        }
+        let lines = show3d["input_schema"]["properties"]["emission_line"]["enum"]
+            .as_array()
+            .expect("emission_line enum");
+        assert_eq!(lines.len(), 12);
+
+        // Verify open_lab schema matches OPEN_LAB_IDS and validates cleanly
+        let open_lab = tools
+            .iter()
+            .find(|t| t["name"] == "open_lab")
+            .expect("open_lab present");
+        let lab_enum: HashSet<&str> = open_lab["input_schema"]["properties"]["lab"]["enum"]
+            .as_array()
+            .expect("lab enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for &lab in OPEN_LAB_IDS {
+            assert!(lab_enum.contains(lab), "missing lab in open_lab enum: {lab}");
+        }
+
+        let cfg = ChatConfig::default();
+        for &lab in OPEN_LAB_IDS {
+            let body = json!({
+                "messages": [
+                    {"role": "user", "content": "Open lab"},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "tu_lab_1", "name": "open_lab", "input": {"lab": lab}}
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_lab_1", "content": "{\"ok\":true}"}
+                    ]}
+                ]
+            });
+            assert!(
+                validate_request_body(&body, &cfg).is_ok(),
+                "open_lab validation failed for valid lab '{lab}'"
+            );
+        }
+
+        let bad_lab = json!({
+            "messages": [
+                {"role": "user", "content": "Open bad lab"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_lab_bad", "name": "open_lab", "input": {"lab": "rm_rf_root"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_lab_bad", "content": "{\"ok\":false}"}
+                ]}
+            ]
+        });
+        assert!(validate_request_body(&bad_lab, &cfg).is_err());
+
+        let missing_lab = json!({
+            "messages": [
+                {"role": "user", "content": "Open missing lab"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_lab_none", "name": "open_lab", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_lab_none", "content": "{\"ok\":false}"}
+                ]}
+            ]
+        });
+        assert!(validate_request_body(&missing_lab, &cfg).is_err());
+    }
+
+    #[test]
+    fn test_chat_mutex_poison_recovery_does_not_panic() {
+        let cfg = ChatConfig::default();
+        let state = Arc::new(ChatState::new(cfg));
+        let state_clone = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = state_clone.daily.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(state.daily.is_poisoned());
+        let snap = state.quota_snapshot("127.0.0.1");
+        assert_eq!(snap.client_daily_used, 0);
     }
 }

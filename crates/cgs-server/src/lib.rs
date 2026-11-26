@@ -581,8 +581,8 @@ fn is_valid_numeric_port(port: &str) -> bool {
 
 /// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
 /// `http://127.0.0.1[:port]`, `http://[::1][:port]`), Tauri desktop origins
-/// (`tauri://localhost`, `https://tauri.localhost`), and explicit entries configured via
-/// `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
+/// (`tauri://localhost`, `https://tauri.localhost`, and Windows Tauri v2 `http://tauri.localhost`),
+/// and explicit entries configured via `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
 pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
@@ -595,6 +595,7 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
             | "http://127.0.0.1"
             | "http://[::1]"
             | "tauri://localhost"
+            | "http://tauri.localhost"
             | "https://tauri.localhost"
     ) {
         return true;
@@ -13094,5 +13095,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn test_is_cors_origin_allowed_windows_tauri_v2_and_rejects_lookalikes() {
+        let extra = vec!["https://studio.example.edu".to_string()];
+
+        // Allowed Windows, macOS, and Linux Tauri v2 desktop origins
+        assert!(is_cors_origin_allowed("http://tauri.localhost", &[]));
+        assert!(is_cors_origin_allowed("http://tauri.localhost/", &[]));
+        assert!(is_cors_origin_allowed("HTTP://TAURI.LOCALHOST", &[]));
+        assert!(is_cors_origin_allowed("tauri://localhost", &[]));
+        assert!(is_cors_origin_allowed("https://tauri.localhost", &[]));
+
+        // Allowed loopback origins
+        assert!(is_cors_origin_allowed("http://localhost", &[]));
+        assert!(is_cors_origin_allowed("http://localhost:5173", &[]));
+        assert!(is_cors_origin_allowed("http://127.0.0.1:8790", &[]));
+        assert!(is_cors_origin_allowed("http://[::1]:19043", &[]));
+
+        // Explicit allowlist
+        assert!(is_cors_origin_allowed("https://studio.example.edu", &extra));
+
+        // Rejected evil lookalikes, subdomains, invalid ports, and arbitrary origins
+        assert!(!is_cors_origin_allowed("http://tauri.localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("https://tauri.localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("tauri://localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("http://localhost.evil.com", &[]));
+        assert!(!is_cors_origin_allowed("https://evil.example.com", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.1:99999", &[]));
+        assert!(!is_cors_origin_allowed("http://127.0.0.1:abc", &[]));
+        assert!(!is_cors_origin_allowed("", &[]));
+        assert!(!is_cors_origin_allowed("http://tauri.localhost evil", &[]));
     }
 }

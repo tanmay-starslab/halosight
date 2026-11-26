@@ -1,3 +1,4 @@
+import { API_BASE } from '../api/client';
 import {
   computeRadialEnsembleStats,
   copyTextToClipboard,
@@ -2417,10 +2418,11 @@ export class ExportModal {
   }
 
   private buildReproducibleScripts(ctx: ExportContext): { python: string; cli: string } {
-    const baseUrl =
-      typeof window !== 'undefined' && window.location.origin.startsWith('http')
-        ? window.location.origin
-        : 'http://127.0.0.1:8795';
+    const isHttpOrigin =
+      typeof window !== 'undefined' &&
+      (window.location.protocol === 'http:' || window.location.protocol === 'https:') &&
+      window.location.hostname !== 'tauri.localhost';
+    const baseUrl = API_BASE || (isHttpOrigin ? window.location.origin : 'http://127.0.0.1:8790');
     const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
     const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
     const halfLen = Math.max(100, Math.round((ctx.rVirKpc || 200) * 1.25));
