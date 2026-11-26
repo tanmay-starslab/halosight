@@ -3353,6 +3353,8 @@ export interface TngSearchFilter {
   eq?: string;
 }
 
+export type TngCutoutProfile = 'cgm_minimal' | 'mhd_metals' | 'standard' | 'gas_only' | 'full';
+
 export interface TngSubhaloMeta {
   sim: string;
   snap: number;
@@ -3374,6 +3376,7 @@ export interface TngSubhaloMeta {
   has_stars?: boolean | null;
   has_bhs?: boolean | null;
   has_dm?: boolean | null;
+  sha256_short?: string | null;
 }
 
 export interface CachedTngCutout {
@@ -3388,7 +3391,61 @@ export interface CachedTngCutout {
   has_stars?: boolean | null;
   has_bhs?: boolean | null;
   has_dm?: boolean | null;
+  sha256_short?: string | null;
+  modified_unix_s?: number | null;
   meta: TngSubhaloMeta | null;
+}
+
+export interface TngCacheListResponse {
+  total_count: number;
+  total_bytes: number;
+  cached_cutouts: CachedTngCutout[];
+  elapsed_ms: number;
+}
+
+export interface TngCacheDeleteResponse {
+  deleted: boolean;
+  sim: string;
+  snap: number;
+  subhalo_id: number;
+  freed_bytes: number;
+  remaining_count: number;
+}
+
+export interface TngBatchFetchRequest {
+  sim: string;
+  snap: number;
+  subhalo_ids: number[];
+  cutout_profile?: TngCutoutProfile;
+  fields_preset?: TngCutoutProfile;
+  force_refresh?: boolean;
+}
+
+export interface TngBatchItemResult {
+  subhalo_id: number;
+  status: 'ok' | 'error' | string;
+  cached: boolean;
+  bytes: number;
+  fields_preset: string;
+  cutout_path?: string;
+  sha256_short?: string;
+  elapsed_ms: number;
+  error?: string;
+  error_category?: string;
+}
+
+export interface TngBatchFetchResponse {
+  sim: string;
+  snap: number;
+  cutout_profile: string;
+  total: number;
+  succeeded: number;
+  cached_hits: number;
+  downloaded: number;
+  failed: number;
+  total_bytes: number;
+  total_elapsed_ms: number;
+  items: TngBatchItemResult[];
 }
 
 export interface TngSimulationsResponse {
@@ -3457,7 +3514,8 @@ export interface TngFetchCutoutRequest {
   sim: string;
   snap: number;
   subhalo_id: number;
-  fields_preset?: 'standard' | 'full' | 'gas_only';
+  cutout_profile?: TngCutoutProfile;
+  fields_preset?: TngCutoutProfile;
   force_refresh?: boolean;
   auto_open?: boolean;
   max_cells?: number;
@@ -3612,6 +3670,55 @@ export async function fetchTngTree(
     throw new Error(await parseTngError(res));
   }
   return (await res.json()) as TngFetchTreeResponse;
+}
+
+/**
+ * List locally cached IllustrisTNG cutouts with disk size and SHA-256 telemetry
+ * via `GET /api/tng/cache`.
+ */
+export async function fetchTngCache(): Promise<TngCacheListResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/cache`);
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngCacheListResponse;
+}
+
+/**
+ * Delete a single locally cached IllustrisTNG cutout directory
+ * via `DELETE /api/tng/cache/{sim}/{snap}/{subhalo_id}`.
+ */
+export async function deleteTngCacheEntry(
+  sim: string,
+  snap: number,
+  subhaloId: number,
+): Promise<TngCacheDeleteResponse> {
+  const res = await fetch(
+    `${API_BASE}/api/tng/cache/${encodeURIComponent(sim)}/${encodeURIComponent(String(snap))}/${encodeURIComponent(String(subhaloId))}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngCacheDeleteResponse;
+}
+
+/**
+ * Run bounded sequential multi-subhalo cutout prefetch via `POST /api/tng/batch-fetch`.
+ */
+export async function batchFetchTngCutouts(
+  req: TngBatchFetchRequest,
+  apiKey?: string,
+): Promise<TngBatchFetchResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/batch-fetch`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngBatchFetchResponse;
 }
 
 // ============================================================================
