@@ -6,6 +6,7 @@ pub mod chat;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
+pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
@@ -704,6 +705,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
+        .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
+        .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
+        .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

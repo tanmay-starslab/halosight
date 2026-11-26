@@ -116,6 +116,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenLensingPhaseSpace?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -296,6 +297,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Gravitational Lensing & Cluster Phase-Space Lab',
+      '2D FFT convergence, shear, Einstein rings, mock JWST lensed arcs, DeltaSigma(R) & Rhee+17 infall lab',
+      'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
+      30,
+      () => this.extraActions.onOpenLensingPhaseSpace?.(),
     );
     this.pushItem(
       items,

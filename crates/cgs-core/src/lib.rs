@@ -35,9 +35,11 @@ pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
+pub mod lensing;
 pub mod merger_tree;
 pub mod morphology;
 pub mod obs_benchmarks;
+pub mod phase_space;
 pub mod profiles;
 pub mod projections;
 pub mod radio;
@@ -127,6 +129,15 @@ pub use kinematics::{
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,
 };
+pub use lensing::{
+    build_analytical_sis_sigma, comoving_distance_mpc, compute_lensing_cosmology,
+    compute_lensing_from_sigma, compute_lensing_maps, export_lensing_fits, format_delta_sigma_csv,
+    format_lensing_apj_latex, nfw_delta_sigma_msun_pc2, nfw_scale_params, nfw_sigma_msun_kpc2,
+    raytrace_mock_source, rho_crit_planck18_msun_kpc3, solve_lensing_fft_2d, DeltaSigmaBin,
+    LensedArcResult, LensingAnalysisRequest, LensingCosmology, LensingFitsLayer,
+    LensingMapsResult, MockSourceParams, ARCSEC_PER_RAD, C_LIGHT_KMS, G_KPC_KMS2_MSUN,
+    PLANCK18_H0_KMS_MPC, PLANCK18_OMEGA_L, PLANCK18_OMEGA_M,
+};
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
     detect_quenching_epoch, eddington_mdot_msun_yr, parse_sublink_json,
@@ -138,6 +149,12 @@ pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
     filter_survey_points, parse_obs_table, parse_obs_table_with_meta, two_sample_ks,
     CrossmatchResult, ObsDomain, ObsEnvelopeBand, ObsLimitFlag, ObsPoint, ObsSurvey, ObsTableMeta,
+};
+pub use phase_space::{
+    analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,
+    format_phase_space_apj_latex, format_phase_space_csv, nfw_escape_velocity_kms, CausticPoint,
+    PhaseSpaceRequest, PhaseSpaceResult, PhaseSpaceSatellite, RheeZone, RheeZonePolygon,
+    RheeZoneStats,
 };
 pub use profiles::{
     classify_cool_core, compute_radial_profiles, compute_virial_reference_profile,
