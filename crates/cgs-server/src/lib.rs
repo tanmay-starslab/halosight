@@ -7,6 +7,7 @@ pub mod compare_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
+pub mod jupyter_bridge;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -260,6 +261,7 @@ pub struct AppState {
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
     pub remote_ssh: remote_ssh::RemoteSshManager,
+    pub notebook: jupyter_bridge::NotebookBridgeState,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -306,6 +308,7 @@ impl AppState {
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
             remote_ssh,
+            notebook: jupyter_bridge::NotebookBridgeState::new(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -789,6 +792,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(remote_ssh::disconnect_handler),
         )
         .route("/api/remote/status", get(remote_ssh::status_handler))
+        .route(
+            "/api/notebook/status",
+            get(jupyter_bridge::notebook_status_handler),
+        )
+        .route(
+            "/api/notebook/execute",
+            post(jupyter_bridge::notebook_execute_handler),
+        )
+        .route(
+            "/api/notebook/snippets",
+            get(jupyter_bridge::notebook_snippets_handler),
+        )
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
@@ -8092,6 +8107,7 @@ fn guess_content_type(path: &str) -> &'static str {
 
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    state.notebook.set_bind_addr(bind_addr);
     prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;

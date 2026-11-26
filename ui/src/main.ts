@@ -34,6 +34,7 @@ import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -904,6 +905,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openRemoteCompute = (): void => {};
+  let toggleNotebookConsole = (_snippetId?: string): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -954,6 +956,7 @@ function bootstrap(): void {
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onToggleNotebookConsole: () => toggleNotebookConsole(),
   });
 
   const showToast = createToastController(root);
@@ -1593,6 +1596,11 @@ function bootstrap(): void {
         case 'merger_history':
           openMergerHistory();
           return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
+        case 'notebook_console':
+        case 'python_console':
+        case 'jupyter':
+          toggleNotebookConsole(tabHint);
+          return { ok: true, lab, opened: 'Live Python & Jupyter Console' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }
@@ -1947,6 +1955,28 @@ function bootstrap(): void {
     },
   });
 
+  const notebookConsoleDrawer = new NotebookConsoleDrawer({
+    getContext: () => {
+      const ctx = getAskContext();
+      const st = store.get();
+      return {
+        object_id: st.activeObject.id,
+        object_name: ctx.galaxyName,
+        scale: ctx.scale,
+        suite: ctx.suite,
+        redshift: ctx.redshift,
+        b_kpc: ctx.bKpc,
+        sightline_id: ctx.sightlineId ?? null,
+        active_field: ctx.activeField,
+      };
+    },
+    apiBase: API_BASE,
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onClose: () => {
+      header.setNotebookConsoleOpen(false);
+    },
+  });
+
   // Register EVERY studio modal, lab dialog, drawer, and overlay with centralized ModalManager
   // for guaranteed mutual exclusion, LIFO Escape dismissal, shortcut suppression, and focus restoration.
   modalManager.register({
@@ -2120,6 +2150,15 @@ function bootstrap(): void {
     },
   });
   modalManager.register({
+    id: 'notebookConsole',
+    el: notebookConsoleDrawer.el,
+    isOpen: () => notebookConsoleDrawer.isOpen(),
+    close: (opts) => {
+      notebookConsoleDrawer.close(opts);
+      header.setNotebookConsoleOpen(false);
+    },
+  });
+  modalManager.register({
     id: 'roiBundle',
     el: roiBundlePanel.el,
     nonExclusive: true,
@@ -2199,6 +2238,17 @@ function bootstrap(): void {
     modalManager.open('askDrawer', () => {
       askDrawer.open();
       header.setAskOpen(true);
+    });
+  };
+
+  toggleNotebookConsole = (snippetId?: string) => {
+    if (!snippetId && notebookConsoleDrawer.isOpen()) {
+      modalManager.close('notebookConsole');
+      return;
+    }
+    modalManager.open('notebookConsole', () => {
+      notebookConsoleDrawer.open(snippetId);
+      header.setNotebookConsoleOpen(true);
     });
   };
 
@@ -2790,6 +2840,7 @@ function bootstrap(): void {
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onToggleNotebookConsole: () => toggleNotebookConsole(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3083,6 +3134,7 @@ function bootstrap(): void {
     jwstAlmaModal.el,
     remoteComputeModal.el,
     askDrawer.el,
+    notebookConsoleDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
@@ -3392,6 +3444,15 @@ function bootstrap(): void {
       if (spectra.isSightlineFinderOpen()) {
         modalManager.noteOpened('sightlineFinder');
       }
+      return;
+    }
+
+    if (
+      ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') ||
+      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === '`' || e.code === 'Backquote'))
+    ) {
+      e.preventDefault();
+      toggleNotebookConsole();
       return;
     }
 

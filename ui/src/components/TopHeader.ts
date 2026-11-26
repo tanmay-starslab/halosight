@@ -14,6 +14,7 @@ const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
 const UPDATE_ICON_SVG = iconSvg('refresh', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
+const TERMINAL_ICON_SVG = iconSvg('terminal', 13);
 const SETTINGS_ICON_SVG = iconSvg('settings', 14);
 const HELP_ICON_SVG = iconSvg('help', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
@@ -58,6 +59,7 @@ export interface TopHeaderActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -97,6 +99,7 @@ export class TopHeader {
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
+  private notebookBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
   private openMenu: MenuName = null;
@@ -324,6 +327,10 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster Compute…</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-notebook-console">
+                <span>Live Python &amp; Jupyter Console</span>
+                <span class="menu-kbd">⇧⌘J</span>
+              </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
@@ -512,6 +519,20 @@ export class TopHeader {
         </button>
 
         <button
+          type="button"
+          class="icon-btn"
+          data-action="toggle-notebook"
+          data-tip-title="Live Python &amp; Jupyter Console"
+          data-tip="Run local Python / NumPy / Astropy / Matplotlib cells with pre-injected cgs_client v2 SDK."
+          data-tip-shortcut="⇧⌘J"
+          data-tip-physics="Loopback Local Python | Env Secrets Redacted"
+          aria-label="Live Python and Jupyter Console"
+          aria-expanded="false"
+        >
+          ${TERMINAL_ICON_SVG}
+        </button>
+
+        <button
           class="icon-btn"
           data-action="open-update"
           data-tip-title="Check for Updates"
@@ -582,6 +603,7 @@ export class TopHeader {
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
+    this.notebookBtn = this.el.querySelector('[data-action="toggle-notebook"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
 
@@ -631,6 +653,10 @@ export class TopHeader {
 
     this.askBtn?.addEventListener('click', () => {
       this.actions.onToggleAsk?.();
+    });
+
+    this.notebookBtn?.addEventListener('click', () => {
+      this.actions.onToggleNotebookConsole?.();
     });
 
     this.el.querySelector('.github-btn')?.addEventListener('click', () => {
@@ -1007,6 +1033,9 @@ export class TopHeader {
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
         break;
+      case 'toggle-notebook-console':
+        this.actions.onToggleNotebookConsole?.();
+        break;
       case 'help-docs':
       case 'help-about':
         uisfx.play('popover-open');
@@ -1097,6 +1126,12 @@ export class TopHeader {
     if (!this.askBtn) return;
     this.askBtn.classList.toggle('active', open);
     this.askBtn.setAttribute('aria-expanded', String(open));
+  }
+
+  setNotebookConsoleOpen(open: boolean): void {
+    if (!this.notebookBtn) return;
+    this.notebookBtn.classList.toggle('active', open);
+    this.notebookBtn.setAttribute('aria-expanded', String(open));
   }
 
   setComputeTarget(opts: {
