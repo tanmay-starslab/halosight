@@ -54,6 +54,7 @@ export interface TopHeaderActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
@@ -299,6 +300,9 @@ export class TopHeader {
                     <div class="menu-cat-head">Spectroscopy &amp; Fitting</div>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom &amp; Multi-Component Analysis</span></span>
@@ -1024,6 +1028,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-bayesian-lab':
+        this.actions.onOpenBayesianLab?.();
         break;
       case 'open-ion-zoom':
         uisfx.play('popover-open');

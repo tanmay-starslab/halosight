@@ -120,6 +120,7 @@ export interface CommandPaletteActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
@@ -346,6 +347,15 @@ export class CommandPalette {
       'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
       31,
       () => this.extraActions.onOpenVoigtLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Bayesian Photoionization & MCMC Absorber Inference Lab',
+      'CLOUDY c17.03/c23.01 affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
+      'bayesian mcmc cloudy photoionization absorber inference corner triangle plot nested sampling skilling emcee anesthetic fumagalli prochaska cos-halos ccc upper lower limit bayes factor evidence',
+      32,
+      () => this.extraActions.onOpenBayesianLab?.(),
     );
     this.pushItem(
       items,

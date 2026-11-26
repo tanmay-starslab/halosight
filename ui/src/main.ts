@@ -33,6 +33,7 @@ import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
+import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
@@ -901,6 +902,7 @@ function bootstrap(): void {
   let openRadioObservatory = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
+  let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
@@ -952,6 +954,7 @@ function bootstrap(): void {
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
@@ -998,6 +1001,11 @@ function bootstrap(): void {
   });
   const voigtLabModal = new VoigtLabModal({
     getActiveSpectra: () => spectra.getActiveSpectra(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const bayesianAbsorberModal = new BayesianAbsorberModal({
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    getActiveObject: () => store.get().activeObject,
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
@@ -2093,6 +2101,12 @@ function bootstrap(): void {
     close: (opts) => voigtLabModal.close(opts),
   });
   modalManager.register({
+    id: 'bayesianLab',
+    el: bayesianAbsorberModal.el,
+    isOpen: () => bayesianAbsorberModal.isOpen(),
+    close: (opts) => bayesianAbsorberModal.close(opts),
+  });
+  modalManager.register({
     id: 'voInterop',
     el: voInteropModal.el,
     isOpen: () => voInteropModal.isOpen(),
@@ -2189,6 +2203,12 @@ function bootstrap(): void {
 
   openVoigtLab = () => {
     modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
+  };
+
+  openBayesianLab = (presetId?: string) => {
+    modalManager.open('bayesianLab', () => {
+      void bayesianAbsorberModal.open(presetId);
+    });
   };
 
   openVoInterop = (tab: VoInteropTabId = 'votable') => {
@@ -3095,6 +3115,7 @@ function bootstrap(): void {
     radioObservatoryModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
+    bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
@@ -3139,6 +3160,10 @@ function bootstrap(): void {
     } else {
       openVoigtLab();
     }
+  });
+  window.addEventListener('cgs:open-bayesian-lab', (ev) => {
+    const detail = (ev as CustomEvent<{ presetId?: string } | null>).detail;
+    openBayesianLab(detail?.presetId);
   });
   window.addEventListener('cgs:roi-mode-state', (ev) => {
     const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
