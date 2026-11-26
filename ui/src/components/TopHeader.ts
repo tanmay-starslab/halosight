@@ -53,6 +53,7 @@ export interface TopHeaderActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -154,6 +155,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-figure-composer">
                 <span>Publication Figure Composer…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
+                <span>Virtual Observatory, SAMP &amp; Auto-BibTeX…</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -295,6 +299,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
                 <span>Voigt &amp; AOD Fitting Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
+                <span>Virtual Observatory (VOTable / SAMP / BibTeX)</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -949,6 +956,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-vo-interop':
+        this.actions.onOpenVoInterop?.('votable');
         break;
       case 'help-docs':
       case 'help-about':

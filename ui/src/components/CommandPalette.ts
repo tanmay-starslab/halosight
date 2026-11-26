@@ -118,6 +118,7 @@ export interface CommandPaletteActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -330,6 +331,33 @@ export class CommandPalette {
       'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
       31,
       () => this.extraActions.onOpenVoigtLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Virtual Observatory: IVOA VOTable 1.4 & SAMP Hub Bridge',
+      'Export VOTable 1.4 XML (UCD1+/VOUnits) and 1-click SAMP broadcast to TOPCAT, Aladin & DS9',
+      'virtual observatory vo ivoa votable 1.4 xml samp hub topcat aladin ds9 saoimageds9 broadcast fits table ucd vounit',
+      31,
+      () => this.extraActions.onOpenVoInterop?.('votable'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Session Bundle (.cgs.json) Export & Restore',
+      'Deterministic studio snapshot with SHA-256 fingerprint, shareable link & drag-drop restore',
+      'session bundle cgs json sha256 fingerprint reproducible export import restore workspace state',
+      30,
+      () => this.extraActions.onOpenVoInterop?.('session'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cite This View: Auto-BibTeX & AAS Methods',
+      'Context-aware ADS @article BibTeX & LaTeX Methods / \\software{} strictly for active session',
+      'bibtex cite citation references ads latex methods software tng fire simba cloudy cos-halos accept sparc',
+      31,
+      () => this.extraActions.onOpenVoInterop?.('bibtex'),
     );
     this.pushItem(
       items,
