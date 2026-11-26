@@ -45,9 +45,10 @@ pub use emissivity::{
     LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use ionization::{
-    all_16_ion_densities, compute_cloudy_ion_ratio, ion_fraction, ion_fraction_cloudy,
-    ion_fraction_slice, ion_number_density, log10_ion_fraction, CloudyIonRatio, CloudyIonSlice,
-    IonId, IonSpec, ALL_IONS, CLOUDY_ION_PROVENANCE,
+    all_16_ion_densities, compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction,
+    ion_fraction_cloudy, ion_fraction_slice, ion_number_density, log10_ion_fraction,
+    CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonFractionPoint, IonId, IonSpec,
+    ALL_IONS, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
     compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
