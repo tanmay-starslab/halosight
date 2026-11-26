@@ -19,6 +19,7 @@ import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
+import { MorphEnvModal } from './components/MorphEnvModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -856,11 +857,13 @@ function bootstrap(): void {
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
   let openDiskIsmLab = (): void => {};
   let openMergerHistory = (): void => {};
+  let openMorphEnv = (): void => {};
   let openMultiMessenger = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
   });
   const viewport = new Viewport3D();
@@ -882,6 +885,7 @@ function bootstrap(): void {
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenDiskIsm: () => openDiskIsmLab(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
   });
 
@@ -1242,6 +1246,12 @@ function bootstrap(): void {
     },
   });
 
+  const morphEnvModal = new MorphEnvModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
   const diskIsmModal = new DiskIsmModal({
     onNotify: (msg, sub) => {
       showToast(msg, sub);
@@ -1250,6 +1260,7 @@ function bootstrap(): void {
   openDiskIsmLab = () => {
     store.closeAllModals();
     scalingExplorerModal.close({ silent: true });
+    morphEnvModal.close({ silent: true });
     diskIsmModal.open();
   };
 
@@ -1621,6 +1632,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1635,11 +1647,27 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     mergerHistoryModal.open();
+  };
+
+  openMorphEnv = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    morphEnvModal.open();
   };
 
   openMultiMessenger = () => {
@@ -1650,6 +1678,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1663,6 +1692,7 @@ function bootstrap(): void {
     }
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1685,6 +1715,9 @@ function bootstrap(): void {
     if (mergerHistoryModal.isOpen()) {
       mergerHistoryModal.close({ silent: true });
     }
+    if (morphEnvModal.isOpen()) {
+      morphEnvModal.close({ silent: true });
+    }
     if (multiMessengerModal.isOpen()) {
       multiMessengerModal.close({ silent: true });
     }
@@ -1699,6 +1732,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
@@ -1717,6 +1751,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
@@ -2151,6 +2186,7 @@ function bootstrap(): void {
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
       onOpenMergerHistory: () => openMergerHistory(),
+      onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -2417,6 +2453,7 @@ function bootstrap(): void {
     scalingExplorerModal.el,
     diskIsmModal.el,
     mergerHistoryModal.el,
+    morphEnvModal.el,
     multiMessengerModal.el,
     askDrawer.el,
     perfHud.el,
@@ -2538,6 +2575,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2654,6 +2692,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2670,6 +2709,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2710,6 +2750,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2722,6 +2763,10 @@ function bootstrap(): void {
     if (e.key === 'Escape') {
       if (spectra.isSightlineFinderOpen()) {
         spectra.closeSightlineFinder();
+        return;
+      }
+      if (morphEnvModal.isOpen()) {
+        morphEnvModal.close();
         return;
       }
       if (mergerHistoryModal.isOpen()) {
@@ -2789,6 +2834,7 @@ function bootstrap(): void {
         scalingExplorerModal.isOpen() ||
         diskIsmModal.isModalOpen() ||
         mergerHistoryModal.isOpen() ||
+        morphEnvModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2812,6 +2858,7 @@ function bootstrap(): void {
       scalingExplorerModal.isOpen() ||
       diskIsmModal.isModalOpen() ||
       mergerHistoryModal.isOpen() ||
+      morphEnvModal.isOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))

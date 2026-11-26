@@ -38,6 +38,7 @@ export interface TopHeaderActions {
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
 }
 
@@ -215,6 +216,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
+                <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-multimessenger">
                 <span>Multi-Messenger &amp; X-Ray Studio</span>
@@ -712,6 +716,9 @@ export class TopHeader {
         break;
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
+        break;
+      case 'open-morph-env':
+        this.actions.onOpenMorphEnv?.();
         break;
       case 'open-multimessenger':
         this.actions.onOpenMultiMessenger?.();

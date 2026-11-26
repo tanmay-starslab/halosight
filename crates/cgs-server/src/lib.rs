@@ -7,6 +7,7 @@ pub mod galaxy_props_api;
 pub mod history_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod morph_env_api;
 pub mod tng_api;
 pub mod xray_maps_api;
 
@@ -604,6 +605,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route(
+            "/api/analysis/morphology",
+            post(morph_env_api::morphology_analysis_handler),
+        )
+        .route(
+            "/api/analysis/environment",
+            post(morph_env_api::environment_analysis_handler),
+        )
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
