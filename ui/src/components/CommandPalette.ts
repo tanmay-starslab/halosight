@@ -102,8 +102,11 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenIfuViewer?: () => void;
+  onOpenMorphEnv?: () => void;
+  onOpenMultiMessenger?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -243,6 +246,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Disk Kinematics & HI/H2 Lab',
+      'On-the-fly stellar circularities (ε, κ_rot, b/a, c/a), BR06/K13/GK11 HI/H2 & Resolved KS',
+      'disk ism lab kinematics circularity kappa rot axis ratio triaxiality hih2 h2 br06 k13 gk11 kennicutt schmidt sfr rotation curve',
+      29,
+      () => this.extraActions.onOpenDiskIsm?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Multi-Messenger Maps & X-Ray Microcalorimeter',
+      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM Studio',
+      'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
+      30,
+      () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Open Catalog Scaling Explorer (901 objects)',
       'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
       'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
@@ -266,6 +287,15 @@ export class CommandPalette {
       '3d fits ifu moment map viewer muse kcwi manga imanga alma vla m61 spaxel velocity dispersion channel scrubber',
       29,
       () => this.extraActions.onOpenIfuViewer?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Optical Morphology, UVJ & Cosmic Web',
+      'CAS, Lotz+04 Gini-M20, Sersic n isophotes, Williams+09 UVJ/CMD & 3D T-Web / DisPerSE',
+      'optical morphology uvj cmd cosmic web disperse t-web tidal tensor gini m20 cas sersic merger quiescent filament node void',
+      29,
+      () => this.extraActions.onOpenMorphEnv?.(),
     );
     this.pushItem(
       items,

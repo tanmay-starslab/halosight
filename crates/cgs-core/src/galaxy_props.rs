@@ -1,0 +1,1508 @@
+//! On-the-Fly Galaxy Stellar Circularities, 3D Axis Ratios & Rotation Curves (`cgs-core`).
+//!
+//! Pure-Rust, `rayon`-parallel, FP64-accumulated kinematics & morphology engine compatible with
+//! IllustrisTNG `stellar_circs` (Genel+15), Sales+10 rotational support ($\kappa_{\rm rot}$),
+//! and reduced 3D inertia tensor triaxiality ($b/a, c/a, T$).
+//!
+//! Works directly on real `PartType4` star particles (TNG50/FIRE-2/SIMBA `CGS1 v3`) and
+//! gracefully synthesizes a realistic rotating exponential disk + Hernquist/Plummer bulge
+//! stellar population when built-in demo snapshots lack `PartType4` kinematics.
+
+use crate::snapshot::{GasSnapshot, SplitMix64, StarParticles};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::f64::consts::TAU;
+use std::time::Instant;
+
+/// Gravitational constant $G$ in $\mathrm{kpc\, (km\,s^{-1})^2\, M_\odot^{-1}}$.
+pub const G_KPC_KMS2_PER_MSUN: f64 = 4.300_917_270_6e-6;
+/// Number of histogram bins for stellar circularity $\epsilon \in [-1.2, 1.2]$ ($\Delta\epsilon = 0.05$).
+pub const CIRC_HIST_BINS: usize = 48;
+pub const CIRC_HIST_MIN: f64 = -1.2;
+pub const CIRC_HIST_MAX: f64 = 1.2;
+/// Number of radial bins for the rotation curve and $v/\sigma(R)$ profile.
+pub const DEFAULT_ROT_CURVE_BINS: usize = 20;
+
+/// Request parameters for on-the-fly galaxy kinematics & 3D shape computation.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GalaxyKinematicsRequest {
+    /// Spherical aperture radius [kpc] for angular momentum alignment & circularities.
+    /// Defaults to $2 R_{1/2,\star}$ (clamped to a physical range).
+    #[serde(default)]
+    pub aperture_kpc: Option<f64>,
+    /// Optional virial halo mass $M_{200c}$ [$M_\odot$] for an analytic NFW dark-matter
+    /// contribution to $M_{\rm enc}(<r)$.
+    /// - `Some(m)` with `m > 0.0`: add NFW DM profile with $M_{200c} = m$.
+    /// - `Some(0.0)`: disable NFW DM (purely baryonic self-gravitating potential).
+    /// - `None`: infer NFW DM halo mass from `snapshot.meta.rvir_kpc` when `rvir_kpc > 10 kpc`.
+    #[serde(default)]
+    pub m200c_msun: Option<f64>,
+    /// Number of radial bins in the rotation curve (default `20`, clamped `6..=60`).
+    #[serde(default)]
+    pub radial_bins: Option<usize>,
+}
+
+/// One bin in the stellar circularity histogram $p(\epsilon)$.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CircularityBin {
+    pub eps_min: f64,
+    pub eps_max: f64,
+    pub eps_center: f64,
+    /// Mass-weighted probability density $p(\epsilon)$ such that $\sum p(\epsilon)\,\Delta\epsilon = 1$.
+    pub pdf: f64,
+    /// Stellar mass fraction in this bin.
+    pub mass_frac: f64,
+    /// Raw particle count in this bin.
+    pub count: usize,
+}
+
+/// One radial annulus in the stellar + gas rotation curve & $v/\sigma(R)$ profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotationCurveBin {
+    pub r_min_kpc: f64,
+    pub r_max_kpc: f64,
+    pub r_mid_kpc: f64,
+    /// Circular velocity $v_{\rm circ}(R) = \sqrt{G M_{\rm enc}(<R)/R}$ [km/s].
+    pub v_circ_kms: f64,
+    /// Stellar mass-weighted azimuthal rotation speed $v_{\rm rot,\star}(R)$ [km/s].
+    pub star_v_rot_kms: Option<f64>,
+    /// Stellar 1D velocity dispersion $\sigma_\star(R)$ [km/s].
+    pub star_sigma_kms: Option<f64>,
+    /// Stellar rotational support $|v_{\rm rot,\star}| / \sigma_\star$.
+    pub star_v_over_sigma: Option<f64>,
+    pub star_count: usize,
+    /// Cold/warm gas ($T < 10^5$ K) mass-weighted azimuthal rotation speed $v_{\rm rot,gas}(R)$ [km/s].
+    pub gas_v_rot_kms: Option<f64>,
+    /// Cold/warm gas 1D velocity dispersion $\sigma_{\rm gas}(R)$ [km/s].
+    pub gas_sigma_kms: Option<f64>,
+    /// Gas rotational support $|v_{\rm rot,gas}| / \sigma_{\rm gas}$.
+    pub gas_v_over_sigma: Option<f64>,
+    pub gas_count: usize,
+}
+
+/// Complete on-the-fly stellar kinematics, circularity decomposition, 3D shape, and rotation curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalaxyKinematicsResult {
+    pub snapshot_name: String,
+    pub redshift: f64,
+    /// True if built-in synthetic disk+bulge kinematics were generated (no `PartType4` velocities in snapshot).
+    pub stars_synthesized: bool,
+    pub num_stars_total: usize,
+    pub num_stars_aperture: usize,
+    pub stellar_mass_msun: f64,
+    pub stellar_mass_aperture_msun: f64,
+    pub r_half_star_kpc: f64,
+    pub aperture_kpc: f64,
+    pub dm_m200c_used_msun: f64,
+    pub center_kpc: [f64; 3],
+    pub bulk_vel_kms: [f64; 3],
+    pub l_hat: [f64; 3],
+    pub x_hat: [f64; 3],
+    pub y_hat: [f64; 3],
+    /// TNG `CircAbove07Frac`: $f_{\rm disk} = \sum_{\epsilon > 0.7} m_i / M_\star$.
+    pub circ_above_07_frac: f64,
+    /// TNG `CircAbove07MinusBelowNeg07Frac`: $f(\epsilon > 0.7) - f(\epsilon < -0.7)$.
+    pub circ_above_07_minus_below_neg07: f64,
+    /// TNG `CircTwiceBelow0Frac`: $f_{\rm bulge} = \min(1, 2 \sum_{\epsilon < 0} m_i / M_\star)$.
+    pub circ_twice_below_0_frac: f64,
+    /// Sales+10 rotational kinetic energy fraction $\kappa_{\rm rot}$.
+    pub kappa_rot: f64,
+    /// Specific stellar angular momentum $|\mathbf{J}_\star| / M_\star$ [$\mathrm{kpc\,km\,s^{-1}}$].
+    pub j_star_kpc_kms: f64,
+    /// Reduced 3D inertia tensor intermediate-to-major axis ratio $b/a$.
+    pub b_over_a: f64,
+    /// Reduced 3D inertia tensor minor-to-major axis ratio $c/a$.
+    pub c_over_a: f64,
+    /// Triaxiality $T = (1 - (b/a)^2) / (1 - (c/a)^2)$ ($T < 0.33$ oblate, $T > 0.67$ prolate).
+    pub triaxiality: f64,
+    /// Peak circular velocity $v_{\max}$ [km/s] across the rotation curve.
+    pub v_max_kms: f64,
+    /// 48-bin circularity distribution over $\epsilon \in [-1.2, 1.2]$.
+    pub circularity_hist: Vec<CircularityBin>,
+    /// Radial rotation curve and $v/\sigma(R)$ for stars and cold/warm gas.
+    pub rotation_curve: Vec<RotationCurveBin>,
+    pub elapsed_ms: f64,
+}
+
+impl GalaxyKinematicsResult {
+    /// Export summary metrics, circularity histogram, and rotation curve as publication CSV.
+    pub fn to_csv(&self) -> String {
+        let mut out = String::with_capacity(4096);
+        out.push_str("# Cosmic Gas Studio - On-the-Fly Galaxy Kinematics & Morphology\n");
+        out.push_str(&format!("# snapshot,{}\n", self.snapshot_name.replace(',', ";")));
+        out.push_str(&format!("# redshift,{:.4}\n", self.redshift));
+        out.push_str(&format!("# stars_synthesized,{}\n", self.stars_synthesized));
+        out.push_str(&format!("# stellar_mass_msun,{:.6e}\n", self.stellar_mass_msun));
+        out.push_str(&format!("# r_half_star_kpc,{:.4}\n", self.r_half_star_kpc));
+        out.push_str(&format!("# aperture_kpc,{:.4}\n", self.aperture_kpc));
+        out.push_str(&format!("# circ_above_07_frac,{:.6}\n", self.circ_above_07_frac));
+        out.push_str(&format!(
+            "# circ_above_07_minus_below_neg07,{:.6}\n",
+            self.circ_above_07_minus_below_neg07
+        ));
+        out.push_str(&format!(
+            "# circ_twice_below_0_frac,{:.6}\n",
+            self.circ_twice_below_0_frac
+        ));
+        out.push_str(&format!("# kappa_rot,{:.6}\n", self.kappa_rot));
+        out.push_str(&format!("# j_star_kpc_kms,{:.4}\n", self.j_star_kpc_kms));
+        out.push_str(&format!("# b_over_a,{:.6}\n", self.b_over_a));
+        out.push_str(&format!("# c_over_a,{:.6}\n", self.c_over_a));
+        out.push_str(&format!("# triaxiality,{:.6}\n", self.triaxiality));
+        out.push_str("#\n# SECTION: circularity_histogram\n");
+        out.push_str("eps_min,eps_max,eps_center,pdf,mass_frac,count\n");
+        for b in &self.circularity_hist {
+            out.push_str(&format!(
+                "{:.4},{:.4},{:.4},{:.6},{:.6},{}\n",
+                b.eps_min, b.eps_max, b.eps_center, b.pdf, b.mass_frac, b.count
+            ));
+        }
+        out.push_str("#\n# SECTION: rotation_curve\n");
+        out.push_str(
+            "r_min_kpc,r_max_kpc,r_mid_kpc,v_circ_kms,star_v_rot_kms,star_sigma_kms,star_v_over_sigma,star_count,gas_v_rot_kms,gas_sigma_kms,gas_v_over_sigma,gas_count\n",
+        );
+        for b in &self.rotation_curve {
+            let fmt_opt = |v: Option<f64>| {
+                v.map(|x| format!("{x:.4}"))
+                    .unwrap_or_default()
+            };
+            out.push_str(&format!(
+                "{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{},{},{}\n",
+                b.r_min_kpc,
+                b.r_max_kpc,
+                b.r_mid_kpc,
+                b.v_circ_kms,
+                fmt_opt(b.star_v_rot_kms),
+                fmt_opt(b.star_sigma_kms),
+                fmt_opt(b.star_v_over_sigma),
+                b.star_count,
+                fmt_opt(b.gas_v_rot_kms),
+                fmt_opt(b.gas_sigma_kms),
+                fmt_opt(b.gas_v_over_sigma),
+                b.gas_count
+            ));
+        }
+        out
+    }
+}
+
+/// Build an orthonormal right-handed disk basis `(x_hat, y_hat, l_hat)` from an angular momentum unit vector.
+#[inline]
+pub fn orthonormal_disk_basis(l_hat: [f64; 3]) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let ln = norm3(l_hat);
+    let lh = if ln > 1e-12 {
+        [l_hat[0] / ln, l_hat[1] / ln, l_hat[2] / ln]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let ref_vec = if lh[2].abs() < 0.9 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let x_raw = cross3(ref_vec, lh);
+    let xn = norm3(x_raw).max(1e-15);
+    let xh = [x_raw[0] / xn, x_raw[1] / xn, x_raw[2] / xn];
+    let yh = cross3(lh, xh);
+    (xh, yh, lh)
+}
+
+/// Exact Jacobi cyclic eigensolver for a symmetric 3x3 matrix.
+/// Returns eigenvalues sorted descending `lambda_1 >= lambda_2 >= lambda_3`.
+pub fn symmetric_3x3_eigenvalues(mat: [[f64; 3]; 3]) -> [f64; 3] {
+    let mut a = mat;
+    // Symmetrize input defensively
+    a[0][1] = 0.5 * (a[0][1] + a[1][0]);
+    a[1][0] = a[0][1];
+    a[0][2] = 0.5 * (a[0][2] + a[2][0]);
+    a[2][0] = a[0][2];
+    a[1][2] = 0.5 * (a[1][2] + a[2][1]);
+    a[2][1] = a[1][2];
+
+    for _ in 0..50 {
+        // Find largest off-diagonal element
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            p = 0;
+            q = 2;
+            max_off = a[0][2].abs();
+        }
+        if a[1][2].abs() > max_off {
+            p = 1;
+            q = 2;
+            max_off = a[1][2].abs();
+        }
+        if max_off < 1e-15 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        let r = 3 - p - q;
+        let arp = a[r][p];
+        let arq = a[r][q];
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        a[r][p] = c * arp - s * arq;
+        a[p][r] = a[r][p];
+        a[r][q] = s * arp + c * arq;
+        a[q][r] = a[r][q];
+    }
+
+    let mut ev = [a[0][0], a[1][1], a[2][2]];
+    ev.sort_by(|x, y| y.partial_cmp(x).unwrap_or(Ordering::Equal));
+    ev
+}
+
+/// Compute 3D axis ratios `(b/a, c/a, triaxiality)` from the reduced inertia tensor
+/// $I_{\alpha\beta} = \frac{1}{M}\sum m_i \frac{x_{i,\alpha} x_{i,\beta}}{r_i^2}$.
+pub fn compute_reduced_inertia_shape(
+    positions: &[[f64; 3]],
+    masses: &[f64],
+) -> (f64, f64, f64) {
+    let mut tensor = [[0.0_f64; 3]; 3];
+    let mut m_tot = 0.0_f64;
+    for (pos, &m) in positions.iter().zip(masses.iter()) {
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
+        let r2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        if r2 <= 1e-18 || !r2.is_finite() {
+            continue;
+        }
+        let w = m / r2;
+        tensor[0][0] += w * pos[0] * pos[0];
+        tensor[0][1] += w * pos[0] * pos[1];
+        tensor[0][2] += w * pos[0] * pos[2];
+        tensor[1][1] += w * pos[1] * pos[1];
+        tensor[1][2] += w * pos[1] * pos[2];
+        tensor[2][2] += w * pos[2] * pos[2];
+        m_tot += m;
+    }
+    if m_tot <= 0.0 {
+        return (1.0, 1.0, 0.0);
+    }
+    tensor[1][0] = tensor[0][1];
+    tensor[2][0] = tensor[0][2];
+    tensor[2][1] = tensor[1][2];
+    for row in &mut tensor {
+        for v in row.iter_mut() {
+            *v /= m_tot;
+        }
+    }
+    let ev = symmetric_3x3_eigenvalues(tensor);
+    let l1 = ev[0].max(1e-18);
+    let l2 = ev[1].max(0.0);
+    let l3 = ev[2].max(0.0);
+    let ba = (l2 / l1).sqrt().clamp(0.0, 1.0);
+    let ca = (l3 / l1).sqrt().clamp(0.0, 1.0);
+    let denom = 1.0 - ca * ca;
+    let triax = if denom > 1e-9 {
+        ((1.0 - ba * ba) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (ba, ca, triax)
+}
+
+/// Generate a realistic Milky Way / TNG50-like rotating exponential disk + Hernquist bulge
+/// stellar population (`CGS1 v3` `StarParticles` with full velocities, masses, ages, metallicities).
+/// Used by built-in `demo-cgm` / `demo-ism` snapshots and as a fallback when a snapshot lacks
+/// `PartType4` kinematics.
+pub fn synthesize_demo_disk_bulge_stars(
+    num_stars: usize,
+    scale_length_kpc: f64,
+    v_flat_kms: f64,
+    disk_frac: f64,
+    total_stellar_mass_msun: f64,
+    seed: u64,
+) -> StarParticles {
+    let n = num_stars.max(64);
+    let mut rng = SplitMix64::new(seed);
+    let rd = scale_length_kpc.max(0.05);
+    let hz = (0.12 * rd).max(0.01);
+    let r_bulge = 0.28 * rd;
+    let m_star_each = (total_stellar_mass_msun / n as f64) as f32;
+
+    let mut x_kpc = Vec::with_capacity(n);
+    let mut y_kpc = Vec::with_capacity(n);
+    let mut z_kpc = Vec::with_capacity(n);
+    let mut hsml_kpc = Vec::with_capacity(n);
+    let mut lum_g = Vec::with_capacity(n);
+    let mut lum_r = Vec::with_capacity(n);
+    let mut lum_i = Vec::with_capacity(n);
+    let mut vx_kms = Vec::with_capacity(n);
+    let mut vy_kms = Vec::with_capacity(n);
+    let mut vz_kms = Vec::with_capacity(n);
+    let mut mass_msun = Vec::with_capacity(n);
+    let mut age_gyr = Vec::with_capacity(n);
+    let mut metallicity_zsun = Vec::with_capacity(n);
+
+    for _ in 0..n {
+        let is_disk = rng.next_f64() < disk_frac;
+        if is_disk {
+            // Exponential surface density Sigma(R) ~ exp(-R / Rd) -> gamma(2, Rd) sampling
+            let u1 = rng.next_f64().max(1e-7);
+            let u2 = rng.next_f64().max(1e-7);
+            let r_cyl = (rd * (-(u1 * u2).ln())).min(7.0 * rd);
+            let phi = rng.next_f64() * TAU;
+            // sech^2 vertical scale height proxy via Gaussian
+            let z = rng.next_gaussian() * hz;
+            let x = r_cyl * phi.cos();
+            let y = r_cyl * phi.sin();
+
+            // Smooth flat rotation curve matching Milky Way / TNG50 L* disk
+            let v_c = v_flat_kms * (r_cyl / (r_cyl + 0.45 * rd)).sqrt();
+            let sigma_r = (0.14 * v_flat_kms * (-r_cyl / (2.5 * rd)).exp()).max(12.0);
+            let sigma_phi = 0.72 * sigma_r;
+            let sigma_z = 0.55 * sigma_r;
+
+            let v_rad = rng.next_gaussian() * sigma_r;
+            let v_phi = (v_c - 0.03 * v_flat_kms) + rng.next_gaussian() * sigma_phi;
+            let vz = rng.next_gaussian() * sigma_z;
+            let vx = v_rad * phi.cos() - v_phi * phi.sin();
+            let vy = v_rad * phi.sin() + v_phi * phi.cos();
+
+            let age = (1.5 + rng.next_f64() * 6.5).clamp(0.2, 11.0);
+            let met = (1.3 * (-r_cyl / (3.5 * rd)).exp()).clamp(0.2, 2.2);
+            let base_lum = (m_star_each as f64) * 0.85;
+
+            x_kpc.push(x as f32);
+            y_kpc.push(y as f32);
+            z_kpc.push(z as f32);
+            hsml_kpc.push((0.08 * rd).max(0.01) as f32);
+            lum_g.push((base_lum * 1.15) as f32);
+            lum_r.push(base_lum as f32);
+            lum_i.push((base_lum * 0.90) as f32);
+            vx_kms.push(vx as f32);
+            vy_kms.push(vy as f32);
+            vz_kms.push(vz as f32);
+            mass_msun.push(m_star_each);
+            age_gyr.push(age as f32);
+            metallicity_zsun.push(met as f32);
+        } else {
+            // Isotropic dispersion-supported Hernquist/Plummer central bulge
+            let u = rng.next_f64().clamp(1e-5, 0.995);
+            let r = (r_bulge / (u.powf(-2.0 / 3.0) - 1.0).sqrt()).min(4.0 * rd);
+            let cos_t = 2.0 * rng.next_f64() - 1.0;
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let phi = rng.next_f64() * TAU;
+            let x = r * sin_t * phi.cos();
+            let y = r * sin_t * phi.sin();
+            let z = r * cos_t;
+
+            let sigma_b = (0.48 * v_flat_kms) / (1.0 + (r / r_bulge).powi(2)).powf(0.25);
+            let vx = rng.next_gaussian() * sigma_b;
+            let vy = rng.next_gaussian() * sigma_b;
+            let vz = rng.next_gaussian() * sigma_b;
+
+            let age = (8.5 + rng.next_f64() * 4.0).clamp(4.0, 13.4);
+            let met = (1.1 * (1.0 + r / r_bulge).powf(-0.3)).clamp(0.15, 2.5);
+            let base_lum = (m_star_each as f64) * 0.55;
+
+            x_kpc.push(x as f32);
+            y_kpc.push(y as f32);
+            z_kpc.push(z as f32);
+            hsml_kpc.push((0.06 * rd).max(0.01) as f32);
+            lum_g.push((base_lum * 0.72) as f32);
+            lum_r.push(base_lum as f32);
+            lum_i.push((base_lum * 1.25) as f32);
+            vx_kms.push(vx as f32);
+            vy_kms.push(vy as f32);
+            vz_kms.push(vz as f32);
+            mass_msun.push(m_star_each);
+            age_gyr.push(age as f32);
+            metallicity_zsun.push(met as f32);
+        }
+    }
+
+    StarParticles {
+        x_kpc,
+        y_kpc,
+        z_kpc,
+        hsml_kpc,
+        lum_g,
+        lum_r,
+        lum_i,
+        vx_kms,
+        vy_kms,
+        vz_kms,
+        mass_msun,
+        age_gyr,
+        metallicity_zsun,
+    }
+}
+
+/// Infer an analytic NFW dark-matter halo mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and $z$
+/// using Planck 2015 cosmology ($H_0 = 67.74\,\mathrm{km\,s^{-1}\,Mpc^{-1}}$, $\Omega_m = 0.3089$).
+pub fn infer_m200c_from_rvir(rvir_kpc: f64, redshift: f64) -> f64 {
+    if !rvir_kpc.is_finite() || rvir_kpc <= 0.0 {
+        return 0.0;
+    }
+    let z = redshift.max(0.0);
+    let h0_kms_kpc = 67.74e-3; // km/s/kpc
+    let ez2 = 0.3089 * (1.0 + z).powi(3) + 0.6911;
+    let hz = h0_kms_kpc * ez2.sqrt();
+    // rho_crit = 3 H(z)^2 / (8 pi G) in Msun / kpc^3
+    let rho_crit = (3.0 * hz * hz) / (8.0 * std::f64::consts::PI * G_KPC_KMS2_PER_MSUN);
+    (4.0 / 3.0) * std::f64::consts::PI * rvir_kpc.powi(3) * 200.0 * rho_crit
+}
+
+/// Analytic NFW dark-matter enclosed mass $M_{\rm NFW}(<r)$ [$M_\odot$].
+#[inline]
+pub fn nfw_enclosed_mass(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64) -> f64 {
+    if m200c_msun <= 0.0 || r200c_kpc <= 0.0 || r_kpc <= 0.0 {
+        return 0.0;
+    }
+    // Dutton & Maccio (2014) concentration-mass relation at z=0
+    let c200 = (10.0 * (m200c_msun / 1.0e12).max(1e-4).powf(-0.097)).clamp(3.0, 20.0);
+    let rs = r200c_kpc / c200;
+    let x = r_kpc / rs;
+    let f = |u: f64| (1.0 + u).ln() - u / (1.0 + u);
+    let norm = f(c200).max(1e-12);
+    m200c_msun * (f(x) / norm)
+}
+
+/// Cumulative mass profile from discrete baryon particles (gas + stars + BH) + optional NFW DM halo.
+struct EnclosedMassProfile {
+    radii_kpc: Vec<f64>,
+    cum_baryon_msun: Vec<f64>,
+    dm_m200c_msun: f64,
+    dm_r200c_kpc: f64,
+}
+
+impl EnclosedMassProfile {
+    fn build(
+        snap: &GasSnapshot,
+        stars: &StarParticles,
+        center: [f64; 3],
+        dm_m200c_msun: f64,
+        dm_r200c_kpc: f64,
+    ) -> Self {
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(
+            snap.len()
+                + stars.len()
+                + snap.black_holes.as_ref().map_or(0, |b| b.len()),
+        );
+
+        for i in 0..snap.len() {
+            let m = snap.mass_msun[i] as f64;
+            if m > 0.0 && m.is_finite() {
+                let dx = snap.x_kpc[i] as f64 - center[0];
+                let dy = snap.y_kpc[i] as f64 - center[1];
+                let dz = snap.z_kpc[i] as f64 - center[2];
+                let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                if r.is_finite() {
+                    pairs.push((r, m));
+                }
+            }
+        }
+        let has_star_m = stars.mass_msun.len() == stars.len();
+        for i in 0..stars.len() {
+            let m = if has_star_m {
+                stars.mass_msun[i] as f64
+            } else {
+                1.0e5
+            };
+            if m > 0.0 && m.is_finite() {
+                let dx = stars.x_kpc[i] as f64 - center[0];
+                let dy = stars.y_kpc[i] as f64 - center[1];
+                let dz = stars.z_kpc[i] as f64 - center[2];
+                let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                if r.is_finite() {
+                    pairs.push((r, m));
+                }
+            }
+        }
+        if let Some(bhs) = &snap.black_holes {
+            for i in 0..bhs.len() {
+                let m = bhs.mass_msun[i] as f64;
+                if m > 0.0 && m.is_finite() {
+                    let dx = bhs.x_kpc[i] as f64 - center[0];
+                    let dy = bhs.y_kpc[i] as f64 - center[1];
+                    let dz = bhs.z_kpc[i] as f64 - center[2];
+                    let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if r.is_finite() {
+                        pairs.push((r, m));
+                    }
+                }
+            }
+        }
+
+        pairs.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+
+        let mut radii_kpc = Vec::with_capacity(pairs.len());
+        let mut cum_baryon_msun = Vec::with_capacity(pairs.len());
+        let mut acc = 0.0_f64;
+        for (r, m) in pairs {
+            acc += m;
+            radii_kpc.push(r);
+            cum_baryon_msun.push(acc);
+        }
+
+        Self {
+            radii_kpc,
+            cum_baryon_msun,
+            dm_m200c_msun: dm_m200c_msun.max(0.0),
+            dm_r200c_kpc: dm_r200c_kpc.max(1.0),
+        }
+    }
+
+    #[inline]
+    fn mass_enclosed(&self, r_kpc: f64) -> f64 {
+        let m_bar = if self.radii_kpc.is_empty() || r_kpc <= 0.0 {
+            0.0
+        } else {
+            let idx = self.radii_kpc.partition_point(|&rv| rv <= r_kpc);
+            if idx == 0 {
+                0.0
+            } else {
+                self.cum_baryon_msun[idx - 1]
+            }
+        };
+        let m_dm = if self.dm_m200c_msun > 0.0 {
+            nfw_enclosed_mass(r_kpc, self.dm_m200c_msun, self.dm_r200c_kpc)
+        } else {
+            0.0
+        };
+        m_bar + m_dm
+    }
+
+    #[inline]
+    fn v_circ_kms(&self, r_kpc: f64) -> f64 {
+        let r_safe = r_kpc.max(1e-4);
+        let m = self.mass_enclosed(r_safe);
+        (G_KPC_KMS2_PER_MSUN * m / r_safe).max(0.0).sqrt()
+    }
+}
+
+/// Compute stellar center, bulk velocity, disk angular momentum frame, circularity distribution,
+/// TNG `stellar_circs`-compatible metrics, 3D reduced inertia shape, and radial rotation curve.
+pub fn compute_galaxy_kinematics(
+    snap: &GasSnapshot,
+    req: &GalaxyKinematicsRequest,
+) -> GalaxyKinematicsResult {
+    let t0 = Instant::now();
+
+    // Resolve real PartType4 star particles or synthesize realistic disk+bulge kinematics for demos
+    let (stars_owned, stars_synthesized): (Option<StarParticles>, bool) = match &snap.stars {
+        Some(s) if s.has_kinematics() => (None, false),
+        _ => {
+            let is_ism_box = snap.meta.box_size_kpc <= 5.0;
+            let (rd, v_flat, m_star) = if is_ism_box {
+                (0.18 * snap.meta.box_size_kpc.max(0.5), 110.0, 2.5e8)
+            } else {
+                let rvir = snap.meta.rvir_kpc.clamp(40.0, 400.0);
+                let rd = (0.018 * rvir).clamp(1.8, 6.0);
+                let v_flat = (195.0 * (rvir / 200.0)).clamp(90.0, 320.0);
+                let m_star = 4.5e10 * (rvir / 220.0).powi(3);
+                (rd, v_flat, m_star)
+            };
+            (
+                Some(synthesize_demo_disk_bulge_stars(
+                    4_000, rd, v_flat, 0.76, m_star, 0xC65_30B0,
+                )),
+                true,
+            )
+        }
+    };
+    let stars: &StarParticles = match (&snap.stars, &stars_owned) {
+        (_, Some(s)) => s,
+        (Some(s), None) => s,
+        (None, None) => unreachable!(),
+    };
+
+    let n_stars = stars.len();
+    if n_stars == 0 {
+        return empty_kinematics_result(snap, stars_synthesized, t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // 1. Stellar center of mass (2-pass shrinking sphere around origin [0,0,0], since GasSnapshot
+    //    particle arrays are already centered in local halo coordinates while meta.center_kpc records
+    //    the original cosmological box coordinates for provenance).
+    let mut center = [0.0_f64, 0.0, 0.0];
+    let init_r = (0.25 * snap.meta.box_size_kpc).clamp(1.0, 40.0);
+    for r_shrink in [init_r, (0.35 * init_r).max(0.5)] {
+        let r2_max = r_shrink * r_shrink;
+        let (sx, sy, sz, sm) = (0..n_stars)
+            .into_par_iter()
+            .fold(
+                || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+                |mut acc, i| {
+                    let x = stars.x_kpc[i] as f64;
+                    let y = stars.y_kpc[i] as f64;
+                    let z = stars.z_kpc[i] as f64;
+                    let m = stars.mass_msun[i] as f64;
+                    if m > 0.0 && m.is_finite() {
+                        let dx = x - center[0];
+                        let dy = y - center[1];
+                        let dz = z - center[2];
+                        if dx * dx + dy * dy + dz * dz <= r2_max {
+                            acc.0 += m * x;
+                            acc.1 += m * y;
+                            acc.2 += m * z;
+                            acc.3 += m;
+                        }
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || (0.0, 0.0, 0.0, 0.0),
+                |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+            );
+        if sm > 0.0 {
+            center = [sx / sm, sy / sm, sz / sm];
+        }
+    }
+
+    // 2. Compute stellar half-mass radius R_{1/2,*} within galaxy bound radius
+    let r_bound = (0.35 * snap.meta.rvir_kpc)
+        .max(0.45 * snap.meta.box_size_kpc.min(100.0))
+        .clamp(0.4, 120.0);
+    let mut star_rm: Vec<(f64, f64)> = (0..n_stars)
+        .into_par_iter()
+        .filter_map(|i| {
+            let m = stars.mass_msun[i] as f64;
+            if !m.is_finite() || m <= 0.0 {
+                return None;
+            }
+            let dx = stars.x_kpc[i] as f64 - center[0];
+            let dy = stars.y_kpc[i] as f64 - center[1];
+            let dz = stars.z_kpc[i] as f64 - center[2];
+            let r = (dx * dx + dy * dy + dz * dz).sqrt();
+            if r.is_finite() && r <= r_bound {
+                Some((r, m))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if star_rm.is_empty() {
+        // Fall back to all stars if none fell inside r_bound
+        star_rm = (0..n_stars)
+            .filter_map(|i| {
+                let m = stars.mass_msun[i] as f64;
+                if !m.is_finite() || m <= 0.0 {
+                    return None;
+                }
+                let dx = stars.x_kpc[i] as f64 - center[0];
+                let dy = stars.y_kpc[i] as f64 - center[1];
+                let dz = stars.z_kpc[i] as f64 - center[2];
+                Some(((dx * dx + dy * dy + dz * dz).sqrt(), m))
+            })
+            .collect();
+    }
+    star_rm.par_sort_unstable_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+    let stellar_mass_msun: f64 = star_rm.iter().map(|&(_, m)| m).sum();
+    let half_target = 0.5 * stellar_mass_msun;
+    let mut cum_m = 0.0_f64;
+    let mut r_half_star_kpc = 1.0_f64;
+    for &(r, m) in &star_rm {
+        cum_m += m;
+        if cum_m >= half_target {
+            r_half_star_kpc = r.max(1e-3);
+            break;
+        }
+    }
+
+    // 3. Aperture & stellar bulk velocity within 2 * R_half (or user-requested aperture)
+    let aperture_kpc = req
+        .aperture_kpc
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or_else(|| (2.0 * r_half_star_kpc).clamp(0.15, 60.0));
+    let ap2 = aperture_kpc * aperture_kpc;
+
+    let (svx, svy, svz, sm_ap) = (0..n_stars)
+        .into_par_iter()
+        .fold(
+            || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+            |mut acc, i| {
+                let m = stars.mass_msun[i] as f64;
+                if m > 0.0 && m.is_finite() {
+                    let dx = stars.x_kpc[i] as f64 - center[0];
+                    let dy = stars.y_kpc[i] as f64 - center[1];
+                    let dz = stars.z_kpc[i] as f64 - center[2];
+                    if dx * dx + dy * dy + dz * dz <= ap2 {
+                        acc.0 += m * (stars.vx_kms[i] as f64);
+                        acc.1 += m * (stars.vy_kms[i] as f64);
+                        acc.2 += m * (stars.vz_kms[i] as f64);
+                        acc.3 += m;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (0.0, 0.0, 0.0, 0.0),
+            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+        );
+    let bulk_vel = if sm_ap > 0.0 {
+        [svx / sm_ap, svy / sm_ap, svz / sm_ap]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    // 4. Stellar angular momentum L_* within aperture -> orthonormal disk frame (x_hat, y_hat, l_hat)
+    let (lx, ly, lz, m_ap_total) = (0..n_stars)
+        .into_par_iter()
+        .fold(
+            || (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64),
+            |mut acc, i| {
+                let m = stars.mass_msun[i] as f64;
+                if m > 0.0 && m.is_finite() {
+                    let rx = stars.x_kpc[i] as f64 - center[0];
+                    let ry = stars.y_kpc[i] as f64 - center[1];
+                    let rz = stars.z_kpc[i] as f64 - center[2];
+                    if rx * rx + ry * ry + rz * rz <= ap2 {
+                        let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
+                        let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
+                        let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
+                        acc.0 += m * (ry * vz - rz * vy);
+                        acc.1 += m * (rz * vx - rx * vz);
+                        acc.2 += m * (rx * vy - ry * vx);
+                        acc.3 += m;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(
+            || (0.0, 0.0, 0.0, 0.0),
+            |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
+        );
+    let l_mag = (lx * lx + ly * ly + lz * lz).sqrt();
+    let j_star_kpc_kms = if m_ap_total > 0.0 {
+        l_mag / m_ap_total
+    } else {
+        0.0
+    };
+    let l_raw = if l_mag > 1e-12 {
+        [lx / l_mag, ly / l_mag, lz / l_mag]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let (x_hat, y_hat, l_hat) = orthonormal_disk_basis(l_raw);
+
+    // 5. Enclosed total mass profile M_enc(<r) = M_baryons(<r) + M_DM_NFW(<r)
+    let dm_m200c_used_msun = match req.m200c_msun {
+        Some(m) if m.is_finite() && m >= 0.0 => m,
+        _ => {
+            if snap.meta.rvir_kpc > 15.0 && !snap.is_empty() {
+                // Infer halo virial mass from R200c minus baryonic fraction (f_b = 0.157)
+                infer_m200c_from_rvir(snap.meta.rvir_kpc, snap.meta.redshift) * (1.0 - 0.157)
+            } else {
+                0.0
+            }
+        }
+    };
+    let dm_r200c_kpc = snap.meta.rvir_kpc.max(50.0);
+    let mass_profile = EnclosedMassProfile::build(snap, stars, center, dm_m200c_used_msun, dm_r200c_kpc);
+
+    // 6. Parallel per-star circularities, kappa_rot, histogram, and reduced inertia tensor
+    struct StarFoldAcc {
+        hist_mass: [f64; CIRC_HIST_BINS],
+        hist_count: [usize; CIRC_HIST_BINS],
+        m_total: f64,
+        m_above_07: f64,
+        m_below_neg07: f64,
+        m_below_0: f64,
+        k_tot: f64,
+        k_rot: f64,
+        n_ap: usize,
+        inertia: [[f64; 3]; 3],
+        inertia_m: f64,
+    }
+    impl Default for StarFoldAcc {
+        fn default() -> Self {
+            Self {
+                hist_mass: [0.0; CIRC_HIST_BINS],
+                hist_count: [0; CIRC_HIST_BINS],
+                m_total: 0.0,
+                m_above_07: 0.0,
+                m_below_neg07: 0.0,
+                m_below_0: 0.0,
+                k_tot: 0.0,
+                k_rot: 0.0,
+                n_ap: 0,
+                inertia: [[0.0; 3]; 3],
+                inertia_m: 0.0,
+            }
+        }
+    }
+
+    let bin_width = (CIRC_HIST_MAX - CIRC_HIST_MIN) / (CIRC_HIST_BINS as f64);
+    let acc = (0..n_stars)
+        .into_par_iter()
+        .fold(StarFoldAcc::default, |mut a, i| {
+            let m = stars.mass_msun[i] as f64;
+            if !m.is_finite() || m <= 0.0 {
+                return a;
+            }
+            let rx = stars.x_kpc[i] as f64 - center[0];
+            let ry = stars.y_kpc[i] as f64 - center[1];
+            let rz = stars.z_kpc[i] as f64 - center[2];
+            let r2 = rx * rx + ry * ry + rz * rz;
+            if r2 > ap2 || r2 <= 1e-12 {
+                return a;
+            }
+            let r = r2.sqrt();
+            let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
+            let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
+            let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
+
+            // Disk-frame coordinates
+            let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
+            let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
+            let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
+
+            // Reduced 3D inertia tensor in disk frame (eigenvalues are rotation-invariant)
+            let w_in = m / r2;
+            a.inertia[0][0] += w_in * xd * xd;
+            a.inertia[0][1] += w_in * xd * yd;
+            a.inertia[0][2] += w_in * xd * zd;
+            a.inertia[1][1] += w_in * yd * yd;
+            a.inertia[1][2] += w_in * yd * zd;
+            a.inertia[2][2] += w_in * zd * zd;
+            a.inertia_m += m;
+
+            // Specific angular momentum projected onto disk normal
+            let jx = ry * vz - rz * vy;
+            let jy = rz * vx - rx * vz;
+            let jz_vec = rx * vy - ry * vx;
+            let j_z = jx * l_hat[0] + jy * l_hat[1] + jz_vec * l_hat[2];
+
+            let v_circ = mass_profile.v_circ_kms(r);
+            let j_circ = (r * v_circ).max(1e-9);
+            let eps = (j_z / j_circ).clamp(-1.5, 1.5);
+
+            a.m_total += m;
+            a.n_ap += 1;
+            if eps > 0.7 {
+                a.m_above_07 += m;
+            }
+            if eps < -0.7 {
+                a.m_below_neg07 += m;
+            }
+            if eps < 0.0 {
+                a.m_below_0 += m;
+            }
+
+            // Sales+10 kappa_rot = (1/K) * sum(0.5 * m * (j_z / R)^2)
+            let v2 = vx * vx + vy * vy + vz * vz;
+            a.k_tot += 0.5 * m * v2;
+            let r_cyl = (xd * xd + yd * yd).sqrt();
+            if r_cyl > 1e-6 {
+                let v_rot_i = j_z / r_cyl;
+                // Only co-rotating kinetic energy contributes (or squared rotational speed per Sales+10:
+                // Sales+10 Eq. 1 uses (j_z / R)^2 which is invariant to sign, though standard TNG uses (j_z/R)^2)
+                a.k_rot += 0.5 * m * v_rot_i * v_rot_i;
+            }
+
+            if (CIRC_HIST_MIN..=CIRC_HIST_MAX).contains(&eps) {
+                let bin = (((eps - CIRC_HIST_MIN) / bin_width).floor() as usize)
+                    .min(CIRC_HIST_BINS - 1);
+                a.hist_mass[bin] += m;
+                a.hist_count[bin] += 1;
+            }
+
+            a
+        })
+        .reduce(StarFoldAcc::default, |mut a, b| {
+            for k in 0..CIRC_HIST_BINS {
+                a.hist_mass[k] += b.hist_mass[k];
+                a.hist_count[k] += b.hist_count[k];
+            }
+            a.m_total += b.m_total;
+            a.m_above_07 += b.m_above_07;
+            a.m_below_neg07 += b.m_below_neg07;
+            a.m_below_0 += b.m_below_0;
+            a.k_tot += b.k_tot;
+            a.k_rot += b.k_rot;
+            a.n_ap += b.n_ap;
+            for r in 0..3 {
+                for c in 0..3 {
+                    a.inertia[r][c] += b.inertia[r][c];
+                }
+            }
+            a.inertia_m += b.inertia_m;
+            a
+        });
+
+    let m_norm = acc.m_total.max(1e-30);
+    let circ_above_07_frac = (acc.m_above_07 / m_norm).clamp(0.0, 1.0);
+    let circ_below_neg07_frac = (acc.m_below_neg07 / m_norm).clamp(0.0, 1.0);
+    let circ_above_07_minus_below_neg07 = (circ_above_07_frac - circ_below_neg07_frac).clamp(-1.0, 1.0);
+    let circ_twice_below_0_frac = (2.0 * acc.m_below_0 / m_norm).clamp(0.0, 1.0);
+    let kappa_rot = if acc.k_tot > 0.0 {
+        (acc.k_rot / acc.k_tot).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Solve reduced 3D inertia tensor eigenvalues
+    let (b_over_a, c_over_a, triaxiality) = if acc.inertia_m > 0.0 {
+        let mut t = acc.inertia;
+        t[1][0] = t[0][1];
+        t[2][0] = t[0][2];
+        t[2][1] = t[1][2];
+        for row in &mut t {
+            for v in row.iter_mut() {
+                *v /= acc.inertia_m;
+            }
+        }
+        let ev = symmetric_3x3_eigenvalues(t);
+        let l1 = ev[0].max(1e-18);
+        let l2 = ev[1].max(0.0);
+        let l3 = ev[2].max(0.0);
+        let ba = (l2 / l1).sqrt().clamp(0.0, 1.0);
+        let ca = (l3 / l1).sqrt().clamp(0.0, 1.0);
+        let denom = 1.0 - ca * ca;
+        let triax = if denom > 1e-9 {
+            ((1.0 - ba * ba) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (ba, ca, triax)
+    } else {
+        (1.0, 1.0, 0.0)
+    };
+
+    let hist_mass_sum: f64 = acc.hist_mass.iter().sum::<f64>().max(1e-30);
+    let mut circularity_hist = Vec::with_capacity(CIRC_HIST_BINS);
+    for k in 0..CIRC_HIST_BINS {
+        let eps_min = CIRC_HIST_MIN + (k as f64) * bin_width;
+        let eps_max = eps_min + bin_width;
+        let mass_frac = acc.hist_mass[k] / hist_mass_sum;
+        circularity_hist.push(CircularityBin {
+            eps_min,
+            eps_max,
+            eps_center: 0.5 * (eps_min + eps_max),
+            pdf: mass_frac / bin_width,
+            mass_frac,
+            count: acc.hist_count[k],
+        });
+    }
+
+    // 7. Radial rotation curve & v/sigma(R) for stars and cold/warm gas
+    let n_rbins = req
+        .radial_bins
+        .unwrap_or(DEFAULT_ROT_CURVE_BINS)
+        .clamp(6, 60);
+    let r_max_rot = if snap.meta.box_size_kpc <= 5.0 {
+        0.5 * snap.meta.box_size_kpc.max(0.4)
+    } else {
+        (2.5 * r_half_star_kpc).clamp(15.0, 30.0)
+    };
+    let z_disk_cut = (0.35 * r_max_rot).clamp(0.25, 10.0);
+    let dr = r_max_rot / (n_rbins as f64);
+
+    #[derive(Clone, Default)]
+    struct RotBinAcc {
+        m: f64,
+        v_r: f64,
+        v_r2: f64,
+        v_phi: f64,
+        v_phi2: f64,
+        v_z: f64,
+        v_z2: f64,
+        count: usize,
+    }
+    impl RotBinAcc {
+        #[inline]
+        fn push(&mut self, m: f64, vr: f64, vphi: f64, vz: f64) {
+            self.m += m;
+            self.v_r += m * vr;
+            self.v_r2 += m * vr * vr;
+            self.v_phi += m * vphi;
+            self.v_phi2 += m * vphi * vphi;
+            self.v_z += m * vz;
+            self.v_z2 += m * vz * vz;
+            self.count += 1;
+        }
+        fn finalize(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
+            if self.count < 3 || self.m <= 0.0 {
+                return (None, None, None);
+            }
+            let mr = self.v_r / self.m;
+            let mp = self.v_phi / self.m;
+            let mz = self.v_z / self.m;
+            let var_r = (self.v_r2 / self.m - mr * mr).max(0.0);
+            let var_p = (self.v_phi2 / self.m - mp * mp).max(0.0);
+            let var_z = (self.v_z2 / self.m - mz * mz).max(0.0);
+            let sigma_1d = ((var_r + var_p + var_z) / 3.0).sqrt();
+            let v_over_sig = if sigma_1d > 1e-3 {
+                Some(mp.abs() / sigma_1d)
+            } else {
+                None
+            };
+            (Some(mp), Some(sigma_1d), v_over_sig)
+        }
+    }
+
+    let star_bins = (0..n_stars)
+        .into_par_iter()
+        .fold(
+            || vec![RotBinAcc::default(); n_rbins],
+            |mut bins, i| {
+                let m = stars.mass_msun[i] as f64;
+                if !m.is_finite() || m <= 0.0 {
+                    return bins;
+                }
+                let rx = stars.x_kpc[i] as f64 - center[0];
+                let ry = stars.y_kpc[i] as f64 - center[1];
+                let rz = stars.z_kpc[i] as f64 - center[2];
+                let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
+                let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
+                let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
+                if zd.abs() > z_disk_cut {
+                    return bins;
+                }
+                let rc = (xd * xd + yd * yd).sqrt();
+                if rc <= 1e-6 || rc >= r_max_rot {
+                    return bins;
+                }
+                let vx = stars.vx_kms[i] as f64 - bulk_vel[0];
+                let vy = stars.vy_kms[i] as f64 - bulk_vel[1];
+                let vz = stars.vz_kms[i] as f64 - bulk_vel[2];
+                let vxd = vx * x_hat[0] + vy * x_hat[1] + vz * x_hat[2];
+                let vyd = vx * y_hat[0] + vy * y_hat[1] + vz * y_hat[2];
+                let vzd = vx * l_hat[0] + vy * l_hat[1] + vz * l_hat[2];
+                let vr = (xd * vxd + yd * vyd) / rc;
+                let vphi = (xd * vyd - yd * vxd) / rc;
+                let b = ((rc / dr).floor() as usize).min(n_rbins - 1);
+                bins[b].push(m, vr, vphi, vzd);
+                bins
+            },
+        )
+        .reduce(
+            || vec![RotBinAcc::default(); n_rbins],
+            |mut a, b| {
+                for k in 0..n_rbins {
+                    a[k].m += b[k].m;
+                    a[k].v_r += b[k].v_r;
+                    a[k].v_r2 += b[k].v_r2;
+                    a[k].v_phi += b[k].v_phi;
+                    a[k].v_phi2 += b[k].v_phi2;
+                    a[k].v_z += b[k].v_z;
+                    a[k].v_z2 += b[k].v_z2;
+                    a[k].count += b[k].count;
+                }
+                a
+            },
+        );
+
+    let gas_bins = (0..snap.len())
+        .into_par_iter()
+        .fold(
+            || vec![RotBinAcc::default(); n_rbins],
+            |mut bins, i| {
+                let t = snap.temp_k[i] as f64;
+                if t > 1.0e5 {
+                    return bins;
+                }
+                let m = snap.mass_msun[i] as f64;
+                if !m.is_finite() || m <= 0.0 {
+                    return bins;
+                }
+                let rx = snap.x_kpc[i] as f64 - center[0];
+                let ry = snap.y_kpc[i] as f64 - center[1];
+                let rz = snap.z_kpc[i] as f64 - center[2];
+                let xd = rx * x_hat[0] + ry * x_hat[1] + rz * x_hat[2];
+                let yd = rx * y_hat[0] + ry * y_hat[1] + rz * y_hat[2];
+                let zd = rx * l_hat[0] + ry * l_hat[1] + rz * l_hat[2];
+                if zd.abs() > z_disk_cut {
+                    return bins;
+                }
+                let rc = (xd * xd + yd * yd).sqrt();
+                if rc <= 1e-6 || rc >= r_max_rot {
+                    return bins;
+                }
+                let vx = snap.vx_kms[i] as f64 - bulk_vel[0];
+                let vy = snap.vy_kms[i] as f64 - bulk_vel[1];
+                let vz = snap.vz_kms[i] as f64 - bulk_vel[2];
+                let vxd = vx * x_hat[0] + vy * x_hat[1] + vz * x_hat[2];
+                let vyd = vx * y_hat[0] + vy * y_hat[1] + vz * y_hat[2];
+                let vzd = vx * l_hat[0] + vy * l_hat[1] + vz * l_hat[2];
+                let vr = (xd * vxd + yd * vyd) / rc;
+                let vphi = (xd * vyd - yd * vxd) / rc;
+                let b = ((rc / dr).floor() as usize).min(n_rbins - 1);
+                bins[b].push(m, vr, vphi, vzd);
+                bins
+            },
+        )
+        .reduce(
+            || vec![RotBinAcc::default(); n_rbins],
+            |mut a, b| {
+                for k in 0..n_rbins {
+                    a[k].m += b[k].m;
+                    a[k].v_r += b[k].v_r;
+                    a[k].v_r2 += b[k].v_r2;
+                    a[k].v_phi += b[k].v_phi;
+                    a[k].v_phi2 += b[k].v_phi2;
+                    a[k].v_z += b[k].v_z;
+                    a[k].v_z2 += b[k].v_z2;
+                    a[k].count += b[k].count;
+                }
+                a
+            },
+        );
+
+    let mut rotation_curve = Vec::with_capacity(n_rbins);
+    let mut v_max_kms = 0.0_f64;
+    for k in 0..n_rbins {
+        let r_min_kpc = (k as f64) * dr;
+        let r_max_kpc = r_min_kpc + dr;
+        let r_mid_kpc = 0.5 * (r_min_kpc + r_max_kpc);
+        let v_circ_kms = mass_profile.v_circ_kms(r_mid_kpc);
+        if v_circ_kms > v_max_kms {
+            v_max_kms = v_circ_kms;
+        }
+        let (sv, ss, svs) = star_bins[k].finalize();
+        let (gv, gs, gvs) = gas_bins[k].finalize();
+        rotation_curve.push(RotationCurveBin {
+            r_min_kpc,
+            r_max_kpc,
+            r_mid_kpc,
+            v_circ_kms,
+            star_v_rot_kms: sv,
+            star_sigma_kms: ss,
+            star_v_over_sigma: svs,
+            star_count: star_bins[k].count,
+            gas_v_rot_kms: gv,
+            gas_sigma_kms: gs,
+            gas_v_over_sigma: gvs,
+            gas_count: gas_bins[k].count,
+        });
+    }
+
+    GalaxyKinematicsResult {
+        snapshot_name: snap.meta.name.clone(),
+        redshift: snap.meta.redshift,
+        stars_synthesized,
+        num_stars_total: n_stars,
+        num_stars_aperture: acc.n_ap,
+        stellar_mass_msun,
+        stellar_mass_aperture_msun: acc.m_total,
+        r_half_star_kpc,
+        aperture_kpc,
+        dm_m200c_used_msun,
+        center_kpc: center,
+        bulk_vel_kms: bulk_vel,
+        l_hat,
+        x_hat,
+        y_hat,
+        circ_above_07_frac,
+        circ_above_07_minus_below_neg07,
+        circ_twice_below_0_frac,
+        kappa_rot,
+        j_star_kpc_kms,
+        b_over_a,
+        c_over_a,
+        triaxiality,
+        v_max_kms,
+        circularity_hist,
+        rotation_curve,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn empty_kinematics_result(
+    snap: &GasSnapshot,
+    stars_synthesized: bool,
+    elapsed_ms: f64,
+) -> GalaxyKinematicsResult {
+    let bin_width = (CIRC_HIST_MAX - CIRC_HIST_MIN) / (CIRC_HIST_BINS as f64);
+    let circularity_hist = (0..CIRC_HIST_BINS)
+        .map(|k| {
+            let eps_min = CIRC_HIST_MIN + (k as f64) * bin_width;
+            let eps_max = eps_min + bin_width;
+            CircularityBin {
+                eps_min,
+                eps_max,
+                eps_center: 0.5 * (eps_min + eps_max),
+                pdf: 0.0,
+                mass_frac: 0.0,
+                count: 0,
+            }
+        })
+        .collect();
+    GalaxyKinematicsResult {
+        snapshot_name: snap.meta.name.clone(),
+        redshift: snap.meta.redshift,
+        stars_synthesized,
+        num_stars_total: 0,
+        num_stars_aperture: 0,
+        stellar_mass_msun: 0.0,
+        stellar_mass_aperture_msun: 0.0,
+        r_half_star_kpc: 0.0,
+        aperture_kpc: 0.0,
+        dm_m200c_used_msun: 0.0,
+        center_kpc: snap.meta.center_kpc,
+        bulk_vel_kms: [0.0, 0.0, 0.0],
+        l_hat: snap.meta.lhat,
+        x_hat: snap.meta.xhat,
+        y_hat: snap.meta.yhat,
+        circ_above_07_frac: 0.0,
+        circ_above_07_minus_below_neg07: 0.0,
+        circ_twice_below_0_frac: 0.0,
+        kappa_rot: 0.0,
+        j_star_kpc_kms: 0.0,
+        b_over_a: 1.0,
+        c_over_a: 1.0,
+        triaxiality: 0.0,
+        v_max_kms: 0.0,
+        circularity_hist,
+        rotation_curve: Vec::new(),
+        elapsed_ms,
+    }
+}
+
+#[inline]
+fn norm3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{SimFormat, SnapshotMeta};
+
+    fn make_empty_gas_snap(stars: StarParticles, rvir_kpc: f64) -> GasSnapshot {
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "synthetic-test".into(),
+                format: SimFormat::Synthetic,
+                num_cells: 0,
+                redshift: 0.0,
+                box_size_kpc: 100.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: Vec::new(),
+            y_kpc: Vec::new(),
+            z_kpc: Vec::new(),
+            vx_kms: Vec::new(),
+            vy_kms: Vec::new(),
+            vz_kms: Vec::new(),
+            nh_cm3: Vec::new(),
+            temp_k: Vec::new(),
+            metallicity_zsun: Vec::new(),
+            hsml_kpc: Vec::new(),
+            mass_msun: Vec::new(),
+            x_hi: Vec::new(),
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: Some(stars),
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn analytical_thin_rotating_exponential_disk_kinematics() {
+        // 5,000 stars in a cold thin exponential disk (Rd = 4 kpc, hz = 0.25 kpc)
+        // orbiting self-consistently in its own enclosed stellar potential (m200c = 0).
+        let n = 5_000usize;
+        let rd = 4.0_f64;
+        let hz = 0.25_f64;
+        let m_tot = 5.0e10_f64;
+        let m_each = m_tot / n as f64;
+        let mut rng = SplitMix64::new(2026_3001);
+
+        let mut radii = Vec::with_capacity(n);
+        let mut pos = Vec::with_capacity(n);
+        for _ in 0..n {
+            let u1 = rng.next_f64().max(1e-7);
+            let u2 = rng.next_f64().max(1e-7);
+            let r_cyl = (rd * (-(u1 * u2).ln())).min(25.0);
+            let phi = rng.next_f64() * TAU;
+            let z = rng.next_gaussian() * hz;
+            let x = r_cyl * phi.cos();
+            let y = r_cyl * phi.sin();
+            let r3d = (x * x + y * y + z * z).sqrt();
+            radii.push(r3d);
+            pos.push((x, y, z, phi, r3d));
+        }
+        let mut sorted_r = radii.clone();
+        sorted_r.sort_by(|a, b| a.partial_cmp(b).unwrap());
+
+        let mut stars = StarParticles::default();
+        for (x, y, z, phi, r3d) in pos {
+            let idx = sorted_r.partition_point(|&rv| rv <= r3d).max(1);
+            let m_enc = (idx as f64) * m_each;
+            let v_circ = (G_KPC_KMS2_PER_MSUN * m_enc / r3d.max(1e-3)).sqrt();
+            let vx = -v_circ * phi.sin() + rng.next_gaussian() * 8.0;
+            let vy = v_circ * phi.cos() + rng.next_gaussian() * 8.0;
+            let vz = rng.next_gaussian() * 6.0;
+
+            stars.x_kpc.push(x as f32);
+            stars.y_kpc.push(y as f32);
+            stars.z_kpc.push(z as f32);
+            stars.hsml_kpc.push(0.2);
+            stars.lum_g.push(1.0);
+            stars.lum_r.push(1.0);
+            stars.lum_i.push(1.0);
+            stars.vx_kms.push(vx as f32);
+            stars.vy_kms.push(vy as f32);
+            stars.vz_kms.push(vz as f32);
+            stars.mass_msun.push(m_each as f32);
+            stars.age_gyr.push(3.0);
+            stars.metallicity_zsun.push(1.0);
+        }
+
+        let snap = make_empty_gas_snap(stars, 200.0);
+        let res = compute_galaxy_kinematics(
+            &snap,
+            &GalaxyKinematicsRequest {
+                aperture_kpc: Some(25.0),
+                m200c_msun: Some(0.0),
+                radial_bins: Some(16),
+            },
+        );
+
+        assert!(!res.stars_synthesized);
+        assert!(
+            res.circ_above_07_frac > 0.85,
+            "thin disk f_disk should exceed 0.85, got {:.4}",
+            res.circ_above_07_frac
+        );
+        assert!(
+            res.kappa_rot > 0.80,
+            "thin disk kappa_rot should exceed 0.80, got {:.4}",
+            res.kappa_rot
+        );
+        assert!(
+            res.c_over_a < 0.25,
+            "thin disk c/a should be < 0.25, got {:.4}",
+            res.c_over_a
+        );
+        assert!(
+            res.b_over_a > 0.90,
+            "axisymmetric disk b/a should be > 0.90, got {:.4}",
+            res.b_over_a
+        );
+        assert!(res.l_hat[2].abs() > 0.99);
+        assert_eq!(res.circularity_hist.len(), CIRC_HIST_BINS);
+        let csv = res.to_csv();
+        assert!(csv.contains("SECTION: circularity_histogram"));
+        assert!(csv.contains("SECTION: rotation_curve"));
+    }
+
+    #[test]
+    fn analytical_isotropic_plummer_sphere_kinematics() {
+        // 5,000 stars in an isotropic Plummer sphere (a = 3.0 kpc, M = 5e10 Msun)
+        // with isotropic velocity dispersion sigma^2(r) = G M / (6 sqrt(r^2 + a^2)).
+        let n = 5_000usize;
+        let a_scale = 3.0_f64;
+        let m_tot = 5.0e10_f64;
+        let m_each = m_tot / n as f64;
+        let mut rng = SplitMix64::new(2026_3002);
+
+        let mut stars = StarParticles::default();
+        for _ in 0..n {
+            let u = rng.next_f64().clamp(1e-5, 0.992);
+            let r = (a_scale / (u.powf(-2.0 / 3.0) - 1.0).sqrt()).min(35.0);
+            let cos_t = 2.0 * rng.next_f64() - 1.0;
+            let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+            let phi = rng.next_f64() * TAU;
+            let x = r * sin_t * phi.cos();
+            let y = r * sin_t * phi.sin();
+            let z = r * cos_t;
+
+            let sigma = (G_KPC_KMS2_PER_MSUN * m_tot / (6.0 * (r * r + a_scale * a_scale).sqrt()))
+                .sqrt();
+            let vx = rng.next_gaussian() * sigma;
+            let vy = rng.next_gaussian() * sigma;
+            let vz = rng.next_gaussian() * sigma;
+
+            stars.x_kpc.push(x as f32);
+            stars.y_kpc.push(y as f32);
+            stars.z_kpc.push(z as f32);
+            stars.hsml_kpc.push(0.2);
+            stars.lum_g.push(1.0);
+            stars.lum_r.push(1.0);
+            stars.lum_i.push(1.0);
+            stars.vx_kms.push(vx as f32);
+            stars.vy_kms.push(vy as f32);
+            stars.vz_kms.push(vz as f32);
+            stars.mass_msun.push(m_each as f32);
+            stars.age_gyr.push(10.0);
+            stars.metallicity_zsun.push(0.8);
+        }
+
+        let snap = make_empty_gas_snap(stars, 200.0);
+        let res = compute_galaxy_kinematics(
+            &snap,
+            &GalaxyKinematicsRequest {
+                aperture_kpc: Some(30.0),
+                m200c_msun: Some(0.0),
+                radial_bins: Some(16),
+            },
+        );
+
+        assert!(
+            res.circ_above_07_frac < 0.15,
+            "Plummer sphere f_disk should be < 0.15, got {:.4}",
+            res.circ_above_07_frac
+        );
+        assert!(
+            res.b_over_a > 0.85,
+            "Plummer sphere b/a should be > 0.85, got {:.4}",
+            res.b_over_a
+        );
+        assert!(
+            res.c_over_a > 0.85,
+            "Plummer sphere c/a should be > 0.85, got {:.4}",
+            res.c_over_a
+        );
+        assert!(
+            res.circ_twice_below_0_frac > 0.80,
+            "Plummer sphere f_bulge should be > 0.80, got {:.4}",
+            res.circ_twice_below_0_frac
+        );
+    }
+
+    #[test]
+    fn demo_cgm_works_out_of_the_box() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(12_000)).unwrap();
+        let res = compute_galaxy_kinematics(&snap, &GalaxyKinematicsRequest::default());
+        assert!(res.num_stars_aperture > 100);
+        assert!(res.circ_above_07_frac > 0.25 && res.circ_above_07_frac < 0.99);
+        assert!(res.kappa_rot > 0.35);
+        assert!(res.c_over_a > 0.05 && res.c_over_a < 0.9);
+        assert!(!res.rotation_curve.is_empty());
+    }
+}

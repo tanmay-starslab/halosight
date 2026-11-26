@@ -36,8 +36,11 @@ export interface TopHeaderActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenIfuViewer?: () => void;
+  onOpenMorphEnv?: () => void;
+  onOpenMultiMessenger?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -209,11 +212,20 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer">
                 <span>Catalog Scaling Explorer</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-disk-ism">
+                <span>Disk Kinematics &amp; HI/H2 Lab</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-ifu-viewer">
                 <span>3D FITS IFU Moment-Map Viewer</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
+                <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-multimessenger">
+                <span>Multi-Messenger &amp; X-Ray Studio</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -294,6 +306,14 @@ export class TopHeader {
           <button class="segmented-btn" data-layout="3d" title="3D Focus (Alt+2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (Alt+3)">Spectra</button>
         </div>
+
+        <button
+          type="button"
+          class="header-pill-btn"
+          data-cmd="open-disk-ism"
+          title="Disk Kinematics, Stellar Circularities &amp; HI/H2 Kennicutt-Schmidt Lab"
+          aria-label="Disk and ISM Lab"
+        >Disk/ISM</button>
 
         <button
           type="button"
@@ -695,11 +715,20 @@ export class TopHeader {
       case 'open-scaling-explorer':
         this.actions.onOpenScalingExplorer?.();
         break;
+      case 'open-disk-ism':
+        this.actions.onOpenDiskIsm?.();
+        break;
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
         break;
       case 'open-ifu-viewer':
         this.actions.onOpenIfuViewer?.();
+        break;
+      case 'open-morph-env':
+        this.actions.onOpenMorphEnv?.();
+        break;
+      case 'open-multimessenger':
+        this.actions.onOpenMultiMessenger?.();
         break;
       case 'help-docs':
       case 'help-about':

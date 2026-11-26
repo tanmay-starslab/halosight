@@ -1,0 +1,667 @@
+//! Axum HTTP handlers for Wave 31B:
+//! - `POST /api/projections/map` — Rayon-parallel 2D Multi-Messenger Sky Projection Maps
+//! - `POST /api/projections/fits` — Standards-compliant 2D FITS/WCS binary export
+//! - `POST /api/xray/microcalorimeter` — Mock X-Ray Microcalorimeter Synthesizer (XRISM Resolve,
+//!   Athena X-IFU, LEM, eROSITA, Chandra ACIS) + exact beam SALSA multi-messenger readout.
+
+use crate::{AppState, LoadedSnapshot};
+use axum::{
+    extract::State,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    projections::{
+        export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionCamera,
+        ProjectionConfig, ProjectionMapKind,
+    },
+    raycast::{RaySpec, SpatialIndex},
+    snapshot::GasSnapshot,
+    xray::{
+        extract_beam_cells, synthesize_xray_microcalorimeter, XrayInstrument, XrayLineComplex,
+        XrayLineMarker, XraySynthesisConfig, KPC3_TO_CM3, MSUN_G, M_P_G, X_HYDROGEN,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+
+const DEMO_PROJECTION_CELLS: usize = 40_000;
+
+static DEMO_ICM_SNAP: OnceLock<Arc<LoadedSnapshot>> = OnceLock::new();
+static DEMO_CGM_SNAP: OnceLock<Arc<LoadedSnapshot>> = OnceLock::new();
+
+/// Calibrate synthetic demo snapshot cell masses to exact local radial-shell Voronoi volumes
+/// so 2D mass-conserving sky projections match 3D SALSA Voronoi sightlines across all radii.
+fn calibrate_synthetic_cell_volumes(snap: &mut GasSnapshot) {
+    let n = snap.len();
+    if n == 0 {
+        return;
+    }
+    let center = snap.meta.center_kpc;
+    let mut radii = Vec::with_capacity(n);
+    let mut r_max = 0.0_f64;
+    for i in 0..n {
+        let dx = snap.x_kpc[i] as f64 - center[0];
+        let dy = snap.y_kpc[i] as f64 - center[1];
+        let dz = snap.z_kpc[i] as f64 - center[2];
+        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        if r > r_max {
+            r_max = r;
+        }
+        radii.push(r);
+    }
+    if r_max <= 1e-6 {
+        return;
+    }
+    const NBINS: usize = 40;
+    let dr = r_max / (NBINS as f64);
+    let mut counts = [0usize; NBINS];
+    for &r in &radii {
+        let b = ((r / dr).floor() as usize).min(NBINS - 1);
+        counts[b] += 1;
+    }
+    let four_thirds_pi = (4.0 / 3.0) * std::f64::consts::PI;
+    for i in 0..n {
+        let b = ((radii[i] / dr).floor() as usize).min(NBINS - 1);
+        let cnt = counts[b].max(1) as f64;
+        let r0 = (b as f64) * dr;
+        let r1 = ((b + 1) as f64) * dr;
+        let v_shell_kpc3 = four_thirds_pi * (r1 * r1 * r1 - r0 * r0 * r0);
+        let v_cell_kpc3 = v_shell_kpc3 / cnt;
+        let nh = (snap.nh_cm3[i] as f64).max(1e-12);
+        let rho_cgs = nh * M_P_G / X_HYDROGEN;
+        let mass_msun = (rho_cgs * v_cell_kpc3 * KPC3_TO_CM3) / MSUN_G;
+        if mass_msun.is_finite() && mass_msun > 0.0 {
+            snap.mass_msun[i] = mass_msun as f32;
+        }
+    }
+}
+
+fn get_demo_snapshot(scale: &str) -> Arc<LoadedSnapshot> {
+    match scale.trim().to_ascii_lowercase().as_str() {
+        "cgm" | "demo-cgm" => Arc::clone(DEMO_CGM_SNAP.get_or_init(|| {
+            let mut snap = GasSnapshot::generate_synthetic_cgm(DEMO_PROJECTION_CELLS, 42);
+            snap.apply_eeos_cold_phase();
+            calibrate_synthetic_cell_volumes(&mut snap);
+            let index = SpatialIndex::build(&snap);
+            Arc::new(LoadedSnapshot {
+                snapshot: snap,
+                index,
+                source: "demo-cgm".to_string(),
+            })
+        })),
+        _ => Arc::clone(DEMO_ICM_SNAP.get_or_init(|| {
+            let mut snap = GasSnapshot::generate_synthetic_icm(DEMO_PROJECTION_CELLS, 137);
+            snap.apply_eeos_cold_phase();
+            calibrate_synthetic_cell_volumes(&mut snap);
+            let index = SpatialIndex::build(&snap);
+            Arc::new(LoadedSnapshot {
+                snapshot: snap,
+                index,
+                source: "demo-icm".to_string(),
+            })
+        })),
+    }
+}
+
+fn resolve_target_snapshot(
+    state: &AppState,
+    demo_scale: Option<&str>,
+) -> (Arc<LoadedSnapshot>, String) {
+    let requested = demo_scale.map(|s| s.trim().to_ascii_lowercase());
+    match requested.as_deref() {
+        Some("icm") | Some("demo-icm") => (get_demo_snapshot("icm"), "demo-icm".to_string()),
+        Some("cgm") | Some("demo-cgm") => (get_demo_snapshot("cgm"), "demo-cgm".to_string()),
+        _ => {
+            if let Ok(guard) = state.loaded.read() {
+                if let Some(loaded) = guard.as_ref() {
+                    return (Arc::clone(loaded), "active".to_string());
+                }
+            }
+            (get_demo_snapshot("icm"), "demo-icm".to_string())
+        }
+    }
+}
+
+fn resolve_camera(
+    snapshot: &GasSnapshot,
+    view: Option<&str>,
+    right: Option<[f64; 3]>,
+    up: Option<[f64; 3]>,
+    los: Option<[f64; 3]>,
+) -> ProjectionCamera {
+    if let (Some(r), Some(u), Some(l)) = (right, up, los) {
+        ProjectionCamera::from_basis(r, u, l, "custom")
+    } else {
+        ProjectionCamera::from_view_name(snapshot, view.unwrap_or("face"))
+    }
+}
+
+fn resolve_half_extent(snapshot: &GasSnapshot, req_half: Option<f64>) -> f64 {
+    if let Some(h) = req_half {
+        if h.is_finite() && h > 0.0 {
+            return h;
+        }
+    }
+    (snapshot.meta.rvir_kpc * 1.1).max(snapshot.meta.box_size_kpc * 0.45).max(1.0)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectionMapRequest {
+    #[serde(default)]
+    pub maps: Option<Vec<String>>,
+    #[serde(default)]
+    pub size: Option<usize>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    #[serde(default)]
+    pub demo_scale: Option<String>,
+    #[serde(default)]
+    pub right: Option<[f64; 3]>,
+    #[serde(default)]
+    pub up: Option<[f64; 3]>,
+    #[serde(default)]
+    pub los: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectionMapResponse {
+    pub snapshot_name: String,
+    pub source: String,
+    pub num_cells: usize,
+    pub size: usize,
+    pub view: String,
+    pub half_extent_kpc: f64,
+    pub pixel_scale_kpc: f64,
+    pub redshift: f64,
+    pub rvir_kpc: f64,
+    pub r500_kpc: f64,
+    pub has_bfield: bool,
+    pub lx_soft_erg_s: f64,
+    pub lx_hard_erg_s: f64,
+    pub y500_kpc2: f64,
+    pub t_sl_global_kev: f64,
+    pub maps: Vec<ProjectedMap>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectionFitsRequest {
+    pub map: String,
+    #[serde(default)]
+    pub size: Option<usize>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    #[serde(default)]
+    pub demo_scale: Option<String>,
+    #[serde(default)]
+    pub right: Option<[f64; 3]>,
+    #[serde(default)]
+    pub up: Option<[f64; 3]>,
+    #[serde(default)]
+    pub los: Option<[f64; 3]>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct XrayMicrocalorimeterRequest {
+    #[serde(default)]
+    pub instrument: Option<String>,
+    #[serde(default)]
+    pub line_complex: Option<String>,
+    #[serde(default)]
+    pub x_kpc: Option<f64>,
+    #[serde(default)]
+    pub y_kpc: Option<f64>,
+    #[serde(default)]
+    pub aperture_kpc: Option<f64>,
+    #[serde(default)]
+    pub view: Option<String>,
+    #[serde(default)]
+    pub demo_scale: Option<String>,
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct XrayMicrocalorimeterResponse {
+    pub snapshot_name: String,
+    pub source: String,
+    pub energy_kev: Vec<f64>,
+    pub flux: Vec<f64>,
+    pub intrinsic_flux: Vec<f64>,
+    pub continuum: Vec<f64>,
+    pub instrument: String,
+    pub instrument_label: String,
+    pub fwhm_ev: f64,
+    pub line_complex: String,
+    pub line_label: String,
+    pub rest_energy_kev: f64,
+    pub redshift: f64,
+    pub line_markers: Vec<XrayLineMarker>,
+    pub recovered_v_bulk_kms: f64,
+    pub recovered_sigma_turb_kms: f64,
+    pub true_v_bulk_kms: f64,
+    pub true_sigma_turb_kms: f64,
+    pub t_sl_kev: f64,
+    pub t_mw_kev: f64,
+    pub lx_soft_erg_s: f64,
+    pub lx_hard_erg_s: f64,
+    pub beam_dm_pc_cm3: f64,
+    pub beam_rm_rad_m2: f64,
+    pub beam_compton_y: f64,
+    pub beam_ksz_dt_uk: f64,
+    pub x_kpc: f64,
+    pub y_kpc: f64,
+    pub aperture_kpc: f64,
+    pub beam_cells: usize,
+    pub elapsed_ms: f64,
+}
+
+/// `POST /api/projections/map` — Compute 1..=9 Rayon-parallel 2D Multi-Messenger Sky Maps.
+pub async fn projections_map_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectionMapRequest>,
+) -> Response {
+    let map_kinds: Vec<ProjectionMapKind> = match req.maps {
+        Some(list) if !list.is_empty() => {
+            let mut parsed = Vec::with_capacity(list.len());
+            for raw in &list {
+                match ProjectionMapKind::from_name(raw) {
+                    Some(k) => parsed.push(k),
+                    None => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("Unsupported projection map kind '{raw}'")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            parsed
+        }
+        _ => vec![
+            ProjectionMapKind::XraySoftSb,
+            ProjectionMapKind::ComptonY,
+            ProjectionMapKind::FrbDm,
+            ProjectionMapKind::FaradayRm,
+        ],
+    };
+
+    let size = req.size.unwrap_or(256).clamp(32, 512);
+    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let view = req.view.clone();
+    let half_req = req.half_extent_kpc;
+    let right = req.right;
+    let up = req.up;
+    let los = req.los;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
+        let half_extent_kpc = resolve_half_extent(&loaded.snapshot, half_req);
+        let cfg = ProjectionConfig {
+            maps: map_kinds,
+            size,
+            half_extent_kpc,
+            camera,
+        };
+        project_multi_messenger_maps(&loaded.snapshot, &cfg)
+    })
+    .await;
+
+    match res {
+        Ok(bundle) => Json(ProjectionMapResponse {
+            snapshot_name: bundle.snapshot_name,
+            source,
+            num_cells: bundle.num_cells,
+            size: bundle.size,
+            view: bundle.view,
+            half_extent_kpc: bundle.half_extent_kpc,
+            pixel_scale_kpc: bundle.pixel_scale_kpc,
+            redshift: bundle.redshift,
+            rvir_kpc: bundle.rvir_kpc,
+            r500_kpc: bundle.r500_kpc,
+            has_bfield: bundle.has_bfield,
+            lx_soft_erg_s: bundle.lx_soft_erg_s,
+            lx_hard_erg_s: bundle.lx_hard_erg_s,
+            y500_kpc2: bundle.y500_kpc2,
+            t_sl_global_kev: bundle.t_sl_global_kev,
+            maps: bundle.maps,
+            elapsed_ms: bundle.elapsed_ms,
+        })
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Projection task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/projections/fits` — Generate & return standards-compliant 2D FITS/WCS binary file.
+pub async fn projections_fits_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProjectionFitsRequest>,
+) -> Response {
+    let Some(map_kind) = ProjectionMapKind::from_name(&req.map) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported projection map kind '{}'", req.map)
+            })),
+        )
+            .into_response();
+    };
+
+    let size = req.size.unwrap_or(256).clamp(32, 512);
+    let (loaded, _source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let view = req.view.clone();
+    let half_req = req.half_extent_kpc;
+    let right = req.right;
+    let up = req.up;
+    let los = req.los;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let camera = resolve_camera(&loaded.snapshot, view.as_deref(), right, up, los);
+        let half_extent_kpc = resolve_half_extent(&loaded.snapshot, half_req);
+        let cfg = ProjectionConfig {
+            maps: vec![map_kind],
+            size,
+            half_extent_kpc,
+            camera,
+        };
+        let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
+        export_projected_map_fits(&bundle, &bundle.maps[0])
+    })
+    .await;
+
+    match res {
+        Ok(fits_bytes) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/fits"),
+            );
+            let filename = format!("cgs_{}.fits", map_kind.id());
+            if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
+            (StatusCode::OK, headers, fits_bytes).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("FITS export task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/xray/microcalorimeter` — Extract sky beam and synthesize XRISM / Athena X-IFU /
+/// LEM / eROSITA / Chandra ACIS spectrum + exact SALSA beam multi-messenger readouts.
+pub async fn xray_microcalorimeter_handler(
+    State(state): State<AppState>,
+    Json(req): Json<XrayMicrocalorimeterRequest>,
+) -> Response {
+    let instrument = match req.instrument.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match XrayInstrument::from_name(raw) {
+            Some(inst) => inst,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("Unsupported X-ray instrument '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        _ => XrayInstrument::XrismResolve,
+    };
+
+    let line_complex = match req.line_complex.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match XrayLineComplex::from_name(raw) {
+            Some(c) => c,
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("Unsupported X-ray line complex '{raw}'")
+                    })),
+                )
+                    .into_response();
+            }
+        },
+        _ => XrayLineComplex::FeXXV,
+    };
+
+    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    let x_kpc = req.x_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let y_kpc = req.y_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let view = req.view.clone();
+    let half_req = req.half_extent_kpc;
+    let aperture_req = req.aperture_kpc;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let snap = &loaded.snapshot;
+        let camera = resolve_camera(snap, view.as_deref(), None, None, None);
+        let half_extent = resolve_half_extent(snap, half_req);
+        let aperture_kpc = aperture_req
+            .filter(|a| a.is_finite() && *a > 0.0)
+            .unwrap_or_else(|| (half_extent * 0.07).max(5.0));
+
+        let cells = extract_beam_cells(
+            snap,
+            camera.right,
+            camera.up,
+            camera.los,
+            x_kpc,
+            y_kpc,
+            aperture_kpc,
+        );
+        let cfg = XraySynthesisConfig {
+            instrument,
+            line_complex,
+            redshift: snap.meta.redshift.max(0.0),
+            num_bins: 640,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+
+        // Exact SALSA Voronoi sightline through the beam center for multi-messenger readouts
+        let center = snap.meta.center_kpc;
+        let ray_origin = [
+            center[0] + x_kpc * camera.right[0] + y_kpc * camera.up[0] - half_extent * camera.los[0],
+            center[1] + x_kpc * camera.right[1] + y_kpc * camera.up[1] - half_extent * camera.los[1],
+            center[2] + x_kpc * camera.right[2] + y_kpc * camera.up[2] - half_extent * camera.los[2],
+        ];
+        let ray_res = loaded.index.cast_ray(
+            snap,
+            &RaySpec {
+                origin_kpc: ray_origin,
+                direction: camera.los,
+                length_kpc: 2.0 * half_extent,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(snap.meta.redshift.max(0.0)),
+            },
+        );
+        let mm = ray_res.multi_messenger;
+
+        XrayMicrocalorimeterResponse {
+            snapshot_name: snap.meta.name.clone(),
+            source,
+            energy_kev: spec.energy_kev,
+            flux: spec.flux,
+            intrinsic_flux: spec.intrinsic_flux,
+            continuum: spec.continuum,
+            instrument: spec.instrument,
+            instrument_label: spec.instrument_label,
+            fwhm_ev: spec.fwhm_ev,
+            line_complex: spec.line_complex,
+            line_label: spec.line_label,
+            rest_energy_kev: spec.rest_energy_kev,
+            redshift: spec.redshift,
+            line_markers: spec.line_markers,
+            recovered_v_bulk_kms: spec.recovered_v_bulk_kms,
+            recovered_sigma_turb_kms: spec.recovered_sigma_turb_kms,
+            true_v_bulk_kms: spec.true_v_bulk_kms,
+            true_sigma_turb_kms: spec.true_sigma_turb_kms,
+            t_sl_kev: spec.t_sl_kev,
+            t_mw_kev: spec.t_mw_kev,
+            lx_soft_erg_s: spec.lx_soft_erg_s,
+            lx_hard_erg_s: spec.lx_hard_erg_s,
+            beam_dm_pc_cm3: mm.dm_pc_cm3,
+            beam_rm_rad_m2: mm.rm_rad_m2,
+            beam_compton_y: mm.compton_y,
+            beam_ksz_dt_uk: mm.ksz_dt_uk,
+            x_kpc,
+            y_kpc,
+            aperture_kpc,
+            beam_cells: spec.beam_cells,
+            elapsed_ms: spec.elapsed_ms,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("X-ray synthesis task failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use cgs_core::io::fits_loader::parse_fits_cube_from_bytes;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_router() -> axum::Router {
+        let state = AppState::new("nonexistent-ui-dir", std::env::temp_dir().join("cgs-w31b-test"));
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn test_api_projections_map_4panel_bundle() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "maps": ["xray_soft", "compton_y", "frb_dm", "faraday_rm"],
+            "size": 128,
+            "view": "face",
+            "demo_scale": "icm"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projections/map")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["size"], 128);
+        assert_eq!(json["source"], "demo-icm");
+        assert!(json["lx_soft_erg_s"].as_f64().unwrap() > 1e40);
+        assert!(json["y500_kpc2"].as_f64().unwrap() > 0.0);
+        let maps = json["maps"].as_array().unwrap();
+        assert_eq!(maps.len(), 4);
+        assert_eq!(maps[0]["kind"], "xray_soft");
+        assert_eq!(maps[0]["values"].as_array().unwrap().len(), 128 * 128);
+        assert_eq!(maps[3]["kind"], "faraday_rm");
+        assert_eq!(maps[3]["diverging"], true);
+    }
+
+    #[tokio::test]
+    async fn test_api_projections_fits_download_roundtrip() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "map": "compton_y",
+            "size": 128,
+            "view": "face",
+            "demo_scale": "icm"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projections/fits")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/fits"
+        );
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(disp.contains("cgs_compton_y.fits"));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len() % 2880, 0);
+        let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert_eq!((cube.nx, cube.ny, cube.nz), (128, 128, 1));
+        assert_eq!(cube.cunit[0], "kpc");
+        assert_eq!(cube.cunit[1], "kpc");
+        assert!(cube.vmax > 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_api_xray_microcalorimeter_xrism_and_xifu() {
+        let app = test_router();
+        let body = serde_json::json!({
+            "instrument": "xrism_resolve",
+            "line_complex": "FeXXV",
+            "x_kpc": 25.0,
+            "y_kpc": -15.0,
+            "view": "face",
+            "demo_scale": "icm"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xray/microcalorimeter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["instrument"], "xrism_resolve");
+        assert!((json["fwhm_ev"].as_f64().unwrap() - 5.0).abs() < 1e-6);
+        assert_eq!(json["line_complex"], "FeXXV");
+        assert_eq!(json["energy_kev"].as_array().unwrap().len(), 640);
+        assert_eq!(json["flux"].as_array().unwrap().len(), 640);
+        assert_eq!(json["continuum"].as_array().unwrap().len(), 640);
+        assert!(json["t_sl_kev"].as_f64().unwrap() > 1.0);
+        assert!(json["beam_dm_pc_cm3"].as_f64().unwrap() > 10.0);
+        assert!(json["beam_compton_y"].as_f64().unwrap() > 0.0);
+        assert!(json["recovered_sigma_turb_kms"].as_f64().unwrap() > 100.0);
+    }
+}

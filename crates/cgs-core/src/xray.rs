@@ -1,0 +1,1204 @@
+//! Pure-Rust Mock X-Ray Microcalorimeter Synthesizer.
+//!
+//! Synthesizes high-resolution X-ray emission spectra for next-generation microcalorimeters
+//! (**XRISM Resolve 5.0 eV**, **Athena X-IFU 2.5 eV**, **LEM 2.0 eV**) and CCD comparison
+//! instruments (**eROSITA 80 eV**, **Chandra ACIS 130 eV**) directly from 3D gas cells.
+//!
+//! Physics included:
+//! - Thermal bremsstrahlung continuum $\epsilon_{\rm ff}(E) \propto n_e n_{\rm H} T^{-1/2} \bar{g}_{\rm ff} e^{-E/k_B T}$
+//! - Key CGM/ICM emission line complexes (`OVII`, `OVIII`, `FeXVII`, `FeXXV`, `FeXXVI`) with exact
+//!   fine-structure multiplet energies (`r/i/f`, `w/x/y/z`, `Lyα1/2`, `3C/3D/3G`)
+//! - Per-cell Doppler shift $E_i = E_0 (1 - v_{\rm los,i}/c) / (1+z)$ and total Gaussian width
+//!   $\sigma_E = \sqrt{\sigma_{\rm th}^2 + \sigma_{\rm LSF}^2}$
+//! - Automatic moment-initialized + Levenberg-Marquardt multiplet deconvolution recovering bulk
+//!   velocity $v_{\rm bulk}$ and non-thermal turbulent dispersion $\sigma_{\rm turb}$, alongside
+//!   exact Mazzotta+04 spectroscopic-like temperature $T_{\rm sl}$, mass/emission-weighted $T_{\rm mw}$,
+//!   and integrated soft ($0.5\text{–}2\,\mathrm{keV}$) & hard ($2\text{–}10\,\mathrm{keV}$) luminosities.
+
+use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::time::Instant;
+
+/// Speed of light [km/s].
+pub const C_KMS: f64 = 299_792.458;
+/// Boltzmann constant [keV / K].
+pub const K_B_KEV_K: f64 = 8.617_333_262e-8;
+/// Boltzmann constant [erg / K].
+pub const K_B_ERG_K: f64 = 1.380_649e-16;
+/// Proton rest energy [keV].
+pub const M_P_KEV: f64 = 938_272.088_16;
+/// Conversion from Gaussian FWHM to standard deviation: `1 / (2 * sqrt(2 * ln 2))`.
+pub const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
+/// Parsec/kpc & mass constants matching `raycast.rs`.
+pub const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
+pub const KPC3_TO_CM3: f64 = KPC_TO_CM * KPC_TO_CM * KPC_TO_CM;
+pub const M_P_G: f64 = 1.672_621_923_69e-24;
+pub const MSUN_G: f64 = 1.988_47e33;
+pub const X_HYDROGEN: f64 = 0.76;
+/// 1 steradian in arcmin^2: `(180 * 60 / pi)^2`.
+pub const ARCMIN2_PER_SR: f64 = 1.181_810_286_004_227e7;
+/// Bremsstrahlung emissivity normalization [erg s^-1 cm^3 K^(1/2) keV^-1] for cosmic H+He plasma.
+const BREMS_PREFACTOR_CGS: f64 = 1.924e-20;
+/// Minimum gas temperature [K] for thermal X-ray emission.
+pub const XRAY_T_MIN_K: f64 = 1.0e5;
+/// Minimum gas temperature [K] for Mazzotta+04 spectroscopic-like temperature weighting.
+pub const TSL_T_MIN_K: f64 = 5.0e5;
+
+/// Supported X-ray microcalorimeter and CCD comparison instruments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XrayInstrument {
+    /// XRISM Resolve microcalorimeter (FWHM = 5.0 eV, R ~ 1340 at 6.7 keV).
+    XrismResolve,
+    /// Athena X-IFU microcalorimeter (FWHM = 2.5 eV).
+    AthenaXifu,
+    /// Line Emission Mapper soft X-ray microcalorimeter (FWHM = 2.0 eV).
+    Lem,
+    /// eROSITA CCD (FWHM = 80.0 eV comparison).
+    Erosita,
+    /// Chandra ACIS CCD (FWHM = 130.0 eV comparison).
+    ChandraAcis,
+}
+
+impl XrayInstrument {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "xrism" | "xrism_resolve" | "resolve" => Some(Self::XrismResolve),
+            "athena" | "athena_xifu" | "xifu" | "x_ifu" => Some(Self::AthenaXifu),
+            "lem" => Some(Self::Lem),
+            "erosita" => Some(Self::Erosita),
+            "chandra" | "chandra_acis" | "acis" => Some(Self::ChandraAcis),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::XrismResolve => "xrism_resolve",
+            Self::AthenaXifu => "athena_xifu",
+            Self::Lem => "lem",
+            Self::Erosita => "erosita",
+            Self::ChandraAcis => "chandra_acis",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::XrismResolve => "XRISM Resolve",
+            Self::AthenaXifu => "Athena X-IFU",
+            Self::Lem => "LEM",
+            Self::Erosita => "eROSITA",
+            Self::ChandraAcis => "Chandra ACIS",
+        }
+    }
+
+    /// Instrumental Gaussian FWHM [eV].
+    pub const fn fwhm_ev(self) -> f64 {
+        match self {
+            Self::XrismResolve => 5.0,
+            Self::AthenaXifu => 2.5,
+            Self::Lem => 2.0,
+            Self::Erosita => 80.0,
+            Self::ChandraAcis => 130.0,
+        }
+    }
+
+    /// Instrumental Gaussian sigma [keV].
+    #[inline]
+    pub fn sigma_kev(self) -> f64 {
+        (self.fwhm_ev() * 1.0e-3) * FWHM_TO_SIGMA
+    }
+}
+
+/// Fine-structure line component within an X-ray emission complex.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct XrayLineComponent {
+    pub label: &'static str,
+    pub energy_kev: f64,
+    pub rel_strength: f64,
+}
+
+/// Key CGM / ICM X-ray emission line complexes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum XrayLineComplex {
+    /// O VII He-alpha triplet `r/i/f` (0.5740, 0.5686, 0.5610 keV; peak log T ~ 6.3).
+    OVII,
+    /// O VIII Ly-alpha (0.6536 keV; peak log T ~ 6.5).
+    OVIII,
+    /// Fe XVII 3C/3D/3G (0.8258, 0.8124, 0.7270 keV; peak log T ~ 6.7).
+    FeXVII,
+    /// Fe XXV He-alpha `w/x/y/z` quartet (6.7004, 6.6823, 6.6676, 6.6366 keV; peak log T ~ 7.6).
+    FeXXV,
+    /// Fe XXVI Ly-alpha doublet (6.9732, 6.9520 keV; peak log T ~ 7.9).
+    FeXXVI,
+}
+
+const OVII_COMPONENTS: &[XrayLineComponent] = &[
+    XrayLineComponent {
+        label: "r",
+        energy_kev: 0.5740,
+        rel_strength: 1.00,
+    },
+    XrayLineComponent {
+        label: "i",
+        energy_kev: 0.5686,
+        rel_strength: 0.18,
+    },
+    XrayLineComponent {
+        label: "f",
+        energy_kev: 0.5610,
+        rel_strength: 0.78,
+    },
+];
+
+const OVIII_COMPONENTS: &[XrayLineComponent] = &[XrayLineComponent {
+    label: "Lyα",
+    energy_kev: 0.6536,
+    rel_strength: 1.00,
+}];
+
+const FEXVII_COMPONENTS: &[XrayLineComponent] = &[
+    XrayLineComponent {
+        label: "3C",
+        energy_kev: 0.8258,
+        rel_strength: 1.00,
+    },
+    XrayLineComponent {
+        label: "3D",
+        energy_kev: 0.8124,
+        rel_strength: 0.32,
+    },
+    XrayLineComponent {
+        label: "3G/M2",
+        energy_kev: 0.7270,
+        rel_strength: 0.85,
+    },
+];
+
+const FEXXV_COMPONENTS: &[XrayLineComponent] = &[
+    XrayLineComponent {
+        label: "w",
+        energy_kev: 6.7004,
+        rel_strength: 1.00,
+    },
+    XrayLineComponent {
+        label: "x",
+        energy_kev: 6.6823,
+        rel_strength: 0.26,
+    },
+    XrayLineComponent {
+        label: "y",
+        energy_kev: 6.6676,
+        rel_strength: 0.29,
+    },
+    XrayLineComponent {
+        label: "z",
+        energy_kev: 6.6366,
+        rel_strength: 0.55,
+    },
+];
+
+const FEXXVI_COMPONENTS: &[XrayLineComponent] = &[
+    XrayLineComponent {
+        label: "Lyα1",
+        energy_kev: 6.9732,
+        rel_strength: 1.00,
+    },
+    XrayLineComponent {
+        label: "Lyα2",
+        energy_kev: 6.9520,
+        rel_strength: 0.50,
+    },
+];
+
+impl XrayLineComplex {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let norm: String = raw
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match norm.as_str() {
+            "ovii" | "o7" => Some(Self::OVII),
+            "oviii" | "o8" => Some(Self::OVIII),
+            "fexvii" | "fe17" => Some(Self::FeXVII),
+            "fexxv" | "fe25" => Some(Self::FeXXV),
+            "fexxvi" | "fe26" => Some(Self::FeXXVI),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OVII => "OVII",
+            Self::OVIII => "OVIII",
+            Self::FeXVII => "FeXVII",
+            Self::FeXXV => "FeXXV",
+            Self::FeXXVI => "FeXXVI",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::OVII => "O VII He-α (0.574 keV)",
+            Self::OVIII => "O VIII Ly-α (0.654 keV)",
+            Self::FeXVII => "Fe XVII (0.826 keV)",
+            Self::FeXXV => "Fe XXV He-α (6.700 keV)",
+            Self::FeXXVI => "Fe XXVI Ly-α (6.973 keV)",
+        }
+    }
+
+    /// Primary resonance-line rest energy $E_0$ [keV].
+    pub const fn rest_energy_kev(self) -> f64 {
+        match self {
+            Self::OVII => 0.5740,
+            Self::OVIII => 0.6536,
+            Self::FeXVII => 0.8258,
+            Self::FeXXV => 6.7004,
+            Self::FeXXVI => 6.9732,
+        }
+    }
+
+    /// Ion atomic mass [amu].
+    pub const fn ion_mass_amu(self) -> f64 {
+        match self {
+            Self::OVII | Self::OVIII => 15.999,
+            Self::FeXVII | Self::FeXXV | Self::FeXXVI => 55.845,
+        }
+    }
+
+    /// Peak CIE emissivity temperature $\log_{10}(T / \mathrm{K})$.
+    pub const fn peak_log_t(self) -> f64 {
+        match self {
+            Self::OVII => 6.30,
+            Self::OVIII => 6.50,
+            Self::FeXVII => 6.70,
+            Self::FeXXV => 7.60,
+            Self::FeXXVI => 7.90,
+        }
+    }
+
+    /// CIE ionization emissivity log-temperature Gaussian width [dex].
+    pub const fn sigma_log_t(self) -> f64 {
+        match self {
+            Self::OVII => 0.28,
+            Self::OVIII => 0.30,
+            Self::FeXVII => 0.25,
+            Self::FeXXV => 0.32,
+            Self::FeXXVI => 0.32,
+        }
+    }
+
+    /// Peak total complex line cooling coefficient at solar metallicity [erg cm^3 s^-1].
+    pub const fn peak_lambda_cgs(self) -> f64 {
+        match self {
+            Self::OVII => 4.2e-24,
+            Self::OVIII => 5.2e-24,
+            Self::FeXVII => 6.5e-24,
+            Self::FeXXV => 7.5e-25,
+            Self::FeXXVI => 4.5e-25,
+        }
+    }
+
+    pub const fn components(self) -> &'static [XrayLineComponent] {
+        match self {
+            Self::OVII => OVII_COMPONENTS,
+            Self::OVIII => OVIII_COMPONENTS,
+            Self::FeXVII => FEXVII_COMPONENTS,
+            Self::FeXXV => FEXXV_COMPONENTS,
+            Self::FeXXVI => FEXXVI_COMPONENTS,
+        }
+    }
+
+    /// Normalized relative weights summing to 1.0 across components.
+    pub fn total_rel_strength(self) -> f64 {
+        self.components().iter().map(|c| c.rel_strength).sum()
+    }
+}
+
+/// Physical gas cell volume [kpc^3] from `mass_msun / rho`, falling back to `4/3 pi hsml^3`.
+#[inline]
+pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
+    let nh = snapshot.nh_cm3[i] as f64;
+    let mass = snapshot.mass_msun[i] as f64;
+    if mass.is_finite() && mass > 0.0 && nh.is_finite() && nh > 0.0 {
+        let rho_cgs = nh * M_P_G / X_HYDROGEN;
+        let vol_cm3 = (mass * MSUN_G) / rho_cgs;
+        let vol_kpc3 = vol_cm3 / KPC3_TO_CM3;
+        if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
+            return vol_kpc3;
+        }
+    }
+    let h = (snapshot.hsml_kpc[i] as f64).max(1e-4);
+    (4.0 / 3.0) * std::f64::consts::PI * h * h * h
+}
+
+/// Thermal bremsstrahlung free-free Gaunt factor approximation $\bar{g}_{\rm ff}(E, T)$.
+#[inline]
+pub fn brems_gaunt_factor(energy_kev: f64, temp_kev: f64) -> f64 {
+    let ratio = (temp_kev / energy_kev.max(1e-4)).clamp(1e-3, 1e3);
+    (1.0 * ratio.powf(0.30)).clamp(0.75, 2.5)
+}
+
+/// Differential thermal bremsstrahlung emissivity $\epsilon_{\rm ff}(E)$ [erg s^-1 cm^-3 keV^-1].
+#[inline]
+pub fn bremsstrahlung_emissivity_cgs(ne: f64, nh: f64, temp_k: f64, energy_kev: f64) -> f64 {
+    if temp_k < XRAY_T_MIN_K || ne <= 0.0 || nh <= 0.0 || energy_kev <= 0.0 {
+        return 0.0;
+    }
+    let t_kev = temp_k * K_B_KEV_K;
+    let x = energy_kev / t_kev;
+    if x > 80.0 {
+        return 0.0;
+    }
+    let g_ff = brems_gaunt_factor(energy_kev, t_kev);
+    BREMS_PREFACTOR_CGS * ne * nh * temp_k.sqrt().recip() * g_ff * (-x).exp()
+}
+
+/// Soft X-ray (0.5-2.0 keV) cooling function $\Lambda_{\rm soft}(T, Z)$ [erg cm^3 s^-1].
+#[inline]
+pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
+    if temp_k < XRAY_T_MIN_K {
+        return 0.0;
+    }
+    let t_kev = temp_k * K_B_KEV_K;
+    let g_ff = brems_gaunt_factor(1.0, t_kev);
+    let e_lo = (-0.5 / t_kev).exp();
+    let e_hi = (-2.0 / t_kev).exp();
+    let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
+
+    let log_t = temp_k.log10();
+    let z = z_zsun.max(0.0);
+    let lam_lines = z
+        * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
+            + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
+    lam_ff + lam_lines
+}
+
+/// Hard X-ray (2.0-10.0 keV) cooling function $\Lambda_{\rm hard}(T, Z)$ [erg cm^3 s^-1].
+#[inline]
+pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
+    if temp_k < XRAY_T_MIN_K {
+        return 0.0;
+    }
+    let t_kev = temp_k * K_B_KEV_K;
+    let g_ff = brems_gaunt_factor(4.5, t_kev);
+    let e_lo = (-2.0 / t_kev).exp();
+    let e_hi = (-10.0 / t_kev).exp();
+    let lam_ff =
+        BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
+
+    let log_t = temp_k.log10();
+    let z = z_zsun.max(0.0);
+    let lam_lines = z * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+    lam_ff + lam_lines
+}
+
+/// Total volume emissivity [erg s^-1 cm^-3] for a specific X-ray emission line complex.
+#[inline]
+pub fn line_complex_emissivity_cgs(
+    complex: XrayLineComplex,
+    ne: f64,
+    nh: f64,
+    temp_k: f64,
+    z_zsun: f64,
+) -> f64 {
+    if temp_k < XRAY_T_MIN_K || ne <= 0.0 || nh <= 0.0 || z_zsun <= 0.0 {
+        return 0.0;
+    }
+    let log_t = temp_k.log10();
+    let dt = (log_t - complex.peak_log_t()) / complex.sigma_log_t();
+    if dt.abs() > 6.5 {
+        return 0.0;
+    }
+    let cie_curve = (-0.5 * dt * dt).exp();
+    ne * nh * z_zsun * complex.peak_lambda_cgs() * cie_curve
+}
+
+/// Single gas cell inside an X-ray microcalorimeter extraction beam.
+#[derive(Debug, Clone, Copy)]
+pub struct XrayBeamCell {
+    pub ne_cm3: f64,
+    pub nh_cm3: f64,
+    pub temp_k: f64,
+    pub metallicity_zsun: f64,
+    pub v_los_kms: f64,
+    /// Physical gas cell volume within the beam [cm^3].
+    pub vol_cm3: f64,
+}
+
+/// Line marker metadata for UI overlays & scientific provenance.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XrayLineMarker {
+    pub label: String,
+    pub energy_kev: f64,
+    pub obs_energy_kev: f64,
+    pub rel_strength: f64,
+}
+
+/// Configuration for synthesizing a mock X-ray microcalorimeter spectrum.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct XraySynthesisConfig {
+    pub instrument: XrayInstrument,
+    pub line_complex: XrayLineComplex,
+    pub redshift: f64,
+    /// Number of energy bins across the spectral window (default 640).
+    pub num_bins: usize,
+}
+
+impl Default for XraySynthesisConfig {
+    fn default() -> Self {
+        Self {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.0,
+            num_bins: 640,
+        }
+    }
+}
+
+/// Synthesized X-ray microcalorimeter spectrum & kinematic recovery summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct XrayMicrocalorimeterSpectrum {
+    pub energy_kev: Vec<f64>,
+    /// Instrument-convolved total specific luminosity/flux [erg s^-1 keV^-1] (or normalized SB).
+    pub flux: Vec<f64>,
+    /// Intrinsic (un-convolved, thermal + Doppler only) total profile for direct visual comparison.
+    pub intrinsic_flux: Vec<f64>,
+    /// Thermal bremsstrahlung continuum baseline.
+    pub continuum: Vec<f64>,
+    pub instrument: String,
+    pub instrument_label: String,
+    pub fwhm_ev: f64,
+    pub line_complex: String,
+    pub line_label: String,
+    pub rest_energy_kev: f64,
+    pub redshift: f64,
+    pub line_markers: Vec<XrayLineMarker>,
+    pub recovered_v_bulk_kms: f64,
+    pub recovered_sigma_turb_kms: f64,
+    pub true_v_bulk_kms: f64,
+    pub true_sigma_turb_kms: f64,
+    pub t_sl_kev: f64,
+    pub t_mw_kev: f64,
+    pub lx_soft_erg_s: f64,
+    pub lx_hard_erg_s: f64,
+    pub beam_cells: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Extract all gas cells inside a cylindrical sky beam centered at `(x_kpc, y_kpc)` with radius
+/// `aperture_kpc` under orthonormal projection basis `(right, up, los)`.
+pub fn extract_beam_cells(
+    snapshot: &GasSnapshot,
+    right: [f64; 3],
+    up: [f64; 3],
+    los: [f64; 3],
+    x_kpc: f64,
+    y_kpc: f64,
+    aperture_kpc: f64,
+) -> Vec<XrayBeamCell> {
+    let center = snapshot.meta.center_kpc;
+    let r_ap = aperture_kpc.max(1e-3);
+    let r_ap2 = r_ap * r_ap;
+
+    let collect_with_radius = |rad2: f64| -> Vec<XrayBeamCell> {
+        (0..snapshot.len())
+            .into_par_iter()
+            .filter_map(|i| {
+                let dx = snapshot.x_kpc[i] as f64 - center[0];
+                let dy = snapshot.y_kpc[i] as f64 - center[1];
+                let dz = snapshot.z_kpc[i] as f64 - center[2];
+                let u = dx * right[0] + dy * right[1] + dz * right[2];
+                let v = dx * up[0] + dy * up[1] + dz * up[2];
+                let du = u - x_kpc;
+                let dv = v - y_kpc;
+                if du * du + dv * dv <= rad2 {
+                    let vx = snapshot.vx_kms[i] as f64;
+                    let vy = snapshot.vy_kms[i] as f64;
+                    let vz = snapshot.vz_kms[i] as f64;
+                    let v_los = vx * los[0] + vy * los[1] + vz * los[2];
+                    let vol_cm3 = cell_volume_kpc3(snapshot, i) * KPC3_TO_CM3;
+                    Some(XrayBeamCell {
+                        ne_cm3: snapshot.electron_density(i),
+                        nh_cm3: (snapshot.nh_cm3[i] as f64).max(0.0),
+                        temp_k: (snapshot.temp_k[i] as f64).max(0.0),
+                        metallicity_zsun: (snapshot.metallicity_zsun[i] as f64).max(0.0),
+                        v_los_kms: v_los,
+                        vol_cm3,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let mut cells = collect_with_radius(r_ap2);
+    // Adaptive expansion if the user clicks a sparse outer pixel
+    if cells.len() < 16 {
+        cells = collect_with_radius((r_ap * 2.25).powi(2));
+    }
+    if cells.len() < 8 {
+        cells = collect_with_radius((r_ap * 5.0).powi(2));
+    }
+    cells
+}
+
+/// Synthesize a mock X-ray microcalorimeter spectrum from a slice of [`XrayBeamCell`]s and
+/// perform automatic moment + multiplet Gaussian-deconvolved recovery of `v_bulk` and `sigma_turb`.
+pub fn synthesize_xray_microcalorimeter(
+    cells: &[XrayBeamCell],
+    cfg: &XraySynthesisConfig,
+) -> XrayMicrocalorimeterSpectrum {
+    let t0 = Instant::now();
+    let z = cfg.redshift.max(0.0);
+    let inv_1pz = 1.0 / (1.0 + z);
+    let complex = cfg.line_complex;
+    let instrument = cfg.instrument;
+    let comps = complex.components();
+    let rel_sum = complex.total_rel_strength().max(1e-12);
+    let e0_rest = complex.rest_energy_kev();
+    let e0_obs = e0_rest * inv_1pz;
+    let sigma_lsf = instrument.sigma_kev();
+    let ion_mass_kev = complex.ion_mass_amu() * M_P_KEV;
+    let n_bins = cfg.num_bins.clamp(64, 2048);
+
+    // Build adaptive energy grid covering all multiplet components + Doppler/LSF wings
+    let mut e_comp_min = f64::INFINITY;
+    let mut e_comp_max = f64::NEG_INFINITY;
+    for c in comps {
+        let eo = c.energy_kev * inv_1pz;
+        e_comp_min = e_comp_min.min(eo);
+        e_comp_max = e_comp_max.max(eo);
+    }
+    let half_margin = (0.012 * e0_obs)
+        .max(4.5 * sigma_lsf)
+        .max(0.008 * e0_obs + 2.5 * sigma_lsf);
+    let e_min = (e_comp_min - half_margin).max(0.05);
+    let e_max = e_comp_max + half_margin;
+    let de = (e_max - e_min) / ((n_bins - 1) as f64);
+    let energy_kev: Vec<f64> = (0..n_bins).map(|j| e_min + (j as f64) * de).collect();
+
+    let line_markers: Vec<XrayLineMarker> = comps
+        .iter()
+        .map(|c| XrayLineMarker {
+            label: c.label.to_string(),
+            energy_kev: c.energy_kev,
+            obs_energy_kev: c.energy_kev * inv_1pz,
+            rel_strength: c.rel_strength,
+        })
+        .collect();
+
+    if cells.is_empty() {
+        return XrayMicrocalorimeterSpectrum {
+            energy_kev,
+            flux: vec![0.0; n_bins],
+            intrinsic_flux: vec![0.0; n_bins],
+            continuum: vec![0.0; n_bins],
+            instrument: instrument.id().to_string(),
+            instrument_label: instrument.label().to_string(),
+            fwhm_ev: instrument.fwhm_ev(),
+            line_complex: complex.id().to_string(),
+            line_label: complex.label().to_string(),
+            rest_energy_kev: e0_rest,
+            redshift: z,
+            line_markers,
+            recovered_v_bulk_kms: 0.0,
+            recovered_sigma_turb_kms: 0.0,
+            true_v_bulk_kms: 0.0,
+            true_sigma_turb_kms: 0.0,
+            t_sl_kev: 0.0,
+            t_mw_kev: 0.0,
+            lx_soft_erg_s: 0.0,
+            lx_hard_erg_s: 0.0,
+            beam_cells: 0,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        };
+    }
+
+    // Parallel accumulation of convolved line, intrinsic line, continuum, and exact beam moments
+    #[derive(Clone)]
+    struct Acc {
+        conv_line: Vec<f64>,
+        intr_line: Vec<f64>,
+        cont: Vec<f64>,
+        w_line_sum: f64,
+        w_v_sum: f64,
+        w_v2_sum: f64,
+        w_t_line_sum: f64,
+        tsl_num: f64,
+        tsl_den: f64,
+        tmw_num: f64,
+        tmw_den: f64,
+        lx_soft: f64,
+        lx_hard: f64,
+    }
+
+    let init_acc = || Acc {
+        conv_line: vec![0.0; n_bins],
+        intr_line: vec![0.0; n_bins],
+        cont: vec![0.0; n_bins],
+        w_line_sum: 0.0,
+        w_v_sum: 0.0,
+        w_v2_sum: 0.0,
+        w_t_line_sum: 0.0,
+        tsl_num: 0.0,
+        tsl_den: 0.0,
+        tmw_num: 0.0,
+        tmw_den: 0.0,
+        lx_soft: 0.0,
+        lx_hard: 0.0,
+    };
+
+    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+    let sigma_lsf2 = sigma_lsf * sigma_lsf;
+
+    let acc = cells
+        .par_iter()
+        .fold(init_acc, |mut a, cell| {
+            let t_k = cell.temp_k;
+            if t_k < XRAY_T_MIN_K || cell.ne_cm3 <= 0.0 || cell.nh_cm3 <= 0.0 || cell.vol_cm3 <= 0.0
+            {
+                return a;
+            }
+            let t_kev = t_k * K_B_KEV_K;
+            let ne_nh_v = cell.ne_cm3 * cell.nh_cm3 * cell.vol_cm3;
+
+            a.lx_soft += ne_nh_v * xray_cooling_soft_cgs(t_k, cell.metallicity_zsun);
+            a.lx_hard += ne_nh_v * xray_cooling_hard_cgs(t_k, cell.metallicity_zsun);
+
+            // Mazzotta+04 T_sl (hot X-ray plasma T > 5e5 K)
+            if t_k >= TSL_T_MIN_K {
+                let w_sl = ne_nh_v * t_k.powf(-0.75);
+                a.tsl_num += w_sl * t_kev;
+                a.tsl_den += w_sl;
+            }
+            // Mass-weighted hot gas temperature
+            let mass_proxy = cell.nh_cm3 * cell.vol_cm3;
+            a.tmw_num += mass_proxy * t_kev;
+            a.tmw_den += mass_proxy;
+
+            // Thermal bremsstrahlung continuum evaluated at rest energy E_rest = E_obs * (1 + z)
+            let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * t_k.sqrt().recip() * (1.0 + z);
+            for (j, &e_obs) in energy_kev.iter().enumerate() {
+                let e_rest = e_obs * (1.0 + z);
+                let x = e_rest / t_kev;
+                if x < 70.0 {
+                    let g_ff = brems_gaunt_factor(e_rest, t_kev);
+                    a.cont[j] += cont_pref * g_ff * (-x).exp();
+                }
+            }
+
+            // Line complex emission
+            let l_line =
+                line_complex_emissivity_cgs(complex, cell.ne_cm3, cell.nh_cm3, t_k, cell.metallicity_zsun)
+                    * cell.vol_cm3;
+            if l_line <= 0.0 {
+                return a;
+            }
+
+            a.w_line_sum += l_line;
+            a.w_v_sum += l_line * cell.v_los_kms;
+            a.w_v2_sum += l_line * cell.v_los_kms * cell.v_los_kms;
+            a.w_t_line_sum += l_line * t_kev;
+
+            let doppler = 1.0 - cell.v_los_kms / C_KMS;
+            let th_frac = (t_kev / ion_mass_kev).max(0.0).sqrt();
+
+            for c in comps {
+                let l_comp = l_line * (c.rel_strength / rel_sum);
+                let e_i = c.energy_kev * doppler * inv_1pz;
+                let sigma_th = (c.energy_kev * inv_1pz) * th_frac;
+                let sigma_th2 = sigma_th * sigma_th;
+                let sigma_tot = (sigma_th2 + sigma_lsf2).sqrt().max(1e-7);
+                let sigma_intr = sigma_th.max(0.45 * de);
+
+                // Convolved instrument profile
+                let half_span_tot = 5.5 * sigma_tot;
+                let j0 = (((e_i - half_span_tot - e_min) / de).floor() as isize).max(0) as usize;
+                let j1 = (((e_i + half_span_tot - e_min) / de).ceil() as isize)
+                    .min((n_bins - 1) as isize)
+                    .max(0) as usize;
+                let norm_tot = l_comp * inv_sqrt_2pi / sigma_tot;
+                let inv_2s2_tot = 0.5 / (sigma_tot * sigma_tot);
+                for j in j0..=j1 {
+                    let diff = energy_kev[j] - e_i;
+                    a.conv_line[j] += norm_tot * (-diff * diff * inv_2s2_tot).exp();
+                }
+
+                // Intrinsic (un-convolved) thermal + Doppler profile
+                let half_span_intr = 5.5 * sigma_intr;
+                let k0 = (((e_i - half_span_intr - e_min) / de).floor() as isize).max(0) as usize;
+                let k1 = (((e_i + half_span_intr - e_min) / de).ceil() as isize)
+                    .min((n_bins - 1) as isize)
+                    .max(0) as usize;
+                let norm_intr = l_comp * inv_sqrt_2pi / sigma_intr;
+                let inv_2s2_intr = 0.5 / (sigma_intr * sigma_intr);
+                for j in k0..=k1 {
+                    let diff = energy_kev[j] - e_i;
+                    a.intr_line[j] += norm_intr * (-diff * diff * inv_2s2_intr).exp();
+                }
+            }
+
+            a
+        })
+        .reduce(init_acc, |mut a, b| {
+            for j in 0..n_bins {
+                a.conv_line[j] += b.conv_line[j];
+                a.intr_line[j] += b.intr_line[j];
+                a.cont[j] += b.cont[j];
+            }
+            a.w_line_sum += b.w_line_sum;
+            a.w_v_sum += b.w_v_sum;
+            a.w_v2_sum += b.w_v2_sum;
+            a.w_t_line_sum += b.w_t_line_sum;
+            a.tsl_num += b.tsl_num;
+            a.tsl_den += b.tsl_den;
+            a.tmw_num += b.tmw_num;
+            a.tmw_den += b.tmw_den;
+            a.lx_soft += b.lx_soft;
+            a.lx_hard += b.lx_hard;
+            a
+        });
+
+    let mut flux = Vec::with_capacity(n_bins);
+    let mut intrinsic_flux = Vec::with_capacity(n_bins);
+    for j in 0..n_bins {
+        flux.push(acc.conv_line[j] + acc.cont[j]);
+        intrinsic_flux.push(acc.intr_line[j] + acc.cont[j]);
+    }
+
+    let true_v_bulk_kms = if acc.w_line_sum > 0.0 {
+        acc.w_v_sum / acc.w_line_sum
+    } else {
+        0.0
+    };
+    let true_sigma_turb_kms = if acc.w_line_sum > 0.0 {
+        let mean_v2 = acc.w_v2_sum / acc.w_line_sum;
+        (mean_v2 - true_v_bulk_kms * true_v_bulk_kms).max(0.0).sqrt()
+    } else {
+        0.0
+    };
+    let t_line_kev = if acc.w_line_sum > 0.0 {
+        acc.w_t_line_sum / acc.w_line_sum
+    } else if acc.tmw_den > 0.0 {
+        acc.tmw_num / acc.tmw_den
+    } else {
+        0.0
+    };
+    let t_mw_kev = if acc.tmw_den > 0.0 {
+        acc.tmw_num / acc.tmw_den
+    } else {
+        t_line_kev
+    };
+    let t_sl_kev = if acc.tsl_den > 0.0 {
+        acc.tsl_num / acc.tsl_den
+    } else {
+        t_mw_kev
+    };
+
+    // Automatic moment + multiplet Gaussian-deconvolved kinematic recovery
+    let (recovered_v_bulk_kms, recovered_sigma_turb_kms) = recover_microcalorimeter_kinematics(
+        &energy_kev,
+        &acc.conv_line,
+        complex,
+        z,
+        sigma_lsf,
+        t_line_kev,
+    );
+
+    XrayMicrocalorimeterSpectrum {
+        energy_kev,
+        flux,
+        intrinsic_flux,
+        continuum: acc.cont,
+        instrument: instrument.id().to_string(),
+        instrument_label: instrument.label().to_string(),
+        fwhm_ev: instrument.fwhm_ev(),
+        line_complex: complex.id().to_string(),
+        line_label: complex.label().to_string(),
+        rest_energy_kev: e0_rest,
+        redshift: z,
+        line_markers,
+        recovered_v_bulk_kms,
+        recovered_sigma_turb_kms,
+        true_v_bulk_kms,
+        true_sigma_turb_kms,
+        t_sl_kev,
+        t_mw_kev,
+        lx_soft_erg_s: acc.lx_soft,
+        lx_hard_erg_s: acc.lx_hard,
+        beam_cells: cells.len(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Automatic moment-initialized + damped Gauss-Newton multiplet Gaussian deconvolution to recover
+/// bulk velocity shift `v_bulk` [km/s] and non-thermal turbulent dispersion `sigma_turb` [km/s]
+/// from the continuum-subtracted line spectrum.
+fn recover_microcalorimeter_kinematics(
+    energy_kev: &[f64],
+    line_flux: &[f64],
+    complex: XrayLineComplex,
+    redshift: f64,
+    sigma_lsf: f64,
+    t_emit_kev: f64,
+) -> (f64, f64) {
+    let n = energy_kev.len().min(line_flux.len());
+    if n < 8 {
+        return (0.0, 0.0);
+    }
+    let peak_val = line_flux.iter().copied().fold(0.0_f64, f64::max);
+    if !peak_val.is_finite() || peak_val <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    let inv_1pz = 1.0 / (1.0 + redshift.max(0.0));
+    let comps = complex.components();
+    let rel_sum = complex.total_rel_strength().max(1e-12);
+    let e0_rest = complex.rest_energy_kev();
+    let e0_obs = e0_rest * inv_1pz;
+    let de = (energy_kev[n - 1] - energy_kev[0]) / ((n - 1) as f64);
+    let total_line_area: f64 = line_flux.iter().sum::<f64>() * de;
+    if total_line_area <= 0.0 {
+        return (0.0, 0.0);
+    }
+
+    // Normalize y to O(1) for clean numerical conditioning
+    let y_norm: Vec<f64> = line_flux.iter().map(|&v| v / peak_val).collect();
+    let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
+    let sigma_lsf2 = sigma_lsf * sigma_lsf;
+
+    // Evaluate multiplet Gaussian model M(E; amp, v_bulk, sigma_obs)
+    let eval_model = |amp: f64, v_bulk: f64, sigma_obs: f64, out: &mut [f64]| {
+        out.fill(0.0);
+        let doppler = 1.0 - v_bulk / C_KMS;
+        let non_lsf2 = (sigma_obs * sigma_obs - sigma_lsf2).max(0.0);
+        for c in comps {
+            let weight = c.rel_strength / rel_sum;
+            let ratio = c.energy_kev / e0_rest;
+            let mu = c.energy_kev * inv_1pz * doppler;
+            let sig = (sigma_lsf2 + ratio * ratio * non_lsf2).sqrt().max(1e-7);
+            let pref = amp * weight * inv_sqrt_2pi / sig;
+            let inv_2s2 = 0.5 / (sig * sig);
+            for j in 0..n {
+                let d = energy_kev[j] - mu;
+                out[j] += pref * (-d * d * inv_2s2).exp();
+            }
+        }
+    };
+
+    // Step 1: Coarse moment / matched-filter scan for (v_bulk, sigma_obs) initialization
+    let mut best_v = 0.0_f64;
+    let mut best_s = (sigma_lsf * 1.4).max(e0_obs * 50.0 / C_KMS);
+    let mut best_amp = total_line_area / peak_val;
+    let mut best_err = f64::INFINITY;
+    let mut buf = vec![0.0_f64; n];
+
+    let s_candidates = [
+        (sigma_lsf2 + (e0_obs * 50.0 / C_KMS).powi(2)).sqrt(),
+        (sigma_lsf2 + (e0_obs * 150.0 / C_KMS).powi(2)).sqrt(),
+        (sigma_lsf2 + (e0_obs * 300.0 / C_KMS).powi(2)).sqrt(),
+        (sigma_lsf2 + (e0_obs * 550.0 / C_KMS).powi(2)).sqrt(),
+    ];
+
+    for &s_try in &s_candidates {
+        for iv in -40..=40 {
+            let v_try = (iv as f64) * 35.0;
+            eval_model(1.0, v_try, s_try, &mut buf);
+            let mut ym = 0.0_f64;
+            let mut mm = 0.0_f64;
+            for j in 0..n {
+                ym += y_norm[j] * buf[j];
+                mm += buf[j] * buf[j];
+            }
+            if mm <= 1e-18 {
+                continue;
+            }
+            let a_opt = (ym / mm).max(1e-12);
+            let mut err = 0.0_f64;
+            for j in 0..n {
+                let r = y_norm[j] - a_opt * buf[j];
+                err += r * r;
+            }
+            if err < best_err {
+                best_err = err;
+                best_v = v_try;
+                best_s = s_try;
+                best_amp = a_opt;
+            }
+        }
+    }
+
+    // Step 2: Damped Gauss-Newton (Levenberg-Marquardt) refinement in (amp, v_bulk, sigma_obs)
+    let mut amp = best_amp;
+    let mut v_bulk = best_v;
+    let mut sigma_obs = best_s;
+    let mut lambda_lm = 1.0e-3_f64;
+    let mut cur_err = best_err;
+
+    let mut m0 = vec![0.0_f64; n];
+    let mut mv = vec![0.0_f64; n];
+    let mut ms = vec![0.0_f64; n];
+    let mut m_try = vec![0.0_f64; n];
+
+    for _iter in 0..30 {
+        eval_model(amp, v_bulk, sigma_obs, &mut m0);
+        let dv = 1.0_f64; // 1 km/s finite-difference step
+        let ds = (sigma_obs * 1.0e-3).max(1.0e-7);
+        eval_model(amp, v_bulk + dv, sigma_obs, &mut mv);
+        eval_model(amp, v_bulk, sigma_obs + ds, &mut ms);
+
+        // Normal equations J^T J (3x3) and J^T r (3)
+        let mut h = [[0.0_f64; 3]; 3];
+        let mut g = [0.0_f64; 3];
+        for j in 0..n {
+            let r = y_norm[j] - m0[j];
+            let j0 = m0[j] / amp.max(1e-12);
+            let j1 = (mv[j] - m0[j]) / dv;
+            let j2 = (ms[j] - m0[j]) / ds;
+            let jac = [j0, j1, j2];
+            for p in 0..3 {
+                g[p] += jac[p] * r;
+                for q in 0..3 {
+                    h[p][q] += jac[p] * jac[q];
+                }
+            }
+        }
+
+        // Apply LM damping
+        for (p, row) in h.iter_mut().enumerate() {
+            row[p] += lambda_lm * row[p].max(1e-12);
+        }
+
+        let Some(delta) = solve_3x3(h, g) else {
+            break;
+        };
+
+        let next_amp = (amp + delta[0]).max(1e-12);
+        let next_v = (v_bulk + delta[1]).clamp(-3000.0, 3000.0);
+        let next_s = (sigma_obs + delta[2]).clamp(sigma_lsf * 0.995, 0.15 * e0_obs);
+
+        eval_model(next_amp, next_v, next_s, &mut m_try);
+        let mut next_err = 0.0_f64;
+        for j in 0..n {
+            let r = y_norm[j] - m_try[j];
+            next_err += r * r;
+        }
+
+        if next_err < cur_err {
+            let improved = cur_err - next_err;
+            amp = next_amp;
+            v_bulk = next_v;
+            sigma_obs = next_s;
+            cur_err = next_err;
+            lambda_lm = (lambda_lm * 0.35).max(1e-9);
+            if improved < 1e-12 * cur_err.max(1e-12) && delta[1].abs() < 1e-3 {
+                break;
+            }
+        } else {
+            lambda_lm = (lambda_lm * 5.0).min(1e6);
+        }
+    }
+
+    // Step 3: Exact Gaussian deconvolution of thermal + instrumental LSF width
+    let ion_mass_kev = complex.ion_mass_amu() * M_P_KEV;
+    let sigma_th_mw = e0_obs * (t_emit_kev.max(0.0) / ion_mass_kev).sqrt();
+    let sigma_turb_e2 = (sigma_obs * sigma_obs - sigma_th_mw * sigma_th_mw - sigma_lsf2).max(0.0);
+    let sigma_turb_kms = C_KMS * sigma_turb_e2.sqrt() / e0_obs;
+
+    (v_bulk, sigma_turb_kms)
+}
+
+/// Solve a 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_3x3(mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+    for col in 0..3 {
+        let mut piv = col;
+        let mut max_abs = a[col][col].abs();
+        for (row, a_row) in a.iter().enumerate().skip(col + 1) {
+            if a_row[col].abs() > max_abs {
+                max_abs = a_row[col].abs();
+                piv = row;
+            }
+        }
+        if max_abs < 1e-24 || !max_abs.is_finite() {
+            return None;
+        }
+        if piv != col {
+            a.swap(col, piv);
+            b.swap(col, piv);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..3 {
+            let factor = a[row][col] / diag;
+            for k in col..3 {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = [0.0_f64; 3];
+    for i in (0..3).rev() {
+        let mut s = b[i];
+        for k in (i + 1)..3 {
+            s -= a[i][k] * x[k];
+        }
+        x[i] = s / a[i][i];
+        if !x[i].is_finite() {
+            return None;
+        }
+    }
+    Some(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_turbulent_beam(
+        n_cells: usize,
+        v_bulk_kms: f64,
+        sigma_turb_kms: f64,
+        temp_kev: f64,
+    ) -> Vec<XrayBeamCell> {
+        // Deterministic quasi-exact Gaussian velocity sampling (zero-mean, exact unit variance)
+        // via inverse normal quantile so sample mean == v_bulk and sample std == sigma_turb!
+        let mut raw_z = Vec::with_capacity(n_cells);
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u = || -> f64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (((z ^ (z >> 31)) >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+        };
+        for _ in 0..n_cells {
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            let g = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
+            raw_z.push(g);
+        }
+        let mean = raw_z.iter().sum::<f64>() / (n_cells as f64);
+        let var = raw_z
+            .iter()
+            .map(|&v| (v - mean) * (v - mean))
+            .sum::<f64>()
+            / (n_cells as f64);
+        let std = var.sqrt();
+        let temp_k = temp_kev / K_B_KEV_K;
+        raw_z
+            .into_iter()
+            .map(|g| {
+                let v_los = v_bulk_kms + sigma_turb_kms * ((g - mean) / std);
+                XrayBeamCell {
+                    ne_cm3: 0.012,
+                    nh_cm3: 0.010,
+                    temp_k,
+                    metallicity_zsun: 0.5,
+                    v_los_kms: v_los,
+                    vol_cm3: 1.0e64,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_microcalorimeter_kinematic_recovery_xrism_xifu_lem() {
+        let true_v = 180.0_f64;
+        let true_sig = 220.0_f64;
+        let temp_kev = 4.0_f64;
+        let cells = synthetic_turbulent_beam(4_000, true_v, true_sig, temp_kev);
+
+        for instrument in [
+            XrayInstrument::XrismResolve,
+            XrayInstrument::AthenaXifu,
+            XrayInstrument::Lem,
+        ] {
+            let cfg = XraySynthesisConfig {
+                instrument,
+                line_complex: XrayLineComplex::FeXXV,
+                redshift: 0.0,
+                num_bins: 640,
+            };
+            let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+            assert!((spec.true_v_bulk_kms - true_v).abs() < 1e-6);
+            assert!((spec.true_sigma_turb_kms - true_sig).abs() < 1e-6);
+            assert!((spec.t_sl_kev - temp_kev).abs() < 1e-4);
+            assert!(spec.lx_soft_erg_s > 0.0 && spec.lx_hard_erg_s > 0.0);
+
+            let v_rel_err = ((spec.recovered_v_bulk_kms - true_v) / true_v).abs();
+            let sig_rel_err = ((spec.recovered_sigma_turb_kms - true_sig) / true_sig).abs();
+            assert!(
+                v_rel_err < 0.05,
+                "{}: v_bulk recovery error {:.2}% (got {:.2}, expected {:.2})",
+                instrument.label(),
+                v_rel_err * 100.0,
+                spec.recovered_v_bulk_kms,
+                true_v
+            );
+            assert!(
+                sig_rel_err < 0.05,
+                "{}: sigma_turb recovery error {:.2}% (got {:.2}, expected {:.2})",
+                instrument.label(),
+                sig_rel_err * 100.0,
+                spec.recovered_sigma_turb_kms,
+                true_sig
+            );
+        }
+    }
+
+    #[test]
+    fn test_microcalorimeter_soft_cgm_ovii_triplet_recovery() {
+        // Warm-hot CGM beam at T = 0.18 keV (~2.1e6 K) for LEM O VII triplet
+        let true_v = -95.0_f64;
+        let true_sig = 85.0_f64;
+        let cells = synthetic_turbulent_beam(2_500, true_v, true_sig, 0.18);
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::Lem,
+            line_complex: XrayLineComplex::OVII,
+            redshift: 0.0,
+            num_bins: 640,
+        };
+        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        assert_eq!(spec.line_markers.len(), 3);
+        assert!(((spec.recovered_v_bulk_kms - true_v) / true_v).abs() < 0.05);
+        assert!(((spec.recovered_sigma_turb_kms - true_sig) / true_sig).abs() < 0.05);
+    }
+
+    #[test]
+    fn test_ccd_vs_microcalorimeter_peak_contrast() {
+        let cells = synthetic_turbulent_beam(1_000, 50.0, 140.0, 4.0);
+        let xrism = synthesize_xray_microcalorimeter(
+            &cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::XrismResolve,
+                line_complex: XrayLineComplex::FeXXV,
+                redshift: 0.0,
+                num_bins: 640,
+            },
+        );
+        let acis = synthesize_xray_microcalorimeter(
+            &cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::ChandraAcis,
+                line_complex: XrayLineComplex::FeXXV,
+                redshift: 0.0,
+                num_bins: 640,
+            },
+        );
+        let peak_xrism = xrism.flux.iter().copied().fold(0.0_f64, f64::max);
+        let peak_acis = acis.flux.iter().copied().fold(0.0_f64, f64::max);
+        assert!(
+            peak_xrism > peak_acis * 4.0,
+            "XRISM 5 eV should show dramatically sharper Fe XXV peak than Chandra ACIS 130 eV ({peak_xrism} vs {peak_acis})"
+        );
+    }
+}

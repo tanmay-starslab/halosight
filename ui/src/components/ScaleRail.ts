@@ -14,11 +14,14 @@ const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
 const SCATTER_EXPLORER_SVG = iconSvg('scatter', 13);
 const HISTORY_TREE_SVG = iconSvg('history-tree', 13);
 const IFU_CUBE_SVG = iconSvg('ifu-cube', 13);
+const MORPH_WEB_SVG = iconSvg('morph-web', 13);
 
 export interface ScaleRailActions {
   onOpenScalingExplorer?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenIfuViewer?: () => void;
+  onOpenMorphEnv?: () => void;
+  onOpenMultiMessenger?: () => void;
 }
 
 function escapeHtml(value: string): string {
@@ -146,6 +149,20 @@ export class ScaleRail {
             title="3D FITS IFU Moment-Map Viewer (MUSE / KCWI / iMaNGA / ALMA / VLA)"
             aria-label="Open 3D FITS IFU Moment-Map Viewer"
           >${IFU_CUBE_SVG}</button>
+          <button
+            type="button"
+            class="rail-explorer-btn"
+            data-open-morph-env
+            title="Optical Morphology, UVJ &amp; Cosmic Web (CAS / Gini-M20 / T-Web)"
+            aria-label="Open Optical Morphology, UVJ &amp; Cosmic Web"
+          >${MORPH_WEB_SVG}</button>
+          <button
+            type="button"
+            class="rail-explorer-btn"
+            data-open-multimessenger
+            title="Multi-Messenger Maps &amp; X-Ray Microcalorimeter Studio"
+            aria-label="Open Multi-Messenger Maps and X-Ray Microcalorimeter Studio"
+          >${iconSvg('explainer', 13)}</button>
         </div>
         <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
           ${iconSvg('chevron-left', 14)}
@@ -267,6 +284,14 @@ export class ScaleRail {
 
     this.el.querySelector('[data-open-ifu-viewer]')?.addEventListener('click', () => {
       this.actions.onOpenIfuViewer?.();
+    });
+
+    this.el.querySelector('[data-open-morph-env]')?.addEventListener('click', () => {
+      this.actions.onOpenMorphEnv?.();
+    });
+
+    this.el.querySelector('[data-open-multimessenger]')?.addEventListener('click', () => {
+      this.actions.onOpenMultiMessenger?.();
     });
   }
 

@@ -3621,6 +3621,352 @@ export async function loadAssemblyHistory(req: HistoryLoadRequest): Promise<Asse
 }
 
 // ============================================================================
+// Wave 32: Optical Morphology (CAS / Gini-M20 / Sersic n), UVJ / CMD & Cosmic Web
+// ============================================================================
+
+export type MorphEnvPreset = 'active' | 'spiral_disk' | 'elliptical_bulge' | 'major_merger';
+export type OpticalViewMode = 'face_on' | 'edge_on';
+export type CosmicWebClass = 'node' | 'filament' | 'sheet' | 'void';
+
+export interface SersicProfileResult {
+  sersic_n: number;
+  sersic_re_kpc: number;
+  sersic_re_px: number;
+  sersic_ie: number;
+  rms_residual_mag: number;
+  r_kpc: number[];
+  mu_r: number[];
+  sersic_model_mu: number[];
+}
+
+export interface OpticalMorphologyMetrics {
+  centroid_x_px: number;
+  centroid_y_px: number;
+  ellipticity: number;
+  position_angle_deg: number;
+  r_petrosian_px: number;
+  r_petrosian_kpc: number;
+  r_half_px: number;
+  r_half_kpc: number;
+  r20_px: number;
+  r80_px: number;
+  concentration_c: number;
+  asymmetry_a: number;
+  smoothness_s: number;
+  gini: number;
+  m20: number;
+  s_g_m20: number;
+  is_merger: boolean;
+  morph_locus: string;
+  sersic: SersicProfileResult;
+}
+
+export interface GalaxyPhotometry {
+  m_r_abs: number;
+  g_minus_r: number;
+  u_minus_v: number;
+  v_minus_j: number;
+  av_dust_mag: number;
+  is_quiescent_uvj: boolean;
+  uvj_class: string;
+  source_label: string;
+}
+
+export interface PopulationGalaxyPoint {
+  id: number;
+  gini: number;
+  m20: number;
+  u_minus_v: number;
+  v_minus_j: number;
+  m_r_abs: number;
+  g_minus_r: number;
+  sersic_n: number;
+  is_quiescent: boolean;
+  is_merger: boolean;
+}
+
+export interface MorphologyAnalysisResponse {
+  preset: string;
+  view: OpticalViewMode;
+  source_label: string;
+  image_source: string;
+  cutout_size: number;
+  fov_kpc: number;
+  cutout_rgb_base64: string;
+  metrics: OpticalMorphologyMetrics;
+  photometry: GalaxyPhotometry;
+  population_source: string;
+  population: PopulationGalaxyPoint[];
+}
+
+export interface CosmicWebFractions {
+  f_vol_node: number;
+  f_vol_filament: number;
+  f_vol_sheet: number;
+  f_vol_void: number;
+  f_mass_node: number;
+  f_mass_filament: number;
+  f_mass_sheet: number;
+  f_mass_void: number;
+}
+
+export interface DisperseCompass {
+  d_skel_mpc_h: number;
+  d_node_mpc_h: number;
+  d_saddle_1_mpc_h: number;
+  d_saddle_2_mpc_h: number | null;
+  d_minima_mpc_h: number;
+  delta_5: number;
+  subhalo_id: number | null;
+  from_catalog: boolean;
+  source_label: string;
+}
+
+export interface EnvironmentAnalysisResponse {
+  source_label: string;
+  preset: string;
+  grid_n: number;
+  box_size_mpc: number;
+  smoothing_mpc: number;
+  lambda_th: number;
+  halo_class: CosmicWebClass;
+  halo_class_label: string;
+  halo_eigenvalues: [number, number, number];
+  halo_shear_qr: number;
+  halo_overdensity: number;
+  halo_slice_xy: [number, number];
+  fractions: CosmicWebFractions;
+  slice_classes: number[];
+  slice_log_one_plus_delta: number[];
+  slice_shear_qr: number[];
+  disperse: DisperseCompass;
+}
+
+export async function fetchMorphologyAnalysis(req: {
+  preset?: MorphEnvPreset;
+  view?: OpticalViewMode;
+  subhalo_id?: number;
+}): Promise<MorphologyAnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/morphology`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as MorphologyAnalysisResponse;
+}
+
+export async function fetchEnvironmentAnalysis(req: {
+  preset?: MorphEnvPreset;
+  grid_n?: number;
+  smoothing_mpc?: number;
+  lambda_th?: number;
+  subhalo_id?: number;
+}): Promise<EnvironmentAnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/environment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as EnvironmentAnalysisResponse;
+}
+
+// ============================================================================
+// Wave 30B: On-the-Fly Galaxy Kinematics, HI/H2 Partitioning & Resolved KS Lab
+// ============================================================================
+
+export type H2ModelId = 'br06' | 'k13' | 'gk11';
+
+export interface CircularityBin {
+  eps_min: number;
+  eps_max: number;
+  eps_center: number;
+  pdf: number;
+  mass_frac: number;
+  count: number;
+}
+
+export interface RotationCurveBin {
+  r_min_kpc: number;
+  r_max_kpc: number;
+  r_mid_kpc: number;
+  v_circ_kms: number;
+  star_v_rot_kms: number | null;
+  star_sigma_kms: number | null;
+  star_v_over_sigma: number | null;
+  star_count: number;
+  gas_v_rot_kms: number | null;
+  gas_sigma_kms: number | null;
+  gas_v_over_sigma: number | null;
+  gas_count: number;
+}
+
+export interface CatalogKinematicsComparison {
+  subhalo_id: number;
+  catalog_name: string;
+  circ_above_07_frac: number | null;
+  circ_above_07_minus_below_neg07: number | null;
+  circ_twice_below_0_frac: number | null;
+  j_star_kpc_kms: number | null;
+  b_over_a: number | null;
+  c_over_a: number | null;
+  triaxiality: number | null;
+}
+
+export interface GalaxyKinematicsResponse {
+  snapshot_name: string;
+  redshift: number;
+  stars_synthesized: boolean;
+  num_stars_total: number;
+  num_stars_aperture: number;
+  stellar_mass_msun: number;
+  stellar_mass_aperture_msun: number;
+  r_half_star_kpc: number;
+  aperture_kpc: number;
+  dm_m200c_used_msun: number;
+  center_kpc: [number, number, number];
+  bulk_vel_kms: [number, number, number];
+  l_hat: [number, number, number];
+  x_hat: [number, number, number];
+  y_hat: [number, number, number];
+  circ_above_07_frac: number;
+  circ_above_07_minus_below_neg07: number;
+  circ_twice_below_0_frac: number;
+  kappa_rot: number;
+  j_star_kpc_kms: number;
+  b_over_a: number;
+  c_over_a: number;
+  triaxiality: number;
+  v_max_kms: number;
+  circularity_hist: CircularityBin[];
+  rotation_curve: RotationCurveBin[];
+  elapsed_ms: number;
+  source: string;
+  is_demo_fallback: boolean;
+  detected_subhalo_id: number | null;
+  catalog_comparison?: CatalogKinematicsComparison | null;
+  csv: string;
+}
+
+export interface HiH2RadialBin {
+  r_min_kpc: number;
+  r_max_kpc: number;
+  r_mid_kpc: number;
+  sigma_hi_msun_pc2: number;
+  sigma_h2_msun_pc2: number;
+  sigma_neutral_msun_pc2: number;
+  sigma_gas_msun_pc2: number;
+  sigma_sfr_msun_yr_kpc2: number;
+  f_h2: number;
+}
+
+export interface KennicuttSchmidtPixel {
+  x_kpc: number;
+  y_kpc: number;
+  r_kpc: number;
+  sigma_gas: number;
+  sigma_hi: number;
+  sigma_h2: number;
+  sigma_sfr: number;
+  tau_dep_gyr: number | null;
+}
+
+export interface KsReferenceLine {
+  label: string;
+  tau_dep_gyr: number | null;
+  slope: number;
+  intercept: number;
+  basis: string;
+}
+
+export interface CatalogHiH2Comparison {
+  subhalo_id: number;
+  catalog_name: string;
+  m_hi_msun: number | null;
+  m_h2_br06_msun: number | null;
+  m_h2_k13_msun: number | null;
+  m_h2_gk11_msun: number | null;
+  m_neutral_h_msun: number | null;
+  f_h2: number | null;
+  r_hi_kpc: number | null;
+  r_h2_kpc: number | null;
+}
+
+export interface HiH2AnalysisResponse {
+  snapshot_name: string;
+  redshift: number;
+  model: H2ModelId;
+  model_name: string;
+  pixel_kpc: number;
+  max_radius_kpc: number;
+  has_explicit_sfr: boolean;
+  m_hi_msun: number;
+  m_h2_msun: number;
+  m_neutral_h_msun: number;
+  mass_conservation_rel_err: number;
+  f_h2: number;
+  r_half_hi_kpc: number;
+  r_half_h2_kpc: number;
+  r_mol_transition_kpc: number | null;
+  total_sfr_msun_yr: number;
+  tau_dep_h2_gyr: number | null;
+  radial_profile: HiH2RadialBin[];
+  ks_pixels: KennicuttSchmidtPixel[];
+  ks_reference_lines: KsReferenceLine[];
+  elapsed_ms: number;
+  source: string;
+  is_demo_fallback: boolean;
+  detected_subhalo_id: number | null;
+  catalog_comparison?: CatalogHiH2Comparison | null;
+  csv: string;
+}
+
+export async function fetchGalaxyKinematics(
+  req: {
+    aperture_kpc?: number;
+    m200c_msun?: number;
+    radial_bins?: number;
+    subhalo_id?: number;
+    fallback_preset?: string;
+  } = {},
+): Promise<GalaxyKinematicsResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/galaxy-kinematics`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as GalaxyKinematicsResponse;
+}
+
+export async function fetchHiH2Analysis(
+  req: {
+    model?: H2ModelId;
+    pixel_kpc?: number;
+    max_radius_kpc?: number;
+    subhalo_id?: number;
+    fallback_preset?: string;
+  } = {},
+): Promise<HiH2AnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/hih2`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as HiH2AnalysisResponse;
+}
+
+// ============================================================================
 // Wave 30A: 3D Thermodynamic, Precipitation (t_cool/t_ff) & Cool-Core Profiles
 // ============================================================================
 

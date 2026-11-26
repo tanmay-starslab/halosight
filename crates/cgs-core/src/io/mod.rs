@@ -24,7 +24,10 @@ pub use fits_loader::{
     inspect_fits_header, load_fits_cube, parse_fits_cube_from_bytes,
     parse_fits_header_from_reader, FitsCube3D, FitsHeader, FITS_BLOCK_BYTES, FITS_CARD_BYTES,
 };
-pub use fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta};
+pub use fits_writer::{
+    format_spectrum_ascii, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
+    SpectrumExportMeta,
+};
 pub use ifu::{IfuCube, IfuMetadata, MomentMaps, SpaxelSpectrum, SpectralAxis};
 pub use multifile::{
     filter_snapshot_subvolume, find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,

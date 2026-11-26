@@ -3,11 +3,14 @@
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod morph_env_api;
 pub mod tng_api;
+pub mod xray_maps_api;
 
 use axum::{
     extract::{
@@ -585,6 +588,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(kinematics_thermal_decomp_handler),
         )
         .route(
+            "/api/analysis/galaxy-kinematics",
+            post(galaxy_props_api::galaxy_kinematics_handler),
+        )
+        .route("/api/analysis/hih2", post(galaxy_props_api::hih2_handler))
+        .route(
             "/api/analysis/radial-profiles",
             post(analysis_radial_profiles_handler),
         )
@@ -608,6 +616,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/ifu/moments", post(interop_api::ifu_moments_handler))
         .route("/api/ifu/spaxel", post(interop_api::ifu_spaxel_handler))
         .route("/api/volume/push-raw", post(interop_api::volume_push_raw_handler))
+        .route(
+            "/api/analysis/morphology",
+            post(morph_env_api::morphology_analysis_handler),
+        )
+        .route(
+            "/api/analysis/environment",
+            post(morph_env_api::environment_analysis_handler),
+        )
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
@@ -635,6 +651,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(spectrum_get_handler).post(spectrum_post_handler),
         )
         .route("/api/spectrum/export", post(spectrum_export_handler))
+        .route("/api/projections/map", post(xray_maps_api::projections_map_handler))
+        .route("/api/projections/fits", post(xray_maps_api::projections_fits_handler))
+        .route(
+            "/api/xray/microcalorimeter",
+            post(xray_maps_api::xray_microcalorimeter_handler),
+        )
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
@@ -5440,7 +5462,7 @@ async fn local_viz_superres_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz",
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz, H2, SFR",
                     req.field
                 )
             })),

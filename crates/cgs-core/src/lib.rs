@@ -28,11 +28,16 @@ pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
 pub mod emissivity;
+pub mod environment;
+pub mod galaxy_props;
+pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
+pub mod morphology;
 pub mod profiles;
+pub mod projections;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -41,6 +46,7 @@ pub mod survey;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
+pub mod xray;
 
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
@@ -68,6 +74,30 @@ pub use emissivity::{
     log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
     EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
+};
+pub use environment::{
+    analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
+    eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
+    EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use galaxy_props::{
+    compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
+    nfw_enclosed_mass, orthonormal_disk_basis, symmetric_3x3_eigenvalues,
+    synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
+    GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
+    G_KPC_KMS2_PER_MSUN,
+};
+pub use hih2::{
+    cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
+    cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
+    f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
+    KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
+};
+pub use morphology::{
+    analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
+    is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
+    synthesize_sersic_image, GalaxyPhotometry, MorphologyAnalysisResponse,
+    OpticalMorphologyMetrics, OpticalView, PopulationGalaxyPoint, SersicProfileResult,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
@@ -114,8 +144,17 @@ pub use roi::{
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
-    load_multifile_subvolume, write_spectrum_fits_1d, SpectrumExportMeta, StreamingLoadStats,
-    SubvolumeFilter,
+    load_multifile_subvolume, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
+    SpectrumExportMeta, StreamingLoadStats, SubvolumeFilter,
+};
+pub use projections::{
+    export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
+    ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use xray::{
+    extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
+    XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
+    XraySynthesisConfig,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,

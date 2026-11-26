@@ -13,12 +13,15 @@ import {
   type AskStudioContext,
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
+import { DiskIsmModal } from './components/DiskIsmModal';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
+import { MorphEnvModal } from './components/MorphEnvModal';
+import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -853,13 +856,18 @@ function bootstrap(): void {
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
+  let openDiskIsmLab = (): void => {};
   let openMergerHistory = (): void => {};
   let openIfuViewer = (_initialPath?: string): void => {};
+  let openMorphEnv = (): void => {};
+  let openMultiMessenger = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenIfuViewer: () => openIfuViewer(),
+    onOpenMorphEnv: () => openMorphEnv(),
+    onOpenMultiMessenger: () => openMultiMessenger(),
   });
   const viewport = new Viewport3D();
 
@@ -878,8 +886,11 @@ function bootstrap(): void {
     onToggleAsk: () => toggleAskDrawer(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
+    onOpenDiskIsm: () => openDiskIsmLab(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenIfuViewer: () => openIfuViewer(),
+    onOpenMorphEnv: () => openMorphEnv(),
+    onOpenMultiMessenger: () => openMultiMessenger(),
   });
 
   const showToast = createToastController(root);
@@ -909,6 +920,9 @@ function bootstrap(): void {
   });
   const helpModal = new HelpModal();
   mountIconSprite();
+  const multiMessengerModal = new MultiMessengerModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
@@ -1247,6 +1261,24 @@ function bootstrap(): void {
     },
   });
 
+  const morphEnvModal = new MorphEnvModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
+  const diskIsmModal = new DiskIsmModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+  openDiskIsmLab = () => {
+    store.closeAllModals();
+    scalingExplorerModal.close({ silent: true });
+    ifuViewerModal.close({ silent: true });
+    morphEnvModal.close({ silent: true });
+    diskIsmModal.open();
+  };
   const handleAskNavigate = (action: AskNavigateAction): void => {
     if (action.scale) {
       const upper = action.scale.trim().toUpperCase();
@@ -1613,7 +1645,11 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1628,6 +1664,8 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1641,11 +1679,46 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     ifuViewerModal.open(initialPath);
+  };
+
+  openMorphEnv = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    morphEnvModal.open();
+  };
+
+  openMultiMessenger = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    multiMessengerModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1655,6 +1728,9 @@ function bootstrap(): void {
     }
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1676,6 +1752,15 @@ function bootstrap(): void {
     if (mergerHistoryModal.isOpen()) {
       mergerHistoryModal.close({ silent: true });
     }
+    if (ifuViewerModal.isOpen()) {
+      ifuViewerModal.close({ silent: true });
+    }
+    if (morphEnvModal.isOpen()) {
+      morphEnvModal.close({ silent: true });
+    }
+    if (multiMessengerModal.isOpen()) {
+      multiMessengerModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1687,6 +1772,8 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1704,6 +1791,8 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2135,8 +2224,11 @@ function bootstrap(): void {
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
+      onOpenDiskIsm: () => openDiskIsmLab(),
       onOpenMergerHistory: () => openMergerHistory(),
       onOpenIfuViewer: () => openIfuViewer(),
+      onOpenMorphEnv: () => openMorphEnv(),
+      onOpenMultiMessenger: () => openMultiMessenger(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2400,8 +2492,11 @@ function bootstrap(): void {
     shortcutsModal.el,
     explainerModal.el,
     scalingExplorerModal.el,
+    diskIsmModal.el,
     mergerHistoryModal.el,
     ifuViewerModal.el,
+    morphEnvModal.el,
+    multiMessengerModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2523,6 +2618,7 @@ function bootstrap(): void {
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2640,6 +2736,7 @@ function bootstrap(): void {
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2657,6 +2754,7 @@ function bootstrap(): void {
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2698,6 +2796,7 @@ function bootstrap(): void {
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2712,12 +2811,20 @@ function bootstrap(): void {
         spectra.closeSightlineFinder();
         return;
       }
+      if (morphEnvModal.isOpen()) {
+        morphEnvModal.close();
+        return;
+      }
       if (mergerHistoryModal.isOpen()) {
         mergerHistoryModal.close();
         return;
       }
       if (scalingExplorerModal.isOpen()) {
         scalingExplorerModal.close();
+        return;
+      }
+      if (diskIsmModal.isModalOpen()) {
+        diskIsmModal.close();
         return;
       }
       if (explainerModal.isOpen()) {
@@ -2775,8 +2882,10 @@ function bootstrap(): void {
         exportModal.isOpen() ||
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
+        diskIsmModal.isModalOpen() ||
         mergerHistoryModal.isOpen() ||
         ifuViewerModal.isOpen() ||
+        morphEnvModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2798,7 +2907,9 @@ function bootstrap(): void {
       shortcutsModal.isOpen() ||
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
+      diskIsmModal.isModalOpen() ||
       mergerHistoryModal.isOpen() ||
+      morphEnvModal.isOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
