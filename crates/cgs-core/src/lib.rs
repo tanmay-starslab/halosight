@@ -23,6 +23,7 @@
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
+pub mod bayesian_absorber;
 pub mod catalog;
 pub mod clipmap;
 pub mod compare;
@@ -64,6 +65,15 @@ pub mod xray;
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,
+};
+pub use bayesian_absorber::{
+    builtin_absorber_presets, censored_ion_log_likelihood, compare_absorber_models, erfc_approx,
+    format_bayesian_apj_latex, format_bayesian_csv, infer_absorber, jeffreys_scale_label,
+    ln_half_erfc, log10_ionization_param, log10_uvb_phi_h, nested_sample_box,
+    synthesize_single_phase_columns, synthesize_two_phase_columns, AbsorberModelKind,
+    AbsorberPreset, BayesianInferRequest, BayesianInferResult, CornerPair2D, GenericNestedOutput,
+    IonConstraint, IonPredictiveCheck, McmcDiagnostics, ModelCompareRequest, ModelComparisonResult,
+    NestedEvidenceResult, ObsCensorFlag, ParameterPosterior, ParameterTrace, PriorBounds,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,

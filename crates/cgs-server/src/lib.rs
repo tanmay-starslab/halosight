@@ -1,5 +1,6 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod bayesian_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
@@ -769,6 +770,35 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/bayesian/infer", post(bayesian_api::bayesian_infer_handler))
+        .route(
+            "/api/bayes/infer-absorber",
+            post(bayesian_api::bayesian_infer_handler),
+        )
+        .route(
+            "/api/bayesian/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayes/model-compare",
+            post(bayesian_api::bayesian_model_compare_handler),
+        )
+        .route(
+            "/api/bayesian/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayes/presets",
+            get(bayesian_api::bayesian_presets_handler),
+        )
+        .route(
+            "/api/bayesian/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
+        .route(
+            "/api/bayes/export",
+            post(bayesian_api::bayesian_export_handler),
+        )
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),

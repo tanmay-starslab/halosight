@@ -54,6 +54,7 @@ export interface TopHeaderActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
@@ -311,6 +312,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
                 <span>Voigt &amp; AOD Fitting Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-bayesian-lab">
+                <span>Bayesian Photoionization &amp; MCMC Lab</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
                 <span>Virtual Observatory (VOTable / SAMP / BibTeX)</span>
@@ -994,6 +998,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-bayesian-lab':
+        this.actions.onOpenBayesianLab?.();
         break;
       case 'open-vo-interop':
         this.actions.onOpenVoInterop?.('votable');
