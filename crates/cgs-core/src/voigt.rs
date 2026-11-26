@@ -653,7 +653,7 @@ fn compute_kinematics(v: &[f64], tau: &[f64]) -> (f64, f64) {
 
     let mut cum = 0.0;
     let mut v05 = v[0];
-    let mut v95 = *v.last().unwrap();
+    let mut v95 = v.last().copied().unwrap_or(v05);
     let mut found_05 = false;
     for (&vi, &ti) in v.iter().zip(tau.iter()) {
         cum += ti / total;
@@ -835,10 +835,19 @@ pub fn fit_voigt_components(
                 }
             }
             // Refine v_center_kms
+            let v_lo = v_grid
+                .first()
+                .copied()
+                .unwrap_or(0.0)
+                .min(v_grid.last().copied().unwrap_or(0.0));
+            let v_hi = v_grid
+                .first()
+                .copied()
+                .unwrap_or(0.0)
+                .max(v_grid.last().copied().unwrap_or(0.0));
             for dir in [-1.0, 1.0] {
                 let orig = components[k].v_center_kms;
-                components[k].v_center_kms =
-                    (orig + dir * dv_step).clamp(v_grid[0], *v_grid.last().unwrap());
+                components[k].v_center_kms = (orig + dir * dv_step).clamp(v_lo, v_hi);
                 let (c2, m) = chi2_fn(&components);
                 if c2 < best_chi2 {
                     best_chi2 = c2;
@@ -1019,5 +1028,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_fit_voigt_and_kinematics_edge_inputs_never_panic() {
+        // Empty and tiny velocity grids must return safely without panicking
+        let res_empty = fit_voigt_components(IonId::HI, &[], &[], &[], Some(20_000.0), 3);
+        assert!(res_empty.components.is_empty());
+
+        let res_short = fit_voigt_components(
+            IonId::OVI,
+            &[-10.0, 0.0, 10.0],
+            &[1.0, 0.4, 1.0],
+            &[0.05, 0.05, 0.05],
+            Some(18_000.0),
+            2,
+        );
+        assert!(res_short.components.is_empty());
+
+        // Reversed velocity grid should clamp cleanly without panic
+        let v_rev: Vec<f64> = (0..41).map(|i| 200.0 - 10.0 * (i as f64)).collect();
+        let mut f_rev = vec![1.0; v_rev.len()];
+        f_rev[20] = 0.25;
+        f_rev[19] = 0.55;
+        f_rev[21] = 0.55;
+        let e_rev = vec![0.03; v_rev.len()];
+        let res_rev = fit_voigt_components(IonId::OVI, &v_rev, &f_rev, &e_rev, Some(20_000.0), 2);
+        assert!(res_rev.reduced_chi2.is_finite());
+
+        // Empty and single-element kinematics must never panic
+        assert_eq!(compute_kinematics(&[], &[]), (0.0, 0.0));
+        let (vc, dv) = compute_kinematics(&[42.0], &[1.5]);
+        assert!((vc - 42.0).abs() < 1e-12);
+        assert!((dv - 0.0).abs() < 1e-12);
     }
 }

@@ -61,6 +61,36 @@ Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--ho
 | `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
 | `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
 | `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+| `/api/tng/simulations` | `GET` | IllustrisTNG Web API simulation catalog &amp; 39-field search schema. |
+| `/api/tng/verify-key` | `POST` | Verify an IllustrisTNG API key with transient retry/backoff resilience. |
+| `/api/tng/search` | `POST` | Multi-category 39-field IllustrisTNG subhalo search builder (`M_200c`, `M_*`, `SFR`, `M_BH`, morphology, gas, environment). |
+| `/api/tng/fetch-tree` | `POST` | Retrieve SubLink main-progenitor branch &amp; merger tree for any TNG subhalo. |
+
+---
+
+## 3B. Flagship Astrophysics Labs, Linked Brushing, Remote HPC & Virtual Observatory
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/voigt/fit` | `POST` | Damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitter (`cgs-core::voigt_fit`) with covariance $1\sigma$ errors, AIC/BIC, residuals, and ApJ LaTeX/CSV export. |
+| `/api/voigt/aod` | `POST` | Apparent Optical Depth (AOD) column-density profiles &amp; saturation diagnostics. |
+| `/api/voigt/parse-spectrum` | `POST` | Parse uploaded observed ASCII/TSV or FITS 1D spectra + continuum node normalization. |
+| `/api/voigt/line-catalog` | `GET` | Built-in UV/optical/X-ray atomic line identification catalog. |
+| `/api/nebular/bpt` | `POST` | Resolved JWST/ALMA BPT &amp; WHAN spaxel diagnostics, Kewley+01 / Kauffmann+03 / Schawinski+07 curves, and PP04/Marino+13/R23 metallicity gradients (`cgs-core::nebular_sed`). |
+| `/api/nebular/sed` | `POST` | Energy-balanced UV–mm stellar + nebular + Draine &amp; Li+07 PAH / MBB dust SED &amp; JWST/ALMA filter photometry. |
+| `/api/nebular/fits` | `POST` | Export 2D nebular surface-brightness &amp; metallicity maps as WCS-tagged FITS images. |
+| `/api/lensing/analyze` | `POST` | 2D FFT weak/strong gravitational lensing ($\Sigma \to \kappa, \gamma, \Delta\Sigma(R)$) &amp; Einstein-radius solver (`cgs-core::lensing`). |
+| `/api/lensing/raytrace` | `POST` | Inverse ray-traced mock lensed background galaxy arcs. |
+| `/api/lensing/fits` | `POST` | Export lensing $\kappa$/$\gamma$/$\Sigma$ FITS maps. |
+| `/api/phase-space/analyze` | `POST` | Projected phase-space infall ($R/R_{200c}$ vs. $|v_{\mathrm{LOS}}|/\sigma_v$) with NFW escape caustics &amp; Rhee+17 infall zones (`cgs-core::phase_space`). |
+| `/api/compare/multisim` | `POST` | Virial- or physical-kpc matched Multi-Sim Comparison Studio (`cgs-core::multisim_compare`) returning maps, residual diffs, phase-space JSD, radial profiles &amp; ion covering fractions. |
+| `/api/regions/stats`, `/api/regions/pv-slice`, `/api/regions/ds9-io` | `POST` | CARTA/DS9 2D region statistics, Position-Velocity (PV) slit extraction, and DS9 `.reg` import/export (`cgs-core::regions`). |
+| `/api/selection/evaluate`, `/api/selection/mask-volume`, `/api/selection/export` | `POST` | GlueViz-style composable cross-view linked brushing &amp; lasso subsets, 3D mask voxelization, and CSV/JSON export (`cgs-core::selection`). |
+| `/api/remote/probe`, `/api/remote/connect`, `/api/remote/status` | `POST` / `GET` | Remote SSH &amp; HPC Cluster compute connector (Slurm / PBS / LSF / Direct SSH tunnel discovery, connect, live telemetry, and teardown). |
+| `/api/vo/votable`, `/api/vo/votable/parse` | `POST` | IVOA VOTable 1.4 XML export &amp; round-trip parser with UCD1+ metadata (`cgs-core::vo_interop`). |
+| `/api/vo/samp/status`, `/api/vo/samp/broadcast` | `GET` / `POST` | IVOA SAMP 1.3 XML-RPC loopback hub discovery &amp; table/spectrum broadcast to TOPCAT, Aladin, and SAOImageDS9. |
+| `/api/vo/session/export`, `/api/vo/session/validate` | `POST` | Reproducible SHA-256 fingerprinted `.cgs.json` session bundles. |
+| `/api/vo/citations` | `POST` | Context-aware Auto-BibTeX generator covering Cosmic Gas Studio, active simulations, CLOUDY, and astrophysics methods. |
 
 ---
 
