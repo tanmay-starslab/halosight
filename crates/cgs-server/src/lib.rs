@@ -17,23 +17,28 @@ pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lya_mcrt_api;
+pub mod macro_api;
 pub mod mhd_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod outflows_api;
+pub mod perf_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod starforge_api;
 pub mod substructure_api;
+pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod universal_import_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
+pub mod xrism_sz_api;
 
 use axum::{
     extract::{
@@ -253,6 +258,7 @@ pub struct AppState {
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
+    pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
@@ -299,6 +305,7 @@ impl AppState {
                 OBJECT_CACHE_TTL,
             ))),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
+            latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
@@ -636,6 +643,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/chat/status", get(chat::chat_status_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
+        .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
+        .route("/api/perf/benchmark", post(perf_api::perf_benchmark_handler))
+        .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/models", get(cloudy_models_handler))
@@ -743,6 +753,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
+        .route("/api/xrism/spectrum", post(xrism_sz_api::xrism_spectrum_handler))
+        .route(
+            "/api/xrism/sz-hydrostatic",
+            post(xrism_sz_api::xrism_sz_hydrostatic_handler),
+        )
+        .route(
+            "/api/xrism/benchmarks",
+            get(xrism_sz_api::xrism_benchmarks_handler),
+        )
+        .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
@@ -784,6 +804,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
         .route("/api/vo/citations", post(vo_api::vo_citations_handler))
         .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route(
+            "/api/macro/compile-python",
+            post(macro_api::macro_compile_python_handler),
+        )
+        .route(
+            "/api/macro/compile-ipynb",
+            post(macro_api::macro_compile_ipynb_handler),
+        )
+        .route("/api/macro/validate", post(macro_api::macro_validate_handler))
+        .route(
+            "/api/macro/batch-plan",
+            post(macro_api::macro_batch_plan_handler),
+        )
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
@@ -927,6 +960,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(dm_halos_api::dm_sparc_benchmarks_handler),
         )
         .route(
+            "/api/starforge/presets",
+            get(starforge_api::starforge_presets_handler),
+        )
+        .route(
+            "/api/starforge/analyze",
+            post(starforge_api::starforge_analyze_handler),
+        )
+        .route(
+            "/api/starforge/export",
+            post(starforge_api::starforge_export_handler),
+        )
+        .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
         )
@@ -945,6 +990,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(remote_ssh::disconnect_handler),
         )
         .route("/api/remote/status", get(remote_ssh::status_handler))
+        .route("/api/archive/providers", get(tap_archive_api::archive_providers_handler))
+        .route(
+            "/api/archive/cone-search",
+            post(tap_archive_api::archive_cone_search_handler),
+        )
+        .route("/api/archive/adql", post(tap_archive_api::archive_adql_handler))
+        .route(
+            "/api/archive/crossmatch-pairs",
+            post(tap_archive_api::archive_crossmatch_pairs_handler),
+        )
+        .route("/api/archive/ingest", post(tap_archive_api::archive_ingest_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
@@ -991,6 +1047,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            perf_api::latency_tracking_middleware,
+        ))
         .with_state(state);
 
     let router = if ui_dir.exists() {

@@ -1,0 +1,93 @@
+---
+title: "Cosmic Gas Studio: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations"
+tags:
+  - Rust
+  - WebGL2
+  - TypeScript
+  - astronomy
+  - astrophysics
+  - circumgalactic medium
+  - cosmological simulations
+  - synthetic spectroscopy
+  - radiative transfer
+  - Bayesian inference
+authors:
+  - name: Tanmay Singh
+    affiliation: 1
+affiliations:
+  - name: School of Earth and Space Exploration, Arizona State University, Tempe, AZ, USA
+    index: 1
+date: 01 April 2026
+bibliography: paper.bib
+---
+
+# Summary
+
+Modern cosmological hydrodynamic simulations resolve baryonic gas across more than nine orders of magnitude in spatial scale, from parsec-scale molecular clouds in the interstellar medium (ISM) through multiphase galactic halos in the circumgalactic medium (CGM) [@Tumlinson2017] to megaparsec-scale galaxy clusters in the intracluster medium (ICM) and the cosmic web of the intergalactic medium (IGM). Comparing these three-dimensional simulations directly against multi-wavelength observations typically requires stitching together disparate scripts for data loading, radiative transfer, absorption-line fitting, Bayesian photoionization modeling, and volume visualization.
+
+**Cosmic Gas Studio** (v0.6.0, MIT License) is a unified, open-source astrophysical compute engine (`cgs-core`), HTTP/WebSocket workstation server (`cgs-server`), headless command-line interface (`cgs-cli`), and cross-platform WebGL2/WebGPU + Tauri 2.0 desktop observatory. Built around a zero-C-dependency pure-Rust numerical core spanning 48 scientific modules (~97,000 lines of Rust), Cosmic Gas Studio couples interactive 5-level $256^3$ volumetric rendering and native unstructured Voronoi ray-casting directly to exact 16-ion FP64 Voigt absorption-line spectroscopy, embedded CLOUDY c17.03/c23.01 ionization grids, Bayesian Markov Chain Monte Carlo (MCMC) and nested-sampling inference, and 18 specialized multi-messenger astrophysics laboratories spanning 11 hosted simulation suites (901 real simulated objects from 31 AU to 303 Mpc) alongside local user snapshots.
+
+# Statement of Need
+
+Astrophysicists analyzing simulated cosmic gas currently rely on a fragmented ecosystem of specialized packages, each excelling in a distinct domain:
+
+- **Simulation I/O and synthetic sightlines:** `yt` [@Turk2011], `Trident` [@Hummels2017], and `SALSA` [@Boyd2023] provide mature Python frameworks for loading adaptive-mesh, smoothed-particle, and moving-mesh snapshots and generating synthetic UV/optical absorption spectra. However, batch Python workflows introduce substantial latency during exploratory 3D sightline placement and require managing compiled C/Cython/HDF5/MPI dependency stacks across heterogeneous HPC and laptop environments.
+- **3D and 2D visualization:** General-purpose volume renderers such as `ParaView` [@Ahrens2005] lack domain-specific ionization tables, atomic line lists, and cosmological coordinate awareness, while astronomical viewers such as `CARTA` [@Comrie2021] and `GlueViz` [@Beaumont2015] target observational image cubes or tabular cross-filtering rather than real-time unstructured Voronoi ray-casting coupled to radiative-transfer synthesis.
+- **Spectral fitting and Bayesian inference:** Standalone absorption-line fitters such as `VPFIT` [@Carswell2014] and nested-sampling visualizers such as `anesthetic` [@Handley2019] operate downstream on extracted 1D spectra or pre-computed MCMC chains, severing the live spatial link between individual velocity components in an absorption profile and the 3D gas parcels along the sightline that produced them.
+
+Cosmic Gas Studio addresses this gap by unifying interactive 3D volumetric exploration and quantitative multi-messenger astrophysical modeling inside a single compiled binary architecture with zero Python C-extension friction. Because the entire numerical kernel (`cgs-core`) compiles as pure Rust with `rayon` thread-level parallelism and streams binary payloads to a zero-framework TypeScript/WebGL2/WebGPU client, researchers can cast arbitrary 3D Voronoi sightlines through multi-million-cell halos in milliseconds, brush velocity channels or temperature-density phase regions interactively in 3D, run Bayesian photoionization inference and nested-sampling model comparisons in seconds, and export publication-ready ApJ LaTeX tables, FITS products, and IVOA Virtual Observatory artifacts from one reproducible session.
+
+# Architecture and Key Scientific Capabilities
+
+## Four-Tier Pure-Rust and WebGL2/Tauri Architecture
+
+Cosmic Gas Studio separates numerical physics from presentation across four loosely coupled tiers:
+
+1. **Pure-Rust Compute Engine (`crates/cgs-core`):** 48 public modules with zero compile-time `libhdf5-dev` or C/Fortran dependencies. Native pure-Rust readers ingest `CGS1` v3 structure-of-arrays binaries, NumPy `.npz` archives, 2D/3D/4D FITS cubes, and `.cgs-idx` 63-bit Morton Z-order out-of-core spatial brick directories, while an optional zero-copy streaming bridge (`scripts/hdf5_mmap_bridge.py`) reads multi-file HDF5 snapshots from AREPO, GIZMO, Gadget-4, SWIFT, Enzo, Athena++, and RAMSES.
+2. **Workstation Server (`crates/cgs-server`):** A Tokio/Axum HTTP and WebSocket server exposing REST analysis endpoints, live telemetry (`/ws/telemetry`), a bidirectional Python JSON-RPC 2.0 automation bridge (`/ws/live`), remote SSH/Slurm/PBS/LSF HPC cluster access, and a local SSD caching proxy for hosted Hugging Face datasets.
+3. **Headless CLI (`crates/cgs-cli`):** Scriptable batch execution for Voronoi ray-casting, Voigt synthesis, and automated ApJ LaTeX table generation in HPC and CI pipelines.
+4. **Interactive Observatory Shell (`ui/` and `src-tauri/`):** A zero-framework TypeScript frontend implementing a 5-level nested (`L0` through `L4`) $256^3$ WebGL2/WebGPU volumetric raymarcher inspired by THOR [@Byrohl2025], native unstructured Voronoi super-resolution rendering, linked brushing across 3D/phase/spectral views, and native macOS/Windows/Linux Tauri 2.0 desktop bundles.
+
+## Multi-Scale Simulation Coverage
+
+The hosted observatory atlas provides 901 curated objects across ISM, CGM, ICM, and IGM regimes drawn from 11 major simulation suites: IllustrisTNG (`TNG50-1`, `TNG100-1`, `TNG300-1`) [@Nelson2019; @Pillepich2019], TNG-Cluster [@Nelson2024], Illustris-1 [@Vogelsberger2014], FIRE-2 [@Hopkins2018], SIMBA [@Dave2019], Auriga [@Grand2017], CAMELS [@VillaescusaNavarro2021], AGORA [@Kim2014], TIGRESS-ISM [@Kim2017], STARFORGE [@Grudic2021], and turbulent cloud-crushing/Athena++ [@Stone2020] setups, complemented by native local ingestion for EAGLE [@Schaye2015] and Enzo/FOGGIE [@Peeples2019]. For effective-equation-of-state (eEOS) cosmological runs, `cgs-core::snapshot` reconstructs cold star-forming ISM gas ($n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ or $x_{\mathrm{HI}} \ge 10^{-2}$) to $T_{\mathrm{cold}} = 10^3\,\mathrm{K}$ following @Springel2003 prior to thermal broadening and ionization evaluation.
+
+## Core Physics and Multi-Messenger Laboratories
+
+Cosmic Gas Studio integrates the following verified physics kernels directly inside `cgs-core`:
+
+- **Photoionization and 16-Ion Voigt Spectroscopy:** Embedded 4D lookup tables (`cloudy_ions_16.bin`) provide quadrilinearly interpolated collisional and photoionization equilibrium fractions across 16 UV/EUV/X-ray species (`HI` through `FeXVII`) for both CLOUDY c17.03 / FG11 [@Ferland2017; @FaucherGiguere2009] and calibrated CLOUDY c23.01 / FG20 [@Chatzikos2023; @FaucherGiguere2020] grids, alongside 12-line optically thin emissivity cubes. Exact SALSA-style Voronoi bisector ray-stepping over an immutable `kiddo` 3D KD-tree feeds a 40-term FP64 rational Faddeeva/Voigt profile synthesizer [@Weideman1994] with 4-wide Gauss-Hermite wing vectorization, damped Levenberg-Marquardt multi-component and joint-multiplet Voigt fitting, Apparent Optical Depth (AOD) kinematics [@Savage1991], and Curve-of-Growth diagnostics.
+- **Bayesian Absorber Inference and Nested Sampling:** `cgs-core::bayesian_absorber` implements censored observational log-likelihoods handling detections, upper limits, and saturated lower limits without floating-point underflow [@Fumagalli2016], paired with parallel Goodman-Weare affine-invariant ensemble MCMC [@Goodman2010] and Skilling nested sampling [@Skilling2004] for single-phase PIE, two-phase PIE+CIE, and pure-CIE Bayes-factor model selection.
+- **High-Redshift IGM and 21 cm EoR Observatory:** Pure-Rust 1D and 3D radix-2 Cooley-Tukey FFT kernels compute Lyman-$\alpha$ forest 1D flux power spectra $P_{\mathrm{1D}}(k_\parallel)$, optical-depth bisection rescaling, $T_0\text{--}\gamma$ thermal-state fits, and 21 cm Epoch of Reionization brightness-temperature power spectra $\Delta^2_{21}(k)$ and foreground wedges [@Furlanetto2006] under Planck 2018 flat $\Lambda$CDM cosmology [@Planck2020].
+- **FRB Macquart Tomography:** Computes the exact Planck 2018 cosmic dispersion measure relation $\langle\mathrm{DM}_{\mathrm{cosmic}}(z)\rangle$ [@Macquart2020], normalized cosmic dispersion PDFs $P(\Delta_{\mathrm{DM}})$, 2D baryon-partition posteriors, and foreground halo free-electron ray-tracing benchmarked against FLIMFLAM DR1 [@Khrykin2024].
+- **Lyman-$\alpha$ Resonant MCRT:** `cgs-core::lya_mcrt` performs 3D Monte Carlo resonant photon-packet scattering with exact Voigt profiles, core-skipping acceleration preserving @Neufeld1990 wing redistribution, dust absorption and Henyey-Greenstein scattering, and Lyman-continuum leakage proxies [@Verhamme2015].
+- **3D MHD Topology and Faraday RM Synthesis:** Implements Cabral-Leedom Fast Line Integral Convolution (Fast-LIC) [@Cabral1993], 3D RK4 magnetic streamlines, 3D FFT Helmholtz-Hodge solenoidal/compressive turbulence decomposition, and Brentjens-de Bruyn Faraday Rotation Measure synthesis with RM-CLEAN deconvolution [@Brentjens2005].
+- **Galactic Outflows, Dark Matter Halos, Chemical Evolution, and Cosmic Rays:** Dedicated laboratories evaluate multiphase wind loading factors ($\eta_M, \eta_E, \eta_Z, \eta_p$) and down-the-barrel spectroscopy; rotation-curve mass decomposition (NFW, Einasto, Core-NFW, Burkert), subhalo mass functions, and the SPARC Radial Acceleration Relation [@Lelli2016; @McGaugh2016]; RK4 multi-zone chemical evolution with Maoz-Mannucci Type Ia supernova delay-time distributions [@Maoz2012] and CGM metal budgets [@Peeples2014]; and spherical finite-volume cosmic-ray diffusion/streaming transport with hadronic and Coulomb cooling [@Guo2008].
+- **Virtual Observatory Interoperability:** Native pure-Rust IVOA VOTable 1.4 XML serialization [@Ochsenbein2019], loopback-secured IVOA SAMP 1.3 hub messaging [@Taylor2015] for interoperability with TOPCAT, Aladin, and DS9, SHA-256-fingerprinted `.cgs.json` reproducible session bundles, and context-aware Auto-BibTeX generation.
+
+# Verification and Reproducible Scientific Benchmarks
+
+To guarantee numerical accuracy and long-term reproducibility for both JOSS and ApJS workflows, Cosmic Gas Studio ships a deterministic standalone Rust verification suite (`crates/cgs-core/tests/paper_benchmarks.rs`) orchestrated by a pure-stdlib Python validation runner (`scripts/reproduce_paper_benchmarks.py`). Executing `python3 scripts/reproduce_paper_benchmarks.py` runs all 10 verification benchmarks, validates `CITATION.cff` (CFF 1.2.0) and citation completeness across `paper/paper.md` and `paper/paper.bib`, and writes machine-readable JSON and Markdown reports to `paper/benchmark_summary.{json,md}`.
+
+Table 1 summarizes the verified quantitative accuracy and performance metrics produced by this suite on Cosmic Gas Studio v0.6.0.
+
+| Verification Benchmark | `cgs-core` Module | Measured Metric | Acceptance Bound | Status |
+| :--- | :--- | :--- | :--- | :---: |
+| FP64 Weideman Voigt & 4-Wide Batch | `cgs_core::voigt` | `9.99e-16` batch diff / `3.10e-8` norm err. | `< 1e-12` / `< 1e-6` | PASS |
+| Planck 2018 Flat $\Lambda$CDM Distance | `cgs_core::{igm_eor,lensing,regions}` | `3402.69 Mpc` (`2.75e-12` quad. rel. err.) | `3402.69 Mpc`, `< 1e-7` | PASS |
+| CLOUDY c17/c23 16-Ion 4D LUT | `cgs_core::ionization` | `6720` evals, $f_{\mathrm{HI}}=1.000$, $f_{\mathrm{OVI}}=0.221$ | $f \in [0, 1]$, physical peaks | PASS |
+| Bayesian Censored Likelihood & MCMC | `cgs_core::bayesian_absorber` | `0.002 dex` $\log n_{\mathrm{H}}$, `0.005 dex` $\log Z$ | `< 0.30 dex`, finite $20\sigma$ tails | PASS |
+| 1D Radix-2 FFT Parseval & Round-Trip | `cgs_core::igm_eor` | `1.25e-14` Parseval / `4.64e-14` round-trip | `< 1e-12` / `< 1e-12` | PASS |
+| FRB Macquart $\langle\mathrm{DM}(z=1)\rangle$ & PDF | `cgs_core::frb_tomography` | `922.67 pc cm^-3` (`2.16e-6` PDF err.) | `[800, 960]`, `< 1e-3` | PASS |
+| Ly$\alpha$ Resonant MCRT Conservation | `cgs_core::lya_mcrt` | $f_{\mathrm{esc}}(\tau_d=0)=1.000000$ / $0.474$ | `1.000000` exact / `(0, 1)` | PASS |
+| RK4 Chemical Evolution Conservation | `cgs_core::chem_evo` | `1.02e-15` 5-res. / `1.62e-9` closed-box | `< 1e-11` / `< 1e-3` | PASS |
+| Spherical CR Pure-Diffusion Limit | `cgs_core::cosmic_rays` | `8.07e-15` max rel. err. (64 shells) | `< 1e-10` | PASS |
+| 63-Bit Morton Culling & KD-Tree | `cgs_core::{io::brick_index,raycast}` | `98.4%` culled / `32.2x` NN speedup | `> 95%`, `> 5x`, exact NN | PASS |
+
+In addition to unit-level physics accuracy, release-mode workstation benchmarks (`cargo build --release --workspace`, LTO `thin`, 8 CPU cores) against a 2,028,706-cell TNG50-1 HDF5 cutout demonstrate `1.01 ms` SALSA Voronoi ray-casting (512 samples), `58.06 ms` 16-ion FP64 Weideman Voigt synthesis (501 velocity pixels), `33.5 ms` native Voronoi super-resolution preview rendering, and `< 1 ms` repeat SSD cache hits, enabling responsive interactive exploration of cosmological datasets on standard laptops and remote HPC workstations alike.
+
+# Acknowledgements
+
+The author thanks the StarsLab research group and the School of Earth and Space Exploration at Arizona State University for scientific feedback and high-performance computing support on the ASU Sol supercomputer. Cosmic Gas Studio gratefully builds upon publicly released cosmological simulation datasets from the IllustrisTNG, TNG-Cluster, Illustris, FIRE-2, SIMBA, Auriga, CAMELS, AGORA, TIGRESS, STARFORGE, EAGLE, and FOGGIE collaborations, as well as the CLOUDY photoionization code and the open-source Rust and WebGL communities.
+
+# References

@@ -1,0 +1,198 @@
+{
+  "schema": "cgs-paper-benchmark-summary-v1",
+  "generated_utc": "2026-11-26T22:21:18Z",
+  "software_version": "0.6.0",
+  "command": "cargo test -p cgs-core --test paper_benchmarks -- --nocapture --test-threads=1",
+  "all_passed": true,
+  "benchmark_count": 10,
+  "citation_cff": {
+    "path": "CITATION.cff",
+    "cff_version": "1.2.0",
+    "version": "0.6.0",
+    "license": "MIT",
+    "title": "Cosmic Gas Studio: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations",
+    "valid": true
+  },
+  "paper_validation": {
+    "paper_path": "paper/paper.md",
+    "bib_path": "paper/paper.bib",
+    "cited_count": 49,
+    "bib_entries_count": 49,
+    "unresolved_citations": [],
+    "unused_bib_entries": [],
+    "word_count_approx": 1686,
+    "valid": true
+  },
+  "benchmarks": [
+    {
+      "details": {
+        "ll_20sigma_lower_limit": -203.91715537109718,
+        "ll_20sigma_upper_limit": -203.91715537109718,
+        "log_nh_abs_err_dex": 0.0023576485695562255,
+        "log_z_abs_err_dex": 0.004516358348710781,
+        "recovered_log_nh_median": -3.0023576485695562,
+        "recovered_log_z_median": -0.5045163583487108,
+        "true_log_nh": -3.0,
+        "true_log_z": -0.5
+      },
+      "elapsed_ms": 210.361,
+      "id": "bayesian_mcmc_recovery",
+      "measured_value": "0.002 dex, 0.005 dex",
+      "metric_label": "|Delta log nH|, |Delta log Z| [dex]",
+      "module": "cgs_core::bayesian_absorber",
+      "name": "Bayesian Censored Likelihood & Goodman-Weare MCMC Recovery",
+      "status": "PASS",
+      "tolerance": "< 0.30 dex, finite 20-sigma tails"
+    },
+    {
+      "details": {
+        "closed_box_max_rel_error": 1.6237766358641336e-09,
+        "mw_final_oh_12": 8.819818108115696,
+        "mw_max_conservation_rel_error": 1.015945638277021e-15
+      },
+      "elapsed_ms": 29.188,
+      "id": "chem_evo_conservation",
+      "measured_value": "1.02e-15 / 1.62e-9",
+      "metric_label": "5-reservoir rel. err. / Closed-box err.",
+      "module": "cgs_core::chem_evo",
+      "name": "RK4 Multi-Zone Chemical Evolution & Closed-Box Limit",
+      "status": "PASS",
+      "tolerance": "< 1e-11 / < 1e-3"
+    },
+    {
+      "details": {
+        "f_hi_cold_1cm3_1e3k": 1.0,
+        "f_ovi_whim_3e5k": 0.2213958218354838,
+        "max_f": 1.0,
+        "min_f": 0.0,
+        "ovi_cie_c17_c23_abs_diff": 1.138869079592153e-05,
+        "total_evals": 6720
+      },
+      "elapsed_ms": 9.04,
+      "id": "cloudy_ionization_bounds",
+      "measured_value": "6720 evals, f_HI=1.000, f_OVI=0.221",
+      "metric_label": "Grid evals in [0,1], f_HI(cold), f_OVI(3e5 K)",
+      "module": "cgs_core::ionization",
+      "name": "CLOUDY c17.03/FG11 & c23.01/FG20 16-Ion 4D LUT",
+      "status": "PASS",
+      "tolerance": "0 <= f <= 1, f_HI > 0.5, f_OVI > 0.05"
+    },
+    {
+      "details": {
+        "e_dot_cr_erg_s": 3e+40,
+        "kappa_cm2_s": 3e+28,
+        "max_rel_err": 8.073097275188275e-15,
+        "n_shells": 64
+      },
+      "elapsed_ms": 0.041,
+      "id": "cosmic_ray_diffusion",
+      "measured_value": "8.07e-15",
+      "metric_label": "Max |e_num - e_exact| / e_exact (64 shells)",
+      "module": "cgs_core::cosmic_rays",
+      "name": "Spherical Finite-Volume CR Pure-Diffusion Analytical Limit",
+      "status": "PASS",
+      "tolerance": "< 1e-10"
+    },
+    {
+      "details": {
+        "dm_z1_fd085_pc_cm3": 922.6730110390832,
+        "dm_z1_fd100_pc_cm3": 1085.4976600459804,
+        "fd_linearity_err": 1.1102230246251565e-16,
+        "macquart_pdf_norm_err": 2.1550897760791443e-06
+      },
+      "elapsed_ms": 0.352,
+      "id": "frb_macquart_z1",
+      "measured_value": "922.67 pc cm^-3 (err 2.16e-6)",
+      "metric_label": "<DM(z=1, f_d=0.85)> [pc cm^-3], PDF norm err.",
+      "module": "cgs_core::frb_tomography",
+      "name": "FRB Macquart Relation <DM_cosmic(z=1)> & PDF Normalization",
+      "status": "PASS",
+      "tolerance": "[800, 960] pc cm^-3, < 1e-3"
+    },
+    {
+      "details": {
+        "max_roundtrip_err": 4.6420600709430146e-14,
+        "n_points": 1024,
+        "parseval_rel_err": 1.2462582568914797e-14
+      },
+      "elapsed_ms": 0.875,
+      "id": "igm_fft_parseval",
+      "measured_value": "1.25e-14 / 4.64e-14",
+      "metric_label": "Parseval rel. err. / Round-trip max err.",
+      "module": "cgs_core::igm_eor",
+      "name": "Pure-Rust 1D Radix-2 FFT Parseval & Round-Trip Identity",
+      "status": "PASS",
+      "tolerance": "< 1e-12 / < 1e-12"
+    },
+    {
+      "details": {
+        "dust_free_f_esc": 1.0,
+        "dust_free_n_photons": 1000,
+        "dusty_delta_v_peak_kms": 80.0,
+        "dusty_f_esc": 0.474
+      },
+      "elapsed_ms": 36.086,
+      "id": "lya_mcrt_conservation",
+      "measured_value": "1.000000 / 0.474",
+      "metric_label": "f_esc(tau_d=0) / f_esc(tau_d=0.5)",
+      "module": "cgs_core::lya_mcrt",
+      "name": "Lyman-alpha Resonant MCRT Dust-Free Conservation & Outflow",
+      "status": "PASS",
+      "tolerance": "1.000000 exact / (0, 1)"
+    },
+    {
+      "details": {
+        "da_dm_rel_diff": 0.002005886109709618,
+        "da_z1_mpc": 1697.93356184628,
+        "dm_rel_err": 2.7455697139638623e-12,
+        "dm_z1_mpc": 3402.692537388921,
+        "dm_z1_ref_mpc": 3402.6925373982635,
+        "h0_kms_mpc": 67.36,
+        "sigma_crit_z03_z10_msun_kpc2": 2745713326.220579
+      },
+      "elapsed_ms": 0.046,
+      "id": "planck18_cosmology",
+      "measured_value": "3402.69 Mpc (err 2.75e-12)",
+      "metric_label": "D_M(z=1) [Mpc], quad. rel. err.",
+      "module": "cgs_core::{igm_eor,lensing,regions}",
+      "name": "Planck 2018 Flat Lambda-CDM Distance & Lensing Kernel",
+      "status": "PASS",
+      "tolerance": "3402.69 Mpc, < 1e-7"
+    },
+    {
+      "details": {
+        "bricks_hit": 8,
+        "bricks_total": 512,
+        "culled_pct": 98.4375,
+        "kdtree_128nn_us": 949.6930000000001,
+        "kdtree_speedup_x": 29.937346068676927,
+        "linear_128nn_us": 28431.288,
+        "raycast_cells_traversed": 50
+      },
+      "elapsed_ms": 59.782,
+      "id": "spatial_morton_kdtree",
+      "measured_value": "98.4% culled / 29.9x speedup",
+      "metric_label": "Brick culling / KD-tree speedup (10k cells)",
+      "module": "cgs_core::{io::brick_index,raycast}",
+      "name": "63-Bit Morton Brick Culling & KD-Tree Voronoi Raycast Speedup",
+      "status": "PASS",
+      "tolerance": "> 95% culled, > 5x speedup, exact NN match"
+    },
+    {
+      "details": {
+        "max_batch4_err": 9.992007221626409e-16,
+        "max_gaussian_err": 0.0,
+        "norm_rel_err": 3.1040667907937173e-08,
+        "wing_rel_err_u100": 0.00015002750846318652
+      },
+      "elapsed_ms": 11.619,
+      "id": "voigt_faddeeva",
+      "measured_value": "9.99e-16 / 3.10e-8",
+      "metric_label": "Max |H_batch - H_scalar| / norm rel. err.",
+      "module": "cgs_core::voigt",
+      "name": "FP64 Weideman Voigt & 4-Wide Batch Quadrature",
+      "status": "PASS",
+      "tolerance": "< 1e-12 / < 1e-6"
+    }
+  ]
+}

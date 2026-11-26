@@ -115,6 +115,7 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -130,14 +131,20 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenUniversalImporter?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
+  onOpenPerfProfiler?: () => void;
+  onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
+  onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
 
 export class CommandPalette {
@@ -266,6 +273,36 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
+      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('explorer');
+        } else {
+          store.setUiMode('explorer');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Research Mode (Full Observatory)',
+      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('research');
+        } else {
+          store.setUiMode('research');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Studio Settings & Preferences…',
       '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
       'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
@@ -311,6 +348,15 @@ export class CommandPalette {
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
     );
     this.pushItem(
       items,
@@ -459,6 +505,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'STARFORGE Sub-pc GMC & Star Formation Lab',
+      'Individual PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, N-PDF, alpha_vir, SFE(t) & starforge-tools',
+      'starforge gmc giant molecular cloud sub-pc au protostar parttype5 sink jets bipolar imf chabrier kroupa npdf column density virial alpha_vir sfe feedback hii begrudic grudic guszejnov gizmo',
+      32,
+      () => this.extraActions.onOpenStarforgeGmc?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Cosmic Ray Transport & Non-Thermal Feedback Studio',
       'Radial P_CR/P_th support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t_cool/t_ff & O VI / Mg II boost',
       'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
@@ -504,11 +559,56 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Performance & Memory Profiler Studio',
+      'Live RSS & Rayon telemetry, p50/p95 latency waterfall, Morton BVH benchmarks & streaming HDF5 planner',
+      'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
+      31,
+      () => this.extraActions.onOpenPerfProfiler?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IVOA TAP Observational Archive Collector & Galaxy–QSO Cross-Match',
+      'Query SIMBAD, VizieR, MAST (HST/COS, JWST), Gaia DR3 & NED via ADQL and cross-match rho [kpc] pairs',
+      'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
+      31,
+      () => this.extraActions.onOpenArchiveCollector?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'FRB Tomography, Macquart Relation & Missing Baryons',
       'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
       'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
+      'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
+      32,
+      () => this.extraActions.onOpenMacroRecorder?.('ipynb'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Macro Pipeline as Python (.py) Script',
+      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'python script export py cgs_client macro pipeline reproducible',
+      30,
+      () => this.extraActions.onOpenMacroRecorder?.('python'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Macro Recording (Start / Stop)',
+      'Start or stop background tracing of studio actions into the Python & Jupyter pipeline',
+      'macro record rec start stop toggle trace pipeline',
+      30,
+      () => this.extraActions.onToggleMacroRecording?.(),
     );
     this.pushItem(
       items,
