@@ -70,6 +70,7 @@ pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
+pub mod xrism_sz;
 
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
@@ -349,6 +350,18 @@ pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
     XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
     XraySynthesisConfig,
+};
+pub use xrism_sz::{
+    analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,
+    compute_xrism_sz_hydrostatic, format_xrism_sz_apj_latex, format_xrism_sz_csv,
+    get_xrism_sz_benchmarks, icm_sound_speed_kms, integrate_compton_y_los, ln_gamma,
+    non_thermal_pressure_fraction, polytropic_hydrostatic_profile, synthesize_xrism_fe_k_spectrum,
+    ClusterScalingPoint, HydrostaticBiasBenchmark, ScalingRelationBandPoint,
+    XrismBenchmarksBundle, XrismBibtexRef, XrismClusterPreset, XrismClusterPresetSpec,
+    XrismFeLineInfo, XrismRadialProfileBin, XrismSpectrumRequest, XrismSpectrumResult,
+    XrismSzHydrostaticRequest, XrismSzHydrostaticResult, XrismTurbulenceBenchmark,
+    FE25_W_KEV, FE25_X_KEV, FE25_Y_KEV, FE25_Z_KEV, FE26_LYA1_KEV, FE26_LYA2_KEV,
+    XRISM_RESOLVE_FWHM_EV,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
