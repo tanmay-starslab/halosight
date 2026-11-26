@@ -38,6 +38,7 @@ import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -911,6 +912,7 @@ function bootstrap(): void {
   let openJwstAlma = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -965,6 +967,7 @@ function bootstrap(): void {
     onOpenJwstAlma: () => openJwstAlma(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -1027,6 +1030,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const chemEvoModal = new ChemEvoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -2155,6 +2161,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'chemEvo',
+    el: chemEvoModal.el,
+    isOpen: () => chemEvoModal.isOpen(),
+    close: (opts) => chemEvoModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2231,6 +2243,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openChemEvo = () => {
+    modalManager.open('chemEvo', () => chemEvoModal.open());
   };
 
   openVoigtLab = () => {
@@ -2860,6 +2876,7 @@ function bootstrap(): void {
       onOpenJwstAlma: () => openJwstAlma(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3156,6 +3173,7 @@ function bootstrap(): void {
     jwstAlmaModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    chemEvoModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,
