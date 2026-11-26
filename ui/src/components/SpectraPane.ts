@@ -59,6 +59,7 @@ import type {
   CosmicObject,
   IonSpectrum,
   LosProfileSample,
+  MultiMessengerIntegrals,
   RadialSightlinePoint,
   ScaleId,
   SightlineAnomalyFlag,
@@ -1409,6 +1410,81 @@ function ensureObservatoryStyles(): void {
       flex-shrink: 0;
       overflow: hidden;
     }
+    .spectra-mm-strip {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 2px 12px;
+      min-height: 22px;
+      height: 22px;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      font-size: 11px;
+      line-height: 1;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+    .spectra-mm-strip[hidden] {
+      display: none !important;
+    }
+    .spectra-mm-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--accent-soft, rgba(217, 164, 65, 0.14));
+      border: 1px solid var(--accent-border, rgba(217, 164, 65, 0.36));
+      color: var(--gold);
+      font-family: ${UI_SANS};
+      font-size: 10px;
+      font-weight: 600;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+    [data-theme="light"] .spectra-mm-badge {
+      color: #8c6212;
+      background: rgba(184, 132, 32, 0.13);
+      border-color: rgba(184, 132, 32, 0.38);
+    }
+    .spectra-mm-items {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .spectra-mm-item {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 4px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .spectra-mm-k {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+    .spectra-mm-k sub {
+      font-size: 0.78em;
+      line-height: 0;
+      vertical-align: -0.2em;
+    }
+    .spectra-mm-v {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+    .spectra-mm-v.is-muted {
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+    .spectra-mm-strip .v-sep {
+      height: 10px;
+      flex-shrink: 0;
+    }
     .spectra-footer-caption[hidden] {
       display: none !important;
     }
@@ -2167,6 +2243,8 @@ export class SpectraPane {
   private retryMsgEl!: HTMLElement;
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
+  private lastMultiMessenger: MultiMessengerIntegrals | null = null;
+  private multiMessengerStripEl!: HTMLElement;
   private compareMode: ComparisonViewMode = getCompareMode();
   private blinkSide: BlinkFrameSide = getBlinkSide();
   private unsubCompareMode!: () => void;
@@ -3522,6 +3600,14 @@ export class SpectraPane {
         hidden
       ></div>
 
+      <div
+        class="spectra-mm-strip mono"
+        data-multimessenger-strip
+        role="region"
+        aria-label="Multi-Messenger LOS Integrals (FRB DM, Faraday RM, tSZ, kSZ)"
+        hidden
+      ></div>
+
       <div class="spectra-footer-caption" data-provenance data-slot="provenance-bar">
         <div class="spectra-footer-left">
           <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
@@ -3638,6 +3724,7 @@ export class SpectraPane {
     this.compareDotEl = this.el.querySelector('[data-slot="spectra-compare-dot"]')!;
     this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
     this.anomalyChipEl = this.el.querySelector('[data-spectra-anomaly-chip]')!;
+    this.multiMessengerStripEl = this.el.querySelector('[data-multimessenger-strip]')!;
     this.retryBarEl = this.el.querySelector('[data-spectra-retry-bar]')!;
     this.retryMsgEl = this.el.querySelector('[data-slot="spectra-retry-msg"]')!;
 
@@ -5390,6 +5477,7 @@ export class SpectraPane {
         this.obsControlsEl.hidden = !isDetectability;
         this.detectIonRailEl.hidden = !isDetectability;
         this.syncEmissionSbStrip(store.get());
+        this.syncMultiMessengerStrip();
         this.provenanceFooterEl.hidden = isAnalysis;
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;
@@ -6035,6 +6123,7 @@ export class SpectraPane {
         : formatPhysicalLength(physB, bounds.unit, false);
 
     this.syncAnomalyChip();
+    this.syncMultiMessengerStrip();
 
     if (this.sightlineNavEl && this.sightlineIndexEl) {
       if ((isHostedActive || hasLocalSurvey) && this.activeHosted && this.activeHosted.catalogSize > 1) {
@@ -6292,6 +6381,60 @@ export class SpectraPane {
     this.anomalyChipEl.title = tipLines.join('\n');
   }
 
+  private formatSciCompact(val: number): string {
+    if (!Number.isFinite(val)) return '—';
+    const a = Math.abs(val);
+    if (a === 0) return '0';
+    if (a >= 1e-2 && a < 1e4) return val.toFixed(a >= 100 ? 1 : a >= 10 ? 2 : 3);
+    const exp = Math.floor(Math.log10(a));
+    const mant = val / Math.pow(10, exp);
+    return `${mant.toFixed(2)}e${exp}`;
+  }
+
+  private syncMultiMessengerStrip(): void {
+    if (!this.multiMessengerStripEl) return;
+    const mm = this.lastMultiMessenger;
+    if (!mm || this.viewMode === 'analysis') {
+      this.multiMessengerStripEl.hidden = true;
+      return;
+    }
+    const dmTxt =
+      mm.dm_pc_cm3 >= 100
+        ? `${mm.dm_pc_cm3.toFixed(1)} pc cm⁻³`
+        : mm.dm_pc_cm3 >= 1
+          ? `${mm.dm_pc_cm3.toFixed(2)} pc cm⁻³`
+          : `${this.formatSciCompact(mm.dm_pc_cm3)} pc cm⁻³`;
+    const rmSign = mm.rm_rad_m2 >= 0 ? '+' : '';
+    const rmTxt = mm.has_bfield
+      ? `${rmSign}${Math.abs(mm.rm_rad_m2) >= 100 ? mm.rm_rad_m2.toFixed(1) : mm.rm_rad_m2.toFixed(2)} rad m⁻²`
+      : '— (no B)';
+    const yTxt = this.formatSciCompact(mm.compton_y);
+    const kszSign = mm.ksz_dt_uk >= 0 ? '+' : '';
+    const kszTxt =
+      Math.abs(mm.ksz_dt_uk) >= 1e-2 || mm.ksz_dt_uk === 0
+        ? `${kszSign}${mm.ksz_dt_uk.toFixed(2)} μK`
+        : `${kszSign}${this.formatSciCompact(mm.ksz_dt_uk)} μK`;
+
+    this.multiMessengerStripEl.innerHTML =
+      `<span class="spectra-mm-badge">FRB / SZ</span>` +
+      `<div class="spectra-mm-items">` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">DM</span><span class="spectra-mm-v">${dmTxt}</span></span>` +
+      `<span class="v-sep" aria-hidden="true"></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">RM</span><span class="spectra-mm-v${mm.has_bfield ? '' : ' is-muted'}">${rmTxt}</span></span>` +
+      `<span class="v-sep" aria-hidden="true"></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">y</span><span class="spectra-mm-v">${yTxt}</span></span>` +
+      `<span class="v-sep" aria-hidden="true"></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">ΔT<sub>kSZ</sub></span><span class="spectra-mm-v">${kszTxt}</span></span>` +
+      `</div>`;
+    this.multiMessengerStripEl.title =
+      `Exact SALSA Voronoi sightline integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)\n` +
+      `FRB DM = ∫ n_e / (1+z) dl = ${mm.dm_pc_cm3.toPrecision(5)} pc cm^-3\n` +
+      `Faraday RM = 0.8119 ∫ n_e (B_par / (1+z)^2) dl = ${mm.has_bfield ? `${mm.rm_rad_m2.toPrecision(5)} rad m^-2` : 'unavailable (no B-field in snapshot)'}\n` +
+      `tSZ Compton-y = (sigma_T / m_e c^2) ∫ n_e k_B T dl = ${mm.compton_y.toExponential(3)}\n` +
+      `kSZ Delta T = -(sigma_T / c) T_CMB ∫ n_e v_los dl = ${mm.ksz_dt_uk.toPrecision(4)} uK (b_kSZ = ${mm.ksz_b.toExponential(3)})`;
+    this.multiMessengerStripEl.hidden = false;
+  }
+
   async castRay(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -6342,6 +6485,7 @@ export class SpectraPane {
       this.lastSource = res.source;
       this.lastProvenance = sanitizeDots(res.provenance);
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
+      this.lastMultiMessenger = res.multiMessenger ?? null;
       this.lastAnomalies =
         Array.isArray(res.anomalies) && res.anomalies.length > 0
           ? res.anomalies

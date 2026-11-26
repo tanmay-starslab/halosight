@@ -8,6 +8,7 @@ import type {
   IonSpectrum,
   LosProfileSample,
   MultiLevelVolume,
+  MultiMessengerIntegrals,
   RayGeometry,
   RenderMode,
   ScaleId,
@@ -1000,6 +1001,7 @@ export interface CastSightlineResult {
   losProfile?: LosProfileSample[] | null;
   provenanceCapsule?: SightlineProvenanceCapsule | null;
   anomalies?: SightlineAnomalyFlag[];
+  multiMessenger?: MultiMessengerIntegrals | null;
 }
 
 interface AtomicLineData {
@@ -2260,7 +2262,19 @@ export async function castSightlineRay(params: {
               Number.isFinite(log_z) &&
               Number.isFinite(v_los_kms)
             ) {
-              parsedLos.push({ s_kpc, log_nh, log_t, log_z, v_los_kms });
+              const dm_cum = Number(item.dm_cum);
+              const rm_cum = Number(item.rm_cum);
+              const y_cum = Number(item.y_cum);
+              parsedLos.push({
+                s_kpc,
+                log_nh,
+                log_t,
+                log_z,
+                v_los_kms,
+                ...(Number.isFinite(dm_cum) ? { dm_cum } : {}),
+                ...(Number.isFinite(rm_cum) ? { rm_cum } : {}),
+                ...(Number.isFinite(y_cum) ? { y_cum } : {}),
+              });
             }
           }
         }
@@ -2271,6 +2285,27 @@ export async function castSightlineRay(params: {
         const parsedAnomalies = Array.isArray(json.anomalies)
           ? (json.anomalies as SightlineAnomalyFlag[])
           : [];
+        const rawMm =
+          json.multi_messenger && typeof json.multi_messenger === 'object'
+            ? (json.multi_messenger as Record<string, unknown>)
+            : null;
+        const parsedMultiMessenger: MultiMessengerIntegrals | null =
+          rawMm &&
+          Number.isFinite(Number(rawMm.dm_pc_cm3)) &&
+          Number.isFinite(Number(rawMm.compton_y)) &&
+          Number.isFinite(Number(rawMm.ksz_dt_uk))
+            ? {
+                dm_pc_cm3: Number(rawMm.dm_pc_cm3),
+                rm_rad_m2: Number.isFinite(Number(rawMm.rm_rad_m2)) ? Number(rawMm.rm_rad_m2) : 0,
+                compton_y: Number(rawMm.compton_y),
+                ksz_b: Number.isFinite(Number(rawMm.ksz_b)) ? Number(rawMm.ksz_b) : 0,
+                ksz_dt_uk: Number(rawMm.ksz_dt_uk),
+                has_bfield: Boolean(rawMm.has_bfield),
+                path_length_kpc: Number.isFinite(Number(rawMm.path_length_kpc))
+                  ? Number(rawMm.path_length_kpc)
+                  : 0,
+              }
+            : null;
         return {
           spectra,
           latencyMs,
@@ -2279,6 +2314,7 @@ export async function castSightlineRay(params: {
           losProfile: parsedLos.length > 0 ? parsedLos : null,
           provenanceCapsule: parsedCapsule,
           anomalies: parsedAnomalies,
+          multiMessenger: parsedMultiMessenger,
         };
       }
     }

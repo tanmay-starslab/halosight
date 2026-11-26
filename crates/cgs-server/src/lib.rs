@@ -51,7 +51,7 @@ use cgs_core::{
         decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
         SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
-    raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
+    raycast::{LosSample, MultiMessengerIntegrals, RayCastResult, RaySpec, SpatialIndex},
     roi::{
         cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
         RoiBox, RoiHistogramResult,
@@ -2796,7 +2796,14 @@ fn fits_cube_to_gas_snapshot(
         hsml_kpc,
         mass_msun,
         x_hi,
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: Vec::new(),
+        dust_msun: Vec::new(),
         stars: None,
+        black_holes: None,
     }
 }
 
@@ -3410,6 +3417,8 @@ pub struct RayCastApiResponse {
     pub provenance: Option<ProvenanceCapsule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
 }
 
 async fn resolve_snapshot_for_request(
@@ -3527,6 +3536,7 @@ async fn ray_cast_handler(
             spectra,
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
         }
     })
     .await;
@@ -3869,6 +3879,8 @@ pub struct SpectrumApiResponse {
     pub provenance: Option<ProvenanceCapsule>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub anomalies: Vec<AnomalyFlag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multi_messenger: Option<MultiMessengerIntegrals>,
 }
 
 fn default_impact_b() -> f64 {
@@ -4117,6 +4129,7 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             spectra,
             provenance: Some(diag.provenance),
             anomalies: diag.anomalies,
+            multi_messenger: Some(rc.multi_messenger),
         }
     })
     .await;
@@ -5253,7 +5266,7 @@ async fn local_viz_superres_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T",
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz",
                     req.field
                 )
             })),

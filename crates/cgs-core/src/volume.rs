@@ -28,6 +28,8 @@ use std::time::Instant;
 
 const K_B_KEV: f64 = 8.617333262e-8; // k_B in keV / K
 const K_B_ERG: f64 = 1.380649e-16;
+const SIGMA_T_CM2: f64 = 6.6524587321e-25;
+const ME_C2_ERG: f64 = 8.1871057769e-7;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const GYR_TO_S: f64 = 3.15576e16;
 const MSUN_G: f64 = 1.98847e33;
@@ -83,6 +85,14 @@ pub enum VolumeField {
     Tcool,
     /// TEMET Thermal Mach number: |v| / c_s(T)
     Mach,
+    /// Multi-messenger magnetic field magnitude: log10(|B| / uG)
+    Bmag,
+    /// Multi-messenger plasma beta: log10(P_th / P_B) where P_th = n_tot k_B T, P_B = B_G^2 / (8 pi)
+    PlasmaBeta,
+    /// Multi-messenger thermal SZ Compton-y rate: log10(n_e k_B T_e sigma_T / (m_e c^2)) [kpc^-1]
+    ComptonY,
+    /// Multi-messenger kinetic SZ signed electron momentum density: n_e v_los [cm^-3 km/s]
+    Ksz,
     /// Exact CLOUDY c17.03 ion number density log10(n_ion / cm^-3) (`HI`..`FeXVII`).
     Ion(IonId),
     /// Exact CLOUDY c17.03 line volume emissivity $\epsilon$ [erg s^-1 cm^-3] for line index `0..12`.
@@ -111,6 +121,10 @@ impl VolumeField {
             "em" | "emission_measure" => Some(Self::EM),
             "tcool" | "t_cool" | "cooling_time" => Some(Self::Tcool),
             "mach" => Some(Self::Mach),
+            "bmag" | "b" | "bfield" | "b_mag" | "|b|" => Some(Self::Bmag),
+            "plasmabeta" | "plasma_beta" | "beta" => Some(Self::PlasmaBeta),
+            "comptony" | "compton_y" | "y" | "tsz" => Some(Self::ComptonY),
+            "ksz" | "k_sz" | "ne_vlos" => Some(Self::Ksz),
             "stars_gri" | "stars" | "gri" => Some(Self::StarsGri),
             _ => {
                 if let Some(line_str) = trimmed
@@ -154,6 +168,10 @@ impl VolumeField {
             Self::EM => "log10(cm^-6 K^1/2)",
             Self::Tcool => "log10(Gyr)",
             Self::Mach => "dimensionless",
+            Self::Bmag => "log10(uG)",
+            Self::PlasmaBeta => "log10(Pth/PB)",
+            Self::ComptonY => "log10(kpc^-1)",
+            Self::Ksz => "cm^-3 km/s",
             Self::Ion(_) => "log10(cm^-3)",
             Self::SbLine(_) => "erg s^-1 cm^-3",
             Self::StarsGri => "L_AB0 kpc^-3 (RGBA8: i,r,g,dust)",
@@ -173,6 +191,10 @@ impl VolumeField {
             Self::EM => "EM".to_string(),
             Self::Tcool => "tcool".to_string(),
             Self::Mach => "Mach".to_string(),
+            Self::Bmag => "Bmag".to_string(),
+            Self::PlasmaBeta => "PlasmaBeta".to_string(),
+            Self::ComptonY => "ComptonY".to_string(),
+            Self::Ksz => "Ksz".to_string(),
             Self::Ion(ion) => ion.spec().name.to_string(),
             Self::SbLine(idx) => EMISSION_LINES
                 .get(*idx)
@@ -192,13 +214,13 @@ impl VolumeField {
     /// True if this field is a linear volume density / emissivity deposited conservatively as `sum(val * V_cell * W) / V_vox`.
     #[inline]
     pub fn is_extensive_density(&self) -> bool {
-        matches!(self, Self::NH | Self::Ion(_) | Self::SbLine(_))
+        matches!(self, Self::NH | Self::ComptonY | Self::Ion(_) | Self::SbLine(_))
     }
 
-    /// True if this field is a signed linear velocity component (`vx, vy, vz`).
+    /// True if this field is a signed linear velocity or momentum-density component (`vx, vy, vz, Ksz`).
     #[inline]
     pub fn is_linear_velocity(&self) -> bool {
-        matches!(self, Self::Vx | Self::Vy | Self::Vz)
+        matches!(self, Self::Vx | Self::Vy | Self::Vz | Self::Ksz)
     }
 }
 
@@ -335,6 +357,20 @@ pub fn evaluate_cell_field(
             let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
             v_mag / c_s_kms.max(0.1)
         }
+        VolumeField::Bmag => -6.0,
+        VolumeField::PlasmaBeta => {
+            let ne = nh * 1.16;
+            let p_th = (1.0789 * nh + ne) * K_B_ERG * t;
+            let b_g = 1.0e-12_f64;
+            let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+            (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10).log10()
+        }
+        VolumeField::ComptonY => {
+            let ne = nh * 1.16;
+            let dy_dkpc = ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM;
+            dy_dkpc.max(1e-30).log10()
+        }
+        VolumeField::Ksz => nh * 1.16 * vz_kms,
         VolumeField::Ion(ion) => {
             let n_ion = ion_number_density(ion, nh, t, z, redshift);
             n_ion.max(1e-30).log10()
@@ -349,6 +385,42 @@ pub fn evaluate_cell_field(
                 .max(1e-12);
             lum.log10()
         }
+    }
+}
+
+/// Evaluate the **linear** physical quantity for conservative / mass-weighted deposition
+/// directly from a [`GasSnapshot`] cell (using real `B`-field and `ne_cm3` when present).
+#[inline]
+pub fn evaluate_cell_linear_snapshot(
+    field: VolumeField,
+    snapshot: &GasSnapshot,
+    cid: usize,
+    redshift: f64,
+) -> f64 {
+    let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
+    let t = (snapshot.temp_k[cid] as f64).max(10.0);
+    let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-6);
+    let vx_kms = snapshot.vx_kms[cid] as f64;
+    let vy_kms = snapshot.vy_kms[cid] as f64;
+    let vz_kms = snapshot.vz_kms[cid] as f64;
+    let x_hi = snapshot.x_hi[cid] as f64;
+
+    match field {
+        VolumeField::Bmag => snapshot.b_mag_ug(cid).max(1e-6),
+        VolumeField::PlasmaBeta => {
+            let ne = snapshot.electron_density(cid);
+            let n_tot = 1.0789 * nh + ne;
+            let p_th = n_tot * K_B_ERG * t;
+            let b_g = snapshot.b_mag_ug(cid).max(1e-6) * 1.0e-6;
+            let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+            (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10)
+        }
+        VolumeField::ComptonY => {
+            let ne = snapshot.electron_density(cid);
+            (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
+        }
+        VolumeField::Ksz => snapshot.electron_density(cid) * vz_kms,
+        _ => evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift),
     }
 }
 
@@ -397,6 +469,16 @@ fn evaluate_cell_linear(
             let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
             let v_mag = (vx_kms * vx_kms + vy_kms * vy_kms + vz_kms * vz_kms).sqrt();
             v_mag / c_s_kms.max(0.1)
+        }
+        VolumeField::Bmag => 1e-6,
+        VolumeField::PlasmaBeta => 1.0e4,
+        VolumeField::ComptonY => {
+            let ne = nh * (1.0 - x_hi.clamp(0.0, 1.0)).max(1e-4) * 1.16;
+            (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
+        }
+        VolumeField::Ksz => {
+            let ne = nh * (1.0 - x_hi.clamp(0.0, 1.0)).max(1e-4) * 1.16;
+            ne * vz_kms
         }
         VolumeField::Ion(IonId::HI) => {
             if x_hi > 0.0 && x_hi.is_finite() {
@@ -795,17 +877,7 @@ fn deposit_gas_level(
                 return None;
             }
 
-            let val_lin = evaluate_cell_linear(
-                field,
-                snapshot.nh_cm3[cid] as f64,
-                snapshot.temp_k[cid] as f64,
-                snapshot.metallicity_zsun[cid] as f64,
-                snapshot.vx_kms[cid] as f64,
-                snapshot.vy_kms[cid] as f64,
-                snapshot.vz_kms[cid] as f64,
-                snapshot.x_hi[cid] as f64,
-                redshift,
-            );
+            let val_lin = evaluate_cell_linear_snapshot(field, snapshot, cid, redshift);
             if !val_lin.is_finite() {
                 return None;
             }
@@ -2169,5 +2241,49 @@ mod tests {
         .unwrap();
         assert_eq!(s0.label, "S0");
         assert_eq!(s0.data, full_stars.levels[0].data);
+    }
+
+    #[test]
+    fn test_voxelize_multimessenger_fields_bmag_plasmabeta_comptony_ksz() {
+        for preset in ["demo-cgm", "demo-icm"] {
+            let snap = GasSnapshot::load_preset(preset, Some(15_000)).unwrap();
+            assert!(snap.has_bfield());
+            let idx = SpatialIndex::build(&snap);
+            let hw = (snap.meta.box_size_kpc * 0.45).max(1.0);
+
+            for (name, expected_field) in [
+                ("Bmag", VolumeField::Bmag),
+                ("PlasmaBeta", VolumeField::PlasmaBeta),
+                ("ComptonY", VolumeField::ComptonY),
+                ("Ksz", VolumeField::Ksz),
+            ] {
+                let parsed = VolumeField::from_name(name)
+                    .unwrap_or_else(|| panic!("VolumeField::from_name({name}) failed"));
+                assert_eq!(parsed, expected_field);
+                let cube = voxelize_cube_raw(
+                    &snap,
+                    &idx,
+                    &VolumeRequest {
+                        center_kpc: [0.0, 0.0, 0.0],
+                        half_width_kpc: hw,
+                        resolution: 16,
+                        field: parsed,
+                        redshift: None,
+                    },
+                );
+                let finite_vals: Vec<f32> = cube.data.iter().copied().filter(|v| v.is_finite()).collect();
+                assert!(
+                    finite_vals.len() > 100,
+                    "{preset}/{name}: expected >100 finite voxels, got {}",
+                    finite_vals.len()
+                );
+                assert!(
+                    cube.max_val > cube.min_val + 1e-6,
+                    "{preset}/{name}: expected non-degenerate range, got [{}, {}]",
+                    cube.min_val,
+                    cube.max_val
+                );
+            }
+        }
     }
 }

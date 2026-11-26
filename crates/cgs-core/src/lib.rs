@@ -87,7 +87,10 @@ pub use kinematics::{
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,
 };
-pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use raycast::{
+    LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,
+    MAX_LOS_SAMPLES,
+};
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
@@ -98,7 +101,11 @@ pub use io::{
     load_multifile_subvolume, write_spectrum_fits_1d, SpectrumExportMeta, StreamingLoadStats,
     SubvolumeFilter,
 };
-pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
+pub use snapshot::{
+    BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
+    CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
+    CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
+};
 pub use stretch::{
     asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
     zscale_limits, StretchMode,

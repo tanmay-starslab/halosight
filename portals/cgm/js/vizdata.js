@@ -32,6 +32,22 @@ export const SCHEMA = "tng50-viz/2";
 export const ION_KEYS = ["HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII"];
 export const GAS_KEYS = ["nH", "T", "Z"];
 export const VOL_KEYS = [...GAS_KEYS, ...ION_KEYS];
+export const MM_FIELDS = [
+  {key: "Bmag", label: "|B|", spoken: "magnetic field strength", html: "|B|", long: "magnetic field magnitude log10(|B| / μG)"},
+  {key: "PlasmaBeta", label: "Plasma β", spoken: "plasma beta", html: "Plasma β", long: "plasma beta log10(P_th / P_B)"},
+  {key: "ComptonY", label: "Compton-y", spoken: "Compton y", html: "Compton-y", long: "thermal SZ Compton-y rate log10(dy/dl [kpc⁻¹])"},
+  {key: "Ksz", label: "kSZ", spoken: "kinetic SZ", html: "kSZ", long: "kinetic SZ electron momentum density n_e v_los"},
+];
+export const MM_KEYS = MM_FIELDS.map(x => x.key);
+
+/* Local/demo multi-messenger fields: returns only fields explicitly present in manifest.gas.fields
+   so hosted HF static cubes remain strictly unchanged. */
+export function multiMessengerList(manifest) {
+  const F = manifest?.gas?.fields || {};
+  return MM_FIELDS
+    .filter(x => !!F[x.key]?.cubes)
+    .map(x => ({...x, group: "mm", color: null, color_dark: null, available: true, reason: ""}));
+}
 /* Fallback copy of the registry fields the 3D menu needs (tngsight/ions.json: key, ion, label, color, color_dark), used
    only when the page config carries no CFG.ions (a v2 page); tests/js/viz_decode.mjs checks it against ions.json */
 export const ION_FALLBACK = [
@@ -236,7 +252,7 @@ export function validateManifestV2(m) {
       for (const L of m.gas.levels) cube(f.cubes[L], `${w}.cubes.${L}`, "gas", L, f.vmin, f.vmax);
       continue;
     }
-    if (!VOL_KEYS.includes(k)) bad(w, "unknown field");
+    if (!VOL_KEYS.includes(k) && !MM_KEYS.includes(k)) bad(w, "unknown field");
     if (f.encoding !== undefined && !["log", "log10-u8"].includes(f.encoding)) bad(`${w}.encoding`, "unknown encoding");   // missing = log
     need(f, w, [["label", isStr], ["units", isStr], ["kind", x => ["density", "mass_weighted"].includes(x)], ["vmin", isNum], ["vmax", isNum],
       ["cmap", isStr], ["proj", isObj], ["vol_window", x => isVec(x, 2)], ["cubes", isObj]]);

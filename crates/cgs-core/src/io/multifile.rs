@@ -529,6 +529,12 @@ pub struct SubvolumeChunkAccumulator {
     hsml_kpc: Vec<f32>,
     mass_msun: Vec<f32>,
     x_hi: Vec<f32>,
+    bx_ug: Vec<f32>,
+    by_ug: Vec<f32>,
+    bz_ug: Vec<f32>,
+    ne_cm3: Vec<f32>,
+    sfr_msun_yr: Vec<f32>,
+    dust_msun: Vec<f32>,
 }
 
 impl SubvolumeChunkAccumulator {
@@ -565,6 +571,12 @@ impl SubvolumeChunkAccumulator {
             hsml_kpc: Vec::with_capacity(cap_hint),
             mass_msun: Vec::with_capacity(cap_hint),
             x_hi: Vec::with_capacity(cap_hint),
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
         }
     }
 
@@ -587,6 +599,10 @@ impl SubvolumeChunkAccumulator {
         }
         let mut write_idx = 0usize;
         let len = self.x_kpc.len();
+        let has_b = self.bx_ug.len() == len && self.by_ug.len() == len && self.bz_ug.len() == len;
+        let has_ne = self.ne_cm3.len() == len;
+        let has_sfr = self.sfr_msun_yr.len() == len;
+        let has_dust = self.dust_msun.len() == len;
         let mut read_idx = 0usize;
         while read_idx < len {
             self.x_kpc[write_idx] = self.x_kpc[read_idx];
@@ -601,6 +617,20 @@ impl SubvolumeChunkAccumulator {
             self.hsml_kpc[write_idx] = self.hsml_kpc[read_idx];
             self.mass_msun[write_idx] = self.mass_msun[read_idx];
             self.x_hi[write_idx] = self.x_hi[read_idx];
+            if has_b {
+                self.bx_ug[write_idx] = self.bx_ug[read_idx];
+                self.by_ug[write_idx] = self.by_ug[read_idx];
+                self.bz_ug[write_idx] = self.bz_ug[read_idx];
+            }
+            if has_ne {
+                self.ne_cm3[write_idx] = self.ne_cm3[read_idx];
+            }
+            if has_sfr {
+                self.sfr_msun_yr[write_idx] = self.sfr_msun_yr[read_idx];
+            }
+            if has_dust {
+                self.dust_msun[write_idx] = self.dust_msun[read_idx];
+            }
             write_idx += 1;
             read_idx += step;
         }
@@ -616,6 +646,20 @@ impl SubvolumeChunkAccumulator {
         self.hsml_kpc.truncate(write_idx);
         self.mass_msun.truncate(write_idx);
         self.x_hi.truncate(write_idx);
+        if has_b {
+            self.bx_ug.truncate(write_idx);
+            self.by_ug.truncate(write_idx);
+            self.bz_ug.truncate(write_idx);
+        }
+        if has_ne {
+            self.ne_cm3.truncate(write_idx);
+        }
+        if has_sfr {
+            self.sfr_msun_yr.truncate(write_idx);
+        }
+        if has_dust {
+            self.dust_msun.truncate(write_idx);
+        }
         self.strided_by_budget = true;
     }
 
@@ -636,6 +680,32 @@ impl SubvolumeChunkAccumulator {
         hsml: &[f32],
         mass: &[f32],
         x_hi: &[f32],
+    ) {
+        self.push_chunk_ext(
+            x, y, z, vx, vy, vz, nh, temp, z_met, hsml, mass, x_hi, None, None, None, None,
+        );
+    }
+
+    /// Ingest one bounded chunk of gas cells including optional CGS1 v3 multi-physics columns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_chunk_ext(
+        &mut self,
+        x: &[f32],
+        y: &[f32],
+        z: &[f32],
+        vx: &[f32],
+        vy: &[f32],
+        vz: &[f32],
+        nh: &[f32],
+        temp: &[f32],
+        z_met: &[f32],
+        hsml: &[f32],
+        mass: &[f32],
+        x_hi: &[f32],
+        bfield: Option<(&[f32], &[f32], &[f32])>,
+        ne_cm3: Option<&[f32]>,
+        sfr_msun_yr: Option<&[f32]>,
+        dust_msun: Option<&[f32]>,
     ) {
         let n = x.len();
         self.raw_cells_scanned = self.raw_cells_scanned.saturating_add(n);
@@ -679,6 +749,20 @@ impl SubvolumeChunkAccumulator {
             self.hsml_kpc.push(hsml[i]);
             self.mass_msun.push(mass[i]);
             self.x_hi.push(x_hi[i]);
+            if let Some((bx, by, bz)) = bfield {
+                self.bx_ug.push(bx[i]);
+                self.by_ug.push(by[i]);
+                self.bz_ug.push(bz[i]);
+            }
+            if let Some(ne) = ne_cm3 {
+                self.ne_cm3.push(ne[i]);
+            }
+            if let Some(sfr) = sfr_msun_yr {
+                self.sfr_msun_yr.push(sfr[i]);
+            }
+            if let Some(dust) = dust_msun {
+                self.dust_msun.push(dust[i]);
+            }
 
             if let Some(budget) = self.max_cells {
                 let threshold = budget.saturating_mul(2).max(2);
@@ -693,9 +777,24 @@ impl SubvolumeChunkAccumulator {
     /// Finalize into a `GasSnapshot` + `StreamingLoadStats`, enforcing `cells_loaded <= max_cells`.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
+        self,
+        meta: SnapshotMeta,
+        stars: Option<StarParticles>,
+        shards_total: usize,
+        shards_read: usize,
+        shards_skipped: usize,
+        elapsed_ms: f64,
+    ) -> (GasSnapshot, StreamingLoadStats) {
+        self.finish_with_bhs(meta, stars, None, shards_total, shards_read, shards_skipped, elapsed_ms)
+    }
+
+    /// Finalize into a `GasSnapshot` + `StreamingLoadStats` including optional `PartType5` SMBHs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_with_bhs(
         mut self,
         mut meta: SnapshotMeta,
         stars: Option<StarParticles>,
+        black_holes: Option<crate::snapshot::BlackHoleParticles>,
         shards_total: usize,
         shards_read: usize,
         shards_skipped: usize,
@@ -719,6 +818,20 @@ impl SubvolumeChunkAccumulator {
                 self.hsml_kpc.truncate(budget);
                 self.mass_msun.truncate(budget);
                 self.x_hi.truncate(budget);
+                if self.bx_ug.len() > budget {
+                    self.bx_ug.truncate(budget);
+                    self.by_ug.truncate(budget);
+                    self.bz_ug.truncate(budget);
+                }
+                if self.ne_cm3.len() > budget {
+                    self.ne_cm3.truncate(budget);
+                }
+                if self.sfr_msun_yr.len() > budget {
+                    self.sfr_msun_yr.truncate(budget);
+                }
+                if self.dust_msun.len() > budget {
+                    self.dust_msun.truncate(budget);
+                }
                 self.strided_by_budget = true;
             }
         }
@@ -737,6 +850,7 @@ impl SubvolumeChunkAccumulator {
         let filtered_stars = stars.and_then(|st| {
             let shift_coords = self.radius_sq_kpc.is_some()
                 || self.center_kpc != [0.0, 0.0, 0.0];
+            let has_kin = st.has_kinematics();
             let mut sx = Vec::new();
             let mut sy = Vec::new();
             let mut sz = Vec::new();
@@ -744,6 +858,12 @@ impl SubvolumeChunkAccumulator {
             let mut slg = Vec::new();
             let mut slr = Vec::new();
             let mut sli = Vec::new();
+            let mut svx = Vec::new();
+            let mut svy = Vec::new();
+            let mut svz = Vec::new();
+            let mut smass = Vec::new();
+            let mut sage = Vec::new();
+            let mut smet = Vec::new();
             for i in 0..st.len() {
                 let (ox, oy, oz) = if shift_coords {
                     let [dx, dy, dz] = periodic_displacement(
@@ -767,6 +887,14 @@ impl SubvolumeChunkAccumulator {
                 slg.push(st.lum_g[i]);
                 slr.push(st.lum_r[i]);
                 sli.push(st.lum_i[i]);
+                if has_kin {
+                    svx.push(st.vx_kms[i]);
+                    svy.push(st.vy_kms[i]);
+                    svz.push(st.vz_kms[i]);
+                    smass.push(st.mass_msun[i]);
+                    sage.push(st.age_gyr[i]);
+                    smet.push(st.metallicity_zsun[i]);
+                }
             }
             if sx.is_empty() {
                 None
@@ -779,8 +907,49 @@ impl SubvolumeChunkAccumulator {
                     lum_g: slg,
                     lum_r: slr,
                     lum_i: sli,
+                    vx_kms: svx,
+                    vy_kms: svy,
+                    vz_kms: svz,
+                    mass_msun: smass,
+                    age_gyr: sage,
+                    metallicity_zsun: smet,
                 })
             }
+        });
+
+        let filtered_bhs = black_holes.and_then(|bh| {
+            let shift_coords = self.radius_sq_kpc.is_some()
+                || self.center_kpc != [0.0, 0.0, 0.0];
+            let mut out = crate::snapshot::BlackHoleParticles::default();
+            for i in 0..bh.len() {
+                let (ox, oy, oz) = if shift_coords {
+                    let [dx, dy, dz] = periodic_displacement(
+                        [bh.x_kpc[i] as f64, bh.y_kpc[i] as f64, bh.z_kpc[i] as f64],
+                        self.center_kpc,
+                        self.box_size_kpc,
+                    );
+                    if let Some(r2) = self.radius_sq_kpc {
+                        if dx * dx + dy * dy + dz * dz > r2 {
+                            continue;
+                        }
+                    }
+                    (dx as f32, dy as f32, dz as f32)
+                } else {
+                    (bh.x_kpc[i], bh.y_kpc[i], bh.z_kpc[i])
+                };
+                out.x_kpc.push(ox);
+                out.y_kpc.push(oy);
+                out.z_kpc.push(oz);
+                out.vx_kms.push(bh.vx_kms[i]);
+                out.vy_kms.push(bh.vy_kms[i]);
+                out.vz_kms.push(bh.vz_kms[i]);
+                out.mass_msun.push(bh.mass_msun[i]);
+                out.mdot_msun_yr.push(bh.mdot_msun_yr[i]);
+                out.cum_egy_therm.push(bh.cum_egy_therm[i]);
+                out.cum_egy_kin.push(bh.cum_egy_kin[i]);
+                out.eddington_ratio.push(bh.eddington_ratio[i]);
+            }
+            if out.is_empty() { None } else { Some(out) }
         });
 
         let mut snap = GasSnapshot {
@@ -797,7 +966,14 @@ impl SubvolumeChunkAccumulator {
             hsml_kpc: self.hsml_kpc,
             mass_msun: self.mass_msun,
             x_hi: self.x_hi,
+            bx_ug: self.bx_ug,
+            by_ug: self.by_ug,
+            bz_ug: self.bz_ug,
+            ne_cm3: self.ne_cm3,
+            sfr_msun_yr: self.sfr_msun_yr,
+            dust_msun: self.dust_msun,
             stars: filtered_stars,
+            black_holes: filtered_bhs,
         };
         snap.apply_eeos_cold_phase();
 
@@ -825,10 +1001,14 @@ pub fn filter_snapshot_subvolume(
     let clean = filter.sanitized();
     let mut acc = SubvolumeChunkAccumulator::new(&clean, snap.meta.box_size_kpc);
     let n = snap.len();
+    let has_b = snap.has_bfield();
+    let has_ne = snap.has_ne();
+    let has_sfr = snap.has_sfr();
+    let has_dust = snap.has_dust();
     let mut start = 0usize;
     while start < n {
         let end = (start + DEFAULT_STREAM_CHUNK_CELLS).min(n);
-        acc.push_chunk(
+        acc.push_chunk_ext(
             &snap.x_kpc[start..end],
             &snap.y_kpc[start..end],
             &snap.z_kpc[start..end],
@@ -841,11 +1021,31 @@ pub fn filter_snapshot_subvolume(
             &snap.hsml_kpc[start..end],
             &snap.mass_msun[start..end],
             &snap.x_hi[start..end],
+            if has_b {
+                Some((
+                    &snap.bx_ug[start..end],
+                    &snap.by_ug[start..end],
+                    &snap.bz_ug[start..end],
+                ))
+            } else {
+                None
+            },
+            if has_ne { Some(&snap.ne_cm3[start..end]) } else { None },
+            if has_sfr { Some(&snap.sfr_msun_yr[start..end]) } else { None },
+            if has_dust { Some(&snap.dust_msun[start..end]) } else { None },
         );
         start = end;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    acc.finish(snap.meta.clone(), snap.stars.clone(), 1, 1, 0, elapsed_ms)
+    acc.finish_with_bhs(
+        snap.meta.clone(),
+        snap.stars.clone(),
+        snap.black_holes.clone(),
+        1,
+        1,
+        0,
+        elapsed_ms,
+    )
 }
 
 fn empty_snapshot_for_skipped_subvolume(
@@ -882,7 +1082,14 @@ fn empty_snapshot_for_skipped_subvolume(
         hsml_kpc: Vec::new(),
         mass_msun: Vec::new(),
         x_hi: Vec::new(),
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr: Vec::new(),
+        dust_msun: Vec::new(),
         stars: None,
+        black_holes: None,
     }
 }
 

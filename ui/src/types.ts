@@ -130,9 +130,22 @@ export interface LosProfileSample {
   log_t: number;
   log_z: number;
   v_los_kms: number;
+  dm_cum?: number;
+  rm_cum?: number;
+  y_cum?: number;
   dl_kpc?: number;
   ionTag?: string;
   isCloudPeak?: boolean;
+}
+
+export interface MultiMessengerIntegrals {
+  dm_pc_cm3: number;
+  rm_rad_m2: number;
+  compton_y: number;
+  ksz_b: number;
+  ksz_dt_uk: number;
+  has_bfield: boolean;
+  path_length_kpc: number;
 }
 
 export type AnalysisIonKey =

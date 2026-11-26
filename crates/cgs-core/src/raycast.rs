@@ -12,6 +12,34 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
+const KPC_TO_PC: f64 = 1000.0;
+const SIGMA_T_CM2: f64 = 6.6524587321e-25;
+const K_B_ERG_K: f64 = 1.380649e-16;
+const ME_C2_ERG: f64 = 8.1871057769e-7;
+const C_CMS: f64 = 2.99792458e10;
+const T_CMB_K: f64 = 2.72548;
+/// Exact Faraday rotation prefactor `e^3 / (2 pi m_e^2 c^4) * (pc * uG) = 0.8119 rad m^-2 cm^3 uG^-1 pc^-1`.
+const RM_PREFACTOR: f64 = 0.8119;
+
+/// Exact SALSA Voronoi sightline multi-messenger observables integrated in FP64
+/// along exact bisector chord lengths `dl_kpc`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct MultiMessengerIntegrals {
+    /// FRB Dispersion Measure `DM = sum(n_e / (1+z) * 1000 * dl_kpc)` [pc cm^-3].
+    pub dm_pc_cm3: f64,
+    /// Faraday Rotation Measure `RM = 0.8119 * sum(n_e * (B · n_hat) / (1+z)^2 * 1000 * dl_kpc)` [rad m^-2].
+    pub rm_rad_m2: f64,
+    /// Thermal Sunyaev-Zel'dovich Compton-y parameter `y = (sigma_T / m_e c^2) * sum(n_e * k_B T * dl_cm)`.
+    pub compton_y: f64,
+    /// Kinetic SZ dimensionless decrement `b_kSZ = -(sigma_T / c) * sum(n_e * (v_los * 1e5) * dl_cm)`.
+    pub ksz_b: f64,
+    /// Kinetic SZ CMB temperature shift `Delta T_kSZ = b_kSZ * T_CMB * 1e6` [uK].
+    pub ksz_dt_uk: f64,
+    /// True if the snapshot carries explicit 3D magnetic field vectors `(bx_ug, by_ug, bz_ug)`.
+    pub has_bfield: bool,
+    /// Total integrated sightline path length [kpc].
+    pub path_length_kpc: f64,
+}
 
 /// Spatial KD-tree index over all unstructured gas cell centroids in a [`GasSnapshot`].
 pub struct SpatialIndex {
@@ -113,6 +141,15 @@ pub struct LosSample {
     pub log_t: f64,
     pub log_z: f64,
     pub v_los_kms: f64,
+    /// Cumulative FRB Dispersion Measure along the ray up to this sample [pc cm^-3].
+    #[serde(default)]
+    pub dm_cum: f64,
+    /// Cumulative Faraday Rotation Measure along the ray up to this sample [rad m^-2].
+    #[serde(default)]
+    pub rm_cum: f64,
+    /// Cumulative thermal SZ Compton-y along the ray up to this sample (dimensionless).
+    #[serde(default)]
+    pub y_cum: f64,
 }
 
 /// Build a monotonically ordered 1D LOS physical profile centered at closest approach `s_ca_kpc`,
@@ -120,6 +157,7 @@ pub struct LosSample {
 /// density (`log_nh`) and temperature (`log_t`) extrema.
 fn build_los_profile(
     samples: &[RayCellSample],
+    cum_mm: &[(f64, f64, f64)],
     s_ca_kpc: f64,
     max_samples: usize,
 ) -> Vec<LosSample> {
@@ -128,7 +166,11 @@ fn build_los_profile(
     }
 
     #[inline]
-    fn to_los_sample(sample: &RayCellSample, s_ca_kpc: f64) -> LosSample {
+    fn to_los_sample(
+        sample: &RayCellSample,
+        cum: (f64, f64, f64),
+        s_ca_kpc: f64,
+    ) -> LosSample {
         let s_kpc = sample.s_kpc - s_ca_kpc;
         let log_nh = if sample.nh_cm3.is_finite() {
             sample.nh_cm3.max(1e-30).log10()
@@ -156,12 +198,22 @@ fn build_los_profile(
             log_t,
             log_z,
             v_los_kms,
+            dm_cum: cum.0,
+            rm_cum: cum.1,
+            y_cum: cum.2,
         }
     }
 
     let n = samples.len();
     if n <= max_samples {
-        return samples.iter().map(|s| to_los_sample(s, s_ca_kpc)).collect();
+        return samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let cum = cum_mm.get(i).copied().unwrap_or((0.0, 0.0, 0.0));
+                to_los_sample(s, cum, s_ca_kpc)
+            })
+            .collect();
     }
 
     // Reserve ray endpoints plus global density peak and temperature extrema
@@ -242,7 +294,10 @@ fn build_los_profile(
 
     chosen
         .into_iter()
-        .map(|i| to_los_sample(&samples[i], s_ca_kpc))
+        .map(|i| {
+            let cum = cum_mm.get(i).copied().unwrap_or((0.0, 0.0, 0.0));
+            to_los_sample(&samples[i], cum, s_ca_kpc)
+        })
         .collect()
 }
 
@@ -256,6 +311,9 @@ pub struct RayCastResult {
     pub column_densities_cm2: [f64; NUM_IONS],
     /// Total neutral+ionized hydrogen column density N_H [cm^-2].
     pub total_nh_cm2: f64,
+    /// Exact SALSA Voronoi sightline multi-messenger integrals (FRB DM, Faraday RM, tSZ Compton-y, kSZ).
+    #[serde(default)]
+    pub multi_messenger: MultiMessengerIntegrals,
     /// Elapsed wall-clock time in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -271,12 +329,17 @@ impl SpatialIndex {
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
         let t0 = Instant::now();
+        let has_bfield = snapshot.has_bfield();
         if snapshot.is_empty() || spec.length_kpc <= 0.0 {
             return RayCastResult {
                 samples: Vec::new(),
                 los_profile: Vec::new(),
                 column_densities_cm2: [0.0; NUM_IONS],
                 total_nh_cm2: 0.0,
+                multi_messenger: MultiMessengerIntegrals {
+                    has_bfield,
+                    ..Default::default()
+                },
                 elapsed_ms: 0.0,
             };
         }
@@ -319,6 +382,53 @@ impl SpatialIndex {
             })
             .collect();
 
+        // Exact FP64 multi-messenger sightline integration + column densities in path order
+        let inv_1pz = 1.0 / (1.0 + z_red.max(0.0));
+        let inv_1pz2 = inv_1pz * inv_1pz;
+        let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
+        let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5;
+
+        let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
+        let mut total_nh_cm2 = 0.0_f64;
+        let mut dm_acc = 0.0_f64;
+        let mut rm_acc = 0.0_f64;
+        let mut y_acc = 0.0_f64;
+        let mut ksz_b_acc = 0.0_f64;
+        let mut path_length_kpc = 0.0_f64;
+        let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
+
+        for sample in &samples {
+            let dl_kpc = sample.dl_kpc;
+            let dl_cm = dl_kpc * KPC_TO_CM;
+            let dl_pc = dl_kpc * KPC_TO_PC;
+            path_length_kpc += dl_kpc;
+            total_nh_cm2 += sample.nh_cm3 * dl_cm;
+            for (i, col) in column_densities_cm2.iter_mut().enumerate() {
+                *col += sample.ion_densities[i] * dl_cm;
+            }
+
+            let ne = snapshot.electron_density(sample.cell_index);
+            dm_acc += ne * inv_1pz * dl_pc;
+            if has_bfield {
+                let b = snapshot.b_field_ug(sample.cell_index);
+                let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
+                rm_acc += RM_PREFACTOR * ne * b_par * inv_1pz2 * dl_pc;
+            }
+            y_acc += tsz_prefactor * ne * sample.temp_k.max(0.0) * dl_cm;
+            ksz_b_acc += ksz_prefactor * ne * sample.v_los_kms * dl_cm;
+            cum_mm.push((dm_acc, rm_acc, y_acc));
+        }
+
+        let multi_messenger = MultiMessengerIntegrals {
+            dm_pc_cm3: dm_acc,
+            rm_rad_m2: rm_acc,
+            compton_y: y_acc,
+            ksz_b: ksz_b_acc,
+            ksz_dt_uk: ksz_b_acc * T_CMB_K * 1.0e6,
+            has_bfield,
+            path_length_kpc,
+        };
+
         // Closest approach along the ray to the snapshot halo center
         let center = snapshot.meta.center_kpc;
         let s_ca_raw = (center[0] - spec.origin_kpc[0]) * dir[0]
@@ -329,17 +439,7 @@ impl SpatialIndex {
         } else {
             0.5 * spec.length_kpc
         };
-        let los_profile = build_los_profile(&samples, s_ca_kpc, MAX_LOS_SAMPLES);
-
-        let mut column_densities_cm2 = [0.0_f64; NUM_IONS];
-        let mut total_nh_cm2 = 0.0_f64;
-        for sample in &samples {
-            let dl_cm = sample.dl_kpc * KPC_TO_CM;
-            total_nh_cm2 += sample.nh_cm3 * dl_cm;
-            for (i, col) in column_densities_cm2.iter_mut().enumerate() {
-                *col += sample.ion_densities[i] * dl_cm;
-            }
-        }
+        let los_profile = build_los_profile(&samples, &cum_mm, s_ca_kpc, MAX_LOS_SAMPLES);
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         RayCastResult {
@@ -347,6 +447,7 @@ impl SpatialIndex {
             los_profile,
             column_densities_cm2,
             total_nh_cm2,
+            multi_messenger,
             elapsed_ms,
         }
     }
@@ -700,7 +801,14 @@ mod tests {
             hsml_kpc: hsml,
             mass_msun: vec![1.0e4; n],
             x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -869,7 +977,14 @@ mod tests {
             hsml_kpc: hsml,
             mass_msun: vec![1.0e5; n],
             x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -967,7 +1082,14 @@ mod tests {
             hsml_kpc: vec![10.0; n],
             mass_msun: vec![1.0e6; n],
             x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes: None,
         };
 
         let index = SpatialIndex::build(&snap);
@@ -1042,5 +1164,153 @@ mod tests {
             },
         );
         assert!(empty_res.los_profile.is_empty());
+    }
+
+    #[test]
+    fn test_multimessenger_uniform_slab_closed_form_dm_rm_tsz_ksz() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        // Uniform 200 kpc slab along +z tiled by 10 Voronoi cells of width 20 kpc each.
+        let n = 10usize;
+        let ne_val = 2.5e-3_f32;
+        let temp_val = 4.0e7_f32;
+        let vz_val = 350.0_f32; // receding -> negative kSZ Delta T
+        let bz_val = 4.5_f32; // +4.5 uG parallel to +z
+        let z_red = 0.5_f64;
+        let l_kpc = 200.0_f64;
+
+        let mut z_centers = Vec::with_capacity(n);
+        for i in 0..n {
+            z_centers.push(-90.0_f32 + (i as f32) * 20.0);
+        }
+
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                name: "uniform-mm-slab".into(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: z_red,
+                box_size_kpc: l_kpc,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: vec![0.0; n],
+            y_kpc: vec![0.0; n],
+            z_kpc: z_centers,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![vz_val; n],
+            nh_cm3: vec![ne_val / 1.16; n],
+            temp_k: vec![temp_val; n],
+            metallicity_zsun: vec![0.3; n],
+            hsml_kpc: vec![10.0; n],
+            mass_msun: vec![1.0e7; n],
+            x_hi: vec![0.0; n],
+            bx_ug: vec![1.2; n],
+            by_ug: vec![-0.7; n],
+            bz_ug: vec![bz_val; n],
+            ne_cm3: vec![ne_val; n],
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        };
+
+        let index = SpatialIndex::build(&snap);
+        // 1. Ray along +z (+B_parallel, +v_los)
+        let ray_pos = RaySpec {
+            origin_kpc: [0.0, 0.0, -100.0],
+            direction: [0.0, 0.0, 1.0],
+            length_kpc: l_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: None, // inherits snapshot.meta.redshift = 0.5
+        };
+        let res_pos = index.cast_ray(&snap, &ray_pos);
+        let mm = res_pos.multi_messenger;
+        assert!(mm.has_bfield);
+
+        let ne64 = ne_val as f64;
+        let t64 = temp_val as f64;
+        let v64 = vz_val as f64;
+        let bz64 = bz_val as f64;
+        let l_pc = l_kpc * 1000.0;
+        let l_cm = l_kpc * KPC_TO_CM;
+
+        let expected_dm = ne64 * l_pc / (1.0 + z_red);
+        let expected_rm = RM_PREFACTOR * ne64 * bz64 * l_pc / ((1.0 + z_red) * (1.0 + z_red));
+        let expected_y = (SIGMA_T_CM2 / ME_C2_ERG) * ne64 * K_B_ERG_K * t64 * l_cm;
+        let expected_ksz_b = -(SIGMA_T_CM2 / C_CMS) * ne64 * (v64 * 1.0e5) * l_cm;
+        let expected_ksz_uk = expected_ksz_b * T_CMB_K * 1.0e6;
+
+        assert!(
+            ((mm.dm_pc_cm3 - expected_dm) / expected_dm).abs() < 1e-6,
+            "DM mismatch: got {}, expected {}",
+            mm.dm_pc_cm3,
+            expected_dm
+        );
+        assert!(
+            ((mm.rm_rad_m2 - expected_rm) / expected_rm).abs() < 1e-6,
+            "RM (+B_par) mismatch: got {}, expected {}",
+            mm.rm_rad_m2,
+            expected_rm
+        );
+        assert!(
+            ((mm.compton_y - expected_y) / expected_y).abs() < 1e-6,
+            "Compton-y mismatch: got {}, expected {}",
+            mm.compton_y,
+            expected_y
+        );
+        assert!(
+            ((mm.ksz_dt_uk - expected_ksz_uk) / expected_ksz_uk).abs() < 1e-6,
+            "kSZ Delta T mismatch: got {}, expected {}",
+            mm.ksz_dt_uk,
+            expected_ksz_uk
+        );
+        assert!(mm.ksz_dt_uk < 0.0, "Receding gas (v_los > 0) must yield negative kSZ Delta T");
+
+        // Cumulative LOS profile endpoints must match totals
+        let last_los = res_pos.los_profile.last().unwrap();
+        assert!(((last_los.dm_cum - expected_dm) / expected_dm).abs() < 1e-6);
+        assert!(((last_los.rm_cum - expected_rm) / expected_rm).abs() < 1e-6);
+        assert!(((last_los.y_cum - expected_y) / expected_y).abs() < 1e-6);
+
+        // 2. Reversed ray along -z (-B_parallel, -v_los) -> exact opposite RM and kSZ signs, identical DM & y
+        let ray_neg = RaySpec {
+            origin_kpc: [0.0, 0.0, 100.0],
+            direction: [0.0, 0.0, -1.0],
+            length_kpc: l_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(z_red),
+        };
+        let res_neg = index.cast_ray(&snap, &ray_neg);
+        let mm_neg = res_neg.multi_messenger;
+        assert!(((mm_neg.dm_pc_cm3 - expected_dm) / expected_dm).abs() < 1e-6);
+        assert!(((mm_neg.rm_rad_m2 + expected_rm) / expected_rm).abs() < 1e-6);
+        assert!(((mm_neg.compton_y - expected_y) / expected_y).abs() < 1e-6);
+        assert!(((mm_neg.ksz_dt_uk + expected_ksz_uk) / expected_ksz_uk).abs() < 1e-6);
+        assert!(mm_neg.rm_rad_m2 < 0.0);
+        assert!(mm_neg.ksz_dt_uk > 0.0);
+
+        // 3. Cosmological (1+z)^-2 scaling check at z = 0 vs z = 0.5
+        let res_z0 = index.cast_ray(
+            &snap,
+            &RaySpec {
+                redshift: Some(0.0),
+                ..ray_pos
+            },
+        );
+        let rm_ratio = res_z0.multi_messenger.rm_rad_m2 / mm.rm_rad_m2;
+        assert!(
+            ((rm_ratio - (1.0 + z_red).powi(2)) / (1.0 + z_red).powi(2)).abs() < 1e-6,
+            "RM redshift scaling ratio mismatch: got {rm_ratio}, expected {}",
+            (1.0 + z_red).powi(2)
+        );
     }
 }
