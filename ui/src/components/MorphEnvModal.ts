@@ -9,6 +9,7 @@ import {
 } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export interface MorphEnvModalOptions {
@@ -904,12 +905,12 @@ export class MorphEnvModal {
 
       const mt = m.metrics;
       this.morphKpiEl.innerHTML = `
-        <div class="me-kpi"><span class="me-kpi-k">Sersic n</span><span class="me-kpi-v">${mt.sersic.sersic_n.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">R_e / R_P</span><span class="me-kpi-v">${mt.r_half_kpc.toFixed(1)} / ${mt.r_petrosian_kpc.toFixed(1)} kpc</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('Sérsic n')}</span><span class="me-kpi-v">${mt.sersic.sersic_n.toFixed(2)}</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('R_e / R_P')}</span><span class="me-kpi-v">${mt.r_half_kpc.toFixed(1)} / ${mt.r_petrosian_kpc.toFixed(1)} kpc</span></div>
         <div class="me-kpi"><span class="me-kpi-k">Conc. C</span><span class="me-kpi-v">${mt.concentration_c.toFixed(2)}</span></div>
         <div class="me-kpi"><span class="me-kpi-k">Asym. A</span><span class="me-kpi-v">${mt.asymmetry_a.toFixed(3)}</span></div>
         <div class="me-kpi"><span class="me-kpi-k">Clump S</span><span class="me-kpi-v">${mt.smoothness_s.toFixed(3)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">G / M20</span><span class="me-kpi-v">${mt.gini.toFixed(2)} / ${mt.m20.toFixed(2)}</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('G / M20')}</span><span class="me-kpi-v">${mt.gini.toFixed(2)} / ${mt.m20.toFixed(2)}</span></div>
       `;
 
       this.giniBadgeEl.textContent = mt.morph_locus;
@@ -925,14 +926,14 @@ export class MorphEnvModal {
     }
 
     if (e) {
-      this.twebBadgeEl.textContent = `${e.halo_class_label} (qR=${e.halo_shear_qr.toFixed(2)})`;
+      this.twebBadgeEl.innerHTML = formatMathHtml(`${e.halo_class_label} (qR=${e.halo_shear_qr.toFixed(2)})`);
       this.twebBadgeEl.className = `me-pill is-${e.halo_class}`;
 
       const [l1, l2, l3] = e.halo_eigenvalues;
       this.twebKpiEl.innerHTML = `
-        <div class="me-kpi"><span class="me-kpi-k">lambda_1</span><span class="me-kpi-v">${l1.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">lambda_2</span><span class="me-kpi-v">${l2.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">lambda_3</span><span class="me-kpi-v">${l3.toFixed(2)}</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_1')}</span><span class="me-kpi-v">${l1.toFixed(2)}</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_2')}</span><span class="me-kpi-v">${l2.toFixed(2)}</span></div>
+        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_3')}</span><span class="me-kpi-v">${l3.toFixed(2)}</span></div>
       `;
 
       const f = e.fractions;
@@ -975,11 +976,11 @@ export class MorphEnvModal {
           <span class="mono">${d.from_catalog ? 'Catalog Match' : 'T-Web Ref'}</span>
         </div>
         <div class="me-disperse-grid">
-          <div class="me-disperse-cell"><span class="me-kpi-k">d_skel</span><span class="me-kpi-v">${d.d_skel_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">d_node</span><span class="me-kpi-v">${d.d_node_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">d_minima</span><span class="me-kpi-v">${d.d_minima_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">d_saddle_1</span><span class="me-kpi-v">${d.d_saddle_1_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">delta_5</span><span class="me-kpi-v">${d.delta_5 >= 0 ? '+' : ''}${d.delta_5.toFixed(2)}</span></div>
+          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_skel')}</span><span class="me-kpi-v">${d.d_skel_mpc_h.toFixed(2)} Mpc/h</span></div>
+          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_node')}</span><span class="me-kpi-v">${d.d_node_mpc_h.toFixed(2)} Mpc/h</span></div>
+          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_minima')}</span><span class="me-kpi-v">${d.d_minima_mpc_h.toFixed(2)} Mpc/h</span></div>
+          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_saddle_1')}</span><span class="me-kpi-v">${d.d_saddle_1_mpc_h.toFixed(2)} Mpc/h</span></div>
+          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('delta_5')}</span><span class="me-kpi-v">${d.delta_5 >= 0 ? '+' : ''}${d.delta_5.toFixed(2)}</span></div>
           <div class="me-disperse-cell"><span class="me-kpi-k">Box / Rs</span><span class="me-kpi-v">${e.box_size_mpc.toFixed(1)} / ${e.smoothing_mpc.toFixed(2)}</span></div>
         </div>
         <div class="me-disperse-src mono" title="${escapeHtml(d.source_label)}">${escapeHtml(d.source_label)}</div>
@@ -990,26 +991,28 @@ export class MorphEnvModal {
   private syncGiniReadout(): void {
     if (this.hoveredGiniPt) {
       const p = this.hoveredGiniPt;
-      this.giniReadoutEl.textContent = `ID ${p.id} | G=${p.gini.toFixed(3)} | M20=${p.m20.toFixed(2)} | n=${p.sersic_n.toFixed(1)}`;
+      this.giniReadoutEl.innerHTML = formatMathHtml(`ID ${p.id} | G=${p.gini.toFixed(3)} | M20=${p.m20.toFixed(2)} | n=${p.sersic_n.toFixed(1)}`);
     } else if (this.morphData) {
       const mt = this.morphData.metrics;
-      this.giniReadoutEl.textContent = `Active: G=${mt.gini.toFixed(3)} | M20=${mt.m20.toFixed(2)} | S=${mt.s_g_m20 >= 0 ? '+' : ''}${mt.s_g_m20.toFixed(3)}`;
+      this.giniReadoutEl.innerHTML = formatMathHtml(`Active: G=${mt.gini.toFixed(3)} | M20=${mt.m20.toFixed(2)} | S=${mt.s_g_m20 >= 0 ? '+' : ''}${mt.s_g_m20.toFixed(3)}`);
     }
   }
 
   private syncUvjReadout(): void {
     if (this.hoveredUvjPt) {
       const p = this.hoveredUvjPt;
-      this.uvjReadoutEl.textContent =
+      this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
           ? `ID ${p.id} | U-V=${p.u_minus_v.toFixed(2)} | V-J=${p.v_minus_j.toFixed(2)}`
-          : `ID ${p.id} | M_r=${p.m_r_abs.toFixed(2)} | g-r=${p.g_minus_r.toFixed(2)}`;
+          : `ID ${p.id} | M_r=${p.m_r_abs.toFixed(2)} | g-r=${p.g_minus_r.toFixed(2)}`,
+      );
     } else if (this.morphData) {
       const ph = this.morphData.photometry;
-      this.uvjReadoutEl.textContent =
+      this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
           ? `U-V=${ph.u_minus_v.toFixed(2)} | V-J=${ph.v_minus_j.toFixed(2)} | A_V=${ph.av_dust_mag.toFixed(2)}`
-          : `M_r=${ph.m_r_abs.toFixed(2)} | g-r=${ph.g_minus_r.toFixed(2)} | A_V=${ph.av_dust_mag.toFixed(2)}`;
+          : `M_r=${ph.m_r_abs.toFixed(2)} | g-r=${ph.g_minus_r.toFixed(2)} | A_V=${ph.av_dust_mag.toFixed(2)}`,
+      );
     }
   }
 
@@ -1152,9 +1155,9 @@ export class MorphEnvModal {
     ctx.fillStyle = 'rgba(6, 8, 14, 0.72)';
     ctx.fillRect(ox + 6, oy + 6, 108, 18);
     ctx.fillStyle = '#fbbf24';
-    ctx.fillText(`Re`, ox + 11, oy + 18);
+    drawMathText(ctx, `R_e`, ox + 11, oy + 18, { align: 'left' });
     ctx.fillStyle = '#38bdf8';
-    ctx.fillText(`Rp`, ox + 36, oy + 18);
+    drawMathText(ctx, `R_p`, ox + 36, oy + 18, { align: 'left' });
     ctx.fillStyle = '#d8dee9';
     ctx.fillText(this.view === 'edge_on' ? 'EDGE' : 'FACE', ox + 64, oy + 18);
     void pal;
@@ -1243,9 +1246,8 @@ export class MorphEnvModal {
     ctx.save();
     ctx.translate(11, pad.t + ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
     ctx.fillStyle = pal.muted;
-    ctx.fillText('mu_r', 0, 0);
+    drawMathText(ctx, 'mu_r', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1395,19 +1397,21 @@ export class MorphEnvModal {
       ctx.fillText(mTick.toFixed(1), xOf(mTick), b.t + b.ph + 13);
     }
     ctx.fillStyle = pal.text;
-    ctx.fillText('M20 (Brightest 20% Flux Moment)', b.l + b.pw / 2, h - 5);
+    ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+    drawMathText(ctx, 'M20 (Brightest 20% Flux Moment)', b.l + b.pw / 2, h - 5, { align: 'center' });
 
     ctx.textAlign = 'right';
     ctx.fillStyle = pal.muted;
+    ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     for (const gTick of [0.4, 0.5, 0.6, 0.7]) {
       ctx.fillText(gTick.toFixed(1), b.l - 5, yOf(gTick) + 3);
     }
     ctx.save();
     ctx.translate(13, b.t + b.ph / 2);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
     ctx.fillStyle = pal.text;
-    ctx.fillText('Gini Coefficient (G)', 0, 0);
+    ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+    drawMathText(ctx, 'Gini Coefficient (G)', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1519,9 +1523,8 @@ export class MorphEnvModal {
       ctx.moveTo(dvx0, dvy0);
       ctx.lineTo(dvx1, dvy1);
       ctx.stroke();
-      ctx.font = '9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = 'left';
-      ctx.fillText('Av=1', dvx0 + 4, dvy0 + 11);
+      ctx.font = '9.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      drawMathText(ctx, 'Av=1', dvx0 + 4, dvy0 + 11, { align: 'left' });
 
       // Population cloud
       for (const pt of m.population) {
@@ -1568,19 +1571,21 @@ export class MorphEnvModal {
         ctx.fillText(xt.toFixed(1), xOf(xt), b.t + b.ph + 13);
       }
       ctx.fillStyle = pal.text;
-      ctx.fillText('Rest-Frame (V - J) [mag]', b.l + b.pw / 2, h - 5);
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      drawMathText(ctx, 'Rest-Frame (V − J) [mag]', b.l + b.pw / 2, h - 5, { align: 'center' });
 
       ctx.textAlign = 'right';
       ctx.fillStyle = pal.muted;
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
       for (const yt of [0.5, 1.0, 1.5, 2.0]) {
         ctx.fillText(yt.toFixed(1), b.l - 5, yOf(yt) + 3);
       }
       ctx.save();
       ctx.translate(13, b.t + b.ph / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.textAlign = 'center';
       ctx.fillStyle = pal.text;
-      ctx.fillText('Rest-Frame (U - V) [mag]', 0, 0);
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      drawMathText(ctx, 'Rest-Frame (U − V) [mag]', 0, 0, { align: 'center', baseline: 'middle' });
       ctx.restore();
     } else {
       // SDSS g - r vs M_r Color-Magnitude Diagram
@@ -1677,19 +1682,21 @@ export class MorphEnvModal {
         ctx.fillText(String(xt), xOf(xt), b.t + b.ph + 13);
       }
       ctx.fillStyle = pal.text;
-      ctx.fillText('Absolute Magnitude M_r [mag]', b.l + b.pw / 2, h - 5);
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      drawMathText(ctx, 'Absolute Magnitude M_r [mag]', b.l + b.pw / 2, h - 5, { align: 'center' });
 
       ctx.textAlign = 'right';
       ctx.fillStyle = pal.muted;
+      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
       for (const yt of [0.2, 0.4, 0.6, 0.8, 1.0]) {
         ctx.fillText(yt.toFixed(1), b.l - 5, yOf(yt) + 3);
       }
       ctx.save();
       ctx.translate(13, b.t + b.ph / 2);
       ctx.rotate(-Math.PI / 2);
-      ctx.textAlign = 'center';
       ctx.fillStyle = pal.text;
-      ctx.fillText('SDSS Color (g - r) [mag]', 0, 0);
+      ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      drawMathText(ctx, 'SDSS Color (g − r) [mag]', 0, 0, { align: 'center', baseline: 'middle' });
       ctx.restore();
     }
   }

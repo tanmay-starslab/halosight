@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
@@ -1028,11 +1029,9 @@ export class RadioObservatoryModal {
     ctx.save();
     ctx.translate(cbX + cbW + 46, cbY + cbH * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
     ctx.font = `600 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#383e4a' : '#bcc5d8';
-    ctx.fillText(unit, 0, 0);
+    drawMathText(ctx, unit, 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1050,7 +1049,9 @@ export class RadioObservatoryModal {
     const data = this.syncData;
     if (!data) return;
     if (!this.hoverNorm) {
-      this.mapReadoutEl.textContent = `Band ${data.freq_mhz >= 1000 ? `${(data.freq_mhz / 1000).toFixed(1)} GHz` : `${data.freq_mhz.toFixed(0)} MHz`} / λ = ${(data.wavelength_m * 100).toFixed(1)} cm / Peak ${formatFluxJy(data.peak_i_jy_beam)}`;
+      this.mapReadoutEl.innerHTML = formatMathHtml(
+        `Band ${data.freq_mhz >= 1000 ? `${(data.freq_mhz / 1000).toFixed(1)} GHz` : `${data.freq_mhz.toFixed(0)} MHz`} / λ = ${(data.wavelength_m * 100).toFixed(1)} cm / Peak ${formatFluxJy(data.peak_i_jy_beam)}`,
+      );
       return;
     }
     const ix = Math.max(0, Math.min(data.size - 1, Math.floor(this.hoverNorm.nx * data.size)));
@@ -1061,7 +1062,9 @@ export class RadioObservatoryModal {
     const iVal = data.stokes_i_jy_beam[idx] ?? 0;
     const fVal = (data.f_pol[idx] ?? 0) * 100;
     const aVal = data.spectral_alpha[idx] ?? data.alpha_theory;
-    this.mapReadoutEl.textContent = `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`;
+    this.mapReadoutEl.innerHTML = formatMathHtml(
+      `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`,
+    );
   }
 
   private renderRadioKpis(): void {
@@ -1073,24 +1076,24 @@ export class RadioObservatoryModal {
     const depol = d.depolarization_ratio.toFixed(2);
     this.radioKpiEl.innerHTML = `
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">Peak I / T_B</div>
+        <div class="ro-kpi-label">${formatMathHtml('Peak I / T_B')}</div>
         <div class="ro-kpi-val mono">${formatFluxJy(d.peak_i_jy_beam)}</div>
-        <div class="ro-kpi-sub mono">T_B ${formatTempK(d.peak_tb_k)}</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`T_B ${formatTempK(d.peak_tb_k)}`)}</div>
       </div>
       <div class="ro-kpi-card" data-slot="ro-fpol-card">
-        <div class="ro-kpi-label">&lt;f_pol&gt; Active Band</div>
+        <div class="ro-kpi-label">${formatMathHtml('<f_pol> Active Band')}</div>
         <div class="ro-kpi-val mono" data-slot="ro-fpol-val">${fpolPct}%</div>
-        <div class="ro-kpi-sub mono">p₀ = ${(d.p0_intrinsic * 100).toFixed(1)}%</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`p_0 = ${(d.p0_intrinsic * 100).toFixed(1)}%`)}</div>
       </div>
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">f_pol(150) / f_pol(10G)</div>
+        <div class="ro-kpi-label">${formatMathHtml('f_pol(150) / f_pol(10G)')}</div>
         <div class="ro-kpi-val mono" data-slot="ro-depol-val">${depol}</div>
         <div class="ro-kpi-sub mono">150M ${f150Pct}% vs 10G ${f10gPct}%</div>
       </div>
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">Spectral α / Max |RM|</div>
+        <div class="ro-kpi-label">${formatMathHtml('Spectral α / Max |RM|')}</div>
         <div class="ro-kpi-val mono">${d.mean_alpha.toFixed(2)}</div>
-        <div class="ro-kpi-sub mono">|RM| ${d.max_abs_rm_rad_m2.toFixed(0)} rad/m²</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`|RM| ${d.max_abs_rm_rad_m2.toFixed(0)} rad/m^2`)}</div>
       </div>
     `;
   }
@@ -1223,20 +1226,18 @@ export class RadioObservatoryModal {
       ctx.stroke();
 
       const midX = (x1 + x2) * 0.5;
-      ctx.font = `600 9.5px ${UI_MONO}`;
-      const tw = ctx.measureText(label).width;
+      ctx.font = `600 9.5px ${UI_SANS}`;
+      const tw = measureMathText(ctx, label).width;
       ctx.fillStyle = isLight ? 'rgba(250, 250, 246, 0.90)' : 'rgba(10, 12, 19, 0.86)';
       ctx.fillRect(midX - tw * 0.5 - 4, y - 7, tw + 8, 14);
       ctx.fillStyle = color;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, midX, y);
+      drawMathText(ctx, label, midX, y, { align: 'center', baseline: 'middle' });
     };
 
     const w50Color = cvd ? '#e69f00' : isLight ? '#b06a00' : '#f4c152';
     const w20Color = cvd ? '#d55e00' : isLight ? '#b83c24' : '#f28268';
-    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W50 ${d.w50_kms.toFixed(0)} km/s`, w50Color);
-    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W20 ${d.w20_kms.toFixed(0)} km/s`, w20Color);
+    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W_50 ${d.w50_kms.toFixed(0)} km s^-1`, w50Color);
+    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W_20 ${d.w20_kms.toFixed(0)} km s^-1`, w20Color);
 
     // Axes & labels
     const axisStroke = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.22)';
@@ -1266,14 +1267,15 @@ export class RadioObservatoryModal {
     }
 
     ctx.font = `500 9.5px ${UI_SANS}`;
-    ctx.fillText('LOS Velocity v [km/s]', padL + pw * 0.5, padT + ph + 16);
+    drawMathText(ctx, 'LOS Velocity v [km s^-1]', padL + pw * 0.5, padT + ph + 16, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     ctx.save();
     ctx.translate(12, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('S_ν [mJy]', 0, 0);
+    drawMathText(ctx, 'S_ν [mJy]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1282,11 +1284,11 @@ export class RadioObservatoryModal {
     if (!d) return;
     const logMhi = d.m_hi_derived_msun > 0 ? Math.log10(d.m_hi_derived_msun).toFixed(2) : '--';
     this.hiKpiEl.innerHTML = `
-      <span class="ro-chip">W50 <strong>${d.w50_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">W20 <strong>${d.w20_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">V_flat <strong>${d.v_flat_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">log M_HI <strong>${logMhi}</strong></span>
-      <span class="ro-chip">S_int <strong>${d.s_int_jy_kms.toFixed(1)} Jy km/s</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_50')} <strong>${formatMathHtml(`${d.w50_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_20')} <strong>${formatMathHtml(`${d.w20_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('V_flat')} <strong>${formatMathHtml(`${d.v_flat_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('log M_HI')} <strong>${logMhi}</strong></span>
+      <span class="ro-chip">${formatMathHtml('S_int')} <strong>${formatMathHtml(`${d.s_int_jy_kms.toFixed(1)} Jy km/s`)}</strong></span>
     `;
   }
 
@@ -1318,9 +1320,9 @@ export class RadioObservatoryModal {
     const absDelta = Math.abs(btfr.delta_btfr_dex);
     const sign = btfr.delta_btfr_dex >= 0 ? '+' : '';
     const hasPoint = btfr.m_bar_msun > 0 && btfr.v_flat_kms > 5;
-    this.btfrBadgeEl.textContent = hasPoint
-      ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex`
-      : 'Δ_BTFR N/A';
+    this.btfrBadgeEl.innerHTML = formatMathHtml(
+      hasPoint ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex` : 'Δ_BTFR N/A',
+    );
     this.btfrBadgeEl.classList.remove('good', 'warn', 'alert');
     if (hasPoint) {
       if (absDelta <= btfr.btfr_scatter_dex * 1.25) this.btfrBadgeEl.classList.add('good');
@@ -1452,30 +1454,31 @@ export class RadioObservatoryModal {
     }
 
     ctx.font = `500 9.5px ${UI_SANS}`;
-    ctx.fillText('log₁₀(V_flat / km s⁻¹)', padL + pw * 0.5, padT + ph + 16);
+    drawMathText(ctx, 'log_10(V_flat / km s^-1)', padL + pw * 0.5, padT + ph + 16, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     ctx.save();
     ctx.translate(12, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('log₁₀(M_bar / M☉)', 0, 0);
+    drawMathText(ctx, 'log_10(M_bar / M☉)', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     // Compact in-plot legend (top-left)
     ctx.fillStyle = isLight ? 'rgba(250, 250, 246, 0.86)' : 'rgba(10, 12, 19, 0.78)';
     ctx.fillRect(padL + 6, padT + 5, 168, 30);
-    ctx.font = `500 9.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
+    ctx.font = `500 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#383e4a' : '#c6d0e4';
-    ctx.fillText(`SPARC (N=40)  σ=${btfr.btfr_scatter_dex.toFixed(2)} dex`, padL + 12, padT + 14);
+    drawMathText(ctx, `SPARC (N=40)  σ=${btfr.btfr_scatter_dex.toFixed(2)} dex`, padL + 12, padT + 14, {
+      align: 'left',
+      baseline: 'middle',
+    });
     ctx.fillStyle = isLight ? '#996400' : '#f5c248';
-    ctx.fillText(
-      `★ M_bar ${formatMassMsun(btfr.m_bar_msun)}`,
-      padL + 12,
-      padT + 27,
-    );
+    drawMathText(ctx, `★ M_bar ${formatMassMsun(btfr.m_bar_msun)}`, padL + 12, padT + 27, {
+      align: 'left',
+      baseline: 'middle',
+    });
   }
 
   destroy(): void {

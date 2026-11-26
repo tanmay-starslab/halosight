@@ -12,6 +12,7 @@ import {
 } from '../api/client';
 import type { CosmicObject, EngineMode, ThemeMode } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import {
   ObsOverlayPicker,
@@ -844,7 +845,9 @@ export class RadialProfilesPanel {
     this.ccPillEl.classList.add(
       code === 'SCC' ? 'is-scc' : code === 'NCC' ? 'is-ncc' : 'is-wcc',
     );
-    this.ccPillEl.textContent = `${code} | tc/tff ${fmtCompact(sc.min_tcool_tff, 1)} | K0 ${fmtCompact(sc.k0_kev_cm2, 1)}`;
+    this.ccPillEl.innerHTML = formatMathHtml(
+      `${code} | t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)} | K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
+    );
     this.ccPillEl.title = `${sc.classification} | min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 2)} | t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | K0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`;
 
     const isLocal = res.source_kind.toLowerCase().includes('voronoi');
@@ -859,13 +862,13 @@ export class RadialProfilesPanel {
       : '--';
 
     this.scorecardMetricsEl.innerHTML = `
-      <span class="rp-metric" title="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">K0</span><span class="rp-metric-v">${fmtCompact(sc.k0_kev_cm2, 1)} keV cm2</span></span>
-      <span class="rp-metric" title="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">t_cool,0</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
-      <span class="rp-metric" title="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">c_SB</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
-      <span class="rp-metric" title="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">alpha_SB</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
-      <span class="rp-metric" title="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">min t_c/t_ff</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
-      <span class="rp-metric" title="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">dr/R200c</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
-      <span class="rp-metric" title="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">b_HSE</span><span class="rp-metric-v">${bhseStr}</span></span>
+      <span class="rp-metric" title="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
+      <span class="rp-metric" title="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
+      <span class="rp-metric" title="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
+      <span class="rp-metric" title="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
+      <span class="rp-metric" title="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
+      <span class="rp-metric" title="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
+      <span class="rp-metric" title="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
     `;
   }
 
@@ -977,9 +980,9 @@ export class RadialProfilesPanel {
     if (this.data) {
       const sc = this.data.scorecard;
       ctx.fillStyle = pal.textSecondary;
-      ctx.font = `500 11px ${UI_MONO}`;
-      const foot = `K0=${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2 | t_cool,0=${fmtCompact(sc.tcool0_gyr, 2)} Gyr | c_SB=${sc.c_sb.toFixed(3)} | alpha_SB=${sc.alpha_sb.toFixed(2)} | min(t_cool/t_ff)=${fmtCompact(sc.min_tcool_tff, 1)} | dr/R200c=${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
-      ctx.fillText(foot, pad + 2, height - 9);
+      ctx.font = `500 11px ${UI_SANS}`;
+      const foot = `K_0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2 | t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr | c_SB = ${sc.c_sb.toFixed(3)} | alpha_SB = ${sc.alpha_sb.toFixed(2)} | min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 1)} | Δr/R_200c = ${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
+      drawMathText(ctx, foot, pad + 2, height - 9, { maxWidth: width - pad * 2 - 4 });
     }
     ctx.restore();
   }
@@ -1055,7 +1058,7 @@ export class RadialProfilesPanel {
     }
     ctx.fillStyle = pal.textSecondary;
     ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_SANS}`;
-    ctx.fillText(this.getXLabel(), rect.x + rect.w * 0.5, rect.y + rect.h + (compact ? 22 : 24));
+    drawMathText(ctx, this.getXLabel(), rect.x + rect.w * 0.5, rect.y + rect.h + (compact ? 22 : 24), { align: 'center' });
     ctx.textAlign = 'left';
 
     if (pid === 'density-temp') {
@@ -1364,22 +1367,22 @@ export class RadialProfilesPanel {
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
-    ctx.fillText(compact ? 'Density & Temp' : 'Density ne & Temperature T', box.x + 10, box.y + (compact ? 15 : 17));
+    drawMathText(ctx, compact ? 'Density & Temp' : 'Density n_e & Temperature T', box.x + 10, box.y + (compact ? 15 : 17));
 
     ctx.textAlign = 'right';
-    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
+    ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_SANS}`;
     const legY = box.y + (compact ? 15 : 17);
     let legX = box.x + box.w - 10;
     if (hasTsl) {
       ctx.fillStyle = pal.tslLine;
-      ctx.fillText('T_sl', legX, legY);
-      legX -= 30;
+      drawMathText(ctx, 'T_sl', legX, legY, { align: 'right' });
+      legX -= 28;
     }
     ctx.fillStyle = pal.tempLine;
-    ctx.fillText('T_mw', legX, legY);
-    legX -= 34;
+    drawMathText(ctx, 'T_mw', legX, legY, { align: 'right' });
+    legX -= 32;
     ctx.fillStyle = pal.neLine;
-    ctx.fillText('ne', legX, legY);
+    drawMathText(ctx, 'n_e', legX, legY, { align: 'right' });
 
     // Rotated Y-axis titles
     ctx.save();
@@ -1387,8 +1390,7 @@ export class RadialProfilesPanel {
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('log10 ne [cm^-3]', 0, 0);
+    drawMathText(ctx, 'log_10 n_e [cm^-3]', 0, 0, { align: 'center', baseline: 'alphabetic' });
     ctx.restore();
 
     ctx.save();
@@ -1396,8 +1398,7 @@ export class RadialProfilesPanel {
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.translate(box.x + box.w - 9, rect.y + rect.h * 0.5);
     ctx.rotate(Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('log10 T [K]', 0, 0);
+    drawMathText(ctx, 'log_10 T [K]', 0, 0, { align: 'center', baseline: 'alphabetic' });
     ctx.restore();
     ctx.textAlign = 'left';
   }
@@ -1557,15 +1558,17 @@ export class RadialProfilesPanel {
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
-    ctx.fillText('Adiabatic Entropy K(r)', box.x + 10, box.y + (compact ? 15 : 17));
+    drawMathText(ctx, 'Adiabatic Entropy K(r)', box.x + 10, box.y + (compact ? 15 : 17));
 
     ctx.textAlign = 'right';
-    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_MONO}`;
+    ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.fillStyle = this.activeObsSurvey ? (pal.isLight ? '#be123c' : '#fb7185') : pal.acceptStroke;
-    ctx.fillText(
-      this.activeObsSurvey ? this.activeObsSurvey.short_label : 'ACCEPT r^1.1',
+    drawMathText(
+      ctx,
+      this.activeObsSurvey ? this.activeObsSurvey.short_label : 'ACCEPT r^{1.1}',
       box.x + box.w - 10,
       box.y + (compact ? 15 : 17),
+      { align: 'right' },
     );
 
     ctx.save();
@@ -1573,8 +1576,7 @@ export class RadialProfilesPanel {
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('log10 K [keV cm^2]', 0, 0);
+    drawMathText(ctx, 'log_10 K [keV cm^2]', 0, 0, { align: 'center' });
     ctx.restore();
     ctx.textAlign = 'left';
   }
@@ -1694,15 +1696,14 @@ export class RadialProfilesPanel {
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 ${compact ? 10.5 : 11.5}px ${UI_SANS}`;
-    ctx.fillText('Precipitation Index t_cool / t_ff', box.x + 10, box.y + (compact ? 15 : 17));
+    drawMathText(ctx, 'Precipitation Index t_cool / t_ff', box.x + 10, box.y + (compact ? 15 : 17));
 
     ctx.save();
     ctx.fillStyle = pal.textSecondary;
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('log10 (t_cool / t_ff)', 0, 0);
+    drawMathText(ctx, 'log_10 (t_cool / t_ff)', 0, 0, { align: 'center' });
     ctx.restore();
     ctx.textAlign = 'left';
   }
@@ -1826,8 +1827,7 @@ export class RadialProfilesPanel {
     ctx.font = `500 ${compact ? 9 : 9.5}px ${UI_SANS}`;
     ctx.translate(box.x + 11, rect.y + rect.h * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.fillText('Mdot [Msun/yr]', 0, 0);
+    drawMathText(ctx, 'Mdot [M_sun yr^-1]', 0, 0, { align: 'center' });
     ctx.restore();
     ctx.textAlign = 'left';
     void yZero;
