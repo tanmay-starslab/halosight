@@ -15,6 +15,7 @@ pub mod interop_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod lya_mcrt_api;
 pub mod mhd_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
@@ -772,6 +773,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
+        .route(
+            "/api/lya-mcrt/run-shell",
+            post(lya_mcrt_api::lya_mcrt_run_shell_handler),
+        )
+        .route(
+            "/api/lya-mcrt/run-snapshot",
+            post(lya_mcrt_api::lya_mcrt_run_snapshot_handler),
+        )
+        .route(
+            "/api/lya-mcrt/benchmarks",
+            get(lya_mcrt_api::lya_mcrt_benchmarks_handler),
+        )
+        .route(
+            "/api/lya-mcrt/export",
+            post(lya_mcrt_api::lya_mcrt_export_handler),
+        )
         .route(
             "/api/nebular-sed/analyze",
             post(nebular_sed_api::nebular_sed_analyze_handler),
