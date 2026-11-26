@@ -40,6 +40,7 @@ import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -915,6 +916,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
@@ -972,6 +974,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
@@ -1042,6 +1045,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const cosmicRaysModal = new CosmicRaysModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const chemEvoModal = new ChemEvoModal({
@@ -1606,6 +1612,9 @@ function bootstrap(): void {
         case 'jwst_alma':
           openJwstAlma();
           return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
+        case 'cosmic_rays':
+          openCosmicRays();
+          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
         case 'multisim_compare':
           openMultiSimCompare();
           return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
@@ -2179,6 +2188,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'cosmicRays',
+    el: cosmicRaysModal.el,
+    isOpen: () => cosmicRaysModal.isOpen(),
+    close: (opts) => cosmicRaysModal.close(opts),
+  });
+  modalManager.register({
     id: 'chemEvo',
     el: chemEvoModal.el,
     isOpen: () => chemEvoModal.isOpen(),
@@ -2271,6 +2286,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openCosmicRays = () => {
+    modalManager.open('cosmicRays', () => cosmicRaysModal.open());
   };
 
   openChemEvo = () => {
@@ -2909,6 +2928,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
@@ -3209,6 +3229,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
     askDrawer.el,

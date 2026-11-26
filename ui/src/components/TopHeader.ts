@@ -62,6 +62,7 @@ export interface TopHeaderActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
@@ -334,6 +335,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
@@ -1090,6 +1094,9 @@ export class TopHeader {
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-cosmic-rays':
+        this.actions.onOpenCosmicRays?.();
         break;
       case 'open-chem-evo':
         this.actions.onOpenChemEvo?.();
