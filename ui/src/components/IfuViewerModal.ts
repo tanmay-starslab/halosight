@@ -2,6 +2,12 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  evalStretchValue,
+  Observatory2DInspector,
+  prepareStretchContext,
+  type Map2DDescriptor,
+} from './Observatory2DInspector';
 
 export interface IfuViewerModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -411,7 +417,6 @@ function ensureIfuStyles(): void {
       aspect-ratio: 1 / 1;
       border-radius: 6px;
       cursor: crosshair;
-      image-rendering: pixelated;
       border: 1px solid var(--border-hairline);
     }
     .ifu-cbar-row {
@@ -431,9 +436,12 @@ function ensureIfuStyles(): void {
     }
     .ifu-bottom-row {
       display: grid;
-      grid-template-columns: 340px minmax(0, 1fr);
-      gap: 12px;
+      grid-template-columns: 310px minmax(0, 1fr);
+      gap: 10px;
       min-height: 0;
+    }
+    .ifu-bottom-row.has-pv {
+      grid-template-columns: 260px minmax(0, 0.95fr) minmax(0, 1.05fr);
     }
     .ifu-scrubber-card,
     .ifu-spectrum-card {
@@ -453,10 +461,10 @@ function ensureIfuStyles(): void {
     .ifu-scrubber-body {
       flex: 1;
       min-height: 0;
-      padding: 9px 11px;
+      padding: 6px 10px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 5px;
       overflow-y: auto;
     }
     .ifu-slider-row {
@@ -592,8 +600,12 @@ export class IfuViewerModal {
   private chMax = 35;
   private channel = 17;
   private activeMarkers = new Set<string>(['ha', 'nii']);
+  private activeMapKey: 'm0' | 'm1' | 'm2' = 'm0';
   private momentTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private inspector!: Observatory2DInspector;
+  private detachCanvases: Array<() => void> = [];
+  private bottomRowEl!: HTMLElement;
 
   constructor(opts: IfuViewerModalOptions = {}) {
     this.opts = opts;
@@ -602,14 +614,80 @@ export class IfuViewerModal {
     this.el.className = 'modal-backdrop ifu-backdrop';
     this.el.dataset.ifuModal = 'true';
     this.el.setAttribute('aria-hidden', 'true');
+
+    this.inspector = new Observatory2DInspector({
+      scopeId: 'ifu',
+      initialStretch: 'linear',
+      enablePvSlit: true,
+      isHostOpen: () => this.openState,
+      getActiveMap: () => this.getActiveMapDescriptor(),
+      onRedraw: () => {
+        this.redrawMaps();
+        if (this.inspector.getLastPv()) {
+          this.inspector.drawPvDiagram();
+        }
+      },
+      onPvChange: (pv) => {
+        this.bottomRowEl?.classList.toggle('has-pv', Boolean(pv));
+        requestAnimationFrame(() => {
+          this.drawSpectrum();
+          if (pv) this.inspector.drawPvDiagram();
+        });
+      },
+      onNotify: this.opts.onNotify,
+    });
+
     this.renderShell();
+    this.mountInspector();
     this.bindEvents();
 
     store.subscribe((_st, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawAll();
+        this.inspector.redrawInspectorCanvases();
       }
     });
+  }
+
+  private mountInspector(): void {
+    this.cardEl.style.position = 'relative';
+    const toolbar = this.el.querySelector<HTMLElement>('.ifu-toolbar');
+    if (toolbar) {
+      toolbar.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+    }
+    this.bottomRowEl = this.el.querySelector<HTMLElement>('.ifu-bottom-row')!;
+    if (this.bottomRowEl) {
+      this.bottomRowEl.appendChild(this.inspector.pvPanelEl);
+    }
+    this.cardEl.appendChild(this.inspector.drawerEl);
+    this.cardEl.appendChild(this.inspector.ds9OverlayEl);
+  }
+
+  private getMapDescriptorForKey(key: 'm0' | 'm1' | 'm2'): Map2DDescriptor | null {
+    if (!this.moments || !this.meta) return null;
+    const grid =
+      key === 'm0' ? this.moments.m0 : key === 'm1' ? this.moments.m1 : this.moments.m2;
+    const unit =
+      key === 'm0' ? `${this.meta.flux_unit} km/s` : 'km/s';
+    // Derive half extent in kpc from FITS spatial pixel scale at fiducial z=0.05 (~0.2"/px * 1.01 kpc/")
+    const halfExtentKpc = Math.max(1.0, this.moments.nx * 0.5 * 0.202);
+    return {
+      width: this.moments.nx,
+      height: this.moments.ny,
+      values: grid,
+      yUp: true,
+      unit,
+      label: key === 'm0' ? 'Moment 0' : key === 'm1' ? 'Moment 1' : 'Moment 2',
+      halfExtentKpc,
+      redshift: 0.05,
+      diverging: key === 'm1',
+      chMin: this.chMin,
+      chMax: this.chMax,
+    };
+  }
+
+  private getActiveMapDescriptor(): Map2DDescriptor | null {
+    return this.getMapDescriptorForKey(this.activeMapKey);
   }
 
   private renderShell(): void {
@@ -668,7 +746,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono" data-ifu-m0-unit>flux km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="320" height="320" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
+                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m0-min>0.0</span>
@@ -683,7 +761,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="320" height="320" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
+                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m1-min>-180</span>
@@ -698,7 +776,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="320" height="320" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
+                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m2-min>0</span>
@@ -896,17 +974,16 @@ export class IfuViewerModal {
     this.chMaxSlider.addEventListener('input', onSlabInput);
     this.chCurSlider.addEventListener('input', onSlabInput);
 
-    for (const canvas of [this.m0Canvas, this.m1Canvas, this.m2Canvas]) {
-      canvas.addEventListener('click', (ev) => {
-        const xy = this.canvasEventToSpaxel(canvas, ev);
-        if (!xy) return;
-        this.selectedX = xy.x;
-        this.selectedY = xy.y;
-        uisfx.play('click');
-        this.redrawMaps();
-        void this.fetchSpaxel(xy.x, xy.y);
-      });
+    const mapSpecs: Array<{ canvas: HTMLCanvasElement; key: 'm0' | 'm1' | 'm2' }> = [
+      { canvas: this.m0Canvas, key: 'm0' },
+      { canvas: this.m1Canvas, key: 'm1' },
+      { canvas: this.m2Canvas, key: 'm2' },
+    ];
+    for (const { canvas, key } of mapSpecs) {
       canvas.addEventListener('mousemove', (ev) => {
+        if (this.activeMapKey !== key) {
+          this.activeMapKey = key;
+        }
         const xy = this.canvasEventToSpaxel(canvas, ev);
         this.hoverXY = xy;
         this.updateHoverReadout();
@@ -915,6 +992,28 @@ export class IfuViewerModal {
         this.hoverXY = null;
         this.updateHoverReadout();
       });
+      const detach = this.inspector.attachCanvas(
+        canvas,
+        (cw, ch) => ({ x: 0, y: 0, w: cw, h: ch }),
+        (norm) => {
+          if (!this.moments) return;
+          this.activeMapKey = key;
+          const x = Math.max(0, Math.min(this.moments.nx - 1, Math.floor(norm.nx * this.moments.nx)));
+          const y = Math.max(
+            0,
+            Math.min(this.moments.ny - 1, Math.floor((1 - norm.ny) * this.moments.ny)),
+          );
+          this.selectedX = x;
+          this.selectedY = y;
+          uisfx.play('click');
+          this.redrawMaps();
+          void this.fetchSpaxel(x, y);
+        },
+        () => {
+          this.activeMapKey = key;
+        },
+      );
+      this.detachCanvases.push(detach);
     }
 
     this.el.querySelector('[data-ifu-export-csv]')?.addEventListener('click', () => {
@@ -928,9 +1027,12 @@ export class IfuViewerModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState) this.drawSpectrum();
+        if (this.openState) {
+          this.drawSpectrum();
+          this.inspector.redrawInspectorCanvases();
+        }
       });
-      this.resizeObserver.observe(this.specCanvas.parentElement ?? this.cardEl);
+      this.resizeObserver.observe(this.cardEl);
     }
   }
 
@@ -964,6 +1066,9 @@ export class IfuViewerModal {
   }
 
   dispose(): void {
+    this.detachCanvases.forEach((fn) => fn());
+    this.detachCanvases = [];
+    this.inspector.destroy();
     if (this.momentTimer !== null) window.clearTimeout(this.momentTimer);
     this.resizeObserver?.disconnect();
     this.el.remove();
@@ -1030,6 +1135,7 @@ export class IfuViewerModal {
         `Loaded ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec} cube | ${this.moments.valid_spaxels} valid spaxels | ${this.moments.elapsed_ms.toFixed(1)} ms`,
       );
       this.redrawAll();
+      this.inspector.onMapDataUpdated();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Load failed: ${msg}`, true);
@@ -1058,6 +1164,7 @@ export class IfuViewerModal {
       );
       this.redrawMaps();
       this.updateHoverReadout();
+      this.inspector.onMapDataUpdated();
       void this.fetchSpaxel(this.selectedX, this.selectedY);
     } catch {
       // ignore transient network abort during rapid scrubbing
@@ -1179,6 +1286,8 @@ export class IfuViewerModal {
       m0Stops,
       true,
       isLight,
+      false,
+      'm0',
     );
     this.renderMapCanvas(
       this.m1Canvas,
@@ -1190,6 +1299,8 @@ export class IfuViewerModal {
       m1Stops,
       true,
       isLight,
+      true,
+      'm1',
     );
     this.renderMapCanvas(
       this.m2Canvas,
@@ -1201,6 +1312,8 @@ export class IfuViewerModal {
       m2Stops,
       true,
       isLight,
+      false,
+      'm2',
     );
     this.renderMapCanvas(
       this.sliceCanvas,
@@ -1212,6 +1325,8 @@ export class IfuViewerModal {
       m0Stops,
       false,
       isLight,
+      false,
+      null,
     );
 
     const makeGrad = (stops: readonly RgbStop[]) =>
@@ -1238,6 +1353,8 @@ export class IfuViewerModal {
     stops: readonly RgbStop[],
     drawCrosshair: boolean,
     isLight: boolean,
+    diverging: boolean,
+    overlayKey: 'm0' | 'm1' | 'm2' | null,
   ): void {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -1250,8 +1367,17 @@ export class IfuViewerModal {
     const octx = off.getContext('2d');
     if (!octx) return;
     const img = octx.createImageData(nx, ny);
-    const span = Math.max(vmax - vmin, 1e-9);
     const bgRgb: [number, number, number] = isLight ? [232, 230, 224] : [18, 22, 32];
+    const sctx = prepareStretchContext(
+      grid,
+      vmin,
+      vmax,
+      this.inspector.getStretch(),
+      diverging,
+      false,
+      this.inspector.getContrast(),
+      this.inspector.getBias(),
+    );
 
     for (let y = 0; y < ny; y++) {
       const drawY = ny - 1 - y; // North up
@@ -1264,7 +1390,7 @@ export class IfuViewerModal {
           img.data[p + 2] = bgRgb[2];
           img.data[p + 3] = 255;
         } else {
-          const t = (val - vmin) / span;
+          const t = evalStretchValue(sctx, val);
           const [r, g, b] = samplePalette(stops, t);
           img.data[p] = r;
           img.data[p + 1] = g;
@@ -1308,6 +1434,13 @@ export class IfuViewerModal {
       ctx.lineWidth = 1.6;
       ctx.strokeRect(px - apHalfW, py - apHalfH, apHalfW * 2, apHalfH * 2);
       ctx.restore();
+    }
+
+    if (overlayKey) {
+      const desc = this.getMapDescriptorForKey(overlayKey);
+      if (desc) {
+        this.inspector.drawMapOverlays(ctx, { x: 0, y: 0, w, h }, desc);
+      }
     }
   }
 

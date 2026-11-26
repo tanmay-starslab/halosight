@@ -11,6 +11,7 @@ pub mod local_viz;
 pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
+pub mod regions_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -704,6 +705,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/regions/stats", post(regions_api::regions_stats_handler))
+        .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
+        .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

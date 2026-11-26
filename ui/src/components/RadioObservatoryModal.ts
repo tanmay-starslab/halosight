@@ -2,6 +2,12 @@ import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  evalStretchValue,
+  Observatory2DInspector,
+  prepareStretchContext,
+  type Map2DDescriptor,
+} from './Observatory2DInspector';
 
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
@@ -292,6 +298,8 @@ export class RadioObservatoryModal {
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private inspector!: Observatory2DInspector;
+  private detachCanvas: (() => void) | null = null;
 
   constructor(opts: RadioObservatoryModalOptions = {}) {
     this.opts = opts;
@@ -301,7 +309,21 @@ export class RadioObservatoryModal {
     this.el.setAttribute('data-radio-observatory-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
 
+    this.inspector = new Observatory2DInspector({
+      scopeId: 'ro',
+      initialStretch: 'asinh',
+      enablePvSlit: false,
+      isHostOpen: () => this.openState,
+      getActiveMap: () => this.getActiveMapDescriptor(),
+      onRedraw: () => {
+        this.cachedMapKey = '';
+        this.drawRadioMap();
+      },
+      onNotify: this.opts.onNotify,
+    });
+
     this.render();
+    this.mountInspector();
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
@@ -311,8 +333,50 @@ export class RadioObservatoryModal {
         this.drawRadioMap();
         this.drawHiSpectrum();
         this.drawBtfrPlot();
+        this.inspector.redrawInspectorCanvases();
       }
     });
+  }
+
+  private mountInspector(): void {
+    const card = this.el.querySelector<HTMLElement>('.ro-card');
+    const header = this.el.querySelector<HTMLElement>('.ro-header');
+    const mapWrap = this.el.querySelector<HTMLElement>('.ro-map-wrap');
+    if (card) {
+      card.style.position = 'relative';
+      if (header) {
+        header.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+      }
+      card.appendChild(this.inspector.ds9OverlayEl);
+    }
+    if (mapWrap) {
+      mapWrap.insertAdjacentElement('afterend', this.inspector.drawerEl);
+    }
+  }
+
+  private getActiveMapDescriptor(): Map2DDescriptor | null {
+    const d = this.syncData;
+    if (!d) return null;
+    const values =
+      this.layer === 'stokes_i'
+        ? d.stokes_i_jy_beam
+        : this.layer === 'polarized_p'
+          ? d.polarized_p_jy_beam
+          : this.layer === 'f_pol'
+            ? d.f_pol
+            : d.spectral_alpha;
+    return {
+      width: d.size,
+      height: d.size,
+      values,
+      yUp: false,
+      unit: this.cachedMapBounds.unit,
+      label: `${d.band_label} ${this.layer}`,
+      halfExtentKpc: d.half_extent_kpc,
+      redshift: d.redshift,
+      distanceMpc: d.distance_mpc,
+      diverging: this.layer === 'spectral_alpha',
+    };
   }
 
   private render(): void {
@@ -494,6 +558,7 @@ export class RadioObservatoryModal {
         this.syncHeaderControls();
         this.drawRadioMap();
         this.updateMapReadout();
+        this.inspector.onMapDataUpdated();
       });
     });
 
@@ -535,8 +600,14 @@ export class RadioObservatoryModal {
       this.updateMapReadout();
     });
 
+    this.detachCanvas = this.inspector.attachCanvas(this.mapCanvasEl, (w, h) => {
+      const m = this.getMapRect(w, h);
+      return { x: m.x, y: m.y, w: m.size, h: m.size };
+    });
+
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.openState) {
+        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
         e.preventDefault();
         e.stopPropagation();
         this.close();
@@ -548,6 +619,7 @@ export class RadioObservatoryModal {
       this.drawRadioMap();
       this.drawHiSpectrum();
       this.drawBtfrPlot();
+      this.inspector.redrawInspectorCanvases();
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-radio-observatory-dialog]');
     if (dialog) this.ro.observe(dialog);
@@ -635,6 +707,7 @@ export class RadioObservatoryModal {
       this.drawRadioMap();
       this.renderRadioKpis();
       this.updateMapReadout();
+      this.inspector.onMapDataUpdated();
     } catch (err) {
       if (controller.signal.aborted || seq !== this.syncReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -764,7 +837,7 @@ export class RadioObservatoryModal {
   }
 
   private buildOffscreenMap(data: SynchrotronApiResponse, cvd: boolean): void {
-    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${data.elapsed_ms}`;
+    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${this.inspector.getStretchCacheKey()}|${data.elapsed_ms}`;
     if (this.cachedMapKey === key && this.cachedMapCanvas) return;
 
     const n = data.size;
@@ -817,20 +890,27 @@ export class RadioObservatoryModal {
     }
 
     const iMaskFloor = data.peak_i_jy_beam * 1e-4;
+    const isDiv = this.layer === 'spectral_alpha';
+    const isHdr = this.layer === 'stokes_i' || this.layer === 'polarized_p';
+    const sctx = prepareStretchContext(
+      arr,
+      lo,
+      hi,
+      this.inspector.getStretch(),
+      isDiv,
+      isHdr,
+      this.inspector.getContrast(),
+      this.inspector.getBias(),
+    );
     for (let i = 0; i < n * n; i++) {
       const v = arr[i] ?? 0;
       let t: number;
       if (this.layer === 'stokes_i' || this.layer === 'polarized_p') {
-        const u = Math.max(0, Math.min(1, v / hi));
-        const s = 0.025;
-        t = Math.asinh(u / s) / Math.asinh(1 / s);
+        t = evalStretchValue(sctx, v);
       } else if (this.layer === 'f_pol') {
-        t = data.stokes_i_jy_beam[i] > iMaskFloor ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0;
+        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0;
       } else {
-        t =
-          data.stokes_i_jy_beam[i] > iMaskFloor
-            ? Math.max(0, Math.min(1, (v - lo) / (hi - lo)))
-            : 0.5;
+        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0.5;
       }
       const [r, g, b] = sampleRgb(stops, t);
       const o = i * 4;
@@ -960,6 +1040,11 @@ export class RadioObservatoryModal {
     ctx.fillStyle = '#b6c0d4';
     ctx.font = `9px ${UI_MONO}`;
     ctx.fillText(`${data.beam_fwhm_kpc.toFixed(2)} kpc`, bx + beamR + 6, by + 6);
+
+    const activeDesc = this.getActiveMapDescriptor();
+    if (activeDesc) {
+      this.inspector.drawMapOverlays(ctx, { x: m.x, y: m.y, w: m.size, h: m.size }, activeDesc);
+    }
 
     // Axis ticks in kpc (left & bottom)
     const half = data.half_extent_kpc;
@@ -1479,6 +1564,8 @@ export class RadioObservatoryModal {
   }
 
   destroy(): void {
+    this.detachCanvas?.();
+    this.inspector.destroy();
     this.syncAbort?.abort();
     this.hiAbort?.abort();
     if (this.hiDebounceTimer !== null) {
