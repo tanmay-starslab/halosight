@@ -34,7 +34,10 @@ pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
 
-pub use atlas::{AtlasEntry, AtlasRegistry, AtlasScale, DiskCache};
+pub use atlas::{
+    AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
+    DiskPruneReport,
+};
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use emissivity::{
     emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
@@ -63,8 +66,9 @@ pub use voigt::{
     synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
-    voxelize_cube, voxelize_multilevel, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_cube, voxelize_multilevel, voxelize_single_level_with_bounds, MultilevelLevel,
+    MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest,
+    MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,

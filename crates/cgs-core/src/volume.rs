@@ -1493,6 +1493,166 @@ fn deposit_stars_gri_level(
     }
 }
 
+fn quantize_stars_level(rl: RawStarsLevel, lvl_lo: f32, lvl_hi: f32) -> MultilevelLevel {
+    let mut out = vec![0u8; rl.rgba_linear.len()];
+    let mut non_empty = 0usize;
+    let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
+    let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(rl.rgba_linear.as_chunks::<4>().0)
+    {
+        // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
+        // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
+        let qi = if src[0] >= star_floor {
+            quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
+        } else {
+            0
+        };
+        let qr = if src[1] >= star_floor {
+            quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
+        } else {
+            0
+        };
+        let qg = if src[2] >= star_floor {
+            quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
+        } else {
+            0
+        };
+        let qa = if src[3] >= dust_floor {
+            quantize_dust_raymarch(src[3].log10())
+        } else {
+            0
+        };
+        dst[0] = qi;
+        dst[1] = qr;
+        dst[2] = qg;
+        dst[3] = qa;
+        if qi > 0 || qr > 0 || qg > 0 || qa > 0 {
+            non_empty += 1;
+        }
+    }
+    let byte_length = out.len();
+    MultilevelLevel {
+        level_index: rl.level_index,
+        label: format!("S{}", rl.level_index),
+        half_width_kpc: rl.half_width_kpc,
+        voxel_kpc: rl.voxel_kpc,
+        lo: lvl_lo,
+        hi: lvl_hi,
+        active_cells_used: rl.active_cells_used,
+        non_empty_voxels: non_empty,
+        byte_length,
+        data: out,
+    }
+}
+
+fn quantize_gas_level(
+    rl: RawGasLevel,
+    global_lo: f32,
+    global_hi: f32,
+    is_vel: bool,
+) -> MultilevelLevel {
+    let v_cap = global_hi.abs().max(global_lo.abs()).max(1.0);
+    let mut out = Vec::with_capacity(rl.data.len());
+    let mut non_empty = 0usize;
+    for &v in &rl.data {
+        let q = if is_vel {
+            quantize_linear_velocity(v, v_cap)
+        } else {
+            quantize_log10_raymarch(v, global_lo, global_hi)
+        };
+        if q > 0 {
+            non_empty += 1;
+        }
+        out.push(q);
+    }
+    let byte_length = out.len();
+    MultilevelLevel {
+        level_index: rl.level_index,
+        label: format!("L{}", rl.level_index),
+        half_width_kpc: rl.half_width_kpc,
+        voxel_kpc: rl.voxel_kpc,
+        lo: global_lo,
+        hi: global_hi,
+        active_cells_used: rl.active_cells_used,
+        non_empty_voxels: non_empty,
+        byte_length,
+        data: out,
+    }
+}
+
+/// Generate a single nested level (`level_idx` in `0..5`, corresponding to `L0..L4` or `S0..S4`)
+/// in exact `raymarch.js` x-fastest format so callers can stream `L0` immediately while
+/// prewarming `L1..L4` asynchronously. Returns `Some((level, elapsed_ms))` for valid `level_idx`.
+pub fn voxelize_single_level_with_bounds(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &MultilevelVolumeRequest,
+    level_idx: usize,
+    fixed_gas_bounds: Option<(f32, f32)>,
+    fixed_star_bounds: Option<&[(f32, f32); 5]>,
+) -> Option<(MultilevelLevel, f64)> {
+    let &frac = MULTILEVEL_HALF_FRACTIONS.get(level_idx)?;
+    let t0 = Instant::now();
+    let n = req.resolution.clamp(16, 256);
+    let hw_full = req.half_width_kpc.max(1e-3);
+    let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
+
+    if req.field == VolumeField::StarsGri {
+        let rl = deposit_stars_gri_level(
+            snapshot,
+            index,
+            req.center_kpc,
+            hw_full * frac,
+            hw_full,
+            n,
+            level_idx,
+        );
+        let (lvl_lo, lvl_hi) = if let Some(bounds) = fixed_star_bounds {
+            bounds[level_idx]
+        } else {
+            let lo = if rl.lo.is_finite() {
+                rl.lo
+            } else {
+                STARS_LEVEL_BOUNDS[level_idx].0
+            };
+            let hi = if rl.hi.is_finite() && (rl.hi - lo) >= 1e-4 {
+                rl.hi
+            } else {
+                (lo + 1.0).max(STARS_LEVEL_BOUNDS[level_idx].1)
+            };
+            (lo, hi)
+        };
+        let level = quantize_stars_level(rl, lvl_lo, lvl_hi);
+        return Some((level, t0.elapsed().as_secs_f64() * 1000.0));
+    }
+
+    let rl = deposit_gas_level(
+        snapshot,
+        index,
+        req.center_kpc,
+        hw_full * frac,
+        n,
+        req.field,
+        z_red,
+        level_idx,
+    );
+    let (lo, hi) = if let Some((lo, hi)) = fixed_gas_bounds {
+        (lo, hi)
+    } else if !rl.min_val.is_finite() || !rl.max_val.is_finite() {
+        (0.0, 1.0)
+    } else if (rl.max_val - rl.min_val) < 1e-4 {
+        (rl.min_val, rl.min_val + 1.0)
+    } else {
+        (rl.min_val, rl.max_val)
+    };
+    let level = quantize_gas_level(rl, lo, hi, req.field.is_linear_velocity());
+    Some((level, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
 /// Generate 5 concentric nested levels (`L0..L4` or `S0..S4`) in exact `raymarch.js` x-fastest
 /// format using optional explicit quantization bounds (avoiding double quantization).
 pub fn voxelize_multilevel_with_bounds(
@@ -1555,59 +1715,7 @@ pub fn voxelize_multilevel_with_bounds(
                     };
                     (lo, hi)
                 };
-                let mut out = vec![0u8; rl.rgba_linear.len()];
-                let mut non_empty = 0usize;
-                let star_floor = 10.0_f32.powf(lvl_lo).max(1e-12);
-                let dust_floor = 10.0_f32.powf(DUST_LOG_VMIN);
-                for (dst, src) in out
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(rl.rgba_linear.as_chunks::<4>().0)
-                {
-                    // Exact raymarch.js channel order: R=q_i, G=q_r, B=q_g, A=q_dust (1..=254)
-                    // Zero out sub-floor tails so tapered edges decay cleanly to 0 without a pedestal ring.
-                    let qi = if src[0] >= star_floor {
-                        quantize_log10_raymarch(src[0].log10(), lvl_lo, lvl_hi)
-                    } else {
-                        0
-                    };
-                    let qr = if src[1] >= star_floor {
-                        quantize_log10_raymarch(src[1].log10(), lvl_lo, lvl_hi)
-                    } else {
-                        0
-                    };
-                    let qg = if src[2] >= star_floor {
-                        quantize_log10_raymarch(src[2].log10(), lvl_lo, lvl_hi)
-                    } else {
-                        0
-                    };
-                    let qa = if src[3] >= dust_floor {
-                        quantize_dust_raymarch(src[3].log10())
-                    } else {
-                        0
-                    };
-                    dst[0] = qi;
-                    dst[1] = qr;
-                    dst[2] = qg;
-                    dst[3] = qa;
-                    if qi > 0 || qr > 0 || qg > 0 || qa > 0 {
-                        non_empty += 1;
-                    }
-                }
-                let byte_length = out.len();
-                MultilevelLevel {
-                    level_index: rl.level_index,
-                    label: format!("S{}", rl.level_index),
-                    half_width_kpc: rl.half_width_kpc,
-                    voxel_kpc: rl.voxel_kpc,
-                    lo: lvl_lo,
-                    hi: lvl_hi,
-                    active_cells_used: rl.active_cells_used,
-                    non_empty_voxels: non_empty,
-                    byte_length,
-                    data: out,
-                }
+                quantize_stars_level(rl, lvl_lo, lvl_hi)
             })
             .collect();
 
@@ -1667,38 +1775,9 @@ pub fn voxelize_multilevel_with_bounds(
     };
 
     let is_vel = req.field.is_linear_velocity();
-    let v_cap = global_hi.abs().max(global_lo.abs()).max(1.0);
-
     let levels: Vec<MultilevelLevel> = raw_levels
         .into_par_iter()
-        .map(|rl| {
-            let mut out = Vec::with_capacity(rl.data.len());
-            let mut non_empty = 0usize;
-            for &v in &rl.data {
-                let q = if is_vel {
-                    quantize_linear_velocity(v, v_cap)
-                } else {
-                    quantize_log10_raymarch(v, global_lo, global_hi)
-                };
-                if q > 0 {
-                    non_empty += 1;
-                }
-                out.push(q);
-            }
-            let byte_length = out.len();
-            MultilevelLevel {
-                level_index: rl.level_index,
-                label: format!("L{}", rl.level_index),
-                half_width_kpc: rl.half_width_kpc,
-                voxel_kpc: rl.voxel_kpc,
-                lo: global_lo,
-                hi: global_hi,
-                active_cells_used: rl.active_cells_used,
-                non_empty_voxels: non_empty,
-                byte_length,
-                data: out,
-            }
-        })
+        .map(|rl| quantize_gas_level(rl, global_lo, global_hi, is_vel))
         .collect();
 
     MultilevelVolume {
@@ -1915,5 +1994,46 @@ mod tests {
         // Zero at and beyond r_mask
         assert_eq!(radial_cosine_taper(r_mask * r_mask, r_mask), 0.0);
         assert_eq!(radial_cosine_taper((1.05 * r_mask).powi(2), r_mask), 0.0);
+    }
+
+    #[test]
+    fn test_voxelize_single_level_matches_multilevel_with_bounds() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(12_000)).unwrap();
+        let idx = SpatialIndex::build(&snap);
+        let req = MultilevelVolumeRequest {
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: (snap.meta.box_size_kpc * 0.5).max(1.0),
+            resolution: 16,
+            field: VolumeField::NH,
+            redshift: None,
+        };
+        let bounds = Some((-6.0_f32, 0.7_f32));
+        let full = voxelize_multilevel_with_bounds(&snap, &idx, &req, bounds, None);
+        for (li, expected) in full.levels.iter().enumerate().take(5) {
+            let (single, _ms) =
+                voxelize_single_level_with_bounds(&snap, &idx, &req, li, bounds, None).unwrap();
+            assert_eq!(single.label, expected.label);
+            assert_eq!(single.data, expected.data);
+        }
+        assert!(voxelize_single_level_with_bounds(&snap, &idx, &req, 5, bounds, None).is_none());
+
+        // StarsGri parity check
+        let star_req = MultilevelVolumeRequest {
+            field: VolumeField::StarsGri,
+            ..req
+        };
+        let full_stars =
+            voxelize_multilevel_with_bounds(&snap, &idx, &star_req, None, Some(&STARS_LEVEL_BOUNDS));
+        let (s0, _ms) = voxelize_single_level_with_bounds(
+            &snap,
+            &idx,
+            &star_req,
+            0,
+            None,
+            Some(&STARS_LEVEL_BOUNDS),
+        )
+        .unwrap();
+        assert_eq!(s0.label, "S0");
+        assert_eq!(s0.data, full_stars.levels[0].data);
     }
 }

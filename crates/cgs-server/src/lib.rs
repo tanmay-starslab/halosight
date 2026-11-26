@@ -1,5 +1,6 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod cache;
 pub mod live_rpc;
 pub mod local_viz;
 
@@ -14,7 +15,7 @@ use axum::{
     Json, Router,
 };
 use cgs_core::{
-    atlas::{AtlasEntry, AtlasRegistry, DiskCache},
+    atlas::{AtlasEntry, AtlasRegistry, DiskCache, DiskCacheEntryStatus},
     clipmap::AdaptiveClipmapBrick,
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     io::{
@@ -53,7 +54,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use sysinfo::System;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 const GITHUB_RELEASES_API_URL: &str =
@@ -62,6 +63,8 @@ const GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/tanmay-starslab/cosmic-gas-studio/releases";
 const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
+const OBJECT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const OBJECT_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const OBJECT_SYNTH_CELLS: usize = 24_000;
 const STATS_CACHE_TTL: Duration = Duration::from_secs(5);
 const SYSINFO_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -97,13 +100,59 @@ pub struct LoadedSnapshot {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct PerfCounters {
     pub last_raycast_ms: Option<f64>,
     pub last_voigt_ms: Option<f64>,
     pub last_voxelize_ms: Option<f64>,
     pub total_raycasts: u64,
     pub total_voxelizations: u64,
+    pub object_cache_hits: AtomicU64,
+    pub object_cache_misses: AtomicU64,
+    pub object_cache_evictions: AtomicU64,
+    pub local_viz_hits: AtomicU64,
+    pub local_viz_misses: AtomicU64,
+    pub local_viz_evictions: AtomicU64,
+    pub disk_cache_hits: AtomicU64,
+    pub disk_cache_misses: AtomicU64,
+    pub stale_serves: AtomicU64,
+    pub circuit_open_skips: AtomicU64,
+}
+
+impl Clone for PerfCounters {
+    fn clone(&self) -> Self {
+        Self {
+            last_raycast_ms: self.last_raycast_ms,
+            last_voigt_ms: self.last_voigt_ms,
+            last_voxelize_ms: self.last_voxelize_ms,
+            total_raycasts: self.total_raycasts,
+            total_voxelizations: self.total_voxelizations,
+            object_cache_hits: AtomicU64::new(self.object_cache_hits.load(Ordering::Relaxed)),
+            object_cache_misses: AtomicU64::new(self.object_cache_misses.load(Ordering::Relaxed)),
+            object_cache_evictions: AtomicU64::new(
+                self.object_cache_evictions.load(Ordering::Relaxed),
+            ),
+            local_viz_hits: AtomicU64::new(self.local_viz_hits.load(Ordering::Relaxed)),
+            local_viz_misses: AtomicU64::new(self.local_viz_misses.load(Ordering::Relaxed)),
+            local_viz_evictions: AtomicU64::new(self.local_viz_evictions.load(Ordering::Relaxed)),
+            disk_cache_hits: AtomicU64::new(self.disk_cache_hits.load(Ordering::Relaxed)),
+            disk_cache_misses: AtomicU64::new(self.disk_cache_misses.load(Ordering::Relaxed)),
+            stale_serves: AtomicU64::new(self.stale_serves.load(Ordering::Relaxed)),
+            circuit_open_skips: AtomicU64::new(self.circuit_open_skips.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+fn estimate_loaded_snapshot_bytes(loaded: &LoadedSnapshot) -> usize {
+    let gas_cells = loaded.snapshot.len();
+    // 12 f32 SoA columns (48 B) + kiddo KD-tree node overhead (~64 B) per gas cell
+    let gas_bytes = gas_cells.saturating_mul(112);
+    let star_bytes = loaded
+        .snapshot
+        .stars
+        .as_ref()
+        .map_or(0, |s| s.len().saturating_mul(28));
+    gas_bytes.saturating_add(star_bytes).saturating_add(1024)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -132,14 +181,16 @@ pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
-    pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCacheMap>>,
-    pub object_cache: Arc<RwLock<HashMap<String, Arc<LoadedSnapshot>>>>,
+    pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
+    pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
+    pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub cache: Arc<DiskCache>,
+    pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
     pub live_rpc: live_rpc::LiveRpcHub,
     pub ui_dir: PathBuf,
@@ -158,14 +209,20 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
-            local_viz_cache: Arc::new(RwLock::new(HashMap::new())),
-            object_cache: Arc::new(RwLock::new(HashMap::new())),
+            local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
+            local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
+            object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
+                OBJECT_CACHE_LIMIT,
+                OBJECT_CACHE_MAX_BYTES,
+                OBJECT_CACHE_TTL,
+            ))),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
+            circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
             live_rpc: live_rpc::LiveRpcHub::new(),
             ui_dir: ui_dir.into(),
@@ -182,6 +239,16 @@ impl AppState {
     /// Read the latest Voronoi super-resolution sequence ID.
     pub fn current_superres_seq(&self) -> u64 {
         self.superres_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
+        self.cache = Arc::new(cache);
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
+        self.circuit_breaker = cb;
+        self
     }
 
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
@@ -202,6 +269,80 @@ impl AppState {
         self
     }
 
+    #[inline]
+    pub fn inc_object_cache_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.object_cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_object_cache_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.object_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_object_cache_evictions(&self, n: u64) {
+        if n > 0 {
+            if let Ok(c) = self.counters.read() {
+                c.object_cache_evictions.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_local_viz_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.local_viz_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_local_viz_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.local_viz_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_local_viz_evictions(&self, n: u64) {
+        if n > 0 {
+            if let Ok(c) = self.counters.read() {
+                c.local_viz_evictions.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_disk_cache_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.disk_cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_disk_cache_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.disk_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_stale_serve(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.stale_serves.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_circuit_open_skip(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.circuit_open_skips.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     pub fn current_snapshot_version(&self) -> u64 {
         self.snapshot_version.load(Ordering::SeqCst)
     }
@@ -220,6 +361,9 @@ impl AppState {
         let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
+        }
+        if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
+            inflight.clear();
         }
         ver
     }
@@ -261,12 +405,19 @@ impl AppState {
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
         let cache_key = format!("{id_clean}|{scale_clean}|{suite_clean}|{box_key:.6}");
 
-        if let Ok(guard) = self.object_cache.read() {
-            if let Some(hit) = guard.get(&cache_key) {
-                return Arc::clone(hit);
+        if let Ok(mut guard) = self.object_cache.write() {
+            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                drop(guard);
+                self.inc_object_cache_hit();
+                return hit;
             }
         }
 
+        self.inc_object_cache_miss();
         let snapshot = GasSnapshot::generate_for_object(
             id_clean,
             scale,
@@ -280,25 +431,70 @@ impl AppState {
             index,
             source: format!("rust-object:{id_clean}"),
         });
+        let byte_size = estimate_loaded_snapshot_bytes(&entry);
 
         if let Ok(mut guard) = self.object_cache.write() {
-            if guard.len() >= OBJECT_CACHE_LIMIT {
-                if let Some(evict_key) = guard.keys().next().cloned() {
-                    guard.remove(&evict_key);
-                }
+            let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+            if evicted > 0 {
+                self.add_object_cache_evictions(evicted as u64);
             }
-            guard.insert(cache_key, Arc::clone(&entry));
         }
 
         entry
     }
 }
 
-/// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
-/// WebSocket telemetry, updater check, and static `ui/dist` frontend serving.
-pub fn build_router(state: AppState) -> Router {
+/// Parse comma-separated extra CORS origins from `CGS_CORS_ORIGINS`.
+pub fn parse_cors_origins_env(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_valid_numeric_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
+/// `http://127.0.0.1[:port]`, `http://[::1][:port]`), Tauri desktop origins
+/// (`tauri://localhost`, `https://tauri.localhost`), and explicit entries configured via
+/// `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
+pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "http://localhost"
+            | "http://127.0.0.1"
+            | "http://[::1]"
+            | "tauri://localhost"
+            | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    for prefix in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
+        if let Some(port) = normalized.strip_prefix(prefix) {
+            return is_valid_numeric_port(port);
+        }
+    }
+    extra_origins.iter().any(|allowed| allowed == &normalized)
+}
+
+/// Build the complete Axum router with explicit extra CORS origin allowlist entries.
+pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String>) -> Router {
     let ui_dir = state.ui_dir.clone();
     let index_html = ui_dir.join("index.html");
+    let extra_origins_arc: Arc<Vec<String>> = Arc::new(
+        extra_origins
+            .into_iter()
+            .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
 
     let api = Router::new()
         .route("/api/health", get(health_handler))
@@ -375,15 +571,29 @@ pub fn build_router(state: AppState) -> Router {
         api
     };
 
-    router
-        .layer(CompressionLayer::new())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any)
-                .expose_headers(Any),
-        )
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
+                origin
+                    .to_str()
+                    .is_ok_and(|o| is_cors_origin_allowed(o, &extra_origins_arc))
+            },
+        ))
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers(Any);
+
+    router.layer(CompressionLayer::new()).layer(cors)
+}
+
+/// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
+/// WebSocket telemetry, updater check, loopback/Tauri CORS pinning (plus optional
+/// `CGS_CORS_ORIGINS` env overrides), and static `ui/dist` frontend serving.
+pub fn build_router(state: AppState) -> Router {
+    let extra_origins = std::env::var("CGS_CORS_ORIGINS")
+        .map(|raw| parse_cors_origins_env(&raw))
+        .unwrap_or_default();
+    build_router_with_cors_origins(state, extra_origins)
 }
 
 #[derive(Serialize)]
@@ -466,7 +676,18 @@ fn fallback_update_response() -> CheckUpdateResponse {
     }
 }
 
+#[inline]
+fn is_upstream_circuit_failure(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdateResponse> {
+    let host = cache::extract_url_host(GITHUB_RELEASES_API_URL);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        return Json(fallback_update_response());
+    }
+
     let mut req = state
         .http_client
         .get(GITHUB_RELEASES_API_URL)
@@ -483,18 +704,28 @@ async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdate
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(_) => return Json(fallback_update_response()),
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
         // 401/403/404 (e.g. private repo without token) or rate limit -> graceful fallback
         return Json(fallback_update_response());
     }
 
     let bytes = match resp.bytes().await {
         Ok(b) => b,
-        Err(_) => return Json(fallback_update_response()),
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
     };
+    state.circuit_breaker.record_success(&host);
 
     let Ok(release) = serde_json::from_slice::<GitHubReleasePayload>(&bytes) else {
         return Json(fallback_update_response());
@@ -559,6 +790,34 @@ pub struct TelemetryResponse {
     pub last_voxelize_ms: Option<f64>,
     pub total_raycasts: u64,
     pub total_voxelizations: u64,
+    #[serde(default)]
+    pub object_cache_hits: u64,
+    #[serde(default)]
+    pub object_cache_misses: u64,
+    #[serde(default)]
+    pub object_cache_evictions: u64,
+    #[serde(default)]
+    pub local_viz_hits: u64,
+    #[serde(default)]
+    pub local_viz_misses: u64,
+    #[serde(default)]
+    pub local_viz_evictions: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub disk_cache_misses: u64,
+    #[serde(default)]
+    pub stale_serves: u64,
+    #[serde(default)]
+    pub circuit_open_skips: u64,
+    #[serde(default)]
+    pub object_cache_entries: usize,
+    #[serde(default)]
+    pub object_cache_bytes: usize,
+    #[serde(default)]
+    pub local_viz_entries: usize,
+    #[serde(default)]
+    pub local_viz_bytes: usize,
 }
 
 fn cached_cpu_cores() -> usize {
@@ -738,6 +997,16 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let (object_cache_entries, object_cache_bytes) = state
+        .object_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
+    let (local_viz_entries, local_viz_bytes) = state
+        .local_viz_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
 
     TelemetryResponse {
         rss_mb: cached.rss_mb,
@@ -757,6 +1026,20 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         last_voxelize_ms: counters.last_voxelize_ms,
         total_raycasts: counters.total_raycasts,
         total_voxelizations: counters.total_voxelizations,
+        object_cache_hits: counters.object_cache_hits.load(Ordering::Relaxed),
+        object_cache_misses: counters.object_cache_misses.load(Ordering::Relaxed),
+        object_cache_evictions: counters.object_cache_evictions.load(Ordering::Relaxed),
+        local_viz_hits: counters.local_viz_hits.load(Ordering::Relaxed),
+        local_viz_misses: counters.local_viz_misses.load(Ordering::Relaxed),
+        local_viz_evictions: counters.local_viz_evictions.load(Ordering::Relaxed),
+        disk_cache_hits: counters.disk_cache_hits.load(Ordering::Relaxed),
+        disk_cache_misses: counters.disk_cache_misses.load(Ordering::Relaxed),
+        stale_serves: counters.stale_serves.load(Ordering::Relaxed),
+        circuit_open_skips: counters.circuit_open_skips.load(Ordering::Relaxed),
+        object_cache_entries,
+        object_cache_bytes,
+        local_viz_entries,
+        local_viz_bytes,
     }
 }
 
@@ -2636,20 +2919,69 @@ async fn try_fetch_remote_hf_bytes(
     let scale_slug = scale?.trim().to_ascii_lowercase();
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = state.registry.resolve_hf_url(&proxy_path)?;
-    if let Some(cached) = state.cache.read_cached(entry.scale, &rel) {
-        return Some(cached);
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                return Some(read.bytes);
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
-    let resp = state
+
+    let host = cache::extract_url_host(&upstream_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            return Some(stale);
+        }
+        return None;
+    }
+
+    let resp = match state
         .http_client
         .get(&upstream_url)
         .timeout(Duration::from_secs(4))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Some(stale);
+            }
+            return None;
+        }
+    };
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            return Some(stale);
+        }
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Some(stale);
+            }
+            return None;
+        }
+    };
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
     state.invalidate_stats_cache();
     Some(bytes.to_vec())
@@ -3916,29 +4248,76 @@ async fn hf_proxy_handler(
 
     let content_type = guess_content_type(&rel);
 
-    // 1. Check local disk cache first
-    if let Some(cached) = state.cache.read_cached(entry.scale, &rel) {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-        return (StatusCode::OK, headers, cached).into_response();
+    // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                return (StatusCode::OK, headers, read.bytes).into_response();
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
 
-    // 2. Fetch from Hugging Face and store in local disk cache
+    // 2. Check per-host circuit breaker before hitting upstream
+    let host = cache::extract_url_host(&upstream_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Upstream circuit breaker open for host {host}")
+            })),
+        )
+            .into_response();
+    }
+
+    // 3. Fetch from Hugging Face and store atomically in local disk cache
     let resp = match state.http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
                     "error": format!("Upstream HF fetch failed for {upstream_url}: {e}")
                 })),
             )
-                .into_response()
+                .into_response();
         }
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
         return (
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             Json(serde_json::json!({
@@ -3951,14 +4330,24 @@ async fn hf_proxy_handler(
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
             )
-                .into_response()
+                .into_response();
         }
     };
 
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
     state.invalidate_stats_cache();
 
@@ -3973,26 +4362,14 @@ struct HfCacheQuery {
     url: String,
 }
 
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-async fn atomic_write_file(dest: &std::path::Path, bytes: &[u8]) {
-    if let Some(parent) = dest.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cache");
-    let tmp_name = format!(".{file_name}.{}.{seq}.cgs-tmp", std::process::id());
-    let tmp_path = dest.with_file_name(tmp_name);
-    if tokio::fs::write(&tmp_path, bytes).await.is_ok() {
-        if tokio::fs::rename(&tmp_path, dest).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-        }
-    } else {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    }
+async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::path::Path, bytes: &[u8]) {
+    let cache_clone = Arc::clone(cache);
+    let dest_owned = dest.to_path_buf();
+    let payload = bytes.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cache_clone.write_path_atomic(&dest_owned, &payload);
+    })
+    .await;
 }
 
 /// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
@@ -4058,22 +4435,63 @@ async fn hf_cache_query_handler(
 
     let content_type = guess_content_type(path_part);
 
-    // 1. Local SSD cache hit (< 2 ms)
-    if let Ok(cached) = tokio::fs::read(&cache_path).await {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-        return (StatusCode::OK, headers, cached).into_response();
+    // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_path_checked(&cache_path) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+                return (StatusCode::OK, headers, read.bytes).into_response();
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
 
-    // 2. Cache miss: fetch once from Hugging Face and persist to local SSD
+    // 2. Per-host circuit breaker check
+    let host = cache::extract_url_host(raw_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            return (StatusCode::OK, headers, stale).into_response();
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Upstream circuit breaker open for host {host}")
+            })),
+        )
+            .into_response();
+    }
+
+    // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
     let resp = match state.http_client.get(raw_url).send().await {
         Ok(r) => r,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
@@ -4085,6 +4503,16 @@ async fn hf_cache_query_handler(
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
         return (
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             Json(serde_json::json!({
@@ -4097,6 +4525,14 @@ async fn hf_cache_query_handler(
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
@@ -4105,7 +4541,9 @@ async fn hf_cache_query_handler(
         }
     };
 
-    atomic_write_file(&cache_path, &bytes).await;
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
+    atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
     state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
@@ -4240,23 +4678,65 @@ async fn portals_asset_handler(
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
-            if let Ok(cached) = tokio::fs::read(&cache_path).await {
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                return (StatusCode::OK, headers, cached).into_response();
-            }
-
-            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        atomic_write_file(&cache_path, &bytes).await;
-                        state.invalidate_stats_cache();
+            let mut stale_fallback: Option<Vec<u8>> = None;
+            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+                match read.status {
+                    DiskCacheEntryStatus::Fresh => {
+                        state.inc_disk_cache_hit();
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-                        return (StatusCode::OK, headers, bytes).into_response();
+                        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                        return (StatusCode::OK, headers, read.bytes).into_response();
                     }
+                    DiskCacheEntryStatus::Stale => {
+                        stale_fallback = Some(read.bytes);
+                    }
+                }
+            }
+
+            let host = cache::extract_url_host(&upstream_url);
+            if !state.circuit_breaker.allow_request(&host) {
+                state.inc_circuit_open_skip();
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                    return (StatusCode::OK, headers, stale).into_response();
+                }
+            } else {
+                match state.http_client.get(&upstream_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await {
+                            state.circuit_breaker.record_success(&host);
+                            state.inc_disk_cache_miss();
+                            atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+                            state.invalidate_stats_cache();
+                            let mut headers = HeaderMap::new();
+                            headers.insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static(content_type),
+                            );
+                            headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+                            return (StatusCode::OK, headers, bytes).into_response();
+                        }
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                    Ok(resp) => {
+                        if is_upstream_circuit_failure(resp.status()) {
+                            state.circuit_breaker.record_failure(&host);
+                        }
+                    }
+                    Err(_) => {
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                }
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                    return (StatusCode::OK, headers, stale).into_response();
                 }
             }
         }
@@ -4832,25 +5312,68 @@ async fn fetch_hosted_asset_bytes(
         let cache_path = safe_join_relative(&hf_cache_root, path_part)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
-        if let Ok(cached) = tokio::fs::read(&cache_path).await {
-            return Ok((cached, "HIT"));
+        let mut stale_fallback: Option<Vec<u8>> = None;
+        if let Some(read) = state.cache.read_path_checked(&cache_path) {
+            match read.status {
+                DiskCacheEntryStatus::Fresh => {
+                    state.inc_disk_cache_hit();
+                    return Ok((read.bytes, "HIT"));
+                }
+                DiskCacheEntryStatus::Stale => {
+                    stale_fallback = Some(read.bytes);
+                }
+            }
         }
 
-        let resp = state
-            .http_client
-            .get(&full_url)
-            .send()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")))?;
+        let host = cache::extract_url_host(&full_url);
+        if !state.circuit_breaker.allow_request(&host) {
+            state.inc_circuit_open_skip();
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Ok((stale, "STALE"));
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Upstream circuit breaker open for host {host}"),
+            ));
+        }
+
+        let resp = match state.http_client.get(&full_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                state.circuit_breaker.record_failure(&host);
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+                return Err((StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")));
+            }
+        };
         if !resp.status().is_success() {
+            if is_upstream_circuit_failure(resp.status()) {
+                state.circuit_breaker.record_failure(&host);
+            }
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Ok((stale, "STALE"));
+            }
             let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             return Err((st, format!("Upstream HF returned HTTP {}", resp.status())));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")))?;
-        atomic_write_file(&cache_path, &bytes).await;
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                state.circuit_breaker.record_failure(&host);
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+                return Err((StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")));
+            }
+        };
+        state.circuit_breaker.record_success(&host);
+        state.inc_disk_cache_miss();
+        atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
         state.invalidate_stats_cache();
         return Ok((bytes.to_vec(), "MISS"));
     }
@@ -4874,16 +5397,49 @@ async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            if let Ok(cached) = tokio::fs::read(&cache_path).await {
-                return Ok((cached, "HIT"));
-            }
-            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        atomic_write_file(&cache_path, &bytes).await;
-                        state.invalidate_stats_cache();
-                        return Ok((bytes.to_vec(), "MISS"));
+            let mut stale_fallback: Option<Vec<u8>> = None;
+            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+                match read.status {
+                    DiskCacheEntryStatus::Fresh => {
+                        state.inc_disk_cache_hit();
+                        return Ok((read.bytes, "HIT"));
                     }
+                    DiskCacheEntryStatus::Stale => {
+                        stale_fallback = Some(read.bytes);
+                    }
+                }
+            }
+            let host = cache::extract_url_host(&upstream_url);
+            if !state.circuit_breaker.allow_request(&host) {
+                state.inc_circuit_open_skip();
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+            } else {
+                match state.http_client.get(&upstream_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await {
+                            state.circuit_breaker.record_success(&host);
+                            state.inc_disk_cache_miss();
+                            atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+                            state.invalidate_stats_cache();
+                            return Ok((bytes.to_vec(), "MISS"));
+                        }
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                    Ok(resp) => {
+                        if is_upstream_circuit_failure(resp.status()) {
+                            state.circuit_breaker.record_failure(&host);
+                        }
+                    }
+                    Err(_) => {
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                }
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
                 }
             }
         }
@@ -5099,7 +5655,9 @@ async fn hosted_spectrum_handler(
     };
 
     let v_sys = decoded.v_sys.unwrap_or(entry.v_sys);
-    let cache_status = if bin_cache == "HIT" || cat_cache == "HIT" {
+    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
+        "STALE"
+    } else if bin_cache == "HIT" || cat_cache == "HIT" {
         "HIT"
     } else {
         bin_cache
@@ -8722,5 +9280,331 @@ mod tests {
         let parsed: SnapshotOpenResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed.status, "ok");
         assert_eq!(parsed.meta.num_cells, 2048);
+    }
+
+    #[tokio::test]
+    async fn test_cors_loopback_tauri_env_allow_and_evil_reject() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cors");
+        let extra = parse_cors_origins_env(" https://lab.example.org , https://viz.starslab.edu/ ");
+        let app = build_router_with_cors_origins(state, extra);
+
+        let allowed_origins = [
+            "http://127.0.0.1:8795",
+            "http://127.0.0.1",
+            "http://localhost:5173",
+            "http://localhost",
+            "http://[::1]:8795",
+            "http://[::1]",
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "https://lab.example.org",
+            "https://viz.starslab.edu",
+        ];
+
+        for origin in allowed_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                acao,
+                Some(origin),
+                "Expected CORS allow for origin {origin}, got {acao:?}"
+            );
+        }
+
+        let rejected_origins = [
+            "https://evil.example",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost:99999",
+            "http://127.0.0.1:8795/path",
+            "https://attacker.local",
+        ];
+
+        for origin in rejected_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+            assert!(
+                acao.is_none(),
+                "Expected NO Access-Control-Allow-Origin for evil origin {origin}, got {acao:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_progressive_l0_first_and_background_prewarm() {
+        use flate2::read::GzDecoder;
+
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-l0-progressive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(16_000)).unwrap();
+        let _ = state.load_snapshot_blocking(snap, "demo-cgm".to_string());
+        let app = build_router(state.clone());
+
+        // 1. Initial L0 request computes ONLY L0 and returns immediately (cache MISS)
+        let resp_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let l0_gz = resp_l0.into_body().collect().await.unwrap().to_bytes();
+        let mut dec = GzDecoder::new(l0_gz.as_ref());
+        let mut raw_l0 = Vec::new();
+        dec.read_to_end(&mut raw_l0).unwrap();
+        assert_eq!(raw_l0.len(), 16 * 16 * 16);
+
+        // 2. Repeat L0 request hits the per-level LRU+TTL cache
+        let resp_l0_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0_hit
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
+        let ver = state.current_snapshot_version();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_warm = state.local_viz_cache.read().unwrap().contains_fresh(&(
+                ver,
+                "nH".to_string(),
+                16,
+                4,
+            ));
+            if all_warm || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        for li in 1..5 {
+            let uri = format!("/api/local-viz/gas/L{li}/nH.u8.gz?n=16");
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+                Some("HIT"),
+                "Expected background-prewarmed L{li} to be a cache HIT"
+            );
+            let gz = resp.into_body().collect().await.unwrap().to_bytes();
+            let mut d = GzDecoder::new(gz.as_ref());
+            let mut raw = Vec::new();
+            d.read_to_end(&mut raw).unwrap();
+            assert_eq!(raw.len(), 16 * 16 * 16);
+        }
+
+        // 4. Verify telemetry exposes live local_viz cache hit/miss counters
+        let tel_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tel_body = tel_resp.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_body).unwrap();
+        assert_eq!(tel.local_viz_misses, 1);
+        assert!(tel.local_viz_hits >= 5);
+        assert_eq!(tel.local_viz_entries, 5);
+        assert!(tel.local_viz_bytes > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_hf_stale_while_revalidate_circuit_breaker_and_telemetry() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-swr-cb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+
+        // Configure DiskCache with 150ms JSON TTL so seeded catalog.json starts Fresh during
+        // seeding (surviving the initial prune_if_due) and then becomes Stale after 200ms,
+        // while binary cube remains Fresh (3600s TTL).
+        let disk_cache = DiskCache::new(&tmp_cache)
+            .with_ttls(Duration::from_millis(150), Duration::from_secs(3600));
+        let catalog_payload = br#"{"galaxy":{"R200c_kpc":246.4},"ions":["HI"],"entries":[]}"#;
+        disk_cache
+            .write_cached(cgs_core::atlas::AtlasScale::Cgm, "catalog.json", catalog_payload)
+            .unwrap();
+        let hf_catalog_path = tmp_cache.join("hf/cgm-atlas/resolve/main/catalog.json");
+        disk_cache
+            .write_path_atomic(&hf_catalog_path, catalog_payload)
+            .unwrap();
+        let hf_fresh_bin = tmp_cache.join("hf/cgm-atlas/resolve/main/cube.bin");
+        disk_cache
+            .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
+            .unwrap();
+
+        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        assert_eq!(cb.state("huggingface.co"), cache::CircuitState::Open);
+
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_disk_cache(disk_cache)
+            .with_circuit_breaker(cb);
+
+        // Also exercise object_cache miss + hit
+        let _o1 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+        let _o2 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+
+        let app = build_router(state);
+
+        // 1. Fresh binary cube -> HIT (no network, disk_cache_hits += 1)
+        let resp_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 2. Wait past the 150ms JSON TTL so catalog.json is Stale, then hit /api/hf/cgm/catalog.json
+        // with open circuit -> STALE fallback
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let resp_stale_proxy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_proxy.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_proxy
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+        let stale_body = resp_stale_proxy.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(stale_body.as_ref(), catalog_payload);
+
+        // 3. Stale hosted catalog via /api/hosted/catalog with open circuit -> STALE fallback
+        let resp_stale_hosted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosted/catalog?base_url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_hosted.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_hosted
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+
+        // 4. Uncached file with open circuit -> immediate 503 Service Unavailable without network call
+        let resp_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/missing_file.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 5. Verify /api/telemetry exposes all per-tier counters accurately
+        let resp_tel = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tel.status(), StatusCode::OK);
+        let tel_bytes = resp_tel.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_bytes).unwrap();
+        assert_eq!(tel.object_cache_misses, 1);
+        assert_eq!(tel.object_cache_hits, 1);
+        assert_eq!(tel.object_cache_entries, 1);
+        assert!(tel.object_cache_bytes > 0);
+        assert_eq!(tel.disk_cache_hits, 1);
+        assert_eq!(tel.stale_serves, 2);
+        assert_eq!(tel.circuit_open_skips, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 }
