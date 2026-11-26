@@ -106,6 +106,7 @@ export interface CommandPaletteActions {
   onOpenMergerHistory?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenShocksCavities?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -259,6 +260,15 @@ export class CommandPalette {
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Shocks, Jellyfish & X-Ray Cavities',
+      '3D Rankine-Hugoniot Mach shocks (Kang+07), Gunn & Gott RPS lab & beta-model AGN cavities (4PV)',
+      'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
+      30,
+      () => this.extraActions.onOpenShocksCavities?.(),
     );
     this.pushItem(
       items,

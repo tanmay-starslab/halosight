@@ -35,6 +35,7 @@ export type IconName =
   | 'scatter'
   | 'history-tree'
   | 'morph-web'
+  | 'shockwave'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -164,6 +165,12 @@ const SPRITE_MARKUP = `
       <circle cx="2.2" cy="3.2" r="1" fill="currentColor" stroke="none"/>
       <circle cx="13.4" cy="2.8" r="1" fill="currentColor" stroke="none"/>
       <circle cx="13.8" cy="12.8" r="1" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="cgs-shockwave" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.2 2.4C7.4 3.4 9.6 5.5 9.6 8s-2.2 4.6-6.4 5.6"/>
+      <path d="M6.4 4.2C9.2 5 11.2 6.3 11.2 8s-2 3-4.8 3.8"/>
+      <circle cx="12.6" cy="8" r="1.5" fill="currentColor" stroke="none"/>
+      <path d="M2.2 8h3.4"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

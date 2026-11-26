@@ -20,6 +20,7 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
+import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -859,12 +860,14 @@ function bootstrap(): void {
   let openMergerHistory = (): void => {};
   let openMorphEnv = (): void => {};
   let openMultiMessenger = (): void => {};
+  let openShocksCavities = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenShocksCavities: () => openShocksCavities(),
   });
   const viewport = new Viewport3D();
 
@@ -887,6 +890,7 @@ function bootstrap(): void {
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenShocksCavities: () => openShocksCavities(),
   });
 
   const showToast = createToastController(root);
@@ -1247,6 +1251,12 @@ function bootstrap(): void {
   });
 
   const morphEnvModal = new MorphEnvModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
+  const shocksCavitiesModal = new ShocksCavitiesModal({
     onNotify: (msg, sub) => {
       showToast(msg, sub);
     },
@@ -1679,10 +1689,27 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     multiMessengerModal.open();
+  };
+
+  openShocksCavities = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    shocksCavitiesModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2188,6 +2215,7 @@ function bootstrap(): void {
       onOpenMergerHistory: () => openMergerHistory(),
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
+      onOpenShocksCavities: () => openShocksCavities(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2455,6 +2483,7 @@ function bootstrap(): void {
     mergerHistoryModal.el,
     morphEnvModal.el,
     multiMessengerModal.el,
+    shocksCavitiesModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2767,6 +2796,10 @@ function bootstrap(): void {
       }
       if (morphEnvModal.isOpen()) {
         morphEnvModal.close();
+        return;
+      }
+      if (shocksCavitiesModal.isOpen()) {
+        shocksCavitiesModal.close();
         return;
       }
       if (mergerHistoryModal.isOpen()) {
