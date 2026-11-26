@@ -277,6 +277,7 @@ export class Viewport3D {
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
+  private voronoiCapable = false;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
@@ -625,6 +626,9 @@ export class Viewport3D {
       this.pendingVelocityHighlight = null;
     }
     this.drawerOpen = false;
+    this.voronoiCapable = false;
+    this.activeRenderMode = 'clipmap';
+    this.pendingRenderMode = null;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -810,6 +814,11 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
+      this.voronoiCapable = Boolean(msg.voronoiCapable);
+      if (!this.voronoiCapable) {
+        this.activeRenderMode = 'clipmap';
+        this.pendingRenderMode = null;
+      }
       this.clearStaleLoadingState();
       store.updateTelemetry({ lastError: null });
       this.syncLiveStateAfterReady();
@@ -924,6 +933,7 @@ export class Viewport3D {
 
   setRenderMode(mode: RenderMode): void {
     if (mode !== 'clipmap' && mode !== 'voronoi' && mode !== 'slice') return;
+    if (mode !== 'clipmap' && !this.voronoiCapable) return;
     this.activeRenderMode = mode;
     if (!this.iframeReady) {
       this.pendingRenderMode = mode;
@@ -935,6 +945,10 @@ export class Viewport3D {
 
   getRenderMode(): RenderMode {
     return this.activeRenderMode;
+  }
+
+  isVoronoiInspectorAvailable(): boolean {
+    return this.voronoiCapable;
   }
 
   setCameraPreset(preset: CameraPreset): void {

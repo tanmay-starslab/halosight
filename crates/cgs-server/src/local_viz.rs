@@ -596,6 +596,19 @@ pub async fn manifest_v2_handler(
         );
     }
 
+    let src_low = loaded.source.to_ascii_lowercase();
+    let is_fits_grid = src_low.ends_with(".fits")
+        || src_low.ends_with(".fit")
+        || src_low.ends_with(".fts")
+        || meta.name.contains("(FITS ");
+    let is_catalog_synth = q
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let num_cells = loaded.snapshot.len();
+    let has_raw_particles = num_cells > 0 && !is_fits_grid && !is_catalog_synth;
+
     let manifest = serde_json::json!({
         "schema": "tng50-viz/2",
         "created": "2026-11-24T00:00:00Z",
@@ -616,7 +629,10 @@ pub async fn manifest_v2_handler(
             "R200c_kpc": meta.rvir_kpc.max(1.0),
             "Lhat": meta.lhat,
             "xhat": meta.xhat,
-            "yhat": meta.yhat
+            "yhat": meta.yhat,
+            "num_cells": num_cells,
+            "is_fits_grid": is_fits_grid,
+            "has_raw_particles": has_raw_particles
         },
         "frame": {
             "name": "disk",

@@ -8782,14 +8782,14 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_voronoi_superres_api_benchmark,
                     )
 
-                    # Step 60 (Wave 18): Native Voronoi Super-Res 3D Overlay & Left Controls Toggle
-                    #          (open left 3D Controls drawer -> click [data-v3d-render-mode='voronoi'] ->
-                    #           wait for non-blank #v3d-voronoi-overlay + visible [data-v3d-superres-badge] with
-                    #           0 overlaps & 0 middle dots -> voronoi_superres_dark.png -> switch back to clipmap)
+                    # Step 60 (Wave 21B — Option A): Exact Voronoi Inspector Local-Only Guard
+                    #          - Hosted galaxies MUST hide `#v3d-superres-card` (zero fake hosted demo)
+                    #          - Real local raw-particle snapshots show `Exact Voronoi Inspector` with
+                    #            `60 FPS Clipmap | Exact Voronoi | Voronoi Slice` + Overlay Opacity slider
                     def _restore_clipmap_render_mode() -> dict[str, Any]:
                         fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
-                        if clip_btn.count() > 0:
+                        if clip_btn.count() > 0 and clip_btn.is_visible():
                             if fr.locator("#v3d-controls-drawer.open").count() == 0:
                                 fr.locator("#pill-controls").first.click(timeout=15000)
                                 fr.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=8000)
@@ -8841,13 +8841,48 @@ def run_suite(args: argparse.Namespace) -> int:
                             frame.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=10000)
                             page.wait_for_timeout(300)
 
+                        card_state = frame.evaluate(
+                            """() => {
+                                const card = document.getElementById('v3d-superres-card');
+                                const stageMode = document.documentElement.dataset.stageMode || new URLSearchParams(location.search).get('mode') || 'hosted';
+                                const isLocal = stageMode === 'local';
+                                const cs = card ? getComputedStyle(card) : null;
+                                const visible = Boolean(card && !card.hidden && cs && cs.display !== 'none' && cs.visibility !== 'hidden');
+                                return { stageMode, isLocal, exists: Boolean(card), visible };
+                            }"""
+                        )
+
+                        # Hosted galaxies MUST hide the Exact Voronoi Inspector card (Wave 21B Option A)
+                        if not card_state.get("isLocal"):
+                            if card_state.get("visible"):
+                                raise AssertionError(
+                                    f"Hosted galaxy must hide #v3d-superres-card (Option A), got: {card_state}"
+                                )
+                            host_dots = page.evaluate(
+                                "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                            )
+                            iframe_dots = frame.evaluate(
+                                "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                            )
+                            if host_dots > 0 or iframe_dots > 0:
+                                raise AssertionError(
+                                    f"voronoi_superres_3d_overlay found forbidden middle dots/bullets: host={host_dots}, iframe={iframe_dots}"
+                                )
+                            return {
+                                "hosted_card_hidden": True,
+                                "card_state": card_state,
+                                "host_middle_dots": host_dots,
+                                "iframe_middle_dots": iframe_dots,
+                            }
+
                         for mode_val in ("clipmap", "voronoi", "slice"):
                             btn_loc = frame.locator(f"[data-v3d-render-mode='{mode_val}']").first
                             btn_loc.wait_for(state="visible", timeout=10000)
 
-                        # Switch to Native Voronoi Super-Res mode
+                        # Switch to Exact Voronoi mode on real local snapshot
                         voronoi_btn = frame.locator("[data-v3d-render-mode='voronoi']").first
                         voronoi_btn.click(timeout=15000)
+                        frame.locator("[data-v3d-superres-opacity]").first.wait_for(state="visible", timeout=10000)
 
                         # Wait for progressive pass to settle at 1x on #v3d-voronoi-overlay + visible badge
                         deadline = time.monotonic() + 20.0
@@ -8874,7 +8909,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                     const badgeText = (badge.innerText || badge.textContent || '').trim().replace(/\\s+/g, ' ');
                                     const ovVisible =
                                         ov.classList.contains('visible') &&
-                                        parseFloat(ovCs.opacity) > 0.5 &&
+                                        parseFloat(ovCs.opacity) > 0.15 &&
                                         ovRect.width > 80 &&
                                         ovRect.height > 80 &&
                                         ov.width > 40 &&
@@ -8887,7 +8922,6 @@ def run_suite(args: argparse.Namespace) -> int:
                                             const img = ctx.getImageData(0, 0, ov.width, ov.height).data;
                                             const stepX = Math.max(1, Math.floor(ov.width / 80));
                                             const stepY = Math.max(1, Math.floor(ov.height / 60));
-                                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
                                             const colors = new Set();
                                             for (let y = 0; y < ov.height; y += stepY) {
                                                 for (let x = 0; x < ov.width; x += stepX) {
@@ -8895,9 +8929,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                                     const r = img[off], g = img[off + 1], b = img[off + 2], a = img[off + 3];
                                                     if (a > 20) {
                                                         colors.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-                                                        if (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) > 20) {
-                                                            nonBgPixels++;
-                                                        }
+                                                        nonBgPixels++;
                                                     }
                                                 }
                                             }

@@ -1308,13 +1308,21 @@ function bootstrap(): void {
   };
 
   const toggleVoronoiSuperres = () => {
+    if (!viewport.isVoronoiInspectorAvailable()) {
+      uisfx.play('click');
+      showToast(
+        'Exact Voronoi Inspector is local-only',
+        'Open a local HDF5/AREPO/FIRE-2 particle snapshot to inspect exact Voronoi cells',
+      );
+      return;
+    }
     const cur = viewport.getRenderMode();
     const next = cur === 'clipmap' ? 'voronoi' : 'clipmap';
     viewport.setRenderMode(next);
     uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
     showToast(
-      next === 'voronoi' ? 'Native Voronoi Super-Res' : '60 FPS Adaptive Clipmap',
-      next === 'voronoi' ? 'Rust SALSA Voronoi projection' : 'WebGL2 multi-level volume',
+      next === 'voronoi' ? 'Exact Voronoi Inspector' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Rust SALSA Voronoi bisector projection' : 'WebGL2 multi-level volume',
     );
   };
 
