@@ -119,12 +119,14 @@ export interface CommandPaletteActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
@@ -136,6 +138,7 @@ export interface CommandPaletteActions {
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
+  onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
 
 export class CommandPalette {
@@ -261,6 +264,36 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
+      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('explorer');
+        } else {
+          store.setUiMode('explorer');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Research Mode (Full Observatory)',
+      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('research');
+        } else {
+          store.setUiMode('research');
+        }
+      },
+    );
     this.pushItem(
       items,
       'Actions',
@@ -421,6 +454,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Substructure & Satellites Lab (SHMF / TBTF / 3D Planes)',
+      'SHMF vs Aquarius/ELVIS/TNG50, Satellite LF vs MW/M31/SAGA, Too-Big-to-Fail & 3D Plane MC p-value',
+      'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
+      31,
+      () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Dark Matter Halo & SPARC Lab',
       'NFW / Einasto / Read+16 Core-NFW / Burkert fitter, SPARC rotation curve decomposition, RAR & cusp-core slope',
       'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
@@ -489,6 +531,15 @@ export class CommandPalette {
       'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
       31,
       () => this.extraActions.onOpenArchiveCollector?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'FRB Tomography, Macquart Relation & Missing Baryons',
+      'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
+      'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
+      31,
+      () => this.extraActions.onOpenFrbTomography?.(),
     );
     this.pushItem(
       items,

@@ -1,0 +1,2540 @@
+//! Subhalo Mass Function (SHMF), Satellite Luminosity Function, Too-Big-to-Fail (TBTF)
+//! & 3D Planes of Satellites Engine (`cgs-core::substructure`).
+//!
+//! Pure-Rust, zero-C-dependency, `rayon`-parallelized small-scale $\Lambda$CDM cosmology
+//! laboratory implementing:
+//! - Differential & cumulative Subhalo Mass Function (SHMF) with MLE power-law slope $\alpha$,
+//!   Poisson uncertainties, dark-subhalo fraction $f_{\rm dark}$, and radial disk-tide depletion
+//!   $N_{\rm hydro}/N_{\rm DMO}(r/R_{200})$ compared against Springel et al. (2008, Aquarius),
+//!   Garrison-Kimmel et al. (2014, ELVIS), and TNG50-1 benchmarks.
+//! - Satellite stellar mass & V-band luminosity functions $N(>M_\star)$ and $N(<M_V)$ compared
+//!   against Milky Way (Drlica-Wagner+2020), M31/PAndAS (McConnachie 2012), and SAGA Survey
+//!   DR2/DR3 (Mao+2021/2024) 101-host median & 16th–84th percentile scatter envelopes, plus
+//!   Moster et al. (2013) / Behroozi et al. (2019) SHMR tracks.
+//! - Too-Big-to-Fail (Boylan-Kolchin et al. 2011, 2012) circular velocity profiles $V_c(r)$
+//!   (cuspy NFW & Read+2016 baryonic-cored NFW) evaluated against digitized $(r_{1/2}, V_{1/2})$
+//!   kinematics of the 9 classical Milky Way dSphs (Wolf et al. 2010), with automatic massive-failure
+//!   counting and DMO vs. Baryonic suppression metrics.
+//! - 3D Planes of Satellites (Pawlowski et al. 2014): exact 3x3 symmetric Tensor-of-Inertia (ToI)
+//!   Jacobi eigendecomposition ($c/a$, $b/a$, best-fit plane normal $\hat{\mathbf{n}}$, RMS
+//!   orthogonal height $\Delta_{\rm rms}$), orbital angular-momentum pole coherence ($\Delta_{\rm std}$,
+//!   co-rotating fraction, Aitoff sky coordinates), and 1,000-realization `rayon`-parallelized
+//!   isotropic Monte Carlo null hypothesis $p$-values.
+//! - CSV and ApJ `deluxetable` LaTeX exporters.
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::time::Instant;
+
+/// Dimensionless NFW radius $x_{\max} = R_{\max} / r_s$ where $V_c(r)$ peaks.
+pub const NFW_X_MAX: f64 = 2.162_581_587_064_61;
+/// NFW enclosed-mass function $f(x_{\max}) = \ln(1 + x_{\max}) - x_{\max}/(1 + x_{\max})$.
+pub const NFW_F_XMAX: f64 = 0.467_589_456_736_79;
+/// Default number of isotropic Monte Carlo realizations for 3D plane-of-satellites $p$-values.
+pub const DEFAULT_MC_REALIZATIONS: usize = 1000;
+/// Maximum permitted MC realizations per request (prevents DoS).
+pub const MAX_MC_REALIZATIONS: usize = 5000;
+/// Canonical Boylan-Kolchin+2011/2012 Too-Big-to-Fail massive subhalo threshold (km/s).
+pub const TBTF_VMAX_THRESHOLD_KMS: f64 = 30.0;
+/// Plotting threshold for massive subhalo $V_c(r)$ curves (km/s).
+pub const TBTF_PLOT_VMAX_MIN_KMS: f64 = 25.0;
+
+// ============================================================================
+// Deterministic Fast PRNG (SplitMix64 + Xoshiro256**)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct FastRng {
+    s: [u64; 4],
+}
+
+impl FastRng {
+    fn from_seed(mut seed: u64) -> Self {
+        let mut next_sm = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        Self {
+            s: [next_sm(), next_sm(), next_sm(), next_sm()],
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = (self.s[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform float in $(0, 1)$.
+    #[inline]
+    fn uniform_open(&mut self) -> f64 {
+        let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+        u.clamp(1e-12, 1.0 - 1e-12)
+    }
+
+    /// Standard normal $\mathcal{N}(0, 1)$ via Box–Muller transform.
+    #[inline]
+    fn normal(&mut self) -> f64 {
+        let u1 = self.uniform_open();
+        let u2 = self.uniform_open();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+
+    /// Uniformly distributed unit vector on $S^2$.
+    #[inline]
+    fn unit_sphere(&mut self) -> [f64; 3] {
+        let z = 2.0 * self.uniform_open() - 1.0;
+        let phi = 2.0 * PI * self.uniform_open();
+        let r_xy = (1.0 - z * z).max(0.0).sqrt();
+        [r_xy * phi.cos(), r_xy * phi.sin(), z]
+    }
+}
+
+// ============================================================================
+// Public Configuration & Domain Types
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubstructurePreset {
+    MilkyWayTng50,
+    M31ElvisPair,
+    Fire2BaryonicVsDmo,
+    SagaAnalog,
+}
+
+impl SubstructurePreset {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "milky_way_tng50" | "mw_tng50" | "milky_way" | "tng50" | "mw" => {
+                Some(Self::MilkyWayTng50)
+            }
+            "m31_elvis_pair" | "m31_elvis" | "m31" | "elvis" | "andromeda" => {
+                Some(Self::M31ElvisPair)
+            }
+            "fire2_baryonic_vs_dmo" | "fire2" | "fire" | "latte" | "baryonic_vs_dmo" => {
+                Some(Self::Fire2BaryonicVsDmo)
+            }
+            "saga_analog" | "saga" | "saga_dr3" => Some(Self::SagaAnalog),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::MilkyWayTng50 => "milky_way_tng50",
+            Self::M31ElvisPair => "m31_elvis_pair",
+            Self::Fire2BaryonicVsDmo => "fire2_baryonic_vs_dmo",
+            Self::SagaAnalog => "saga_analog",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MilkyWayTng50 => "Milky Way + TNG50",
+            Self::M31ElvisPair => "M31 / ELVIS Pair",
+            Self::Fire2BaryonicVsDmo => "FIRE-2 Baryonic vs DMO",
+            Self::SagaAnalog => "SAGA Survey Analog",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsMode {
+    Baryonic,
+    Dmo,
+}
+
+impl PhysicsMode {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "baryonic" | "hydro" | "fire2" | "tng50" | "baryons" => Some(Self::Baryonic),
+            "dmo" | "dark_matter_only" | "dark" | "nbody" => Some(Self::Dmo),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Baryonic => "baryonic",
+            Self::Dmo => "dmo",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baryonic => "Baryonic (Hydro + Disk Tide)",
+            Self::Dmo => "Dark-Matter-Only (DMO)",
+        }
+    }
+}
+
+/// Optional user-supplied subhalo input for analyzing custom catalogs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubhaloInput {
+    pub id: u32,
+    pub name: String,
+    pub m_sub_msun: f64,
+    #[serde(default)]
+    pub m_peak_msun: Option<f64>,
+    #[serde(default)]
+    pub m_star_msun: f64,
+    #[serde(default)]
+    pub m_v_mag: Option<f64>,
+    pub v_max_kms: f64,
+    pub r_max_kpc: f64,
+    #[serde(default)]
+    pub r_half_kpc: Option<f64>,
+    pub pos_kpc: [f64; 3],
+    #[serde(default)]
+    pub vel_kms: [f64; 3],
+    #[serde(default)]
+    pub is_quenched: Option<bool>,
+    #[serde(default)]
+    pub core_factor: Option<f64>,
+}
+
+/// Request payload for `analyze_substructure`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstructureRequest {
+    pub preset: SubstructurePreset,
+    pub physics_mode: PhysicsMode,
+    pub n_mc: usize,
+    pub seed: u64,
+    pub host_m200_msun: Option<f64>,
+    pub host_r200_kpc: Option<f64>,
+    pub custom_subhalos: Option<Vec<SubhaloInput>>,
+}
+
+impl Default for SubstructureRequest {
+    fn default() -> Self {
+        Self {
+            preset: SubstructurePreset::MilkyWayTng50,
+            physics_mode: PhysicsMode::Baryonic,
+            n_mc: DEFAULT_MC_REALIZATIONS,
+            seed: 45_2026,
+            host_m200_msun: None,
+            host_r200_kpc: None,
+            custom_subhalos: None,
+        }
+    }
+}
+
+/// Complete enriched record for one subhalo / satellite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubhaloRecord {
+    pub id: u32,
+    pub name: String,
+    pub m_sub_msun: f64,
+    pub m_peak_msun: f64,
+    pub mu_ratio: f64,
+    pub m_star_msun: f64,
+    pub m_v_mag: Option<f64>,
+    pub v_max_kms: f64,
+    pub r_max_kpc: f64,
+    pub r_half_kpc: f64,
+    pub v_half_kms: f64,
+    pub pos_kpc: [f64; 3],
+    pub vel_kms: [f64; 3],
+    pub r_3d_kpc: f64,
+    pub r_over_r200: f64,
+    pub is_luminous: bool,
+    pub is_quenched: bool,
+    pub is_massive_failure: bool,
+    pub core_factor: f64,
+}
+
+// ============================================================================
+// SHMF, Luminosity Function, TBTF, 3D Plane & Radial Result Structs
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShmfBin {
+    pub log10_mu_center: f64,
+    pub log10_mu_min: f64,
+    pub log10_mu_max: f64,
+    pub count_diff: usize,
+    pub dn_dlog10_mu: f64,
+    pub dn_dlog10_mu_err: f64,
+    pub count_cum: usize,
+    pub count_cum_err: f64,
+    pub f_luminous: f64,
+    pub f_dark: f64,
+    pub f_luminous_lo: f64,
+    pub f_luminous_hi: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkCurvePoint {
+    pub x: f64,
+    pub y: f64,
+    pub y_lo: Option<f64>,
+    pub y_hi: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShmfResult {
+    pub n_total_subhalos: usize,
+    pub n_luminous: usize,
+    pub n_dark: usize,
+    pub f_dark_overall: f64,
+    pub alpha_mle: f64,
+    pub alpha_err: f64,
+    pub mu_min_fit: f64,
+    pub mu_max_fit: f64,
+    pub norm_cum_at_1e3: f64,
+    pub bins: Vec<ShmfBin>,
+    pub aquarius_curve: Vec<BenchmarkCurvePoint>,
+    pub elvis_curve: Vec<BenchmarkCurvePoint>,
+    pub tng50_curve: Vec<BenchmarkCurvePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SatLfPoint {
+    pub log10_mstar: f64,
+    pub n_cum: usize,
+    pub n_cum_err: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SatMvPoint {
+    pub m_v: f64,
+    pub n_cum: usize,
+    pub n_cum_err: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShmrPoint {
+    pub log10_mpeak: f64,
+    pub log10_mstar_moster13: f64,
+    pub log10_mstar_behroozi19: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SatelliteLfResult {
+    pub n_bright_saga: usize,
+    pub n_classical_mw_like: usize,
+    pub mstar_cum: Vec<SatLfPoint>,
+    pub mv_cum: Vec<SatMvPoint>,
+    pub mw_mstar_benchmark: Vec<BenchmarkCurvePoint>,
+    pub m31_mstar_benchmark: Vec<BenchmarkCurvePoint>,
+    pub saga_mstar_envelope: Vec<BenchmarkCurvePoint>,
+    pub mw_mv_benchmark: Vec<BenchmarkCurvePoint>,
+    pub m31_mv_benchmark: Vec<BenchmarkCurvePoint>,
+    pub saga_mv_envelope: Vec<BenchmarkCurvePoint>,
+    pub shmr_tracks: Vec<ShmrPoint>,
+}
+
+/// Classical Milky Way dSph kinematic constraint (Wolf+2010; Boylan-Kolchin+2011).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClassicalDsphPoint {
+    pub name: String,
+    pub r_half_kpc: f64,
+    pub v_half_kms: f64,
+    pub v_half_err_kms: f64,
+    pub log10_mstar: f64,
+    pub m_v_mag: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubhaloVcCurve {
+    pub subhalo_id: u32,
+    pub name: String,
+    pub v_max_kms: f64,
+    pub r_max_kpc: f64,
+    pub r_half_kpc: f64,
+    pub v_half_kms: f64,
+    pub core_factor: f64,
+    pub is_luminous: bool,
+    pub is_massive_failure: bool,
+    pub r_grid_kpc: Vec<f64>,
+    pub vc_kms: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VmaxFuncPoint {
+    pub v_max_kms: f64,
+    pub n_cum: usize,
+    pub n_cum_dmo_ref: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TbtfResult {
+    pub v_max_threshold_kms: f64,
+    pub n_above_25_kms: usize,
+    pub n_above_30_kms: usize,
+    pub n_massive_failures: usize,
+    pub n_massive_failures_dmo_ref: usize,
+    pub n_massive_failures_baryonic_ref: usize,
+    pub baryonic_suppression_fraction: f64,
+    pub classical_dsphs: Vec<ClassicalDsphPoint>,
+    pub subhalo_curves: Vec<SubhaloVcCurve>,
+    pub vmax_function: Vec<VmaxFuncPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SatellitePlanePoint {
+    pub subhalo_id: u32,
+    pub name: String,
+    pub pos_kpc: [f64; 3],
+    pub vel_kms: [f64; 3],
+    pub proj_major_kpc: f64,
+    pub proj_inter_kpc: f64,
+    pub proj_minor_kpc: f64,
+    pub pole_lon_deg: f64,
+    pub pole_lat_deg: f64,
+    pub is_corotating: bool,
+    pub log10_mstar: f64,
+    pub v_max_kms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McHistBin {
+    pub ca_center: f64,
+    pub count: usize,
+    pub fraction: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlaneOfSatellitesResult {
+    pub n_satellites_used: usize,
+    pub c_over_a: f64,
+    pub b_over_a: f64,
+    pub c_over_a_reduced: f64,
+    pub b_over_a_reduced: f64,
+    pub delta_rms_kpc: f64,
+    pub plane_normal: [f64; 3],
+    pub major_axis: [f64; 3],
+    pub inter_axis: [f64; 3],
+    pub mean_orbital_pole: [f64; 3],
+    pub pole_alignment_deg: f64,
+    pub pole_dispersion_deg: f64,
+    pub f_corotating: f64,
+    pub n_mc: usize,
+    pub p_value_ca: f64,
+    pub p_value_poles: f64,
+    pub mc_ca_median: f64,
+    pub mc_ca_p05: f64,
+    pub mc_ca_p95: f64,
+    pub mc_ca_histogram: Vec<McHistBin>,
+    pub satellites: Vec<SatellitePlanePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RadialSubstructureBin {
+    pub r_over_r200_center: f64,
+    pub r_over_r200_min: f64,
+    pub r_over_r200_max: f64,
+    pub n_subhalos: usize,
+    pub n_dmo_ref: usize,
+    pub depletion_ratio_hydro_over_dmo: f64,
+    pub cumulative_fraction: f64,
+    pub n_luminous: usize,
+    pub n_quenched: usize,
+    pub f_quenched: f64,
+    pub f_quenched_lo: f64,
+    pub f_quenched_hi: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstructureBenchmarks {
+    pub classical_dsphs: Vec<ClassicalDsphPoint>,
+    pub aquarius_shmf: Vec<BenchmarkCurvePoint>,
+    pub elvis_shmf: Vec<BenchmarkCurvePoint>,
+    pub tng50_shmf: Vec<BenchmarkCurvePoint>,
+    pub mw_mstar_lf: Vec<BenchmarkCurvePoint>,
+    pub m31_mstar_lf: Vec<BenchmarkCurvePoint>,
+    pub saga_mstar_envelope: Vec<BenchmarkCurvePoint>,
+    pub mw_mv_lf: Vec<BenchmarkCurvePoint>,
+    pub m31_mv_lf: Vec<BenchmarkCurvePoint>,
+    pub saga_mv_envelope: Vec<BenchmarkCurvePoint>,
+    pub shmr_tracks: Vec<ShmrPoint>,
+    pub provenance: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubstructureAnalysisResult {
+    pub preset: String,
+    pub preset_label: String,
+    pub physics_mode: String,
+    pub physics_mode_label: String,
+    pub host_m200_msun: f64,
+    pub host_r200_kpc: f64,
+    pub shmf: ShmfResult,
+    pub satellite_lf: SatelliteLfResult,
+    pub tbtf: TbtfResult,
+    pub planes: PlaneOfSatellitesResult,
+    pub radial_bins: Vec<RadialSubstructureBin>,
+    pub f_quenched_overall: f64,
+    pub inner_depletion_ratio: f64,
+    pub subhalos_table: Vec<SubhaloRecord>,
+    pub provenance: String,
+    pub elapsed_ms: f64,
+}
+
+// ============================================================================
+// Astrophysical Models & Observational Reference Tables
+// ============================================================================
+
+/// Digitized kinematics of the 9 classical Milky Way dSph satellites
+/// (Wolf et al. 2010, MNRAS 406, 1220; Boylan-Kolchin et al. 2011, MNRAS 415, L40).
+pub fn classical_mw_dsphs() -> Vec<ClassicalDsphPoint> {
+    vec![
+        ClassicalDsphPoint {
+            name: "Fornax".into(),
+            r_half_kpc: 0.944,
+            v_half_kms: 17.8,
+            v_half_err_kms: 1.4,
+            log10_mstar: 7.31,
+            m_v_mag: -13.4,
+        },
+        ClassicalDsphPoint {
+            name: "Sculptor".into(),
+            r_half_kpc: 0.375,
+            v_half_kms: 16.1,
+            v_half_err_kms: 1.1,
+            log10_mstar: 6.36,
+            m_v_mag: -11.1,
+        },
+        ClassicalDsphPoint {
+            name: "Leo I".into(),
+            r_half_kpc: 0.388,
+            v_half_kms: 15.7,
+            v_half_err_kms: 1.6,
+            log10_mstar: 6.74,
+            m_v_mag: -12.0,
+        },
+        ClassicalDsphPoint {
+            name: "Leo II".into(),
+            r_half_kpc: 0.233,
+            v_half_kms: 11.4,
+            v_half_err_kms: 1.4,
+            log10_mstar: 5.87,
+            m_v_mag: -9.8,
+        },
+        ClassicalDsphPoint {
+            name: "Draco".into(),
+            r_half_kpc: 0.291,
+            v_half_kms: 16.1,
+            v_half_err_kms: 2.2,
+            log10_mstar: 5.46,
+            m_v_mag: -8.8,
+        },
+        ClassicalDsphPoint {
+            name: "Ursa Minor".into(),
+            r_half_kpc: 0.588,
+            v_half_kms: 19.6,
+            v_half_err_kms: 2.4,
+            log10_mstar: 5.46,
+            m_v_mag: -8.8,
+        },
+        ClassicalDsphPoint {
+            name: "Carina".into(),
+            r_half_kpc: 0.334,
+            v_half_kms: 11.1,
+            v_half_err_kms: 1.2,
+            log10_mstar: 5.58,
+            m_v_mag: -9.1,
+        },
+        ClassicalDsphPoint {
+            name: "Sextans".into(),
+            r_half_kpc: 1.019,
+            v_half_kms: 12.1,
+            v_half_err_kms: 1.5,
+            log10_mstar: 5.64,
+            m_v_mag: -9.3,
+        },
+        ClassicalDsphPoint {
+            name: "Sagittarius".into(),
+            r_half_kpc: 1.560,
+            v_half_kms: 19.8,
+            v_half_err_kms: 2.5,
+            log10_mstar: 7.32,
+            m_v_mag: -13.5,
+        },
+    ]
+}
+
+/// Evaluate an NFW (or Read+2016 baryonic-cored NFW) circular velocity $V_c(r)$ in km/s,
+/// parameterized by maximum circular velocity $V_{\max}$ (km/s), peak radius $R_{\max}$ (kpc),
+/// and dimensionless baryonic core ratio `core_factor` $= r_c / r_s \ge 0$.
+#[inline]
+pub fn subhalo_vc_kms(r_kpc: f64, v_max_kms: f64, r_max_kpc: f64, core_factor: f64) -> f64 {
+    if !r_kpc.is_finite() || r_kpc <= 0.0 || v_max_kms <= 0.0 || r_max_kpc <= 0.0 {
+        return 0.0;
+    }
+    let r_s = r_max_kpc / NFW_X_MAX;
+    let x = r_kpc / r_s;
+    let fx = (1.0 + x).ln() - x / (1.0 + x);
+    let vc_nfw_sq = v_max_kms * v_max_kms * (NFW_X_MAX / x) * (fx / NFW_F_XMAX);
+    let vc_nfw = vc_nfw_sq.max(0.0).sqrt();
+    if core_factor <= 1e-4 {
+        return vc_nfw;
+    }
+    // Read, Agertz & Collins (2016) coreNFW enclosed-mass suppression: M_cNFW = M_NFW * tanh(r/r_c)^n
+    let r_c = core_factor * r_s;
+    let suppress = (r_kpc / r_c).tanh().max(0.0).sqrt();
+    vc_nfw * suppress
+}
+
+/// Check if a subhalo is a Too-Big-to-Fail "massive failure" relative to the 9 classical MW dSphs
+/// (Boylan-Kolchin et al. 2011, 2012):
+/// 1. Peak circular velocity exceeds `TBTF_VMAX_THRESHOLD_KMS` ($30\,\mathrm{km\,s^{-1}}$), AND
+/// 2. Its circular velocity profile $V_c(r)$ exceeds $V_{1/2} + \sigma_{V_{1/2}}$ at EVERY
+///    classical MW dSph half-light radius $r_{1/2}$ (i.e. too dense to host any observed dSph).
+pub fn is_tbtf_massive_failure(
+    v_max_kms: f64,
+    r_max_kpc: f64,
+    core_factor: f64,
+    dsphs: &[ClassicalDsphPoint],
+) -> bool {
+    if v_max_kms < TBTF_VMAX_THRESHOLD_KMS || dsphs.is_empty() {
+        return false;
+    }
+    dsphs.iter().all(|d| {
+        let vc = subhalo_vc_kms(d.r_half_kpc, v_max_kms, r_max_kpc, core_factor);
+        vc > d.v_half_kms + d.v_half_err_kms
+    })
+}
+
+/// Moster, Naab & White (2013) $z = 0$ Stellar-to-Halo Mass Relation (extrapolated to dwarfs).
+pub fn shmr_moster13_mstar(m_peak_msun: f64) -> f64 {
+    let m1 = 10f64.powf(11.590);
+    let n_norm = 0.0351;
+    let beta = 1.376;
+    let gamma = 0.608;
+    let ratio = (m_peak_msun / m1).max(1e-8);
+    let eff = 2.0 * n_norm / (ratio.powf(-beta) + ratio.powf(gamma));
+    (eff * m_peak_msun).max(1.0)
+}
+
+/// Behroozi et al. (2019) UniverseMachine $z = 0$ SHMR approximation for dwarf-to-$L_*$ halos.
+pub fn shmr_behroozi19_mstar(m_peak_msun: f64) -> f64 {
+    let log_m = m_peak_msun.max(1e6).log10();
+    let log_m1 = 11.80;
+    let x = log_m - log_m1;
+    // Steep low-mass slope (~1.95) smoothly rolling over around M1
+    let log_eps = -1.435;
+    let alpha = 1.96;
+    let beta = 0.44;
+    let delta = 0.39;
+    let term1 = -((10f64.powf(-alpha * x) + 10f64.powf(-beta * x)).log10());
+    let term2 = delta * ((1.0 + x.exp()).ln()).powf(1.2) / (1.0 + 10f64.powf(-x).exp());
+    let log_ms = (log_eps + log_m1) + term1 + term2;
+    10f64.powf(log_ms.clamp(2.0, 12.5))
+}
+
+/// Convert stellar mass $M_*$ to approximate absolute V-band magnitude $M_V$
+/// using $M_{V,\odot} = 4.83$ and a mass-dependent $M_*/L_V \in [1.2, 2.2]$ for dwarfs.
+#[inline]
+pub fn mstar_to_mv(m_star_msun: f64) -> f64 {
+    let log_ms = m_star_msun.max(10.0).log10();
+    let ml_v = (1.35 + 0.14 * (log_ms - 5.0).clamp(0.0, 5.0)).clamp(1.2, 2.4);
+    let l_v_lsun = (m_star_msun / ml_v).max(1.0);
+    4.83 - 2.5 * l_v_lsun.log10()
+}
+
+/// Wilson score 68% confidence interval for a binomial fraction $k/n$.
+fn wilson_ci68(k: usize, n: usize) -> (f64, f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let nf = n as f64;
+    let p = (k as f64) / nf;
+    let z = 1.0; // 68% CI
+    let z2 = z * z;
+    let denom = 1.0 + z2 / nf;
+    let center = (p + z2 / (2.0 * nf)) / denom;
+    let half = (z * (p * (1.0 - p) / nf + z2 / (4.0 * nf * nf)).sqrt()) / denom;
+    (p, (center - half).clamp(0.0, 1.0), (center + half).clamp(0.0, 1.0))
+}
+
+/// Springel et al. (2008) Aquarius DMO universal cumulative SHMF $N(>\mu) = 0.032\,\mu^{-0.90}$.
+fn build_shmf_benchmarks() -> (
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+) {
+    let mut aquarius = Vec::new();
+    let mut elvis = Vec::new();
+    let mut tng50 = Vec::new();
+    for i in 0..=28 {
+        let log_mu = -5.0 + (i as f64) * (4.0 / 28.0); // [-5.0, -1.0]
+        let mu = 10f64.powf(log_mu);
+        let aq = 0.032 * mu.powf(-0.90);
+        aquarius.push(BenchmarkCurvePoint {
+            x: log_mu,
+            y: aq,
+            y_lo: Some(aq * 0.80),
+            y_hi: Some(aq * 1.25),
+        });
+        let el = 0.036 * mu.powf(-0.90);
+        elvis.push(BenchmarkCurvePoint {
+            x: log_mu,
+            y: el,
+            y_lo: Some(el * 0.72),
+            y_hi: Some(el * 1.38),
+        });
+        // TNG50-1 baryonic disk-stripped normalization (Engler et al. 2021)
+        let tng = 0.020 * mu.powf(-0.88);
+        tng50.push(BenchmarkCurvePoint {
+            x: log_mu,
+            y: tng,
+            y_lo: Some(tng * 0.70),
+            y_hi: Some(tng * 1.35),
+        });
+    }
+    (aquarius, elvis, tng50)
+}
+
+/// Built-in Milky Way (Drlica-Wagner+20), M31 (McConnachie 2012), and SAGA DR3 (Mao+2024)
+/// cumulative satellite stellar mass functions $N(>M_*)$ and V-band luminosity functions $N(<M_V)$.
+#[allow(clippy::type_complexity)]
+fn build_satellite_lf_benchmarks() -> (
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<BenchmarkCurvePoint>,
+    Vec<ShmrPoint>,
+) {
+    // Cumulative N(>M_*) at fixed log10(M_*/Msun) grid points
+    let mw_mstar = vec![
+        (5.0, 26.0),
+        (5.5, 16.0),
+        (6.0, 11.0),
+        (6.5, 7.0),
+        (7.0, 5.0),
+        (7.5, 3.0),
+        (8.0, 2.0),
+        (8.5, 2.0),
+        (9.0, 1.0),
+        (9.5, 1.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: None,
+        y_hi: None,
+    })
+    .collect();
+
+    let m31_mstar = vec![
+        (5.0, 38.0),
+        (5.5, 27.0),
+        (6.0, 19.0),
+        (6.5, 13.0),
+        (7.0, 9.0),
+        (7.5, 7.0),
+        (8.0, 5.0),
+        (8.5, 4.0),
+        (9.0, 2.0),
+        (9.5, 1.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: None,
+        y_hi: None,
+    })
+    .collect();
+
+    // SAGA Survey DR2/DR3 (Mao+2021, 2024 — 101 MW-mass hosts, median + 16–84% envelope)
+    // Complete down to log10(M_*/Msun) ~ 6.75 (M_r < -12.3), extrapolated below for visual context
+    let saga_mstar = vec![
+        (6.5, 6.8, 3.5, 11.2),
+        (6.75, 5.6, 2.8, 9.4),
+        (7.0, 4.5, 2.1, 7.8),
+        (7.5, 3.1, 1.3, 5.6),
+        (8.0, 2.0, 0.7, 3.9),
+        (8.5, 1.2, 0.3, 2.5),
+        (9.0, 0.6, 0.1, 1.5),
+        (9.5, 0.3, 0.05, 0.9),
+    ]
+    .into_iter()
+    .map(|(x, y, lo, hi)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: Some(lo),
+        y_hi: Some(hi),
+    })
+    .collect();
+
+    // Cumulative N(<M_V)
+    let mw_mv = vec![
+        (-18.5, 1.0),
+        (-16.5, 2.0),
+        (-13.5, 4.0),
+        (-12.0, 6.0),
+        (-11.0, 8.0),
+        (-9.5, 10.0),
+        (-8.5, 13.0),
+        (-7.0, 21.0),
+        (-5.5, 34.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: None,
+        y_hi: None,
+    })
+    .collect();
+
+    let m31_mv = vec![
+        (-18.5, 1.0),
+        (-16.5, 3.0),
+        (-14.5, 6.0),
+        (-12.5, 10.0),
+        (-10.5, 16.0),
+        (-9.0, 24.0),
+        (-7.5, 34.0),
+        (-6.0, 46.0),
+    ]
+    .into_iter()
+    .map(|(x, y)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: None,
+        y_hi: None,
+    })
+    .collect();
+
+    let saga_mv = vec![
+        (-18.5, 0.5, 0.1, 1.4),
+        (-17.0, 1.1, 0.3, 2.4),
+        (-15.5, 2.1, 0.8, 4.1),
+        (-14.0, 3.4, 1.5, 6.1),
+        (-12.5, 5.1, 2.5, 8.7),
+        (-11.5, 6.4, 3.3, 10.8),
+    ]
+    .into_iter()
+    .map(|(x, y, lo, hi)| BenchmarkCurvePoint {
+        x,
+        y,
+        y_lo: Some(lo),
+        y_hi: Some(hi),
+    })
+    .collect();
+
+    let shmr_tracks = (0..=20)
+        .map(|i| {
+            let log_mp = 8.0 + (i as f64) * 0.2; // 10^8 to 10^12 Msun
+            let mp = 10f64.powf(log_mp);
+            ShmrPoint {
+                log10_mpeak: log_mp,
+                log10_mstar_moster13: shmr_moster13_mstar(mp).log10(),
+                log10_mstar_behroozi19: shmr_behroozi19_mstar(mp).log10(),
+            }
+        })
+        .collect();
+
+    (
+        mw_mstar, m31_mstar, saga_mstar, mw_mv, m31_mv, saga_mv, shmr_tracks,
+    )
+}
+
+/// Return all built-in observational & cosmological benchmarks for `GET /api/substructure/benchmarks`.
+pub fn get_substructure_benchmarks() -> SubstructureBenchmarks {
+    let (aquarius_shmf, elvis_shmf, tng50_shmf) = build_shmf_benchmarks();
+    let (mw_mstar_lf, m31_mstar_lf, saga_mstar_envelope, mw_mv_lf, m31_mv_lf, saga_mv_envelope, shmr_tracks) =
+        build_satellite_lf_benchmarks();
+    SubstructureBenchmarks {
+        classical_dsphs: classical_mw_dsphs(),
+        aquarius_shmf,
+        elvis_shmf,
+        tng50_shmf,
+        mw_mstar_lf,
+        m31_mstar_lf,
+        saga_mstar_envelope,
+        mw_mv_lf,
+        m31_mv_lf,
+        saga_mv_envelope,
+        shmr_tracks,
+        provenance: "Springel+08 (Aquarius), Wolf+10, Boylan-Kolchin+11/12, McConnachie (2012), Moster+13, Garrison-Kimmel+14 (ELVIS), Pawlowski+14, Behroozi+19, Drlica-Wagner+20, Engler+21 (TNG50), Mao+21/24 (SAGA DR2/DR3)".into(),
+    }
+}
+
+// ============================================================================
+// Synthetic Cosmological Host + Subhalo Generator
+// ============================================================================
+
+struct PresetParams {
+    host_m200_msun: f64,
+    host_r200_kpc: f64,
+    n_base_dmo: usize,
+    alpha_true: f64,
+    mu_min: f64,
+    mu_max: f64,
+    /// Planar fraction for bright satellites (0 = isotropic, 1 = strongly planar)
+    plane_fraction: f64,
+    /// Thinness sigma_z / r for planar satellites
+    plane_thickness_frac: f64,
+    /// Fraction of planar satellites co-rotating with plane normal
+    corot_prob: f64,
+    /// Plane normal orientation (unit vector)
+    plane_normal: [f64; 3],
+    /// Baryonic disk tidal stripping strength in inner halo
+    disk_depletion_strength: f64,
+    /// Baryonic core strength r_c / r_s for massive dwarfs (10^9 - 10^10.8 Msun)
+    baryonic_core_strength: f64,
+    /// Base quenched fraction modifier (lower for SAGA, higher for MW/M31)
+    quenched_boost: f64,
+}
+
+fn preset_params(preset: SubstructurePreset) -> PresetParams {
+    match preset {
+        SubstructurePreset::MilkyWayTng50 => PresetParams {
+            host_m200_msun: 1.20e12,
+            host_r200_kpc: 220.0,
+            n_base_dmo: 155,
+            alpha_true: 1.90,
+            mu_min: 1.0e-4,
+            mu_max: 0.085,
+            plane_fraction: 0.80,
+            plane_thickness_frac: 0.13,
+            corot_prob: 0.85,
+            plane_normal: normalize3([0.16, 0.94, 0.30]),
+            disk_depletion_strength: 0.52,
+            baryonic_core_strength: 0.58,
+            quenched_boost: 0.12,
+        },
+        SubstructurePreset::M31ElvisPair => PresetParams {
+            host_m200_msun: 1.60e12,
+            host_r200_kpc: 250.0,
+            n_base_dmo: 195,
+            alpha_true: 1.90,
+            mu_min: 1.0e-4,
+            mu_max: 0.095,
+            plane_fraction: 0.85,
+            plane_thickness_frac: 0.10,
+            corot_prob: 0.88,
+            plane_normal: normalize3([0.78, -0.35, 0.52]),
+            disk_depletion_strength: 0.44,
+            baryonic_core_strength: 0.48,
+            quenched_boost: 0.16,
+        },
+        SubstructurePreset::Fire2BaryonicVsDmo => PresetParams {
+            host_m200_msun: 1.10e12,
+            host_r200_kpc: 215.0,
+            n_base_dmo: 160,
+            alpha_true: 1.90,
+            mu_min: 1.0e-4,
+            mu_max: 0.075,
+            plane_fraction: 0.58,
+            plane_thickness_frac: 0.21,
+            corot_prob: 0.72,
+            plane_normal: normalize3([-0.24, 0.62, 0.75]),
+            disk_depletion_strength: 0.72, // Strong Latte/FIRE-2 central disk destruction
+            baryonic_core_strength: 0.92,  // Strong bursty-feedback core formation eliminating TBTF
+            quenched_boost: 0.06,
+        },
+        SubstructurePreset::SagaAnalog => PresetParams {
+            host_m200_msun: 1.35e12,
+            host_r200_kpc: 230.0,
+            n_base_dmo: 150,
+            alpha_true: 1.89,
+            mu_min: 1.0e-4,
+            mu_max: 0.080,
+            plane_fraction: 0.12, // Nearly isotropic SAGA host
+            plane_thickness_frac: 0.45,
+            corot_prob: 0.54,
+            plane_normal: normalize3([0.35, -0.70, 0.62]),
+            disk_depletion_strength: 0.48,
+            baryonic_core_strength: 0.62,
+            quenched_boost: -0.26, // SAGA satellites are predominantly star-forming!
+        },
+    }
+}
+
+/// Generate a physically realistic, deterministic synthetic subhalo population for a given
+/// preset and physics mode (DMO vs Baryonic), along with the matched DMO baseline for exact
+/// $N_{\rm hydro}/N_{\rm DMO}(r/R_{200})$ and TBTF comparison.
+pub fn generate_synthetic_subhalos(
+    preset: SubstructurePreset,
+    mode: PhysicsMode,
+    seed: u64,
+    host_m200_override: Option<f64>,
+    host_r200_override: Option<f64>,
+) -> (f64, f64, Vec<SubhaloRecord>) {
+    let p = preset_params(preset);
+    let m_host = host_m200_override
+        .filter(|v| v.is_finite() && *v > 1e9)
+        .unwrap_or(p.host_m200_msun);
+    let r_host = host_r200_override
+        .filter(|v| v.is_finite() && *v > 20.0)
+        .unwrap_or(p.host_r200_kpc);
+
+    let dsphs = classical_mw_dsphs();
+    let mut rng = FastRng::from_seed(seed ^ (preset as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95));
+
+    // Build orthonormal basis for the preferred satellite plane
+    let n_hat = p.plane_normal;
+    let ref_v = if n_hat[2].abs() < 0.85 {
+        [0.0, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0]
+    };
+    let e1 = normalize3(cross3(ref_v, n_hat));
+    let e2 = normalize3(cross3(n_hat, e1));
+
+    // Draw masses from truncated Pareto dN/dmu ~ mu^{-alpha}
+    let exp_p = 1.0 - p.alpha_true; // -0.90
+    let lo_p = p.mu_min.powf(exp_p);
+    let hi_p = p.mu_max.powf(exp_p);
+
+    let mut raw_mus: Vec<f64> = Vec::with_capacity(p.n_base_dmo);
+    for _ in 0..p.n_base_dmo {
+        let u = rng.uniform_open();
+        let mu = (lo_p + u * (hi_p - lo_p)).powf(1.0 / exp_p);
+        raw_mus.push(mu.clamp(p.mu_min, p.mu_max));
+    }
+    raw_mus.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Guarantee realistic top-end massive subhalo spectrum for MW/M31/FIRE-2/SAGA
+    let top_targets: &[f64] = match preset {
+        SubstructurePreset::M31ElvisPair => &[
+            0.088, 0.052, 0.031, 0.021, 0.015, 0.0115, 0.0092, 0.0078, 0.0064, 0.0053, 0.0045,
+            0.0038,
+        ],
+        SubstructurePreset::MilkyWayTng50 => &[
+            0.075, 0.028, 0.017, 0.0125, 0.0098, 0.0082, 0.0069, 0.0058, 0.0049, 0.0042, 0.0036,
+        ],
+        SubstructurePreset::Fire2BaryonicVsDmo => &[
+            0.062, 0.025, 0.016, 0.0118, 0.0094, 0.0079, 0.0066, 0.0055, 0.0046, 0.0039,
+        ],
+        SubstructurePreset::SagaAnalog => &[
+            0.068, 0.029, 0.018, 0.012, 0.0085, 0.0064, 0.0049, 0.0039, 0.0032,
+        ],
+    };
+    for (idx, &target_mu) in top_targets.iter().enumerate() {
+        if idx < raw_mus.len() {
+            raw_mus[idx] = target_mu * (1.0 + 0.04 * rng.normal()).clamp(0.88, 1.12);
+        }
+    }
+
+    let sat_names: &[&str] = match preset {
+        SubstructurePreset::MilkyWayTng50 => &[
+            "LMC-Analog", "SMC-Analog", "Sgr-Analog", "Fornax-A", "Leo I-A", "Sculptor-A",
+            "Ursa Minor-A", "Draco-A", "Carina-A", "Sextans-A", "CVn I-A", "Crater II-A",
+            "Antlia II-A", "Leo II-A", "Hercules-A", "Bootes I-A",
+        ],
+        SubstructurePreset::M31ElvisPair => &[
+            "M33-Analog", "M32-Analog", "NGC 205-A", "NGC 147-A", "NGC 185-A", "IC 10-A",
+            "And I-A", "And II-A", "And III-A", "And VII-A", "And IX-A", "And XV-A",
+            "And XVI-A", "And XXI-A", "And XXIII-A", "And XXV-A",
+        ],
+        SubstructurePreset::Fire2BaryonicVsDmo => &[
+            "m12i-Sat1", "m12i-Sat2", "m12i-Sat3", "m12i-Sat4", "m12i-Sat5", "m12i-Sat6",
+            "m12i-Sat7", "m12i-Sat8", "m12i-Sat9", "m12i-Sat10", "m12i-Sat11", "m12i-Sat12",
+        ],
+        SubstructurePreset::SagaAnalog => &[
+            "SAGA-Sat1", "SAGA-Sat2", "SAGA-Sat3", "SAGA-Sat4", "SAGA-Sat5", "SAGA-Sat6",
+            "SAGA-Sat7", "SAGA-Sat8", "SAGA-Sat9", "SAGA-Sat10", "SAGA-Sat11", "SAGA-Sat12",
+        ],
+    };
+
+    let mut out: Vec<SubhaloRecord> = Vec::with_capacity(raw_mus.len());
+    let mut kept_id = 1u32;
+
+    for (idx, &mu_dmo) in raw_mus.iter().enumerate() {
+        // Draw galactocentric radius r/R200 from an Einasto-like subhalo radial profile
+        let u_r = rng.uniform_open();
+        let r_frac = (0.07 + 0.93 * u_r.powf(0.68)).clamp(0.05, 0.995);
+        let r_3d = r_frac * r_host;
+
+        // Draw deterministic survival roll BEFORE mode branching so DMO & Baryonic share RNG stream
+        let survival_roll = rng.uniform_open();
+        let mass_strip_noise = rng.normal();
+        let plane_roll = rng.uniform_open();
+        let plane_az = 2.0 * PI * rng.uniform_open();
+        let plane_z_gauss = rng.normal();
+        let iso_dir = rng.unit_sphere();
+        let corot_roll = rng.uniform_open();
+        let v_tan_noise = rng.normal();
+        let v_rad_noise = rng.normal();
+        let v_pol_noise = rng.normal();
+        let shmr_scatter = rng.normal();
+        let lum_roll = rng.uniform_open();
+        let quench_roll = rng.uniform_open();
+        let rmax_scatter = rng.normal();
+        let rhalf_scatter = rng.normal();
+
+        // Baryonic central disk tidal destruction (Garrison-Kimmel+17; Kelley+19; Engler+21)
+        let mut mu_now = mu_dmo;
+        if mode == PhysicsMode::Baryonic {
+            let p_destroy = p.disk_depletion_strength * (-r_frac / 0.34).exp()
+                + 0.14 * p.disk_depletion_strength * (1.0 - r_frac);
+            // Keep the top 2 LMC/SMC-scale satellites intact if r > 0.12
+            let protect_bright = idx < 2 && r_frac > 0.12;
+            if !protect_bright && survival_roll < p_destroy.clamp(0.0, 0.88) {
+                continue;
+            }
+            // Tidal mass stripping factor in baryonic potential
+            let strip = (1.0 - 0.36 * p.disk_depletion_strength * (-r_frac / 0.45).exp()
+                + 0.05 * mass_strip_noise)
+                .clamp(0.45, 1.0);
+            mu_now = (mu_dmo * strip).max(p.mu_min * 0.6);
+        }
+
+        let m_sub = mu_now * m_host;
+        // Peak (pre-infall) mass is ~1.4-2.2x present-day bound mass
+        let m_peak = (mu_dmo * m_host * (1.35 + 0.65 * (1.0 - r_frac))).max(m_sub);
+
+        // Luminous occupation probability f_lum(M_peak): reionization suppression around 10^9 Msun
+        let log_mp = m_peak.log10();
+        let f_occ = 1.0 / (1.0 + (-(log_mp - 9.05) / 0.32).exp());
+        let is_luminous = idx < 18 || lum_roll < f_occ;
+
+        let (m_star, m_v_mag) = if is_luminous {
+            let ms_med = shmr_moster13_mstar(m_peak);
+            // Slightly higher scatter at dwarf scales (0.28 dex)
+            let scatter_dex = if log_mp < 10.0 { 0.28 } else { 0.18 };
+            let ms = (ms_med * 10f64.powf(scatter_dex * shmr_scatter)).clamp(1.5e4, 8.0e9);
+            (ms, Some(mstar_to_mv(ms)))
+        } else {
+            (0.0, None)
+        };
+
+        // Subhalo V_max & R_max scaling from Aquarius / ELVIS DMO (Springel+08; BK12)
+        // V_max ~ 33.5 km/s at M_sub = 4e9 Msun, scaling as M_sub^{0.295} -> yields ~7-11 DMO massive failures
+        let mut v_max = 33.5 * (m_sub / 4.0e9).powf(0.295) * (1.0 + 0.05 * rmax_scatter).clamp(0.86, 1.16);
+        let mut r_max = 2.55 * (v_max / 35.0).powf(1.38) * 10f64.powf(0.07 * rmax_scatter);
+
+        // Baryonic tidal heating + supernovae core formation reduces V_max and expands R_max
+        let core_factor = if mode == PhysicsMode::Baryonic {
+            // Peak core formation efficiency around M_peak ~ 10^9.5 - 10^10.8 Msun (Di Cintio+14; Read+16)
+            let core_bell = (-0.5 * ((log_mp - 10.1) / 0.85).powi(2)).exp();
+            let cf = p.baryonic_core_strength * (0.28 + 0.72 * core_bell);
+            // Tidal heating in disk potential lowers present-day V_max by ~15-26%
+            let vmax_red = (1.0 - 0.22 * p.disk_depletion_strength * (0.45 + 0.55 * (-r_frac / 0.55).exp()))
+                .clamp(0.68, 0.94);
+            v_max *= vmax_red;
+            r_max *= 1.0 + 0.28 * cf;
+            cf
+        } else {
+            0.0
+        };
+
+        // Stellar half-light radius r_{1/2} (kpc) from size-mass relation
+        let r_half = if is_luminous {
+            let log_ms = m_star.log10();
+            (0.22 * 10f64.powf(0.26 * (log_ms - 5.5) + 0.12 * rhalf_scatter)).clamp(0.12, 2.8)
+        } else {
+            (0.35 * (r_max / 2.2).powf(0.65)).clamp(0.18, 1.8)
+        };
+        let v_half = subhalo_vc_kms(r_half, v_max, r_max, core_factor);
+        let is_massive_failure = is_tbtf_massive_failure(v_max, r_max, core_factor, &dsphs);
+
+        // 3D galactocentric position: bright/classical satellites preferentially occupy the plane
+        let in_plane = is_luminous && (plane_roll < p.plane_fraction);
+        let pos_kpc = if in_plane {
+            let z_off = p.plane_thickness_frac * r_3d * plane_z_gauss;
+            let r_plane = (r_3d * r_3d - z_off * z_off).max(0.1 * r_3d * r_3d).sqrt();
+            [
+                r_plane * plane_az.cos() * e1[0]
+                    + r_plane * plane_az.sin() * e2[0]
+                    + z_off * n_hat[0],
+                r_plane * plane_az.cos() * e1[1]
+                    + r_plane * plane_az.sin() * e2[1]
+                    + z_off * n_hat[1],
+                r_plane * plane_az.cos() * e1[2]
+                    + r_plane * plane_az.sin() * e2[2]
+                    + z_off * n_hat[2],
+            ]
+        } else {
+            [iso_dir[0] * r_3d, iso_dir[1] * r_3d, iso_dir[2] * r_3d]
+        };
+
+        // 3D galactocentric velocity: co-rotating in the satellite plane for planar members
+        let v_circ_host = (175.0 * (m_host / 1.2e12).powf(0.33) * (r_frac + 0.15).powf(-0.12))
+            .clamp(95.0, 260.0);
+        let r_hat = normalize3(pos_kpc);
+        let tan_dir = {
+            let raw_t = cross3(n_hat, r_hat);
+            let mag = norm3(raw_t);
+            if mag > 1e-4 {
+                [raw_t[0] / mag, raw_t[1] / mag, raw_t[2] / mag]
+            } else {
+                e1
+            }
+        };
+        let pol_dir = normalize3(cross3(r_hat, tan_dir));
+
+        let vel_kms = if in_plane {
+            let sign = if corot_roll < p.corot_prob { 1.0 } else { -1.0 };
+            let vt = sign * v_circ_host * (0.78 + 0.18 * v_tan_noise).clamp(0.35, 1.35);
+            let vr = v_circ_host * 0.25 * v_rad_noise;
+            let vp = v_circ_host * (p.plane_thickness_frac * 0.95) * v_pol_noise;
+            [
+                vt * tan_dir[0] + vr * r_hat[0] + vp * pol_dir[0],
+                vt * tan_dir[1] + vr * r_hat[1] + vp * pol_dir[1],
+                vt * tan_dir[2] + vr * r_hat[2] + vp * pol_dir[2],
+            ]
+        } else {
+            let sigma_1d = v_circ_host * 0.62;
+            [
+                sigma_1d * v_tan_noise,
+                sigma_1d * v_rad_noise,
+                sigma_1d * v_pol_noise,
+            ]
+        };
+
+        // Environmental ram-pressure quenching probability: higher at small r/R200 & low M_*
+        let is_quenched = if is_luminous {
+            let log_ms = m_star.log10();
+            let base_q = 0.88 - 0.44 * r_frac - 0.16 * (log_ms - 6.5).max(0.0) + p.quenched_boost;
+            let prob_q = base_q.clamp(0.06, 0.96);
+            quench_roll < prob_q
+        } else {
+            true
+        };
+
+        let name = if (kept_id as usize) <= sat_names.len() && is_luminous {
+            sat_names[(kept_id as usize) - 1].to_string()
+        } else if is_luminous {
+            format!("Sat-{kept_id:03}")
+        } else {
+            format!("DarkSub-{kept_id:03}")
+        };
+
+        let actual_r3d = norm3(pos_kpc);
+        out.push(SubhaloRecord {
+            id: kept_id,
+            name,
+            m_sub_msun: m_sub,
+            m_peak_msun: m_peak,
+            mu_ratio: m_sub / m_host,
+            m_star_msun: m_star,
+            m_v_mag,
+            v_max_kms: v_max,
+            r_max_kpc: r_max,
+            r_half_kpc: r_half,
+            v_half_kms: v_half,
+            pos_kpc,
+            vel_kms,
+            r_3d_kpc: actual_r3d,
+            r_over_r200: actual_r3d / r_host,
+            is_luminous,
+            is_quenched,
+            is_massive_failure,
+            core_factor,
+        });
+        kept_id += 1;
+    }
+
+    // Sort descending by subhalo mass
+    out.sort_by(|a, b| {
+        b.m_sub_msun
+            .partial_cmp(&a.m_sub_msun)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    (m_host, r_host, out)
+}
+
+/// Convert custom user-supplied `SubhaloInput` rows into full `SubhaloRecord`s.
+pub fn enrich_custom_subhalos(
+    inputs: &[SubhaloInput],
+    host_m200_msun: f64,
+    host_r200_kpc: f64,
+) -> Vec<SubhaloRecord> {
+    let dsphs = classical_mw_dsphs();
+    let mut out: Vec<SubhaloRecord> = inputs
+        .iter()
+        .filter(|s| s.m_sub_msun.is_finite() && s.m_sub_msun > 0.0)
+        .map(|s| {
+            let m_peak = s.m_peak_msun.unwrap_or(s.m_sub_msun * 1.5).max(s.m_sub_msun);
+            let is_luminous = s.m_star_msun > 0.0;
+            let m_v_mag = s
+                .m_v_mag
+                .or_else(|| if is_luminous { Some(mstar_to_mv(s.m_star_msun)) } else { None });
+            let core_factor = s.core_factor.unwrap_or(0.0).max(0.0);
+            let r_half = s.r_half_kpc.unwrap_or_else(|| {
+                if is_luminous {
+                    (0.22 * 10f64.powf(0.26 * (s.m_star_msun.max(1e4).log10() - 5.5)))
+                        .clamp(0.12, 2.8)
+                } else {
+                    0.45
+                }
+            });
+            let v_half = subhalo_vc_kms(r_half, s.v_max_kms, s.r_max_kpc, core_factor);
+            let r_3d = norm3(s.pos_kpc);
+            let r_over_r200 = if host_r200_kpc > 0.0 {
+                r_3d / host_r200_kpc
+            } else {
+                0.0
+            };
+            let is_quenched = s.is_quenched.unwrap_or(r_over_r200 < 0.45);
+            let is_massive_failure =
+                is_tbtf_massive_failure(s.v_max_kms, s.r_max_kpc, core_factor, &dsphs);
+            SubhaloRecord {
+                id: s.id,
+                name: s.name.clone(),
+                m_sub_msun: s.m_sub_msun,
+                m_peak_msun: m_peak,
+                mu_ratio: s.m_sub_msun / host_m200_msun.max(1.0),
+                m_star_msun: s.m_star_msun.max(0.0),
+                m_v_mag,
+                v_max_kms: s.v_max_kms,
+                r_max_kpc: s.r_max_kpc,
+                r_half_kpc: r_half,
+                v_half_kms: v_half,
+                pos_kpc: s.pos_kpc,
+                vel_kms: s.vel_kms,
+                r_3d_kpc: r_3d,
+                r_over_r200,
+                is_luminous,
+                is_quenched,
+                is_massive_failure,
+                core_factor,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.m_sub_msun
+            .partial_cmp(&a.m_sub_msun)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+// ============================================================================
+// 1. Subhalo Mass Function (SHMF) + Power-Law MLE Slope
+// ============================================================================
+
+/// Maximum-Likelihood Estimator (MLE) for the truncated power-law SHMF slope $\alpha$ in
+/// $dN/d\mu \propto \mu^{-\alpha}$ over $\mu \in [\mu_{\min}, \mu_{\max}]$.
+///
+/// Uses the exact truncated-Pareto log-likelihood score equation:
+/// $$\frac{1}{\alpha - 1} - \frac{\ln(\mu_{\max}/\mu_{\min})}{(\mu_{\max}/\mu_{\min})^{\alpha - 1} - 1} = \frac{1}{N}\sum_{i=1}^N \ln\!\left(\frac{\mu_i}{\mu_{\min}}\right)$$
+/// solved to $10^{-11}$ precision via bisection/Newton, which reduces cleanly to the classical
+/// Hill estimator $\hat{\alpha} = 1 + N / \sum \ln(\mu_i/\mu_{\min})$ as $\mu_{\max}/\mu_{\min} \to \infty$
+/// while remaining unbiased on finite-host mass intervals ($\mu \le 0.1$)!
+pub fn fit_shmf_powerlaw_mle(mus: &[f64], mu_min: f64, mu_max: f64) -> (f64, f64) {
+    let valid: Vec<f64> = mus
+        .iter()
+        .copied()
+        .filter(|&m| m.is_finite() && m >= mu_min && m <= mu_max)
+        .collect();
+    let n = valid.len();
+    if n < 3 || mu_min <= 0.0 || mu_max <= mu_min {
+        return (1.90, 0.50);
+    }
+    let nf = n as f64;
+    let sum_ln: f64 = valid.iter().map(|&m| (m / mu_min).ln()).sum();
+    let mean_ln = sum_ln / nf;
+    if mean_ln <= 1e-9 {
+        return (1.90, 0.50);
+    }
+
+    let r_ln = (mu_max / mu_min).ln();
+    // Exact mean of ln(mu/mu_min) under truncated Pareto with exponent gamma = alpha - 1:
+    // E[ln(X)] = 1/gamma - R / (exp(gamma*R) - 1)
+    let expected_mean_ln = |gamma: f64| -> f64 {
+        if gamma.abs() < 1e-6 {
+            0.5 * r_ln
+        } else if gamma * r_ln > 60.0 {
+            1.0 / gamma
+        } else if gamma * r_ln < -60.0 {
+            r_ln + 1.0 / gamma
+        } else {
+            let er = (gamma * r_ln).exp();
+            1.0 / gamma - r_ln / (er - 1.0)
+        }
+    };
+
+    // expected_mean_ln(gamma) is strictly decreasing in gamma.
+    let mut lo = -2.0_f64;
+    let mut hi = 8.0_f64;
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if expected_mean_ln(mid) > mean_ln {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let gamma_hat = 0.5 * (lo + hi);
+    let alpha_hat = 1.0 + gamma_hat;
+
+    // Fisher information variance of truncated Pareto: I(gamma) = N * [1/gamma^2 - R^2 e^{gamma R} / (e^{gamma R} - 1)^2]
+    let fisher_per_sample = if gamma_hat.abs() < 1e-4 {
+        r_ln * r_ln / 12.0
+    } else if gamma_hat * r_ln > 60.0 {
+        1.0 / (gamma_hat * gamma_hat)
+    } else {
+        let er = (gamma_hat * r_ln).exp();
+        let denom = er - 1.0;
+        (1.0 / (gamma_hat * gamma_hat) - (r_ln * r_ln * er) / (denom * denom)).max(1e-6)
+    };
+    let alpha_err = (1.0 / (nf * fisher_per_sample)).sqrt();
+    (alpha_hat, alpha_err)
+}
+
+pub fn compute_shmf(subhalos: &[SubhaloRecord]) -> ShmfResult {
+    let n_total = subhalos.len();
+    let n_luminous = subhalos.iter().filter(|s| s.is_luminous).count();
+    let n_dark = n_total.saturating_sub(n_luminous);
+    let f_dark_overall = if n_total > 0 {
+        (n_dark as f64) / (n_total as f64)
+    } else {
+        0.0
+    };
+
+    let mus: Vec<f64> = subhalos
+        .iter()
+        .map(|s| s.mu_ratio)
+        .filter(|&m| m.is_finite() && m > 0.0)
+        .collect();
+    let mu_min_fit = mus
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min)
+        .clamp(1e-6, 1e-2);
+    let mu_max_fit = mus
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max)
+        .max(mu_min_fit * 10.0);
+    let (alpha_mle, alpha_err) = fit_shmf_powerlaw_mle(&mus, mu_min_fit, mu_max_fit);
+
+    let n_bins = 14usize;
+    let log_min = -4.2_f64;
+    let log_max = -0.7_f64;
+    let dlog = (log_max - log_min) / (n_bins as f64);
+
+    let mut bins = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let lo = log_min + (b as f64) * dlog;
+        let hi = lo + dlog;
+        let center = 0.5 * (lo + hi);
+        let mu_lo = 10f64.powf(lo);
+        let mu_hi = 10f64.powf(hi);
+
+        let mut count_diff = 0usize;
+        let mut lum_diff = 0usize;
+        let mut count_cum = 0usize;
+        for s in subhalos {
+            if s.mu_ratio >= mu_lo {
+                count_cum += 1;
+                if s.mu_ratio < mu_hi || (b + 1 == n_bins && s.mu_ratio >= mu_hi) {
+                    count_diff += 1;
+                    if s.is_luminous {
+                        lum_diff += 1;
+                    }
+                }
+            }
+        }
+        let dn = (count_diff as f64) / dlog;
+        let dn_err = (count_diff as f64).sqrt() / dlog;
+        let cum_err = (count_cum as f64).sqrt();
+        let (f_lum, f_lum_lo, f_lum_hi) = wilson_ci68(lum_diff, count_diff);
+
+        bins.push(ShmfBin {
+            log10_mu_center: center,
+            log10_mu_min: lo,
+            log10_mu_max: hi,
+            count_diff,
+            dn_dlog10_mu: dn,
+            dn_dlog10_mu_err: dn_err,
+            count_cum,
+            count_cum_err: cum_err,
+            f_luminous: f_lum,
+            f_dark: if count_diff > 0 { 1.0 - f_lum } else { 0.0 },
+            f_luminous_lo: f_lum_lo,
+            f_luminous_hi: f_lum_hi,
+        });
+    }
+
+    let norm_cum_at_1e3 = subhalos.iter().filter(|s| s.mu_ratio >= 1.0e-3).count() as f64;
+    let (aquarius_curve, elvis_curve, tng50_curve) = build_shmf_benchmarks();
+
+    ShmfResult {
+        n_total_subhalos: n_total,
+        n_luminous,
+        n_dark,
+        f_dark_overall,
+        alpha_mle,
+        alpha_err,
+        mu_min_fit,
+        mu_max_fit,
+        norm_cum_at_1e3,
+        bins,
+        aquarius_curve,
+        elvis_curve,
+        tng50_curve,
+    }
+}
+
+// ============================================================================
+// 2. Satellite Stellar Mass & Luminosity Function
+// ============================================================================
+
+pub fn compute_satellite_lf(subhalos: &[SubhaloRecord]) -> SatelliteLfResult {
+    let luminous: Vec<&SubhaloRecord> = subhalos.iter().filter(|s| s.is_luminous).collect();
+    let n_bright_saga = luminous
+        .iter()
+        .filter(|s| s.m_star_msun >= 10f64.powf(6.75))
+        .count();
+    let n_classical_mw_like = luminous
+        .iter()
+        .filter(|s| s.m_v_mag.is_some_and(|mv| mv <= -8.5))
+        .count();
+
+    let mut mstar_cum = Vec::new();
+    for i in 0..=20 {
+        let log_ms = 4.75 + (i as f64) * 0.25; // 4.75 to 9.75
+        let thr = 10f64.powf(log_ms);
+        let n = luminous.iter().filter(|s| s.m_star_msun >= thr).count();
+        mstar_cum.push(SatLfPoint {
+            log10_mstar: log_ms,
+            n_cum: n,
+            n_cum_err: (n as f64).sqrt(),
+        });
+    }
+
+    let mut mv_cum = Vec::new();
+    for i in 0..=14 {
+        let mv = -19.0 + (i as f64) * 1.0; // -19 to -5
+        let n = luminous
+            .iter()
+            .filter(|s| s.m_v_mag.is_some_and(|v| v <= mv))
+            .count();
+        mv_cum.push(SatMvPoint {
+            m_v: mv,
+            n_cum: n,
+            n_cum_err: (n as f64).sqrt(),
+        });
+    }
+
+    let (
+        mw_mstar_benchmark,
+        m31_mstar_benchmark,
+        saga_mstar_envelope,
+        mw_mv_benchmark,
+        m31_mv_benchmark,
+        saga_mv_envelope,
+        shmr_tracks,
+    ) = build_satellite_lf_benchmarks();
+
+    SatelliteLfResult {
+        n_bright_saga,
+        n_classical_mw_like,
+        mstar_cum,
+        mv_cum,
+        mw_mstar_benchmark,
+        m31_mstar_benchmark,
+        saga_mstar_envelope,
+        mw_mv_benchmark,
+        m31_mv_benchmark,
+        saga_mv_envelope,
+        shmr_tracks,
+    }
+}
+
+// ============================================================================
+// 3. Too-Big-to-Fail (TBTF) & V_max Velocity Function
+// ============================================================================
+
+pub fn compute_tbtf(
+    subhalos: &[SubhaloRecord],
+    n_failures_dmo_ref: usize,
+    n_failures_baryonic_ref: usize,
+) -> TbtfResult {
+    let dsphs = classical_mw_dsphs();
+    let n_above_25 = subhalos
+        .iter()
+        .filter(|s| s.v_max_kms >= TBTF_PLOT_VMAX_MIN_KMS)
+        .count();
+    let n_above_30 = subhalos
+        .iter()
+        .filter(|s| s.v_max_kms >= TBTF_VMAX_THRESHOLD_KMS)
+        .count();
+    let n_failures = subhalos.iter().filter(|s| s.is_massive_failure).count();
+
+    // Radial grid for plotting V_c(r) from 0.1 to 3.0 kpc (log-spaced)
+    let n_r = 40usize;
+    let r_grid: Vec<f64> = (0..n_r)
+        .map(|i| {
+            let t = (i as f64) / ((n_r - 1) as f64);
+            10f64.powf(-1.0 + t * (3.0_f64.log10() + 1.0))
+        })
+        .collect();
+
+    // Select top 18 highest-V_max subhalos (preferentially V_max >= 25 km/s)
+    let mut sorted_by_vmax: Vec<&SubhaloRecord> = subhalos.iter().collect();
+    sorted_by_vmax.sort_by(|a, b| {
+        b.v_max_kms
+            .partial_cmp(&a.v_max_kms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut subhalo_curves: Vec<SubhaloVcCurve> = Vec::new();
+    for s in sorted_by_vmax.into_iter().take(18) {
+        if s.v_max_kms < 18.0 && subhalo_curves.len() >= 10 {
+            break;
+        }
+        let vc_kms: Vec<f64> = r_grid
+            .iter()
+            .map(|&r| subhalo_vc_kms(r, s.v_max_kms, s.r_max_kpc, s.core_factor))
+            .collect();
+        subhalo_curves.push(SubhaloVcCurve {
+            subhalo_id: s.id,
+            name: s.name.clone(),
+            v_max_kms: s.v_max_kms,
+            r_max_kpc: s.r_max_kpc,
+            r_half_kpc: s.r_half_kpc,
+            v_half_kms: s.v_half_kms,
+            core_factor: s.core_factor,
+            is_luminous: s.is_luminous,
+            is_massive_failure: s.is_massive_failure,
+            r_grid_kpc: r_grid.clone(),
+            vc_kms,
+        });
+    }
+
+    // Cumulative velocity function N(>V_max) from 10 to 80 km/s
+    let mut vmax_function = Vec::new();
+    for v_step in 0..=14 {
+        let v_cut = 10.0 + (v_step as f64) * 5.0;
+        let n_cum = subhalos.iter().filter(|s| s.v_max_kms >= v_cut).count();
+        // Aquarius/ELVIS DMO scaling N(>V_max) ~ 9.5 * (V_max / 30 km/s)^(-2.9)
+        let n_dmo_ref = 10.5 * (v_cut / 30.0).powf(-2.9);
+        vmax_function.push(VmaxFuncPoint {
+            v_max_kms: v_cut,
+            n_cum,
+            n_cum_dmo_ref: n_dmo_ref,
+        });
+    }
+
+    let baryonic_suppression_fraction = if n_failures_dmo_ref > 0 {
+        1.0 - (n_failures_baryonic_ref as f64) / (n_failures_dmo_ref as f64)
+    } else {
+        0.0
+    };
+
+    TbtfResult {
+        v_max_threshold_kms: TBTF_VMAX_THRESHOLD_KMS,
+        n_above_25_kms: n_above_25,
+        n_above_30_kms: n_above_30,
+        n_massive_failures: n_failures,
+        n_massive_failures_dmo_ref: n_failures_dmo_ref,
+        n_massive_failures_baryonic_ref: n_failures_baryonic_ref,
+        baryonic_suppression_fraction: baryonic_suppression_fraction.clamp(0.0, 1.0),
+        classical_dsphs: dsphs,
+        subhalo_curves,
+        vmax_function,
+    }
+}
+
+// ============================================================================
+// 4. 3D Planes of Satellites: Exact Jacobi 3x3 ToI + Orbital Poles + MC p-Value
+// ============================================================================
+
+#[inline]
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn norm3(v: [f64; 3]) -> f64 {
+    dot3(v, v).sqrt()
+}
+
+#[inline]
+fn normalize3(v: [f64; 3]) -> [f64; 3] {
+    let n = norm3(v);
+    if n > 1e-15 {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
+}
+
+/// Exact Jacobi symmetric 3x3 eigendecomposition returning eigenvalues sorted descending
+/// $(\lambda_1 \ge \lambda_2 \ge \lambda_3)$ and corresponding orthonormal eigenvectors
+/// $(\hat{\mathbf{e}}_1, \hat{\mathbf{e}}_2, \hat{\mathbf{e}}_3)$.
+pub fn jacobi_eigen_sym3x3(mut a: [[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    let mut v = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+    for _ in 0..40 {
+        // Find largest off-diagonal element
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = a[0][1].abs();
+        if a[0][2].abs() > max_off {
+            p = 0;
+            q = 2;
+            max_off = a[0][2].abs();
+        }
+        if a[1][2].abs() > max_off {
+            p = 1;
+            q = 2;
+            max_off = a[1][2].abs();
+        }
+        if max_off < 1e-14 {
+            break;
+        }
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        // Rotate matrix A
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        for r in 0..3 {
+            if r != p && r != q {
+                let arp = a[r][p];
+                let arq = a[r][q];
+                a[r][p] = c * arp - s * arq;
+                a[p][r] = a[r][p];
+                a[r][q] = s * arp + c * arq;
+                a[q][r] = a[r][q];
+            }
+        }
+        // Accumulate eigenvectors (stored as columns in v)
+        for row in &mut v {
+            let vrp = row[p];
+            let vrq = row[q];
+            row[p] = c * vrp - s * vrq;
+            row[q] = s * vrp + c * vrq;
+        }
+    }
+
+    let mut pairs = [
+        (a[0][0].max(0.0), [v[0][0], v[1][0], v[2][0]]),
+        (a[1][1].max(0.0), [v[0][1], v[1][1], v[2][1]]),
+        (a[2][2].max(0.0), [v[0][2], v[1][2], v[2][2]]),
+    ];
+    pairs.sort_by(|x, y| y.0.partial_cmp(&x.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let evals = [pairs[0].0, pairs[1].0, pairs[2].0];
+    let mut evecs = [
+        normalize3(pairs[0].1),
+        normalize3(pairs[1].1),
+        normalize3(pairs[2].1),
+    ];
+    // Enforce right-handed basis (e1 x e2 = e3)
+    if dot3(cross3(evecs[0], evecs[1]), evecs[2]) < 0.0 {
+        evecs[2] = [-evecs[2][0], -evecs[2][1], -evecs[2][2]];
+    }
+    (evals, evecs)
+}
+
+/// Compute standard 3x3 Tensor-of-Inertia (ToI) axis ratios $(c/a, b/a)$, RMS height $\Delta_{\rm rms}$,
+/// and eigenbasis $(\hat{\mathbf{e}}_a, \hat{\mathbf{e}}_b, \hat{\mathbf{n}})$ about the host center.
+pub fn compute_toi_plane(positions: &[[f64; 3]], reduced: bool) -> (f64, f64, f64, [[f64; 3]; 3]) {
+    if positions.len() < 3 {
+        return (
+            1.0,
+            1.0,
+            0.0,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+    }
+    let nf = positions.len() as f64;
+    let mut t = [[0.0_f64; 3]; 3];
+    for &p in positions {
+        let r2 = dot3(p, p);
+        let w = if reduced {
+            if r2 > 1e-12 {
+                1.0 / r2
+            } else {
+                0.0
+            }
+        } else {
+            1.0
+        };
+        for i in 0..3 {
+            for j in 0..3 {
+                t[i][j] += w * p[i] * p[j];
+            }
+        }
+    }
+    for row in &mut t {
+        for cell in row.iter_mut() {
+            *cell /= nf;
+        }
+    }
+
+    let (evals, evecs) = jacobi_eigen_sym3x3(t);
+    let a = evals[0].max(1e-15).sqrt();
+    let b = evals[1].max(0.0).sqrt();
+    let c = evals[2].max(0.0).sqrt();
+    let n_hat = evecs[2];
+    let delta_rms = (positions
+        .iter()
+        .map(|&p| {
+            let h = dot3(p, n_hat);
+            h * h
+        })
+        .sum::<f64>()
+        / nf)
+        .sqrt();
+    ((c / a).clamp(0.0, 1.0), (b / a).clamp(0.0, 1.0), delta_rms, evecs)
+}
+
+struct OrbitalPoleStats {
+    mean_pole: [f64; 3],
+    alignment_deg: f64,
+    delta_std_deg: f64,
+    f_corot: f64,
+    per_sat: Vec<([f64; 3], bool)>,
+}
+
+/// Compute orbital angular-momentum pole dispersion $\Delta_{\rm std}$ (deg), mean pole,
+/// and co-rotating fraction around the best-fit plane normal $\hat{\mathbf{n}}$.
+fn compute_orbital_pole_stats(
+    positions: &[[f64; 3]],
+    velocities: &[[f64; 3]],
+    plane_normal: [f64; 3],
+) -> OrbitalPoleStats {
+    let mut poles: Vec<[f64; 3]> = Vec::with_capacity(positions.len());
+    let mut sum_pole = [0.0_f64; 3];
+    for (&r, &v) in positions.iter().zip(velocities.iter()) {
+        let j = cross3(r, v);
+        let j_mag = norm3(j);
+        let j_hat = if j_mag > 1e-9 {
+            [j[0] / j_mag, j[1] / j_mag, j[2] / j_mag]
+        } else {
+            plane_normal
+        };
+        poles.push(j_hat);
+        sum_pole[0] += j_hat[0];
+        sum_pole[1] += j_hat[1];
+        sum_pole[2] += j_hat[2];
+    }
+
+    let mean_pole = if norm3(sum_pole) > 1e-9 {
+        normalize3(sum_pole)
+    } else {
+        plane_normal
+    };
+
+    // Align plane_normal sign to match mean_pole hemisphere for unambiguous co-rotation definition
+    let aligned_n = if dot3(mean_pole, plane_normal) < 0.0 {
+        [-plane_normal[0], -plane_normal[1], -plane_normal[2]]
+    } else {
+        plane_normal
+    };
+
+    let n = poles.len().max(1) as f64;
+    let mut sum_ang_sq = 0.0_f64;
+    let mut n_corot = 0usize;
+    let mut per_sat = Vec::with_capacity(poles.len());
+    for &p in &poles {
+        let ang = dot3(p, mean_pole).clamp(-1.0, 1.0).acos().to_degrees();
+        sum_ang_sq += ang * ang;
+        let corot = dot3(p, aligned_n) >= 0.0;
+        if corot {
+            n_corot += 1;
+        }
+        per_sat.push((p, corot));
+    }
+    let delta_std = (sum_ang_sq / n).sqrt();
+    let f_corot = (n_corot as f64) / n;
+    let alignment_deg = dot3(mean_pole, aligned_n).clamp(-1.0, 1.0).acos().to_degrees();
+    OrbitalPoleStats {
+        mean_pole,
+        alignment_deg,
+        delta_std_deg: delta_std,
+        f_corot,
+        per_sat,
+    }
+}
+
+/// Analyze 3D Plane of Satellites anisotropy & orbital-pole coherence on the brightest
+/// luminous satellites (up to top 32, mirroring MW/M31/ELVIS classical+bright samples)
+/// with `rayon`-parallelized $N_{\rm MC}$ isotropic Monte Carlo null realizations.
+pub fn compute_plane_of_satellites(
+    subhalos: &[SubhaloRecord],
+    n_mc_raw: usize,
+    seed: u64,
+) -> PlaneOfSatellitesResult {
+    let n_mc = n_mc_raw.clamp(50, MAX_MC_REALIZATIONS);
+
+    // Select luminous satellites sorted by M_* descending (fallback to top massive subhalos if DMO-only)
+    let mut selected: Vec<&SubhaloRecord> = subhalos.iter().filter(|s| s.is_luminous).collect();
+    selected.sort_by(|a, b| {
+        b.m_star_msun
+            .partial_cmp(&a.m_star_msun)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if selected.len() < 6 {
+        selected = subhalos.iter().collect();
+    }
+    if selected.len() > 28 {
+        selected.truncate(28);
+    }
+
+    let positions: Vec<[f64; 3]> = selected.iter().map(|s| s.pos_kpc).collect();
+    let velocities: Vec<[f64; 3]> = selected.iter().map(|s| s.vel_kms).collect();
+    let radii: Vec<f64> = positions.iter().map(|&p| norm3(p)).collect();
+
+    let (c_over_a, b_over_a, delta_rms_kpc, evecs) = compute_toi_plane(&positions, false);
+    let (c_over_a_reduced, b_over_a_reduced, _, _) = compute_toi_plane(&positions, true);
+
+    let OrbitalPoleStats {
+        mean_pole,
+        alignment_deg: pole_alignment_deg,
+        delta_std_deg: pole_dispersion_deg,
+        f_corot: f_corotating,
+        per_sat: per_sat_poles,
+    } = compute_orbital_pole_stats(&positions, &velocities, evecs[2]);
+
+    // Align eigenvector basis so normal points into mean_pole hemisphere
+    let mut plane_normal = evecs[2];
+    let mut inter_axis = evecs[1];
+    let major_axis = evecs[0];
+    if dot3(mean_pole, plane_normal) < 0.0 {
+        plane_normal = [-plane_normal[0], -plane_normal[1], -plane_normal[2]];
+        inter_axis = [-inter_axis[0], -inter_axis[1], -inter_axis[2]];
+    }
+
+    // Rayon-parallelized N_MC isotropic realizations (preserving exact radii r_i!)
+    let mc_stats: Vec<(f64, f64)> = (0..n_mc)
+        .into_par_iter()
+        .map(|trial| {
+            let mut rng = FastRng::from_seed(
+                seed ^ (trial as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            );
+            let mut iso_pos = Vec::with_capacity(radii.len());
+            let mut sum_j = [0.0_f64; 3];
+            let mut poles_mc = Vec::with_capacity(radii.len());
+            for &r in &radii {
+                let u = rng.unit_sphere();
+                iso_pos.push([u[0] * r, u[1] * r, u[2] * r]);
+                // Random isotropic unit orbital pole perpendicular to r (still isotropic on S^2!)
+                let j = rng.unit_sphere();
+                poles_mc.push(j);
+                sum_j[0] += j[0];
+                sum_j[1] += j[1];
+                sum_j[2] += j[2];
+            }
+            let (ca_mc, _, _, _) = compute_toi_plane(&iso_pos, false);
+            let mp = normalize3(sum_j);
+            let disp_mc = if poles_mc.is_empty() {
+                90.0
+            } else {
+                let s2: f64 = poles_mc
+                    .iter()
+                    .map(|&j| {
+                        let a = dot3(j, mp).clamp(-1.0, 1.0).acos().to_degrees();
+                        a * a
+                    })
+                    .sum();
+                (s2 / (poles_mc.len() as f64)).sqrt()
+            };
+            (ca_mc, disp_mc)
+        })
+        .collect();
+
+    let mut ca_vals: Vec<f64> = mc_stats.iter().map(|&(ca, _)| ca).collect();
+    let n_ca_le = ca_vals.iter().filter(|&&v| v <= c_over_a).count();
+    let n_pole_le = mc_stats
+        .iter()
+        .filter(|&&(_, disp)| disp <= pole_dispersion_deg)
+        .count();
+
+    let p_value_ca = ((n_ca_le + 1) as f64) / ((n_mc + 1) as f64);
+    let p_value_poles = ((n_pole_le + 1) as f64) / ((n_mc + 1) as f64);
+
+    ca_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let quantile = |q: f64| -> f64 {
+        if ca_vals.is_empty() {
+            return 0.5;
+        }
+        let idx = ((ca_vals.len() - 1) as f64 * q).round() as usize;
+        ca_vals[idx.min(ca_vals.len() - 1)]
+    };
+    let mc_ca_median = quantile(0.50);
+    let mc_ca_p05 = quantile(0.05);
+    let mc_ca_p95 = quantile(0.95);
+
+    // 20-bin histogram over c/a in [0, 1]
+    let n_hist = 20usize;
+    let mut counts = vec![0usize; n_hist];
+    for &v in &ca_vals {
+        let idx = ((v * (n_hist as f64)).floor() as usize).min(n_hist - 1);
+        counts[idx] += 1;
+    }
+    let mc_ca_histogram: Vec<McHistBin> = counts
+        .into_iter()
+        .enumerate()
+        .map(|(i, c)| McHistBin {
+            ca_center: (i as f64 + 0.5) / (n_hist as f64),
+            count: c,
+            fraction: (c as f64) / (n_mc as f64),
+        })
+        .collect();
+
+    // Per-satellite 3D plane projection & Aitoff orbital pole coordinates
+    let satellites: Vec<SatellitePlanePoint> = selected
+        .iter()
+        .zip(per_sat_poles.iter())
+        .map(|(s, &(pole, corot))| {
+            let lon = pole[1].atan2(pole[0]).to_degrees();
+            let lat = pole[2].clamp(-1.0, 1.0).asin().to_degrees();
+            SatellitePlanePoint {
+                subhalo_id: s.id,
+                name: s.name.clone(),
+                pos_kpc: s.pos_kpc,
+                vel_kms: s.vel_kms,
+                proj_major_kpc: dot3(s.pos_kpc, major_axis),
+                proj_inter_kpc: dot3(s.pos_kpc, inter_axis),
+                proj_minor_kpc: dot3(s.pos_kpc, plane_normal),
+                pole_lon_deg: lon,
+                pole_lat_deg: lat,
+                is_corotating: corot,
+                log10_mstar: if s.m_star_msun > 0.0 {
+                    s.m_star_msun.log10()
+                } else {
+                    0.0
+                },
+                v_max_kms: s.v_max_kms,
+            }
+        })
+        .collect();
+
+    PlaneOfSatellitesResult {
+        n_satellites_used: selected.len(),
+        c_over_a,
+        b_over_a,
+        c_over_a_reduced,
+        b_over_a_reduced,
+        delta_rms_kpc,
+        plane_normal,
+        major_axis,
+        inter_axis,
+        mean_orbital_pole: mean_pole,
+        pole_alignment_deg,
+        pole_dispersion_deg,
+        f_corotating,
+        n_mc,
+        p_value_ca,
+        p_value_poles,
+        mc_ca_median,
+        mc_ca_p05,
+        mc_ca_p95,
+        mc_ca_histogram,
+        satellites,
+    }
+}
+
+// ============================================================================
+// 5. Radial Distribution, Disk-Tide Depletion & Quenched Fraction
+// ============================================================================
+
+pub fn compute_radial_bins(
+    subhalos: &[SubhaloRecord],
+    dmo_ref_subhalos: &[SubhaloRecord],
+) -> (Vec<RadialSubstructureBin>, f64, f64) {
+    let n_bins = 10usize;
+    let dr = 1.0 / (n_bins as f64);
+    let n_tot = subhalos.len().max(1) as f64;
+    let mut bins = Vec::with_capacity(n_bins);
+    let mut cum = 0usize;
+
+    for b in 0..n_bins {
+        let lo = (b as f64) * dr;
+        let hi = lo + dr;
+        let center = 0.5 * (lo + hi);
+
+        let mut n_sub = 0usize;
+        let mut n_lum = 0usize;
+        let mut n_q = 0usize;
+        for s in subhalos {
+            let in_bin = if b + 1 == n_bins {
+                s.r_over_r200 >= lo
+            } else {
+                s.r_over_r200 >= lo && s.r_over_r200 < hi
+            };
+            if in_bin {
+                n_sub += 1;
+                if s.is_luminous {
+                    n_lum += 1;
+                    if s.is_quenched {
+                        n_q += 1;
+                    }
+                }
+            }
+        }
+        cum += n_sub;
+
+        let n_dmo = dmo_ref_subhalos
+            .iter()
+            .filter(|s| {
+                if b + 1 == n_bins {
+                    s.r_over_r200 >= lo
+                } else {
+                    s.r_over_r200 >= lo && s.r_over_r200 < hi
+                }
+            })
+            .count();
+
+        let dep = if n_dmo > 0 {
+            (n_sub as f64) / (n_dmo as f64)
+        } else {
+            1.0
+        };
+        let (fq, fq_lo, fq_hi) = wilson_ci68(n_q, n_lum);
+
+        bins.push(RadialSubstructureBin {
+            r_over_r200_center: center,
+            r_over_r200_min: lo,
+            r_over_r200_max: hi,
+            n_subhalos: n_sub,
+            n_dmo_ref: n_dmo,
+            depletion_ratio_hydro_over_dmo: dep,
+            cumulative_fraction: (cum as f64) / n_tot,
+            n_luminous: n_lum,
+            n_quenched: n_q,
+            f_quenched: fq,
+            f_quenched_lo: fq_lo,
+            f_quenched_hi: fq_hi,
+        });
+    }
+
+    let lum_tot = subhalos.iter().filter(|s| s.is_luminous).count();
+    let q_tot = subhalos
+        .iter()
+        .filter(|s| s.is_luminous && s.is_quenched)
+        .count();
+    let f_quenched_overall = if lum_tot > 0 {
+        (q_tot as f64) / (lum_tot as f64)
+    } else {
+        0.0
+    };
+
+    // Inner halo (r < 0.3 R200) survival ratio vs DMO
+    let n_inner = subhalos.iter().filter(|s| s.r_over_r200 < 0.30).count();
+    let n_inner_dmo = dmo_ref_subhalos
+        .iter()
+        .filter(|s| s.r_over_r200 < 0.30)
+        .count();
+    let inner_depletion_ratio = if n_inner_dmo > 0 {
+        (n_inner as f64) / (n_inner_dmo as f64)
+    } else {
+        1.0
+    };
+
+    (bins, f_quenched_overall, inner_depletion_ratio)
+}
+
+// ============================================================================
+// Unified Master Analysis Entrypoint
+// ============================================================================
+
+/// Run the complete Wave 45B Small-Scale Cosmology & Satellite Substructure analysis.
+pub fn analyze_substructure(req: &SubstructureRequest) -> SubstructureAnalysisResult {
+    let t0 = Instant::now();
+
+    let (host_m200, host_r200, subhalos, dmo_ref, baryonic_ref) =
+        if let Some(custom) = req.custom_subhalos.as_ref().filter(|v| !v.is_empty()) {
+            let p = preset_params(req.preset);
+            let m_h = req.host_m200_msun.unwrap_or(p.host_m200_msun);
+            let r_h = req.host_r200_kpc.unwrap_or(p.host_r200_kpc);
+            let subs = enrich_custom_subhalos(custom, m_h, r_h);
+            let (_, _, dmo_s) =
+                generate_synthetic_subhalos(req.preset, PhysicsMode::Dmo, req.seed, Some(m_h), Some(r_h));
+            let bary_s = subs.clone();
+            (m_h, r_h, subs, dmo_s, bary_s)
+        } else {
+            let (m_h, r_h, dmo_s) = generate_synthetic_subhalos(
+                req.preset,
+                PhysicsMode::Dmo,
+                req.seed,
+                req.host_m200_msun,
+                req.host_r200_kpc,
+            );
+            let (_, _, bary_s) = generate_synthetic_subhalos(
+                req.preset,
+                PhysicsMode::Baryonic,
+                req.seed,
+                Some(m_h),
+                Some(r_h),
+            );
+            let active = match req.physics_mode {
+                PhysicsMode::Baryonic => bary_s.clone(),
+                PhysicsMode::Dmo => dmo_s.clone(),
+            };
+            (m_h, r_h, active, dmo_s, bary_s)
+        };
+
+    let shmf = compute_shmf(&subhalos);
+    let satellite_lf = compute_satellite_lf(&subhalos);
+
+    let n_fail_dmo = dmo_ref.iter().filter(|s| s.is_massive_failure).count();
+    let n_fail_bary = baryonic_ref.iter().filter(|s| s.is_massive_failure).count();
+    let tbtf = compute_tbtf(&subhalos, n_fail_dmo, n_fail_bary);
+
+    let planes = compute_plane_of_satellites(&subhalos, req.n_mc, req.seed);
+    let (radial_bins, f_quenched_overall, inner_depletion_ratio) =
+        compute_radial_bins(&subhalos, &dmo_ref);
+
+    // Send top 80 subhalos (all luminous + top massive dark) for responsive interactive table
+    let mut subhalos_table: Vec<SubhaloRecord> = subhalos
+        .iter()
+        .filter(|s| s.is_luminous || s.v_max_kms >= 20.0)
+        .take(80)
+        .cloned()
+        .collect();
+    if subhalos_table.is_empty() {
+        subhalos_table = subhalos.iter().take(40).cloned().collect();
+    }
+
+    SubstructureAnalysisResult {
+        preset: req.preset.id().into(),
+        preset_label: req.preset.label().into(),
+        physics_mode: req.physics_mode.id().into(),
+        physics_mode_label: req.physics_mode.label().into(),
+        host_m200_msun: host_m200,
+        host_r200_kpc: host_r200,
+        shmf,
+        satellite_lf,
+        tbtf,
+        planes,
+        radial_bins,
+        f_quenched_overall,
+        inner_depletion_ratio,
+        subhalos_table,
+        provenance: "cgs-core::substructure (Aquarius Springel+08; Wolf+10; BK11/12; ELVIS GK14; Pawlowski+14; TNG50 Engler+21; SAGA Mao+21/24)".into(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+// ============================================================================
+// 6. CSV & ApJ LaTeX Exporters
+// ============================================================================
+
+/// Export complete substructure diagnostics & satellite catalog as RFC-4180 CSV.
+pub fn format_substructure_csv(res: &SubstructureAnalysisResult) -> String {
+    let mut s = String::with_capacity(4096);
+    s.push_str(&format!(
+        "# Cosmic Gas Studio — Substructure & Satellites Lab ({} / {})\n",
+        res.preset_label, res.physics_mode_label
+    ));
+    s.push_str(&format!(
+        "# Host: M200c={:.3e} Msun, R200c={:.1} kpc | SHMF alpha={:.3}+/-{:.3} | N_TBTF={} (DMO={} vs Bary={}) | Plane c/a={:.3}, Delta_rms={:.1} kpc, p_iso={:.4}\n",
+        res.host_m200_msun,
+        res.host_r200_kpc,
+        res.shmf.alpha_mle,
+        res.shmf.alpha_err,
+        res.tbtf.n_massive_failures,
+        res.tbtf.n_massive_failures_dmo_ref,
+        res.tbtf.n_massive_failures_baryonic_ref,
+        res.planes.c_over_a,
+        res.planes.delta_rms_kpc,
+        res.planes.p_value_ca,
+    ));
+    s.push_str("id,name,m_sub_msun,m_peak_msun,mu_ratio,m_star_msun,m_v_mag,v_max_kms,r_max_kpc,r_half_kpc,v_half_kms,r_3d_kpc,r_over_r200,is_luminous,is_quenched,is_massive_failure\n");
+    for sub in &res.subhalos_table {
+        let mv = sub
+            .m_v_mag
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "NaN".into());
+        s.push_str(&format!(
+            "{},\"{}\",{:.4e},{:.4e},{:.5e},{:.4e},{},{:.2},{:.3},{:.3},{:.2},{:.2},{:.4},{},{},{}\n",
+            sub.id,
+            sub.name.replace('"', "'"),
+            sub.m_sub_msun,
+            sub.m_peak_msun,
+            sub.mu_ratio,
+            sub.m_star_msun,
+            mv,
+            sub.v_max_kms,
+            sub.r_max_kpc,
+            sub.r_half_kpc,
+            sub.v_half_kms,
+            sub.r_3d_kpc,
+            sub.r_over_r200,
+            sub.is_luminous,
+            sub.is_quenched,
+            sub.is_massive_failure
+        ));
+    }
+    s
+}
+
+/// Export publication-ready ApJ `deluxetable` LaTeX summary table for Wave 45B.
+pub fn format_substructure_apj_latex(res: &SubstructureAnalysisResult) -> String {
+    let mut s = String::with_capacity(2048);
+    s.push_str("\\begin{deluxetable*}{lcccccc}\n");
+    s.push_str(&format!(
+        "\\tablecaption{{Satellite Substructure, TBTF, and 3D Plane Diagnostics: {} ({})}}\n",
+        res.preset_label, res.physics_mode_label
+    ));
+    s.push_str("\\tablehead{\n");
+    s.push_str(
+        "  \\colhead{Metric / Satellite} & \\colhead{$\\log_{10}(M_{\\rm sub}/M_\\odot)$} & \\colhead{$\\log_{10}(M_\\star/M_\\odot)$} & \\colhead{$V_{\\max}$ (km s$^{-1}$)} & \\colhead{$r_{1/2}$ (kpc)} & \\colhead{$V_{1/2}$ (km s$^{-1}$)} & \\colhead{$r/R_{200c}$}\n",
+    );
+    s.push_str("}\n\\startdata\n");
+    s.push_str(&format!(
+        "\\multicolumn{{7}}{{l}}{{\\textit{{Host Summary:}} $M_{{200c}} = {:.2}\\times 10^{{12}}\\,M_\\odot$, $R_{{200c}} = {:.0}\\,$kpc, $\\alpha_{{\\rm SHMF}} = {:.2} \\pm {:.2}$, $N_{{\\rm TBTF}} = {}$ (DMO: {}), $c/a = {:.3}$, $\\Delta_{{\\rm rms}} = {:.1}\\,$kpc, $p_{{\\rm iso}} = {:.4}$}} \\\\\n",
+        res.host_m200_msun / 1e12,
+        res.host_r200_kpc,
+        res.shmf.alpha_mle,
+        res.shmf.alpha_err,
+        res.tbtf.n_massive_failures,
+        res.tbtf.n_massive_failures_dmo_ref,
+        res.planes.c_over_a,
+        res.planes.delta_rms_kpc,
+        res.planes.p_value_ca,
+    ));
+    s.push_str("\\hline\n");
+    for sub in res.subhalos_table.iter().take(12) {
+        let log_ms = if sub.m_star_msun > 0.0 {
+            format!("{:.2}", sub.m_star_msun.log10())
+        } else {
+            "\\nodata".into()
+        };
+        let flag = if sub.is_massive_failure { " (TBTF)" } else { "" };
+        s.push_str(&format!(
+            "{}{} & {:.2} & {} & {:.1} & {:.2} & {:.1} & {:.2} \\\\\n",
+            sub.name.replace('_', "\\_"),
+            flag,
+            sub.m_sub_msun.max(1.0).log10(),
+            log_ms,
+            sub.v_max_kms,
+            sub.r_half_kpc,
+            sub.v_half_kms,
+            sub.r_over_r200
+        ));
+    }
+    s.push_str("\\enddata\n");
+    s.push_str("\\tablecomments{Generated by Cosmic Gas Studio (Wave 45B Substructure Lab). Benchmarks: Springel et al. (2008), Wolf et al. (2010), Boylan-Kolchin et al. (2011), Pawlowski et al. (2014), Mao et al. (2024).}\n");
+    s.push_str("\\end{deluxetable*}\n");
+    s
+}
+
+// ============================================================================
+// Unit & Physics Validation Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_shmf_mle_recovers_powerlaw_slope_190() {
+        // Draw N = 2000 synthetic subhalos from exact truncated Pareto alpha = 1.90
+        let mut rng = FastRng::from_seed(123_456_789);
+        let alpha_true = 1.90_f64;
+        let exp_p = 1.0 - alpha_true;
+        let mu_min: f64 = 1.0e-4;
+        let mu_max: f64 = 0.1;
+        let lo_p = mu_min.powf(exp_p);
+        let hi_p = mu_max.powf(exp_p);
+
+        let mus: Vec<f64> = (0..2000)
+            .map(|_| {
+                let u = rng.uniform_open();
+                (lo_p + u * (hi_p - lo_p)).powf(1.0 / exp_p)
+            })
+            .collect();
+
+        let (alpha_hat, alpha_err) = fit_shmf_powerlaw_mle(&mus, mu_min, mu_max);
+        assert!(
+            (alpha_hat - 1.90).abs() < 0.05,
+            "Expected alpha = 1.90 +/- 0.05, got {alpha_hat:.4} +/- {alpha_err:.4}"
+        );
+        assert!(alpha_err > 0.005 && alpha_err < 0.06);
+    }
+
+    #[test]
+    fn test_plane_of_satellites_thin_disk_vs_isotropic() {
+        let mut rng = FastRng::from_seed(987_654_321);
+        let n_sat = 20usize;
+
+        // 1. Thin synthetic disk in XY plane (z thickness ~ 2% of radius) with coherent rotation
+        let mut disk_subs = Vec::with_capacity(n_sat);
+        for i in 0..n_sat {
+            let r = 40.0 + (i as f64) * 9.0;
+            let phi = (i as f64) * (2.0 * PI / (n_sat as f64)) + 0.1 * rng.normal();
+            let z = 0.018 * r * rng.normal();
+            let pos = [r * phi.cos(), r * phi.sin(), z];
+            let vel = [-150.0 * phi.sin(), 150.0 * phi.cos(), 3.0 * rng.normal()];
+            disk_subs.push(SubhaloRecord {
+                id: i as u32 + 1,
+                name: format!("DiskSat-{i}"),
+                m_sub_msun: 1e9,
+                m_peak_msun: 2e9,
+                mu_ratio: 1e-3,
+                m_star_msun: 1e7,
+                m_v_mag: Some(-12.0),
+                v_max_kms: 24.0,
+                r_max_kpc: 2.0,
+                r_half_kpc: 0.4,
+                v_half_kms: 14.0,
+                pos_kpc: pos,
+                vel_kms: vel,
+                r_3d_kpc: norm3(pos),
+                r_over_r200: norm3(pos) / 220.0,
+                is_luminous: true,
+                is_quenched: true,
+                is_massive_failure: false,
+                core_factor: 0.3,
+            });
+        }
+
+        let disk_plane = compute_plane_of_satellites(&disk_subs, 1000, 42);
+        assert!(
+            disk_plane.c_over_a < 0.05,
+            "Thin disk c/a should be < 0.05, got {:.4}",
+            disk_plane.c_over_a
+        );
+        assert!(
+            disk_plane.p_value_ca < 0.01,
+            "Thin disk isotropic p-value should be < 0.01, got {:.4}",
+            disk_plane.p_value_ca
+        );
+        assert!(
+            disk_plane.f_corotating > 0.95,
+            "Co-rotating disk should have f_corot > 0.95, got {:.3}",
+            disk_plane.f_corotating
+        );
+
+        // 2. Truly isotropic satellite distribution (quasi-uniform Fibonacci sphere + jitter)
+        let mut iso_subs = Vec::with_capacity(n_sat);
+        let golden_angle = PI * (3.0 - 5.0_f64.sqrt());
+        for i in 0..n_sat {
+            let r = 40.0 + (i as f64) * 9.0;
+            let y = 1.0 - (2.0 * (i as f64 + 0.5)) / (n_sat as f64);
+            let rad = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden_angle * (i as f64);
+            let u = normalize3([
+                rad * theta.cos() + 0.12 * rng.normal(),
+                y + 0.12 * rng.normal(),
+                rad * theta.sin() + 0.12 * rng.normal(),
+            ]);
+            let vdir = rng.unit_sphere();
+            let pos = [u[0] * r, u[1] * r, u[2] * r];
+            let vel = [vdir[0] * 140.0, vdir[1] * 140.0, vdir[2] * 140.0];
+            iso_subs.push(SubhaloRecord {
+                id: i as u32 + 1,
+                name: format!("IsoSat-{i}"),
+                m_sub_msun: 1e9,
+                m_peak_msun: 2e9,
+                mu_ratio: 1e-3,
+                m_star_msun: 1e7,
+                m_v_mag: Some(-12.0),
+                v_max_kms: 24.0,
+                r_max_kpc: 2.0,
+                r_half_kpc: 0.4,
+                v_half_kms: 14.0,
+                pos_kpc: pos,
+                vel_kms: vel,
+                r_3d_kpc: r,
+                r_over_r200: r / 220.0,
+                is_luminous: true,
+                is_quenched: false,
+                is_massive_failure: false,
+                core_factor: 0.3,
+            });
+        }
+        let iso_plane = compute_plane_of_satellites(&iso_subs, 1000, 99);
+        assert!(
+            iso_plane.p_value_ca > 0.1,
+            "Isotropic system should have p_iso > 0.1, got {:.4} (c/a = {:.3})",
+            iso_plane.p_value_ca,
+            iso_plane.c_over_a
+        );
+    }
+
+    #[test]
+    fn test_tbtf_massive_failures_dmo_vs_cored_baryonic() {
+        let dsphs = classical_mw_dsphs();
+        assert_eq!(dsphs.len(), 9);
+
+        // High-V_max cuspy NFW DMO subhalo (V_max = 42 km/s, R_max = 2.8 kpc, core_factor = 0)
+        // must be flagged as a massive failure
+        assert!(
+            is_tbtf_massive_failure(42.0, 2.8, 0.0, &dsphs),
+            "Cuspy V_max=42 km/s subhalo should be a TBTF massive failure"
+        );
+
+        // Strongly cored / reduced V_max baryonic subhalo should NOT be a massive failure
+        assert!(
+            !is_tbtf_massive_failure(26.0, 3.6, 0.9, &dsphs),
+            "Cored/stripped subhalo should not be a TBTF massive failure"
+        );
+        assert!(
+            !is_tbtf_massive_failure(34.0, 4.2, 1.4, &dsphs),
+            "Strongly cored subhalo (r_c/r_s = 1.4) should drop below classical dSph bounds"
+        );
+
+        // Full FIRE-2 preset comparison: Baryonic mode strictly reduces N_TBTF vs DMO
+        let res_dmo = analyze_substructure(&SubstructureRequest {
+            preset: SubstructurePreset::Fire2BaryonicVsDmo,
+            physics_mode: PhysicsMode::Dmo,
+            n_mc: 200,
+            seed: 45_2026,
+            ..Default::default()
+        });
+        let res_bary = analyze_substructure(&SubstructureRequest {
+            preset: SubstructurePreset::Fire2BaryonicVsDmo,
+            physics_mode: PhysicsMode::Baryonic,
+            n_mc: 200,
+            seed: 45_2026,
+            ..Default::default()
+        });
+
+        assert!(
+            res_dmo.tbtf.n_massive_failures >= 4,
+            "DMO FIRE-2 host should have >= 4 TBTF massive failures, got {}",
+            res_dmo.tbtf.n_massive_failures
+        );
+        assert!(
+            res_bary.tbtf.n_massive_failures < res_dmo.tbtf.n_massive_failures,
+            "Baryonic mode should reduce TBTF failures ({} vs DMO {})",
+            res_bary.tbtf.n_massive_failures,
+            res_dmo.tbtf.n_massive_failures
+        );
+        assert!(
+            res_bary.inner_depletion_ratio < 0.85,
+            "Baryonic disk tidal stripping should deplete inner subhalos (got {:.3})",
+            res_bary.inner_depletion_ratio
+        );
+
+        // Verify CSV & LaTeX exporters
+        let csv = format_substructure_csv(&res_bary);
+        assert!(csv.contains("v_max_kms,r_max_kpc"));
+        let tex = format_substructure_apj_latex(&res_bary);
+        assert!(tex.contains("\\begin{deluxetable*}"));
+    }
+}

@@ -14,6 +14,7 @@ import {
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { DiskIsmModal } from './components/DiskIsmModal';
+import { ExplorerHud } from './components/ExplorerHud';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import {
   FigureComposerModal,
@@ -34,9 +35,11 @@ import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
@@ -107,6 +110,7 @@ import type {
   SpectraViewMode,
   ThemeMode,
   TransferPresetId,
+  UiMode,
 } from './types';
 import { uisfx } from './utils/uisfx';
 
@@ -908,12 +912,14 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -943,6 +949,9 @@ function bootstrap(): void {
   });
 
   let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -967,12 +976,14 @@ function bootstrap(): void {
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
@@ -981,6 +992,7 @@ function bootstrap(): void {
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenArchiveCollector: () => openArchiveCollector(),
+    onSetUiMode: (mode) => setUiMode(mode),
   });
 
   const showToast = createToastController(root);
@@ -1003,6 +1015,51 @@ function bootstrap(): void {
     spectra.resize();
   };
 
+  setUiMode = (mode: UiMode, opts?: { silentToast?: boolean }) => {
+    const prev = store.get().uiMode;
+    if (mode === 'explorer') {
+      modalManager.closeAll({ silent: true, includeNonExclusive: true });
+    }
+    store.setUiMode(mode);
+    requestAnimationFrame(handleResize);
+    window.setTimeout(handleResize, 210);
+    if (!opts?.silentToast && prev !== mode) {
+      showToast(
+        mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
+        mode === 'explorer'
+          ? 'Full-bleed 3D universe discovery | Shift+E to switch'
+          : 'Full astrophysics observatory restored | Shift+E to switch',
+      );
+    }
+  };
+
+  const explorerHud = new ExplorerHud({
+    onCameraPreset: (preset) => {
+      viewport.setCameraPreset(preset);
+    },
+    onExplorerLayer: (layer) => {
+      viewport.setExplorerLayer(layer);
+    },
+    onShootBeam: () => {
+      void spectra.castRay();
+    },
+    onInspectInResearch: () => {
+      setUiMode('research', { silentToast: true });
+      if (store.get().layoutMode === '3d') {
+        store.patch({ layoutMode: 'split' });
+      }
+      setActiveRightTab(spectra.el, 'spectra');
+      void spectra.castRay();
+      requestAnimationFrame(handleResize);
+      showToast('Inspecting Starlight Spectrum', 'Switched to Research Mode');
+    },
+    onSwitchToResearch: () => {
+      setUiMode('research');
+    },
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+  });
+  viewport.el.appendChild(explorerHud.el);
+
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal({
@@ -1018,6 +1075,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const frbTomographyModal = new FrbTomographyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const multiSimCompareModal = new MultiSimCompareModal({
@@ -1039,6 +1099,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const substructureLabModal = new SubstructureLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const dmHaloLabModal = new DmHaloLabModal({
@@ -2140,6 +2203,12 @@ function bootstrap(): void {
     close: (opts) => mhdTopologyModal.close(opts),
   });
   modalManager.register({
+    id: 'frbTomography',
+    el: frbTomographyModal.el,
+    isOpen: () => frbTomographyModal.isOpen(),
+    close: (opts) => frbTomographyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2174,6 +2243,12 @@ function bootstrap(): void {
     el: jwstAlmaModal.el,
     isOpen: () => jwstAlmaModal.isOpen(),
     close: (opts) => jwstAlmaModal.close(opts),
+  });
+  modalManager.register({
+    id: 'substructureLab',
+    el: substructureLabModal.el,
+    isOpen: () => substructureLabModal.isOpen(),
+    close: (opts) => substructureLabModal.close(opts),
   });
   modalManager.register({
     id: 'dmHaloLab',
@@ -2280,12 +2355,20 @@ function bootstrap(): void {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
   };
 
+  openFrbTomography = () => {
+    modalManager.open('frbTomography', () => frbTomographyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openSubstructureLab = () => {
+    modalManager.open('substructureLab', () => substructureLabModal.open());
   };
 
   openDmHaloLab = () => {
@@ -2538,7 +2621,13 @@ function bootstrap(): void {
       splitRatio: split.getRatio(),
       rightTab: curTab,
       theme: st.theme,
-      cameraPreset: lastCameraPreset,
+      cameraPreset:
+        lastCameraPreset === 'face-on' ||
+        lastCameraPreset === 'edge-on' ||
+        lastCameraPreset === 'iso' ||
+        lastCameraPreset === 'reset'
+          ? lastCameraPreset
+          : 'iso',
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
@@ -2936,11 +3025,13 @@ function bootstrap(): void {
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
@@ -2949,6 +3040,7 @@ function bootstrap(): void {
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenArchiveCollector: () => openArchiveCollector(),
+      onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3236,6 +3328,7 @@ function bootstrap(): void {
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
@@ -3243,6 +3336,7 @@ function bootstrap(): void {
     lensingPhaseSpaceModal.el,
     lyaMcrtModal.el,
     jwstAlmaModal.el,
+    substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
@@ -3379,7 +3473,7 @@ function bootstrap(): void {
   });
 
   store.subscribe((state, changed) => {
-    if (changed.has('railCollapsed') || changed.has('layoutMode')) {
+    if (changed.has('railCollapsed') || changed.has('layoutMode') || changed.has('uiMode')) {
       window.setTimeout(handleResize, 165);
     }
     if (changed.has('activeObject') || changed.has('engineMode')) {
@@ -3735,6 +3829,10 @@ function bootstrap(): void {
       } else {
         pinComparisonReference();
       }
+    } else if (noModifiers && e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      uisfx.play('select');
+      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
