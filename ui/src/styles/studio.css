@@ -11397,7 +11397,7 @@ input[type='range'].studio-range:focus-visible {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: 206px minmax(0, 1fr);
+  grid-template-columns: 222px minmax(0, 1fr);
   overflow: hidden;
 }
 
