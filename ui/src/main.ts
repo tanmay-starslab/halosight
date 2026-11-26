@@ -32,6 +32,7 @@ import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
+import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
@@ -896,6 +897,7 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openMhdTopology = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
@@ -946,6 +948,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenMhdTopology: () => openMhdTopology(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -985,6 +988,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const mhdTopologyModal = new MhdTopologyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const multiSimCompareModal = new MultiSimCompareModal({
@@ -2031,12 +2037,42 @@ function bootstrap(): void {
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
     if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
+    if (mhdTopologyModal.isOpen()) mhdTopologyModal.close({ silent: true });
     if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
     store.closeAllModals();
     radioObservatoryModal.open();
+  };
+
+  openMhdTopology = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
+    if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    mhdTopologyModal.open();
   };
 
   openMultiSimCompare = () => {
@@ -2921,6 +2957,7 @@ function bootstrap(): void {
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenMhdTopology: () => openMhdTopology(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -3202,6 +3239,7 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    mhdTopologyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     voInteropModal.el,
@@ -3630,6 +3668,10 @@ function bootstrap(): void {
       }
       if (radioObservatoryModal.isOpen()) {
         radioObservatoryModal.close();
+        return;
+      }
+      if (mhdTopologyModal.isOpen()) {
+        mhdTopologyModal.close();
         return;
       }
       if (lensingPhaseSpaceModal.isOpen()) {

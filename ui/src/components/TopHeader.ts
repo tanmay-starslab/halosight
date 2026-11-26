@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
@@ -305,6 +306,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-mhd-topology">
+                <span>3D MHD Topology, LIC &amp; RM Synthesis</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-multisim-compare">
                 <span>Multi-Sim Comparison Studio</span>
@@ -988,6 +992,9 @@ export class TopHeader {
         break;
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
+        break;
+      case 'open-mhd-topology':
+        this.actions.onOpenMhdTopology?.();
         break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
