@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenVoigtLab?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -291,6 +292,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
+                <span>Voigt &amp; AOD Fitting Lab</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -942,6 +946,9 @@ export class TopHeader {
         break;
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
+        break;
+      case 'open-voigt-lab':
+        this.actions.onOpenVoigtLab?.();
         break;
       case 'help-docs':
       case 'help-about':

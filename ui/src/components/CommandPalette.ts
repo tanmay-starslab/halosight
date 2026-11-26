@@ -117,6 +117,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenVoigtLab?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -320,6 +321,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Interactive Voigt & AOD Fitting Lab',
+      'Damped LM joint multiplet fitter, 1-sigma Jacobian errors, AIC/BIC, Savage & Sembach N_a(v), 1D FITS/CSV upload',
+      'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
+      31,
+      () => this.extraActions.onOpenVoigtLab?.(),
     );
     this.pushItem(
       items,

@@ -2348,6 +2348,13 @@ export class IonZoomModal {
             <button
               type="button"
               class="mini-pill-btn"
+              data-action="open-voigt-lab"
+              title="Open this spectrum in the Interactive Voigt &amp; AOD Fitting Lab (LM + Jacobian 1-sigma + N_a(v))"
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >Open in Voigt Lab</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
               data-zoom-copy-latex
               title="Copy publication-ready LaTeX kinematics table row for this ion"
               style="height:28px;padding:0 9px;font-size:12px;"
@@ -2666,6 +2673,14 @@ export class IonZoomModal {
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.exportPng();
+    });
+
+    this.el.querySelector('[data-action="open-voigt-lab"]')?.addEventListener('click', () => {
+      if (!this.context) return;
+      const payload = { spec: this.context.spec, state: this.context.state };
+      uisfx.play('popover-open');
+      this.close();
+      window.dispatchEvent(new CustomEvent('cgs:open-voigt-lab', { detail: payload }));
     });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
