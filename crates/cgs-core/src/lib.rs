@@ -40,8 +40,9 @@ pub use atlas::{
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use emissivity::{
-    emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
-    surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
+    emissivity_cgs, evaluate_all_emissivities, line_index_by_id, log10_emissivity,
+    log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
+    EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use ionization::{
