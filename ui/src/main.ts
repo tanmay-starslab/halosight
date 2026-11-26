@@ -28,6 +28,7 @@ import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
+import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
@@ -891,6 +892,7 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
 
   const rail = new ScaleRail({
@@ -935,6 +937,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
   });
 
@@ -969,6 +972,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const multiSimCompareModal = new MultiSimCompareModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const voigtLabModal = new VoigtLabModal({
@@ -1280,6 +1286,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1806,6 +1813,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1827,6 +1835,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1849,6 +1858,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1869,6 +1879,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1889,6 +1900,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1910,6 +1922,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1931,6 +1944,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -1953,12 +1967,37 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (settingsModal.isOpen()) settingsModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     store.closeAllModals();
     radioObservatoryModal.open();
+  };
+
+  openMultiSimCompare = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    multiSimCompareModal.open();
   };
 
   openVoigtLab = () => {
@@ -1974,8 +2013,10 @@ function bootstrap(): void {
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -1996,6 +2037,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
@@ -2037,6 +2079,12 @@ function bootstrap(): void {
     if (radioObservatoryModal.isOpen()) {
       radioObservatoryModal.close({ silent: true });
     }
+    if (multiSimCompareModal.isOpen()) {
+      multiSimCompareModal.close({ silent: true });
+    }
+    if (voigtLabModal.isOpen()) {
+      voigtLabModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2055,6 +2103,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2080,6 +2129,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2105,6 +2155,8 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2678,6 +2730,7 @@ function bootstrap(): void {
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -2954,6 +3007,7 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    multiSimCompareModal.el,
     voigtLabModal.el,
     askDrawer.el,
     perfHud.el,
@@ -3124,6 +3178,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -3270,6 +3325,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -3288,6 +3344,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -3330,6 +3387,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -3354,6 +3412,14 @@ function bootstrap(): void {
       }
       if (timeSeriesModal.isOpen()) {
         timeSeriesModal.close();
+        return;
+      }
+      if (radioObservatoryModal.isOpen()) {
+        radioObservatoryModal.close();
+        return;
+      }
+      if (multiSimCompareModal.isOpen()) {
+        multiSimCompareModal.close();
         return;
       }
       if (mergerHistoryModal.isOpen()) {
@@ -3436,6 +3502,7 @@ function bootstrap(): void {
         mergerHistoryModal.isOpen() ||
         ifuViewerModal.isOpen() ||
         morphEnvModal.isOpen() ||
+        multiSimCompareModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {

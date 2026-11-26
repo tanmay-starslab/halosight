@@ -37,6 +37,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
 pub mod morphology;
+pub mod multisim_compare;
 pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
@@ -108,6 +109,12 @@ pub use morphology::{
     is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
     synthesize_sersic_image, GalaxyPhotometry, MorphologyAnalysisResponse,
     OpticalMorphologyMetrics, OpticalView, PopulationGalaxyPoint, SersicProfileResult,
+};
+pub use multisim_compare::{
+    compare_two_snapshots, meta_from_loaded_snapshot, synthesize_suite_snapshot, CompareField,
+    CompareScaleMode, CompareView, CoveringFractionBin, IonCoveringComparison, MatchedRadialBin,
+    MultiSimCompareRequest, MultiSimCompareResult, MultiSimScorecard, PhaseSpaceDiff,
+    ResolvedSimMeta, SimTargetSpec, DEFAULT_COMPARE_GRID, DEFAULT_PHASE_BINS,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,

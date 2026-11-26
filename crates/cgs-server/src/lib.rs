@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod compare_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
@@ -719,6 +720,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
         .route("/api/volume/compare", post(volume_compare_handler))
+        .route("/api/compare/multisim", post(compare_api::multisim_compare_handler))
+        .route("/api/compare/multi-sim", post(compare_api::multisim_compare_handler))
+        .route("/api/compare/dual-volume", post(compare_api::dual_volume_compare_handler))
         .route(
             "/api/volume/multilevel",
             get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
