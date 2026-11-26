@@ -9,8 +9,42 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::path::Path;
 use std::time::Instant;
+
+/// Ultra-fast deterministic integer hasher for `SubfindID`/`GroupID` hash joins (avoids SipHash
+/// overhead in debug & release builds; zero external dependencies).
+#[derive(Default)]
+struct FastI64Hasher(u64);
+
+impl Hasher for FastI64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+    }
+    #[inline]
+    fn write_i64(&mut self, i: i64) {
+        let mut x = i as u64;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.0 = x ^ (x >> 27);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let mut x = i;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.0 = x ^ (x >> 27);
+    }
+}
+
+type FastIdMap = HashMap<i64, usize, BuildHasherDefault<FastI64Hasher>>;
+type FastIdSet = HashSet<i64, BuildHasherDefault<FastI64Hasher>>;
 
 /// Canonical catalog family detected from filenames and dataset/column schemas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -412,7 +446,7 @@ pub struct JoinedCatalogStore {
     pub tables: Vec<CatalogTable>,
     pub join_mode: JoinMode,
     pub row_ids: Vec<i64>,
-    id_to_row: HashMap<i64, usize>,
+    id_to_row: FastIdMap,
     pub columns: Vec<CatalogColumn>,
     col_index: HashMap<String, usize>,
     col_table_idx: Vec<usize>,
@@ -448,50 +482,53 @@ impl JoinedCatalogStore {
             return Ok(Self::new());
         }
 
-        // Build per-table ID -> local row index maps
-        let mut per_table_maps: Vec<HashMap<i64, usize>> = Vec::with_capacity(tables.len());
-        for tbl in &tables {
-            let mut map = HashMap::with_capacity(tbl.row_ids.len());
-            for (idx, &id) in tbl.row_ids.iter().enumerate() {
-                map.entry(id).or_insert(idx);
-            }
-            per_table_maps.push(map);
-        }
-
-        // Determine unified row_ids according to JoinMode
-        let row_ids: Vec<i64> = match mode {
+        // Determine unified row_ids and id_to_row in a minimal number of hash operations.
+        let (row_ids, id_to_row, primary_local_map): (Vec<i64>, FastIdMap, Vec<usize>) = match mode
+        {
             JoinMode::Left => {
-                // Preserve first table's ordering (deduplicating repeated IDs if any)
-                let mut seen = HashSet::with_capacity(tables[0].row_ids.len());
-                let mut out = Vec::with_capacity(tables[0].row_ids.len());
-                for &id in &tables[0].row_ids {
-                    if seen.insert(id) {
-                        out.push(id);
+                let cap = tables[0].row_ids.len();
+                let mut map: FastIdMap = HashMap::with_capacity_and_hasher(cap, Default::default());
+                let mut ids = Vec::with_capacity(cap);
+                let mut local_idx = Vec::with_capacity(cap);
+                for (i, &id) in tables[0].row_ids.iter().enumerate() {
+                    if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
+                        let out_row = ids.len();
+                        e.insert(out_row);
+                        ids.push(id);
+                        local_idx.push(i);
                     }
                 }
-                out
+                (ids, map, local_idx)
             }
             JoinMode::Inner => {
-                // Keep IDs present in every loaded table, preserving first table's order
-                let mut seen = HashSet::with_capacity(tables[0].row_ids.len());
-                let mut out = Vec::with_capacity(tables[0].row_ids.len());
-                for &id in &tables[0].row_ids {
-                    if !seen.insert(id) {
-                        continue;
-                    }
-                    if per_table_maps[1..].iter().all(|m| m.contains_key(&id)) {
-                        out.push(id);
+                let sec_sets: Vec<FastIdSet> = tables[1..]
+                    .iter()
+                    .map(|t| {
+                        let mut s: FastIdSet =
+                            HashSet::with_capacity_and_hasher(t.row_ids.len(), Default::default());
+                        s.extend(t.row_ids.iter().copied());
+                        s
+                    })
+                    .collect();
+                let cap = tables[0].row_ids.len();
+                let mut map: FastIdMap = HashMap::with_capacity_and_hasher(cap, Default::default());
+                let mut ids = Vec::with_capacity(cap);
+                let mut local_idx = Vec::with_capacity(cap);
+                for (i, &id) in tables[0].row_ids.iter().enumerate() {
+                    if sec_sets.iter().all(|s| s.contains(&id)) {
+                        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
+                            let out_row = ids.len();
+                            e.insert(out_row);
+                            ids.push(id);
+                            local_idx.push(i);
+                        }
                     }
                 }
-                out
+                (ids, map, local_idx)
             }
         };
 
         let n_rows = row_ids.len();
-        let mut id_to_row = HashMap::with_capacity(n_rows);
-        for (i, &id) in row_ids.iter().enumerate() {
-            id_to_row.insert(id, i);
-        }
 
         // Precompute key frequency across all tables so unique keys stay concise while duplicates
         // get clean `<family.short_prefix()>.<key>` disambiguation.
@@ -508,16 +545,20 @@ impl JoinedCatalogStore {
         let mut summaries: Vec<JoinedCatalogSummary> = Vec::with_capacity(tables.len());
 
         for (t_idx, tbl) in tables.iter().enumerate() {
-            let map = &per_table_maps[t_idx];
-            // Precompute mapping: joined_row -> Option<local_row>
-            let mut row_mapping: Vec<Option<usize>> = Vec::with_capacity(n_rows);
+            // Single-HashMap scatter mapping: joined_row -> local_row (usize::MAX if unmatched)
+            let mut row_mapping: Vec<usize> = vec![usize::MAX; n_rows];
             let mut matched_rows = 0usize;
-            for &id in &row_ids {
-                if let Some(&local_idx) = map.get(&id) {
-                    row_mapping.push(Some(local_idx));
-                    matched_rows += 1;
-                } else {
-                    row_mapping.push(None);
+            if t_idx == 0 {
+                row_mapping.copy_from_slice(&primary_local_map);
+                matched_rows = n_rows;
+            } else {
+                for (local_i, &id) in tbl.row_ids.iter().enumerate() {
+                    if let Some(&joined_r) = id_to_row.get(&id) {
+                        if row_mapping[joined_r] == usize::MAX {
+                            row_mapping[joined_r] = local_i;
+                            matched_rows += 1;
+                        }
+                    }
                 }
             }
 
@@ -533,30 +574,32 @@ impl JoinedCatalogStore {
                     final_key = format!("{prefix}{t_idx}.{raw_key}");
                 }
 
+                let src = &col.values;
                 let mut vals = Vec::with_capacity(n_rows);
-                for slot in &row_mapping {
-                    match *slot {
-                        Some(li) if li < col.values.len() => vals.push(col.values[li]),
-                        _ => vals.push(f64::NAN),
+                for &slot in &row_mapping {
+                    if slot < src.len() {
+                        vals.push(src[slot]);
+                    } else {
+                        vals.push(f64::NAN);
                     }
                 }
 
-                let int_vals = col.int_values.as_ref().map(|src| {
+                let int_vals = col.int_values.as_ref().map(|src_i| {
                     row_mapping
                         .iter()
-                        .map(|slot| match *slot {
-                            Some(li) if li < src.len() => src[li],
-                            _ => i64::MIN,
-                        })
+                        .map(|&slot| if slot < src_i.len() { src_i[slot] } else { i64::MIN })
                         .collect::<Vec<i64>>()
                 });
 
-                let str_vals = col.str_values.as_ref().map(|src| {
+                let str_vals = col.str_values.as_ref().map(|src_s| {
                     row_mapping
                         .iter()
-                        .map(|slot| match *slot {
-                            Some(li) if li < src.len() => src[li].clone(),
-                            _ => String::new(),
+                        .map(|&slot| {
+                            if slot < src_s.len() {
+                                src_s[slot].clone()
+                            } else {
+                                String::new()
+                            }
                         })
                         .collect::<Vec<String>>()
                 });

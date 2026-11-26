@@ -13,6 +13,21 @@ export interface AskStudioContext {
   bKpc: number;
   activeTab: string;
   topIons: Array<{ name: string; logN: number }>;
+  sightlineId?: string | null;
+  azimuthDeg?: number;
+  inclinationDeg?: number;
+  activeField?: string;
+  renderMode?: string;
+  mstar?: number;
+  m200c?: number;
+  r200c?: number;
+  sfr?: number;
+  nSightlines?: number;
+  rUV?: number;
+  rEUV?: number;
+  rXray?: number;
+  snr?: number;
+  velWindow?: number;
 }
 
 export interface AskNavigateAction {
@@ -21,9 +36,15 @@ export interface AskNavigateAction {
   openExplainer?: boolean;
 }
 
+export type AskToolHandler = (
+  name: string,
+  input: Record<string, unknown>,
+) => Promise<Record<string, unknown>> | Record<string, unknown>;
+
 export interface AskChatDrawerOptions {
   getContext: () => AskStudioContext;
   onNavigate?: (action: AskNavigateAction) => void;
+  onToolCall?: AskToolHandler;
   onClose?: () => void;
   apiBase?: string;
   fetchImpl?: typeof fetch;
@@ -37,12 +58,41 @@ interface AskReplyAction {
 
 interface AskReplyBlock {
   heading?: string;
+  notice?: string;
+  toolBadges?: string[];
   paragraphs: string[];
   points?: Array<{ label: string; detail: string }>;
   citations?: string[];
   actions?: AskReplyAction[];
   note?: string;
 }
+
+interface ChatQuotaInfo {
+  clientDailyUsed: number;
+  clientDailyLimit: number;
+  globalDailyUsed?: number;
+  globalDailyLimit?: number;
+  burstRemaining?: number;
+  burstLimit?: number;
+  perHourLimit?: number;
+}
+
+type RemoteContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  | { type: 'tool_result'; tool_use_id: string; content: string; is_error?: boolean }
+  | { type: 'thinking'; thinking: string; signature: string }
+  | { type: 'redacted_thinking'; data: string };
+
+interface RemoteMessage {
+  role: 'user' | 'assistant';
+  content: string | RemoteContentBlock[];
+}
+
+type RemoteQueryOutcome =
+  | { kind: 'ok'; reply: AskReplyBlock; nextHistory: RemoteMessage[] }
+  | { kind: 'rate_limited'; status: number; retryAfterSec: number; detail?: string }
+  | { kind: 'unavailable' };
 
 interface IonKnowledgeEntry {
   key: string;
@@ -65,7 +115,8 @@ interface HistoryEntry {
 
 const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
 const MAX_QUESTION_CHARS = 2000;
-const REMOTE_TIMEOUT_MS = 12000;
+const REMOTE_TIMEOUT_MS = 28000;
+const MAX_TOOL_ROUNDS = 4;
 
 export const ASK_STARTER_PROMPTS = [
   'Explain this sightline',
@@ -408,7 +459,7 @@ function describeImpactRegime(scale: string, bKpc: number): string {
 }
 
 function resolveConfiguredApiBase(explicit?: string): string | null {
-  if (explicit && explicit.trim()) {
+  if (explicit !== undefined) {
     return explicit.trim().replace(/\/+$/, '');
   }
   if (typeof window === 'undefined') return null;
@@ -429,15 +480,199 @@ function resolveConfiguredApiBase(explicit?: string): string | null {
   } catch {
     // ignore storage or URL parsing restrictions
   }
+  if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+    return '';
+  }
   return null;
 }
 
+function appendInlineFormatted(target: HTMLElement, text: string): void {
+  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tokenRe.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      target.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith('**') && token.endsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      target.appendChild(strong);
+    } else if (token.startsWith('`') && token.endsWith('`')) {
+      const code = document.createElement('code');
+      code.textContent = token.slice(1, -1);
+      target.appendChild(code);
+    } else {
+      target.appendChild(document.createTextNode(token));
+    }
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    target.appendChild(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function appendMarkdownParagraph(container: HTMLElement, block: string): void {
+  const lines = block
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return;
+
+  let curList: HTMLUListElement | HTMLOListElement | null = null;
+  let curListKind: 'ul' | 'ol' | null = null;
+  let paraBuf: string[] = [];
+
+  const flushPara = () => {
+    if (paraBuf.length === 0) return;
+    const p = document.createElement('p');
+    p.className = 'ask-msg-p';
+    appendInlineFormatted(p, paraBuf.join(' '));
+    container.appendChild(p);
+    paraBuf = [];
+  };
+
+  const flushList = () => {
+    if (curList) {
+      container.appendChild(curList);
+      curList = null;
+      curListKind = null;
+    }
+  };
+
+  for (const line of lines) {
+    const ulMatch = line.match(/^[-*]\s+(.+)$/);
+    const olMatch = line.match(/^\d+[.)]\s+(.+)$/);
+    if (ulMatch) {
+      flushPara();
+      if (curListKind !== 'ul') {
+        flushList();
+        curList = document.createElement('ul');
+        curList.className = 'ask-msg-list';
+        curListKind = 'ul';
+      }
+      const li = document.createElement('li');
+      appendInlineFormatted(li, ulMatch[1]);
+      curList!.appendChild(li);
+    } else if (olMatch) {
+      flushPara();
+      if (curListKind !== 'ol') {
+        flushList();
+        curList = document.createElement('ol');
+        curList.className = 'ask-msg-list';
+        curListKind = 'ol';
+      }
+      const li = document.createElement('li');
+      appendInlineFormatted(li, olMatch[1]);
+      curList!.appendChild(li);
+    } else {
+      flushList();
+      paraBuf.push(line);
+    }
+  }
+  flushPara();
+  flushList();
+}
+
 function buildContextSnapshotPrefix(ctx: AskStudioContext): string {
+  const parts: string[] = [
+    `scale=${ctx.scale}`,
+    `g=${ctx.galaxyName}`,
+    `suite=${ctx.suite}`,
+    `z=${formatRedshift(ctx.redshift)}`,
+    `b=${Number.isFinite(ctx.bKpc) ? ctx.bKpc.toFixed(1) : '0'}kpc`,
+  ];
+  if (ctx.sightlineId) {
+    parts.push(`s=${ctx.sightlineId}`);
+  }
+  if (typeof ctx.azimuthDeg === 'number' && Number.isFinite(ctx.azimuthDeg)) {
+    parts.push(`az=${Math.round(ctx.azimuthDeg)}deg`);
+  }
+  parts.push(`tab=${ctx.activeTab}`);
+  if (ctx.activeField) {
+    parts.push(`field=${ctx.activeField}`);
+  }
+  if (ctx.renderMode) {
+    parts.push(`mode=${ctx.renderMode}`);
+  }
+  if (typeof ctx.mstar === 'number' && Number.isFinite(ctx.mstar)) {
+    parts.push(`logMstar=${ctx.mstar.toFixed(2)}`);
+  }
+  if (typeof ctx.r200c === 'number' && Number.isFinite(ctx.r200c)) {
+    parts.push(`R200c=${Math.round(ctx.r200c)}kpc`);
+  }
+  if (
+    typeof ctx.rUV === 'number' &&
+    typeof ctx.rEUV === 'number' &&
+    typeof ctx.rXray === 'number'
+  ) {
+    parts.push(`R=${Math.round(ctx.rUV)}/${Math.round(ctx.rEUV)}/${Math.round(ctx.rXray)}`);
+  }
+  if (typeof ctx.snr === 'number' && Number.isFinite(ctx.snr)) {
+    parts.push(`snr=${Math.round(ctx.snr)}`);
+  }
   const ionsSummary = sortedTopIons(ctx)
     .slice(0, 6)
     .map((i) => `${i.name}=${formatLogN(i.logN)}`)
     .join(',');
-  return `[page scale=${ctx.scale} g=${ctx.galaxyName} suite=${ctx.suite} z=${formatRedshift(ctx.redshift)} b=${Number.isFinite(ctx.bKpc) ? ctx.bKpc.toFixed(1) : '0'}kpc tab=${ctx.activeTab}${ionsSummary ? ` topIons=${ionsSummary}` : ''}]`;
+  if (ionsSummary) {
+    parts.push(`topIons=${ionsSummary}`);
+  }
+  return `[page ${parts.join(' ')}]`;
+}
+
+function describeToolAction(name: string, input: Record<string, unknown>): string {
+  switch (name) {
+    case 'show_3d': {
+      const species = typeof input.species === 'string' ? input.species : null;
+      const preset = typeof input.preset === 'string' ? input.preset : null;
+      const bits = ['3D View', species, preset].filter(Boolean);
+      return bits.join(' ');
+    }
+    case 'set_view': {
+      const tab = typeof input.tab === 'string' ? input.tab : 'spectra';
+      return `Switched view to ${tab}`;
+    }
+    case 'select_galaxy': {
+      return `Selected ${String(input.id ?? 'target')}`;
+    }
+    case 'select_sightline': {
+      return `Loaded sightline ${String(input.id ?? '')}`.trim();
+    }
+    case 'search_sightlines': {
+      const q = input.query as Record<string, unknown> | undefined;
+      const ion = typeof q?.ion === 'string' ? q.ion : 'sightlines';
+      return `Searched ${ion} sightlines`;
+    }
+    case 'set_instrument':
+      return 'Updated spectrograph';
+    case 'list_galaxies':
+      return 'Queried galaxy catalog';
+    case 'request_sightline':
+      return 'Updated sightline geometry';
+    case 'get_page_state':
+      return 'Read live studio state';
+    default:
+      return name.replace(/_/g, ' ');
+  }
+}
+
+function trimRemoteHistory(messages: RemoteMessage[], maxEntries = 14): RemoteMessage[] {
+  if (messages.length <= maxEntries) return messages;
+  let start = messages.length - maxEntries;
+  while (start < messages.length) {
+    const m = messages[start];
+    if (m.role === 'user') {
+      const isToolResult =
+        Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_result');
+      if (!isToolResult) {
+        return messages.slice(start);
+      }
+    }
+    start += 1;
+  }
+  return [];
 }
 
 function ensureAskDrawerStyles(): void {
@@ -535,12 +770,46 @@ function ensureAskDrawerStyles(): void {
       width: 6px;
       height: 6px;
       border-radius: 999px;
-      background: var(--emerald);
+      background: var(--text-muted);
       flex-shrink: 0;
     }
 
     .ask-mode-dot.is-remote {
-      background: var(--gold);
+      background: var(--emerald);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--emerald) 24%, transparent);
+    }
+
+    .ask-mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .ask-mode-pill.is-remote {
+      color: var(--text-primary);
+    }
+
+    .ask-quota-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 6px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 68%, transparent);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+
+    [data-theme='light'] .ask-quota-pill {
+      background: color-mix(in srgb, var(--bg-canvas) 65%, #ffffff);
+      border-color: var(--border-strong);
+      color: var(--text-secondary);
     }
 
     .ask-header-actions {
@@ -783,6 +1052,35 @@ function ensureAskDrawerStyles(): void {
       color: var(--text-primary);
     }
 
+    .ask-msg-p strong,
+    .ask-msg-list strong {
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .ask-msg-p code,
+    .ask-msg-list code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: color-mix(in srgb, var(--bg-surface-2) 72%, transparent);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .ask-msg-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      color: var(--text-primary);
+    }
+
+    .ask-msg-list li {
+      line-height: 1.48;
+    }
+
     .ask-msg-points {
       display: flex;
       flex-direction: column;
@@ -876,6 +1174,42 @@ function ensureAskDrawerStyles(): void {
       margin: 0;
       font-size: 11.5px;
       color: var(--text-muted);
+    }
+
+    .ask-msg-notice {
+      margin: 0;
+      padding: 6px 9px;
+      border-radius: 8px;
+      border: 1px solid color-mix(in srgb, var(--gold) 42%, var(--border-hairline));
+      background: color-mix(in srgb, var(--gold) 12%, transparent);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    [data-theme='light'] .ask-msg-notice {
+      background: color-mix(in srgb, var(--gold) 14%, #ffffff);
+      border-color: color-mix(in srgb, var(--gold) 52%, var(--border-strong));
+      color: var(--text-primary);
+    }
+
+    .ask-tool-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .ask-tool-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-size: 10.5px;
+      font-weight: 600;
+      line-height: 1.3;
     }
 
     .ask-typing {
@@ -1621,13 +1955,16 @@ export class AskChatDrawer {
 
   private readonly getContext: () => AskStudioContext;
   private readonly onNavigate?: (action: AskNavigateAction) => void;
+  private readonly onToolCall?: AskToolHandler;
   private readonly onClose?: () => void;
   private readonly fetchImpl: typeof fetch;
   private readonly apiBase: string | null;
 
   private contextBannerEl!: HTMLElement;
+  private modePillEl!: HTMLElement;
   private modeDotEl!: HTMLElement;
   private modeLabelEl!: HTMLElement;
+  private quotaBadgeEl!: HTMLElement;
   private logEl!: HTMLElement;
   private emptyEl!: HTMLElement;
   private inputEl!: HTMLTextAreaElement;
@@ -1642,8 +1979,10 @@ export class AskChatDrawer {
   private busy = false;
   private remoteAvailable = false;
   private remoteChecked = false;
+  private quota: ChatQuotaInfo | null = null;
   private openerEl: HTMLElement | null = null;
   private history: HistoryEntry[] = [];
+  private remoteHistory: RemoteMessage[] = [];
 
   constructor(options: AskChatDrawerOptions);
   constructor(
@@ -1664,6 +2003,7 @@ export class AskChatDrawer {
     } else {
       this.getContext = optionsOrGetContext.getContext;
       this.onNavigate = optionsOrGetContext.onNavigate;
+      this.onToolCall = optionsOrGetContext.onToolCall;
       this.onClose = optionsOrGetContext.onClose;
       this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
       this.fetchImpl = optionsOrGetContext.fetchImpl ?? ((...args) => fetch(...args));
@@ -1690,6 +2030,7 @@ export class AskChatDrawer {
       const ctx = this.getContext();
       if (ctx && typeof ctx === 'object') {
         return {
+          ...ctx,
           scale: ctx.scale || 'CGM',
           galaxyName: ctx.galaxyName || 'Active Target',
           suite: ctx.suite || 'TNG50-1',
@@ -1731,12 +2072,22 @@ export class AskChatDrawer {
 
     const subtitle = document.createElement('p');
     subtitle.className = 'ask-drawer-subtitle';
+    this.modePillEl = document.createElement('span');
+    this.modePillEl.className = 'ask-mode-pill';
+    this.modePillEl.setAttribute('data-ask-mode', 'local');
     this.modeDotEl = document.createElement('span');
     this.modeDotEl.className = 'ask-mode-dot';
     this.modeDotEl.setAttribute('aria-hidden', 'true');
     this.modeLabelEl = document.createElement('span');
-    this.modeLabelEl.textContent = 'Local Astrophysics Engine';
-    subtitle.append(this.modeDotEl, this.modeLabelEl);
+    this.modeLabelEl.textContent = 'Local Physics';
+    this.modePillEl.append(this.modeDotEl, this.modeLabelEl);
+
+    this.quotaBadgeEl = document.createElement('span');
+    this.quotaBadgeEl.className = 'ask-quota-pill';
+    this.quotaBadgeEl.setAttribute('data-ask-quota', '');
+    this.quotaBadgeEl.hidden = true;
+
+    subtitle.append(this.modePillEl, this.quotaBadgeEl);
 
     titleGroup.append(title, subtitle);
 
@@ -1989,12 +2340,29 @@ export class AskChatDrawer {
   }
 
   private syncModeIndicator(): void {
-    if (this.remoteAvailable && this.apiBase) {
+    if (this.remoteAvailable && this.apiBase !== null) {
       this.modeDotEl.classList.add('is-remote');
-      this.modeLabelEl.textContent = 'Live Portal Chat + Local Fallback';
+      this.modePillEl.classList.add('is-remote');
+      this.modePillEl.setAttribute('data-ask-mode', 'claude');
+      this.modeLabelEl.textContent = 'Claude AI';
+      if (this.quota && this.quota.clientDailyLimit > 0) {
+        const remaining = Math.max(0, this.quota.clientDailyLimit - this.quota.clientDailyUsed);
+        this.quotaBadgeEl.textContent = `${remaining}/${this.quota.clientDailyLimit} today`;
+        const burstText =
+          typeof this.quota.burstRemaining === 'number' && typeof this.quota.burstLimit === 'number'
+            ? `, burst ${this.quota.burstRemaining}/${this.quota.burstLimit}`
+            : '';
+        this.quotaBadgeEl.title = `Remaining daily Claude AI requests (${this.quota.clientDailyUsed} of ${this.quota.clientDailyLimit} used today${burstText})`;
+        this.quotaBadgeEl.hidden = false;
+      } else {
+        this.quotaBadgeEl.hidden = true;
+      }
     } else {
       this.modeDotEl.classList.remove('is-remote');
-      this.modeLabelEl.textContent = 'Local Astrophysics Engine';
+      this.modePillEl.classList.remove('is-remote');
+      this.modePillEl.setAttribute('data-ask-mode', 'local');
+      this.modeLabelEl.textContent = 'Local Physics';
+      this.quotaBadgeEl.hidden = true;
     }
   }
 
@@ -2034,6 +2402,26 @@ export class AskChatDrawer {
     bubble.className = 'ask-msg ask-msg-bot';
     bubble.setAttribute('data-ask-msg', 'assistant');
 
+    if (reply.notice) {
+      const noticeEl = document.createElement('p');
+      noticeEl.className = 'ask-msg-notice';
+      noticeEl.setAttribute('data-ask-notice', '');
+      noticeEl.textContent = reply.notice;
+      bubble.appendChild(noticeEl);
+    }
+
+    if (reply.toolBadges && reply.toolBadges.length > 0) {
+      const badges = document.createElement('div');
+      badges.className = 'ask-tool-badges';
+      for (const badgeText of reply.toolBadges) {
+        const pill = document.createElement('span');
+        pill.className = 'ask-tool-pill';
+        pill.textContent = badgeText;
+        badges.appendChild(pill);
+      }
+      bubble.appendChild(badges);
+    }
+
     if (reply.heading) {
       const h = document.createElement('h3');
       h.className = 'ask-msg-heading';
@@ -2043,10 +2431,7 @@ export class AskChatDrawer {
 
     for (const para of reply.paragraphs) {
       if (!para.trim()) continue;
-      const p = document.createElement('p');
-      p.className = 'ask-msg-p';
-      p.textContent = para;
-      bubble.appendChild(p);
+      appendMarkdownParagraph(bubble, para);
     }
 
     if (reply.points && reply.points.length > 0) {
@@ -2112,28 +2497,66 @@ export class AskChatDrawer {
 
   private clearConversation(): void {
     this.history = [];
+    this.remoteHistory = [];
     this.logEl.replaceChildren(this.emptyEl);
     this.refreshContextBanner();
     this.inputEl.focus();
   }
 
-  private async probeRemoteEndpoint(): Promise<boolean> {
-    if (!this.apiBase) {
+  private applyQuotaPayload(raw: unknown): void {
+    if (!raw || typeof raw !== 'object') return;
+    const q = raw as Record<string, unknown>;
+    const used = Number(q.client_daily_used);
+    const limit = Number(q.client_daily_limit);
+    if (!Number.isFinite(used) || !Number.isFinite(limit) || limit <= 0) return;
+    this.quota = {
+      clientDailyUsed: Math.max(0, Math.trunc(used)),
+      clientDailyLimit: Math.max(1, Math.trunc(limit)),
+      globalDailyUsed: Number.isFinite(Number(q.global_daily_used))
+        ? Number(q.global_daily_used)
+        : undefined,
+      globalDailyLimit: Number.isFinite(Number(q.global_daily_limit))
+        ? Number(q.global_daily_limit)
+        : undefined,
+      burstRemaining: Number.isFinite(Number(q.burst_remaining))
+        ? Number(q.burst_remaining)
+        : undefined,
+      burstLimit: Number.isFinite(Number(q.burst_limit)) ? Number(q.burst_limit) : undefined,
+      perHourLimit: Number.isFinite(Number(q.per_hour_limit))
+        ? Number(q.per_hour_limit)
+        : undefined,
+    };
+  }
+
+  private async probeRemoteEndpoint(force = false): Promise<boolean> {
+    if (this.apiBase === null) {
       this.remoteAvailable = false;
       this.remoteChecked = true;
+      this.syncModeIndicator();
       return false;
     }
-    if (this.remoteChecked) return this.remoteAvailable;
+    if (this.remoteChecked && !force) return this.remoteAvailable;
     this.remoteChecked = true;
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 2500);
+    const timer = window.setTimeout(() => controller.abort(), 3000);
     try {
-      const res = await this.fetchImpl(`${this.apiBase}/api/health`, {
+      const statusRes = await this.fetchImpl(`${this.apiBase}/api/chat/status`, {
         cache: 'no-store',
         signal: controller.signal,
       });
-      if (res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { chat?: { claude?: boolean } };
+      if (statusRes.ok) {
+        const data = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
+        this.remoteAvailable = Boolean(data.enabled);
+        this.applyQuotaPayload(data);
+        return this.remoteAvailable;
+      }
+
+      const healthRes = await this.fetchImpl(`${this.apiBase}/api/health`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (healthRes.ok) {
+        const data = (await healthRes.json().catch(() => ({}))) as { chat?: { claude?: boolean } };
         this.remoteAvailable = Boolean(data?.chat?.claude);
       } else {
         this.remoteAvailable = false;
@@ -2147,64 +2570,190 @@ export class AskChatDrawer {
     return this.remoteAvailable;
   }
 
-  private async queryRemoteEndpoint(
-    question: string,
-    ctx: AskStudioContext,
-  ): Promise<AskReplyBlock | null> {
-    if (!this.apiBase || !this.remoteAvailable) return null;
+  private async postChatTurn(messages: RemoteMessage[]): Promise<Response> {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
     try {
-      const prefix = buildContextSnapshotPrefix(ctx);
-      const messages = [
-        ...this.history.slice(-8),
-        { role: 'user' as const, content: `${prefix}\n${question}` },
-      ];
-      const res = await this.fetchImpl(`${this.apiBase}/api/chat`, {
+      return await this.fetchImpl(`${this.apiBase}/api/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ messages }),
         signal: controller.signal,
       });
-      if (!res.ok) return null;
-      const payload = (await res.json().catch(() => null)) as {
-        content?: Array<{ type?: string; text?: string }>;
-        answer?: string;
-      } | null;
-      if (!payload) return null;
-
-      let text = '';
-      if (Array.isArray(payload.content)) {
-        text = payload.content
-          .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
-          .map((b) => b.text as string)
-          .join('\n')
-          .trim();
-      } else if (typeof payload.answer === 'string') {
-        text = payload.answer.trim();
-      }
-      if (!text) return null;
-
-      const wantsExplainerAction =
-        /\b(how (are|is).*(spectr|sightline|mock)|synthetic spectr|make.*spectr|salsa|voronoi|ray-?trac|voigt|explainer)\b/i.test(
-          question,
-        );
-      return {
-        paragraphs: text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean),
-        actions: wantsExplainerAction
-          ? [
-              {
-                label: 'Open Interactive Explainer →',
-                action: { openExplainer: true },
-                attr: 'open-explainer',
-              },
-            ]
-          : undefined,
-      };
-    } catch {
-      return null;
     } finally {
       window.clearTimeout(timer);
+    }
+  }
+
+  private async queryRemoteEndpoint(
+    question: string,
+    ctx: AskStudioContext,
+  ): Promise<RemoteQueryOutcome> {
+    if (this.apiBase === null || !this.remoteAvailable) {
+      return { kind: 'unavailable' };
+    }
+
+    const prefix = buildContextSnapshotPrefix(ctx);
+    const working: RemoteMessage[] = [
+      ...trimRemoteHistory(this.remoteHistory, 12),
+      { role: 'user', content: `${prefix}\n${question}` },
+    ];
+    const executedTools: string[] = [];
+
+    try {
+      for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+        const res = await this.postChatTurn(working);
+        if (res.status === 429 || res.status === 503) {
+          const retryHeader = res.headers.get('retry-after');
+          const parsedRetry = retryHeader ? Number.parseInt(retryHeader, 10) : NaN;
+          const retryAfterSec =
+            Number.isFinite(parsedRetry) && parsedRetry > 0
+              ? parsedRetry
+              : res.status === 429
+                ? 30
+                : 5;
+          const errJson = (await res.json().catch(() => null)) as { detail?: string } | null;
+          return {
+            kind: 'rate_limited',
+            status: res.status,
+            retryAfterSec,
+            detail: typeof errJson?.detail === 'string' ? errJson.detail : undefined,
+          };
+        }
+        if (!res.ok) {
+          return { kind: 'unavailable' };
+        }
+
+        const payload = (await res.json().catch(() => null)) as {
+          content?: Array<Record<string, unknown>>;
+          stop_reason?: string | null;
+          answer?: string;
+          quota?: Record<string, unknown>;
+        } | null;
+        if (!payload) return { kind: 'unavailable' };
+
+        if (payload.quota) {
+          this.applyQuotaPayload(payload.quota);
+          this.syncModeIndicator();
+        }
+
+        const blocks: RemoteContentBlock[] = [];
+        if (Array.isArray(payload.content)) {
+          for (const rawBlock of payload.content) {
+            if (!rawBlock || typeof rawBlock !== 'object') continue;
+            const bType = rawBlock.type;
+            if (bType === 'text' && typeof rawBlock.text === 'string') {
+              blocks.push({ type: 'text', text: rawBlock.text });
+            } else if (
+              bType === 'tool_use' &&
+              typeof rawBlock.id === 'string' &&
+              typeof rawBlock.name === 'string' &&
+              rawBlock.input &&
+              typeof rawBlock.input === 'object' &&
+              !Array.isArray(rawBlock.input)
+            ) {
+              blocks.push({
+                type: 'tool_use',
+                id: rawBlock.id,
+                name: rawBlock.name,
+                input: rawBlock.input as Record<string, unknown>,
+              });
+            } else if (
+              bType === 'thinking' &&
+              typeof rawBlock.thinking === 'string' &&
+              typeof rawBlock.signature === 'string'
+            ) {
+              blocks.push({
+                type: 'thinking',
+                thinking: rawBlock.thinking,
+                signature: rawBlock.signature,
+              });
+            } else if (bType === 'redacted_thinking' && typeof rawBlock.data === 'string') {
+              blocks.push({ type: 'redacted_thinking', data: rawBlock.data });
+            }
+          }
+        }
+
+        const toolUseBlocks = blocks.filter(
+          (b): b is Extract<RemoteContentBlock, { type: 'tool_use' }> => b.type === 'tool_use',
+        );
+
+        if (payload.stop_reason === 'tool_use' && toolUseBlocks.length > 0 && round < MAX_TOOL_ROUNDS) {
+          working.push({ role: 'assistant', content: blocks });
+          const toolResults: RemoteContentBlock[] = [];
+          for (const tu of toolUseBlocks) {
+            executedTools.push(describeToolAction(tu.name, tu.input));
+            let resultObj: Record<string, unknown>;
+            let isError = false;
+            if (this.onToolCall) {
+              try {
+                resultObj = await this.onToolCall(tu.name, tu.input);
+              } catch (err) {
+                isError = true;
+                resultObj = {
+                  ok: false,
+                  error: err instanceof Error ? err.message : 'Tool execution failed',
+                };
+              }
+            } else {
+              isError = true;
+              resultObj = { ok: false, error: `Tool ${tu.name} is not wired in this view` };
+            }
+            const serialized = JSON.stringify(resultObj ?? { ok: true }).slice(0, 7800);
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: tu.id,
+              content: serialized,
+              ...(isError ? { is_error: true } : {}),
+            });
+          }
+          working.push({ role: 'user', content: toolResults });
+          this.refreshContextBanner();
+          continue;
+        }
+
+        let text = blocks
+          .filter((b): b is Extract<RemoteContentBlock, { type: 'text' }> => b.type === 'text')
+          .map((b) => b.text)
+          .join('\n\n')
+          .trim();
+        if (!text && typeof payload.answer === 'string') {
+          text = payload.answer.trim();
+        }
+        if (!text) return { kind: 'unavailable' };
+
+        const finalAssistantContent: string | RemoteContentBlock[] =
+          blocks.length > 0 && toolUseBlocks.length === 0 ? blocks : text;
+        working.push({ role: 'assistant', content: finalAssistantContent });
+
+        const wantsExplainerAction =
+          /\b(how (are|is).*(spectr|sightline|mock)|synthetic spectr|make.*spectr|salsa|voronoi|ray-?trac|voigt|explainer)\b/i.test(
+            question,
+          );
+        return {
+          kind: 'ok',
+          reply: {
+            toolBadges: executedTools.length > 0 ? executedTools : undefined,
+            paragraphs: text
+              .split(/\n{2,}/)
+              .map((p) => p.trim())
+              .filter(Boolean),
+            actions: wantsExplainerAction
+              ? [
+                  {
+                    label: 'Open Interactive Explainer →',
+                    action: { openExplainer: true },
+                    attr: 'open-explainer',
+                  },
+                ]
+              : undefined,
+          },
+          nextHistory: trimRemoteHistory(working, 16),
+        };
+      }
+      return { kind: 'unavailable' };
+    } catch {
+      return { kind: 'unavailable' };
     }
   }
 
@@ -2222,8 +2771,8 @@ export class AskChatDrawer {
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('open');
     uisfx.play('popover-open');
-    if (this.apiBase && !this.remoteChecked) {
-      void this.probeRemoteEndpoint();
+    if (this.apiBase !== null) {
+      void this.probeRemoteEndpoint(true);
     }
     requestAnimationFrame(() => {
       if (this.opened) {
@@ -2283,10 +2832,24 @@ export class AskChatDrawer {
 
     let reply: AskReplyBlock | null = null;
     try {
-      if (this.apiBase) {
+      if (this.apiBase !== null) {
         await this.probeRemoteEndpoint();
         if (this.remoteAvailable) {
-          reply = await this.queryRemoteEndpoint(clean, ctx);
+          const outcome = await this.queryRemoteEndpoint(clean, ctx);
+          if (outcome.kind === 'ok') {
+            reply = outcome.reply;
+            this.remoteHistory = outcome.nextHistory;
+          } else if (outcome.kind === 'rate_limited') {
+            const localReply = answerLocally(clean, ctx);
+            const prefix =
+              outcome.status === 429
+                ? `Rate limit reached — retry in ${outcome.retryAfterSec}s.`
+                : `Assistant is busy — retry in ${outcome.retryAfterSec}s.`;
+            reply = {
+              ...localReply,
+              notice: `${prefix} Answered with Local Physics below.`,
+            };
+          }
         }
       }
       if (!reply) {
