@@ -1072,6 +1072,18 @@ fn render_frame_summary(
                 dy.max(1e-30).log10()
             }
             VolumeField::Ksz => snap.electron_density(i) * f64::from(snap.vz_kms[i]),
+            VolumeField::H2 => cgs_core::hih2::cell_n_h2_cm3_br06(
+                nh,
+                temp,
+                f64::from(snap.x_hi[i]),
+                metal,
+                snap.meta.redshift,
+            )
+            .max(1e-30)
+            .log10(),
+            VolumeField::Sfr => cgs_core::hih2::cell_sfr_density_msun_yr_kpc3(snap, i)
+                .max(1e-30)
+                .log10(),
             VolumeField::Ion(ion) => {
                 cgs_core::ionization::ion_number_density(ion, nh, temp, metal, snap.meta.redshift)
                     .max(1e-30)

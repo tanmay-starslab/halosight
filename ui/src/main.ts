@@ -13,6 +13,7 @@ import {
   type AskStudioContext,
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
+import { DiskIsmModal } from './components/DiskIsmModal';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
@@ -850,6 +851,7 @@ function bootstrap(): void {
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
+  let openDiskIsmLab = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -871,6 +873,7 @@ function bootstrap(): void {
     onToggleAsk: () => toggleAskDrawer(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
+    onOpenDiskIsm: () => openDiskIsmLab(),
   });
 
   const showToast = createToastController(root);
@@ -1216,6 +1219,17 @@ function bootstrap(): void {
       store.patch({ hdf5ModalOpen: true });
     },
   });
+
+  const diskIsmModal = new DiskIsmModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+  openDiskIsmLab = () => {
+    store.closeAllModals();
+    scalingExplorerModal.close({ silent: true });
+    diskIsmModal.open();
+  };
 
   const handleAskNavigate = (action: AskNavigateAction): void => {
     if (action.scale) {
@@ -1583,6 +1597,7 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -2055,6 +2070,7 @@ function bootstrap(): void {
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
+      onOpenDiskIsm: () => openDiskIsmLab(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2318,6 +2334,7 @@ function bootstrap(): void {
     shortcutsModal.el,
     explainerModal.el,
     scalingExplorerModal.el,
+    diskIsmModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2612,6 +2629,10 @@ function bootstrap(): void {
         scalingExplorerModal.close();
         return;
       }
+      if (diskIsmModal.isModalOpen()) {
+        diskIsmModal.close();
+        return;
+      }
       if (explainerModal.isOpen()) {
         explainerModal.close();
         return;
@@ -2663,6 +2684,7 @@ function bootstrap(): void {
         exportModal.isOpen() ||
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
+        diskIsmModal.isModalOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2684,6 +2706,7 @@ function bootstrap(): void {
       shortcutsModal.isOpen() ||
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
+      diskIsmModal.isModalOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))

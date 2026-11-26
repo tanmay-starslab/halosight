@@ -37,7 +37,7 @@
 // ------------------------------------------------------------------------------------------------------------------------
 import {initLiquidSeg} from "./liquidtabs.js";   /* CSS-only liquid drop behind the Field and Render mode rows */
 import {lut, cssGradient, NAMES as CMAPS, VEL_NAMES} from "./colormaps.js";
-import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, speciesList, multiMessengerList, MU_ZERO,
+import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, speciesList, multiMessengerList, ismFieldList, MU_ZERO,
   VEL_KEYS, VEL_COMP_KEYS, velocityInfo, velocityList, packVelocity,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js";
 import {TEMET_KEYS, isTemetKey, temetList, temetFieldMeta, computeTemetCube} from "./temet.js";
@@ -158,12 +158,15 @@ const COL_HTML = {nH: "N<sub>H</sub>", T: "⟨T⟩ (n<sub>H</sub>-weighted)", Z:
   Pth: "⟨P<sub>th</sub> / k<sub>B</sub>⟩ (n<sub>H</sub>-weighted)", K: "⟨K⟩ (n<sub>H</sub>-weighted)",
   EM: "∫ n<sub>H</sub>² T<sup>1/2</sup> dl", tcool: "⟨t<sub>cool</sub>⟩ (n<sub>H</sub>-weighted)", Mach: "⟨Mach⟩ (n<sub>H</sub>-weighted)",
   Bmag: "⟨|B|⟩ (n<sub>H</sub>-weighted)", PlasmaBeta: "⟨β = P<sub>th</sub>/P<sub>B</sub>⟩",
-  ComptonY: "⟨dy/dl⟩ (tSZ)", Ksz: "⟨n<sub>e</sub> v<sub>los</sub>⟩ (kSZ)"};
+  ComptonY: "⟨dy/dl⟩ (tSZ)", Ksz: "⟨n<sub>e</sub> v<sub>los</sub>⟩ (kSZ)",
+  H2: "N<sub>H2</sub> (BR06)", SFR: "⟨SFR/V⟩ (n<sub>H</sub>-weighted)"};
 const COL_TXT = {nH: "NH", T: "⟨T⟩ (nH-weighted)", Z: "⟨Z⟩ (nH-weighted)",
   Pth: "⟨Pth/kB⟩ (nH-weighted)", K: "⟨K⟩ (nH-weighted)", EM: "EM", tcool: "⟨tcool⟩ (nH-weighted)", Mach: "⟨Mach⟩ (nH-weighted)",
-  Bmag: "⟨|B|⟩ (nH-weighted)", PlasmaBeta: "⟨Plasma β⟩", ComptonY: "⟨Compton-y⟩", Ksz: "⟨kSZ⟩"};
+  Bmag: "⟨|B|⟩ (nH-weighted)", PlasmaBeta: "⟨Plasma β⟩", ComptonY: "⟨Compton-y⟩", Ksz: "⟨kSZ⟩",
+  H2: "NH2", SFR: "⟨SFR/V⟩"};
 const VOL_HTML = {nH: "n<sub>H</sub>", Pth: "P<sub>th</sub> / k<sub>B</sub>", K: "K", EM: "n<sub>H</sub>² T<sup>1/2</sup>", tcool: "t<sub>cool</sub>", Mach: "Mach",
-  Bmag: "|B|", PlasmaBeta: "Plasma β", ComptonY: "dy/dl (tSZ)", Ksz: "n<sub>e</sub> v<sub>los</sub> (kSZ)"};
+  Bmag: "|B|", PlasmaBeta: "Plasma β", ComptonY: "dy/dl (tSZ)", Ksz: "n<sub>e</sub> v<sub>los</sub> (kSZ)",
+  H2: "n<sub>H2</sub>", SFR: "SFR / V"};
 const isIon = k => ION_KEYS.includes(k);
 /* vel3d: the five velocity views (vizdata VEL_VIEWS). Default window ±VEL_W km/s (0..VEL_W for |v| and σ_los), the
    slider from VEL_WMIN to the encoding's V; the weight is n_H unless the Weight control names an ion */
@@ -560,7 +563,8 @@ async function create(app, opts = {}) {
 
   /* ---- DOM: the stage (el, moved between the full host and the thumbnail) and the control column (ctlBox) ---- */
   const MM_SPEC = multiMessengerList(manifest);
-  const SPEC = [...speciesList(cfg.ions, manifest), ...temetList(manifest), ...MM_SPEC, ...velocityList(manifest)], specOf = k => SPEC.find(x => x.key === k);
+  const ISM_SPEC = ismFieldList(manifest);
+  const SPEC = [...speciesList(cfg.ions, manifest), ...temetList(manifest), ...MM_SPEC, ...ISM_SPEC, ...velocityList(manifest)], specOf = k => SPEC.find(x => x.key === k);
   const VELI = velocityInfo(manifest);   // vel3d: null with an old manifest (the Velocity buttons are then disabled)
   { const vc = document.getElementById("methods-vcap"); if (vc && VELI?.V) vc.textContent = `±${Math.round(VELI.V)} km/s`; }   // the methods text names the clip from the manifest
   const el = document.createElement("div"); el.className = "v3d";
@@ -625,10 +629,12 @@ async function create(app, opts = {}) {
   const MM_TIP = {Bmag: "Magnetic field magnitude |B| in microgauss",
     PlasmaBeta: "Thermal-to-magnetic pressure ratio β = Pth / PB",
     ComptonY: "Thermal Sunyaev-Zel'dovich Compton-y rate dy/dl",
-    Ksz: "Kinetic Sunyaev-Zel'dovich electron momentum density n_e v_los"};
+    Ksz: "Kinetic Sunyaev-Zel'dovich electron momentum density n_e v_los",
+    H2: "Molecular hydrogen number density n_H2 via Blitz & Rosolowsky (2006) pressure partitioning",
+    SFR: "Star formation rate volume density SFR/V in Msun yr^-1 kpc^-3"};
   const fieldTip = (x, m, u) => { if (!x.available) return x.reason || "not available";
     if (x.group === "vel") return VEL_TIP[x.key] || x.long;
-    if (x.group === "mm") { const base = MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
+    if (x.group === "mm" || x.group === "ism") { const base = MM_TIP[x.key] || x.long; return u ? `${base}, ${pretty(u)}` : base; }
     if (x.group === "temet") {
       if (!u) return TEMET_TIP[x.key] || x.long;
       const nm = m === "integral" ? (TEMET_COL[x.key] || x.long) : m === "emission" ? `${x.spoken} surface brightness` : (TEMET_TIP[x.key] || x.long);
@@ -641,7 +647,7 @@ async function create(app, opts = {}) {
     return `${name}, ${pretty(u)}`; };
   const radio = (x, name) => `<label${x.group === "ion" ? ` class="v3c-ion" style="--ic:${x.color};--icd:${x.color_dark}"` : ""}>` +
     `<input type="radio" name="${name}" value="${x.key}" data-testid="v3-species-${x.key}"${x.available ? "" : " disabled"} aria-label="${escH(x.spoken || x.label)}" data-tip="${escH(fieldTip(x))}">` +
-    `<span>${x.group === "ion" ? "<i></i>" : ""}${x.group === "vel" || x.group === "temet" || x.group === "mm" ? x.html : escH(x.label)}</span></label>`;   // vel/temet/mm html: our own constant (vizdata)
+    `<span>${x.group === "ion" ? "<i></i>" : ""}${x.group === "vel" || x.group === "temet" || x.group === "mm" || x.group === "ism" ? x.html : escH(x.label)}</span></label>`;   // vel/temet/mm/ism html: our own constant (vizdata)
   const ctlBox = document.createElement("div"); ctlBox.className = "v3c"; ctlBox.id = "v3-ctl"; ctlBox.setAttribute("role", "group"); ctlBox.setAttribute("aria-label", "3D view settings");
   /* ux/3d-layout: fixed card places. Column A holds Field, View, Layers; column B holds Mode, Transfer function, Pick ray, so
      what opens with Volume sits below the clicked button. The page lays the columns out (page.css); data-tab names each
@@ -657,7 +663,8 @@ async function create(app, opts = {}) {
       <div id="v3-species" role="radiogroup" aria-label="Field"><span class="k">Gas</span><div class="v3c-seg">${SPEC.filter(x => x.group === "gas").map(x => radio(x, "v3-species")).join("")}</div>
         <span class="k">Ions</span><div class="v3c-ions">${SPEC.filter(x => x.group === "ion").map(x => radio(x, "v3-species")).join("")}</div>
         <span class="k">TEMET</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "temet").map(x => radio(x, "v3-species")).join("")}</div>${MM_SPEC.length ? `
-        <span class="k">Multi-Messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}
+        <span class="k">Multi-Messenger</span><div class="v3c-seg mm">${MM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}${ISM_SPEC.length ? `
+        <span class="k">Molecular &amp; SFR</span><div class="v3c-seg two">${ISM_SPEC.map(x => radio(x, "v3-species")).join("")}</div>` : ""}
         <span class="k">Velocity</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "vel").map(x => radio(x, "v3-species")).join("")}</div></div>
       <div class="v3c-row" id="v3-lo-row"><label for="v3-lo">low</label><input id="v3-lo" type="range" step="0.1" data-tip="Bottom of the colour scale, log10 of the field"><output id="v3-lo-o" for="v3-lo"></output></div>
       <div class="v3c-row" id="v3-hi-row"><label for="v3-hi">high</label><input id="v3-hi" type="range" step="0.1" data-tip="Top of the colour scale, log10 of the field"><output id="v3-hi-o" for="v3-hi"></output></div>

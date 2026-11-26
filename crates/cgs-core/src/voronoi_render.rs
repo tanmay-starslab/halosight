@@ -53,6 +53,10 @@ pub enum VoronoiField {
     ComptonY,
     /// Exact Voronoi LOS-integrated kinetic SZ temperature shift `Delta T_kSZ` [uK] (signed).
     Ksz,
+    /// Projected molecular hydrogen column density `log10(N_H2 / cm^-2)` via BR06 partitioning.
+    H2,
+    /// Projected star formation rate surface density `log10(Sigma_SFR / (Msun yr^-1 kpc^-2))`.
+    Sfr,
 }
 
 impl VoronoiField {
@@ -75,6 +79,8 @@ impl VoronoiField {
             "plasmabeta" | "plasma_beta" | "beta" => Some(Self::PlasmaBeta),
             "comptony" | "compton_y" | "y" | "tsz" => Some(Self::ComptonY),
             "ksz" | "k_sz" | "ne_vlos" => Some(Self::Ksz),
+            "h2" | "nh2" | "n_h2" | "molecular_h2" => Some(Self::H2),
+            "sfr" | "sfrd" | "sfr_density" | "sigma_sfr" => Some(Self::Sfr),
             _ => None,
         }
     }
@@ -91,6 +97,8 @@ impl VoronoiField {
             Self::PlasmaBeta => "plasma_beta",
             Self::ComptonY => "compton_y",
             Self::Ksz => "ksz",
+            Self::H2 => "h2",
+            Self::Sfr => "sfr",
         }
     }
 
@@ -106,6 +114,8 @@ impl VoronoiField {
             Self::PlasmaBeta => "log10(Pth/PB)",
             Self::ComptonY => "log10(y)",
             Self::Ksz => "uK",
+            Self::H2 => "log10(cm^-2)",
+            Self::Sfr => "log10(Msun yr^-1 kpc^-2)",
         }
     }
 
@@ -999,7 +1009,10 @@ fn trace_voronoi_bisector_accum(
     }
 
     let scalar = match field {
-        VoronoiField::ColumnDensityNh | VoronoiField::ComptonY => {
+        VoronoiField::ColumnDensityNh
+        | VoronoiField::ComptonY
+        | VoronoiField::H2
+        | VoronoiField::Sfr => {
             if acc_num > 0.0 && acc_num.is_finite() {
                 acc_num.log10() as f32
             } else {
@@ -1087,6 +1100,17 @@ fn accumulate_segment(
                 + (snapshot.vz_kms[cid] as f64) * dir[2];
             let db = -(SIGMA_T_CM2 / C_CMS) * ne * (v_los * 1.0e5) * dl_cm;
             *acc_num += db * T_CMB_K * 1.0e6;
+        }
+        VoronoiField::H2 => {
+            let t = (snapshot.temp_k[cid] as f64).max(10.0);
+            let z = (snapshot.metallicity_zsun[cid] as f64).max(1e-4);
+            let x_hi = snapshot.x_hi[cid] as f64;
+            let n_h2 = crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, snapshot.meta.redshift);
+            *acc_num += n_h2 * dl_cm;
+        }
+        VoronoiField::Sfr => {
+            let sfr_dens = crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid);
+            *acc_num += sfr_dens * dl_kpc;
         }
         VoronoiField::SliceDensity | VoronoiField::SliceTemp => {}
     }
