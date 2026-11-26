@@ -1,85 +1,158 @@
 <div align="center">
 
-<img src="assets/brand/logo-lockup.svg" alt="Cosmic Gas Studio — Multiphase Astrophysics Engine" width="520">
+<img src="assets/brand/logo-lockup.svg" alt="Cosmic Gas Studio — Multiphase Astrophysics Engine" width="500">
+
+**Real-time 3D volumetric astrophysics workstation and 16-ion radiative-transfer observatory — pure Rust (`cgs-core`), WebGL2/WebGPU, and Tauri 2.0.**
+
+<sub>Pure Rust + WebGL2 | Explorer &amp; Research Modes | 901 Simulated Objects | 25+ Astrophysics Labs | CLOUDY c17.03 / c23.01 | MIT License</sub>
 
 <br>
 
-<img src="assets/brand/badges.svg" alt="Pure Rust cgs-core | WebGL2 and Tauri 2.0 | 901 Real Objects | 16-Ion CLOUDY and Voigt | MIT License" width="760">
-
-<br>
-
-<a href="#overview">Overview</a> | <a href="#gallery">Gallery</a> | <a href="#desktop-releases">Download</a> | <a href="#capabilities">Capabilities</a> | <a href="#architecture">Architecture</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#quick-start">Quick Start</a> | <a href="docs/README.md">Docs</a>
+<a href="#two-modes-one-engine">Modes</a> | <a href="#across-six-orders-of-magnitude">Scale Ladder</a> | <a href="#observatory-gallery">Observatory</a> | <a href="#core-capabilities">Capabilities</a> | <a href="#architecture">Architecture</a> | <a href="#benchmarks">Benchmarks</a> | <a href="#quick-start">Quick Start</a> | <a href="#desktop-releases">Download</a> | <a href="docs/README.md">Docs</a>
 
 </div>
 
 <br>
 
-<img src="assets/brand/hero.svg" alt="Cosmic Gas Studio schematic: 3D multiphase galactic gas halo pierced by a quasar sightline linked to 16-ion FP64 Voigt absorption profiles." width="100%">
+<div align="center">
+<img src="docs/readme/media/fire2_orbit_zoom.gif" alt="Real-time 3D volumetric orbit and zoom into a simulated FIRE-2 spiral galaxy (m12f) in Cosmic Gas Studio" width="100%">
+<br>
+<sub><i>Real-time 3D volumetric orbit and zoom into a simulated FIRE-2 spiral galaxy (<code>m12f</code>) — powered by pure-Rust <code>cgs-core</code> and WebGL2.</i></sub>
+</div>
 
-> **Physics Contract.** Every 3D volume, sightline column density, Voigt profile, lensing map, nebular emission line, and dust SED in Cosmic Gas Studio derives directly from hosted simulation cubes or local snapshot cells via exact SALSA Voronoi ray-stepping, CLOUDY c17.03 / c23.01 lookup tables, and FP64 Weideman Voigt quadrature — synthetic benchmark presets are always labeled explicitly and never presented as cosmological runs.
+<br>
 
----
-
-## Overview
-
-**Cosmic Gas Studio** is a pure-Rust astrophysical compute engine (`cgs-core`), Tokio/Axum HTTP+WebSocket workstation server (`cgs-server`), headless CLI (`cgs-cli`), and 256³ WebGL2/WebGPU + Tauri 2.0 desktop application (`ui/`, `src-tauri/`) for interactive 3D volumetric exploration, 16-ion absorption-line spectroscopy, and **18 specialized astrophysics labs** across **four cosmic scales**: **ISM**, **CGM**, **ICM**, and **IGM**.
-
-Whether inspecting a 31 AU molecular filament, casting a quasar sightline through a 2M-cell IllustrisTNG halo, connecting to a remote Slurm/PBS/LSF HPC cluster, comparing TNG50-1 against FIRE-2 and SIMBA-100, or probing a 303 Mpc cosmological volume, Cosmic Gas Studio links 3D raymarching, Jdaviz/Specviz LM Voigt fitting, JWST/ALMA BPT &amp; Dust SEDs, CARTA/DS9 2D inspection, GlueViz linked brushing, gravitational lensing, and IVOA VOTable/SAMP interoperability into one responsive workstation. All first-party code is **MIT-licensed** (`Copyright (c) 2026 Tanmay Singh (StarsLab)`).
-
-**4 Cosmic Scales (31 AU to 303 Mpc) | 901 Real Simulated Objects | 18 Flagship Labs | 16 UV/EUV/X-Ray Ions | CLOUDY c17.03 &amp; c23.01 | IVOA VOTable 1.4 &amp; SAMP 1.3**
-
-### Three Steps to Your First Sightline
-
-| | Step | What Happens |
-| :---: | :--- | :--- |
-| <img src="assets/icons/galaxy.svg" alt="Select Object" width="24"> | **1. Pick an Object or Drop a Snapshot** | Browse 901 real simulated objects (`ISM`, `CGM`, `ICM`, `IGM`) in the Object Rail (`[`) or open any local HDF5, multi-file snapdir, FITS 3D cube, or NPZ volume. |
-| <img src="assets/icons/voronoi.svg" alt="Aim Sightline" width="24"> | **2. Aim a 3D Quasar Sightline** | `Shift+Click` anywhere on the WebGL2 gas halo (or drag an ROI marquee with `B`) to step exact Voronoi bisectors and stream real or on-the-fly spectra. |
-| <img src="assets/icons/spectrum.svg" alt="Measure Kinematics" width="24"> | **3. Brush, Measure & Export** | Hover any velocity channel or $T$–$n_{\mathrm{H}}$ parcel to highlight it in 3D, drag velocity calipers for $W_r$, $\Delta v_{90}$, and $\log_{10} N_{\mathrm{AOD}}$, and export LaTeX tables or 2x Retina figures. |
+> **Physics Contract.** Every 3D volume, sightline column density, Voigt profile, lensing map, X-ray microcalorimeter spectrum, and nebular SED derives directly from hosted simulation cubes or local snapshot cells via exact SALSA Voronoi ray-stepping, CLOUDY c17.03 / c23.01 lookup tables, and FP64 Weideman Voigt quadrature — synthetic benchmark presets are always explicitly labeled and never presented as cosmological runs.
 
 ---
 
-## Gallery
+## Two Modes, One Engine
 
-Real captures of the shipped Cosmic Gas Studio workstation across Obsidian Dark and Alabaster Light themes.
+Switch seamlessly between **Explorer Mode** (distraction-free guided 3D discovery for outreach, teaching, and rapid visual browsing) and **Research Mode** (full multi-panel spectroscopy, 25+ astrophysics labs, and live Python/Jupyter scripting) in one click with zero reload.
 
 <table>
 <tr>
-<td align="center" width="33%">
-<b>Obsidian Dark Workstation</b><br>
-<img src="docs/readme/studio-dark.png" alt="Cosmic Gas Studio Obsidian Dark split 3D and 16-ion spectra view" width="320" loading="lazy"><br>
-<sub>Split 3D WebGL2 raymarcher and 16-ion Voigt spectra.</sub>
+<td align="center" width="50%">
+<b>Explorer Mode — Guided 3D Discovery</b><br><br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/explorer-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/readme/explorer-light.png">
+  <img src="docs/readme/explorer-dark.png" alt="Cosmic Gas Studio Explorer Mode showing a full-bleed 3D spiral galaxy halo, plain-English layer pills, starlight beam readout, and What Am I Seeing story card" width="100%">
+</picture>
+<sub>Full-bleed 3D gas &amp; stars, plain-English layers, Starlight Beam &amp; 60s guided tour.</sub>
 </td>
-<td align="center" width="33%">
-<b>CLOUDY c17.03 Phase &amp; Radial</b><br>
-<img src="docs/readme/analysis-cloudy-phase.png" alt="Radial column density profile and T-nH phase diagram with exact CLOUDY c17.03 contours" width="320" loading="lazy"><br>
-<sub>Radial N(b) envelopes and exact CLOUDY f_ion contours.</sub>
+<td align="center" width="50%">
+<b>Research Mode — Full Astrophysics Observatory</b><br><br>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/readme/studio-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/readme/studio-light.png">
+  <img src="docs/readme/studio-dark.png" alt="Cosmic Gas Studio Research Mode showing split 3D WebGL2 raymarching linked to 16-ion FP64 Voigt absorption spectra on TNG50-1 Subhalo 488530" width="100%">
+</picture>
+<sub>Split 3D WebGL2 raymarching linked to 16-ion FP64 Voigt spectra &amp; 901-object Atlas.</sub>
 </td>
-<td align="center" width="33%">
-<b>3D ROI Probe &amp; 16-Ion Bundle</b><br>
-<img src="docs/readme/thor-roi-bundle.png" alt="Interactive 3D ROI marquee probe showing 3D cell histograms and n x n 16-ion sightline bundles" width="320" loading="lazy"><br>
-<sub>3D cell histograms and parallel n x n sightline bundles.</sub>
+</tr>
+</table>
+
+<table>
+<tr>
+<td align="center" width="50%">
+<img src="docs/readme/media/explorer_to_research.gif" alt="Live transition from Explorer Mode Gas Density to Temperature layer and instant toggle into Research Mode with zero reload" width="100%">
+<br>
+<sub><b>Instant Mode Handoff:</b> Switch visual layers (<i>Gas Density</i> to <i>Temperature</i>) in Explorer Mode, then toggle directly into Research Mode with zero reload.</sub>
+</td>
+<td align="center" width="50%">
+<img src="docs/readme/media/tng50_sightline_spectra.gif" alt="TNG50-1 Subhalo 488530 3D halo orbiting while sweeping quasar sightlines at b = 35, 75, and 125 kpc with live 16-ion Voigt absorption spectra" width="100%">
+<br>
+<sub><b>Live Quasar Sightline Sweep (TNG50-1):</b> Rotate the 3D halo while stepping impact parameters (<i>b</i> = 35, 75, 125 kpc) with instant 16-ion Voigt synthesis.</sub>
+</td>
+</tr>
+</table>
+
+---
+
+## Across Six Orders of Magnitude
+
+Explore real cosmological and idealized simulations spanning from individual protostellar cores to the large-scale intergalactic cosmic web in one unified coordinate and radiative-transfer framework:
+
+| Cosmic Scale | Physical Extent | Representative Suites | Key Physics &amp; Observables |
+| :--- | :--- | :--- | :--- |
+| **Sub-pc GMC** | ~10 AU to 20 pc | `STARFORGE` / `SILCC` | Individual star formation, protostellar jets, H II bubbles, dense molecular filaments |
+| **ISM** | 10 pc to 5 kpc | `TIGRESS` / `FIRE-2` / `Athena++` | Clustered-SN superbubbles, HI–H₂ balance (`BR06`/`K13`), JWST/ALMA BPT &amp; dust SEDs |
+| **CGM** | 10 to 500 kpc | `TNG50-1` / `FIRE-2` / `SIMBA` / `Auriga` | Multiphase halos, 16-ion UV/EUV Voigt sightlines, CLOUDY MCMC, FRB dispersion halos |
+| **ICM** | 0.5 to 10 Mpc | `TNG-Cluster` / `Perseus (XRISM)` | 50 MK plasma, Fe-K microcalorimeter turbulence, thermal/kinematic SZ, gravitational lensing |
+| **IGM &amp; EoR** | 10 to 303 Mpc | `TNG300` / `TNG100` / `DESI` / `21 cm EoR` | Lyα forest 1D flux power spectrum $P_{\mathrm{1D}}(k)$, cosmic web filaments, 21 cm bubble tomography |
+
+---
+
+## Observatory Gallery
+
+Six of Cosmic Gas Studio's **25+ interactive astrophysics labs**, each powered by native Rust kernels with publication-ready ApJ LaTeX, CSV, VOTable, and 2× Retina figure export:
+
+<table>
+<tr>
+<td align="center" width="33.3%">
+<b>Bayesian Photoionization &amp; MCMC</b><br>
+<img src="docs/readme/lab-bayesian-mcmc.png" alt="Bayesian Photoionization and MCMC Absorber Lab showing 6-parameter posterior corner plot with CLOUDY c23.01 grid and Bayes factor evidence" width="100%" loading="lazy"><br>
+<sub>Censored multi-ion inference, CLOUDY c23.01 &amp; $\Delta \ln Z$.</sub>
+</td>
+<td align="center" width="33.3%">
+<b>XRISM Resolve Fe-K &amp; SZ Lab</b><br>
+<img src="docs/readme/lab-xrism-sz.png" alt="XRISM Resolve 5 eV Fe-K microcalorimeter spectroscopy, resonance scattering, and thermal/kinematic SZ lab" width="100%" loading="lazy"><br>
+<sub>5 eV Fe XXV/XXVI resonance scattering, Compton-$y$ &amp; $b_{\mathrm{HSE}}$.</sub>
+</td>
+<td align="center" width="33.3%">
+<b>Dark Matter Halos &amp; SPARC RAR</b><br>
+<img src="docs/readme/lab-dm-sparc.png" alt="Dark Matter Halo and SPARC Lab comparing NFW, Einasto, Core-NFW, and Burkert rotation curves and Radial Acceleration Relation" width="100%" loading="lazy"><br>
+<sub>NFW / Einasto / Core-NFW / Burkert fits &amp; SPARC RAR.</sub>
+</td>
+</tr>
+<tr>
+<td align="center" width="33.3%">
+<b>FRB Tomography &amp; Missing Baryons</b><br>
+<img src="docs/readme/lab-frb-macquart.png" alt="FRB Tomography and Missing-Baryons Lab showing localized Macquart DM-z relation and cosmic dispersion PDF" width="100%" loading="lazy"><br>
+<sub>Macquart $\mathrm{DM}(z)$, FLIMFLAM/DSA-110 bursts &amp; $P(\Delta)$.</sub>
+</td>
+<td align="center" width="33.3%">
+<b>Substructure, TBTF &amp; Satellite Planes</b><br>
+<img src="docs/readme/lab-substructure-planes.png" alt="Substructure and Satellites Lab showing SHMF, Too-Big-to-Fail circular velocities, and interactive 3D satellite plane anisotropy" width="100%" loading="lazy"><br>
+<sub>SHMF, Too-Big-to-Fail $V_{\mathrm{circ}}(r_{1/2})$ &amp; 3D Pawlowski planes.</sub>
+</td>
+<td align="center" width="33.3%">
+<b>Live Python &amp; Jupyter Console</b><br>
+<img src="docs/readme/lab-jupyter-console.png" alt="Live Python and Jupyter Console drawer running cgs_client v2.0 Voigt fit with inline matplotlib plot next to 3D TNG50 galaxy" width="100%" loading="lazy"><br>
+<sub><code>cgs_client v2.0</code>, live plots &amp; 1-click <code>.ipynb</code> macro export.</sub>
 </td>
 </tr>
 </table>
 
 <details>
-<summary><b>More real views (Alabaster Light, Command Palette, 5-Case Spectrum Explainer)</b></summary>
+<summary><b>More Flagship Labs (Universal Multi-Code Importer, Cosmic Rays &amp; Fermi-LAT, High-z IGM &amp; 21 cm EoR, Engine Profiler)</b></summary>
 
 <br>
 
 <table>
 <tr>
-<td align="center" width="33%">
-<b>Alabaster Light Theme</b><br>
-<img src="docs/readme/studio-light.png" alt="Cosmic Gas Studio Alabaster Light theme" width="320" loading="lazy">
+<td align="center" width="50%">
+<b>Universal Multi-Code Simulation Importer</b><br>
+<img src="docs/readme/lab-universal-importer.png" alt="Universal Multi-Code Simulation Importer inspecting a SWIFT EAGLE halo with automatic schema and physical unit mapping" width="100%" loading="lazy"><br>
+<sub>Pure-Rust fingerprinting &amp; unit mapping for SWIFT, Gadget-4, RAMSES, Enzo, Tipsy &amp; ECSV.</sub>
 </td>
-<td align="center" width="33%">
-<b>Command Palette (Cmd+K)</b><br>
-<img src="docs/readme/studio-command-palette.png" alt="Fuzzy Command Palette across 901 objects, fields, and actions" width="320" loading="lazy">
+<td align="center" width="50%">
+<b>Cosmic Ray Transport &amp; Fermi-LAT Feedback</b><br>
+<img src="docs/readme/lab-cosmic-rays.png" alt="Cosmic Ray Transport and Non-Thermal Feedback Studio showing diffusion, Alfven streaming, and radial CR pressure support" width="100%" loading="lazy"><br>
+<sub>Diffusion vs. Alfvén streaming, $P_{\mathrm{CR}}/P_{\mathrm{th}}$ support &amp; $\gamma$-ray calorimetry.</sub>
 </td>
-<td align="center" width="33%">
-<b>5-Case Spectrum Explainer</b><br>
-<img src="docs/readme/spectrum-explainer.png" alt="5-case interactive radiative-transfer spectrum explainer" width="320" loading="lazy">
+</tr>
+<tr>
+<td align="center" width="50%">
+<b>High-<i>z</i> IGM Lyα <i>P</i><sub>1D</sub>(<i>k</i>) &amp; 21 cm EoR</b><br>
+<img src="docs/readme/lab-igm-eor.png" alt="High-z IGM Lyman-alpha 1D flux power spectrum and 21 cm Epoch of Reionization observatory benchmarked against DESI EDR and eBOSS" width="100%" loading="lazy"><br>
+<sub>DESI EDR &amp; eBOSS DR14 benchmarks, thermal state $(T_0, \gamma)$ &amp; 21 cm wedge.</sub>
+</td>
+<td align="center" width="50%">
+<b>Performance &amp; BVH Memory Profiler</b><br>
+<img src="docs/readme/lab-perf-profiler.png" alt="Performance and Memory Profiler Studio displaying 10.89x BVH multi-sightline ray query speedup at 205 Mcells/s across Rayon threads" width="100%" loading="lazy"><br>
+<sub>Morton Z-order flat BVH micro-benchmarks, RSS telemetry &amp; streaming HDF5 planner.</sub>
 </td>
 </tr>
 </table>
@@ -88,81 +161,64 @@ Real captures of the shipped Cosmic Gas Studio workstation across Obsidian Dark 
 
 ---
 
-## Desktop Releases
+## Core Capabilities
 
-Standalone native desktop installers bundle the pure-Rust `cgs-core` engine, embedded `cgs-server` with local SSD Hugging Face caching, the unified WebGL2 3D + Spectra UI, and all 901 catalog entries — no Rust or Python toolchain required. Download the latest release from [GitHub Releases](https://github.com/tanmay-starslab/cosmic-gas-studio/releases) or use `File -> Check for Updates...` in-app.
-
-| Platform | Architecture | Installer Format |
-| :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`aarch64` — M1/M2/M3/M4) | `.dmg` |
-| **macOS** | Intel (`x86_64`) | `.dmg` |
-| **Windows** | 64-bit (`x86_64`) | `.msi` & NSIS `-setup.exe` |
-| **Linux** | 64-bit (`x86_64`) | `.AppImage`, `.deb` & `.rpm` |
-
-> **macOS First Launch:** Release `.dmg` builds are currently ad-hoc signed rather than Apple-notarized. After dragging **Cosmic Gas Studio.app** into `/Applications`, run once in Terminal:
-> ```bash
-> xattr -cr "/Applications/Cosmic Gas Studio.app"
-> ```
-
----
-
-## Capabilities
-
-Cosmic Gas Studio organizes **18 flagship astrophysics labs** under 5 crisp categories in the top **`Labs`** menu (`Spectroscopy & Fitting`, `ISM, Disks & Multi-Messenger`, `Dynamics, Clusters & Lensing`, `Comparison, Brushing & Movies`, and `Workflow, Compute & Interop`):
-
-| | Capability | Technical Details |
+| | Area | Highlights |
 | :---: | :--- | :--- |
-| <img src="assets/icons/voronoi.svg" alt="" width="24"> | **256³ WebGL2/WebGPU 5-Level 3D &amp; 16-NN Stars** | 5-level nested (`L0–L4`) `256³` volumetric raymarcher with proportional LOD zoom, adaptive 16-NN `PartType4` `StellarHsml` rendering + Lupton `asinh` stars &amp; 5 dust laws, 5 transfer functions (THOR phases, Nelson+16 shells, 2D gradient clouds), depth-slab clipping, Orthographic/Perspective camera, and native Voronoi super-resolution / adaptive clipmap. |
-| <img src="assets/icons/simulation.svg" alt="" width="24"> | **Open Simulation, Remote HPC &amp; TNG Search** | Load single HDF5 files, multi-file `snapdir_*` directories, shard-0 auto-stitched runs (AREPO/TNG, GIZMO/FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++), pure-Rust FITS 2D/3D/4D cubes, NPZ, and `.cgs-snap`. Connect directly to **Remote SSH &amp; HPC Clusters** (Slurm / PBS / LSF) or query the **IllustrisTNG 39-Field Multi-Category Search Builder** with SubLink merger trees. |
-| <img src="assets/icons/spectrum.svg" alt="" width="24"> | **Jdaviz/Specviz LM Voigt, AOD &amp; 16-Ion Spectra** | Exact 40-term FP64 Weideman (1994) Voigt synthesis across `HI 1216` through `FeXVII 15.01`, damped Levenberg-Marquardt multi-component &amp; joint-multiplet Voigt fitting with covariance errors and AIC/BIC, Apparent Optical Depth (AOD) profiles, continuum normalization, aligned Velocity Stack, `Shift+Drag` calipers, Voigt Curve of Growth, and 1-click ApJ LaTeX tables. |
-| <img src="assets/icons/cloudy.svg" alt="" width="24"> | **JWST/ALMA Nebular &amp; SED, Disk/ISM &amp; Radio** | Resolved BPT/WHAN emission diagnostics (`Kewley+01`, `Kauffmann+03`, `Schawinski+07`), PP04/Marino+13/R23 metallicity gradients, Draine &amp; Li+07 energy-balanced UV–mm Dust SEDs with JWST/ALMA filters, Disk Kinematics &amp; HI–H₂ (`BR06`/`K13`/`GK11` + Kennicutt-Schmidt), Radio Synchrotron &amp; HI 21 cm (BTFR/SPARC), and X-Ray Microcalorimeter (`XRISM`/`Athena`/`LEM`) + CLOUDY c17.03 / c23.01 LUTs. |
-| <img src="assets/icons/galaxy.svg" alt="" width="24"> | **Lensing, Phase-Space, Shocks &amp; Cosmic Web** | 2D FFT weak/strong **Gravitational Lensing** ($\Sigma \to \kappa, \gamma, \Delta\Sigma(R)$ + mock arcs) &amp; NFW escape-caustic / Rhee+17 **Phase-Space Infall**, 3D Mach Shocks, Ram-Pressure Stripping &amp; X-Ray Cavities, Optical Morphology (`Gini/M20`, `CAS`, Sérsic) &amp; T-Web Cosmic Web, plus SubLink Merger Tree History. |
-| <img src="assets/icons/compare.svg" alt="" width="24"> | **Multi-Sim Compare, CARTA/DS9, GlueViz &amp; Movies** | Virial- or kpc-matched **Multi-Sim Comparison Studio** (residual maps, phase-space JSD, ion covering fractions), **CARTA/DS9 2D Inspector** (regions, PV slices, WCS, `.reg` I/O), **GlueViz Linked Brushing &amp; Lasso** (composable cross-view subsets + 3D mask volumes), 3D ROI `n×n` bundles, Time-Series &amp; Subbox Movie Studio, and `/ws/live` Python JSON-RPC 2.0. |
-| <img src="assets/icons/chat.svg" alt="" width="24"> | **VO Interop, Publication Math, Settings &amp; Ask AI** | **IVOA VOTable 1.4**, **SAMP 1.3** hub broadcast (TOPCAT/Aladin/DS9), fingerprinted **`.cgs.json` Session Bundles**, **Auto-BibTeX** citation generator, Publication Figure Composer, **Publication Math Typography** (`STIX Two Math`), **Studio Settings (`⌘,`)**, Universal Tooltips, and context-aware **Ask Cosmic Gas Studio** (`A`) + 5-Case Spectrum Explainer. |
+| <img src="assets/icons/voronoi.svg" alt="" width="24"> | **Explorer ↔ Research &amp; 5-Level 3D Engine** | Instant **Explorer ↔ Research** mode toggle (`Shift+E`), 5-level nested (`L0–L4`) `256³` WebGL2/WebGPU volumetric raymarcher with adaptive 16-NN `PartType4` stars, Lupton `asinh` dust lanes, native Voronoi super-resolution, depth-slab clipping, and Orthographic/Perspective projection. |
+| <img src="assets/icons/spectrum.svg" alt="" width="24"> | **25+ Specialized Astrophysics Labs** | 16-ion FP64 Weideman Voigt synthesis &amp; Jdaviz/Specviz LM fitting, **Bayesian CLOUDY MCMC**, **XRISM Resolve Fe-K &amp; SZ**, **Dark Matter / SPARC**, **FRB Macquart Tomography**, **Substructure &amp; 3D Satellite Planes**, **Cosmic Rays / Fermi-LAT**, **High-<i>z</i> IGM &amp; 21 cm EoR**, **Gravitational Lensing**, **JWST/ALMA BPT &amp; Dust SEDs**, **Multi-Sim Compare**, **CARTA/DS9 2D Inspector**, and **GlueViz Linked Brushing**. |
+| <img src="assets/icons/simulation.svg" alt="" width="24"> | **Universal Multi-Code Simulation Importer** | Pure-Rust format fingerprinting, cosmological unit conversion, and live schema mapping for **SWIFT**, **Gadget-4 / AREPO (IllustrisTNG)**, **GIZMO (FIRE-2 / SIMBA)**, **RAMSES**, **Enzo / FOGGIE**, **Tipsy / ChaNGa**, **Astropy ECSV**, multi-file `snapdir_*` HDF5, and pure-Rust 2D/3D/4D **FITS** cubes. |
+| <img src="assets/icons/cli.svg" alt="" width="24"> | **Live Python / Jupyter &amp; `.ipynb` Compiler** | Built-in **Live Python &amp; Jupyter Console** (`cgs_client v2.0` over `/ws/live` JSON-RPC 2.0) with inline Matplotlib output, ParaView-style **Pipeline Macro Recorder**, and one-click executable **Jupyter Notebook (`.ipynb` nbformat 4.5)** compilation. |
+| <img src="assets/icons/galaxy.svg" alt="" width="24"> | **Remote HPC Clusters &amp; TNG Search** | Connect directly to **Remote SSH &amp; HPC Clusters** (**Slurm / PBS / LSF**) for server-side streaming of terabyte-scale snapshots, or query the **IllustrisTNG 39-Field Multi-Category Search Builder** with SubLink merger trees. |
+| <img src="assets/icons/export.svg" alt="" width="24"> | **IVOA Interop &amp; Publication Exports** | **IVOA VOTable 1.4**, **SAMP 1.3** hub broadcast (TOPCAT / Aladin / DS9), **Live IVOA TAP / ADQL** observational archive cross-matching (SIMBAD / VizieR / MAST / Gaia DR3), fingerprinted `.cgs.json` sessions, **Auto-BibTeX**, ApJ LaTeX tables, and 2× Retina figures. |
 
 ---
 
 ## Architecture
 
-Cosmic Gas Studio separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum workstation server (`cgs-server`) and the zero-framework TypeScript + WebGL2 shell (`ui/`). See [ARCHITECTURE.md](ARCHITECTURE.md) for invariants, binary contracts (`CGS1`, `TNGS`, `cloudy_ions_16.bin`, `.cgs-idx`), and ADRs.
+Cosmic Gas Studio cleanly separates pure-Rust astrophysical kernels (`cgs-core`, zero compile-time `libhdf5-dev` dependency) from the Tokio/Axum workstation server (`cgs-server`) and the zero-framework TypeScript + WebGL2/WebGPU shell (`ui/`). See [ARCHITECTURE.md](ARCHITECTURE.md) for invariants (C1–C6), binary wire contracts (`CGS1`, `TNGS`, `cloudy_ions_16.bin`, `.cgs-idx`), and ADRs.
 
 <div align="center">
 <img src="assets/diagrams/architecture.svg" alt="Cosmic Gas Studio four-tier architecture diagram" width="960">
 <br><sub>Source: <code>assets/diagrams/architecture.mmd</code></sub>
 </div>
 
-### Radiative-Transfer Physics Pipeline
+<details>
+<summary><b>Radiative-Transfer Physics Pipeline &amp; Linked Brushing Bridge</b></summary>
+
+<br>
 
 <div align="center">
 <img src="assets/diagrams/physics-pipeline.svg" alt="Six-stage radiative-transfer pipeline from snapshot to Voigt kinematics" width="960">
 <br><sub>Source: <code>assets/diagrams/physics-pipeline.mmd</code> | Linked brushing architecture: <code>assets/diagrams/brushing-bridge.svg</code></sub>
 </div>
 
+</details>
+
 ---
 
 ## Benchmarks
 
-Measured on release builds (`cargo build --release --workspace`, LTO `thin`, 8 CPU cores) against live `cgs-server` endpoints and real simulation datasets:
+Measured on release builds (`cargo build --release --workspace`, LTO `thin`) against live `cgs-server` endpoints and real simulation datasets:
 
-| Operation | Dataset / Scope | Measured Latency |
+| Operation | Dataset / Scope | Measured Performance |
 | :--- | :--- | ---: |
+| **BVH Multi-Sightline Ray Query** (Morton Z-order flat BVH) | 64 parallel sightlines across Rayon worker threads | **`10.89×` speedup (`205 Mcells/s`)** |
+| **SALSA Voronoi Ray Cast** (`POST /api/ray/cast`) | 2,028,706-cell TNG50-1 HDF5 cutout (`512` samples) | **`1.01 ms`** |
+| **16-Ion FP64 Weideman Voigt Synthesis** | 2,028,706-cell TNG50-1 cutout (`501` velocity pixels) | **`58.06 ms`** |
 | **SSD HF Cache Proxy Hit** (`X-CGS-Cache: HIT`) | Repeat cube &amp; TNGS sightline fetches | **`< 1 ms`** |
-| **Cached Server Telemetry** (`GET /api/telemetry`) | 10 s TTL-cached RSS, disk cache &amp; perf counters | **`0.19 ms`** |
 | **Simulation Header Inspect** (`POST /api/simulation/inspect`) | Multi-file FIRE-2 snapdir, FITS 3D cube, 31 GB SIMBA | **`2–75 ms`** |
 | **Native Voronoi Super-Res Preview** | Live multi-resolution unstructured gas cell render | **`33.5 ms`** |
-| **SALSA Voronoi Ray Cast** (`POST /api/ray/cast`) | 2,028,706-cell TNG50-1 HDF5 cutout (`512` samples) | **`1.01 ms`** |
-| **16-Ion FP64 Weideman Voigt Synthesis** | 2,028,706-cell TNG50-1 cutout (`501` vel. pixels) | **`58.06 ms`** |
-| **KD-Tree Build** (`kiddo` 3D index) | 100k `demo-cgm` / 2.03M TNG50-1 cutout | **`32.5 ms` / `637.2 ms`** |
 | **On-Demand $N^3$ TEMET Voxelizer** (`Pth`, `K`, `EM`, `tcool`, `Mach`, `SB`) | `demo-cgm` $128^3$ / TNG50 2.03M $128^3$ | **`103–127 ms` / `477–679 ms`** |
 
 ---
 
 ## Quick Start
 
-**Prerequisites:** Rust 1.85+ (`cargo`), Node.js 22+ (`npm`), and optionally Python 3 (`numpy`, `h5py` for native `.hdf5`/`.h5` bridge; `playwright` for QA).
+**Prerequisites:** Rust 1.85+ (`cargo`), Node.js 22+ (`npm`), and optionally Python 3 (`numpy`, `h5py` for native `.hdf5`/`.h5` streaming; `playwright` for visual QA).
 
 ```bash
-# 1. Install frontend deps & build release binaries + UI bundle
+# 1. Install frontend dependencies & build release binaries + UI bundle
 make setup
 
 # 2. Launch the workstation server on http://127.0.0.1:8790 (preloads demo-cgm)
@@ -175,7 +231,7 @@ make check
 ### Headless CLI (`cgs-cli`)
 
 ```bash
-# Cast a 3D SALSA Voronoi sightline and emit a publication-ready LaTeX kinematics table
+# Cast a 3D SALSA Voronoi sightline and emit a publication-ready ApJ LaTeX table
 ./target/release/cgs raycast \
   --snapshot demo-cgm \
   --origin 25,0,-200 --direction 0,0,1 --length 400 \
@@ -186,25 +242,43 @@ See [Makefile](Makefile) for `make test`, `make qa`, `make bench`, `make desktop
 
 ---
 
+## Desktop Releases
+
+Standalone native desktop installers bundle the pure-Rust `cgs-core` engine, embedded `cgs-server` with local SSD Hugging Face caching, the unified WebGL2 3D + Spectra UI, and all 901 catalog entries — no Rust or Python toolchain required. Download from [GitHub Releases](https://github.com/tanmay-starslab/cosmic-gas-studio/releases) or use `File -> Check for Updates...` in-app.
+
+| Platform | Architecture | Installer Format |
+| :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`aarch64` — M1/M2/M3/M4) | `.dmg` |
+| **macOS** | Intel (`x86_64`) | `.dmg` |
+| **Windows** | 64-bit (`x86_64`) | `.msi` &amp; NSIS `-setup.exe` |
+| **Linux** | 64-bit (`x86_64`) | `.AppImage`, `.deb` &amp; `.rpm` |
+
+> **macOS First Launch:** Release `.dmg` builds are currently ad-hoc signed rather than Apple-notarized. After dragging **Cosmic Gas Studio.app** into `/Applications`, run once in Terminal:
+> ```bash
+> xattr -cr "/Applications/Cosmic Gas Studio.app"
+> ```
+
+---
+
 ## Documentation Hub
 
 | Document | Audience &amp; Scope |
 | :--- | :--- |
 | [docs/README.md](docs/README.md) | Audience-routed documentation index |
-| [docs/GUIDE.md](docs/GUIDE.md) | Interactive user guide, keyboard shortcuts, 901-object catalog, 3D layers &amp; analysis |
+| [docs/GUIDE.md](docs/GUIDE.md) | Interactive user guide, Explorer &amp; Research workflows, shortcuts &amp; 901-object catalog |
 | [docs/API.md](docs/API.md) | Complete REST HTTP &amp; WebSocket (`/ws/telemetry`, `/ws/live`) API reference |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System invariants (C1–C6), crate/UI map, binary wire contracts &amp; ADRs 1–7 |
-| [USEOFDATA.md](USEOFDATA.md) | ApJ/JOSS provenance, simulation DOIs, CLOUDY c17.03 quantization &amp; physical limits |
+| [USEOFDATA.md](USEOFDATA.md) | ApJ/JOSS provenance, simulation DOIs, CLOUDY c17.03 / c23.01 quantization &amp; limits |
 | [DEMO.md](DEMO.md) | Timed 2-minute AAS / referee conference demo script &amp; click sequence |
-| [docs/QA.md](docs/QA.md) | 62-step Playwright visual regression, accessibility &amp; SSD cache QA harness |
-| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom-first fixes for macOS Gatekeeper, HDF5 bridge, WebGL2, and port conflicts |
+| [docs/QA.md](docs/QA.md) | Automated Playwright visual regression, accessibility &amp; SSD cache QA harness |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Symptom-first fixes for macOS Gatekeeper, HDF5 bridge, WebGL2 &amp; port conflicts |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Developer workflow, repo invariants (`portals/` sync, zero middle dots) &amp; PR checklist |
 
 ---
 
 ## Citation &amp; License
 
-If Cosmic Gas Studio contributes to your research, please cite the software via [CITATION.cff](CITATION.cff) alongside the underlying simulation suites and CLOUDY c17.03 detailed in [USEOFDATA.md](USEOFDATA.md):
+If Cosmic Gas Studio contributes to your research, please cite the software via [CITATION.cff](CITATION.cff) alongside the underlying simulation suites and CLOUDY tables documented in [USEOFDATA.md](USEOFDATA.md):
 
 ```bibtex
 @software{Singh2026CosmicGasStudio,
@@ -218,4 +292,4 @@ If Cosmic Gas Studio contributes to your research, please cite the software via 
 }
 ```
 
-**License:** MIT License (`Copyright (c) 2026 Tanmay Singh (StarsLab)`). See [LICENSE](LICENSE) for full license terms and third-party simulation data attributions.
+**License:** MIT License (`Copyright (c) 2026 Tanmay Singh (StarsLab)`). See [LICENSE](LICENSE) for full terms and third-party simulation data attributions.
