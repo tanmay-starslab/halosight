@@ -60,6 +60,7 @@ export interface TopHeaderActions {
   onOpenJwstAlma?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenMlPhaseSpace?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
 }
@@ -346,6 +347,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-scaling-explorer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Scaling Relations Explorer</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ml-phase-space">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>ML Phase-Space &amp; Anomaly Studio</span></span>
                     </button>
                   </div>
                 </div>
@@ -1068,6 +1072,9 @@ export class TopHeader {
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-ml-phase-space':
+        this.actions.onOpenMlPhaseSpace?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
