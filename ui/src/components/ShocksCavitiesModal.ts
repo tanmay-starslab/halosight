@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
@@ -1163,30 +1164,30 @@ export class ShocksCavitiesModal {
       this.bodyEl.innerHTML = `
         <div class="sc-kpi-row">
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Total Dissipation E_diss</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${fmtSci(d.e_diss_total_erg_s)} erg/s</span></div>
+            <span class="sc-kpi-k">${formatMathHtml('Total Dissipation E_diss')}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`${fmtSci(d.e_diss_total_erg_s)} erg/s`)}</span></div>
             <span class="sc-kpi-sub">${d.num_shock_cells.toLocaleString()} shock cells (${(d.shock_volume_fraction * 100).toFixed(2)}% vol)</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Internal Shocks (1.3 &le; M &lt; 5)</span>
+            <span class="sc-kpi-k">${formatMathHtml('Internal Shocks (1.3 ≤ M < 5)')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_internal * 100).toFixed(1)}%</span></div>
-            <span class="sc-kpi-sub">${fmtSci(d.e_diss_internal_erg_s)} erg/s (${d.num_internal_cells} cells)</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_internal_erg_s)} erg/s`)} (${d.num_internal_cells} cells)</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Virial Accretion (M &ge; 5)</span>
+            <span class="sc-kpi-k">${formatMathHtml('Virial Accretion (M ≥ 5)')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_accretion * 100).toFixed(1)}%</span></div>
-            <span class="sc-kpi-sub">${fmtSci(d.e_diss_accretion_erg_s)} erg/s (${d.num_accretion_cells} cells)</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_accretion_erg_s)} erg/s`)} (${d.num_accretion_cells} cells)</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Peak Mach / Mean v_s</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">M = ${d.mach_peak.toFixed(2)}</span></div>
-            <span class="sc-kpi-sub">Mean v_s ${Math.round(d.v_shock_mean_kms)} km/s | CR eff ${(d.mean_cr_efficiency * 100).toFixed(1)}%</span>
+            <span class="sc-kpi-k">${formatMathHtml('Peak Mach / Mean v_s')}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`M = ${d.mach_peak.toFixed(2)}`)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`Mean v_s ${Math.round(d.v_shock_mean_kms)} km/s`)} | CR eff ${(d.mean_cr_efficiency * 100).toFixed(1)}%</span>
           </div>
         </div>
         <div class="sc-split-main">
           <div class="sc-panel">
             <div class="sc-panel-head">
-              <span class="sc-panel-title">Kang+07 Shock Dissipation Spectrum dE_diss / d log10 M_s</span>
+              <span class="sc-panel-title">${formatMathHtml('Kang+07 Shock Dissipation Spectrum dE_diss / d log10 M_s')}</span>
               <span class="sc-panel-meta">${d.elapsed_ms.toFixed(1)} ms</span>
             </div>
             <div class="sc-canvas-wrap">
@@ -1230,19 +1231,19 @@ export class ShocksCavitiesModal {
       this.bodyEl.innerHTML = `
         <div class="sc-kpi-row">
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Stripping Radius R_strip</span>
+            <span class="sc-kpi-k">${formatMathHtml('Stripping Radius R_strip')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${d.r_strip_kpc.toFixed(2)} kpc</span></div>
-            <span class="sc-kpi-sub">Disk gas R_90 = ${d.r90_gas_kpc.toFixed(1)} kpc</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`Disk gas R_90 = ${d.r90_gas_kpc.toFixed(1)} kpc`)}</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Stripped Gas Fraction f_strip</span>
+            <span class="sc-kpi-k">${formatMathHtml('Stripped Gas Fraction f_strip')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_strip * 100).toFixed(1)}%</span></div>
-            <span class="sc-kpi-sub">M_disk,gas ${fmtSci(d.total_disk_gas_mass_msun, 2)} Msun</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`M_disk,gas ${fmtSci(d.total_disk_gas_mass_msun, 2)} Msun`)}</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Ambient Ram Pressure P_ram</span>
+            <span class="sc-kpi-k">${formatMathHtml('Ambient Ram Pressure P_ram')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${fmtSci(d.p_ram_dyn_cm2, 2)}</span></div>
-            <span class="sc-kpi-sub">dyn cm^-2 (n=${fmtSci(d.n_env_cm3, 1)}, v=${Math.round(d.v_rel_kms)} km/s)</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`dyn cm^-2 (n=${fmtSci(d.n_env_cm3, 1)}, v=${Math.round(d.v_rel_kms)} km/s)`)}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Jellyfish RPS Score</span>
@@ -1250,14 +1251,14 @@ export class ShocksCavitiesModal {
               <span class="sc-kpi-v">${d.jellyfish_score.toFixed(0)} / 100</span>
               <span class="sc-pill ${pillClass}">${escapeHtml(d.jellyfish_class)}</span>
             </div>
-            <span class="sc-kpi-sub">Tail align cos = ${d.tail_alignment_cos.toFixed(2)} (${d.tail_alignment_deg.toFixed(0)} deg)</span>
+            <span class="sc-kpi-sub">Tail align cos = ${d.tail_alignment_cos.toFixed(2)} (${d.tail_alignment_deg.toFixed(0)}°)</span>
           </div>
         </div>
         <div class="sc-split-main">
           <div class="sc-panel">
             <div class="sc-panel-head">
               <span class="sc-panel-title">Gunn &amp; Gott (1972) Restoring Pressure vs Ram Pressure</span>
-              <span class="sc-panel-meta">R_strip = ${d.r_strip_kpc.toFixed(2)} kpc</span>
+              <span class="sc-panel-meta">${formatMathHtml(`R_strip = ${d.r_strip_kpc.toFixed(2)} kpc`)}</span>
             </div>
             <div class="sc-canvas-wrap">
               <canvas class="sc-canvas" data-canvas="rps-profile"></canvas>
@@ -1266,7 +1267,7 @@ export class ShocksCavitiesModal {
           <div class="sc-right-col">
             <div class="sc-panel" style="flex: 1.15 1 0;">
               <div class="sc-panel-head">
-                <span class="sc-panel-title">Gas-Tail Dipole vs Downwind (-v_rel) Compass</span>
+                <span class="sc-panel-title">${formatMathHtml('Gas-Tail Dipole vs Downwind (−v_rel) Compass')}</span>
                 <span class="sc-panel-meta">offset ${d.tail_offset_kpc.toFixed(1)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
@@ -1277,11 +1278,11 @@ export class ShocksCavitiesModal {
               <table class="sc-table">
                 <thead>
                   <tr>
-                    <th>R (kpc)</th>
-                    <th>Sigma_*</th>
-                    <th>Sigma_gas</th>
-                    <th>P_rest</th>
-                    <th>P_ram/P_rest</th>
+                    <th>${formatMathHtml('R (kpc)')}</th>
+                    <th>${formatMathHtml('Sigma_*')}</th>
+                    <th>${formatMathHtml('Sigma_gas')}</th>
+                    <th>${formatMathHtml('P_rest')}</th>
+                    <th>${formatMathHtml('P_ram/P_rest')}</th>
                   </tr>
                 </thead>
                 <tbody>${rowsHtml}</tbody>
@@ -1324,29 +1325,29 @@ export class ShocksCavitiesModal {
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Detected AGN Cavities</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${d.cavities.length} bubbles</span></div>
-            <span class="sc-kpi-sub">Threshold &lt; -${d.sigma_thresh.toFixed(1)} sigma (${d.map_size}x${d.map_size} map)</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`Threshold < −${d.sigma_thresh.toFixed(1)} sigma (${d.map_size}×${d.map_size} map)`)}</span>
           </div>
           <div class="sc-kpi-card">
-            <span class="sc-kpi-k">Total Enthalpy E_cav = 4PV</span>
+            <span class="sc-kpi-k">${formatMathHtml('Total Enthalpy E_cav = 4PV')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${fmtSci(d.total_enthalpy_erg, 2)} erg</span></div>
-            <span class="sc-kpi-sub">Relativistic plasma gamma = 4/3</span>
+            <span class="sc-kpi-sub">${formatMathHtml('Relativistic plasma gamma = 4/3')}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Total Mechanical Jet Power</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${fmtSci(d.total_jet_power_erg_s, 2)} erg/s</span></div>
-            <span class="sc-kpi-sub">Sound-crossing age t_cs = R / c_s</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`${fmtSci(d.total_jet_power_erg_s, 2)} erg/s`)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml('Sound-crossing age t_cs = R / c_s')}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Azimuthal Beta-Model Fit</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">r_c=${d.beta_fit.rc_kpc.toFixed(1)} kpc</span></div>
-            <span class="sc-kpi-sub">beta = ${d.beta_fit.beta.toFixed(2)} | R^2 = ${d.beta_fit.r2_log.toFixed(3)}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`r_c=${d.beta_fit.rc_kpc.toFixed(1)} kpc`)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`beta = ${d.beta_fit.beta.toFixed(2)} | R^2 = ${d.beta_fit.r2_log.toFixed(3)}`)}</span>
           </div>
         </div>
         <div class="sc-cav-layout">
           <div class="sc-cav-maps">
             <div class="sc-panel">
               <div class="sc-panel-head">
-                <span class="sc-panel-title">Soft X-Ray Surface Brightness S_X (0.5-2 keV)</span>
+                <span class="sc-panel-title">${formatMathHtml('Soft X-Ray Surface Brightness S_X (0.5-2 keV)')}</span>
                 <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
@@ -1355,8 +1356,8 @@ export class ShocksCavitiesModal {
             </div>
             <div class="sc-panel">
               <div class="sc-panel-head">
-                <span class="sc-panel-title">${this.cavityResMode === 'sigma' ? 'Beta-Model Residual Significance (S_X - S_beta) / sigma' : 'Unsharp-Masked Residual Map'}</span>
-                <span class="sc-panel-meta">Cavity contours &lt; -${d.sigma_thresh.toFixed(1)}&sigma;</span>
+                <span class="sc-panel-title">${this.cavityResMode === 'sigma' ? formatMathHtml('Beta-Model Residual Significance (S_X − S_beta) / sigma') : 'Unsharp-Masked Residual Map'}</span>
+                <span class="sc-panel-meta">Cavity contours &lt; &minus;${d.sigma_thresh.toFixed(1)}&sigma;</span>
               </div>
               <div class="sc-canvas-wrap">
                 <canvas class="sc-canvas" data-canvas="cav-residual"></canvas>
@@ -1369,13 +1370,13 @@ export class ShocksCavitiesModal {
                 <tr>
                   <th>ID</th>
                   <th>Centroid (x, y) kpc</th>
-                  <th>R_cav (kpc)</th>
+                  <th>${formatMathHtml('R_cav (kpc)')}</th>
                   <th>(a, b) kpc</th>
-                  <th>Vol (kpc^3)</th>
-                  <th>P_th (erg/cm^3)</th>
-                  <th>E_cav = 4PV (erg)</th>
-                  <th>t_age (Myr)</th>
-                  <th>P_cav (erg/s)</th>
+                  <th>${formatMathHtml('Vol (kpc^3)')}</th>
+                  <th>${formatMathHtml('P_th (erg/cm^3)')}</th>
+                  <th>${formatMathHtml('E_cav = 4PV (erg)')}</th>
+                  <th>${formatMathHtml('t_age (Myr)')}</th>
+                  <th>${formatMathHtml('P_cav (erg/s)')}</th>
                   <th>Peak Sig</th>
                 </tr>
               </thead>
@@ -1475,9 +1476,7 @@ export class ShocksCavitiesModal {
       ctx.stroke();
       ctx.fillStyle = mutedCol;
       ctx.font = `10px ${UI_MONO}`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`1e${yt}`, padL - 6, py);
+      drawMathText(ctx, `10^{${yt}}`, padL - 6, py, { align: 'right', baseline: 'middle' });
     }
 
     const machTicks = [1.5, 2, 3, 5, 10, 20, 50];
@@ -1565,27 +1564,23 @@ export class ShocksCavitiesModal {
     // Regime labels
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.fillStyle = light ? '#b45309' : '#fcd34d';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText('Internal Feedback / Merger (M < 5)', padL + 7, padT + 6);
+    drawMathText(ctx, 'Internal Feedback / Merger (M < 5)', padL + 7, padT + 6, { align: 'left', baseline: 'top' });
 
     ctx.fillStyle = light ? '#6d28d9' : '#d8b4fe';
-    ctx.textAlign = 'right';
-    ctx.fillText('Virial Accretion (M >= 5)', padL + pw - 7, padT + 6);
+    drawMathText(ctx, 'Virial Accretion (M ≥ 5)', padL + pw - 7, padT + 6, { align: 'right', baseline: 'top' });
 
     // Axis titles
     ctx.fillStyle = textCol;
     ctx.font = `600 10.5px ${UI_SANS}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('Rankine-Hugoniot Shock Mach Number M_s', padL + pw * 0.5, h - 4);
+    drawMathText(ctx, 'Rankine-Hugoniot Shock Mach Number M_s', padL + pw * 0.5, h - 4, {
+      align: 'center',
+      baseline: 'bottom',
+    });
 
     ctx.save();
     ctx.translate(13, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText('dE_diss / d log10 M_s [erg/s]', 0, 0);
+    drawMathText(ctx, 'dE_diss / d log_10 M_s [erg s^-1]', 0, 0, { align: 'center', baseline: 'top' });
     ctx.restore();
   }
 
@@ -1753,9 +1748,7 @@ export class ShocksCavitiesModal {
       ctx.stroke();
       ctx.fillStyle = mutedCol;
       ctx.font = `10px ${UI_MONO}`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(`1e${yt}`, padL - 6, py);
+      drawMathText(ctx, `10^{${yt}}`, padL - 6, py, { align: 'right', baseline: 'middle' });
     }
 
     const rStep = rMax > 25 ? 5 : 4;
@@ -1808,13 +1801,13 @@ export class ShocksCavitiesModal {
 
       const ramRight = xStrip < padL + pw * 0.58;
       ctx.fillStyle = light ? '#b91c1c' : '#fca5a5';
-      ctx.font = `600 10px ${UI_MONO}`;
-      ctx.textAlign = ramRight ? 'right' : 'left';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(
-        `P_ram = ${fmtSci(data.p_ram_dyn_cm2, 2)} dyn/cm^2`,
+      ctx.font = `600 10px ${UI_SANS}`;
+      drawMathText(
+        ctx,
+        `P_ram = ${fmtSci(data.p_ram_dyn_cm2, 2)} dyn cm^-2`,
         ramRight ? padL + pw - 7 : padL + 7,
         Math.max(padT + 14, yRam - 5),
+        { align: ramRight ? 'right' : 'left', baseline: 'bottom' },
       );
     }
 
@@ -1839,8 +1832,8 @@ export class ShocksCavitiesModal {
 
     // R_strip badge placed cleanly beside the vertical line (zero overlap)
     const badgeTxt = `R_strip = ${data.r_strip_kpc.toFixed(2)} kpc`;
-    ctx.font = `700 10.5px ${UI_MONO}`;
-    const bw = ctx.measureText(badgeTxt).width + 12;
+    ctx.font = `700 10.5px ${UI_SANS}`;
+    const bw = measureMathText(ctx, badgeTxt).width + 14;
     const placeRight = xStrip + 7 + bw <= padL + pw - 4;
     const bx = placeRight
       ? Math.max(padL + 4, xStrip + 7)
@@ -1851,25 +1844,25 @@ export class ShocksCavitiesModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(bx, padT + 5, bw, 18);
     ctx.fillStyle = light ? '#92400e' : '#fde68a';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(badgeTxt, bx + bw * 0.5, padT + 14);
+    drawMathText(ctx, badgeTxt, bx + bw * 0.5, padT + 14, { align: 'center', baseline: 'middle' });
 
     // Stripped zone label
     if (padL + pw - xStrip > 72) {
       ctx.fillStyle = light ? '#991b1b' : '#fca5a5';
       ctx.font = `600 10px ${UI_SANS}`;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText('Stripped Zone (P_ram > P_rest)', padL + pw - 7, padT + ph - 6);
+      drawMathText(ctx, 'Stripped Zone (P_ram > P_rest)', padL + pw - 7, padT + ph - 6, {
+        align: 'right',
+        baseline: 'bottom',
+      });
     }
 
     // Legend for restoring pressure
     ctx.fillStyle = light ? '#0369a1' : '#7dd3fc';
     ctx.font = `600 10px ${UI_SANS}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('P_rest(R) = 2 pi G Sigma_* Sigma_gas', padL + 7, padT + ph - 6);
+    drawMathText(ctx, 'P_rest(R) = 2 pi G Sigma_* Sigma_gas', padL + 7, padT + ph - 6, {
+      align: 'left',
+      baseline: 'bottom',
+    });
 
     ctx.strokeStyle = axisCol;
     ctx.lineWidth = 1;
@@ -1877,16 +1870,15 @@ export class ShocksCavitiesModal {
 
     ctx.fillStyle = textCol;
     ctx.font = `600 10.5px ${UI_SANS}`;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('Disk Galactocentric Radius R [kpc]', padL + pw * 0.5, h - 4);
+    drawMathText(ctx, 'Disk Galactocentric Radius R [kpc]', padL + pw * 0.5, h - 4, {
+      align: 'center',
+      baseline: 'bottom',
+    });
 
     ctx.save();
     ctx.translate(13, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText('Pressure [dyn cm^-2]', 0, 0);
+    drawMathText(ctx, 'Pressure [dyn cm^-2]', 0, 0, { align: 'center', baseline: 'top' });
     ctx.restore();
   }
 
@@ -1955,20 +1947,23 @@ export class ShocksCavitiesModal {
 
     // Legend on right side of compass
     const lx = cx + rad + 14;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
     ctx.font = `700 10.5px ${UI_SANS}`;
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
-    ctx.fillText('Tail Dipole u_tail', lx, cy - 36);
+    drawMathText(ctx, 'Tail Dipole u_tail', lx, cy - 36, { align: 'left', baseline: 'top' });
     ctx.fillStyle = light ? '#b45309' : '#fbbf24';
-    ctx.fillText('Downwind -v_rel', lx, cy - 18);
+    drawMathText(ctx, 'Downwind −v_rel', lx, cy - 18, { align: 'left', baseline: 'top' });
 
-    ctx.font = `600 11px ${UI_MONO}`;
+    ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillStyle = textCol;
-    ctx.fillText(`cos(theta) = ${data.tail_alignment_cos.toFixed(2)}`, lx, cy + 6);
+    drawMathText(ctx, `cos(theta) = ${data.tail_alignment_cos.toFixed(2)}`, lx, cy + 6, {
+      align: 'left',
+      baseline: 'top',
+    });
     ctx.fillStyle = mutedCol;
     ctx.font = `10px ${UI_MONO}`;
-    ctx.fillText(`angle = ${data.tail_alignment_deg.toFixed(1)} deg`, lx, cy + 24);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`angle = ${data.tail_alignment_deg.toFixed(1)}°`, lx, cy + 24);
   }
 
   private drawCavityRawMap(canvas: HTMLCanvasElement, data: XrayCavityResult): void {

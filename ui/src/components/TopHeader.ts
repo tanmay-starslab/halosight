@@ -2,6 +2,7 @@ import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
 import type { LayoutMode, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
@@ -206,7 +207,7 @@ export class TopHeader {
                 <span class="menu-check" data-check="dust"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-virial">
-                <span>Virial R₂₀₀c Shell</span>
+                <span>${formatMathHtml('Virial R_200c Shell')}</span>
                 <span class="menu-check" data-check="virialShell"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-sightline">
@@ -268,7 +269,7 @@ export class TopHeader {
                 <span>Catalog Scaling Explorer</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-disk-ism">
-                <span>Disk Kinematics &amp; HI/H2 Lab</span>
+                <span>${formatMathHtml('Disk Kinematics & HI/H2 Lab')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>

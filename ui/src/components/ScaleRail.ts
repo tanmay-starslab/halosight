@@ -2,6 +2,7 @@ import { CATALOG_OBJECTS, SCALE_ORDER, SCALES } from '../data/catalog';
 import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { formatCatalogMassHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
@@ -584,7 +585,7 @@ export class ScaleRail {
 
         const safeName = escapeHtml(obj.name);
         const safeSuite = escapeHtml(obj.suite);
-        const safeMass = escapeHtml(obj.massLabel);
+        const formattedMass = formatCatalogMassHtml(obj.massLabel);
         const scaleTag = isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
 
         item.innerHTML = `
@@ -603,8 +604,8 @@ export class ScaleRail {
           <div class="object-meta obj-meta">
             ${scaleTag}
             <span class="obj-suite" title="${safeSuite}">${safeSuite}</span>
-            <span class="obj-z">z = ${obj.redshift.toFixed(1)}</span>
-            <span class="obj-mass">${safeMass}</span>
+            <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
+            <span class="obj-mass">${formattedMass}</span>
           </div>
         `;
 

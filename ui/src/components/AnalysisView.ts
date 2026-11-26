@@ -49,6 +49,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import {
   ObsOverlayPicker,
@@ -3032,7 +3033,7 @@ export class AnalysisView {
                 data-tip-title="Color by Gas Metallicity Z"
                 data-tip="Shade T–n_H phase parcels by solar-normalized metallicity to distinguish enriched outflows from pristine inflows."
                 data-tip-physics="log₁₀(Z / Z_☉)"
-              >Metallicity Z</button>
+              >${formatMathHtml('Metallicity Z')}</button>
               <button
                 type="button"
                 class="segmented-btn"
@@ -3048,7 +3049,7 @@ export class AnalysisView {
                 data-tip-title="Color by CLOUDY f_ion"
                 data-tip="Shade parcels by the exact CLOUDY equilibrium ionization fraction for the selected ion."
                 data-tip-physics="f_ion(n_H, T, z) ∈ [0, 1]"
-              >f_ion</button>
+              >${formatMathHtml('f_ion')}</button>
             </div>
             <button
               type="button"
@@ -3060,7 +3061,7 @@ export class AnalysisView {
               data-tip-physics="CIE (T-driven) &amp; PIE (n_H-driven) ionization loci"
             >
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
-              <span>CLOUDY f_ion</span>
+              <span>${formatMathHtml('CLOUDY f_ion')}</span>
             </button>
 
             <label
@@ -3070,7 +3071,7 @@ export class AnalysisView {
               style="display:none;"
               title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
             >
-              <span class="mono" style="white-space:nowrap;">log₁₀ N<sub>th</sub></span>
+              <span class="mono" style="white-space:nowrap;">${formatMathHtml('log10 N_th')}</span>
               <input
                 type="range"
                 class="studio-range"
@@ -6006,7 +6007,7 @@ export class AnalysisView {
     }
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32);
+    drawMathText(ctx, `Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
 
     // Y-axis ticks & rotated title
     ctx.font = `500 11.5px ${UI_MONO}`;
@@ -6023,8 +6024,7 @@ export class AnalysisView {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.fillText(`log₁₀ N(${ionOpt.key}) [cm⁻²]`, 0, 0);
+    drawMathText(ctx, `log_10 N(${ionOpt.key}) [cm^-2]`, 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     return { rect: plot, bMin, bMax, yMin, yMax, unit: bounds.unit, screenPts };
@@ -6526,7 +6526,7 @@ export class AnalysisView {
     }
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.fillText('Hydrogen Density  log₁₀ nH  [cm⁻³]', plot.x + plot.w / 2, plot.y + plot.h + 32);
+    drawMathText(ctx, 'Hydrogen Density  log_10 n_H  [cm^-3]', plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
 
     // Y-axis ticks & rotated title
     ctx.font = `500 11.5px ${UI_MONO}`;
@@ -6543,8 +6543,7 @@ export class AnalysisView {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.fillText('Temperature  log₁₀ T  [K]', 0, 0);
+    drawMathText(ctx, 'Temperature  log_10 T  [K]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     return { rect: plot, xMin, xMax, yMin, yMax, screenPts };
@@ -6776,11 +6775,9 @@ export class AnalysisView {
     ctx.lineTo(plot.x + plot.w, yHalf);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.font = `600 11.5px ${UI_MONO}`;
+    ctx.font = `600 11.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('f_c = 0.5', plot.x + plot.w - 6, yHalf - 4);
+    drawMathText(ctx, 'f_c = 0.5', plot.x + plot.w - 6, yHalf - 4, { align: 'right', baseline: 'bottom' });
     ctx.restore();
 
     // Subtle R_200c vertical reference marker when within range
@@ -6800,11 +6797,15 @@ export class AnalysisView {
         ctx.lineTo(rx, plot.y + plot.h);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.font = `600 11.5px ${UI_MONO}`;
+        ctx.font = `600 11.5px ${UI_SANS}`;
         ctx.fillStyle = pal.accentText;
-        ctx.textAlign = rx > plot.x + plot.w - 48 ? 'right' : 'left';
-        ctx.textBaseline = 'alphabetic';
-        ctx.fillText('R₂₀₀c', rx + (rx > plot.x + plot.w - 48 ? -5 : 5), plot.y + 14);
+        drawMathText(
+          ctx,
+          'R_200c',
+          rx + (rx > plot.x + plot.w - 48 ? -5 : 5),
+          plot.y + 14,
+          { align: rx > plot.x + plot.w - 48 ? 'right' : 'left', baseline: 'alphabetic' },
+        );
         ctx.restore();
       }
     }
@@ -7112,7 +7113,7 @@ export class AnalysisView {
     }
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(`Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32);
+    drawMathText(ctx, `Impact Parameter  b  [${bounds.unit}]`, plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
 
     // Y-axis ticks & rotated title
     ctx.font = `500 11.5px ${UI_MONO}`;
@@ -7128,8 +7129,7 @@ export class AnalysisView {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.fillText('Covering Fraction  f_c', 0, 0);
+    drawMathText(ctx, 'Covering Fraction  f_c', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     return {
@@ -8572,7 +8572,7 @@ export class AnalysisView {
     }
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.fillText('Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32);
+    drawMathText(ctx, 'Path Length  s  [kpc]', plot.x + plot.w / 2, plot.y + plot.h + 32, { align: 'center' });
 
     // Left Y-axis ticks & rotated title
     ctx.font = `500 11.5px ${UI_MONO}`;
@@ -8589,8 +8589,7 @@ export class AnalysisView {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.fillText('v_los  [km s⁻¹]', 0, 0);
+    drawMathText(ctx, 'v_los  [km s^-1]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     return { rect: plot, sMin, sMax, vMin, vMax, screenPts };
@@ -9472,21 +9471,17 @@ export class AnalysisView {
     ctx.save();
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
     ctx.translate(card.x + 14, topRect.y + topRect.h * 0.5);
     ctx.rotate(-Math.PI * 0.5);
-    ctx.fillText('log₁₀ N', 0, 0);
+    drawMathText(ctx, 'log_10 N', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     ctx.save();
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
     ctx.translate(card.x + 14, botRect.y + botRect.h * 0.5);
     ctx.rotate(-Math.PI * 0.5);
-    ctx.fillText('f_c (68% CI)', 0, 0);
+    drawMathText(ctx, 'f_c (68% CI)', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     // Shared bottom X-axis ticks and label

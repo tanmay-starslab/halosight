@@ -69,6 +69,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
@@ -4747,7 +4748,7 @@ export class SpectraPane {
     const pairText = `${pair.targetLabel} vs ${pair.refLabel}`;
     this.xcorrPairLabel = pairText;
     this.xcorrPairEl.textContent = pairText;
-    this.xcorrPopoverTitleEl.textContent = `ξ(Δv) ${pairText}`;
+    this.xcorrPopoverTitleEl.innerHTML = formatMathHtml(`ξ(Δv) ${pairText}`);
 
     const st = store.get();
     const useNoise = st.spectraControls.showNoise;
@@ -5217,12 +5218,12 @@ export class SpectraPane {
         </span>
         <span class="inspector-sep" aria-hidden="true"></span>
         <span class="mono inspector-metrics">
-          <span>λ <strong>${waveStr} Å</strong></span>
+          <span>${formatMathHtml('λ')} <strong>${waveStr} Å</strong></span>
           ${obsWaveHtml}
-          <span>log₁₀ N <strong>${spec.logNTotal.toFixed(2)}</strong> cm⁻²</span>
+          <span>${formatMathHtml('log10 N')} <strong>${spec.logNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
           <span>EW <strong>${ewStr}</strong> mÅ</span>
-          <span>b<sub>eff</sub> <strong>${m.bEff.toFixed(1)}</strong> km/s</span>
-          <span>v<sub>cen</sub> <strong>${vCenStr}</strong> km/s</span>
+          <span>${formatMathHtml('b_eff')} <strong>${m.bEff.toFixed(1)}</strong> ${formatMathHtml('km s^-1')}</span>
+          <span>${formatMathHtml('v_cen')} <strong>${vCenStr}</strong> ${formatMathHtml('km s^-1')}</span>
           <span style="color:${sigColor};font-weight:600;">${m.nSigma.toFixed(1)}σ</span>
         </span>
         ${compsHtml}
@@ -6509,13 +6510,13 @@ export class SpectraPane {
     this.multiMessengerStripEl.innerHTML =
       `<span class="spectra-mm-badge">FRB / SZ</span>` +
       `<div class="spectra-mm-items">` +
-      `<span class="spectra-mm-item"><span class="spectra-mm-k">DM</span><span class="spectra-mm-v">${dmTxt}</span></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">DM</span><span class="spectra-mm-v">${formatMathHtml(dmTxt)}</span></span>` +
       `<span class="v-sep" aria-hidden="true"></span>` +
-      `<span class="spectra-mm-item"><span class="spectra-mm-k">RM</span><span class="spectra-mm-v${mm.has_bfield ? '' : ' is-muted'}">${rmTxt}</span></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">RM</span><span class="spectra-mm-v${mm.has_bfield ? '' : ' is-muted'}">${formatMathHtml(rmTxt)}</span></span>` +
       `<span class="v-sep" aria-hidden="true"></span>` +
-      `<span class="spectra-mm-item"><span class="spectra-mm-k">y</span><span class="spectra-mm-v">${yTxt}</span></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">${formatMathHtml('y')}</span><span class="spectra-mm-v">${formatMathHtml(yTxt)}</span></span>` +
       `<span class="v-sep" aria-hidden="true"></span>` +
-      `<span class="spectra-mm-item"><span class="spectra-mm-k">ΔT<sub>kSZ</sub></span><span class="spectra-mm-v">${kszTxt}</span></span>` +
+      `<span class="spectra-mm-item"><span class="spectra-mm-k">${formatMathHtml('Delta T_kSZ')}</span><span class="spectra-mm-v">${formatMathHtml(kszTxt)}</span></span>` +
       `</div>`;
     this.multiMessengerStripEl.title =
       `Exact SALSA Voronoi sightline integrals (L = ${mm.path_length_kpc.toFixed(1)} kpc)\n` +
@@ -7203,19 +7204,17 @@ export class SpectraPane {
         ctx.fill();
       }
 
-      const rightFontSize = pw >= 165 ? 12 : 11.5;
+      const rightFontSize = pw >= 165 ? 11.5 : 11;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
-      const fullLogN = `log N ${spec.logNTotal.toFixed(1)}`;
+      const fullLogN = `log_10 N ${spec.logNTotal.toFixed(1)}`;
       const shortLogN = `N ${spec.logNTotal.toFixed(1)}`;
       const useFullLogN = pw >= 148;
       const rightLabel = useFullLogN ? fullLogN : shortLogN;
-      const rightW = ctx.measureText(rightLabel).width;
+      const rightW = measureMathText(ctx, rightLabel).width;
       const rightEdge = x0 + pw - 7;
 
       ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'alphabetic';
-      ctx.fillText(rightLabel, rightEdge, y0 + 17);
+      drawMathText(ctx, rightLabel, rightEdge, y0 + 17, { align: 'right', baseline: 'alphabetic' });
 
       const leftX = x0 + 17;
       const gap = 6;
@@ -7269,13 +7268,12 @@ export class SpectraPane {
 
       // Bottom row velocity ticks (de-overlapped for narrow cells)
       if (row === rows - 1) {
-        ctx.font = `500 12px ${UI_FONT}`;
+        ctx.font = `500 11.5px ${UI_FONT}`;
         ctx.fillStyle = pal.textSecondary;
         const tickY = y0 + ph + 17;
         ctx.textAlign = 'left';
-        ctx.fillText(`-${vWin}`, plotX, tickY);
-        ctx.textAlign = 'center';
-        ctx.fillText(plotW >= 132 ? '0 km/s' : '0', xZero, tickY);
+        ctx.fillText(`\u2212${vWin}`, plotX, tickY);
+        drawMathText(ctx, plotW >= 132 ? '0 km s^-1' : '0', xZero, tickY, { align: 'center' });
         ctx.textAlign = 'right';
         ctx.fillText(`+${vWin}`, plotX + plotW, tickY);
       }
@@ -7324,12 +7322,11 @@ export class SpectraPane {
       ctx.textAlign = 'center';
       ctx.fillText(hintTxt, plotX + plotW * 0.5, headerMidY);
     }
-    ctx.font = `600 10.5px ${UI_MONO}`;
-    const rightHdrText = caliperActive ? 'W_r  log N_AOD' : 'log N [cm⁻²]';
-    const rightHdrWidth = Math.ceil(ctx.measureText(rightHdrText).width);
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    const rightHdrText = caliperActive ? 'W_r  log_10 N_{AOD}' : 'log_10 N [cm^-2]';
+    const rightHdrWidth = Math.ceil(measureMathText(ctx, rightHdrText).width);
     ctx.fillStyle = caliperActive ? pal.accentText : pal.textMuted;
-    ctx.textAlign = 'right';
-    ctx.fillText(rightHdrText, w - layout.padRight - 2, headerMidY);
+    drawMathText(ctx, rightHdrText, w - layout.padRight - 2, headerMidY, { align: 'right', baseline: 'middle' });
     ctx.restore();
 
     // Unified publication-grade stack frame behind the aligned velocity panels
@@ -7670,11 +7667,11 @@ export class SpectraPane {
       } else {
         const useFullLogN = layout.rightMetricW >= 78;
         const logNLabel = useFullLogN
-          ? `logN ${spec.logNTotal.toFixed(2)}`
+          ? `log_{10} N ${spec.logNTotal.toFixed(2)}`
           : `N ${spec.logNTotal.toFixed(2)}`;
-        ctx.font = `500 11.5px ${UI_MONO}`;
+        ctx.font = `500 11px ${UI_SANS}`;
         ctx.fillStyle = isSelected ? pal.accentText : pal.textSecondary;
-        ctx.fillText(logNLabel, rightEdge, midY + 0.5);
+        drawMathText(ctx, logNLabel, rightEdge, midY + 0.5, { align: 'right', baseline: 'middle' });
       }
     }
 
@@ -7754,8 +7751,7 @@ export class SpectraPane {
 
     ctx.font = `500 11.5px ${UI_SANS}`;
     ctx.fillStyle = pal.textMuted;
-    ctx.textAlign = 'center';
-    ctx.fillText('v [km/s]', plotX + plotW / 2, axisY + 30);
+    drawMathText(ctx, 'v [km s^-1]', plotX + plotW / 2, axisY + 30, { align: 'center' });
     ctx.restore();
   }
 
@@ -8235,7 +8231,9 @@ export class SpectraPane {
     }
     ctx.font = `600 12.5px ${UI_FONT}`;
     ctx.fillStyle = pal.textPrimary;
-    ctx.fillText('Resolving Power  R = λ / Δλ', plotX + plotW / 2, plotY + plotH + 39);
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    drawMathText(ctx, 'Resolving Power  R = λ / Δλ', plotX + plotW / 2, plotY + plotH + 39, { align: 'center' });
 
     // Y-axis ticks & title (humanist sans-serif, enlarged)
     ctx.font = `500 12px ${UI_FONT}`;

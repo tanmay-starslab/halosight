@@ -10,6 +10,7 @@ import {
   type ObsSurvey,
 } from '../api/client';
 import { uisfx } from '../utils/uisfx';
+import { formatMathHtml } from '../utils/mathFormat';
 
 const OBS_STYLES_ID = 'cgs-obs-overlay-w36a-styles';
 const UI_SANS =
@@ -1168,9 +1169,9 @@ export function renderScorecardIntoElement(
   ].join('\n');
 
   el.innerHTML = `
-    <span>KS <span class="obs-scorecard-val">D=${result.ks_d.toFixed(2)} p=${pStr}</span></span>
+    <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${result.ks_d.toFixed(2)} <var class="cgs-var">p</var>=${pStr}</span></span>
     <span class="obs-scorecard-sep">|</span>
-    <span>χ²<sub style="font-size:8.5px;">ν</sub>=<span class="obs-scorecard-val">${result.chi2_red.toFixed(2)}</span></span>
+    <span>${formatMathHtml('chi^2_nu')}=<span class="obs-scorecard-val">${result.chi2_red.toFixed(2)}</span></span>
     <span class="obs-scorecard-sep">|</span>
     <span>Δ=<span class="obs-scorecard-val">${offStr}</span></span>
     <span class="obs-scorecard-sep">|</span>

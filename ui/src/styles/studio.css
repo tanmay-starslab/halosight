@@ -3,6 +3,7 @@
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
   --font-ui: var(--font-sans);
   --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+  --font-math-serif: 'STIX Two Math', 'Cambria Math', 'Times New Roman', Georgia, serif;
   --bg-canvas: #090a0d;
   --bg-chrome: rgba(15, 16, 21, 0.96);
   --bg-surface: rgba(14, 15, 20, 0.94);
@@ -112,6 +113,82 @@ code,
 pre,
 kbd {
   font-family: var(--font-mono);
+}
+
+/* ===== Publication-Grade Astrophysics Math Typography (Wave 38B) ===== */
+.cgs-math {
+  font-variant-numeric: tabular-nums;
+}
+
+.cgs-math .cgs-var {
+  font-family: var(--font-math-serif);
+  font-style: italic;
+  font-weight: inherit;
+  padding-right: 0.04em;
+}
+
+.cgs-math sub,
+.cgs-math sup {
+  font-size: 0.72em;
+  line-height: 0;
+  position: relative;
+  vertical-align: baseline;
+  font-style: normal;
+  font-family: var(--font-sans);
+}
+
+.cgs-math sup {
+  top: -0.42em;
+}
+
+.cgs-math sub {
+  top: 0.25em;
+}
+
+.cgs-math sub sub {
+  font-size: 0.84em;
+  top: 0.18em;
+}
+
+.cgs-math .cgs-supsub {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  vertical-align: baseline;
+  line-height: 0;
+  margin-left: 0.03em;
+}
+
+.cgs-math .cgs-supsub sup,
+.cgs-math .cgs-supsub sub {
+  position: relative;
+  display: block;
+  line-height: 0.82;
+  top: 0;
+}
+
+.cgs-math .cgs-supsub sup {
+  transform: translateY(-0.34em);
+}
+
+.cgs-math .cgs-supsub sub {
+  transform: translateY(0.18em);
+}
+
+body[data-math-mode='plain'] .cgs-math {
+  font-family: var(--font-mono);
+}
+
+body[data-math-mode='plain'] .cgs-math .cgs-var {
+  font-family: var(--font-mono);
+  font-style: normal;
+  padding-right: 0;
+}
+
+body[data-math-mode='plain'] .cgs-math sub,
+body[data-math-mode='plain'] .cgs-math sup {
+  font-family: var(--font-mono);
+  font-size: 0.78em;
 }
 
 button,

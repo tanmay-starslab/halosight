@@ -11,6 +11,7 @@ import {
 } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export interface MergerHistoryModalOptions {
@@ -645,7 +646,7 @@ export class MergerHistoryModal {
         </div>
 
         <div class="mh-footer">
-          <span class="mono">Planck 2015 flat-ΛCDM (H₀=67.74, Ωm=0.3089) | Weinberger+17 χ(M_BH)=min[0.002(M_BH/10⁸M☉)², 0.1]</span>
+          <span class="mono">${formatMathHtml('Planck 2015 flat-ΛCDM (H_0=67.74, Ω_m=0.3089) | Weinberger+17 χ(M_BH)=min[0.002(M_BH/10^8 M_sun)^2, 0.1]')}</span>
           <span class="mono">Click merger pin or DAG node to lock readout | Esc to close</span>
         </div>
       </div>
@@ -898,7 +899,7 @@ export class MergerHistoryModal {
     this.selectedMergerId = major?.merger_id ?? hist.mergers[0]?.merger_id ?? null;
 
     this.subtitleEl.textContent = `${hist.meta.sim_name} | SubfindID ${hist.meta.subhalo_id} | ${hist.meta.n_snaps} snaps | ${hist.dag_nodes.length} DAG nodes`;
-    this.dagReadoutEl.textContent = `${hist.dag_nodes.length} nodes | ${hist.meta.n_mergers_total} mergers | Color: f_gas`;
+    this.dagReadoutEl.innerHTML = formatMathHtml(`${hist.dag_nodes.length} nodes | ${hist.meta.n_mergers_total} mergers | Color: f_gas`);
     this.renderMilestones();
     this.renderEventCard();
     this.syncTimelineReadout();
@@ -943,17 +944,17 @@ export class MergerHistoryModal {
       <div class="mh-badge-card">
         <span class="mh-badge-label">Last Major Merger</span>
         <span class="mh-badge-val mono">${escapeHtml(lmmVal)}</span>
-        <span class="mh-badge-sub mono">${escapeHtml(lmmSub)}</span>
+        <span class="mh-badge-sub mono">${formatMathHtml(lmmSub)}</span>
       </div>
       <div class="mh-badge-card${m.kinetic_switch_z !== null ? ' is-kinetic' : ''}">
         <span class="mh-badge-label">AGN Kinetic Switch</span>
-        <span class="mh-badge-val mono">${escapeHtml(kinVal)}</span>
-        <span class="mh-badge-sub mono">${escapeHtml(kinSub)}</span>
+        <span class="mh-badge-val mono">${formatMathHtml(kinVal)}</span>
+        <span class="mh-badge-sub mono">${formatMathHtml(kinSub)}</span>
       </div>
       <div class="mh-badge-card${m.quenching_z !== null ? ' is-quenched' : ''}">
         <span class="mh-badge-label">Quenching Epoch</span>
-        <span class="mh-badge-val mono">${escapeHtml(qVal)}</span>
-        <span class="mh-badge-sub mono">${escapeHtml(qSub)}</span>
+        <span class="mh-badge-val mono">${formatMathHtml(qVal)}</span>
+        <span class="mh-badge-sub mono">${formatMathHtml(qSub)}</span>
       </div>
       <div class="mh-badge-card">
         <span class="mh-badge-label">Ex-Situ Stellar Frac</span>
@@ -988,11 +989,11 @@ export class MergerHistoryModal {
             <span class="mh-event-tag is-mini mono">Snap ${dn.snap_num}</span>
           </div>
           <div class="mh-event-grid mono">
-            <span>z = <strong>${dn.redshift.toFixed(2)}</strong></span>
-            <span>t_lb = <strong>${dn.lookback_gyr.toFixed(2)} Gyr</strong></span>
+            <span>${formatMathHtml('z')} = <strong>${dn.redshift.toFixed(2)}</strong></span>
+            <span>${formatMathHtml('t_lb')} = <strong>${dn.lookback_gyr.toFixed(2)} Gyr</strong></span>
             <span>SubfindID <strong>${dn.subfind_id}</strong></span>
-            <span>M★ <strong>${formatMassLog(dn.mstar_msun)}</strong></span>
-            <span>f_gas <strong>${(dn.gas_frac * 100).toFixed(0)}%</strong></span>
+            <span>${formatMathHtml('M_*')} <strong>${formatMathHtml(formatMassLog(dn.mstar_msun))}</strong></span>
+            <span>${formatMathHtml('f_gas')} <strong>${(dn.gas_frac * 100).toFixed(0)}%</strong></span>
             <span>Type <strong>${dn.gas_frac > 0.2 ? 'Gas-Rich' : 'Gas-Poor'}</strong></span>
           </div>
         `;
@@ -1005,13 +1006,13 @@ export class MergerHistoryModal {
       const last = h.mpb[h.mpb.length - 1];
       this.eventCardEl.innerHTML = `
         <div class="mh-event-head">
-          <span>Main Progenitor Root (z = ${last ? last.redshift.toFixed(2) : '0.00'})</span>
+          <span>Main Progenitor Root (${formatMathHtml(`z = ${last ? last.redshift.toFixed(2) : '0.00'}`)})</span>
           <span class="mh-event-tag is-mini">MPB Only</span>
         </div>
         <div class="mh-event-grid mono">
           <span>SubfindID <strong>${h.meta.subhalo_id}</strong></span>
-          <span>M★ <strong>${last ? formatMassLog(last.mstar_msun) : 'N/A'}</strong></span>
-          <span>M_BH <strong>${last ? formatMassLog(last.mbh_msun) : 'N/A'}</strong></span>
+          <span>${formatMathHtml('M_*')} <strong>${last ? formatMathHtml(formatMassLog(last.mstar_msun)) : 'N/A'}</strong></span>
+          <span>${formatMathHtml('M_BH')} <strong>${last ? formatMathHtml(formatMassLog(last.mbh_msun)) : 'N/A'}</strong></span>
         </div>
       `;
       return;
@@ -1036,12 +1037,12 @@ export class MergerHistoryModal {
         <span class="mh-event-tag ${clsClass}">${clsText} | ${ev.is_wet ? 'Wet' : 'Dry'}</span>
       </div>
       <div class="mh-event-grid mono">
-        <span>z = <strong>${ev.redshift.toFixed(2)}</strong></span>
-        <span>t_lb = <strong>${ev.t_lb_gyr.toFixed(2)} Gyr</strong></span>
-        <span>μ = M₂/M₁ <strong>${ev.mass_ratio.toFixed(3)}</strong></span>
-        <span>M₁ <strong>${formatMassLog(ev.m1_msun)}</strong></span>
-        <span>M₂ <strong>${formatMassLog(ev.m2_msun)}</strong></span>
-        <span>f_gas,2 <strong>${(ev.gas_frac_progenitor * 100).toFixed(0)}%</strong></span>
+        <span>${formatMathHtml('z')} = <strong>${ev.redshift.toFixed(2)}</strong></span>
+        <span>${formatMathHtml('t_lb')} = <strong>${ev.t_lb_gyr.toFixed(2)} Gyr</strong></span>
+        <span>${formatMathHtml('μ = M_2/M_1')} <strong>${ev.mass_ratio.toFixed(3)}</strong></span>
+        <span>${formatMathHtml('M_1')} <strong>${formatMathHtml(formatMassLog(ev.m1_msun))}</strong></span>
+        <span>${formatMathHtml('M_2')} <strong>${formatMathHtml(formatMassLog(ev.m2_msun))}</strong></span>
+        <span>${formatMathHtml('f_gas,2')} <strong>${(ev.gas_frac_progenitor * 100).toFixed(0)}%</strong></span>
       </div>
     `;
   }
@@ -1444,13 +1445,12 @@ export class MergerHistoryModal {
         ['Minor', c.minorPin],
       ];
       let lx = padL + plotW - 6;
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = 'right';
+      ctx.font = '10px system-ui, -apple-system, sans-serif';
       for (let i = legendItems.length - 1; i >= 0; i--) {
         const [lbl, col] = legendItems[i];
         ctx.fillStyle = col;
-        ctx.fillText(lbl, lx, tr.y0 + 13);
-        lx -= ctx.measureText(lbl).width + 10;
+        const drawnW = drawMathText(ctx, lbl, lx, tr.y0 + 13, { align: 'right' });
+        lx -= drawnW + 10;
       }
     }
 
@@ -1695,11 +1695,10 @@ export class MergerHistoryModal {
       ctx.fillStyle = c.text;
       ctx.fillText(tr.title, padL + 8, tr.y0 + 13);
 
-      ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = 'right';
+      ctx.font = '10px system-ui, -apple-system, sans-serif';
       const egyText = `E_kin ${formatSciErg(last.cum_egy_kin_erg)} | E_th ${formatSciErg(last.cum_egy_therm_erg)}`;
       ctx.fillStyle = c.muted;
-      ctx.fillText(egyText, padL + plotW - 6, tr.y0 + 13);
+      drawMathText(ctx, egyText, padL + plotW - 6, tr.y0 + 13, { align: 'right' });
     }
 
     // Bottom Lookback Time X-axis labels
