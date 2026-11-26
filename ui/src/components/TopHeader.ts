@@ -57,6 +57,7 @@ export interface TopHeaderActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenDmHaloLab?: () => void;
   onOpenRemoteCompute?: () => void;
 }
 
@@ -320,6 +321,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-jwst-alma">
                 <span>JWST &amp; ALMA Nebular / SED Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-dm-halo-lab">
+                <span>Dark Matter Halo &amp; SPARC Lab</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster Compute…</span>
@@ -1003,6 +1007,9 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-dm-halo-lab':
+        this.actions.onOpenDmHaloLab?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();

@@ -28,6 +28,7 @@ pub mod clipmap;
 pub mod compare;
 pub mod derived_cache;
 pub mod diagnostics;
+pub mod dm_halos;
 pub mod emissivity;
 pub mod environment;
 pub mod galaxy_props;
@@ -84,6 +85,24 @@ pub use derived_cache::{
 pub use diagnostics::{
     flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
     SightlineDiagnostics,
+};
+pub use dm_halos::{
+    analyze_dm_halos, bic_evidence_label, build_di_cintio14_curve, build_dutton_maccio14_curve,
+    build_mcgaugh16_rar_curve, builtin_dm_templates, burkert_density_msun_kpc3,
+    burkert_enclosed_mass_msun, burkert_v_circ_kms, classify_cusp_core, compute_inner_log_slope,
+    compute_rar, core_nfw_density_msun_kpc3, core_nfw_enclosed_mass_msun, core_nfw_n_from_tsf,
+    core_nfw_v_circ_kms, decompose_rotation_curve, di_cintio14_inner_slope,
+    dutton_maccio14_c200c, einasto_density_msun_kpc3, einasto_enclosed_mass_msun,
+    einasto_v_circ_kms, extract_rotation_curve_from_snapshot, find_dm_template,
+    format_dm_halos_apj_latex, format_dm_halos_csv, m200c_from_r200c_msun, nfw_density_msun_kpc3,
+    nfw_enclosed_mass_msun, nfw_g, nfw_params, nfw_v_circ_kms, parse_sparc_table,
+    r200c_from_m200c_kpc, rar_mcgaugh16_ms2, rho_crit_dm_msun_kpc3, sparc_benchmarks_bundle,
+    sparc_rar_binned_locus, synthesize_dm_galaxy_curve, DecomposedCurvePoint,
+    DmHaloAnalysisRequest, DmHaloAnalysisResult, DmModelFit, DmProfileKind, FitParamEstimate,
+    RarCurvePoint, RarDataPoint, RarResult, RelationPoint, RotationCurvePoint,
+    SparcBenchmarksBundle, SparcGalaxyTemplate, SparcRarBin, DEFAULT_UPSILON_BULGE,
+    DEFAULT_UPSILON_DISK, KMS2_PER_KPC_TO_MS2, RAR_G_DAGGER_MS2, RAR_INTRINSIC_SCATTER_DEX,
+    READ16_ETA, READ16_KAPPA,
 };
 pub use emissivity::{
     emissivity_cgs, evaluate_all_emissivities, line_index_by_id, log10_emissivity,
