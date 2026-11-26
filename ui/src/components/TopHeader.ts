@@ -54,6 +54,7 @@ export interface TopHeaderActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
 }
 
@@ -300,6 +301,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
                 <span>Voigt &amp; AOD Fitting Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
+                <span>Gravitational Lensing &amp; Phase-Space Lab</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-jwst-alma">
                 <span>JWST &amp; ALMA Nebular / SED Observatory</span>
@@ -960,6 +964,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-lensing-phase-space':
+        this.actions.onOpenLensingPhaseSpace?.();
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();

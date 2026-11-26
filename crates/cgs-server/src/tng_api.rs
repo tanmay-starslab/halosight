@@ -23,9 +23,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 
 use crate::AppState;
@@ -47,6 +49,13 @@ pub const CUTOUT_QUERY_STANDARD: &str = "gas=Coordinates,Masses,Density,Internal
 /// Gas-only cutout query string for lightweight CGM/ICM volumetric streaming.
 pub const CUTOUT_QUERY_GAS_ONLY: &str = "gas=Coordinates,Masses,Density,InternalEnergy,ElectronAbundance,GFM_Metallicity,Velocities,MagneticField,NeutralHydrogenAbundance,StarFormationRate";
 
+/// Standard star particle fields appended when `len_stars != Some(0)`.
+pub const CUTOUT_QUERY_STARS_STANDARD: &str =
+    "stars=Coordinates,Masses,Velocities,GFM_StellarPhotometrics,GFM_StellarFormationTime";
+
+/// Standard black hole particle fields appended when `len_bhs != Some(0)`.
+pub const CUTOUT_QUERY_BHS_STANDARD: &str = "bhs=Coordinates,Masses,BH_Mass,BH_Mdot";
+
 /// Full cutout query string (all gas/star/BH fields + DM kinematics).
 pub const CUTOUT_QUERY_FULL: &str = "gas=all&stars=all&bhs=all&dm=Coordinates,Velocities";
 
@@ -57,6 +66,695 @@ pub const CUTOUT_QUERY_DARK: &str = "dm=Coordinates,Velocities";
 /// fields (e.g., `MagneticField`) or subhalos with zero black hole particles.
 pub const CUTOUT_QUERY_STANDARD_FALLBACK: &str =
     "gas=Coordinates,Masses,Density,InternalEnergy,Velocities&stars=Coordinates,Masses,Velocities";
+
+pub const CUTOUT_QUERY_GAS_FALLBACK: &str =
+    "gas=Coordinates,Masses,Density,InternalEnergy,Velocities";
+pub const CUTOUT_QUERY_STARS_FALLBACK: &str = "stars=Coordinates,Masses,Velocities";
+
+/// Maximum number of structured search filters permitted in a single TNG search request.
+const MAX_SEARCH_FILTERS: usize = 24;
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TngSearchCategory {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct TngSearchFieldSpec {
+    pub key: &'static str,
+    pub category: &'static str,
+    pub label: &'static str,
+    pub short_label: &'static str,
+    pub unit: &'static str,
+    /// `"log_mass"` (user inputs `log10(M/Msun)`, converted to TNG `1e10 Msun/h`),
+    /// `"float"`, `"int"`, or `"bool"` (`0`/`1`).
+    pub value_kind: &'static str,
+    pub valid_min: f64,
+    pub valid_max: f64,
+    pub default_min: Option<f64>,
+    pub default_max: Option<f64>,
+    pub description: &'static str,
+}
+
+pub const TNG_SEARCH_CATEGORIES: &[TngSearchCategory] = &[
+    TngSearchCategory {
+        id: "masses",
+        label: "Masses & Components",
+        short_label: "Masses",
+    },
+    TngSearchCategory {
+        id: "bh_agn",
+        label: "Black Holes & AGN",
+        short_label: "BH & AGN",
+    },
+    TngSearchCategory {
+        id: "sf_metals",
+        label: "Star Formation & Metals",
+        short_label: "SF & Metals",
+    },
+    TngSearchCategory {
+        id: "sizes_kinematics",
+        label: "Sizes & Kinematics",
+        short_label: "Sizes & Kin.",
+    },
+    TngSearchCategory {
+        id: "photometry",
+        label: "Optical / NIR Photometry",
+        short_label: "Photometry",
+    },
+    TngSearchCategory {
+        id: "halo_resolution",
+        label: "Halo, Environment & Counts",
+        short_label: "Halo & Counts",
+    },
+];
+
+/// Comprehensive allowlist of official IllustrisTNG Subfind Web API queryable fields.
+pub const TNG_SEARCH_FIELDS: &[TngSearchFieldSpec] = &[
+    // --- 1. Masses & Components ---
+    TngSearchFieldSpec {
+        key: "mass",
+        category: "masses",
+        label: "Total Subhalo Mass (log M_tot)",
+        short_label: "log M_tot",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 16.0,
+        default_min: Some(11.5),
+        default_max: Some(13.0),
+        description: "Total bound subhalo mass across all particle types",
+    },
+    TngSearchFieldSpec {
+        key: "mass_stars",
+        category: "masses",
+        label: "Stellar Mass (log M*)",
+        short_label: "log M*",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 14.0,
+        default_min: Some(10.2),
+        default_max: Some(11.2),
+        description: "Total bound stellar mass (PartType4)",
+    },
+    TngSearchFieldSpec {
+        key: "mass_gas",
+        category: "masses",
+        label: "Gas Mass (log M_gas)",
+        short_label: "log M_gas",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 15.0,
+        default_min: Some(9.5),
+        default_max: Some(11.5),
+        description: "Total bound gas mass (PartType0)",
+    },
+    TngSearchFieldSpec {
+        key: "mass_dm",
+        category: "masses",
+        label: "Dark Matter Mass (log M_DM)",
+        short_label: "log M_DM",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 5.0,
+        valid_max: 16.0,
+        default_min: Some(11.5),
+        default_max: Some(13.0),
+        description: "Total bound dark matter mass (PartType1)",
+    },
+    TngSearchFieldSpec {
+        key: "massinrad_stars",
+        category: "masses",
+        label: "Stellar Mass within 2 R_1/2,*",
+        short_label: "log M*(<2R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 14.0,
+        default_min: Some(10.0),
+        default_max: Some(11.2),
+        description: "Stellar mass enclosed within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinrad_gas",
+        category: "masses",
+        label: "Gas Mass within 2 R_1/2,*",
+        short_label: "log M_gas(<2R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 15.0,
+        default_min: Some(9.0),
+        default_max: Some(11.0),
+        description: "Gas mass enclosed within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinhalfrad_stars",
+        category: "masses",
+        label: "Stellar Mass within R_1/2,*",
+        short_label: "log M*(<R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 14.0,
+        default_min: Some(9.8),
+        default_max: Some(11.0),
+        description: "Stellar mass enclosed within the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "massinhalfrad_gas",
+        category: "masses",
+        label: "Gas Mass within R_1/2,*",
+        short_label: "log M_gas(<R_1/2)",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 15.0,
+        default_min: Some(8.5),
+        default_max: Some(10.5),
+        description: "Gas mass enclosed within the stellar half-mass radius",
+    },
+    // --- 2. Black Holes & AGN ---
+    TngSearchFieldSpec {
+        key: "mass_bhs",
+        category: "bh_agn",
+        label: "Total BH Mass (log M_BH,tot)",
+        short_label: "log M_BH",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 12.0,
+        default_min: Some(8.0),
+        default_max: None,
+        description: "Total mass of all black hole particles (PartType5)",
+    },
+    TngSearchFieldSpec {
+        key: "bhmass",
+        category: "bh_agn",
+        label: "Central SMBH Mass (log M_BH)",
+        short_label: "log M_SMBH",
+        unit: "log10(M/Msun)",
+        value_kind: "log_mass",
+        valid_min: 4.0,
+        valid_max: 12.0,
+        default_min: Some(8.0),
+        default_max: None,
+        description: "Sum of internal BH_Mass of black holes in the subhalo",
+    },
+    TngSearchFieldSpec {
+        key: "bhmdot",
+        category: "bh_agn",
+        label: "SMBH Accretion Rate (Mdot_BH)",
+        short_label: "BH Mdot",
+        unit: "10^10 Msun/Gyr",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e4,
+        default_min: Some(0.001),
+        default_max: None,
+        description: "Instantaneous black hole accretion rate in TNG code units (~10.22 Msun/yr per unit)",
+    },
+    // --- 3. Star Formation & Metals ---
+    TngSearchFieldSpec {
+        key: "sfr",
+        category: "sf_metals",
+        label: "Star Formation Rate (SFR)",
+        short_label: "SFR",
+        unit: "Msun/yr",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(0.5),
+        default_max: Some(10.0),
+        description: "Total instantaneous star formation rate of all gas cells",
+    },
+    TngSearchFieldSpec {
+        key: "sfrinrad",
+        category: "sf_metals",
+        label: "SFR within 2 R_1/2,*",
+        short_label: "SFR(<2R_1/2)",
+        unit: "Msun/yr",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(0.5),
+        default_max: None,
+        description: "Star formation rate within twice the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "sfrinhalfrad",
+        category: "sf_metals",
+        label: "SFR within R_1/2,*",
+        short_label: "SFR(<R_1/2)",
+        unit: "Msun/yr",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(0.2),
+        default_max: None,
+        description: "Star formation rate within the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "gasmetallicity",
+        category: "sf_metals",
+        label: "Gas Metallicity (Z_gas)",
+        short_label: "Z_gas",
+        unit: "mass frac (Z_sun=0.0127)",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.002),
+        default_max: Some(0.04),
+        description: "Mass-weighted average metallicity M_Z / M_tot of gas within 2 R_1/2,*",
+    },
+    TngSearchFieldSpec {
+        key: "gasmetallicityhalf",
+        category: "sf_metals",
+        label: "Gas Metallicity (< R_1/2,*)",
+        short_label: "Z_gas,half",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.002),
+        default_max: Some(0.04),
+        description: "Mass-weighted gas metallicity inside the stellar half-mass radius",
+    },
+    TngSearchFieldSpec {
+        key: "gasmetallicitysfr",
+        category: "sf_metals",
+        label: "Star-Forming Gas Metallicity",
+        short_label: "Z_gas,SF",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.005),
+        default_max: Some(0.05),
+        description: "Mass-weighted metallicity of star-forming gas cells (SFR > 0)",
+    },
+    TngSearchFieldSpec {
+        key: "starmetallicity",
+        category: "sf_metals",
+        label: "Stellar Metallicity (Z*)",
+        short_label: "Z*",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.005),
+        default_max: Some(0.04),
+        description: "Mass-weighted metallicity of stars within 2 R_1/2,*",
+    },
+    TngSearchFieldSpec {
+        key: "starmetallicityhalf",
+        category: "sf_metals",
+        label: "Stellar Metallicity (< R_1/2,*)",
+        short_label: "Z*,half",
+        unit: "mass frac",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(0.005),
+        default_max: Some(0.04),
+        description: "Mass-weighted metallicity of stars within R_1/2,*",
+    },
+    TngSearchFieldSpec {
+        key: "windmass",
+        category: "sf_metals",
+        label: "Galactic Wind Mass",
+        short_label: "M_wind",
+        unit: "10^10 Msun/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e4,
+        default_min: Some(0.001),
+        default_max: None,
+        description: "Sum of masses of decoupled hydrodynamical wind particles",
+    },
+    // --- 4. Sizes & Kinematics ---
+    TngSearchFieldSpec {
+        key: "halfmassrad",
+        category: "sizes_kinematics",
+        label: "Total Half-Mass Radius (R_1/2)",
+        short_label: "R_1/2",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(10.0),
+        default_max: Some(250.0),
+        description: "Comoving radius containing half the total subhalo mass",
+    },
+    TngSearchFieldSpec {
+        key: "halfmassrad_stars",
+        category: "sizes_kinematics",
+        label: "Stellar Half-Mass Radius (R_1/2,*)",
+        short_label: "R_1/2,*",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(1.0),
+        default_max: Some(15.0),
+        description: "Comoving radius containing half the stellar mass",
+    },
+    TngSearchFieldSpec {
+        key: "halfmassrad_gas",
+        category: "sizes_kinematics",
+        label: "Gas Half-Mass Radius (R_1/2,gas)",
+        short_label: "R_1/2,gas",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(5.0),
+        default_max: Some(200.0),
+        description: "Comoving radius containing half the gas mass",
+    },
+    TngSearchFieldSpec {
+        key: "halfmassrad_dm",
+        category: "sizes_kinematics",
+        label: "DM Half-Mass Radius (R_1/2,DM)",
+        short_label: "R_1/2,DM",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(10.0),
+        default_max: Some(300.0),
+        description: "Comoving radius containing half the dark matter mass",
+    },
+    TngSearchFieldSpec {
+        key: "vmax",
+        category: "sizes_kinematics",
+        label: "Peak Circular Velocity (V_max)",
+        short_label: "V_max",
+        unit: "km/s",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(120.0),
+        default_max: Some(300.0),
+        description: "Maximum of the spherically-averaged rotation curve",
+    },
+    TngSearchFieldSpec {
+        key: "vmaxrad",
+        category: "sizes_kinematics",
+        label: "Radius of V_max (R_max)",
+        short_label: "R_max",
+        unit: "ckpc/h",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(5.0),
+        default_max: Some(100.0),
+        description: "Comoving radius at which V_max is achieved",
+    },
+    TngSearchFieldSpec {
+        key: "veldisp",
+        category: "sizes_kinematics",
+        label: "1D Velocity Dispersion (sigma_v)",
+        short_label: "sigma_v",
+        unit: "km/s",
+        value_kind: "float",
+        valid_min: 0.0,
+        valid_max: 1e5,
+        default_min: Some(80.0),
+        default_max: Some(350.0),
+        description: "1D velocity dispersion of all member particles",
+    },
+    TngSearchFieldSpec {
+        key: "spin_x",
+        category: "sizes_kinematics",
+        label: "Specific Spin X (j_x)",
+        short_label: "j_x",
+        unit: "(kpc/h) km/s",
+        value_kind: "float",
+        valid_min: -1e7,
+        valid_max: 1e7,
+        default_min: None,
+        default_max: None,
+        description: "X-component of total subhalo specific angular momentum",
+    },
+    TngSearchFieldSpec {
+        key: "spin_y",
+        category: "sizes_kinematics",
+        label: "Specific Spin Y (j_y)",
+        short_label: "j_y",
+        unit: "(kpc/h) km/s",
+        value_kind: "float",
+        valid_min: -1e7,
+        valid_max: 1e7,
+        default_min: None,
+        default_max: None,
+        description: "Y-component of total subhalo specific angular momentum",
+    },
+    TngSearchFieldSpec {
+        key: "spin_z",
+        category: "sizes_kinematics",
+        label: "Specific Spin Z (j_z)",
+        short_label: "j_z",
+        unit: "(kpc/h) km/s",
+        value_kind: "float",
+        valid_min: -1e7,
+        valid_max: 1e7,
+        default_min: None,
+        default_max: None,
+        description: "Z-component of total subhalo specific angular momentum",
+    },
+    // --- 5. Optical / NIR Photometry (AB Mag) ---
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_u",
+        category: "photometry",
+        label: "U-band Magnitude (M_U)",
+        short_label: "M_U",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-23.0),
+        default_max: Some(-18.0),
+        description: "Buser U-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_b",
+        category: "photometry",
+        label: "B-band Magnitude (M_B)",
+        short_label: "M_B",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-23.0),
+        default_max: Some(-18.0),
+        description: "Buser B-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_v",
+        category: "photometry",
+        label: "V-band Magnitude (M_V)",
+        short_label: "M_V",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-23.0),
+        default_max: Some(-19.0),
+        description: "Buser V-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_k",
+        category: "photometry",
+        label: "K-band Magnitude (M_K)",
+        short_label: "M_K",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-25.0),
+        default_max: Some(-20.0),
+        description: "IR K-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_g",
+        category: "photometry",
+        label: "SDSS g-band Magnitude (M_g)",
+        short_label: "M_g",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-23.0),
+        default_max: Some(-19.0),
+        description: "SDSS g-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_r",
+        category: "photometry",
+        label: "SDSS r-band Magnitude (M_r)",
+        short_label: "M_r",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-24.0),
+        default_max: Some(-19.5),
+        description: "SDSS r-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_i",
+        category: "photometry",
+        label: "SDSS i-band Magnitude (M_i)",
+        short_label: "M_i",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-24.0),
+        default_max: Some(-20.0),
+        description: "SDSS i-band intrinsic rest-frame AB magnitude",
+    },
+    TngSearchFieldSpec {
+        key: "stellarphotometrics_z",
+        category: "photometry",
+        label: "SDSS z-band Magnitude (M_z)",
+        short_label: "M_z",
+        unit: "AB mag",
+        value_kind: "float",
+        valid_min: -35.0,
+        valid_max: 10.0,
+        default_min: Some(-24.0),
+        default_max: Some(-20.0),
+        description: "SDSS z-band intrinsic rest-frame AB magnitude",
+    },
+    // --- 6. Halo, Environment & Resolution ---
+    TngSearchFieldSpec {
+        key: "primary_flag",
+        category: "halo_resolution",
+        label: "Central / Primary Subhalo",
+        short_label: "Central",
+        unit: "flag (1=central, 0=sat)",
+        value_kind: "bool",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(1.0),
+        default_max: Some(1.0),
+        description: "1 for the primary (central) subhalo of a FoF halo, 0 for satellites",
+    },
+    TngSearchFieldSpec {
+        key: "subhaloflag",
+        category: "halo_resolution",
+        label: "Cosmological Origin Flag",
+        short_label: "SubhaloFlag",
+        unit: "flag (1=valid)",
+        value_kind: "bool",
+        valid_min: 0.0,
+        valid_max: 1.0,
+        default_min: Some(1.0),
+        default_max: Some(1.0),
+        description: "1 for genuine cosmological subhalos, 0 for non-cosmological clumps",
+    },
+    TngSearchFieldSpec {
+        key: "grnr",
+        category: "halo_resolution",
+        label: "Parent FoF Group ID (GrNr)",
+        short_label: "FoF GrNr",
+        unit: "index",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e9,
+        default_min: Some(0.0),
+        default_max: Some(100.0),
+        description: "Index into the FoF Group catalog of the parent halo",
+    },
+    TngSearchFieldSpec {
+        key: "len",
+        category: "halo_resolution",
+        label: "Total Particle Count (N_tot)",
+        short_label: "N_tot",
+        unit: "particles",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e11,
+        default_min: Some(10000.0),
+        default_max: None,
+        description: "Total number of bound particles/cells across all types",
+    },
+    TngSearchFieldSpec {
+        key: "len_gas",
+        category: "halo_resolution",
+        label: "Gas Cell Count (N_gas)",
+        short_label: "N_gas",
+        unit: "cells",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e11,
+        default_min: Some(5000.0),
+        default_max: None,
+        description: "Number of bound Voronoi gas cells (PartType0)",
+    },
+    TngSearchFieldSpec {
+        key: "len_stars",
+        category: "halo_resolution",
+        label: "Star Particle Count (N_*)",
+        short_label: "N_*",
+        unit: "particles",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e11,
+        default_min: Some(1000.0),
+        default_max: None,
+        description: "Number of bound star/wind particles (PartType4)",
+    },
+    TngSearchFieldSpec {
+        key: "len_dm",
+        category: "halo_resolution",
+        label: "DM Particle Count (N_DM)",
+        short_label: "N_DM",
+        unit: "particles",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e11,
+        default_min: Some(10000.0),
+        default_max: None,
+        description: "Number of bound dark matter particles (PartType1)",
+    },
+    TngSearchFieldSpec {
+        key: "len_bhs",
+        category: "halo_resolution",
+        label: "BH Particle Count (N_BH)",
+        short_label: "N_BH",
+        unit: "particles",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e6,
+        default_min: Some(1.0),
+        default_max: None,
+        description: "Number of bound supermassive black hole particles (PartType5)",
+    },
+    TngSearchFieldSpec {
+        key: "parent",
+        category: "halo_resolution",
+        label: "Subfind Parent Index",
+        short_label: "Parent",
+        unit: "index",
+        value_kind: "int",
+        valid_min: 0.0,
+        valid_max: 1e9,
+        default_min: Some(0.0),
+        default_max: Some(0.0),
+        description: "Subfind hierarchy parent index (0 for primary subhalo)",
+    },
+];
+
+pub fn lookup_search_field(key: &str) -> Option<&'static TngSearchFieldSpec> {
+    TNG_SEARCH_FIELDS.iter().find(|f| f.key == key)
+}
 
 /// Planck 2015 cosmology parameters shared by all IllustrisTNG runs.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -359,6 +1057,9 @@ pub struct TngApiConfig {
     pub server_api_key: Option<String>,
     pub request_timeout: Duration,
     pub download_timeout: Duration,
+    /// Exponential backoff delays (in milliseconds) between transient retry attempts
+    /// (default: `[1500, 3500]` -> up to 3 total attempts).
+    pub retry_delays_ms: Vec<u64>,
 }
 
 impl std::fmt::Debug for TngApiConfig {
@@ -371,6 +1072,7 @@ impl std::fmt::Debug for TngApiConfig {
             )
             .field("request_timeout", &self.request_timeout)
             .field("download_timeout", &self.download_timeout)
+            .field("retry_delays_ms", &self.retry_delays_ms)
             .finish()
     }
 }
@@ -382,6 +1084,7 @@ impl Default for TngApiConfig {
             server_api_key: None,
             request_timeout: Duration::from_secs(30),
             download_timeout: Duration::from_secs(600),
+            retry_delays_ms: vec![1500, 3500],
         }
     }
 }
@@ -683,24 +1386,31 @@ pub fn validate_subhalo_id(id: u64) -> Result<u64, String> {
     Ok(id)
 }
 
-/// Strictly validate `order_by` sort key against an explicit TNG allowlist.
-pub fn validate_order_by(raw: Option<&str>) -> Result<&'static str, String> {
-    let key = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("-mass_stars");
-    match key {
-        "-mass_stars" => Ok("-mass_stars"),
-        "mass_stars" => Ok("mass_stars"),
-        "-sfr" => Ok("-sfr"),
-        "sfr" => Ok("sfr"),
-        "-mass_gas" => Ok("-mass_gas"),
-        "mass_gas" => Ok("mass_gas"),
-        "-mass_bhs" => Ok("-mass_bhs"),
-        "mass_bhs" => Ok("mass_bhs"),
-        "-mass" => Ok("-mass"),
-        "mass" => Ok("mass"),
-        "-id" => Ok("-id"),
-        "id" => Ok("id"),
-        _ => Err("Invalid order_by sort field".to_string()),
+/// Strictly validate `order_by` sort key against the full allowlisted TNG field catalog
+/// (ascending `field` or descending `-field`, plus `id` / `-id`).
+pub fn validate_order_by(raw: Option<&str>) -> Result<String, String> {
+    let key = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("-mass_stars");
+    let (desc, field_name) = match key.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, key),
+    };
+    if field_name == "id" {
+        return Ok(if desc { "-id".to_string() } else { "id".to_string() });
     }
+    if let Some(spec) = lookup_search_field(field_name) {
+        return Ok(if desc {
+            format!("-{}", spec.key)
+        } else {
+            spec.key.to_string()
+        });
+    }
+    Err(format!(
+        "Invalid order_by sort field '{}'",
+        key.chars().take(40).collect::<String>()
+    ))
 }
 
 /// Validate cutout `fields_preset` and map it to the safe TNG query string.
@@ -778,7 +1488,17 @@ pub struct TngSubhaloMeta {
     #[serde(default)]
     pub len_dm: Option<u64>,
     #[serde(default)]
+    pub len_bhs: Option<u64>,
+    #[serde(default)]
     pub pos_ckpc_h: Option<[f64; 3]>,
+    #[serde(default)]
+    pub fields_preset: Option<String>,
+    #[serde(default)]
+    pub has_stars: Option<bool>,
+    #[serde(default)]
+    pub has_bhs: Option<bool>,
+    #[serde(default)]
+    pub has_dm: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -790,7 +1510,21 @@ pub struct CachedTngCutout {
     pub size_bytes: u64,
     pub has_mpb: bool,
     pub mpb_path: Option<String>,
+    #[serde(default)]
+    pub fields_preset: Option<String>,
+    #[serde(default)]
+    pub has_stars: Option<bool>,
+    #[serde(default)]
+    pub has_bhs: Option<bool>,
+    #[serde(default)]
+    pub has_dm: Option<bool>,
     pub meta: Option<TngSubhaloMeta>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TngSearchFieldsResponse {
+    pub categories: &'static [TngSearchCategory],
+    pub fields: &'static [TngSearchFieldSpec],
 }
 
 #[derive(Debug, Serialize)]
@@ -800,6 +1534,19 @@ pub struct TngSimulationsResponse {
     pub cosmology: TngCosmology,
     pub has_server_key: bool,
     pub cached_cutouts: Vec<CachedTngCutout>,
+    pub search_categories: &'static [TngSearchCategory],
+    pub search_fields: &'static [TngSearchFieldSpec],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TngSearchFilter {
+    pub field: String,
+    #[serde(default)]
+    pub min: Option<f64>,
+    #[serde(default)]
+    pub max: Option<f64>,
+    #[serde(default)]
+    pub eq: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -819,7 +1566,11 @@ pub struct TngSearchRequest {
     #[serde(default)]
     pub primary_only: Option<bool>,
     #[serde(default)]
+    pub filters: Vec<TngSearchFilter>,
+    #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
     #[serde(default)]
     pub order_by: Option<String>,
 }
@@ -830,13 +1581,26 @@ pub struct TngSearchRow {
     pub sim: String,
     pub snap: u32,
     pub log_mstar: Option<f64>,
+    pub log_mtot: Option<f64>,
     pub mass_log_msun: Option<f64>,
     pub sfr: Option<f64>,
     pub log_mbh: Option<f64>,
     pub mass_gas: Option<f64>,
     pub log_mgas: Option<f64>,
+    pub halfmassrad_stars: Option<f64>,
+    pub vmax: Option<f64>,
+    pub veldisp: Option<f64>,
+    pub gasmetallicity: Option<f64>,
+    pub starmetallicity: Option<f64>,
+    pub len_gas: Option<u64>,
+    pub len_stars: Option<u64>,
     pub primary_flag: Option<bool>,
+    pub grnr: Option<u64>,
+    #[serde(default)]
+    pub extra_fields: BTreeMap<String, Value>,
     pub cached: bool,
+    #[serde(default)]
+    pub cached_preset: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -844,6 +1608,10 @@ pub struct TngSearchResponse {
     pub sim: String,
     pub snap: u32,
     pub count: u64,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_next: bool,
+    pub has_prev: bool,
     pub results: Vec<TngSearchRow>,
     pub elapsed_ms: f64,
 }
@@ -931,6 +1699,9 @@ enum UpstreamFailure {
     AuthError {
         status: StatusCode,
         message: String,
+        hop: usize,
+        host: String,
+        detail: String,
     },
     NotFound(String),
     Network(String),
@@ -964,9 +1735,58 @@ impl UpstreamFailure {
         )
     }
 
+    fn is_hop_gt_zero_forbidden(&self) -> bool {
+        matches!(
+            self,
+            UpstreamFailure::AuthError {
+                status: StatusCode::FORBIDDEN,
+                hop,
+                ..
+            } if *hop > 0
+        )
+    }
+
+    fn is_transient_retryable(&self, retry_hop_gt_zero_403: bool) -> bool {
+        match self {
+            UpstreamFailure::Network(_) => true,
+            UpstreamFailure::UpstreamStatus(code, _) => {
+                matches!(code.as_u16(), 429 | 502 | 503 | 504)
+            }
+            UpstreamFailure::AuthError { status, hop, .. } => {
+                retry_hop_gt_zero_403 && *hop > 0 && *status == StatusCode::FORBIDDEN
+            }
+            UpstreamFailure::NotFound(_) => false,
+        }
+    }
+
+    fn with_exhausted_retry_context(self, attempts: usize, is_cutout: bool) -> Self {
+        if attempts <= 1 {
+            return self;
+        }
+        let hint = if is_cutout {
+            "This is usually caused by IllustrisTNG cutout worker load or timeout on data-eu.tng-project.org — retry shortly or switch to 'Gas Only' for massive halos."
+        } else {
+            "IllustrisTNG Web API is temporarily overloaded or timed out — please retry shortly."
+        };
+        match self {
+            UpstreamFailure::UpstreamStatus(code, msg)
+                if matches!(code.as_u16(), 429 | 502 | 503 | 504) =>
+            {
+                UpstreamFailure::UpstreamStatus(
+                    code,
+                    format!("{msg} (after {attempts} attempts). {hint}"),
+                )
+            }
+            UpstreamFailure::Network(msg) => {
+                UpstreamFailure::Network(format!("{msg} (after {attempts} attempts). {hint}"))
+            }
+            other => other,
+        }
+    }
+
     fn into_response(self) -> Response {
         match self {
-            UpstreamFailure::AuthError { status, message } => {
+            UpstreamFailure::AuthError { status, message, .. } => {
                 (status, Json(serde_json::json!({ "error": message }))).into_response()
             }
             UpstreamFailure::NotFound(msg) => (
@@ -1101,17 +1921,46 @@ fn format_auth_error_message(
     }
 }
 
+/// Decide whether `api-key` should be sent on the FIRST attempt for a request hop.
+///
+/// Matches official Python `requests.get(url, headers={"api-key": key})`:
+/// - `hop == 0`: always sends `api-key` if present.
+/// - `hop > 0`: sends `api-key` on the FIRST attempt whenever the target is
+///   `https://*.tng-project.org` (including `data-eu.tng-project.org`) OR the
+///   configured `allowed_base` origin.
+/// - NEVER sends `api-key` to `*.mpcdf.mpg.de` or any non-TNG external host.
+pub fn should_send_api_key_first(
+    hop: usize,
+    current: &reqwest::Url,
+    allowed_base: &reqwest::Url,
+    has_api_key: bool,
+) -> bool {
+    if !has_api_key {
+        return false;
+    }
+    if hop == 0 {
+        return true;
+    }
+    let host = current
+        .host_str()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    is_same_origin(current, allowed_base)
+        || (current.scheme() == "https" && is_tng_project_host(&host))
+}
+
 /// Issue a GET request against the IllustrisTNG API, manually following up to
 /// `MAX_REDIRECT_HOPS` redirects strictly within allowlisted TNG hosts
 /// (`*.tng-project.org`, `*.mpcdf.mpg.de`, or the configured mock origin).
 ///
-/// Auth redirect strategy:
+/// Auth redirect strategy (Wave 41E):
 /// - `hop == 0`: always sends `api-key` if present.
-/// - `hop > 0`: when the redirect carries a signed `token=` query param OR points to
-///   a different host/origin than `allowed_base` (e.g. `data-eu.tng-project.org`,
-///   `*.mpcdf.mpg.de`), first tries WITHOUT `api-key`. If that returns `401`/`403`
-///   AND the host is `*.tng-project.org` (or `same_base_origin`), retries once WITH
-///   `api-key`. NEVER forwards `api-key` to `*.mpcdf.mpg.de` or non-TNG hosts.
+/// - `hop > 0` on `https://*.tng-project.org` (e.g. `data-eu.tng-project.org`) or
+///   `same_base_origin`: sends `api-key` on the FIRST attempt so single-use signed
+///   tokens are never burned by an unauthenticated probe. If a signed `?token=` URL
+///   on an allowed TNG host still rejects with `401`/`403` WITH `api-key`, retries
+///   once WITHOUT `api-key`.
+/// - `hop > 0` on `*.mpcdf.mpg.de` or any non-TNG host: NEVER sends `api-key`.
 async fn tng_get_following_redirects(
     client: &reqwest::Client,
     initial_url: &str,
@@ -1128,19 +1977,9 @@ async fn tng_get_following_redirects(
             .host_str()
             .unwrap_or("tng-project.org")
             .to_ascii_lowercase();
-        let same_base_origin = is_same_origin(&current, &allowed_base);
-        let can_send_key_to_host =
-            same_base_origin || (current.scheme() == "https" && is_tng_project_host(&host));
         let has_signed_token = url_has_signed_token(&current);
-
-        let try_without_key_first = hop > 0 && (has_signed_token || !same_base_origin);
-        let send_key_first = if hop == 0 {
-            api_key.is_some()
-        } else if try_without_key_first {
-            false
-        } else {
-            api_key.is_some() && can_send_key_to_host
-        };
+        let send_key_first =
+            should_send_api_key_first(hop, &current, &allowed_base, api_key.is_some());
 
         let send_request = |with_key: bool| {
             let mut req = client.get(current.clone());
@@ -1158,20 +1997,20 @@ async fn tng_get_following_redirects(
         })?;
 
         let mut status = resp.status();
-        if try_without_key_first
+        if hop > 0
+            && send_key_first
+            && has_signed_token
             && (status == reqwest::StatusCode::UNAUTHORIZED
                 || status == reqwest::StatusCode::FORBIDDEN)
-            && api_key.is_some()
-            && can_send_key_to_host
         {
             tracing::debug!(
                 hop,
                 host = %host,
                 status = status.as_u16(),
-                "Redirect target rejected token-only request; retrying once with api-key on allowed TNG host"
+                "Signed TNG redirect rejected request with api-key; retrying once without api-key"
             );
             drop(resp);
-            resp = send_request(true).await.map_err(|e| {
+            resp = send_request(false).await.map_err(|e| {
                 let clean = redact_secret(&e.to_string(), api_key);
                 UpstreamFailure::Network(format!("IllustrisTNG Web API unreachable: {clean}"))
             })?;
@@ -1215,6 +2054,9 @@ async fn tng_get_following_redirects(
             return Err(UpstreamFailure::AuthError {
                 status: axum_status,
                 message,
+                hop,
+                host,
+                detail,
             });
         }
 
@@ -1246,6 +2088,66 @@ async fn tng_get_following_redirects(
     Err(UpstreamFailure::UpstreamStatus(
         StatusCode::BAD_GATEWAY,
         "Too many upstream redirects from IllustrisTNG API".to_string(),
+    ))
+}
+
+fn backoff_duration_with_jitter(base_delay_ms: u64) -> Duration {
+    if base_delay_ms == 0 {
+        return Duration::from_millis(0);
+    }
+    let jitter_cap = (base_delay_ms / 5).min(250);
+    let jitter = if jitter_cap >= 10 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()))
+            .unwrap_or(0);
+        nanos % (jitter_cap + 1)
+    } else {
+        0
+    };
+    Duration::from_millis(base_delay_ms.saturating_add(jitter))
+}
+
+/// Execute `tng_get_following_redirects` with automatic exponential backoff + jitter
+/// retry restarting from `hop = 0` on transient upstream errors (`429`, `502`, `503`,
+/// `504`, network resets, and optionally `hop > 0` HTTP `403` when `meta` already proved
+/// the API key valid).
+async fn tng_get_with_retry(
+    client: &reqwest::Client,
+    initial_url: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    retry_delays_ms: &[u64],
+    retry_hop_gt_zero_403: bool,
+    is_cutout: bool,
+) -> Result<reqwest::Response, UpstreamFailure> {
+    let total_attempts = 1 + retry_delays_ms.len();
+    for attempt in 0..total_attempts {
+        match tng_get_following_redirects(client, initial_url, base_url, api_key).await {
+            Ok(resp) => return Ok(resp),
+            Err(fail) => {
+                let next_delay_ms = retry_delays_ms.get(attempt).copied();
+                let Some(base_delay_ms) =
+                    next_delay_ms.filter(|_| fail.is_transient_retryable(retry_hop_gt_zero_403))
+                else {
+                    return Err(fail.with_exhausted_retry_context(attempt + 1, is_cutout));
+                };
+                let delay = backoff_duration_with_jitter(base_delay_ms);
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    total_attempts,
+                    status = fail.status_code(),
+                    delay_ms = delay.as_millis() as u64,
+                    "Transient IllustrisTNG upstream error; retrying from hop=0 after backoff"
+                );
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+    Err(UpstreamFailure::Network(
+        "IllustrisTNG Web API request failed after retries".to_string(),
     ))
 }
 
@@ -1367,6 +2269,222 @@ fn snap_to_approx_redshift(snap: u32) -> Option<f64> {
         .map(|p| p.redshift)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hdf5PartTypes {
+    pub has_gas: bool,
+    pub has_dm: bool,
+    pub has_stars: bool,
+    pub has_bhs: bool,
+}
+
+fn read_u64_le_var(buf: &[u8], offset: usize, size: usize) -> Option<u64> {
+    if offset.checked_add(size)? > buf.len() {
+        return None;
+    }
+    match size {
+        4 => Some(u32::from_le_bytes(buf[offset..offset + 4].try_into().ok()?) as u64),
+        8 => Some(u64::from_le_bytes(buf[offset..offset + 8].try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Fast O(1) HDF5 root group probe for `PartType0` (Gas), `PartType1` (DM),
+/// `PartType4` (Stars), and `PartType5` (BHs).
+///
+/// For standard HDF5 v0/v1 files (written by `h5py` / IllustrisTNG cutouts), reads
+/// the Superblock Root Group Symbol Table Entry -> Local Heap directly in two tiny
+/// seeks (`< 0.1 ms` regardless of file size). Falls back to bounded head+tail scan
+/// for HDF5 v2/v3 files. Returns `None` for non-HDF5 or tiny mock test payloads.
+pub fn inspect_hdf5_part_types(path: &Path) -> Option<Hdf5PartTypes> {
+    const HDF5_MAGIC: &[u8; 8] = b"\x89HDF\r\n\x1a\n";
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 64 {
+        return None;
+    }
+
+    let mut head = vec![0u8; (file_len as usize).min(256)];
+    file.read_exact(&mut head).ok()?;
+    if !head.starts_with(HDF5_MAGIC) {
+        return None;
+    }
+
+    let sb_version = head[8];
+    if sb_version == 0 || sb_version == 1 {
+        let off_sz = head[13] as usize;
+        let len_sz = head[14] as usize;
+        if (off_sz == 4 || off_sz == 8) && (len_sz == 4 || len_sz == 8) {
+            let ste_off = (if sb_version == 0 { 24 } else { 28 }) + 4 * off_sz;
+            if ste_off + 2 * off_sz + 8 + 2 * off_sz <= head.len() {
+                let cache_type =
+                    u32::from_le_bytes(head[ste_off + 2 * off_sz..ste_off + 2 * off_sz + 4].try_into().ok()?);
+                if cache_type == 1 {
+                    let lheap_addr = read_u64_le_var(&head, ste_off + 2 * off_sz + 8 + off_sz, off_sz)?;
+                    if lheap_addr < file_len && file.seek(SeekFrom::Start(lheap_addr)).is_ok() {
+                        let mut lh = vec![0u8; 8 + 2 * len_sz + off_sz];
+                        if file.read_exact(&mut lh).is_ok() && &lh[0..4] == b"HEAP" {
+                            if let (Some(seg_sz), Some(seg_addr)) = (
+                                read_u64_le_var(&lh, 8, len_sz),
+                                read_u64_le_var(&lh, 8 + 2 * len_sz, off_sz),
+                            ) {
+                                let to_read = (seg_sz.min(65_536)) as usize;
+                                if to_read > 0
+                                    && seg_addr < file_len
+                                    && file.seek(SeekFrom::Start(seg_addr)).is_ok()
+                                {
+                                    let mut seg = vec![0u8; to_read];
+                                    if file.read_exact(&mut seg).is_ok() {
+                                        let has_gas = contains_bytes(&seg, b"PartType0\0");
+                                        let has_dm = contains_bytes(&seg, b"PartType1\0");
+                                        let has_stars = contains_bytes(&seg, b"PartType4\0");
+                                        let has_bhs = contains_bytes(&seg, b"PartType5\0");
+                                        let has_header = contains_bytes(&seg, b"Header\0");
+                                        if has_header || has_gas || has_dm || has_stars || has_bhs {
+                                            return Some(Hdf5PartTypes {
+                                                has_gas,
+                                                has_dm,
+                                                has_stars,
+                                                has_bhs,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for HDF5 v2/v3 or custom layouts: bounded head + tail scan (<= 1 MiB)
+    const SCAN_WIN: usize = 512 * 1024;
+    let mut scan_buf = Vec::new();
+    let _ = file.seek(SeekFrom::Start(0));
+    if file_len <= (SCAN_WIN as u64) * 2 {
+        let mut all = vec![0u8; file_len as usize];
+        if file.read_exact(&mut all).is_ok() {
+            scan_buf = all;
+        }
+    } else {
+        let mut first = vec![0u8; SCAN_WIN];
+        if file.read_exact(&mut first).is_ok() {
+            scan_buf.extend_from_slice(&first);
+        }
+        if file.seek(SeekFrom::Start(file_len - SCAN_WIN as u64)).is_ok() {
+            let mut last = vec![0u8; SCAN_WIN];
+            if file.read_exact(&mut last).is_ok() {
+                scan_buf.extend_from_slice(&last);
+            }
+        }
+    }
+
+    let has_gas = contains_bytes(&scan_buf, b"PartType0");
+    let has_dm = contains_bytes(&scan_buf, b"PartType1");
+    let has_stars = contains_bytes(&scan_buf, b"PartType4");
+    let has_bhs = contains_bytes(&scan_buf, b"PartType5");
+    if has_gas || has_dm || has_stars || has_bhs {
+        Some(Hdf5PartTypes {
+            has_gas,
+            has_dm,
+            has_stars,
+            has_bhs,
+        })
+    } else {
+        None
+    }
+}
+
+/// Determine whether an existing cached `cutout.hdf5` satisfies the user's requested
+/// `fields_preset`. Prevents returning a stale `gas_only` cache hit when `standard`
+/// or `full` (which require `PartType4` stars when `len_stars > 0`) is requested.
+pub fn cache_satisfies_preset(
+    sim_info: &TngSimulationInfo,
+    requested_preset: &str,
+    meta: Option<&TngSubhaloMeta>,
+    hdf5_pt: Option<Hdf5PartTypes>,
+) -> bool {
+    if sim_info.is_dark {
+        return true;
+    }
+    let cached_preset = meta.and_then(|m| m.fields_preset.as_deref());
+    let subhalo_has_zero_stars = meta.and_then(|m| m.len_stars) == Some(0);
+    let cached_has_stars = hdf5_pt
+        .map(|pt| pt.has_stars)
+        .or_else(|| meta.and_then(|m| m.has_stars));
+    let cached_has_dm = hdf5_pt
+        .map(|pt| pt.has_dm)
+        .or_else(|| meta.and_then(|m| m.has_dm));
+
+    match requested_preset {
+        "gas_only" => true,
+        "standard" => {
+            if cached_preset == Some("gas_only") {
+                return false;
+            }
+            if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
+                return false;
+            }
+            true
+        }
+        "full" => {
+            if cached_preset == Some("gas_only") || cached_preset == Some("standard") {
+                return false;
+            }
+            if !subhalo_has_zero_stars && cached_has_stars == Some(false) {
+                return false;
+            }
+            if cached_preset.is_none() && cached_has_dm == Some(false) {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn infer_cached_preset(
+    sim: &str,
+    meta: Option<&TngSubhaloMeta>,
+    hdf5_pt: Option<Hdf5PartTypes>,
+) -> (Option<String>, Option<bool>, Option<bool>, Option<bool>) {
+    let has_stars = hdf5_pt
+        .map(|p| p.has_stars)
+        .or_else(|| meta.and_then(|m| m.has_stars));
+    let has_bhs = hdf5_pt
+        .map(|p| p.has_bhs)
+        .or_else(|| meta.and_then(|m| m.has_bhs));
+    let has_dm = hdf5_pt
+        .map(|p| p.has_dm)
+        .or_else(|| meta.and_then(|m| m.has_dm));
+
+    let preset = meta
+        .and_then(|m| m.fields_preset.clone())
+        .or_else(|| {
+            if sim.ends_with("-Dark") {
+                return Some("dark".to_string());
+            }
+            if let Some(pt) = hdf5_pt {
+                if pt.has_dm {
+                    return Some("full".to_string());
+                }
+                if !pt.has_stars && meta.and_then(|m| m.len_stars) != Some(0) {
+                    return Some("gas_only".to_string());
+                }
+                return Some("standard".to_string());
+            }
+            None
+        });
+    (preset, has_stars, has_bhs, has_dm)
+}
+
 fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> TngSubhaloMeta {
     let Some(obj) = raw.as_object() else {
         return TngSubhaloMeta {
@@ -1384,7 +2502,12 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
             len_gas: None,
             len_stars: None,
             len_dm: None,
+            len_bhs: None,
             pos_ckpc_h: None,
+            fields_preset: None,
+            has_stars: None,
+            has_bhs: None,
+            has_dm: None,
         };
     };
 
@@ -1404,6 +2527,7 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
     let len_gas = json_u64(obj, "len_gas");
     let len_stars = json_u64(obj, "len_stars");
     let len_dm = json_u64(obj, "len_dm");
+    let len_bhs = json_u64(obj, "len_bhs").or_else(|| json_u64(obj, "len_bh"));
     let pos_ckpc_h = match (
         json_f64(obj, "pos_x"),
         json_f64(obj, "pos_y"),
@@ -1428,7 +2552,12 @@ fn parse_subhalo_meta(sim: &str, snap: u32, subhalo_id: u64, raw: &Value) -> Tng
         len_gas,
         len_stars,
         len_dm,
+        len_bhs,
         pos_ckpc_h,
+        fields_preset: None,
+        has_stars: None,
+        has_bhs: None,
+        has_dm: None,
     }
 }
 
@@ -1490,6 +2619,9 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
                 let meta: Option<TngSubhaloMeta> = std::fs::read(dir.join("meta.json"))
                     .ok()
                     .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+                let hdf5_pt = inspect_hdf5_part_types(&cutout_path);
+                let (fields_preset, has_stars, has_bhs, has_dm) =
+                    infer_cached_preset(&sim_name, meta.as_ref(), hdf5_pt);
 
                 let modified = cutout_md.modified().unwrap_or(SystemTime::UNIX_EPOCH);
                 found.push((
@@ -1506,6 +2638,10 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
                         } else {
                             None
                         },
+                        fields_preset,
+                        has_stars,
+                        has_bhs,
+                        has_dm,
                         meta,
                     },
                 ));
@@ -1522,9 +2658,19 @@ pub fn enumerate_cached_cutouts(cache_root: &Path) -> Vec<CachedTngCutout> {
     found.into_iter().map(|(_, item)| item).collect()
 }
 
+/// `GET /api/tng/search-fields`
+/// Returns the comprehensive, strictly allowlisted catalog of official IllustrisTNG
+/// Subfind queryable fields grouped into 6 science categories.
+pub async fn tng_search_fields_handler() -> Json<TngSearchFieldsResponse> {
+    Json(TngSearchFieldsResponse {
+        categories: TNG_SEARCH_CATEGORIES,
+        fields: TNG_SEARCH_FIELDS,
+    })
+}
+
 /// `GET /api/tng/simulations`
 /// Returns supported IllustrisTNG simulations, redshift presets, server key presence
-/// (boolean only — never the key itself), and locally cached cutouts for 1-click offline reopen.
+/// (boolean only — never the key itself), search field catalog, and locally cached cutouts.
 pub async fn tng_simulations_handler(State(state): State<AppState>) -> Json<TngSimulationsResponse> {
     let cache_root = state.cache.root().to_path_buf();
     let cached_cutouts = tokio::task::spawn_blocking(move || enumerate_cached_cutouts(&cache_root))
@@ -1537,6 +2683,8 @@ pub async fn tng_simulations_handler(State(state): State<AppState>) -> Json<TngS
         cosmology: TNG_COSMOLOGY,
         has_server_key: state.tng_api.has_server_key(),
         cached_cutouts,
+        search_categories: TNG_SEARCH_CATEGORIES,
+        search_fields: TNG_SEARCH_FIELDS,
     })
 }
 
@@ -1717,66 +2865,241 @@ pub async fn tng_verify_key_handler(
         .into_response()
 }
 
-/// Build the IllustrisTNG search query string from validated filters.
+/// Build the IllustrisTNG search query string from validated multi-category filters
+/// and legacy shorthand fields (`log_mstar_min/max`, `sfr_min/max`, `log_mbh_min`, `primary_only`).
 pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, String)>, String> {
     let limit = req.limit.unwrap_or(20).clamp(1, 50);
+    let offset = req.offset.unwrap_or(0);
+    if offset > 1_000_000 {
+        return Err("offset must be <= 1,000,000".to_string());
+    }
     let order_by = validate_order_by(req.order_by.as_deref())?;
+
+    if req.filters.len() > MAX_SEARCH_FILTERS {
+        return Err(format!(
+            "Too many search filters (max {MAX_SEARCH_FILTERS})"
+        ));
+    }
 
     let mut pairs = vec![
         ("limit".to_string(), limit.to_string()),
-        ("order_by".to_string(), order_by.to_string()),
+        ("order_by".to_string(), order_by),
     ];
+    if offset > 0 {
+        pairs.push(("offset".to_string(), offset.to_string()));
+    }
 
-    if let Some(v) = req.log_mstar_min {
-        if !v.is_finite() || !(4.0..=14.0).contains(&v) {
-            return Err("log_mstar_min must be a finite value between 4.0 and 14.0".to_string());
+    let mut seen_fields = std::collections::HashSet::<&'static str>::new();
+
+    for f in &req.filters {
+        let field_trimmed = f.field.trim();
+        let spec = lookup_search_field(field_trimmed).ok_or_else(|| {
+            format!(
+                "Unsupported TNG search field '{}'",
+                field_trimmed.chars().take(40).collect::<String>()
+            )
+        })?;
+        seen_fields.insert(spec.key);
+
+        if let (Some(lo), Some(hi)) = (f.min, f.max) {
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(format!("{} bounds must be finite numbers", spec.key));
+            }
+            if lo > hi {
+                return Err(format!("{} min ({lo}) must be <= max ({hi})", spec.key));
+            }
         }
-        pairs.push((
-            "mass_stars__gt".to_string(),
-            format!("{:.6e}", log_msun_to_tng_mass(v)),
-        ));
-    }
-    if let Some(v) = req.log_mstar_max {
-        if !v.is_finite() || !(4.0..=14.0).contains(&v) {
-            return Err("log_mstar_max must be a finite value between 4.0 and 14.0".to_string());
+
+        match spec.value_kind {
+            "log_mass" => {
+                if let Some(lo) = f.min {
+                    if !lo.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&lo) {
+                        return Err(format!(
+                            "{} min must be between {} and {} log10(M/Msun)",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((
+                        format!("{}__gt", spec.key),
+                        format!("{:.6e}", log_msun_to_tng_mass(lo)),
+                    ));
+                }
+                if let Some(hi) = f.max {
+                    if !hi.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&hi) {
+                        return Err(format!(
+                            "{} max must be between {} and {} log10(M/Msun)",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((
+                        format!("{}__lt", spec.key),
+                        format!("{:.6e}", log_msun_to_tng_mass(hi)),
+                    ));
+                }
+                if let Some(eq_raw) = f.eq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let v = eq_raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("{} eq must be a numeric log10(M/Msun) value", spec.key))?;
+                    if !v.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&v) {
+                        return Err(format!(
+                            "{} eq must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((
+                        spec.key.to_string(),
+                        format!("{:.6e}", log_msun_to_tng_mass(v)),
+                    ));
+                }
+            }
+            "bool" => {
+                let flag_val = if let Some(eq_raw) =
+                    f.eq.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    match eq_raw.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" => Some("1"),
+                        "0" | "false" | "no" => Some("0"),
+                        _ => {
+                            return Err(format!(
+                                "{} must be '1'/'0' or 'true'/'false'",
+                                spec.key
+                            ));
+                        }
+                    }
+                } else if let Some(v) = f.min.or(f.max) {
+                    if !v.is_finite() || (v != 0.0 && v != 1.0) {
+                        return Err(format!("{} must be 0 or 1", spec.key));
+                    }
+                    Some(if v == 1.0 { "1" } else { "0" })
+                } else {
+                    None
+                };
+                if let Some(fv) = flag_val {
+                    pairs.push((spec.key.to_string(), fv.to_string()));
+                }
+            }
+            "int" => {
+                if let Some(lo) = f.min {
+                    if !lo.is_finite() || lo < spec.valid_min || lo > spec.valid_max {
+                        return Err(format!(
+                            "{} min must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((format!("{}__gte", spec.key), format!("{}", lo.round() as u64)));
+                }
+                if let Some(hi) = f.max {
+                    if !hi.is_finite() || hi < spec.valid_min || hi > spec.valid_max {
+                        return Err(format!(
+                            "{} max must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((format!("{}__lte", spec.key), format!("{}", hi.round() as u64)));
+                }
+                if let Some(eq_raw) = f.eq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let v = eq_raw
+                        .parse::<u64>()
+                        .map_err(|_| format!("{} eq must be a non-negative integer", spec.key))?;
+                    if (v as f64) > spec.valid_max {
+                        return Err(format!("{} eq exceeds allowed range", spec.key));
+                    }
+                    pairs.push((spec.key.to_string(), v.to_string()));
+                }
+            }
+            _ => {
+                // "float"
+                if let Some(lo) = f.min {
+                    if !lo.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&lo) {
+                        return Err(format!(
+                            "{} min must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((format!("{}__gt", spec.key), format!("{lo:.6}")));
+                }
+                if let Some(hi) = f.max {
+                    if !hi.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&hi) {
+                        return Err(format!(
+                            "{} max must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((format!("{}__lt", spec.key), format!("{hi:.6}")));
+                }
+                if let Some(eq_raw) = f.eq.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let v = eq_raw
+                        .parse::<f64>()
+                        .map_err(|_| format!("{} eq must be a finite number", spec.key))?;
+                    if !v.is_finite() || !(spec.valid_min..=spec.valid_max).contains(&v) {
+                        return Err(format!(
+                            "{} eq must be between {} and {}",
+                            spec.key, spec.valid_min, spec.valid_max
+                        ));
+                    }
+                    pairs.push((spec.key.to_string(), format!("{v:.6}")));
+                }
+            }
         }
-        pairs.push((
-            "mass_stars__lt".to_string(),
-            format!("{:.6e}", log_msun_to_tng_mass(v)),
-        ));
     }
-    if let (Some(lo), Some(hi)) = (req.log_mstar_min, req.log_mstar_max) {
-        if lo > hi {
-            return Err("log_mstar_min must be <= log_mstar_max".to_string());
+
+    // Backwards-compatible legacy shorthand filters (when not already supplied in `req.filters`)
+    if !seen_fields.contains("mass_stars") {
+        if let Some(v) = req.log_mstar_min {
+            if !v.is_finite() || !(4.0..=14.0).contains(&v) {
+                return Err("log_mstar_min must be a finite value between 4.0 and 14.0".to_string());
+            }
+            pairs.push((
+                "mass_stars__gt".to_string(),
+                format!("{:.6e}", log_msun_to_tng_mass(v)),
+            ));
+        }
+        if let Some(v) = req.log_mstar_max {
+            if !v.is_finite() || !(4.0..=14.0).contains(&v) {
+                return Err("log_mstar_max must be a finite value between 4.0 and 14.0".to_string());
+            }
+            pairs.push((
+                "mass_stars__lt".to_string(),
+                format!("{:.6e}", log_msun_to_tng_mass(v)),
+            ));
+        }
+        if let (Some(lo), Some(hi)) = (req.log_mstar_min, req.log_mstar_max) {
+            if lo > hi {
+                return Err("log_mstar_min must be <= log_mstar_max".to_string());
+            }
         }
     }
-    if let Some(v) = req.sfr_min {
-        if !v.is_finite() || v < 0.0 || v > 1e5 {
-            return Err("sfr_min must be a finite non-negative value".to_string());
+    if !seen_fields.contains("sfr") {
+        if let Some(v) = req.sfr_min {
+            if !v.is_finite() || v < 0.0 || v > 1e5 {
+                return Err("sfr_min must be a finite non-negative value".to_string());
+            }
+            pairs.push(("sfr__gt".to_string(), format!("{v:.6}")));
         }
-        pairs.push(("sfr__gt".to_string(), format!("{v:.6}")));
-    }
-    if let Some(v) = req.sfr_max {
-        if !v.is_finite() || v < 0.0 || v > 1e5 {
-            return Err("sfr_max must be a finite non-negative value".to_string());
+        if let Some(v) = req.sfr_max {
+            if !v.is_finite() || v < 0.0 || v > 1e5 {
+                return Err("sfr_max must be a finite non-negative value".to_string());
+            }
+            pairs.push(("sfr__lt".to_string(), format!("{v:.6}")));
         }
-        pairs.push(("sfr__lt".to_string(), format!("{v:.6}")));
-    }
-    if let (Some(lo), Some(hi)) = (req.sfr_min, req.sfr_max) {
-        if lo > hi {
-            return Err("sfr_min must be <= sfr_max".to_string());
+        if let (Some(lo), Some(hi)) = (req.sfr_min, req.sfr_max) {
+            if lo > hi {
+                return Err("sfr_min must be <= sfr_max".to_string());
+            }
         }
     }
-    if let Some(v) = req.log_mbh_min {
-        if !v.is_finite() || !(4.0..=12.0).contains(&v) {
-            return Err("log_mbh_min must be a finite value between 4.0 and 12.0".to_string());
+    if !seen_fields.contains("mass_bhs") {
+        if let Some(v) = req.log_mbh_min {
+            if !v.is_finite() || !(4.0..=12.0).contains(&v) {
+                return Err("log_mbh_min must be a finite value between 4.0 and 12.0".to_string());
+            }
+            pairs.push((
+                "mass_bhs__gt".to_string(),
+                format!("{:.6e}", log_msun_to_tng_mass(v)),
+            ));
         }
-        pairs.push((
-            "mass_bhs__gt".to_string(),
-            format!("{:.6e}", log_msun_to_tng_mass(v)),
-        ));
     }
-    if req.primary_only == Some(true) {
+    if !seen_fields.contains("primary_flag") && req.primary_only == Some(true) {
         pairs.push(("primary_flag".to_string(), "1".to_string()));
     }
 
@@ -1785,7 +3108,8 @@ pub fn build_search_query_pairs(req: &TngSearchRequest) -> Result<Vec<(String, S
 
 /// `POST /api/tng/search`
 /// Queries `/api/{sim}/snapshots/{snap}/subhalos/?...` with physical-to-TNG unit
-/// conversion and returns normalized subhalo rows annotated with local SSD cache status.
+/// conversion across all allowlisted Subfind categories and returns rich normalized
+/// subhalo rows annotated with local SSD cache status and pagination metadata.
 pub async fn tng_search_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1813,6 +3137,8 @@ pub async fn tng_search_handler(
                 .into_response();
         }
     };
+    let limit = req.limit.unwrap_or(20).clamp(1, 50);
+    let offset = req.offset.unwrap_or(0);
 
     let base = &state.tng_api.api_base;
     let mut url = match reqwest::Url::parse(&format!(
@@ -1847,8 +3173,16 @@ pub async fn tng_search_handler(
         }
     };
 
-    let resp = match tng_get_following_redirects(&client, url.as_str(), base, api_key.as_deref())
-        .await
+    let resp = match tng_get_with_retry(
+        &client,
+        url.as_str(),
+        base,
+        api_key.as_deref(),
+        &state.tng_api.retry_delays_ms,
+        false,
+        false,
+    )
+    .await
     {
         Ok(r) => r,
         Err(fail) => return fail.into_response(),
@@ -1887,6 +3221,12 @@ pub async fn tng_search_handler(
         .cloned()
         .unwrap_or_default();
 
+    let requested_filter_keys: Vec<&'static str> = req
+        .filters
+        .iter()
+        .filter_map(|f| lookup_search_field(f.field.trim()).map(|s| s.key))
+        .collect();
+
     let cache_root = state.cache.root();
     let mut rows = Vec::with_capacity(raw_results.len());
     for item in raw_results {
@@ -1910,6 +3250,16 @@ pub async fn tng_search_handler(
         } else {
             None
         };
+        let cached_preset = if cached {
+            infer_cached_preset(
+                sim_info.name,
+                cached_meta.as_ref(),
+                inspect_hdf5_part_types(&cutout),
+            )
+            .0
+        } else {
+            None
+        };
 
         let log_mstar = json_f64(obj, "log_mstar")
             .or_else(|| json_f64(obj, "mass_stars").and_then(tng_mass_to_log_msun))
@@ -1920,6 +3270,7 @@ pub async fn tng_search_handler(
         let sfr = json_f64(obj, "sfr").or_else(|| cached_meta.as_ref().and_then(|m| m.sfr));
         let log_mbh = json_f64(obj, "log_mbh")
             .or_else(|| json_f64(obj, "mass_bhs").and_then(tng_mass_to_log_msun))
+            .or_else(|| json_f64(obj, "bhmass").and_then(tng_mass_to_log_msun))
             .or_else(|| json_f64(obj, "mass_bh").and_then(tng_mass_to_log_msun))
             .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mbh));
         let mass_gas_tng = json_f64(obj, "mass_gas");
@@ -1927,28 +3278,74 @@ pub async fn tng_search_handler(
         let log_mgas = json_f64(obj, "log_mgas")
             .or_else(|| mass_gas_tng.and_then(tng_mass_to_log_msun))
             .or_else(|| cached_meta.as_ref().and_then(|m| m.log_mgas));
+        let halfmassrad_stars = json_f64(obj, "halfmassrad_stars")
+            .or_else(|| cached_meta.as_ref().and_then(|m| m.halfmassrad_stars_ckpc_h));
+        let vmax = json_f64(obj, "vmax");
+        let veldisp = json_f64(obj, "veldisp");
+        let gasmetallicity = json_f64(obj, "gasmetallicity");
+        let starmetallicity = json_f64(obj, "starmetallicity");
+        let len_gas = json_u64(obj, "len_gas")
+            .or_else(|| cached_meta.as_ref().and_then(|m| m.len_gas));
+        let len_stars = json_u64(obj, "len_stars")
+            .or_else(|| cached_meta.as_ref().and_then(|m| m.len_stars));
         let primary_flag = json_bool(obj, "primary_flag")
             .or_else(|| cached_meta.as_ref().and_then(|m| m.primary_flag));
+        let grnr = json_u64(obj, "grnr");
+
+        // Collect values for any filtered fields (or extra allowlisted fields present in the row)
+        let mut extra_fields = BTreeMap::<String, Value>::new();
+        for spec in TNG_SEARCH_FIELDS {
+            let is_requested = requested_filter_keys.contains(&spec.key);
+            if !obj.contains_key(spec.key) && !is_requested {
+                continue;
+            }
+            if let Some(raw_val) = obj.get(spec.key) {
+                if spec.value_kind == "log_mass" {
+                    if let Some(log_v) = raw_val.as_f64().and_then(tng_mass_to_log_msun) {
+                        extra_fields.insert(spec.key.to_string(), serde_json::json!(log_v));
+                    }
+                } else if !raw_val.is_null() {
+                    extra_fields.insert(spec.key.to_string(), raw_val.clone());
+                }
+            }
+        }
 
         rows.push(TngSearchRow {
             id,
             sim: sim_info.name.to_string(),
             snap,
             log_mstar,
+            log_mtot: mass_log_msun,
             mass_log_msun,
             sfr,
             log_mbh,
             mass_gas,
             log_mgas,
+            halfmassrad_stars,
+            vmax,
+            veldisp,
+            gasmetallicity,
+            starmetallicity,
+            len_gas,
+            len_stars,
             primary_flag,
+            grnr,
+            extra_fields,
             cached,
+            cached_preset,
         });
     }
+
+    let total_count = count.max(rows.len() as u64);
+    let has_prev = offset > 0;
+    let has_next = (offset as u64).saturating_add(rows.len() as u64) < total_count;
 
     tracing::info!(
         sim = sim_info.name,
         snap,
         results = rows.len(),
+        filters = req.filters.len(),
+        offset,
         elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
         "TNG Web API search completed"
     );
@@ -1958,7 +3355,11 @@ pub async fn tng_search_handler(
         Json(TngSearchResponse {
             sim: sim_info.name.to_string(),
             snap,
-            count: count.max(rows.len() as u64),
+            count: total_count,
+            limit,
+            offset,
+            has_next,
+            has_prev,
             results: rows,
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         }),
@@ -1966,9 +3367,97 @@ pub async fn tng_search_handler(
         .into_response()
 }
 
+/// Assemble an optimal cutout query string conditioned on subhalo particle presence.
+/// Omits `&bhs=...` when `meta.len_bhs == Some(0)` and `&stars=...` when `meta.len_stars == Some(0)`
+/// so high-z or low-mass subhalos never trigger upstream cutout errors on absent particle groups.
+pub fn build_effective_cutout_query(
+    sim_info: &TngSimulationInfo,
+    preset_name: &str,
+    meta: &TngSubhaloMeta,
+) -> String {
+    if sim_info.is_dark {
+        return match preset_name {
+            "full" => "dm=all".to_string(),
+            _ => CUTOUT_QUERY_DARK.to_string(),
+        };
+    }
+
+    match preset_name {
+        "gas_only" => CUTOUT_QUERY_GAS_ONLY.to_string(),
+        "full" => {
+            let mut parts: Vec<&str> = Vec::with_capacity(4);
+            if meta.len_gas != Some(0) {
+                parts.push("gas=all");
+            }
+            if meta.len_stars != Some(0) {
+                parts.push("stars=all");
+            }
+            if meta.len_bhs != Some(0) {
+                parts.push("bhs=all");
+            }
+            if meta.len_dm != Some(0) {
+                parts.push("dm=Coordinates,Velocities");
+            }
+            if parts.is_empty() {
+                CUTOUT_QUERY_FULL.to_string()
+            } else {
+                parts.join("&")
+            }
+        }
+        _ => {
+            // "standard"
+            let mut parts: Vec<&str> = Vec::with_capacity(3);
+            if meta.len_gas != Some(0) {
+                parts.push(CUTOUT_QUERY_GAS_ONLY);
+            }
+            if meta.len_stars != Some(0) {
+                parts.push(CUTOUT_QUERY_STARS_STANDARD);
+            }
+            if meta.len_bhs != Some(0) {
+                parts.push(CUTOUT_QUERY_BHS_STANDARD);
+            }
+            if parts.is_empty() {
+                CUTOUT_QUERY_STANDARD.to_string()
+            } else {
+                parts.join("&")
+            }
+        }
+    }
+}
+
+/// Minimal safe fallback query omitting optional MHD/chemistry/BH fields,
+/// also omitting `&stars=...` if `meta.len_stars == Some(0)`.
+pub fn build_fallback_cutout_query(meta: &TngSubhaloMeta) -> String {
+    let mut parts: Vec<&str> = Vec::with_capacity(2);
+    if meta.len_gas != Some(0) {
+        parts.push(CUTOUT_QUERY_GAS_FALLBACK);
+    }
+    if meta.len_stars != Some(0) {
+        parts.push(CUTOUT_QUERY_STARS_FALLBACK);
+    }
+    if parts.is_empty() {
+        CUTOUT_QUERY_STANDARD_FALLBACK.to_string()
+    } else {
+        parts.join("&")
+    }
+}
+
+fn format_cutout_worker_forbidden_error(host: &str, detail: &str) -> String {
+    let detail_bit = if detail.is_empty() {
+        String::new()
+    } else {
+        format!(": {detail}")
+    };
+    format!(
+        "Your TNG API key is valid (subhalo metadata succeeded), but the IllustrisTNG cutout worker ({host}) returned HTTP 403{detail_bit}. This indicates upstream cutout worker rate-limiting, token contention, or unavailable fields — retry shortly or select 'Gas Only' for massive halos."
+    )
+}
+
 /// `POST /api/tng/fetch-cutout`
-/// Streams `cutout.hdf5` + normalized `meta.json` through the atomic SSD cache.
-/// Repeat calls hit the local SSD cache in `< 5 ms` without touching upstream.
+/// Streams `cutout.hdf5` + preset-annotated `meta.json` through the atomic SSD cache.
+/// Repeat calls hit the local SSD cache in `< 5 ms` without touching upstream, unless
+/// the cached cutout lacks requested particle types (e.g., `gas_only` cached when
+/// `standard` or `full` with stars is requested).
 pub async fn tng_fetch_cutout_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1996,7 +3485,7 @@ pub async fn tng_fetch_cutout_handler(
                 .into_response();
         }
     };
-    let (preset_name, cutout_query) = match resolve_cutout_query(req.fields_preset.as_deref()) {
+    let (preset_name, _base_query) = match resolve_cutout_query(req.fields_preset.as_deref()) {
         Ok(p) => p,
         Err(msg) => {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg })))
@@ -2013,44 +3502,71 @@ pub async fn tng_fetch_cutout_handler(
             .map(|m| m.len() > 0)
             .unwrap_or(false);
 
-    // 1. Instant SSD cache hit (< 5 ms offline)
+    // 1. Instant preset-aware SSD cache hit (< 5 ms offline)
     if !req.force_refresh {
         if let Ok(md) = tokio::fs::metadata(&cutout_path).await {
             if md.is_file() && md.len() > 0 {
-                state.inc_disk_cache_hit();
-                let meta = tokio::fs::read(&meta_path)
+                let cached_meta = tokio::fs::read(&meta_path)
                     .await
                     .ok()
-                    .and_then(|b| serde_json::from_slice::<TngSubhaloMeta>(&b).ok())
-                    .unwrap_or_else(|| {
+                    .and_then(|b| serde_json::from_slice::<TngSubhaloMeta>(&b).ok());
+                let cutout_for_probe = cutout_path.clone();
+                let hdf5_pt = tokio::task::spawn_blocking(move || {
+                    inspect_hdf5_part_types(&cutout_for_probe)
+                })
+                .await
+                .ok()
+                .flatten();
+
+                if cache_satisfies_preset(sim_info, preset_name, cached_meta.as_ref(), hdf5_pt) {
+                    state.inc_disk_cache_hit();
+                    let meta = cached_meta.unwrap_or_else(|| {
                         parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null)
                     });
-                return (
-                    StatusCode::OK,
-                    Json(TngFetchCutoutResponse {
-                        status: "ok".to_string(),
-                        sim: sim_info.name.to_string(),
+                    let effective_preset = meta
+                        .fields_preset
+                        .clone()
+                        .unwrap_or_else(|| preset_name.to_string());
+                    return (
+                        StatusCode::OK,
+                        Json(TngFetchCutoutResponse {
+                            status: "ok".to_string(),
+                            sim: sim_info.name.to_string(),
+                            snap,
+                            subhalo_id,
+                            fields_preset: effective_preset,
+                            cutout_path: cutout_path.to_string_lossy().into_owned(),
+                            meta,
+                            cached: true,
+                            bytes: md.len(),
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            auto_open: req.auto_open,
+                            max_cells: req.max_cells,
+                            has_mpb,
+                        }),
+                    )
+                        .into_response();
+                } else {
+                    tracing::info!(
+                        sim = sim_info.name,
                         snap,
                         subhalo_id,
-                        fields_preset: preset_name.to_string(),
-                        cutout_path: cutout_path.to_string_lossy().into_owned(),
-                        meta,
-                        cached: true,
-                        bytes: md.len(),
-                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                        auto_open: req.auto_open,
-                        max_cells: req.max_cells,
-                        has_mpb,
-                    }),
-                )
-                    .into_response();
+                        requested_preset = preset_name,
+                        cached_preset = cached_meta
+                            .as_ref()
+                            .and_then(|m| m.fields_preset.as_deref())
+                            .unwrap_or("unknown"),
+                        "Cached cutout does not satisfy requested preset (e.g. gas_only lacking PartType4); re-fetching"
+                    );
+                }
             }
         }
     }
 
-    // 2. Cache miss -> fetch metadata + stream cutout.hdf5 atomically
+    // 2. Cache miss (or preset upgrade) -> fetch metadata + stream cutout.hdf5 atomically
     let api_key = resolve_api_key(&headers, &state.tng_api);
     let base = &state.tng_api.api_base;
+    let retry_delays = &state.tng_api.retry_delays_ms;
 
     let meta_client = match build_no_redirect_client(state.tng_api.request_timeout) {
         Ok(c) => c,
@@ -2064,17 +3580,29 @@ pub async fn tng_fetch_cutout_handler(
     };
 
     let meta_url = format!("{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/", sim_info.name);
-    let meta = match tng_get_following_redirects(&meta_client, &meta_url, base, api_key.as_deref())
-        .await
+    let mut meta_succeeded = false;
+    let mut meta = match tng_get_with_retry(
+        &meta_client,
+        &meta_url,
+        base,
+        api_key.as_deref(),
+        retry_delays,
+        false,
+        false,
+    )
+    .await
     {
-        Ok(r) => match r.bytes().await {
-            Ok(b) => serde_json::from_slice::<Value>(&b)
-                .map(|v| parse_subhalo_meta(sim_info.name, snap, subhalo_id, &v))
-                .unwrap_or_else(|_| {
-                    parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null)
-                }),
-            Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
-        },
+        Ok(r) => {
+            meta_succeeded = true;
+            match r.bytes().await {
+                Ok(b) => serde_json::from_slice::<Value>(&b)
+                    .map(|v| parse_subhalo_meta(sim_info.name, snap, subhalo_id, &v))
+                    .unwrap_or_else(|_| {
+                        parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null)
+                    }),
+                Err(_) => parse_subhalo_meta(sim_info.name, snap, subhalo_id, &Value::Null),
+            }
+        }
         Err(fail @ UpstreamFailure::AuthError { .. })
         | Err(fail @ UpstreamFailure::NotFound(_)) => {
             return fail.into_response();
@@ -2093,42 +3621,84 @@ pub async fn tng_fetch_cutout_handler(
         }
     };
 
-    let effective_query = if sim_info.is_dark && preset_name == "standard" {
-        CUTOUT_QUERY_DARK
-    } else {
-        cutout_query
-    };
-
+    let effective_query = build_effective_cutout_query(sim_info, preset_name, &meta);
     let cutout_url = format!(
         "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{effective_query}",
         sim_info.name
     );
-    let resp = match tng_get_following_redirects(&dl_client, &cutout_url, base, api_key.as_deref())
-        .await
+
+    let resp = match tng_get_with_retry(
+        &dl_client,
+        &cutout_url,
+        base,
+        api_key.as_deref(),
+        retry_delays,
+        meta_succeeded,
+        true,
+    )
+    .await
     {
         Ok(r) => r,
         Err(ref fail)
             if !sim_info.is_dark
                 && preset_name == "standard"
-                && fail.is_retryable_cutout_field_error() =>
+                && (fail.is_retryable_cutout_field_error()
+                    || (meta_succeeded && fail.is_hop_gt_zero_forbidden())) =>
         {
             tracing::warn!(
                 sim = sim_info.name,
                 snap,
                 subhalo_id,
                 status = fail.status_code(),
-                "Standard cutout query returned 400/404; retrying once with minimal safe fallback query"
+                "Standard cutout query failed; retrying with minimal safe fallback fields"
             );
+            let fallback_query = build_fallback_cutout_query(&meta);
             let fallback_url = format!(
-                "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{CUTOUT_QUERY_STANDARD_FALLBACK}",
+                "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/cutout.hdf5?{fallback_query}",
                 sim_info.name
             );
-            match tng_get_following_redirects(&dl_client, &fallback_url, base, api_key.as_deref())
-                .await
+            match tng_get_with_retry(
+                &dl_client,
+                &fallback_url,
+                base,
+                api_key.as_deref(),
+                retry_delays,
+                meta_succeeded,
+                true,
+            )
+            .await
             {
                 Ok(r) => r,
+                Err(UpstreamFailure::AuthError {
+                    status: StatusCode::FORBIDDEN,
+                    host,
+                    detail,
+                    ..
+                }) if meta_succeeded => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "error": format_cutout_worker_forbidden_error(&host, &detail)
+                        })),
+                    )
+                        .into_response();
+                }
                 Err(fallback_fail) => return fallback_fail.into_response(),
             }
+        }
+        Err(UpstreamFailure::AuthError {
+            status: StatusCode::FORBIDDEN,
+            host,
+            detail,
+            ..
+        }) if meta_succeeded => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({
+                    "error": format_cutout_worker_forbidden_error(&host, &detail)
+                })),
+            )
+                .into_response();
         }
         Err(fail) => return fail.into_response(),
     };
@@ -2139,6 +3709,35 @@ pub async fn tng_fetch_cutout_handler(
         Ok(n) => n,
         Err(fail) => return fail.into_response(),
     };
+
+    // Inspect downloaded HDF5 for actual PartType presence and persist preset metadata
+    let cutout_for_probe = cutout_path.clone();
+    let hdf5_pt = tokio::task::spawn_blocking(move || inspect_hdf5_part_types(&cutout_for_probe))
+        .await
+        .ok()
+        .flatten();
+    meta.fields_preset = Some(if sim_info.is_dark && preset_name == "standard" {
+        "dark".to_string()
+    } else {
+        preset_name.to_string()
+    });
+    if let Some(pt) = hdf5_pt {
+        meta.has_stars = Some(pt.has_stars);
+        meta.has_bhs = Some(pt.has_bhs);
+        meta.has_dm = Some(pt.has_dm);
+    } else {
+        meta.has_stars = Some(
+            !sim_info.is_dark
+                && matches!(preset_name, "standard" | "full")
+                && meta.len_stars != Some(0),
+        );
+        meta.has_bhs = Some(
+            !sim_info.is_dark
+                && matches!(preset_name, "standard" | "full")
+                && meta.len_bhs != Some(0),
+        );
+        meta.has_dm = Some(sim_info.is_dark || preset_name == "full");
+    }
 
     if let Ok(meta_bytes) = serde_json::to_vec_pretty(&meta) {
         let _ = state.cache.write_path_atomic(&meta_path, &meta_bytes);
@@ -2151,6 +3750,7 @@ pub async fn tng_fetch_cutout_handler(
         sim = sim_info.name,
         snap,
         subhalo_id,
+        preset = preset_name,
         bytes,
         cached = false,
         elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
@@ -2250,8 +3850,16 @@ pub async fn tng_fetch_tree_handler(
         "{base}/{}/snapshots/{snap}/subhalos/{subhalo_id}/sublink/mpb.hdf5",
         sim_info.name
     );
-    let resp = match tng_get_following_redirects(&dl_client, &tree_url, base, api_key.as_deref())
-        .await
+    let resp = match tng_get_with_retry(
+        &dl_client,
+        &tree_url,
+        base,
+        api_key.as_deref(),
+        &state.tng_api.retry_delays_ms,
+        false,
+        false,
+    )
+    .await
     {
         Ok(r) => r,
         Err(fail) => return fail.into_response(),
@@ -3020,12 +4628,12 @@ mod tests {
         let resp =
             tng_get_following_redirects(&client, &initial_url, &base_url, Some(expected_key))
                 .await
-                .unwrap_or_else(|e| panic!("Expected retry 200 OK, got error: {}", e.message()));
+                .unwrap_or_else(|e| panic!("Expected 200 OK on first attempt, got error: {}", e.message()));
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         let body = resp.bytes().await.unwrap();
         assert_eq!(&body[..], b"SAME_ORIGIN_RETRY_OK");
-        // First attempt without api-key (403) + automatic retry with api-key (200)
-        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
+        // Wave 41E: api-key is sent immediately on hop=1 for same_base_origin -> succeeds on 1st attempt!
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -3348,6 +4956,633 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(dark_hits.load(AtomicOrdering::SeqCst), 1);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn data_eu_tng_forwards_api_key_and_mpcdf_strips_it() {
+        let base = reqwest::Url::parse("https://www.tng-project.org/api").unwrap();
+
+        let data_eu = reqwest::Url::parse(
+            "https://data-eu.tng-project.org/cutout/subhalo_26704.hdf5?token=signed123",
+        )
+        .unwrap();
+        assert!(
+            should_send_api_key_first(1, &data_eu, &base, true),
+            "data-eu.tng-project.org MUST receive api-key on first hop=1 attempt"
+        );
+        assert!(!should_send_api_key_first(1, &data_eu, &base, false));
+
+        let www = reqwest::Url::parse("https://www.tng-project.org/api/TNG50-1/").unwrap();
+        assert!(should_send_api_key_first(0, &www, &base, true));
+        assert!(should_send_api_key_first(1, &www, &base, true));
+
+        let mpcdf = reqwest::Url::parse(
+            "https://tng-data.mpcdf.mpg.de/cutout/subhalo_26704.hdf5?token=signed456",
+        )
+        .unwrap();
+        assert!(
+            !should_send_api_key_first(1, &mpcdf, &base, true),
+            "*.mpcdf.mpg.de MUST NEVER receive api-key"
+        );
+
+        let external = reqwest::Url::parse("https://evil.example.com/steal").unwrap();
+        assert!(!should_send_api_key_first(1, &external, &base, true));
+    }
+
+    #[tokio::test]
+    async fn signed_token_same_origin_retries_without_key_on_403() {
+        let expected_key = "tng_signed_fallback_key_888";
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+
+        let router = Router::new()
+            .route(
+                "/api/start",
+                get(move |headers: HeaderMap| async move {
+                    let key = headers
+                        .get("api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if key != expected_key {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/signed/cutout.hdf5?token=one_time")],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/signed/cutout.hdf5",
+                get(move |headers: HeaderMap| {
+                    let cnt = Arc::clone(&attempts_clone);
+                    async move {
+                        cnt.fetch_add(1, AtomicOrdering::SeqCst);
+                        // Reject request WITH api-key, accept token-only retry
+                        if headers.contains_key("api-key") {
+                            return StatusCode::FORBIDDEN.into_response();
+                        }
+                        (StatusCode::OK, b"TOKEN_ONLY_FALLBACK_OK".to_vec()).into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let base_url = format!("http://{addr}/api");
+        let initial_url = format!("{base_url}/start");
+        let client = build_no_redirect_client(Duration::from_secs(10)).unwrap();
+
+        let resp =
+            tng_get_following_redirects(&client, &initial_url, &base_url, Some(expected_key))
+                .await
+                .unwrap_or_else(|e| panic!("Expected token-only retry 200 OK, got: {}", e.message()));
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(&resp.bytes().await.unwrap()[..], b"TOKEN_ONLY_FALLBACK_OK");
+        assert_eq!(attempts.load(AtomicOrdering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn transient_503_and_504_exponential_backoff_retry_succeeds_from_hop0() {
+        let valid_key = "retry_backoff_key_503_504";
+        let hop0_hits = Arc::new(AtomicUsize::new(0));
+        let hop1_hits = Arc::new(AtomicUsize::new(0));
+        let hop0_clone = Arc::clone(&hop0_hits);
+        let hop1_clone = Arc::clone(&hop1_hits);
+
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(move || async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": 26704,
+                            "len_gas": 4000,
+                            "len_stars": 1200,
+                            "len_bhs": 0
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let h0 = Arc::clone(&hop0_clone);
+                    async move {
+                        // len_bhs == 0 must omit &bhs=... from the cutout query!
+                        assert!(
+                            !q.contains_key("bhs"),
+                            "Cutout query must omit bhs when len_bhs == 0, got {q:?}"
+                        );
+                        assert!(q.contains_key("gas"));
+                        assert!(q.contains_key("stars"));
+                        let n = h0.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        (
+                            StatusCode::FOUND,
+                            [(header::LOCATION, format!("/worker/cutout.hdf5?token=fresh_{n}"))],
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/worker/cutout.hdf5",
+                get(move || {
+                    let h1 = Arc::clone(&hop1_clone);
+                    async move {
+                        let n = h1.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                        if n == 1 {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "<html><title>503 Service Temporarily Unavailable</title></html>",
+                            )
+                                .into_response();
+                        }
+                        if n == 2 {
+                            return (
+                                StatusCode::GATEWAY_TIMEOUT,
+                                "<html><title>504 Gateway Time-out</title></html>",
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            b"\x89HDF\r\n\x1a\nRETRY_SUCCEEDED_ON_ATTEMPT_3".to_vec(),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("retry-503-504");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1, 2],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 25,
+                            "subhalo_id": 26704,
+                            "fields_preset": "standard"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            hop0_hits.load(AtomicOrdering::SeqCst),
+            3,
+            "Each transient 503/504 retry must restart from hop=0 for a fresh redirect token"
+        );
+        assert_eq!(hop1_hits.load(AtomicOrdering::SeqCst), 3);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn cutout_hop1_403_after_valid_meta_surfaces_worker_error_not_bad_key() {
+        let valid_key = "valid_key_worker_403_test";
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "id": 26704, "len_gas": 5000, "len_stars": 800, "len_bhs": 0 })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/worker/forbidden.hdf5")],
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/worker/forbidden.hdf5",
+                get(|| async {
+                    (
+                        StatusCode::FORBIDDEN,
+                        "<html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1></body></html>",
+                    )
+                        .into_response()
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("worker-403");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 25,
+                            "subhalo_id": 26704,
+                            "fields_preset": "standard"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = String::from_utf8(
+            resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(
+            body.contains("Your TNG API key is valid"),
+            "Expected worker-vs-key distinction, got: {body}"
+        );
+        assert!(body.contains("Gas Only"));
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn preset_aware_cache_invalidates_gas_only_when_standard_requested() {
+        let valid_key = "preset_cache_test_key";
+        let cutout_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&cutout_hits);
+
+        let mock_router = Router::new()
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/",
+                get(|| async {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "id": 488530,
+                            "mass_stars": log_msun_to_tng_mass(10.6),
+                            "len_gas": 10000,
+                            "len_stars": 5000,
+                            "len_bhs": 1
+                        })),
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/api/{sim}/snapshots/{snap}/subhalos/{id}/cutout.hdf5",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, AtomicOrdering::SeqCst);
+                        // Embed PartType0 / PartType4 markers in >= 64-byte HDF5-headed payload
+                        let mut payload = b"\x89HDF\r\n\x1a\n\x02________________________________Header__PartType0__".to_vec();
+                        if q.contains_key("stars") {
+                            payload.extend_from_slice(b"PartType4__PartType5__");
+                        }
+                        while payload.len() < 96 {
+                            payload.push(b'_');
+                        }
+                        (StatusCode::OK, payload).into_response()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("preset-cache");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        // 1. Fetch gas_only -> miss (hits = 1), recorded as gas_only + has_stars = false
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 488530,
+                            "fields_preset": "gas_only"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let r1: TngFetchCutoutResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!r1.cached);
+        assert_eq!(r1.meta.fields_preset.as_deref(), Some("gas_only"));
+        assert_eq!(r1.meta.has_stars, Some(false));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // 2. Request gas_only again -> cache hit (hits still 1)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 488530,
+                            "fields_preset": "gas_only"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let r2: TngFetchCutoutResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(r2.cached);
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // 3. Request standard -> MUST NOT return stale gas_only cache! Re-fetches (hits = 2)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 488530,
+                            "fields_preset": "standard"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let r3: TngFetchCutoutResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(!r3.cached, "Stale gas_only cache MUST NOT satisfy standard preset");
+        assert_eq!(r3.meta.fields_preset.as_deref(), Some("standard"));
+        assert_eq!(r3.meta.has_stars, Some(true));
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 2);
+
+        // 4. Subsequent standard request -> instant SSD cache hit (hits still 2)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/fetch-cutout")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "subhalo_id": 488530,
+                            "fields_preset": "standard"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let r4: TngFetchCutoutResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(r4.cached);
+        assert_eq!(cutout_hits.load(AtomicOrdering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn multi_category_search_filters_allowlist_pagination_and_injection_rejection() {
+        let valid_key = "multi_cat_search_key";
+        let mock_router = Router::new().route(
+            "/api/{sim}/snapshots/{snap}/subhalos/",
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q.get("order_by").map(String::as_str), Some("-vmax"));
+                assert_eq!(q.get("offset").map(String::as_str), Some("20"));
+                assert_eq!(q.get("limit").map(String::as_str), Some("10"));
+                assert!(q.contains_key("mass_stars__gt"));
+                assert!(q.contains_key("gasmetallicity__lt"));
+                assert!(q.contains_key("halfmassrad_stars__gt"));
+                assert!(q.contains_key("stellarphotometrics_r__lt"));
+                assert_eq!(q.get("len_gas__gte").map(String::as_str), Some("1000"));
+                assert_eq!(q.get("primary_flag").map(String::as_str), Some("1"));
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "count": 85,
+                        "results": [
+                            {
+                                "id": 123456,
+                                "mass_stars": log_msun_to_tng_mass(10.55),
+                                "mass": log_msun_to_tng_mass(12.01),
+                                "mass_gas": log_msun_to_tng_mass(10.10),
+                                "mass_bhs": log_msun_to_tng_mass(8.20),
+                                "sfr": 3.25,
+                                "halfmassrad_stars": 4.2,
+                                "vmax": 215.4,
+                                "veldisp": 142.0,
+                                "gasmetallicity": 0.0045,
+                                "starmetallicity": 0.011,
+                                "stellarphotometrics_r": -21.4,
+                                "len_gas": 42000,
+                                "len_stars": 19500,
+                                "primary_flag": 1,
+                                "grnr": 42
+                            }
+                        ]
+                    })),
+                )
+                    .into_response()
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        let cache_dir = temp_test_dir("multi-cat-search");
+        let app_state = AppState::new("/nonexistent-ui", &cache_dir).with_tng_api_config(
+            TngApiConfig {
+                api_base: format!("http://{addr}/api"),
+                server_api_key: Some(valid_key.to_string()),
+                retry_delays_ms: vec![1],
+                ..TngApiConfig::default()
+            },
+        );
+        let app = crate::build_router(app_state);
+
+        // 1. GET /api/tng/search-fields returns 6 categories & >= 38 allowlisted fields
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tng/search-fields")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sf: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(sf["categories"].as_array().unwrap().len(), 6);
+        assert!(sf["fields"].as_array().unwrap().len() >= 38);
+
+        // 2. Valid multi-category search with pagination + order_by -vmax
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/tng/search")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "sim": "TNG50-1",
+                            "snap": 99,
+                            "limit": 10,
+                            "offset": 20,
+                            "order_by": "-vmax",
+                            "filters": [
+                                { "field": "mass_stars", "min": 10.0, "max": 11.0 },
+                                { "field": "gasmetallicity", "max": 0.006 },
+                                { "field": "halfmassrad_stars", "min": 2.0 },
+                                { "field": "stellarphotometrics_r", "min": -23.0, "max": -19.5 },
+                                { "field": "len_gas", "min": 1000 },
+                                { "field": "primary_flag", "eq": "1" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let res_json: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(res_json["count"], 85);
+        assert_eq!(res_json["offset"], 20);
+        assert_eq!(res_json["has_prev"], true);
+        assert_eq!(res_json["has_next"], true);
+        let row = &res_json["results"][0];
+        assert_eq!(row["id"], 123456);
+        assert!((row["vmax"].as_f64().unwrap() - 215.4).abs() < 1e-6);
+        assert_eq!(row["grnr"], 42);
+        assert!((row["extra_fields"]["stellarphotometrics_r"].as_f64().unwrap() - (-21.4)).abs() < 1e-6);
+
+        // 3. Injection / unknown field MUST be rejected with HTTP 400
+        for bad_payload in [
+            serde_json::json!({
+                "sim": "TNG50-1",
+                "snap": 99,
+                "filters": [{ "field": "mass_stars&evil=1", "min": 10.0 }]
+            }),
+            serde_json::json!({
+                "sim": "TNG50-1",
+                "snap": 99,
+                "filters": [{ "field": "../etc/passwd", "min": 1.0 }]
+            }),
+            serde_json::json!({
+                "sim": "TNG50-1",
+                "snap": 99,
+                "order_by": "-vmax&injected=1"
+            }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/tng/search")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
 
         let _ = std::fs::remove_dir_all(&cache_dir);
     }

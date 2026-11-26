@@ -119,6 +119,7 @@ export interface CommandPaletteActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -341,6 +342,15 @@ export class CommandPalette {
       'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
       31,
       () => this.extraActions.onOpenVoigtLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Gravitational Lensing & Cluster Phase-Space Lab',
+      '2D FFT convergence, shear, Einstein rings, mock JWST lensed arcs, DeltaSigma(R) & Rhee+17 infall lab',
+      'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
+      30,
+      () => this.extraActions.onOpenLensingPhaseSpace?.(),
     );
     this.pushItem(
       items,
