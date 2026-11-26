@@ -44,8 +44,9 @@ use cgs_core::{
         IonizationModelInfo, ALL_IONS, ION_SPECS,
     },
     kinematics::{
-        compute_cog_curves, compute_kinematics, compute_velocity_xcorr, CogResponse,
-        SpectrumKinematics, VelocityXcorrResult,
+        compute_azimuthal_profile, compute_cog_curves, compute_kinematics, compute_velocity_xcorr,
+        AzimuthalProfileResult, CogResponse, SpectrumKinematics, VelocityXcorrResult,
+        DEFAULT_AZIMUTHAL_BINS,
     },
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     roi::{
@@ -543,6 +544,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/cloudy/emissivities", get(cloudy_emissivities_handler))
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(kinematics_xcorr_handler))
+        .route("/api/kinematics/azimuthal", post(kinematics_azimuthal_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -1676,6 +1678,61 @@ async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequest>) -> Re
 
     let res = compute_velocity_xcorr(&req.vel_kms, &req.flux_a, &req.flux_b, req.max_lag_kms);
     (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response()
+}
+
+fn default_azimuthal_n_bins() -> usize {
+    DEFAULT_AZIMUTHAL_BINS
+}
+
+#[derive(Debug, Deserialize)]
+struct KinematicsAzimuthalRequest {
+    az_deg: Vec<f64>,
+    log_n: Vec<f64>,
+    threshold: f64,
+    #[serde(default = "default_azimuthal_n_bins")]
+    n_bins: usize,
+}
+
+async fn kinematics_azimuthal_handler(Json(req): Json<KinematicsAzimuthalRequest>) -> Response {
+    if req.az_deg.len() != req.log_n.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "az_deg and log_n must have equal length",
+            })),
+        )
+            .into_response();
+    }
+    if req.az_deg.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Sample count exceeds maximum {MAX_SPECTRUM_API_PIXELS} sightlines"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.threshold.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "threshold must be a finite number",
+            })),
+        )
+            .into_response();
+    }
+    if req.n_bins == 0 || req.n_bins > 90 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "n_bins must be between 1 and 90",
+            })),
+        )
+            .into_response();
+    }
+
+    let res = compute_azimuthal_profile(&req.az_deg, &req.log_n, req.threshold, req.n_bins);
+    (StatusCode::OK, Json::<AzimuthalProfileResult>(res)).into_response()
 }
 
 fn default_export_format() -> String {
@@ -11805,5 +11862,83 @@ mod tests {
                 .unwrap();
         assert!(ascii_text.contains("# OBJECT: cgm-488530"));
         assert!(ascii_text.contains("v_kms\tlambda_rest_A\tlambda_obs_A\tflux\terror\ttau"));
+    }
+
+    #[tokio::test]
+    async fn test_kinematics_azimuthal_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // Bipolar outflow excess: minor-axis (60°-120°, 240°-300°) ~ 14.6 vs major-axis ~ 13.7
+        let mut az_deg = Vec::new();
+        let mut log_n = Vec::new();
+        for i in 0..48 {
+            let az = (i as f64) * 7.5 + 3.0;
+            let phi = cgs_core::fold_azimuth_deg(az);
+            let ln = if phi >= 60.0 {
+                14.6 + ((i % 3) as f64) * 0.05
+            } else if phi <= 30.0 {
+                13.7 + ((i % 3) as f64) * 0.05
+            } else {
+                14.1
+            };
+            az_deg.push(az);
+            log_n.push(ln);
+        }
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/azimuthal")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "az_deg": az_deg,
+                            "log_n": log_n,
+                            "threshold": 14.0,
+                            "n_bins": 6
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["total_rays"].as_u64().unwrap(), 48);
+        assert_eq!(j["bins"].as_array().unwrap().len(), 6);
+        let delta = j["delta_log_n"].as_f64().unwrap();
+        let p_val = j["p_value"].as_f64().unwrap();
+        let z_score = j["mann_whitney_z"].as_f64().unwrap();
+        assert!(delta > 0.7, "expected delta_log_n > 0.7, got {delta}");
+        assert!(z_score > 3.5, "expected z > 3.5, got {z_score}");
+        assert!(p_val < 0.005, "expected p_value < 0.005, got {p_val}");
+
+        // Mismatched lengths -> 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/azimuthal")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "az_deg": [0.0, 90.0],
+                            "log_n": [14.0],
+                            "threshold": 14.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
     }
 }

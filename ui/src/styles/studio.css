@@ -3548,6 +3548,13 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+@container (min-width: 760px) {
+  .analysis-grid[data-mode='azimuthal'] {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
+}
+
 .analysis-panel {
   position: relative;
   min-width: 0;
@@ -3697,11 +3704,11 @@ input[type='range'].studio-range:focus-visible {
 
 /* Wave 12: Compact Analysis Toolbar Responsive Rules */
 .analysis-root .analysis-toolbar {
-  padding: 6px 10px;
+  padding: 4px 10px;
 }
 
 .analysis-root .analysis-toolbar-row {
-  gap: 5px 6px;
+  gap: 4px 6px;
   overflow: hidden;
 }
 
@@ -3710,10 +3717,27 @@ input[type='range'].studio-range:focus-visible {
   flex: 0 1 auto;
 }
 
+.analysis-root .analysis-toolbar .segmented-btn {
+  padding: 0 6.5px;
+  font-size: 11.5px;
+}
+
+.analysis-root .analysis-select {
+  max-width: 102px;
+  padding: 0 5px;
+  font-size: 11.5px;
+}
+
+.analysis-root .analysis-chip {
+  padding: 0 7px;
+  font-size: 11.5px;
+  gap: 4px;
+}
+
 @container (max-width: 660px) {
   .analysis-root .analysis-toolbar {
-    padding: 5px 8px;
-    gap: 5px;
+    padding: 4px 8px;
+    gap: 4px;
   }
 
   .analysis-root .analysis-toolbar-row {
@@ -3730,17 +3754,17 @@ input[type='range'].studio-range:focus-visible {
   }
 
   .analysis-root .analysis-select {
-    height: 24px;
+    height: 23px;
     max-width: 82px;
     padding: 0 4px;
     font-size: 11px;
   }
 
   .analysis-root .analysis-chip {
-    height: 24px;
-    padding: 0 6px;
+    height: 23px;
+    padding: 0 5px;
     font-size: 11px;
-    gap: 4px;
+    gap: 3px;
   }
 
   .analysis-root [data-slot='fc-thresh-slider'] {
@@ -3757,27 +3781,64 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+@container (max-width: 560px) {
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+}
+
 @container (max-width: 530px) {
   .analysis-root [data-slot='ray-count'] {
     display: none;
   }
 }
 
-.analysis-root .analysis-toolbar .segmented-btn {
-  padding: 0 7px;
-  font-size: 11.5px;
+@container (max-width: 500px) {
+  .analysis-root .analysis-toolbar {
+    padding: 4px 6px;
+  }
+
+  .analysis-root .analysis-toolbar-row {
+    gap: 3px 4px;
+  }
+
+  .analysis-root .analysis-toolbar-group {
+    gap: 3px;
+  }
+
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 3.5px;
+    font-size: 10px;
+    letter-spacing: -0.02em;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4px;
+    font-size: 10px;
+    gap: 2px;
+  }
+
+  .analysis-root [data-compare-pin] span {
+    display: none;
+  }
 }
 
-.analysis-root .analysis-select {
-  max-width: 102px;
-  padding: 0 5px;
-  font-size: 11.5px;
-}
+@container (max-width: 440px) {
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 3px;
+    font-size: 9.5px;
+    letter-spacing: -0.02em;
+  }
 
-.analysis-root .analysis-chip {
-  padding: 0 7px;
-  font-size: 11.5px;
-  gap: 4px;
+  .analysis-root [data-action='export-png'] span {
+    display: none;
+  }
 }
 
 /* Ephemeral Frosted Liquid-Glass Toast — Top-Right (never collides with 3D stage or status bar) */

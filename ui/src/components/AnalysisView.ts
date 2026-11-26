@@ -1,15 +1,21 @@
 import {
   API_BASE,
+  computeAzimuthalProfileLocal,
+  fetchAzimuthalProfile,
+  foldAzimuthDeg,
   formatPhysicalLength,
   getPhysicalRayBounds,
   resolveHostedBaseUrl,
   toServerAssetUrl,
   unitToKpcFactor,
+  type AzimuthalBin,
+  type AzimuthalProfileResult,
   type HostedCatalog,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
+import { lut } from '../engine/colormaps';
 import {
   clearPinnedRef,
   cloneIonSpectra,
@@ -112,8 +118,8 @@ function ensureAnalysisStyles(): void {
       display: flex;
       flex-direction: column;
       align-items: stretch;
-      gap: 6px;
-      padding: 6px 10px;
+      gap: 4px;
+      padding: 4px 10px;
       font-family: ${UI_SANS};
       font-size: 12.5px;
     }
@@ -122,11 +128,11 @@ function ensureAnalysisStyles(): void {
       align-items: center;
       justify-content: space-between;
       flex-wrap: nowrap;
-      gap: 5px 6px;
+      gap: 4px 6px;
       min-width: 0;
     }
     .analysis-root .analysis-toolbar-row.is-secondary {
-      padding-top: 5px;
+      padding-top: 4px;
       border-top: 1px solid var(--border-hairline);
     }
     .analysis-root .analysis-toolbar-group {
@@ -137,14 +143,14 @@ function ensureAnalysisStyles(): void {
       min-width: 0;
     }
     .analysis-root .analysis-toolbar .segmented {
-      height: 27px;
+      height: 25px;
       padding: 2px;
       border-radius: 7px;
       flex-shrink: 0;
     }
     .analysis-root .analysis-toolbar .segmented-btn {
-      height: 21px;
-      padding: 0 7px;
+      height: 19px;
+      padding: 0 6.5px;
       font-size: 11.5px;
       font-weight: 500;
       border-radius: 5px;
@@ -161,7 +167,7 @@ function ensureAnalysisStyles(): void {
       flex-shrink: 0;
     }
     .analysis-root .analysis-select {
-      height: 26px;
+      height: 24px;
       max-width: 102px;
       padding: 0 5px;
       font-size: 11.5px;
@@ -173,7 +179,7 @@ function ensureAnalysisStyles(): void {
       flex-shrink: 0;
     }
     .analysis-root .analysis-chip {
-      height: 26px;
+      height: 24px;
       padding: 0 7px;
       font-size: 11.5px;
       border-radius: 7px;
@@ -232,8 +238,8 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 660px) {
       .analysis-root .analysis-toolbar {
-        padding: 5px 8px;
-        gap: 5px;
+        padding: 4px 8px;
+        gap: 4px;
       }
       .analysis-root .analysis-toolbar-row {
         gap: 4px 5px;
@@ -243,19 +249,19 @@ function ensureAnalysisStyles(): void {
         gap: 4px;
       }
       .analysis-root .analysis-toolbar .segmented {
-        height: 24px;
+        height: 23px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
-        height: 18px;
+        height: 17px;
         padding: 0 5px;
-        font-size: 11px;
+        font-size: 10.5px;
       }
       .analysis-root .analysis-field {
         gap: 3px;
         font-size: 11px;
       }
       .analysis-root .analysis-select {
-        height: 24px;
+        height: 23px;
         max-width: 82px;
         padding: 0 4px;
         font-size: 11px;
@@ -266,9 +272,9 @@ function ensureAnalysisStyles(): void {
         font-size: 10.5px;
       }
       .analysis-root .analysis-chip {
-        height: 24px;
-        padding: 0 6px;
-        font-size: 11px;
+        height: 23px;
+        padding: 0 5px;
+        font-size: 10.5px;
       }
       .analysis-root [data-slot="fc-thresh-slider"] {
         width: 48px !important;
@@ -281,31 +287,65 @@ function ensureAnalysisStyles(): void {
         font-size: 11px;
       }
     }
+    @media (max-width: 1180px) {
+      .analysis-root .analysis-toolbar {
+        padding: 4px 8px;
+        gap: 4px;
+      }
+      .analysis-root .analysis-toolbar-row {
+        gap: 4px 5px;
+      }
+      .analysis-root .analysis-toolbar .segmented-btn,
+      .analysis-root .analysis-chip,
+      .analysis-root .analysis-select {
+        font-size: 11px;
+        padding: 0 5.5px;
+      }
+    }
     @container (max-width: 580px) {
       .analysis-root [data-slot="ray-count"] {
         display: none;
       }
     }
-    @media (max-width: 1180px) {
+    @container (max-width: 500px) {
       .analysis-root .analysis-toolbar {
-        padding: 6px 8px;
-        gap: 5px;
+        padding: 4px 6px;
       }
       .analysis-root .analysis-toolbar-row {
-        gap: 5px 6px;
+        gap: 3px 4px;
       }
-      .analysis-root .analysis-toolbar .segmented-btn,
-      .analysis-root .analysis-chip,
-      .analysis-root .analysis-select {
-        font-size: 11.5px;
-        padding: 0 6px;
+      .analysis-root .analysis-toolbar-group {
+        gap: 3px;
+      }
+      .analysis-root .analysis-toolbar .segmented-btn {
+        padding: 0 3.5px;
+        font-size: 10px;
+        letter-spacing: -0.02em;
+      }
+      .analysis-root .analysis-chip {
+        padding: 0 4px;
+        font-size: 10px;
+        gap: 2px;
+      }
+      .analysis-root [data-compare-pin] span {
+        display: none;
+      }
+    }
+    @container (max-width: 440px) {
+      .analysis-root .analysis-toolbar .segmented-btn {
+        padding: 0 3px;
+        font-size: 9.5px;
+        letter-spacing: -0.02em;
+      }
+      .analysis-root [data-action="export-png"] span {
+        display: none;
       }
     }
   `;
   document.head.appendChild(style);
 }
 
-export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los';
+export type AnalysisSubMode = 'radial-phase' | 'fc-ion' | 'los' | 'azimuthal';
 type AnalysisPhaseColorMode = PhaseColorMode | 'fion';
 
 export interface LosProfileSample {
@@ -512,6 +552,36 @@ interface IonIonPlotCache {
   bMax: number;
   unit: CosmicObject['unit'];
   screenPts: Array<{ item: IonIonPoint; sx: number; sy: number }>;
+}
+
+interface AzimuthalPolarPlotCache {
+  card: PlotRect;
+  cx: number;
+  cy: number;
+  radiusPx: number;
+  bMax: number;
+  unit: CosmicObject['unit'];
+  screenPts: Array<{
+    pt: RadialSightlinePoint;
+    sx: number;
+    sy: number;
+    phiDeg: number;
+  }>;
+}
+
+interface AzimuthalProfilePlotCache {
+  card: PlotRect;
+  topRect: PlotRect;
+  botRect: PlotRect;
+  result: AzimuthalProfileResult;
+  bins: Array<{
+    bin: AzimuthalBin;
+    sxLo: number;
+    sxHi: number;
+    sxMid: number;
+    syMed: number | null;
+    syFc: number;
+  }>;
 }
 
 interface LosStatePlotCache {
@@ -1474,6 +1544,91 @@ function orientationToIncDeg(orientation: string | undefined): number {
   return 58;
 }
 
+function wrapDeg360(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  return ((deg % 360) + 360) % 360;
+}
+
+/**
+ * Derive a sightline's sky-plane azimuthal angle theta in [0, 360) deg from:
+ * 1) explicit `azimuth_deg` / `az_deg` / `az` metadata,
+ * 2) `_aNNN` token embedded in `entry.id` (e.g. `rand_b031_a334_s...`),
+ * 3) closest-approach vector computed from 3D endpoints `(p0, p1)`.
+ */
+function deriveSightlineAzimuthDeg(entry: HostedSightlineEntry): number {
+  const raw = entry as HostedSightlineEntry & { az?: unknown; az_deg?: unknown };
+  if (typeof raw.azimuth_deg === 'number' && Number.isFinite(raw.azimuth_deg)) {
+    return wrapDeg360(raw.azimuth_deg);
+  }
+  if (typeof raw.az_deg === 'number' && Number.isFinite(raw.az_deg)) {
+    return wrapDeg360(raw.az_deg);
+  }
+  if (typeof raw.az === 'number' && Number.isFinite(raw.az)) {
+    return wrapDeg360(raw.az);
+  }
+
+  const idMatch = String(entry.id ?? '').match(/_a(\d+(?:\.\d+)?)(?:_|$)/i);
+  if (idMatch) {
+    const parsed = Number(idMatch[1]);
+    if (Number.isFinite(parsed)) {
+      return wrapDeg360(parsed);
+    }
+  }
+
+  if (
+    Array.isArray(entry.p0) &&
+    entry.p0.length === 3 &&
+    Array.isArray(entry.p1) &&
+    entry.p1.length === 3
+  ) {
+    const [x0, y0, z0] = entry.p0.map(Number);
+    const [x1, y1, z1] = entry.p1.map(Number);
+    if ([x0, y0, z0, x1, y1, z1].every(Number.isFinite)) {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const dz = z1 - z0;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const t = d2 > 1e-12 ? -(x0 * dx + y0 * dy + z0 * dz) / d2 : 0;
+      const cx = x0 + t * dx;
+      const cy = y0 + t * dy;
+      const cz = z0 + t * dz;
+      const xy2 = cx * cx + cy * cy;
+      if (xy2 > 1e-9) {
+        return wrapDeg360((Math.atan2(cy, cx) * 180) / Math.PI);
+      }
+      if (cx * cx + cz * cz > 1e-9) {
+        return wrapDeg360((Math.atan2(cz, cx) * 180) / Math.PI);
+      }
+    }
+  }
+  return 0;
+}
+
+const CIVIDIS_LUT_256 = lut('cividis', 256);
+const VIRIDIS_LUT_256 = lut('viridis', 256);
+
+function sampleAzimuthalLogNColor(
+  tNorm: number,
+  colorblindSafe: boolean,
+  isLight: boolean,
+): string {
+  const tClamped = Math.max(0, Math.min(1, tNorm));
+  const table = colorblindSafe ? CIVIDIS_LUT_256 : VIRIDIS_LUT_256;
+  // Keep contrast crisp against both Dark Obsidian (#111216) and Light Alabaster (#fcfcf9)
+  const loFrac = colorblindSafe ? (isLight ? 0.04 : 0.12) : isLight ? 0.0 : 0.18;
+  const hiFrac = colorblindSafe ? (isLight ? 0.92 : 1.0) : isLight ? 0.88 : 1.0;
+  const u = loFrac + tClamped * (hiFrac - loFrac);
+  const idx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+  return `rgb(${table[idx]},${table[idx + 1]},${table[idx + 2]})`;
+}
+
+function formatAzimuthalPValue(p: number): string {
+  if (!Number.isFinite(p)) return 'p = 1.00';
+  if (p < 0.001) return 'p < 0.001';
+  if (p < 0.01) return `p = ${p.toFixed(3)}`;
+  return `p = ${p.toFixed(2)}`;
+}
+
 function niceTicks(min: number, max: number, targetCount: number): number[] {
   const span = max - min;
   if (!(span > 0) || !Number.isFinite(span)) return [min];
@@ -1869,6 +2024,7 @@ export class AnalysisView {
   private cloudyRatioToggleBtn!: HTMLButtonElement;
   private cloudyRatioDotEl!: HTMLElement;
   private cloudyModelSelect!: HTMLSelectElement;
+  private fcThreshFieldEl!: HTMLElement;
   private fcControlsGroupEl!: HTMLElement;
   private fcThreshSlider!: HTMLInputElement;
   private fcThreshValEl!: HTMLElement;
@@ -1941,11 +2097,18 @@ export class AnalysisView {
   private ionIonCache: IonIonPlotCache | null = null;
   private losStateCache: LosStatePlotCache | null = null;
   private losKinCache: LosKinPlotCache | null = null;
+  private azPolarCache: AzimuthalPolarPlotCache | null = null;
+  private azProfileCache: AzimuthalProfilePlotCache | null = null;
+  private azimuthalAbort: AbortController | null = null;
+  private azimuthalResult: AzimuthalProfileResult | null = null;
+  private azimuthalResultKey: string | null = null;
   private hoveredRadialIdx: number | null = null;
   private hoveredPhaseIdx: number | null = null;
   private hoveredFcBinIdx: number | null = null;
   private hoveredIonIonIdx: number | null = null;
   private hoveredLosIdx: number | null = null;
+  private hoveredAzPolarIdx: number | null = null;
+  private hoveredAzBinIdx: number | null = null;
   private lastLosHighlightSig = '';
   private lastPhaseHighlightSig: string | null = null;
 
@@ -2169,7 +2332,7 @@ export class AnalysisView {
 
       return catalog.entries.map((entry): Record<string, string | number> => {
         const bKpc = Number.isFinite(entry.b_kpc) ? Math.max(0, entry.b_kpc) : 0;
-        const az = Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0;
+        const az = deriveSightlineAzimuthDeg(entry);
         const inc =
           typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
             ? entry.inclination_deg
@@ -2548,6 +2711,7 @@ export class AnalysisView {
               <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile and T–nH Phase Diagram">Radial &amp; Phase</button>
               <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) and Multi-Ion Ratios">Covering &amp; Ratios</button>
               <button type="button" class="segmented-btn" data-analysis-mode="los" title="1D Line-of-Sight Physical Gas State (n_H, T) and Kinematics (v_los, Z)">LOS Profile</button>
+              <button type="button" class="segmented-btn" data-analysis-mode="azimuthal" title="Azimuthal CGM Bimodality: Polar Sky Map and Major-Axis vs. Minor-Axis Profile">Azimuthal</button>
             </div>
           </div>
 
@@ -2631,35 +2795,38 @@ export class AnalysisView {
               <span>CLOUDY f_ion</span>
             </button>
 
+            <label
+              class="analysis-field"
+              data-slot="fc-thresh-field"
+              hidden
+              style="display:none;"
+              title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
+            >
+              <span class="mono" style="white-space:nowrap;">log₁₀ N<sub>th</sub></span>
+              <input
+                type="range"
+                class="studio-range"
+                data-slot="fc-thresh-slider"
+                aria-label="Covering fraction log10 N threshold"
+                min="${initMin.toFixed(1)}"
+                max="${initMax.toFixed(1)}"
+                step="0.1"
+                value="${this.fcThreshold.toFixed(1)}"
+                style="width:66px;flex-shrink:0;"
+              />
+              <span
+                class="mono"
+                data-slot="fc-thresh-val"
+                style="min-width:28px;color:var(--accent-text);font-weight:600;text-align:right;"
+              >${this.fcThreshold.toFixed(1)}</span>
+            </label>
+
             <div
               class="analysis-toolbar-group"
               data-slot="fc-controls"
               hidden
               style="display:none;"
             >
-              <label
-                class="analysis-field"
-                title="Column density detection threshold log₁₀(N_thresh / cm⁻²)"
-              >
-                <span class="mono" style="white-space:nowrap;">log₁₀ N<sub>th</sub></span>
-                <input
-                  type="range"
-                  class="studio-range"
-                  data-slot="fc-thresh-slider"
-                  aria-label="Covering fraction log10 N threshold"
-                  min="${initMin.toFixed(1)}"
-                  max="${initMax.toFixed(1)}"
-                  step="0.1"
-                  value="${this.fcThreshold.toFixed(1)}"
-                  style="width:66px;flex-shrink:0;"
-                />
-                <span
-                  class="mono"
-                  data-slot="fc-thresh-val"
-                  style="min-width:28px;color:var(--accent-text);font-weight:600;text-align:right;"
-                >${this.fcThreshold.toFixed(1)}</span>
-              </label>
-
               <label
                 class="analysis-field"
                 title="X-axis ion for Ion-to-Ion column density ratio diagnostic"
@@ -2762,6 +2929,7 @@ export class AnalysisView {
     this.cloudyRatioToggleBtn = this.el.querySelector('[data-cloudy-ratio-toggle]')!;
     this.cloudyRatioDotEl = this.el.querySelector('[data-slot="cloudy-ratio-dot"]')!;
     this.cloudyModelSelect = this.el.querySelector('[data-cloudy-model]')!;
+    this.fcThreshFieldEl = this.el.querySelector('[data-slot="fc-thresh-field"]')!;
     this.fcControlsGroupEl = this.el.querySelector('[data-slot="fc-controls"]')!;
     this.fcThreshSlider = this.el.querySelector('[data-slot="fc-thresh-slider"]')!;
     this.fcThreshValEl = this.el.querySelector('[data-slot="fc-thresh-val"]')!;
@@ -2809,7 +2977,10 @@ export class AnalysisView {
   private syncToolbarForMode(): void {
     const isFc = this.analysisMode === 'fc-ion';
     const isLos = this.analysisMode === 'los';
+    const isAz = this.analysisMode === 'azimuthal';
     const isRadial = this.analysisMode === 'radial-phase';
+
+    this.gridEl.dataset.mode = this.analysisMode;
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-analysis-mode]').forEach((b) => {
       b.classList.toggle('active', b.dataset.analysisMode === this.analysisMode);
@@ -2819,42 +2990,52 @@ export class AnalysisView {
     this.ionLabelEl.textContent = isFc ? 'Y' : '';
     this.ionLabelEl.hidden = !isFc;
 
+    this.fcThreshFieldEl.hidden = !(isFc || isAz);
+    this.fcThreshFieldEl.style.display = isFc || isAz ? 'inline-flex' : 'none';
     this.fcControlsGroupEl.hidden = !isFc;
     this.fcControlsGroupEl.style.display = isFc ? 'inline-flex' : 'none';
     this.phaseColorGroupEl.hidden = !isRadial;
     this.phaseColorGroupEl.style.display = isRadial ? 'inline-flex' : 'none';
     this.cloudyContourToggleBtn.hidden = !isRadial;
     this.cloudyContourToggleBtn.style.display = isRadial ? 'inline-flex' : 'none';
-    this.cloudyModelSelect.hidden = isLos;
-    this.cloudyModelSelect.style.display = isLos ? 'none' : 'inline-block';
+    this.cloudyModelSelect.hidden = isLos || isAz;
+    this.cloudyModelSelect.style.display = isLos || isAz ? 'none' : 'inline-block';
     this.losControlsGroupEl.hidden = !isLos;
     this.losControlsGroupEl.style.display = isLos ? 'inline-flex' : 'none';
 
-    this.radialCanvas.dataset.chart = isLos
-      ? 'los-physical-state'
-      : isFc
-        ? 'covering-fraction'
-        : 'radial-profile';
+    this.radialCanvas.dataset.chart = isAz
+      ? 'azimuthal-polar-map'
+      : isLos
+        ? 'los-physical-state'
+        : isFc
+          ? 'covering-fraction'
+          : 'radial-profile';
     this.radialCanvas.setAttribute(
       'aria-label',
-      isLos
-        ? '1D Sightline Gas State (log n_H and log T vs. Path Length s)'
-        : isFc
-          ? 'Radial Covering Fraction f_c(b; > N_thresh)'
-          : 'Radial N_ion(b) Profile',
+      isAz
+        ? '2D Polar Sky-Projection Map (b cos theta, b sin theta)'
+        : isLos
+          ? '1D Sightline Gas State (log n_H and log T vs. Path Length s)'
+          : isFc
+            ? 'Radial Covering Fraction f_c(b; > N_thresh)'
+            : 'Radial N_ion(b) Profile',
     );
-    this.phaseCanvas.dataset.chart = isLos
-      ? 'los-kinematics'
-      : isFc
-        ? 'ion-ion-diagnostic'
-        : 'phase-diagram';
+    this.phaseCanvas.dataset.chart = isAz
+      ? 'azimuthal-profile'
+      : isLos
+        ? 'los-kinematics'
+        : isFc
+          ? 'ion-ion-diagnostic'
+          : 'phase-diagram';
     this.phaseCanvas.setAttribute(
       'aria-label',
-      isLos
-        ? '1D Sightline Kinematics (v_los vs. Path Length s colored by Metallicity)'
-        : isFc
-          ? 'Ion-to-Ion Column Density Diagnostic'
-          : 'Sightline T-n_H Phase Diagram',
+      isAz
+        ? 'Azimuthal Bimodality Profile log N(Phi) and Covering Fraction f_c(Phi)'
+        : isLos
+          ? '1D Sightline Kinematics (v_los vs. Path Length s colored by Metallicity)'
+          : isFc
+            ? 'Ion-to-Ion Column Density Diagnostic'
+            : 'Sightline T-n_H Phase Diagram',
     );
     this.syncLosToolbarMeta();
   }
@@ -2887,7 +3068,13 @@ export class AnalysisView {
       btn.addEventListener('click', () => {
         const rawMode = btn.dataset.analysisMode;
         const mode: AnalysisSubMode =
-          rawMode === 'fc-ion' ? 'fc-ion' : rawMode === 'los' ? 'los' : 'radial-phase';
+          rawMode === 'azimuthal'
+            ? 'azimuthal'
+            : rawMode === 'fc-ion'
+              ? 'fc-ion'
+              : rawMode === 'los'
+                ? 'los'
+                : 'radial-phase';
         if (mode === this.analysisMode) return;
         uisfx.play('select');
         this.analysisMode = mode;
@@ -2896,6 +3083,8 @@ export class AnalysisView {
         this.hoveredFcBinIdx = null;
         this.hoveredIonIonIdx = null;
         this.hoveredLosIdx = null;
+        this.hoveredAzPolarIdx = null;
+        this.hoveredAzBinIdx = null;
         this.clearLosVelocityHighlight();
         this.clearPhaseVelocityHighlight();
         this.radialCanvas.style.cursor = 'default';
@@ -2903,7 +3092,9 @@ export class AnalysisView {
         this.hideTooltip();
         this.syncToolbarForMode();
         this.syncThresholdSliderBounds();
-        if (mode === 'fc-ion') {
+        if (mode === 'azimuthal') {
+          this.refreshAzimuthalProfile();
+        } else if (mode === 'fc-ion') {
           this.rebuildIonIonPoints();
           this.ensureCloudyRatioLoaded();
         } else if (mode === 'los') {
@@ -2924,8 +3115,13 @@ export class AnalysisView {
         this.hoveredRadialIdx = null;
         this.hoveredFcBinIdx = null;
         this.hoveredIonIonIdx = null;
+        this.hoveredAzPolarIdx = null;
+        this.hoveredAzBinIdx = null;
         this.hideTooltip();
         this.rebuildRadialPoints();
+        if (this.analysisMode === 'azimuthal') {
+          this.refreshAzimuthalProfile();
+        }
         this.ensureCloudyLocusLoaded();
         this.ensureCloudyRatioLoaded();
         this.draw();
@@ -2952,7 +3148,11 @@ export class AnalysisView {
       this.fcThresholds.set(this.selectedIon, val);
       this.fcThreshValEl.textContent = val.toFixed(1);
       this.hoveredFcBinIdx = null;
+      this.hoveredAzBinIdx = null;
       this.hideTooltip();
+      if (this.analysisMode === 'azimuthal') {
+        this.refreshAzimuthalProfile();
+      }
       this.draw();
     });
 
@@ -3020,7 +3220,9 @@ export class AnalysisView {
     });
 
     this.radialCanvas.addEventListener('pointermove', (e) => {
-      if (this.analysisMode === 'los') {
+      if (this.analysisMode === 'azimuthal') {
+        this.handleAzPolarPointerMove(e);
+      } else if (this.analysisMode === 'los') {
         this.handleLosPointerMove(e, this.radialCanvas);
       } else if (this.analysisMode === 'fc-ion') {
         this.handleFcPointerMove(e);
@@ -3032,9 +3234,11 @@ export class AnalysisView {
       const hadHover =
         this.hoveredRadialIdx !== null ||
         this.hoveredFcBinIdx !== null ||
-        this.hoveredLosIdx !== null;
+        this.hoveredLosIdx !== null ||
+        this.hoveredAzPolarIdx !== null;
       this.hoveredRadialIdx = null;
       this.hoveredFcBinIdx = null;
+      this.hoveredAzPolarIdx = null;
       if (this.hoveredLosIdx !== null) {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
@@ -3046,13 +3250,17 @@ export class AnalysisView {
       }
     });
     this.radialCanvas.addEventListener('click', (e) => {
-      if (this.analysisMode === 'radial-phase') {
+      if (this.analysisMode === 'azimuthal') {
+        this.handleAzPolarClick(e);
+      } else if (this.analysisMode === 'radial-phase') {
         this.handleRadialClick(e);
       }
     });
 
     this.phaseCanvas.addEventListener('pointermove', (e) => {
-      if (this.analysisMode === 'los') {
+      if (this.analysisMode === 'azimuthal') {
+        this.handleAzProfilePointerMove(e);
+      } else if (this.analysisMode === 'los') {
         this.handleLosPointerMove(e, this.phaseCanvas);
       } else if (this.analysisMode === 'fc-ion') {
         this.handleIonIonPointerMove(e);
@@ -3064,9 +3272,11 @@ export class AnalysisView {
       const hadHover =
         this.hoveredPhaseIdx !== null ||
         this.hoveredIonIonIdx !== null ||
-        this.hoveredLosIdx !== null;
+        this.hoveredLosIdx !== null ||
+        this.hoveredAzBinIdx !== null;
       this.hoveredPhaseIdx = null;
       this.hoveredIonIonIdx = null;
+      this.hoveredAzBinIdx = null;
       if (this.hoveredLosIdx !== null) {
         this.hoveredLosIdx = null;
         this.clearLosVelocityHighlight();
@@ -3770,7 +3980,7 @@ export class AnalysisView {
         if (logN === null || !Number.isFinite(logN)) continue;
         if (isEstimated) estimatedCount++;
 
-        const az = Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0;
+        const az = deriveSightlineAzimuthDeg(entry);
         const inc =
           typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
             ? entry.inclination_deg
@@ -3826,6 +4036,10 @@ export class AnalysisView {
       }
       this.syncThresholdSliderBounds();
       this.rebuildIonIonPoints();
+      this.azimuthalResultKey = null;
+      if (this.analysisMode === 'azimuthal') {
+        this.refreshAzimuthalProfile();
+      }
       return;
     }
 
@@ -3919,6 +4133,64 @@ export class AnalysisView {
     }
     this.syncThresholdSliderBounds();
     this.rebuildIonIonPoints();
+    this.azimuthalResultKey = null;
+    if (this.analysisMode === 'azimuthal') {
+      this.refreshAzimuthalProfile();
+    }
+  }
+
+  private getAzimuthalSourcePoints(): RadialSightlinePoint[] {
+    const catalogOnly = this.radialPoints.filter((p) => p.id !== 'custom-ray');
+    return catalogOnly.length > 0 ? catalogOnly : this.radialPoints;
+  }
+
+  private getOrComputeAzimuthalProfile(): AzimuthalProfileResult {
+    const src = this.getAzimuthalSourcePoints();
+    const azDeg = src.map((p) => p.azimuthDeg);
+    const logN = src.map((p) => p.logN);
+    const key = `${this.lastUpdate?.state.activeObject.id ?? ''}|${this.selectedIon}|${this.fcThreshold.toFixed(2)}|${src.length}`;
+    if (this.azimuthalResult && this.azimuthalResultKey === key) {
+      return this.azimuthalResult;
+    }
+    const local = computeAzimuthalProfileLocal(azDeg, logN, this.fcThreshold, 6);
+    this.azimuthalResult = local;
+    this.azimuthalResultKey = key;
+    return local;
+  }
+
+  private refreshAzimuthalProfile(): void {
+    const src = this.getAzimuthalSourcePoints();
+    const azDeg = src.map((p) => p.azimuthDeg);
+    const logN = src.map((p) => p.logN);
+    const thresh = this.fcThreshold;
+    const key = `${this.lastUpdate?.state.activeObject.id ?? ''}|${this.selectedIon}|${thresh.toFixed(2)}|${src.length}`;
+
+    // Immediate zero-flicker local computation
+    this.azimuthalResult = computeAzimuthalProfileLocal(azDeg, logN, thresh, 6);
+    this.azimuthalResultKey = key;
+
+    // Async authoritative Rust verification via POST /api/kinematics/azimuthal
+    if (src.length === 0) return;
+    this.azimuthalAbort?.abort();
+    const ctrl = new AbortController();
+    this.azimuthalAbort = ctrl;
+    void fetchAzimuthalProfile({
+      az_deg: azDeg,
+      log_n: logN,
+      threshold: thresh,
+      n_bins: 6,
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted || this.azimuthalResultKey !== key) return;
+        this.azimuthalResult = res;
+        if (this.isVisible && this.analysisMode === 'azimuthal') {
+          this.draw();
+        }
+      })
+      .catch(() => {
+        // Offline or aborted; synchronous local mirror already rendered cleanly
+      });
   }
 
   private getFallbackIonParams(ionKey: AnalysisIonKey, scale: ScaleId): { baseLogN0: number; scaleOffset: number; slope: number; sigma: number } {
@@ -3990,7 +4262,7 @@ export class AnalysisView {
 
         if (logNX === null || logNY === null || !Number.isFinite(logNX) || !Number.isFinite(logNY)) continue;
 
-        const az = Number.isFinite(entry.azimuth_deg) ? Number(entry.azimuth_deg) : 0;
+        const az = deriveSightlineAzimuthDeg(entry);
         const inc =
           typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)
             ? entry.inclination_deg
@@ -4520,6 +4792,7 @@ export class AnalysisView {
     const pal = readAnalysisPalette(st.theme === 'light');
     const isFc = this.analysisMode === 'fc-ion';
     const isLos = this.analysisMode === 'los';
+    const isAz = this.analysisMode === 'azimuthal';
 
     const rw = this.radialCanvas.clientWidth;
     const rh = this.radialCanvas.clientHeight;
@@ -4530,7 +4803,16 @@ export class AnalysisView {
       this.radialCtx.fillRect(0, 0, rw, rh);
       this.radialCtx.textBaseline = 'alphabetic';
       this.radialCtx.textAlign = 'left';
-      if (isLos) {
+      if (isAz) {
+        this.azPolarCache = this.drawAzimuthalPolarMap(
+          this.radialCtx,
+          { x: 0, y: 0, w: rw, h: rh },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else if (isLos) {
         this.losStateCache = this.drawLosPhysicalState(
           this.radialCtx,
           { x: 0, y: 0, w: rw, h: rh },
@@ -4570,7 +4852,16 @@ export class AnalysisView {
       this.phaseCtx.fillRect(0, 0, pw, ph);
       this.phaseCtx.textBaseline = 'alphabetic';
       this.phaseCtx.textAlign = 'left';
-      if (isLos) {
+      if (isAz) {
+        this.azProfileCache = this.drawAzimuthalBimodalityProfile(
+          this.phaseCtx,
+          { x: 0, y: 0, w: pw, h: ph },
+          pal,
+          st,
+          false,
+          false,
+        );
+      } else if (isLos) {
         this.losKinCache = this.drawLosKinematics(
           this.phaseCtx,
           { x: 0, y: 0, w: pw, h: ph },
@@ -4615,6 +4906,7 @@ export class AnalysisView {
     const pal = readAnalysisPalette(st.theme === 'light');
     const isFc = this.analysisMode === 'fc-ion';
     const isLos = this.analysisMode === 'los';
+    const isAz = this.analysisMode === 'azimuthal';
 
     ctx.save();
     ctx.clearRect(0, 0, w, h);
@@ -4638,12 +4930,14 @@ export class AnalysisView {
         : activePt
           ? `   Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
           : '';
-      const modeTxt = isLos
-        ? `1D LOS Profile (${losSrcLabel})`
-        : isFc
-          ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
-          : ionOpt.label;
-      const refTxt = !isLos && this.pinnedRef
+      const modeTxt = isAz
+        ? `Azimuthal Bimodality (${ionOpt.key}, N_th = ${this.fcThreshold.toFixed(1)})`
+        : isLos
+          ? `1D LOS Profile (${losSrcLabel})`
+          : isFc
+            ? `f_c(${ionOpt.key} > ${this.fcThreshold.toFixed(1)}) & ${ionOpt.key}/${ionXOpt.key}`
+            : ionOpt.label;
+      const refTxt = !isLos && !isAz && this.pinnedRef
         ? `   vs Ref: ${formatShortCompareLabel(this.pinnedRef.label, this.pinnedRef.rayLabel, 18)}`
         : '';
       const cleanProv = (u.lastProvenance || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
@@ -4675,39 +4969,66 @@ export class AnalysisView {
     const availH = Math.max(160, h - headerH);
     const padOuter = 8;
     const gapBetween = 8;
-    const topCardH = Math.floor((availH - padOuter * 2 - gapBetween) * 0.5);
-    const botCardH = Math.max(80, availH - padOuter * 2 - gapBetween - topCardH);
+    const useSideBySide = isAz && w >= 760;
 
-    const topCard: PlotRect = {
-      x: padOuter,
-      y: headerH + padOuter,
-      w: Math.max(120, w - padOuter * 2),
-      h: Math.max(80, topCardH),
-    };
-    const botCard: PlotRect = {
-      x: padOuter,
-      y: topCard.y + topCard.h + gapBetween,
-      w: Math.max(120, w - padOuter * 2),
-      h: botCardH,
-    };
+    let firstCard: PlotRect;
+    let secondCard: PlotRect;
+    if (useSideBySide) {
+      const cardW = Math.floor((w - padOuter * 2 - gapBetween) * 0.5);
+      const cardH = Math.max(120, availH - padOuter * 2);
+      firstCard = {
+        x: padOuter,
+        y: headerH + padOuter,
+        w: Math.max(120, cardW),
+        h: cardH,
+      };
+      secondCard = {
+        x: firstCard.x + firstCard.w + gapBetween,
+        y: headerH + padOuter,
+        w: Math.max(120, w - padOuter * 2 - gapBetween - firstCard.w),
+        h: cardH,
+      };
+    } else {
+      const topCardH = Math.floor((availH - padOuter * 2 - gapBetween) * 0.5);
+      const botCardH = Math.max(80, availH - padOuter * 2 - gapBetween - topCardH);
+      firstCard = {
+        x: padOuter,
+        y: headerH + padOuter,
+        w: Math.max(120, w - padOuter * 2),
+        h: Math.max(80, topCardH),
+      };
+      secondCard = {
+        x: padOuter,
+        y: firstCard.y + firstCard.h + gapBetween,
+        w: Math.max(120, w - padOuter * 2),
+        h: botCardH,
+      };
+    }
 
-    if (isLos) {
-      const stateLayout = this.drawLosPhysicalState(ctx, topCard, pal, st, isExport, true);
-      const kinLayout = this.drawLosKinematics(ctx, botCard, pal, st, isExport, true);
+    if (isAz) {
+      const polarLayout = this.drawAzimuthalPolarMap(ctx, firstCard, pal, st, isExport, true);
+      const profLayout = this.drawAzimuthalBimodalityProfile(ctx, secondCard, pal, st, isExport, true);
+      if (!isExport) {
+        this.azPolarCache = polarLayout;
+        this.azProfileCache = profLayout;
+      }
+    } else if (isLos) {
+      const stateLayout = this.drawLosPhysicalState(ctx, firstCard, pal, st, isExport, true);
+      const kinLayout = this.drawLosKinematics(ctx, secondCard, pal, st, isExport, true);
       if (!isExport) {
         this.losStateCache = stateLayout;
         this.losKinCache = kinLayout;
       }
     } else if (isFc) {
-      const fcLayout = this.drawCoveringFraction(ctx, topCard, pal, st, isExport, true);
-      const ionIonLayout = this.drawIonIonDiagnostic(ctx, botCard, pal, st, isExport, true);
+      const fcLayout = this.drawCoveringFraction(ctx, firstCard, pal, st, isExport, true);
+      const ionIonLayout = this.drawIonIonDiagnostic(ctx, secondCard, pal, st, isExport, true);
       if (!isExport) {
         this.fcCache = fcLayout;
         this.ionIonCache = ionIonLayout;
       }
     } else {
-      const radialLayout = this.drawRadialProfile(ctx, topCard, pal, st, isExport, true);
-      const phaseLayout = this.drawPhaseDiagram(ctx, botCard, pal, st, isExport, true);
+      const radialLayout = this.drawRadialProfile(ctx, firstCard, pal, st, isExport, true);
+      const phaseLayout = this.drawPhaseDiagram(ctx, secondCard, pal, st, isExport, true);
       if (!isExport) {
         this.radialCache = radialLayout;
         this.phaseCache = phaseLayout;
@@ -7834,6 +8155,1062 @@ export class AnalysisView {
     return { rect: plot, sMin, sMax, vMin, vMax, screenPts };
   }
 
+  private drawAzimuthalPolarMap(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): AzimuthalPolarPlotCache {
+    const obj = st.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+    const pts = this.radialPoints;
+    const cvd = Boolean(st.colorblindSafe);
+
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // Header title (adaptive width so never collides with colorbar or edges)
+    const fullTitle = `Polar Sky Map — ${ionOpt.key} (b cos θ, b sin θ)`;
+    const shortTitle = `Polar Sky Map — ${ionOpt.key}`;
+    ctx.font = `600 13px ${UI_SANS}`;
+    const chosenTitle = ctx.measureText(fullTitle).width + 24 <= card.w ? fullTitle : shortTitle;
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(chosenTitle, card.x + 12, card.y + 20);
+
+    // Compute dynamic log N color range (5th-95th percentile clamped nicely)
+    const validLogN = pts.map((p) => p.logN).filter(Number.isFinite).sort((a, b) => a - b);
+    let cMin = 12.0;
+    let cMax = 15.5;
+    if (validLogN.length >= 2) {
+      cMin = Math.floor(quantileSorted(validLogN, 0.04) * 2) / 2;
+      cMax = Math.ceil(quantileSorted(validLogN, 0.96) * 2) / 2;
+      if (cMax - cMin < 0.8) {
+        const mid = 0.5 * (cMin + cMax);
+        cMin = mid - 0.5;
+        cMax = mid + 0.5;
+      }
+    } else if (validLogN.length === 1) {
+      cMin = validLogN[0] - 0.5;
+      cMax = validLogN[0] + 0.5;
+    }
+
+    // Determine outer physical radius and concentric rings
+    let dataBMax = 0;
+    for (const p of pts) {
+      if (Number.isFinite(p.bPhys) && p.bPhys > dataBMax) dataBMax = p.bPhys;
+    }
+    const refMax = Math.max(dataBMax, bounds.maxImpact * 0.95);
+    let ringValues: number[];
+    let bMax: number;
+    if (bounds.unit === 'kpc' && refMax >= 120 && refMax <= 265) {
+      bMax = refMax <= 205 ? 200 : Math.ceil(refMax / 50) * 50;
+      ringValues = bMax >= 250 ? [50, 100, 150, 200, 250] : [50, 100, 150, 200];
+    } else {
+      const safeRef = Math.max(1e-3, refMax);
+      const rawTicks = niceTicks(0, safeRef * 1.04, 4).filter((v) => v > 0);
+      ringValues = rawTicks.length > 0 ? rawTicks.slice(0, 5) : [safeRef * 0.25, safeRef * 0.5, safeRef * 0.75, safeRef];
+      bMax = Math.max(safeRef * 1.03, ringValues[ringValues.length - 1] ?? safeRef);
+    }
+
+    // Layout polar circle + right vertical colorbar cleanly with zero overlap
+    const cbarW = 10;
+    const cbarAreaW = card.w >= 260 ? 50 : 38;
+    const padTop = 40;
+    const padBot = 28;
+    const padLeft = 36;
+    const padRight = cbarAreaW + 46;
+    const availW = Math.max(70, card.w - padLeft - padRight);
+    const availH = Math.max(70, card.h - padTop - padBot);
+    const radiusPx = Math.max(32, Math.min(availW, availH) * 0.5);
+    const cx = card.x + padLeft + availW * 0.5;
+    const cy = card.y + padTop + availH * 0.5;
+
+    // Zone colors (Major-axis disk vs Minor-axis bipolar outflow; CVD-safe Okabe-Ito aligned)
+    const majorWedgeFill = cvd
+      ? pal.isLight
+        ? 'rgba(0, 114, 178, 0.11)'
+        : 'rgba(0, 114, 178, 0.16)'
+      : pal.isLight
+        ? 'rgba(3, 105, 161, 0.09)'
+        : 'rgba(56, 189, 248, 0.11)';
+    const minorWedgeFill = cvd
+      ? pal.isLight
+        ? 'rgba(230, 159, 0, 0.14)'
+        : 'rgba(230, 159, 0, 0.17)'
+      : pal.isLight
+        ? 'rgba(180, 83, 9, 0.11)'
+        : 'rgba(245, 158, 11, 0.13)';
+    const majorAxisStroke = cvd
+      ? pal.isLight
+        ? 'rgba(0, 114, 178, 0.58)'
+        : 'rgba(86, 180, 233, 0.55)'
+      : pal.isLight
+        ? 'rgba(3, 105, 161, 0.55)'
+        : 'rgba(56, 189, 248, 0.50)';
+    const minorAxisStroke = cvd
+      ? pal.isLight
+        ? 'rgba(180, 110, 0, 0.65)'
+        : 'rgba(230, 159, 0, 0.62)'
+      : pal.isLight
+        ? 'rgba(180, 83, 9, 0.58)'
+        : 'rgba(251, 191, 36, 0.54)';
+
+    // Base disk background
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+    ctx.fillStyle = pal.isLight ? 'rgba(241, 241, 235, 0.65)' : 'rgba(18, 20, 27, 0.72)';
+    ctx.fill();
+    ctx.clip();
+
+    const DEG = Math.PI / 180;
+    const fillWedge = (degLo: number, degHi: number, fillStyle: string) => {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.arc(cx, cy, radiusPx, -degHi * DEG, -degLo * DEG, false);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+    };
+
+    // Shaded +/-30 deg major-axis disk plane wedges (0 deg & 180 deg)
+    fillWedge(-30, 30, majorWedgeFill);
+    fillWedge(150, 210, majorWedgeFill);
+
+    // Shaded +/-30 deg minor-axis bipolar outflow cones (90 deg & 270 deg)
+    fillWedge(60, 120, minorWedgeFill);
+    fillWedge(240, 300, minorWedgeFill);
+
+    // Subtle 30° / 60° wedge boundary spokes
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    for (const ang of [30, 60, 120, 150]) {
+      const rRad = ang * DEG;
+      ctx.beginPath();
+      ctx.moveTo(cx - Math.cos(rRad) * radiusPx, cy + Math.sin(rRad) * radiusPx);
+      ctx.lineTo(cx + Math.cos(rRad) * radiusPx, cy - Math.sin(rRad) * radiusPx);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Concentric impact-parameter circles
+    for (const rv of ringValues) {
+      const rPx = (rv / bMax) * radiusPx;
+      if (rPx <= 4 || rPx > radiusPx + 1) continue;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+      ctx.strokeStyle = pal.isLight ? 'rgba(17, 19, 24, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // Major-axis horizontal reference (0 deg / 180 deg Disk Plane)
+    ctx.beginPath();
+    ctx.moveTo(cx - radiusPx, cy);
+    ctx.lineTo(cx + radiusPx, cy);
+    ctx.strokeStyle = majorAxisStroke;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([5, 3]);
+    ctx.stroke();
+
+    // Minor-axis vertical reference (90 deg / 270 deg Bipolar Outflow)
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - radiusPx);
+    ctx.lineTo(cx, cy + radiusPx);
+    ctx.strokeStyle = minorAxisStroke;
+    ctx.lineWidth = 1.25;
+    ctx.setLineDash([5, 3]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Subtle central edge-on disk ellipse icon aligned horizontally along major axis
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, Math.max(6, radiusPx * 0.085), Math.max(2.4, radiusPx * 0.026), 0, 0, Math.PI * 2);
+    ctx.fillStyle = pal.isLight ? 'rgba(17, 19, 24, 0.22)' : 'rgba(244, 245, 247, 0.28)';
+    ctx.fill();
+    ctx.strokeStyle = pal.textSecondary;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.restore(); // end circle clip
+
+    // Outer circle hairline
+    ctx.beginPath();
+    ctx.arc(cx, cy, radiusPx, 0, Math.PI * 2);
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1.1;
+    ctx.stroke();
+
+    // Cardinal axis annotations outside circle
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.isLight ? '#7c3f00' : '#fbbf24';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('90° Outflow', cx, cy - radiusPx - 5);
+
+    ctx.fillStyle = pal.textMuted;
+    ctx.textBaseline = 'top';
+    ctx.fillText('270°', cx, cy + radiusPx + 5);
+
+    ctx.fillStyle = cvd
+      ? pal.isLight
+        ? '#005688'
+        : '#56B4E9'
+      : pal.isLight
+        ? '#0369a1'
+        : '#38bdf8';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    if (card.w >= 300) {
+      ctx.fillText('0°', cx + radiusPx + 6, cy - 6);
+      ctx.fillText('Disk', cx + radiusPx + 6, cy + 6);
+    } else {
+      ctx.fillText('0°', cx + radiusPx + 5, cy);
+    }
+
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.fillText('180°', cx - radiusPx - 5, cy);
+
+    // Plot sightlines at full 0°-360° polar coordinates (b cos theta, b sin theta)
+    const screenPts: AzimuthalPolarPlotCache['screenPts'] = [];
+    const spanLogN = Math.max(1e-6, cMax - cMin);
+    const dotRadius = pts.length > 350 ? 2.8 : pts.length > 120 ? 3.4 : 4.2;
+
+    let activeEntry: { pt: RadialSightlinePoint; sx: number; sy: number; phiDeg: number } | null = null;
+    let hoveredEntry: { pt: RadialSightlinePoint; sx: number; sy: number; phiDeg: number } | null = null;
+
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const rad = (pt.azimuthDeg * Math.PI) / 180;
+      const rNorm = Math.min(1.0, Math.max(0, pt.bPhys / Math.max(1e-9, bMax)));
+      const sx = cx + rNorm * radiusPx * Math.cos(rad);
+      const sy = cy - rNorm * radiusPx * Math.sin(rad);
+      const phiDeg = foldAzimuthDeg(pt.azimuthDeg);
+      const rec = { pt, sx, sy, phiDeg };
+      screenPts.push(rec);
+
+      if (pt.isActive) {
+        activeEntry = rec;
+        continue;
+      }
+      if (!isExport && this.hoveredAzPolarIdx === i) {
+        hoveredEntry = rec;
+        continue;
+      }
+
+      const tNorm = (pt.logN - cMin) / spanLogN;
+      ctx.beginPath();
+      ctx.arc(sx, sy, dotRadius, 0, Math.PI * 2);
+      ctx.fillStyle = sampleAzimuthalLogNColor(tNorm, cvd, pal.isLight);
+      ctx.fill();
+      ctx.strokeStyle = pal.isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(8, 10, 14, 0.55)';
+      ctx.lineWidth = 0.75;
+      ctx.stroke();
+    }
+
+    // Radial ring tick labels along the 45° diagonal (drawn over scatter with crisp halo)
+    ctx.font = `600 9.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const diagCos = Math.SQRT1_2;
+    const diagSin = Math.SQRT1_2;
+    for (let idx = 0; idx < ringValues.length; idx++) {
+      const rv = ringValues[idx];
+      const rPx = (rv / bMax) * radiusPx;
+      if (rPx < 18 || rPx > radiusPx + 1) continue;
+      if (radiusPx < 78 && idx % 2 === 0 && idx < ringValues.length - 1) continue;
+      const lbl = idx === ringValues.length - 1 ? `${formatTickValue(rv)} ${bounds.unit}` : formatTickValue(rv);
+      const lx = cx + rPx * diagCos + 3;
+      const ly = cy - rPx * diagSin - 3;
+      ctx.save();
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 3.2;
+      ctx.lineJoin = 'round';
+      ctx.strokeText(lbl, lx, ly);
+      ctx.fillStyle = pal.textSecondary;
+      ctx.fillText(lbl, lx, ly);
+      ctx.restore();
+    }
+
+    // Hovered sightline highlight
+    if (hoveredEntry) {
+      const tNorm = (hoveredEntry.pt.logN - cMin) / spanLogN;
+      ctx.beginPath();
+      ctx.arc(hoveredEntry.sx, hoveredEntry.sy, dotRadius + 2.4, 0, Math.PI * 2);
+      ctx.fillStyle = sampleAzimuthalLogNColor(tNorm, cvd, pal.isLight);
+      ctx.fill();
+      ctx.strokeStyle = pal.textPrimary;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    // Active sightline bold glowing gold ring
+    if (activeEntry) {
+      const tNorm = (activeEntry.pt.logN - cMin) / spanLogN;
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(activeEntry.sx, activeEntry.sy, dotRadius + 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = pal.goldGlow;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(activeEntry.sx, activeEntry.sy, dotRadius + 2.5, 0, Math.PI * 2);
+      ctx.fillStyle = sampleAzimuthalLogNColor(tNorm, cvd, pal.isLight);
+      ctx.fill();
+      ctx.strokeStyle = pal.goldBright;
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(activeEntry.sx, activeEntry.sy, dotRadius + 4.1, 0, Math.PI * 2);
+      ctx.strokeStyle = pal.isLight ? '#111318' : '#ffffff';
+      ctx.lineWidth = 0.9;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Compact vertical log N colorbar on right edge
+    const cbarH = Math.max(64, Math.min(165, radiusPx * 1.45));
+    const cbarX = card.x + card.w - cbarAreaW + 6;
+    const cbarY = cy - cbarH * 0.5;
+    const steps = 40;
+    for (let s = 0; s < steps; s++) {
+      const t = 1 - s / (steps - 1);
+      const y0 = cbarY + (s / steps) * cbarH;
+      const segH = cbarH / steps + 0.8;
+      ctx.fillStyle = sampleAzimuthalLogNColor(t, cvd, pal.isLight);
+      ctx.fillRect(cbarX, y0, cbarW, segH);
+    }
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cbarX + 0.5, cbarY + 0.5, cbarW - 1, cbarH - 1);
+
+    ctx.font = `600 9.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('log N', cbarX + cbarW * 0.5, cbarY - 4);
+
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(cMax.toFixed(1), cbarX + cbarW + 4, cbarY);
+    ctx.textBaseline = 'middle';
+    ctx.fillText(((cMin + cMax) * 0.5).toFixed(1), cbarX + cbarW + 4, cbarY + cbarH * 0.5);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(cMin.toFixed(1), cbarX + cbarW + 4, cbarY + cbarH);
+
+    // Subtle CVD badge if colorblindSafe is active
+    if (cvd && card.w >= 260) {
+      ctx.font = `600 9.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('cividis (CVD)', card.x + 12, card.y + card.h - 7);
+    }
+
+    return {
+      card,
+      cx,
+      cy,
+      radiusPx,
+      bMax,
+      unit: bounds.unit,
+      screenPts,
+    };
+  }
+
+  private drawAzimuthalBimodalityProfile(
+    ctx: CanvasRenderingContext2D,
+    card: PlotRect,
+    pal: AnalysisPalette,
+    st: StudioState,
+    isExport: boolean,
+    drawCardFrame = true,
+  ): AzimuthalProfilePlotCache {
+    const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+    const cvd = Boolean(st.colorblindSafe);
+    const result = this.getOrComputeAzimuthalProfile();
+    const srcPts = this.getAzimuthalSourcePoints();
+
+    if (drawCardFrame) {
+      ctx.fillStyle = pal.cardBg;
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(card.x, card.y, card.w, card.h, 8);
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    const leftMargin = 52;
+    const rightMargin = 14;
+    const topHeaderH = 30;
+    const bottomAxisH = 34;
+    const tierGap = 9;
+    const plotW = Math.max(60, card.w - leftMargin - rightMargin);
+    const totalPlotH = Math.max(76, card.h - topHeaderH - bottomAxisH - tierGap);
+    const topH = Math.max(42, Math.floor(totalPlotH * 0.55));
+    const botH = Math.max(34, totalPlotH - topH);
+
+    const topRect: PlotRect = {
+      x: card.x + leftMargin,
+      y: card.y + topHeaderH,
+      w: plotW,
+      h: topH,
+    };
+    const botRect: PlotRect = {
+      x: card.x + leftMargin,
+      y: topRect.y + topRect.h + tierGap,
+      w: plotW,
+      h: botH,
+    };
+
+    // Header title + adaptive Minor-Major statistical readout pill (ZERO middle dots!)
+    const fullTitle = `Azimuthal Profile — ${ionOpt.key}`;
+    const shortTitle = `Azimuthal (${ionOpt.key})`;
+    const rightEdge = card.x + card.w - 10;
+
+    const hasStat = result.delta_log_n !== null && result.major_n_rays > 0 && result.minor_n_rays > 0;
+    const delta = result.delta_log_n ?? 0;
+    const deltaSign = delta >= 0 ? '+' : '';
+    const zStr = Math.abs(result.mann_whitney_z).toFixed(1);
+    const pStr = formatAzimuthalPValue(result.p_value);
+    const fullPill = hasStat
+      ? `Minor - Major: ${deltaSign}${delta.toFixed(2)} dex  z = ${zStr}  ${pStr}`
+      : `Major (0-30°): ${result.major_n_rays}  Minor (60-90°): ${result.minor_n_rays}`;
+    const compactPill = hasStat
+      ? `Δ ${deltaSign}${delta.toFixed(2)} dex  z = ${zStr}  ${pStr}`
+      : `N = ${result.total_rays}`;
+    const miniPill = hasStat ? `Δ ${deltaSign}${delta.toFixed(2)}  ${pStr}` : `N = ${result.total_rays}`;
+
+    let chosenTitle = shortTitle;
+    let chosenPill: string | null = miniPill;
+    outerHeader: for (const tc of [fullTitle, shortTitle]) {
+      ctx.font = `600 13px ${UI_SANS}`;
+      const tw = ctx.measureText(tc).width;
+      const availW = rightEdge - (card.x + 12 + tw + 10);
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      for (const pc of [fullPill, compactPill, miniPill]) {
+        if (ctx.measureText(pc).width + 14 <= availW) {
+          chosenTitle = tc;
+          chosenPill = pc;
+          break outerHeader;
+        }
+      }
+    }
+
+    ctx.font = `600 13px ${UI_SANS}`;
+    ctx.fillStyle = pal.textPrimary;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillText(chosenTitle, card.x + 12, card.y + 19);
+
+    if (chosenPill) {
+      const isSignificant = hasStat && result.p_value < 0.05;
+      ctx.save();
+      ctx.font = `600 10.5px ${UI_MONO}`;
+      const bw = Math.min(rightEdge - (card.x + 12), ctx.measureText(chosenPill).width + 12);
+      const bh = 19;
+      const bx = rightEdge - bw;
+      const by = card.y + 5;
+      ctx.fillStyle = isSignificant
+        ? pal.accentSoft
+        : pal.isLight
+          ? 'rgba(17, 19, 24, 0.055)'
+          : 'rgba(255, 255, 255, 0.065)';
+      ctx.strokeStyle = isSignificant ? pal.accentBorder : pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 5);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = isSignificant ? pal.accentText : pal.textPrimary;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(chosenPill, bx + bw * 0.5, by + bh * 0.5 + 0.5);
+      ctx.restore();
+    }
+
+    // X mapping shared across both tiers: Phi in [0, 90] deg
+    const mapX = (phi: number) => topRect.x + (Math.max(0, Math.min(90, phi)) / 90) * topRect.w;
+
+    // Y range for top tier: log10 N
+    let yLo = Infinity;
+    let yHi = -Infinity;
+    for (const p of srcPts) {
+      if (Number.isFinite(p.logN)) {
+        if (p.logN < yLo) yLo = p.logN;
+        if (p.logN > yHi) yHi = p.logN;
+      }
+    }
+    if (!Number.isFinite(yLo) || !Number.isFinite(yHi)) {
+      yLo = this.fcThreshold - 1.2;
+      yHi = this.fcThreshold + 1.2;
+    } else {
+      yLo = Math.min(yLo, this.fcThreshold - 0.3);
+      yHi = Math.max(yHi, this.fcThreshold + 0.3);
+      const pad = Math.max(0.35, (yHi - yLo) * 0.14);
+      yLo = Math.floor((yLo - pad) * 2) / 2;
+      yHi = Math.ceil((yHi + pad) * 2) / 2;
+    }
+    if (yHi - yLo < 1.0) {
+      const mid = 0.5 * (yLo + yHi);
+      yLo = mid - 0.6;
+      yHi = mid + 0.6;
+    }
+
+    const mapYTop = (ln: number) =>
+      topRect.y + (1 - (ln - yLo) / Math.max(1e-9, yHi - yLo)) * topRect.h;
+
+    const fcPad = Math.max(5, Math.min(8, botRect.h * 0.08));
+    const mapYBot = (fc: number) =>
+      botRect.y + fcPad + (1 - Math.max(0, Math.min(1, fc))) * (botRect.h - fcPad * 2);
+
+    const majorZoneFill = cvd
+      ? pal.isLight
+        ? 'rgba(0, 114, 178, 0.09)'
+        : 'rgba(0, 114, 178, 0.13)'
+      : pal.isLight
+        ? 'rgba(3, 105, 161, 0.075)'
+        : 'rgba(56, 189, 248, 0.09)';
+    const minorZoneFill = cvd
+      ? pal.isLight
+        ? 'rgba(230, 159, 0, 0.11)'
+        : 'rgba(230, 159, 0, 0.13)'
+      : pal.isLight
+        ? 'rgba(180, 83, 9, 0.085)'
+        : 'rgba(245, 158, 11, 0.105)';
+
+    const drawZones = (rect: PlotRect) => {
+      const x0 = mapX(0);
+      const x30 = mapX(30);
+      const x60 = mapX(60);
+      const x90 = mapX(90);
+      ctx.fillStyle = majorZoneFill;
+      ctx.fillRect(x0, rect.y, x30 - x0, rect.h);
+      ctx.fillStyle = minorZoneFill;
+      ctx.fillRect(x60, rect.y, x90 - x60, rect.h);
+    };
+
+    drawZones(topRect);
+    drawZones(botRect);
+
+    // Hovered azimuthal bin vertical highlight across both tiers
+    if (!isExport && this.hoveredAzBinIdx !== null && result.bins[this.hoveredAzBinIdx]) {
+      const hb = result.bins[this.hoveredAzBinIdx];
+      const hx0 = mapX(hb.phi_lo);
+      const hx1 = mapX(hb.phi_hi);
+      ctx.fillStyle = pal.isLight ? 'rgba(17, 19, 24, 0.065)' : 'rgba(255, 255, 255, 0.07)';
+      ctx.fillRect(hx0, topRect.y, hx1 - hx0, topRect.h);
+      ctx.fillRect(hx0, botRect.y, hx1 - hx0, botRect.h);
+    }
+
+    // Gridlines for both tiers
+    const xTicks = [0, 15, 30, 45, 60, 75, 90];
+    const yTopTicks = niceTicks(yLo, yHi, Math.max(3, Math.min(5, Math.floor(topRect.h / 28))));
+    const yBotTicks = [0, 0.5, 1.0];
+
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const xt of xTicks) {
+      const gx = Math.round(mapX(xt)) + 0.5;
+      ctx.moveTo(gx, topRect.y);
+      ctx.lineTo(gx, topRect.y + topRect.h);
+      ctx.moveTo(gx, botRect.y);
+      ctx.lineTo(gx, botRect.y + botRect.h);
+    }
+    for (const yt of yTopTicks) {
+      const gy = Math.round(mapYTop(yt)) + 0.5;
+      if (gy >= topRect.y && gy <= topRect.y + topRect.h) {
+        ctx.moveTo(topRect.x, gy);
+        ctx.lineTo(topRect.x + topRect.w, gy);
+      }
+    }
+    for (const yt of yBotTicks) {
+      const gy = Math.round(mapYBot(yt)) + 0.5;
+      ctx.moveTo(botRect.x, gy);
+      ctx.lineTo(botRect.x + botRect.w, gy);
+    }
+    ctx.stroke();
+
+    // Subtle zone labels inside top tier
+    ctx.font = `600 9.5px ${UI_SANS}`;
+    ctx.textBaseline = 'top';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = cvd
+      ? pal.isLight
+        ? '#005688'
+        : '#56B4E9'
+      : pal.isLight
+        ? '#0369a1'
+        : '#7dd3fc';
+    ctx.fillText('Major (Disk)', mapX(15), topRect.y + 4);
+    ctx.fillStyle = cvd
+      ? pal.isLight
+        ? '#8c5a00'
+        : '#E69F00'
+      : pal.isLight
+        ? '#92400e'
+        : '#fcd34d';
+    ctx.fillText('Minor (Outflow)', mapX(75), topRect.y + 4);
+
+    // --- TOP TIER: log N(Phi) scatter + threshold + shaded IQR + median ---
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(topRect.x + 1, topRect.y + 1, topRect.w - 2, topRect.h - 2);
+    ctx.clip();
+
+    // Individual sightlines (faint background dots)
+    const activePt = this.radialPoints.find((p) => p.isActive) ?? null;
+    ctx.fillStyle = pal.isLight ? 'rgba(30, 41, 59, 0.22)' : 'rgba(203, 213, 225, 0.22)';
+    for (const p of srcPts) {
+      if (p.isActive) continue;
+      const sx = mapX(foldAzimuthDeg(p.azimuthDeg));
+      const sy = mapYTop(p.logN);
+      ctx.beginPath();
+      ctx.arc(sx, sy, 2.0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Detection threshold dashed line
+    const yThresh = Math.round(mapYTop(this.fcThreshold)) + 0.5;
+    if (yThresh >= topRect.y && yThresh <= topRect.y + topRect.h) {
+      ctx.strokeStyle = pal.isLight ? 'rgba(154, 101, 8, 0.55)' : 'rgba(251, 191, 36, 0.50)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(topRect.x, yThresh);
+      ctx.lineTo(topRect.x + topRect.w, yThresh);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = `600 9.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.accentText;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`N_th ${this.fcThreshold.toFixed(1)}`, topRect.x + topRect.w - 5, yThresh - 2);
+    }
+
+    const validBins = result.bins.filter(
+      (b) =>
+        b.n_rays > 0 &&
+        b.median_log_n !== null &&
+        b.p25_log_n !== null &&
+        b.p75_log_n !== null,
+    );
+
+    // Shaded IQR [p25, p75] band
+    if (validBins.length >= 2) {
+      ctx.beginPath();
+      validBins.forEach((b, idx) => {
+        const sx = mapX(0.5 * (b.phi_lo + b.phi_hi));
+        const sy = mapYTop(b.p75_log_n!);
+        if (idx === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      for (let idx = validBins.length - 1; idx >= 0; idx--) {
+        const b = validBins[idx];
+        ctx.lineTo(mapX(0.5 * (b.phi_lo + b.phi_hi)), mapYTop(b.p25_log_n!));
+      }
+      ctx.closePath();
+      ctx.fillStyle = pal.bandFill;
+      ctx.fill();
+      ctx.strokeStyle = pal.bandStroke;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // Median log N(Phi) curve + nodes
+    const medColor = pal.medianStroke;
+    if (validBins.length >= 2) {
+      ctx.beginPath();
+      validBins.forEach((b, idx) => {
+        const sx = mapX(0.5 * (b.phi_lo + b.phi_hi));
+        const sy = mapYTop(b.median_log_n!);
+        if (idx === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.strokeStyle = medColor;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < result.bins.length; i++) {
+      const b = result.bins[i];
+      if (b.n_rays === 0 || b.median_log_n === null) continue;
+      const sx = mapX(0.5 * (b.phi_lo + b.phi_hi));
+      const sy = mapYTop(b.median_log_n);
+      const isHov = !isExport && this.hoveredAzBinIdx === i;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isHov ? 4.8 : 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = medColor;
+      ctx.fill();
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    // Active sightline gold dot on top tier
+    if (activePt && Number.isFinite(activePt.logN)) {
+      const ax = mapX(foldAzimuthDeg(activePt.azimuthDeg));
+      const ay = mapYTop(activePt.logN);
+      ctx.beginPath();
+      ctx.arc(ax, ay, 5.2, 0, Math.PI * 2);
+      ctx.fillStyle = pal.goldGlow;
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(ax, ay, 3.2, 0, Math.PI * 2);
+      ctx.fillStyle = pal.goldBright;
+      ctx.fill();
+      ctx.strokeStyle = pal.isLight ? '#111318' : '#ffffff';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    ctx.restore(); // end top tier clip
+
+    // --- BOTTOM TIER: Covering fraction f_c(Phi) with 68% Wilson CI ---
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(botRect.x + 1, botRect.y + 1, botRect.w - 2, botRect.h - 2);
+    ctx.clip();
+
+    // f_c = 0.5 dashed reference
+    const yFcHalf = Math.round(mapYBot(0.5)) + 0.5;
+    ctx.strokeStyle = pal.borderStrong;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(botRect.x, yFcHalf);
+    ctx.lineTo(botRect.x + botRect.w, yFcHalf);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const fcColor = cvd
+      ? pal.isLight
+        ? '#B46900'
+        : '#E69F00'
+      : pal.isLight
+        ? '#b45309'
+        : '#f59e0b';
+    const fcFill = cvd
+      ? pal.isLight
+        ? 'rgba(230, 159, 0, 0.14)'
+        : 'rgba(230, 159, 0, 0.15)'
+      : pal.isLight
+        ? 'rgba(180, 83, 9, 0.12)'
+        : 'rgba(245, 158, 11, 0.14)';
+
+    const nonEmptyBins = result.bins.filter((b) => b.n_rays > 0);
+    if (nonEmptyBins.length >= 2) {
+      ctx.beginPath();
+      nonEmptyBins.forEach((b, idx) => {
+        const sx = mapX(0.5 * (b.phi_lo + b.phi_hi));
+        const sy = mapYBot(b.fc_hi68);
+        if (idx === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      for (let idx = nonEmptyBins.length - 1; idx >= 0; idx--) {
+        const b = nonEmptyBins[idx];
+        ctx.lineTo(mapX(0.5 * (b.phi_lo + b.phi_hi)), mapYBot(b.fc_lo68));
+      }
+      ctx.closePath();
+      ctx.fillStyle = fcFill;
+      ctx.fill();
+
+      ctx.beginPath();
+      nonEmptyBins.forEach((b, idx) => {
+        const sx = mapX(0.5 * (b.phi_lo + b.phi_hi));
+        const sy = mapYBot(b.fc);
+        if (idx === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      });
+      ctx.strokeStyle = fcColor;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+    }
+
+    const binCaches: AzimuthalProfilePlotCache['bins'] = [];
+    for (let i = 0; i < result.bins.length; i++) {
+      const b = result.bins[i];
+      const sxLo = mapX(b.phi_lo);
+      const sxHi = mapX(b.phi_hi);
+      const sxMid = mapX(0.5 * (b.phi_lo + b.phi_hi));
+      const syMed = b.median_log_n !== null ? mapYTop(b.median_log_n) : null;
+      const syFc = mapYBot(b.fc);
+      binCaches.push({ bin: b, sxLo, sxHi, sxMid, syMed, syFc });
+
+      if (b.n_rays === 0) continue;
+      const syLo = mapYBot(b.fc_lo68);
+      const syHi = mapYBot(b.fc_hi68);
+      const isHov = !isExport && this.hoveredAzBinIdx === i;
+
+      // 68% Wilson CI vertical bar + caps
+      ctx.strokeStyle = fcColor;
+      ctx.lineWidth = isHov ? 2.0 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(sxMid, syLo);
+      ctx.lineTo(sxMid, syHi);
+      ctx.moveTo(sxMid - 3.5, syLo);
+      ctx.lineTo(sxMid + 3.5, syLo);
+      ctx.moveTo(sxMid - 3.5, syHi);
+      ctx.lineTo(sxMid + 3.5, syHi);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(sxMid, syFc, isHov ? 4.8 : 3.6, 0, Math.PI * 2);
+      ctx.fillStyle = fcColor;
+      ctx.fill();
+      ctx.strokeStyle = pal.cardBg;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
+
+    ctx.restore(); // end bottom tier clip
+
+    // Plot frames
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(topRect.x + 0.5, topRect.y + 0.5, topRect.w - 1, topRect.h - 1);
+    ctx.strokeRect(botRect.x + 0.5, botRect.y + 0.5, botRect.w - 1, botRect.h - 1);
+
+    // Y-axis tick labels (top tier: log10 N)
+    ctx.font = `500 10px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const yt of yTopTicks) {
+      const gy = mapYTop(yt);
+      if (gy >= topRect.y + 5 && gy <= topRect.y + topRect.h - 5) {
+        ctx.fillText(yt.toFixed(1), topRect.x - 6, gy);
+      }
+    }
+
+    // Y-axis tick labels (bottom tier: f_c)
+    for (const yt of yBotTicks) {
+      const gy = mapYBot(yt);
+      ctx.fillText(yt.toFixed(1), botRect.x - 6, gy);
+    }
+
+    // Rotated Y-axis titles
+    ctx.save();
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.translate(card.x + 14, topRect.y + topRect.h * 0.5);
+    ctx.rotate(-Math.PI * 0.5);
+    ctx.fillText('log₁₀ N', 0, 0);
+    ctx.restore();
+
+    ctx.save();
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.translate(card.x + 14, botRect.y + botRect.h * 0.5);
+    ctx.rotate(-Math.PI * 0.5);
+    ctx.fillText('f_c (68% CI)', 0, 0);
+    ctx.restore();
+
+    // Shared bottom X-axis ticks and label
+    ctx.font = `500 10px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const xt of xTicks) {
+      const gx = mapX(xt);
+      ctx.fillText(`${xt}°`, gx, botRect.y + botRect.h + 4);
+    }
+
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    const xAxisLbl =
+      plotW >= 320
+        ? 'Folded Azimuth Φ [deg]  (0° Major / Disk — 90° Minor / Outflow)'
+        : 'Folded Azimuth Φ [deg]  (0° Disk — 90° Outflow)';
+    ctx.fillText(xAxisLbl, botRect.x + botRect.w * 0.5, card.y + card.h - 3);
+
+    return {
+      card,
+      topRect,
+      botRect,
+      result,
+      bins: binCaches,
+    };
+  }
+
+  private findNearestAzPolar(x: number, y: number, maxRadius = 16): number | null {
+    if (!this.azPolarCache) return null;
+    let bestIdx: number | null = null;
+    let bestD2 = maxRadius * maxRadius;
+    for (let i = 0; i < this.azPolarCache.screenPts.length; i++) {
+      const p = this.azPolarCache.screenPts[i];
+      const dx = p.sx - x;
+      const dy = p.sy - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private handleAzPolarPointerMove(e: PointerEvent): void {
+    const rect = this.radialCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const idx = this.findNearestAzPolar(x, y, 16);
+    if (idx !== null && this.azPolarCache) {
+      const hit = this.azPolarCache.screenPts[idx];
+      const pt = hit.pt;
+      const changed = this.hoveredAzPolarIdx !== idx;
+      this.hoveredAzPolarIdx = idx;
+      this.radialCanvas.style.cursor = 'pointer';
+
+      const bStr = formatPhysicalLength(pt.bPhys, this.azPolarCache.unit, false);
+      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
+      const zoneTag = hit.phiDeg <= 30 ? 'Major (Disk)' : hit.phiDeg >= 60 ? 'Minor (Outflow)' : 'Intermediate';
+      const activeTag = pt.isActive ? '  |  ACTIVE' : '  |  Click to jump';
+      this.showTooltip(
+        this.radialCanvas,
+        hit.sx,
+        hit.sy,
+        `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${hit.phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°, ${zoneTag})  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}${activeTag}`,
+        this.azPolarCache.card,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
+    if (this.hoveredAzPolarIdx !== null) {
+      this.hoveredAzPolarIdx = null;
+      this.radialCanvas.style.cursor = 'default';
+      this.hideTooltip();
+      this.draw();
+    }
+  }
+
+  private handleAzPolarClick(e: MouseEvent): void {
+    const rect = this.radialCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const idx = this.findNearestAzPolar(x, y, 22);
+    if (idx === null || !this.azPolarCache) return;
+
+    const hit = this.azPolarCache.screenPts[idx];
+    const pt = hit.pt;
+    this.optimisticSid = pt.id;
+    for (const p of this.radialPoints) {
+      p.isActive = p.id === pt.id;
+    }
+    for (const item of this.ionIonPoints) {
+      item.pt.isActive = item.pt.id === pt.id;
+    }
+    if (this.tooltipEl.classList.contains('visible')) {
+      const bStr = formatPhysicalLength(pt.bPhys, this.azPolarCache.unit, false);
+      const rayLabel = pt.index >= 0 ? `Ray #${pt.index + 1}` : 'Custom Ray';
+      this.showTooltip(
+        this.radialCanvas,
+        hit.sx,
+        hit.sy,
+        `${rayLabel} (${pt.id})  |  b = ${bStr}\nΦ = ${hit.phiDeg.toFixed(1)}° (θ = ${Math.round(pt.azimuthDeg)}°)  |  log₁₀ N(${this.selectedIon}) = ${pt.logN.toFixed(2)}  |  ACTIVE`,
+        this.azPolarCache.card,
+      );
+    }
+    this.draw();
+    this.callbacks.onSelectSightline(pt);
+  }
+
+  private findNearestAzBin(x: number, y: number): number | null {
+    const cache = this.azProfileCache;
+    if (!cache) return null;
+    const inTop =
+      x >= cache.topRect.x &&
+      x <= cache.topRect.x + cache.topRect.w &&
+      y >= cache.topRect.y &&
+      y <= cache.topRect.y + cache.topRect.h;
+    const inBot =
+      x >= cache.botRect.x &&
+      x <= cache.botRect.x + cache.botRect.w &&
+      y >= cache.botRect.y &&
+      y <= cache.botRect.y + cache.botRect.h;
+    if (!inTop && !inBot) return null;
+
+    for (let i = 0; i < cache.bins.length; i++) {
+      const b = cache.bins[i];
+      if (x >= b.sxLo && x <= b.sxHi + 0.5) return i;
+    }
+    return null;
+  }
+
+  private handleAzProfilePointerMove(e: PointerEvent): void {
+    const rect = this.phaseCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+
+    const bIdx = this.findNearestAzBin(x, y);
+    if (bIdx !== null && this.azProfileCache) {
+      const hit = this.azProfileCache.bins[bIdx];
+      const b = hit.bin;
+      const changed = this.hoveredAzBinIdx !== bIdx;
+      this.hoveredAzBinIdx = bIdx;
+      this.phaseCanvas.style.cursor = 'crosshair';
+
+      const medTxt =
+        b.median_log_n !== null && b.p25_log_n !== null && b.p75_log_n !== null
+          ? `Med log N = ${b.median_log_n.toFixed(2)} [${b.p25_log_n.toFixed(2)}, ${b.p75_log_n.toFixed(2)}]`
+          : 'No sightlines in bin';
+      const plusErr = Math.max(0, b.fc_hi68 - b.fc).toFixed(2);
+      const minusErr = Math.max(0, b.fc - b.fc_lo68).toFixed(2);
+      const fcTxt =
+        b.n_rays > 0
+          ? `f_c = ${b.fc.toFixed(2)} (+${plusErr}/−${minusErr})  (${b.n_detected}/${b.n_rays})`
+          : 'f_c = —';
+      const anchorY = hit.syMed ?? hit.syFc;
+      this.showTooltip(
+        this.phaseCanvas,
+        hit.sxMid,
+        anchorY,
+        `Φ ∈ [${Math.round(b.phi_lo)}°, ${Math.round(b.phi_hi)}°]  |  ${b.n_rays} rays\n${medTxt}  |  ${fcTxt}`,
+        this.azProfileCache.card,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
+    if (this.hoveredAzBinIdx !== null) {
+      this.hoveredAzBinIdx = null;
+      this.phaseCanvas.style.cursor = 'default';
+      this.hideTooltip();
+      this.draw();
+    }
+  }
+
   private findNearestRadial(x: number, y: number, maxRadius = 14): number | null {
     const rc = this.radialCache;
     if (!rc) return null;
@@ -8375,11 +9752,13 @@ export class AnalysisView {
 
     const safeObj = u.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const filename =
-      this.analysisMode === 'los'
-        ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
-        : this.analysisMode === 'fc-ion'
-          ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
-          : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
+      this.analysisMode === 'azimuthal'
+        ? `cosmic-gas-studio_azimuthal_${safeObj}_${this.selectedIon}_2x.png`
+        : this.analysisMode === 'los'
+          ? `cosmic-gas-studio_los_profile_${safeObj}_2x.png`
+          : this.analysisMode === 'fc-ion'
+            ? `cosmic-gas-studio_fc_ion_${safeObj}_${this.selectedIon}_vs_${this.selectedIonX}_2x.png`
+            : `cosmic-gas-studio_analysis_${safeObj}_${this.selectedIon}_2x.png`;
 
     off.toBlob((blob) => {
       if (!blob) return;
@@ -8404,6 +9783,7 @@ export class AnalysisView {
     this.samplesAbort?.abort();
     this.cloudyAbort?.abort();
     this.cloudyRatioAbort?.abort();
+    this.azimuthalAbort?.abort();
     this.resizeObserver.disconnect();
   }
 }
