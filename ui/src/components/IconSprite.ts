@@ -33,6 +33,7 @@ export type IconName =
   | 'compare'
   | 'explainer'
   | 'scatter'
+  | 'history-tree'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -145,6 +146,15 @@ const SPRITE_MARKUP = `
       <circle cx="10.4" cy="6.4" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="12.5" cy="4.2" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="6.8" cy="6.2" r="0.95" fill="currentColor" stroke="none" opacity="0.65"/>
+    </symbol>
+    <symbol id="cgs-history-tree" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 13.5V3.5"/>
+      <path d="M8 9.2L4.2 5.4"/>
+      <path d="M8 6.8L12.1 3.6"/>
+      <circle cx="8" cy="13.2" r="1.45" fill="currentColor" stroke="none"/>
+      <circle cx="8" cy="3.1" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="3.9" cy="5.1" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="12.3" cy="3.4" r="1.15" fill="currentColor" stroke="none"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

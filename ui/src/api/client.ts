@@ -3493,3 +3493,129 @@ export async function fetchTngTree(
   }
   return (await res.json()) as TngFetchTreeResponse;
 }
+
+// ============================================================================
+// Wave 31A: SubLink / LHaloTree Merger Tree & Cosmic Assembly History
+// ============================================================================
+
+export type HistoryDemoPreset = 'mw_starforming' | 'quenched_elliptical' | 'cluster_bcg';
+
+export interface AssemblyMeta {
+  source_kind: string;
+  sim_name: string;
+  subhalo_id: number;
+  root_snap: number;
+  n_snaps: number;
+  n_mergers_total: number;
+  n_major_mergers: number;
+  n_minor_mergers: number;
+  last_major_merger_t_lb_gyr: number | null;
+  last_major_merger_z: number | null;
+  kinetic_switch_t_lb_gyr: number | null;
+  kinetic_switch_z: number | null;
+  quenching_t_lb_gyr: number | null;
+  quenching_z: number | null;
+  final_ex_situ_frac: number;
+}
+
+export interface MpbPoint {
+  snap_num: number;
+  redshift: number;
+  lookback_gyr: number;
+  subfind_id: number;
+  subhalo_id: number;
+  m200c_msun: number;
+  mstar_msun: number;
+  mstar_insitu_msun: number;
+  mstar_exsitu_msun: number;
+  mgas_msun: number;
+  sfr_msun_yr: number;
+  ssfr_yr_inv: number;
+  z_gas_zsun: number;
+  rhalf_star_kpc: number;
+  mbh_msun: number;
+  mdot_bh_msun_yr: number;
+  eddington_ratio: number;
+  cum_egy_therm_erg: number;
+  cum_egy_kin_erg: number;
+  chi_kin_threshold: number;
+}
+
+export interface TreeNode {
+  node_id: number;
+  snap_num: number;
+  redshift: number;
+  lookback_gyr: number;
+  subfind_id: number;
+  mstar_msun: number;
+  mgas_msun: number;
+  gas_frac: number;
+  is_mpb: boolean;
+  branch_depth: number;
+  parent_node_id: number | null;
+}
+
+export interface TreeEdge {
+  from_node_id: number;
+  to_node_id: number;
+  is_mpb: boolean;
+  is_merger: boolean;
+  mass_ratio?: number | null;
+}
+
+export interface MergerEvent {
+  merger_id: number;
+  snap_num: number;
+  redshift: number;
+  t_lb_gyr: number;
+  mass_ratio: number;
+  classification: 'major' | 'minor' | 'mini';
+  m1_msun: number;
+  m2_msun: number;
+  progenitor_node_id: number;
+  progenitor_subfind_id: number;
+  descendant_node_id: number;
+  gas_frac_progenitor: number;
+  is_wet: boolean;
+}
+
+export interface AssemblyHistory {
+  meta: AssemblyMeta;
+  mpb: MpbPoint[];
+  dag_nodes: TreeNode[];
+  dag_edges: TreeEdge[];
+  mergers: MergerEvent[];
+}
+
+export interface HistoryLoadRequest {
+  path?: string;
+  bh_mergers_path?: string;
+  bh_details_path?: string;
+  subhalo_id?: number;
+  cached_tng?: {
+    sim: string;
+    snap: number;
+    subhalo_id: number;
+  };
+  demo_preset?: HistoryDemoPreset;
+}
+
+export async function fetchActiveAssemblyHistory(): Promise<AssemblyHistory> {
+  const res = await fetch(`${API_BASE}/api/history/active`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as AssemblyHistory;
+}
+
+export async function loadAssemblyHistory(req: HistoryLoadRequest): Promise<AssemblyHistory> {
+  const res = await fetch(`${API_BASE}/api/history/load`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as AssemblyHistory;
+}
