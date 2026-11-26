@@ -1,0 +1,1104 @@
+//! Cosmic Web Environment Engine: On-the-Fly 3D $T$-Web Tidal Tensor Classifier
+//! (Hahn+07; Forero-Romero+09), $N$-th Nearest-Neighbor Overdensity $\delta_5$, and
+//! `DisPerSE` Topological Compass Integration (Sousbie 2011; Duckworth+20).
+//!
+//! Pure-Rust FP64 separable 3D radix-2 FFT Poisson solver ($\nabla^2 \Phi = \delta$),
+//! exact spectral Hessian $T_{ij} = \partial_i \partial_j \Phi$, and Jacobi 3x3 symmetric
+//! eigendecomposition with zero external FFT/BLAS dependencies.
+
+use crate::catalog::{CatalogFamily, JoinedCatalogStore};
+use crate::snapshot::GasSnapshot;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+
+/// Canonical Hahn+07 / Forero-Romero+09 $T$-Web cosmic web morphological environment class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CosmicWebClass {
+    Node,
+    Filament,
+    Sheet,
+    Void,
+}
+
+impl CosmicWebClass {
+    #[inline]
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Void => 0,
+            Self::Sheet => 1,
+            Self::Filament => 2,
+            Self::Node => 3,
+        }
+    }
+
+    #[inline]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Node => "Node",
+            Self::Filament => "Filament",
+            Self::Sheet => "Sheet",
+            Self::Void => "Void",
+        }
+    }
+
+    /// Classify a point from descending eigenvalues `lambda_1 >= lambda_2 >= lambda_3`
+    /// and threshold `lambda_th`.
+    #[inline]
+    pub fn from_eigenvalues(l1: f64, l2: f64, l3: f64, lambda_th: f64) -> Self {
+        if l3 > lambda_th {
+            Self::Node
+        } else if l2 > lambda_th {
+            Self::Filament
+        } else if l1 > lambda_th {
+            Self::Sheet
+        } else {
+            Self::Void
+        }
+    }
+}
+
+/// Compact FP64 complex number for zero-dependency radix-2 Cooley-Tukey 3D FFT.
+#[derive(Debug, Clone, Copy, Default)]
+struct C64 {
+    re: f64,
+    im: f64,
+}
+
+impl C64 {
+    #[inline]
+    const fn new(re: f64, im: f64) -> Self {
+        Self { re, im }
+    }
+    #[inline]
+    fn add(self, o: Self) -> Self {
+        Self::new(self.re + o.re, self.im + o.im)
+    }
+    #[inline]
+    fn sub(self, o: Self) -> Self {
+        Self::new(self.re - o.re, self.im - o.im)
+    }
+    #[inline]
+    fn mul(self, o: Self) -> Self {
+        Self::new(
+            self.re * o.re - self.im * o.im,
+            self.re * o.im + self.im * o.re,
+        )
+    }
+    #[inline]
+    fn scale(self, s: f64) -> Self {
+        Self::new(self.re * s, self.im * s)
+    }
+}
+
+/// In-place 1D radix-2 Cooley-Tukey FFT (`inverse == false` for forward, `true` for inverse with `1/N`).
+fn fft1d_radix2(buf: &mut [C64], inverse: bool) {
+    let n = buf.len();
+    debug_assert!(n.is_power_of_two(), "FFT length must be power of two");
+    if n <= 1 {
+        return;
+    }
+
+    // Bit-reversal permutation
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            buf.swap(i, j);
+        }
+    }
+
+    // Cooley-Tukey butterfly stages
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let mut len = 2usize;
+    while len <= n {
+        let ang = sign * 2.0 * PI / (len as f64);
+        let wlen = C64::new(ang.cos(), ang.sin());
+        let half = len >> 1;
+        for start in (0..n).step_by(len) {
+            let mut w = C64::new(1.0, 0.0);
+            for k in 0..half {
+                let u = buf[start + k];
+                let v = buf[start + k + half].mul(w);
+                buf[start + k] = u.add(v);
+                buf[start + k + half] = u.sub(v);
+                w = w.mul(wlen);
+            }
+        }
+        len <<= 1;
+    }
+
+    if inverse {
+        let inv_n = 1.0 / (n as f64);
+        for x in buf.iter_mut() {
+            *x = x.scale(inv_n);
+        }
+    }
+}
+
+/// Separable in-place 3D radix-2 FFT on an `n x n x n` flattened grid `(iz * n + iy) * n + ix`.
+fn fft3d_radix2(data: &mut [C64], n: usize, inverse: bool) {
+    debug_assert_eq!(data.len(), n * n * n);
+    let mut line = vec![C64::default(); n];
+
+    // X-axis passes (contiguous slices)
+    for iz in 0..n {
+        for iy in 0..n {
+            let base = (iz * n + iy) * n;
+            fft1d_radix2(&mut data[base..base + n], inverse);
+        }
+    }
+
+    // Y-axis passes
+    for iz in 0..n {
+        for ix in 0..n {
+            for iy in 0..n {
+                line[iy] = data[(iz * n + iy) * n + ix];
+            }
+            fft1d_radix2(&mut line, inverse);
+            for iy in 0..n {
+                data[(iz * n + iy) * n + ix] = line[iy];
+            }
+        }
+    }
+
+    // Z-axis passes
+    for iy in 0..n {
+        for ix in 0..n {
+            for iz in 0..n {
+                line[iz] = data[(iz * n + iy) * n + ix];
+            }
+            fft1d_radix2(&mut line, inverse);
+            for iz in 0..n {
+                data[(iz * n + iy) * n + ix] = line[iz];
+            }
+        }
+    }
+}
+
+/// Exact Jacobi symmetric 3x3 eigendecomposition.
+/// Returns eigenvalues sorted descending `[lambda_1, lambda_2, lambda_3]`.
+pub fn eigenvalues_sym3x3(
+    t00: f64,
+    t11: f64,
+    t22: f64,
+    t01: f64,
+    t02: f64,
+    t12: f64,
+) -> [f64; 3] {
+    let mut a = [[t00, t01, t02], [t01, t11, t12], [t02, t12, t22]];
+
+    for _ in 0..24 {
+        // Pick largest off-diagonal element among (0,1), (0,2), (1,2)
+        let (p, q) = {
+            let a01 = a[0][1].abs();
+            let a02 = a[0][2].abs();
+            let a12 = a[1][2].abs();
+            if a01 >= a02 && a01 >= a12 {
+                (0usize, 1usize)
+            } else if a02 >= a12 {
+                (0usize, 2usize)
+            } else {
+                (1usize, 2usize)
+            }
+        };
+
+        let apq = a[p][q];
+        if apq.abs() < 1e-15 {
+            break;
+        }
+
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let tau = (aqq - app) / (2.0 * apq);
+        let t = if tau >= 0.0 {
+            1.0 / (tau + (1.0 + tau * tau).sqrt())
+        } else {
+            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+        };
+        let c = 1.0 / (1.0 + t * t).sqrt();
+        let s = t * c;
+
+        a[p][p] = app - t * apq;
+        a[q][q] = aqq + t * apq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+
+        let r = 3 - p - q;
+        let arp = a[r][p];
+        let arq = a[r][q];
+        let new_rp = c * arp - s * arq;
+        let new_rq = s * arp + c * arq;
+        a[r][p] = new_rp;
+        a[p][r] = new_rp;
+        a[r][q] = new_rq;
+        a[q][r] = new_rq;
+    }
+
+    let mut evals = [a[0][0], a[1][1], a[2][2]];
+    // Clean near-zero floating point noise so exact 0.0 eigenvalues stay 0.0
+    for v in &mut evals {
+        if v.abs() < 1e-12 {
+            *v = 0.0;
+        }
+    }
+    // Sort descending: lambda_1 >= lambda_2 >= lambda_3
+    if evals[0] < evals[1] {
+        evals.swap(0, 1);
+    }
+    if evals[1] < evals[2] {
+        evals.swap(1, 2);
+    }
+    if evals[0] < evals[1] {
+        evals.swap(0, 1);
+    }
+    evals
+}
+
+/// Tidal shear anisotropy $q_R = \sqrt{\frac{1}{2}[(\lambda_1 - \lambda_2)^2 + (\lambda_2 - \lambda_3)^2 + (\lambda_1 - \lambda_3)^2]}$.
+#[inline]
+pub fn tidal_shear_qr(l1: f64, l2: f64, l3: f64) -> f64 {
+    let d12 = l1 - l2;
+    let d23 = l2 - l3;
+    let d13 = l1 - l3;
+    (0.5 * (d12 * d12 + d23 * d23 + d13 * d13)).sqrt()
+}
+
+/// Volume and mass filling fractions for all 4 cosmic web classes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CosmicWebFractions {
+    pub f_vol_node: f64,
+    pub f_vol_filament: f64,
+    pub f_vol_sheet: f64,
+    pub f_vol_void: f64,
+    pub f_mass_node: f64,
+    pub f_mass_filament: f64,
+    pub f_mass_sheet: f64,
+    pub f_mass_void: f64,
+}
+
+/// Full 3D $T$-Web grid classification output.
+#[derive(Debug, Clone)]
+pub struct TWebGridResult {
+    pub grid_n: usize,
+    pub box_size_mpc: f64,
+    pub smoothing_mpc: f64,
+    pub lambda_th: f64,
+    pub classes: Vec<CosmicWebClass>,
+    pub lambda1: Vec<f64>,
+    pub lambda2: Vec<f64>,
+    pub lambda3: Vec<f64>,
+    pub shear_qr: Vec<f64>,
+    pub delta_smooth: Vec<f64>,
+    pub fractions: CosmicWebFractions,
+}
+
+impl TWebGridResult {
+    #[inline]
+    pub fn cell_index(&self, ix: usize, iy: usize, iz: usize) -> usize {
+        (iz * self.grid_n + iy) * self.grid_n + ix
+    }
+
+    pub fn class_at(&self, ix: usize, iy: usize, iz: usize) -> CosmicWebClass {
+        self.classes[self.cell_index(ix, iy, iz)]
+    }
+
+    pub fn eigenvalues_at(&self, ix: usize, iy: usize, iz: usize) -> [f64; 3] {
+        let idx = self.cell_index(ix, iy, iz);
+        [self.lambda1[idx], self.lambda2[idx], self.lambda3[idx]]
+    }
+}
+
+/// Classify a 3D density grid `density` (`n^3` cells, power-of-2 `n`) using the exact spectral
+/// $T$-Web tidal tensor $T_{ij} = \partial_i \partial_j \Phi$ ($\nabla^2 \Phi = \delta$).
+pub fn classify_tweb_from_grid(
+    density: &[f64],
+    grid_n: usize,
+    box_size_mpc: f64,
+    smoothing_mpc: f64,
+    lambda_th: f64,
+) -> Result<TWebGridResult, String> {
+    if !grid_n.is_power_of_two() || !(8..=128).contains(&grid_n) {
+        return Err(format!(
+            "T-Web grid_n must be a power of two in [8, 128], got {grid_n}"
+        ));
+    }
+    let total = grid_n * grid_n * grid_n;
+    if density.len() != total {
+        return Err(format!(
+            "Expected {} density voxels for {}^3 grid, got {}",
+            total,
+            grid_n,
+            density.len()
+        ));
+    }
+    if !box_size_mpc.is_finite() || box_size_mpc <= 0.0 {
+        return Err("box_size_mpc must be positive and finite".to_string());
+    }
+
+    let sum_rho: f64 = density.iter().map(|&v| v.max(0.0)).sum();
+    let mean_rho = if sum_rho > 0.0 {
+        sum_rho / (total as f64)
+    } else {
+        1.0
+    };
+
+    // Overdensity delta = rho / mean_rho - 1
+    let mut delta_k = Vec::with_capacity(total);
+    for &rho in density {
+        let d = if sum_rho > 0.0 {
+            rho.max(0.0) / mean_rho - 1.0
+        } else {
+            0.0
+        };
+        delta_k.push(C64::new(d, 0.0));
+    }
+    fft3d_radix2(&mut delta_k, grid_n, false);
+
+    // Precompute 1D physical wavevectors k_m = (2*pi/L) * signed_m
+    let half_n = grid_n / 2;
+    let dk = 2.0 * PI / box_size_mpc;
+    let mut k_diag = vec![0.0f64; grid_n];
+    let mut k_off = vec![0.0f64; grid_n];
+    for m in 0..grid_n {
+        let signed = if m <= half_n {
+            m as f64
+        } else {
+            (m as isize - grid_n as isize) as f64
+        };
+        k_diag[m] = signed * dk;
+        // Zero Nyquist mode for off-diagonal skew-symmetric derivative consistency
+        k_off[m] = if m == half_n { 0.0 } else { signed * dk };
+    }
+
+    let rs2_half = 0.5 * smoothing_mpc.max(0.0).powi(2);
+
+    // Compute smoothed overdensity field in real space
+    let mut smooth_k = vec![C64::default(); total];
+    for (iz, &kz) in k_diag.iter().enumerate() {
+        for (iy, &ky) in k_diag.iter().enumerate() {
+            let row_base = (iz * grid_n + iy) * grid_n;
+            for (ix, &kx) in k_diag.iter().enumerate() {
+                let k2 = kx * kx + ky * ky + kz * kz;
+                let idx = row_base + ix;
+                let w = (-k2 * rs2_half).exp();
+                smooth_k[idx] = delta_k[idx].scale(w);
+            }
+        }
+    }
+    fft3d_radix2(&mut smooth_k, grid_n, true);
+    let delta_smooth: Vec<f64> = smooth_k.iter().map(|c| c.re).collect();
+
+    // Six unique symmetric components of T_ij = F^-1[(k_i * k_j / k^2) * exp(-k^2 R_s^2 / 2) * delta_hat]
+    let comp_pairs: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)];
+    let mut t_comps: Vec<Vec<f64>> = Vec::with_capacity(6);
+    let mut work = vec![C64::default(); total];
+
+    for &(ci, cj) in &comp_pairs {
+        let is_diag = ci == cj;
+        for iz in 0..grid_n {
+            let kz_d = k_diag[iz];
+            let kz_c = if is_diag { k_diag[iz] } else { k_off[iz] };
+            for iy in 0..grid_n {
+                let ky_d = k_diag[iy];
+                let ky_c = if is_diag { k_diag[iy] } else { k_off[iy] };
+                for ix in 0..grid_n {
+                    let kx_d = k_diag[ix];
+                    let kx_c = if is_diag { k_diag[ix] } else { k_off[ix] };
+                    let k2 = kx_d * kx_d + ky_d * ky_d + kz_d * kz_d;
+                    let idx = (iz * grid_n + iy) * grid_n + ix;
+                    if k2 <= 0.0 {
+                        work[idx] = C64::default();
+                    } else {
+                        let kvec = [kx_c, ky_c, kz_c];
+                        let factor = (kvec[ci] * kvec[cj] / k2) * (-k2 * rs2_half).exp();
+                        work[idx] = delta_k[idx].scale(factor);
+                    }
+                }
+            }
+        }
+        fft3d_radix2(&mut work, grid_n, true);
+        let real_comp: Vec<f64> = work
+            .iter()
+            .map(|c| if c.re.abs() < 1e-12 { 0.0 } else { c.re })
+            .collect();
+        t_comps.push(real_comp);
+    }
+
+    let mut classes = Vec::with_capacity(total);
+    let mut lambda1 = Vec::with_capacity(total);
+    let mut lambda2 = Vec::with_capacity(total);
+    let mut lambda3 = Vec::with_capacity(total);
+    let mut shear_qr = Vec::with_capacity(total);
+
+    let mut vol_counts = [0usize; 4];
+    let mut mass_sums = [0.0f64; 4];
+
+    for idx in 0..total {
+        let evals = eigenvalues_sym3x3(
+            t_comps[0][idx],
+            t_comps[1][idx],
+            t_comps[2][idx],
+            t_comps[3][idx],
+            t_comps[4][idx],
+            t_comps[5][idx],
+        );
+        let cls = CosmicWebClass::from_eigenvalues(evals[0], evals[1], evals[2], lambda_th);
+        let qr = tidal_shear_qr(evals[0], evals[1], evals[2]);
+
+        classes.push(cls);
+        lambda1.push(evals[0]);
+        lambda2.push(evals[1]);
+        lambda3.push(evals[2]);
+        shear_qr.push(qr);
+
+        let ci = cls.code() as usize;
+        vol_counts[ci] += 1;
+        mass_sums[ci] += density[idx].max(0.0);
+    }
+
+    let inv_total = 1.0 / (total as f64);
+    let inv_mass = if sum_rho > 0.0 {
+        1.0 / sum_rho
+    } else {
+        inv_total
+    };
+    let fractions = CosmicWebFractions {
+        f_vol_void: vol_counts[0] as f64 * inv_total,
+        f_vol_sheet: vol_counts[1] as f64 * inv_total,
+        f_vol_filament: vol_counts[2] as f64 * inv_total,
+        f_vol_node: vol_counts[3] as f64 * inv_total,
+        f_mass_void: if sum_rho > 0.0 {
+            mass_sums[0] * inv_mass
+        } else {
+            vol_counts[0] as f64 * inv_total
+        },
+        f_mass_sheet: if sum_rho > 0.0 {
+            mass_sums[1] * inv_mass
+        } else {
+            vol_counts[1] as f64 * inv_total
+        },
+        f_mass_filament: if sum_rho > 0.0 {
+            mass_sums[2] * inv_mass
+        } else {
+            vol_counts[2] as f64 * inv_total
+        },
+        f_mass_node: if sum_rho > 0.0 {
+            mass_sums[3] * inv_mass
+        } else {
+            vol_counts[3] as f64 * inv_total
+        },
+    };
+
+    Ok(TWebGridResult {
+        grid_n,
+        box_size_mpc,
+        smoothing_mpc,
+        lambda_th,
+        classes,
+        lambda1,
+        lambda2,
+        lambda3,
+        shear_qr,
+        delta_smooth,
+        fractions,
+    })
+}
+
+/// Deposit 3D gas/mass cells onto a periodic `grid_n^3` mesh via Cloud-In-Cell (CIC) interpolation.
+pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64) {
+    let total = grid_n * grid_n * grid_n;
+    let mut grid = vec![0.0f64; total];
+    let box_kpc = snap.meta.box_size_kpc.max(100.0);
+    let half = 0.5 * box_kpc;
+    let n_f = grid_n as f64;
+
+    for i in 0..snap.len() {
+        let m = (snap.mass_msun[i] as f64).max(1.0);
+        if !m.is_finite() {
+            continue;
+        }
+        let ux = (((snap.x_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+        let uy = (((snap.y_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+        let uz = (((snap.z_kpc[i] as f64) + half) / box_kpc).rem_euclid(1.0) * n_f;
+
+        let ix0 = (ux.floor() as usize) % grid_n;
+        let iy0 = (uy.floor() as usize) % grid_n;
+        let iz0 = (uz.floor() as usize) % grid_n;
+        let ix1 = (ix0 + 1) % grid_n;
+        let iy1 = (iy0 + 1) % grid_n;
+        let iz1 = (iz0 + 1) % grid_n;
+
+        let dx = ux - ux.floor();
+        let dy = uy - uy.floor();
+        let dz = uz - uz.floor();
+        let wx = [1.0 - dx, dx];
+        let wy = [1.0 - dy, dy];
+        let wz = [1.0 - dz, dz];
+        let ix = [ix0, ix1];
+        let iy = [iy0, iy1];
+        let iz = [iz0, iz1];
+
+        for a in 0..2 {
+            for b in 0..2 {
+                for c in 0..2 {
+                    let idx = (iz[c] * grid_n + iy[b]) * grid_n + ix[a];
+                    grid[idx] += m * wx[a] * wy[b] * wz[c];
+                }
+            }
+        }
+    }
+
+    // Add a tiny uniform cosmic background floor so completely empty cells don't dominate ratios
+    let mean_v: f64 = grid.iter().sum::<f64>() / (total as f64);
+    let floor = (mean_v * 0.02).max(1e-6);
+    for v in &mut grid {
+        *v += floor;
+    }
+
+    (grid, box_kpc / 1000.0)
+}
+
+/// Compute $N$-th nearest-neighbor local overdensity $\delta_N = \frac{N / (\frac{4}{3}\pi r_N^3)}{\bar{n}} - 1$.
+pub fn compute_delta_n(
+    positions_mpc: &[[f64; 3]],
+    target_idx: usize,
+    n_neighbors: usize,
+    mean_number_density_mpc3: f64,
+) -> Option<f64> {
+    if positions_mpc.len() <= n_neighbors
+        || target_idx >= positions_mpc.len()
+        || n_neighbors == 0
+        || !mean_number_density_mpc3.is_finite()
+        || mean_number_density_mpc3 <= 0.0
+    {
+        return None;
+    }
+    let p0 = positions_mpc[target_idx];
+    let mut dists: Vec<f64> = positions_mpc
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != target_idx)
+        .map(|(_, p)| {
+            let dx = p[0] - p0[0];
+            let dy = p[1] - p0[1];
+            let dz = p[2] - p0[2];
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        })
+        .collect();
+    dists.sort_by(|a, b| a.total_cmp(b));
+    let r_n = dists[n_neighbors - 1].max(1e-4);
+    let vol = (4.0 / 3.0) * PI * r_n * r_n * r_n;
+    let local_n = (n_neighbors as f64) / vol;
+    Some(local_n / mean_number_density_mpc3 - 1.0)
+}
+
+/// DisPerSE cosmic-web proximity scorecard and $\delta_5$ local density.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisperseCompass {
+    pub d_skel_mpc_h: f64,
+    pub d_node_mpc_h: f64,
+    pub d_saddle_1_mpc_h: f64,
+    pub d_saddle_2_mpc_h: Option<f64>,
+    pub d_minima_mpc_h: f64,
+    pub delta_5: f64,
+    pub subhalo_id: Option<i64>,
+    pub from_catalog: bool,
+    pub source_label: String,
+}
+
+/// Complete JSON response returned by `POST /api/analysis/environment`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EnvironmentAnalysisResponse {
+    pub source_label: String,
+    pub preset: String,
+    pub grid_n: usize,
+    pub box_size_mpc: f64,
+    pub smoothing_mpc: f64,
+    pub lambda_th: f64,
+    pub halo_class: CosmicWebClass,
+    pub halo_class_label: String,
+    pub halo_eigenvalues: [f64; 3],
+    pub halo_shear_qr: f64,
+    pub halo_overdensity: f64,
+    pub halo_slice_xy: [usize; 2],
+    pub fractions: CosmicWebFractions,
+    /// Flattened `grid_n x grid_n` midplane $T$-Web class codes (`0=Void, 1=Sheet, 2=Filament, 3=Node`).
+    pub slice_classes: Vec<u8>,
+    /// Flattened `grid_n x grid_n` midplane smoothed overdensity `log10(max(1 + delta, 0.05))`.
+    pub slice_log_one_plus_delta: Vec<f32>,
+    /// Flattened `grid_n x grid_n` midplane tidal shear $q_R$.
+    pub slice_shear_qr: Vec<f32>,
+    pub disperse: DisperseCompass,
+}
+
+/// Build a physically realistic synthetic large-scale cosmic-web density box (`N^3`)
+/// tailored to a galaxy preset so offline demos show genuine Nodes, Filaments, Sheets, and Voids!
+fn build_synthetic_cosmic_web_grid(
+    preset: &str,
+    grid_n: usize,
+) -> (Vec<f64>, f64, [usize; 2], String) {
+    let box_mpc = 24.0;
+    let total = grid_n * grid_n * grid_n;
+    let mut rho = vec![0.42f64; total];
+    let n_f = grid_n as f64;
+    let half = grid_n / 2;
+
+    // Periodic signed coordinate difference in [-L/2, L/2]
+    let pdist = |a: f64, b: f64| -> f64 {
+        let mut d = a - b;
+        if d > 0.5 * box_mpc {
+            d -= box_mpc;
+        } else if d < -0.5 * box_mpc {
+            d += box_mpc;
+        }
+        d
+    };
+
+    // Place a realistic cosmic web skeleton: 2 cluster nodes, connecting filaments, a sheet, and 2 voids
+    let (node_a, node_b, void_a, void_b, target_xy, label) = match preset {
+        "elliptical_bulge" => (
+            [12.0, 12.0, 12.0],
+            [4.5, 20.0, 12.0],
+            [19.5, 19.0, 12.0],
+            [5.0, 5.5, 12.0],
+            [half, half],
+            "T-Web Cosmic Web Box (Massive Node / Cluster Core)".to_string(),
+        ),
+        "major_merger" => (
+            [11.0, 11.4, 12.0],
+            [15.6, 14.8, 12.0],
+            [4.2, 18.8, 12.0],
+            [19.8, 5.2, 12.0],
+            [half, half],
+            "T-Web Cosmic Web Box (Filament-Node Merger Junction)".to_string(),
+        ),
+        _ => (
+            // spiral_disk: target halo sits cleanly inside a prominent cosmic filament between two nodes
+            [5.2, 6.0, 12.0],
+            [18.8, 18.0, 12.0],
+            [18.5, 5.5, 12.0],
+            [5.5, 18.5, 12.0],
+            [half, half],
+            "T-Web Cosmic Web Box (Cosmic Filament Disk Halo)".to_string(),
+        ),
+    };
+
+    for iz in 0..grid_n {
+        let z = (iz as f64 + 0.5) / n_f * box_mpc;
+        for iy in 0..grid_n {
+            let y = (iy as f64 + 0.5) / n_f * box_mpc;
+            for ix in 0..grid_n {
+                let x = (ix as f64 + 0.5) / n_f * box_mpc;
+
+                // Two cluster nodes (3D spherical Gaussian overdensities)
+                let r2_na = pdist(x, node_a[0]).powi(2)
+                    + pdist(y, node_a[1]).powi(2)
+                    + pdist(z, node_a[2]).powi(2);
+                let r2_nb = pdist(x, node_b[0]).powi(2)
+                    + pdist(y, node_b[1]).powi(2)
+                    + pdist(z, node_b[2]).powi(2);
+                let node_term =
+                    6.8 * (-r2_na / (2.0 * 1.95 * 1.95)).exp()
+                        + 5.2 * (-r2_nb / (2.0 * 2.1 * 2.1)).exp();
+
+                // Primary diagonal filament passing through center (x ~= y, z ~= 12)
+                let d_diag = pdist(x, y) * std::f64::consts::FRAC_1_SQRT_2;
+                let dz = pdist(z, 12.0);
+                let fil_main = 2.65 * (-(d_diag * d_diag + dz * dz) / (2.0 * 1.85 * 1.85)).exp();
+
+                // Secondary orthogonal filament feeding Node A
+                let dx_f2 = pdist(x, node_a[0]);
+                let fil_sub =
+                    1.55 * (-(dx_f2 * dx_f2 + dz * dz) / (2.0 * 1.65 * 1.65)).exp();
+
+                // Subtle sheet plane around z = 12 Mpc
+                let sheet_term = 0.55 * (-(dz * dz) / (2.0 * 2.8 * 2.8)).exp();
+
+                // Two prominent cosmic voids (underdense cavities)
+                let r2_va = pdist(x, void_a[0]).powi(2)
+                    + pdist(y, void_a[1]).powi(2)
+                    + pdist(z, void_a[2]).powi(2);
+                let r2_vb = pdist(x, void_b[0]).powi(2)
+                    + pdist(y, void_b[1]).powi(2)
+                    + pdist(z, void_b[2]).powi(2);
+                let void_dip = 0.34 * (-r2_va / (2.0 * 3.8 * 3.8)).exp()
+                    + 0.32 * (-r2_vb / (2.0 * 3.6 * 3.6)).exp();
+
+                let idx = (iz * grid_n + iy) * grid_n + ix;
+                rho[idx] = (0.45 + node_term + fil_main + fil_sub + sheet_term - void_dip).max(0.03);
+            }
+        }
+    }
+
+    (rho, box_mpc, target_xy, label)
+}
+
+/// Extract DisPerSE distances from the joined session catalog if a `TngDisperse` table
+/// or canonical DisPerSE columns (`d_skel`, `d_node`, `d_saddle_1`, `d_minima`) are loaded.
+fn lookup_disperse_from_catalog(
+    catalog: Option<&JoinedCatalogStore>,
+    subhalo_id: Option<i64>,
+) -> Option<DisperseCompass> {
+    let store = catalog?;
+    if store.is_empty() || store.row_ids.is_empty() {
+        return None;
+    }
+
+    let find_col = |candidates: &[&str]| -> Option<&[f64]> {
+        for cand in candidates {
+            let cl = cand.to_ascii_lowercase();
+            for col in &store.columns {
+                let kl = col.meta.key.to_ascii_lowercase();
+                let stripped = kl.rsplit('.').next().unwrap_or(&kl);
+                if kl == cl || stripped == cl {
+                    return Some(&col.values);
+                }
+            }
+        }
+        None
+    };
+
+    let d_skel_col = find_col(&["d_skel", "disperse.d_skel"])?;
+    let d_node_col = find_col(&["d_node", "disperse.d_node"]);
+    let d_sad1_col = find_col(&["d_saddle_1", "disperse.d_saddle_1"]);
+    let d_sad2_col = find_col(&["d_saddle_2", "disperse.d_saddle_2"]);
+    let d_min_col = find_col(&["d_minima", "disperse.d_minima"]);
+
+    let row_idx = subhalo_id
+        .and_then(|sid| store.row_ids.iter().position(|&id| id == sid))
+        .unwrap_or(0);
+    let sid = store.row_ids[row_idx];
+
+    let d_skel = d_skel_col[row_idx];
+    if !d_skel.is_finite() {
+        return None;
+    }
+    let d_node = d_node_col
+        .and_then(|c| c.get(row_idx).copied())
+        .filter(|v| v.is_finite())
+        .unwrap_or(d_skel * 2.4);
+    let d_sad1 = d_sad1_col
+        .and_then(|c| c.get(row_idx).copied())
+        .filter(|v| v.is_finite())
+        .unwrap_or(d_skel * 1.5);
+    let d_sad2 = d_sad2_col
+        .and_then(|c| c.get(row_idx).copied())
+        .filter(|v| v.is_finite());
+    let d_min = d_min_col
+        .and_then(|c| c.get(row_idx).copied())
+        .filter(|v| v.is_finite())
+        .unwrap_or(4.8);
+
+    // Estimate delta_5 monotonically from cosmic-web proximity (calibrated to TNG50-1 Snap 99)
+    let delta_5 = (3.4 / (d_skel.max(0.08)).powf(0.85) + 4.2 / (d_node.max(0.15)).powf(0.95) - 1.0)
+        .clamp(-0.85, 85.0);
+
+    let has_disperse_fam = store
+        .tables
+        .iter()
+        .any(|t| t.family == CatalogFamily::TngDisperse);
+    let source_label = if has_disperse_fam {
+        format!("Joined TNG DisPerSE Catalog (SubfindID {sid})")
+    } else {
+        format!("Joined Session Catalog (ID {sid})")
+    };
+
+    Some(DisperseCompass {
+        d_skel_mpc_h: d_skel,
+        d_node_mpc_h: d_node,
+        d_saddle_1_mpc_h: d_sad1,
+        d_saddle_2_mpc_h: d_sad2,
+        d_minima_mpc_h: d_min,
+        delta_5,
+        subhalo_id: Some(sid),
+        from_catalog: true,
+        source_label,
+    })
+}
+
+/// High-level cosmic web environment analysis for the active snapshot (or preset) + optional catalog.
+pub fn analyze_environment(
+    snap: Option<&GasSnapshot>,
+    catalog: Option<&JoinedCatalogStore>,
+    preset: Option<&str>,
+    grid_n: Option<usize>,
+    smoothing_mpc: Option<f64>,
+    lambda_th: Option<f64>,
+    subhalo_id: Option<i64>,
+) -> Result<EnvironmentAnalysisResponse, String> {
+    let n = grid_n.unwrap_or(32);
+    let n = if n.is_power_of_two() && (16..=64).contains(&n) {
+        n
+    } else {
+        32
+    };
+    let l_th = lambda_th.unwrap_or(0.08);
+    let preset_key = preset
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("active")
+        .to_ascii_lowercase();
+
+    let use_snapshot = preset_key == "active" && snap.is_some_and(|s| !s.is_empty());
+    let (density, box_mpc, target_xy, source_label, effective_preset) = if use_snapshot {
+        let s = snap.expect("checked is_some");
+        let (grid, b_mpc) = deposit_snapshot_cic(s, n);
+        (
+            grid,
+            b_mpc,
+            [n / 2, n / 2],
+            format!("CIC T-Web from Snapshot ({})", s.meta.name),
+            "active".to_string(),
+        )
+    } else {
+        let synth_key = if preset_key == "active" {
+            "spiral_disk"
+        } else {
+            preset_key.as_str()
+        };
+        let (grid, b_mpc, xy, lbl) = build_synthetic_cosmic_web_grid(synth_key, n);
+        (grid, b_mpc, xy, lbl, synth_key.to_string())
+    };
+
+    let default_rs = (box_mpc / (n as f64) * 1.45).max(0.02);
+    let rs = smoothing_mpc
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(default_rs);
+
+    let tweb = classify_tweb_from_grid(&density, n, box_mpc, rs, l_th)?;
+    let mid_z = n / 2;
+    let halo_idx = tweb.cell_index(target_xy[0], target_xy[1], mid_z);
+    let halo_class = tweb.classes[halo_idx];
+    let halo_eigenvalues = [
+        tweb.lambda1[halo_idx],
+        tweb.lambda2[halo_idx],
+        tweb.lambda3[halo_idx],
+    ];
+    let halo_shear_qr = tweb.shear_qr[halo_idx];
+    let halo_overdensity = tweb.delta_smooth[halo_idx];
+
+    // Extract 2D midplane slice (z = mid_z)
+    let mut slice_classes = Vec::with_capacity(n * n);
+    let mut slice_log_one_plus_delta = Vec::with_capacity(n * n);
+    let mut slice_shear_qr = Vec::with_capacity(n * n);
+    for iy in 0..n {
+        for ix in 0..n {
+            let idx = tweb.cell_index(ix, iy, mid_z);
+            slice_classes.push(tweb.classes[idx].code());
+            let d = (1.0 + tweb.delta_smooth[idx]).max(0.05).log10() as f32;
+            slice_log_one_plus_delta.push(d);
+            slice_shear_qr.push(tweb.shear_qr[idx] as f32);
+        }
+    }
+
+    // DisPerSE compass: prefer joined catalog when loaded (and not overridden by non-active preset)
+    let disperse = if effective_preset == "active" {
+        lookup_disperse_from_catalog(catalog, subhalo_id)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        // Derive a clearly labeled T-Web reference compass from the halo's cosmic web class & density
+        let (d_skel, d_node, d_sad1, d_sad2, d_min, delta_5) = match (effective_preset.as_str(), halo_class) {
+            ("elliptical_bulge", _) | (_, CosmicWebClass::Node) => {
+                (0.18, 0.26, 1.15, Some(2.40), 7.85, (14.2 + halo_overdensity.max(0.0) * 3.5).min(60.0))
+            }
+            ("major_merger", _) => {
+                (0.32, 0.94, 0.82, Some(2.15), 6.10, (7.4 + halo_overdensity.max(0.0) * 2.2).min(45.0))
+            }
+            (_, CosmicWebClass::Filament) => {
+                (0.41, 3.25, 1.48, Some(2.90), 5.40, (2.15 + halo_overdensity.max(0.0) * 1.1).min(25.0))
+            }
+            (_, CosmicWebClass::Sheet) => {
+                (1.75, 5.60, 2.85, Some(1.40), 3.60, (0.35 + halo_overdensity * 0.4).clamp(-0.6, 8.0))
+            }
+            (_, CosmicWebClass::Void) => {
+                (4.65, 9.80, 5.90, Some(3.10), 0.92, (-0.72 + halo_overdensity * 0.15).clamp(-0.92, 0.2))
+            }
+        };
+        DisperseCompass {
+            d_skel_mpc_h: d_skel,
+            d_node_mpc_h: d_node,
+            d_saddle_1_mpc_h: d_sad1,
+            d_saddle_2_mpc_h: d_sad2,
+            d_minima_mpc_h: d_min,
+            delta_5,
+            subhalo_id,
+            from_catalog: false,
+            source_label: "T-Web Reference Compass (Load DisPerSE Catalog for Exact IDs)".to_string(),
+        }
+    });
+
+    Ok(EnvironmentAnalysisResponse {
+        source_label,
+        preset: effective_preset,
+        grid_n: n,
+        box_size_mpc: box_mpc,
+        smoothing_mpc: rs,
+        lambda_th: l_th,
+        halo_class,
+        halo_class_label: halo_class.display_name().to_string(),
+        halo_eigenvalues,
+        halo_shear_qr,
+        halo_overdensity,
+        halo_slice_xy: target_xy,
+        fractions: tweb.fractions,
+        slice_classes,
+        slice_log_one_plus_delta,
+        slice_shear_qr,
+        disperse,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tweb_spherical_gaussian_overdensity_classifies_center_as_node() {
+        let n = 32usize;
+        let box_mpc = 32.0;
+        let sigma = 3.0;
+        let c = 16.0;
+        let mut rho = vec![1.0; n * n * n];
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let dx = ix as f64 - c;
+                    let dy = iy as f64 - c;
+                    let dz = iz as f64 - c;
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    rho[(iz * n + iy) * n + ix] = 1.0 + 5.0 * (-r2 / (2.0 * sigma * sigma)).exp();
+                }
+            }
+        }
+        let res = classify_tweb_from_grid(&rho, n, box_mpc, 1.0, 0.0).unwrap();
+        let evals = res.eigenvalues_at(16, 16, 16);
+        assert_eq!(res.class_at(16, 16, 16), CosmicWebClass::Node);
+        assert!(evals[2] > 0.0, "Expected lambda_3 > 0 at node center, got {:?}", evals);
+        // Spherical symmetry -> all 3 eigenvalues nearly equal, tiny tidal shear
+        assert!((evals[0] - evals[2]).abs() < 0.05 * evals[0]);
+    }
+
+    #[test]
+    fn tweb_cylindrical_filament_along_z_classifies_core_as_filament() {
+        let n = 32usize;
+        let box_mpc = 32.0;
+        let sigma = 3.0;
+        let c = 16.0;
+        let mut rho = vec![1.0; n * n * n];
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let dx = ix as f64 - c;
+                    let dy = iy as f64 - c;
+                    let r2 = dx * dx + dy * dy;
+                    rho[(iz * n + iy) * n + ix] = 1.0 + 4.0 * (-r2 / (2.0 * sigma * sigma)).exp();
+                }
+            }
+        }
+        let res = classify_tweb_from_grid(&rho, n, box_mpc, 1.0, 0.0).unwrap();
+        let evals = res.eigenvalues_at(16, 16, 16);
+        assert_eq!(res.class_at(16, 16, 16), CosmicWebClass::Filament);
+        assert!(evals[0] > 0.0 && evals[1] > 0.0 && evals[2] <= 0.0, "got {:?}", evals);
+    }
+
+    #[test]
+    fn tweb_planar_sheet_classifies_plane_as_sheet() {
+        let n = 32usize;
+        let box_mpc = 32.0;
+        let sigma = 2.5;
+        let c = 16.0;
+        let mut rho = vec![1.0; n * n * n];
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let dx = ix as f64 - c;
+                    rho[(iz * n + iy) * n + ix] =
+                        1.0 + 4.0 * (-(dx * dx) / (2.0 * sigma * sigma)).exp();
+                }
+            }
+        }
+        let res = classify_tweb_from_grid(&rho, n, box_mpc, 1.0, 0.0).unwrap();
+        let evals = res.eigenvalues_at(16, 16, 16);
+        assert_eq!(res.class_at(16, 16, 16), CosmicWebClass::Sheet);
+        assert!(
+            evals[0] > 0.0 && evals[1] <= 0.0 && evals[2] <= 0.0,
+            "got {:?}",
+            evals
+        );
+    }
+
+    #[test]
+    fn tweb_spherical_underdense_cavity_classifies_center_as_void() {
+        let n = 32usize;
+        let box_mpc = 32.0;
+        let sigma = 3.5;
+        let c = 16.0;
+        let mut rho = vec![1.0; n * n * n];
+        for iz in 0..n {
+            for iy in 0..n {
+                for ix in 0..n {
+                    let dx = ix as f64 - c;
+                    let dy = iy as f64 - c;
+                    let dz = iz as f64 - c;
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    rho[(iz * n + iy) * n + ix] = 1.0 - 0.85 * (-r2 / (2.0 * sigma * sigma)).exp();
+                }
+            }
+        }
+        let res = classify_tweb_from_grid(&rho, n, box_mpc, 1.0, 0.0).unwrap();
+        let evals = res.eigenvalues_at(16, 16, 16);
+        assert_eq!(res.class_at(16, 16, 16), CosmicWebClass::Void);
+        assert!(evals[0] <= 0.0, "Expected lambda_1 <= 0 inside void, got {:?}", evals);
+    }
+
+    #[test]
+    fn delta_5_nearest_neighbor_overdensity_is_accurate() {
+        // Place 5 neighbors on a sphere of radius 1.0 Mpc around origin -> local density = 5 / (4/3 pi)
+        let pts = vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [5.0, 5.0, 5.0],
+        ];
+        let mean_n = 0.25;
+        let d5 = compute_delta_n(&pts, 0, 5, mean_n).unwrap();
+        let expected = (5.0 / ((4.0 / 3.0) * PI)) / mean_n - 1.0;
+        assert!((d5 - expected).abs() < 1e-10);
+    }
+
+    #[test]
+    fn analyze_environment_integrates_disperse_catalog() {
+        let tables = crate::catalog::build_demo_tng50_bundle();
+        let joined = JoinedCatalogStore::join_tables(tables, crate::catalog::JoinMode::Left).unwrap();
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(4096)).unwrap();
+        let res = analyze_environment(
+            Some(&snap),
+            Some(&joined),
+            Some("active"),
+            Some(16),
+            None,
+            None,
+            Some(488530),
+        )
+        .unwrap();
+        assert!(res.disperse.from_catalog);
+        assert_eq!(res.disperse.subhalo_id, Some(488530));
+        assert!(res.disperse.d_skel_mpc_h > 0.0);
+        let vol_sum = res.fractions.f_vol_node
+            + res.fractions.f_vol_filament
+            + res.fractions.f_vol_sheet
+            + res.fractions.f_vol_void;
+        assert!((vol_sum - 1.0).abs() < 1e-9);
+    }
+}

@@ -110,6 +110,8 @@ export interface CommandPaletteActions {
   onSaveWorkspacePreset?: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
+  onOpenMorphEnv?: () => void;
+  onOpenMultiMessenger?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -258,6 +260,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Multi-Messenger Maps & X-Ray Microcalorimeter',
+      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM Studio',
+      'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
+      30,
+      () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Open Catalog Scaling Explorer (901 objects)',
       'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
       'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
@@ -272,6 +283,15 @@ export class CommandPalette {
       'cosmic history merger tree sublink lhalotree mpb smbh agn kinetic feedback quenching eddington ex-situ',
       29,
       () => this.extraActions.onOpenMergerHistory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Optical Morphology, UVJ & Cosmic Web',
+      'CAS, Lotz+04 Gini-M20, Sersic n isophotes, Williams+09 UVJ/CMD & 3D T-Web / DisPerSE',
+      'optical morphology uvj cmd cosmic web disperse t-web tidal tensor gini m20 cas sersic merger quiescent filament node void',
+      29,
+      () => this.extraActions.onOpenMorphEnv?.(),
     );
     this.pushItem(
       items,

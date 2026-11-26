@@ -7,7 +7,9 @@ pub mod galaxy_props_api;
 pub mod history_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod morph_env_api;
 pub mod tng_api;
+pub mod xray_maps_api;
 
 use axum::{
     extract::{
@@ -629,6 +631,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route(
+            "/api/analysis/morphology",
+            post(morph_env_api::morphology_analysis_handler),
+        )
+        .route(
+            "/api/analysis/environment",
+            post(morph_env_api::environment_analysis_handler),
+        )
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
@@ -656,6 +666,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(spectrum_get_handler).post(spectrum_post_handler),
         )
         .route("/api/spectrum/export", post(spectrum_export_handler))
+        .route("/api/projections/map", post(xray_maps_api::projections_map_handler))
+        .route("/api/projections/fits", post(xray_maps_api::projections_fits_handler))
+        .route(
+            "/api/xray/microcalorimeter",
+            post(xray_maps_api::xray_microcalorimeter_handler),
+        )
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

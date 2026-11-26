@@ -31,6 +31,63 @@ pub struct SpectrumExportMeta {
     pub snr: f64,
 }
 
+/// Astrophysical WCS & provenance metadata for an exported 2D projected sky map FITS file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImageFitsMeta {
+    /// Target object / halo / cluster name (`OBJECT` card).
+    pub object: String,
+    /// Physical brightness / integral unit (`BUNIT` card).
+    pub bunit: String,
+    /// Axis 1 coordinate type (`CTYPE1` card, e.g. `"OFFSET-X"`).
+    pub ctype1: String,
+    /// Axis 2 coordinate type (`CTYPE2` card, e.g. `"OFFSET-Y"`).
+    pub ctype2: String,
+    /// Axis 1 unit (`CUNIT1` card, default `"kpc"`).
+    pub cunit1: String,
+    /// Axis 2 unit (`CUNIT2` card, default `"kpc"`).
+    pub cunit2: String,
+    /// Axis 1 reference pixel (1-indexed, `CRPIX1` card).
+    pub crpix1: f64,
+    /// Axis 2 reference pixel (1-indexed, `CRPIX2` card).
+    pub crpix2: f64,
+    /// Axis 1 coordinate at reference pixel (`CRVAL1` card).
+    pub crval1: f64,
+    /// Axis 2 coordinate at reference pixel (`CRVAL2` card).
+    pub crval2: f64,
+    /// Axis 1 pixel increment (`CDELT1` card).
+    pub cdelt1: f64,
+    /// Axis 2 pixel increment (`CDELT2` card).
+    pub cdelt2: f64,
+    /// Systemic redshift (`REDSHIFT` card).
+    pub redshift: f64,
+    /// Multi-messenger map identifier (`MAPKIND` card).
+    pub map_kind: String,
+    /// Viewing orientation (`VIEW` card, e.g. `"face"`, `"edge"`, `"xy"`).
+    pub view: String,
+}
+
+impl Default for ImageFitsMeta {
+    fn default() -> Self {
+        Self {
+            object: "CGS-Projection".to_string(),
+            bunit: "dimensionless".to_string(),
+            ctype1: "OFFSET-X".to_string(),
+            ctype2: "OFFSET-Y".to_string(),
+            cunit1: "kpc".to_string(),
+            cunit2: "kpc".to_string(),
+            crpix1: 1.0,
+            crpix2: 1.0,
+            crval1: 0.0,
+            crval2: 0.0,
+            cdelt1: 1.0,
+            cdelt2: 1.0,
+            redshift: 0.0,
+            map_kind: "map".to_string(),
+            view: "face".to_string(),
+        }
+    }
+}
+
 impl Default for SpectrumExportMeta {
     fn default() -> Self {
         Self {
@@ -336,6 +393,149 @@ pub fn write_spectrum_fits_1d(
     Ok(out)
 }
 
+/// Write a standards-compliant 2D projected sky map FITS file (`BITPIX = -32`, `NAXIS = 2`,
+/// `NAXIS1 = width`, `NAXIS2 = height`) with full astrophysical WCS headers (`CTYPE1/2`,
+/// `CRPIX1/2`, `CRVAL1/2`, `CDELT1/2`, `CUNIT1/2`, `BUNIT`, `OBJECT`, `ORIGIN='Cosmic Gas Studio'`),
+/// big-endian IEEE-754 float32 payload, strictly padded to 2880-byte FITS logical blocks.
+///
+/// Pixel layout follows standard FITS Fortran order (`x` fastest: `data[y * width + x]`).
+pub fn write_image_fits_2d(
+    data: &[f32],
+    width: usize,
+    height: usize,
+    meta: &ImageFitsMeta,
+) -> Vec<u8> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let n_pix = w.saturating_mul(h);
+
+    let object_str = if meta.object.trim().is_empty() {
+        "CGS-Projection"
+    } else {
+        meta.object.trim()
+    };
+    let bunit_str = if meta.bunit.trim().is_empty() {
+        "dimensionless"
+    } else {
+        meta.bunit.trim()
+    };
+    let ctype1_str = if meta.ctype1.trim().is_empty() {
+        "OFFSET-X"
+    } else {
+        meta.ctype1.trim()
+    };
+    let ctype2_str = if meta.ctype2.trim().is_empty() {
+        "OFFSET-Y"
+    } else {
+        meta.ctype2.trim()
+    };
+    let cunit1_str = if meta.cunit1.trim().is_empty() {
+        "kpc"
+    } else {
+        meta.cunit1.trim()
+    };
+    let cunit2_str = if meta.cunit2.trim().is_empty() {
+        "kpc"
+    } else {
+        meta.cunit2.trim()
+    };
+    let map_kind_str = if meta.map_kind.trim().is_empty() {
+        "map"
+    } else {
+        meta.map_kind.trim()
+    };
+    let view_str = if meta.view.trim().is_empty() {
+        "face"
+    } else {
+        meta.view.trim()
+    };
+
+    let crpix1 = if meta.crpix1.is_finite() {
+        meta.crpix1
+    } else {
+        (w as f64 + 1.0) * 0.5
+    };
+    let crpix2 = if meta.crpix2.is_finite() {
+        meta.crpix2
+    } else {
+        (h as f64 + 1.0) * 0.5
+    };
+    let crval1 = if meta.crval1.is_finite() {
+        meta.crval1
+    } else {
+        0.0
+    };
+    let crval2 = if meta.crval2.is_finite() {
+        meta.crval2
+    } else {
+        0.0
+    };
+    let cdelt1 = if meta.cdelt1.is_finite() && meta.cdelt1 != 0.0 {
+        meta.cdelt1
+    } else {
+        1.0
+    };
+    let cdelt2 = if meta.cdelt2.is_finite() && meta.cdelt2 != 0.0 {
+        meta.cdelt2
+    } else {
+        1.0
+    };
+    let redshift = if meta.redshift.is_finite() {
+        meta.redshift
+    } else {
+        0.0
+    };
+
+    let cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
+        card_logical("SIMPLE", true, "Conforms to FITS standard"),
+        card_int("BITPIX", -32, "IEEE single-precision floating point"),
+        card_int("NAXIS", 2, "2D multi-messenger sky projection map"),
+        card_int("NAXIS1", w as i64, "Image width in pixels"),
+        card_int("NAXIS2", h as i64, "Image height in pixels"),
+        card_logical("EXTEND", true, "FITS dataset may contain extensions"),
+        card_string("BUNIT", bunit_str, "Physical pixel unit"),
+        card_string("CTYPE1", ctype1_str, "Axis 1 spatial coordinate type"),
+        card_string("CTYPE2", ctype2_str, "Axis 2 spatial coordinate type"),
+        card_float("CRPIX1", crpix1, "Axis 1 reference pixel (1-indexed)"),
+        card_float("CRPIX2", crpix2, "Axis 2 reference pixel (1-indexed)"),
+        card_float("CRVAL1", crval1, "Axis 1 coordinate at reference pixel"),
+        card_float("CRVAL2", crval2, "Axis 2 coordinate at reference pixel"),
+        card_float("CDELT1", cdelt1, "Axis 1 pixel scale"),
+        card_float("CDELT2", cdelt2, "Axis 2 pixel scale"),
+        card_string("CUNIT1", cunit1_str, "Axis 1 physical unit"),
+        card_string("CUNIT2", cunit2_str, "Axis 2 physical unit"),
+        card_string("OBJECT", object_str, "Target object identifier"),
+        card_float("REDSHIFT", redshift, "System cosmological redshift"),
+        card_string("MAPKIND", map_kind_str, "Projected physical observable"),
+        card_string("VIEW", view_str, "Projection viewing orientation"),
+        card_string("ORIGIN", "Cosmic Gas Studio", "FITS file originator"),
+        finalize_card("END"),
+    ];
+
+    let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
+    let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
+    let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
+
+    let data_raw_bytes = n_pix * std::mem::size_of::<f32>();
+    let data_blocks = data_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
+    let data_padded_bytes = data_blocks * FITS_BLOCK_BYTES;
+
+    let mut out = Vec::with_capacity(header_padded_bytes + data_padded_bytes);
+    for card in &cards {
+        out.extend_from_slice(card);
+    }
+    out.resize(header_padded_bytes, b' ');
+
+    for i in 0..n_pix {
+        let v = data.get(i).copied().unwrap_or(0.0_f32);
+        let safe = if v.is_finite() { v } else { 0.0_f32 };
+        out.extend_from_slice(&safe.to_be_bytes());
+    }
+    out.resize(header_padded_bytes + data_padded_bytes, 0u8);
+
+    out
+}
+
 /// Format a VPFIT / `linetools`-ready ASCII/TSV 1D spectrum (`.dat`) with `#` metadata header
 /// and columns `v_kms  lambda_rest_A  lambda_obs_A  flux  error  tau`.
 pub fn format_spectrum_ascii(
@@ -511,5 +711,84 @@ mod tests {
     fn test_write_spectrum_fits_1d_rejects_too_short() {
         let meta = SpectrumExportMeta::default();
         assert!(write_spectrum_fits_1d(&[0.0], &[1.0], &[], &[], &meta).is_err());
+    }
+
+    #[test]
+    fn test_write_image_fits_2d_128x128_bit_exact_roundtrip() {
+        let w = 128usize;
+        let h = 128usize;
+        let mut data = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = (x as f32 - 63.5) / 32.0;
+                let fy = (y as f32 - 63.5) / 32.0;
+                // Signed values (e.g., Faraday RM) + wide dynamic range
+                data.push((fx * 125.5 - fy * 80.25) * (-0.2 * (fx * fx + fy * fy)).exp());
+            }
+        }
+        let meta = ImageFitsMeta {
+            object: "TNG-Cluster-001".to_string(),
+            bunit: "rad m^-2".to_string(),
+            ctype1: "OFFSET-X".to_string(),
+            ctype2: "OFFSET-Y".to_string(),
+            cunit1: "kpc".to_string(),
+            cunit2: "kpc".to_string(),
+            crpix1: 64.5,
+            crpix2: 64.5,
+            crval1: 0.0,
+            crval2: 0.0,
+            cdelt1: 23.4375,
+            cdelt2: 23.4375,
+            redshift: 0.05,
+            map_kind: "faraday_rm".to_string(),
+            view: "face".to_string(),
+        };
+
+        let bytes = write_image_fits_2d(&data, w, h, &meta);
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        assert_eq!(
+            bytes.len(),
+            FITS_BLOCK_BYTES + (w * h * 4).div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES
+        );
+
+        let hdr_str = std::str::from_utf8(&bytes[..FITS_BLOCK_BYTES]).unwrap();
+        assert!(hdr_str.starts_with("SIMPLE  =                    T"));
+        assert!(hdr_str.contains("BITPIX  =                  -32"));
+        assert!(hdr_str.contains("NAXIS   =                    2"));
+        assert!(hdr_str.contains("NAXIS1  =                  128"));
+        assert!(hdr_str.contains("NAXIS2  =                  128"));
+        assert!(hdr_str.contains("BUNIT   = 'rad m^-2'"));
+        assert!(hdr_str.contains("CUNIT1  = 'kpc     '"));
+        assert!(hdr_str.contains("CUNIT2  = 'kpc     '"));
+        assert!(hdr_str.contains("ORIGIN  = 'Cosmic Gas Studio'"));
+
+        // Round-trip through pure-Rust fits_loader
+        let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert_eq!((cube.nx, cube.ny, cube.nz), (w, h, 1));
+        assert_eq!(cube.object, "TNG-Cluster-001");
+        assert_eq!(cube.unit, "rad m^-2");
+        assert_eq!(cube.ctype[0], "OFFSET-X");
+        assert_eq!(cube.ctype[1], "OFFSET-Y");
+        assert_eq!(cube.cunit[0], "kpc");
+        assert_eq!(cube.cunit[1], "kpc");
+        assert!((cube.crpix[0] - 64.5).abs() < 1e-6);
+        assert!((cube.crpix[1] - 64.5).abs() < 1e-6);
+        assert!((cube.crval[0] - 0.0).abs() < 1e-6);
+        assert!((cube.cdelt[0] - 23.4375).abs() < 1e-4);
+        assert!((cube.cdelt[1] - 23.4375).abs() < 1e-4);
+        assert_eq!(cube.data.len(), w * h);
+
+        // Verify bit-for-bit f32 pixel equality
+        for y in 0..h {
+            for x in 0..w {
+                let expected = data[y * w + x];
+                let got = cube.get(x, y, 0).unwrap();
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "bit mismatch at ({x}, {y}): got {got} vs {expected}"
+                );
+            }
+        }
     }
 }
