@@ -18,9 +18,12 @@
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
 //!   (`Pth`, `K`, `EM`, `tcool`, `Mach`) and exact CLOUDY c17.03 line emission cubes.
 //! - [`atlas`]: Unified 4-scale Hugging Face Atlas registry (ISM, CGM, ICM, IGM) + disk cache.
+//! - [`io`]: Pure-Rust multi-format, multi-file shard discovery, FITS 2D/3D/4D cube parser,
+//!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
 pub mod emissivity;
+pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod raycast;

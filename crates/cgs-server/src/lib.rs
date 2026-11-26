@@ -16,6 +16,13 @@ use axum::{
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
+    io::{
+        fits_loader::{load_fits_cube, FitsCube3D},
+        inspect_path_fast,
+        multifile::{resolve_snapshot_shards, FileFormat},
+        schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
+        SimulationManifest,
+    },
     ionization::{
         compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, IonId,
         ALL_IONS, ION_SPECS,
@@ -26,7 +33,7 @@ use cgs_core::{
         cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
         RoiBox, RoiHistogramResult,
     },
-    snapshot::{GasSnapshot, SnapshotMeta},
+    snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
     ENGINE_VERSION,
@@ -289,6 +296,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
+        .route("/api/simulation/inspect", post(simulation_inspect_handler))
+        .route("/api/simulation/open", post(simulation_open_handler))
+        .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
         .route("/api/roi/histogram", post(roi_histogram_handler))
@@ -1192,10 +1202,16 @@ async fn emission_lines_handler() -> Json<serde_json::Value> {
 
 #[derive(Debug, Deserialize)]
 pub struct SnapshotOpenRequest {
-    /// Local path to `.hdf5`, `.h5`, `.npz`, `.cgs-snap`, `.bin` OR a preset ID (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`).
+    /// Local path to `.hdf5`, `.h5`, `snapdir_*`, `.fits`, `.fit`, `.npz`, `.cgs-snap`, `.bin`
+    /// OR a preset ID (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`).
+    #[serde(alias = "path")]
     pub path_or_preset: String,
-    /// Optional cell count for synthetic demo presets (default 100,000).
+    /// Optional cell count for synthetic demo presets or max-cells cap for huge snapshots.
+    #[serde(default, alias = "max_cells")]
     pub num_cells: Option<usize>,
+    /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
+    #[serde(default)]
+    pub bbox: Option<[f64; 6]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1206,21 +1222,823 @@ pub struct SnapshotOpenResponse {
     pub meta: SnapshotMeta,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SimulationInspectRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulationInspectResponse {
+    #[serde(flatten)]
+    pub manifest: SimulationManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hubble: Option<f64>,
+    #[serde(default)]
+    pub is_cutout: bool,
+    #[serde(default)]
+    pub part_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub gas_fields: Vec<String>,
+    #[serde(default)]
+    pub star_fields: Vec<String>,
+    #[serde(default)]
+    pub dm_fields: Vec<String>,
+    #[serde(default)]
+    pub bh_fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrays: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SimulationOpenRequest {
+    /// Path to single/multi-file HDF5, `snapdir_*`, `.fits`/`.fit` 3D/4D cube, `.npz`, `.cgs-snap`, or preset ID.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Backward-compatible alias accepted alongside or instead of `path` without serde duplicate-field 422 errors.
+    #[serde(default)]
+    pub path_or_preset: Option<String>,
+    /// Optional cell cap for subsampling huge multi-file snapshots (or synthetic presets).
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+    /// Backward-compatible alias for `max_cells`.
+    #[serde(default)]
+    pub num_cells: Option<usize>,
+    /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
+    #[serde(default)]
+    pub bbox: Option<[f64; 6]>,
+}
+
+impl SimulationOpenRequest {
+    fn effective_path(&self) -> String {
+        self.path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.path_or_preset
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn effective_max_cells(&self) -> Option<usize> {
+        self.max_cells.or(self.num_cells)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SimulationOpenResponse {
+    pub status: String,
+    pub source: String,
+    pub format: String,
+    pub shard_count: usize,
+    pub kdtree_build_ms: f64,
+    pub meta: SnapshotMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fits_dims: Option<[usize; 3]>,
+    pub local_viz_manifest_url: String,
+}
+
+fn resolve_python_executable() -> String {
+    std::env::var("CGS_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
+fn locate_hdf5_bridge_script() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("scripts/hdf5_mmap_bridge.py"),
+        PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
+        PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
+    ];
+    candidates.into_iter().find(|c| c.exists())
+}
+
+struct InspectDaemon {
+    child: std::process::Child,
+    stdin: std::io::BufWriter<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl InspectDaemon {
+    fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
+        let python = resolve_python_executable();
+        let mut child = std::process::Command::new(&python)
+            .arg(bridge)
+            .arg("--inspect-daemon")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {python} inspect daemon: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Inspect daemon stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
+        Ok(Self {
+            child,
+            stdin: std::io::BufWriter::new(stdin),
+            stdout: std::io::BufReader::new(stdout),
+        })
+    }
+
+    fn inspect(
+        &mut self,
+        path: &std::path::Path,
+        primary_only: bool,
+    ) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, Write};
+        let req = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "primary_only": primary_only,
+        });
+        writeln!(self.stdin, "{req}")
+            .map_err(|e| format!("Failed writing to inspect daemon: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("Failed flushing inspect daemon stdin: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed reading from inspect daemon: {e}"))?;
+        if n == 0 {
+            return Err("Inspect daemon closed stdout".to_string());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("Invalid JSON from inspect daemon: {e}"))?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            parsed
+                .get("manifest")
+                .cloned()
+                .ok_or_else(|| "Missing manifest field in inspect daemon response".to_string())
+        } else {
+            let err = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Inspect daemon reported an error");
+            Err(err.to_string())
+        }
+    }
+}
+
+impl Drop for InspectDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn inspect_daemon_slot() -> &'static Mutex<Option<InspectDaemon>> {
+    static SLOT: OnceLock<Mutex<Option<InspectDaemon>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct CachedBridgeInspect {
+    mtime_ns: u128,
+    size_bytes: u64,
+    payload: serde_json::Value,
+}
+
+fn bridge_inspect_cache() -> &'static Mutex<HashMap<PathBuf, CachedBridgeInspect>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBridgeInspect>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_and_size(path: &std::path::Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+fn prewarm_bridge_inspect_daemon() {
+    let Some(bridge) = locate_hdf5_bridge_script() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("cgs-inspect-prewarm".to_string())
+        .spawn(move || {
+            let Ok(mut guard) = inspect_daemon_slot().lock() else {
+                return;
+            };
+            if guard.is_none() {
+                if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
+                    *guard = Some(daemon);
+                }
+            }
+        });
+}
+
+fn run_bridge_inspect_oneshot(
+    bridge: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let python = resolve_python_executable();
+    let output = std::process::Command::new(&python)
+        .arg(bridge)
+        .arg("--inspect")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to launch hdf5_mmap_bridge.py --inspect: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Bridge --inspect failed: {}", err.trim()));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Invalid JSON from hdf5_mmap_bridge.py --inspect: {e}"))
+}
+
+fn run_bridge_inspect(
+    path: &std::path::Path,
+    primary_only: bool,
+) -> Result<serde_json::Value, String> {
+    let cache_key = path.to_path_buf();
+    let stamp = file_mtime_and_size(path);
+    if let Some((mtime_ns, size_bytes)) = stamp {
+        if let Ok(cache) = bridge_inspect_cache().lock() {
+            if let Some(hit) = cache.get(&cache_key) {
+                if hit.mtime_ns == mtime_ns && hit.size_bytes == size_bytes {
+                    return Ok(hit.payload.clone());
+                }
+            }
+        }
+    }
+
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
+
+    let mut result: Option<serde_json::Value> = None;
+    if let Ok(mut guard) = inspect_daemon_slot().lock() {
+        if guard.is_none() {
+            if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
+                *guard = Some(daemon);
+            }
+        }
+        if let Some(daemon) = guard.as_mut() {
+            match daemon.inspect(path, primary_only) {
+                Ok(val) => result = Some(val),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    let payload = match result {
+        Some(v) => v,
+        None => run_bridge_inspect_oneshot(&bridge, path)?,
+    };
+
+    if let Some((mtime_ns, size_bytes)) = stamp {
+        if let Ok(mut cache) = bridge_inspect_cache().lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedBridgeInspect {
+                    mtime_ns,
+                    size_bytes,
+                    payload: payload.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(payload)
+}
+
+fn load_hdf5_via_bridge_generalized(
+    path: &std::path::Path,
+    display_name: String,
+    max_cells: Option<usize>,
+    bbox: Option<[f64; 6]>,
+) -> Result<GasSnapshot, String> {
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
+    let mut cmd = std::process::Command::new(resolve_python_executable());
+    cmd.arg(&bridge).arg(path);
+    if let Some(cap) = max_cells {
+        cmd.arg("--max-cells").arg(cap.to_string());
+    }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch python3 HDF5 bridge: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(err.trim().to_string());
+    }
+    let mut snap = GasSnapshot::read_cgs1(std::io::Cursor::new(output.stdout), display_name)
+        .map_err(|e| e.to_string())?;
+    snap.apply_eeos_cold_phase();
+    Ok(snap)
+}
+
+/// Convert a pure-Rust 2D/3D/4D `FitsCube3D` directly into a `GasSnapshot` so radio/IFU
+/// cubes (ALMA/VLA/MUSE) immediately render inside the live WebGL2 `/api/local-viz/*` viewer
+/// with zero Python dependency.
+fn fits_cube_to_gas_snapshot(
+    cube: &FitsCube3D,
+    fallback_name: &str,
+    max_cells: Option<usize>,
+) -> GasSnapshot {
+    let nx = cube.nx.max(1);
+    let ny = cube.ny.max(1);
+    let nz = cube.nz.max(1);
+    let total_voxels = nx.saturating_mul(ny).saturating_mul(nz);
+    let cap = max_cells.unwrap_or(500_000).max(64);
+
+    // Compute uniform stride across axes if cube exceeds cap
+    let stride = if total_voxels > cap {
+        let ratio = (total_voxels as f64 / cap as f64).cbrt().ceil() as usize;
+        ratio.max(1)
+    } else {
+        1
+    };
+
+    let sx = if nx > 1 { stride.min(nx) } else { 1 };
+    let sy = if ny > 1 { stride.min(ny) } else { 1 };
+    let sz = if nz > 1 { stride.min(nz) } else { 1 };
+
+    let max_dim = nx.max(ny).max(nz) as f64;
+    let cunit0 = cube.cunit[0].trim().to_ascii_lowercase();
+    let box_size_kpc = if cunit0 == "kpc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0
+    {
+        (max_dim * cube.cdelt[0].abs()).clamp(0.1, 10_000.0)
+    } else if cunit0 == "pc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0 {
+        (max_dim * cube.cdelt[0].abs() * 1e-3).clamp(0.1, 10_000.0)
+    } else {
+        100.0
+    };
+
+    let voxel_size_kpc = (box_size_kpc / max_dim.max(1.0)).max(0.01);
+    // Keep smoothing radius <= 0.0034 * box_size_kpc so all 5 concentric LocalViz levels
+    // (L0..L4, down to half_frac = 0.00375) stay cleanly within the fine/unclamped kernel regime
+    // for every resolution N in 16..=256, while conserving extensive voxel density via V_cell/V_h.
+    let h_target_kpc = (voxel_size_kpc * (stride as f64)).min(box_size_kpc * 0.0034).max(1e-3);
+    let r_half = 0.5 * h_target_kpc;
+    let vol_h_kpc3 = (4.0 / 3.0) * std::f64::consts::PI * r_half * r_half * r_half;
+    let dx_eff = (box_size_kpc / (nx as f64)) * (sx as f64);
+    let dy_eff = (box_size_kpc / (ny as f64)) * (sy as f64);
+    let dz_eff = (box_size_kpc / (nz as f64)) * (sz as f64);
+    let vol_cell_kpc3 = (dx_eff * dy_eff * dz_eff).max(vol_h_kpc3);
+    let vol_boost = (vol_cell_kpc3 / vol_h_kpc3).clamp(1.0, 1.0e7);
+    const RHO_MSUN_PER_KPC3_PER_NH: f64 = 3.2495e7;
+    let hsml_val = h_target_kpc as f32;
+
+    let lo = cube.vmin;
+    let hi = cube.vmax;
+    let span = (hi - lo).max(1e-30);
+
+    // Check if axis 3 is a spectral velocity axis
+    let ctype2_up = cube.ctype[2].trim().to_ascii_uppercase();
+    let is_vel_axis = ctype2_up.starts_with('V');
+    let cunit2_low = cube.cunit[2].trim().to_ascii_lowercase();
+    let vel_to_kms = if cunit2_low == "m/s" || cunit2_low == "m s-1" {
+        1e-3
+    } else {
+        1.0
+    };
+    let mid_z = (nz as f64 - 1.0) * 0.5;
+    let v_mid = if is_vel_axis {
+        (cube.crval[2] + ((mid_z + 1.0) - cube.crpix[2]) * cube.cdelt[2]) * vel_to_kms
+    } else {
+        0.0
+    };
+
+    let est_n = nx.div_ceil(sx) * ny.div_ceil(sy) * nz.div_ceil(sz);
+    let mut x_kpc = Vec::with_capacity(est_n);
+    let mut y_kpc = Vec::with_capacity(est_n);
+    let mut z_kpc = Vec::with_capacity(est_n);
+    let mut vx_kms = Vec::with_capacity(est_n);
+    let mut vy_kms = Vec::with_capacity(est_n);
+    let mut vz_kms = Vec::with_capacity(est_n);
+    let mut nh_cm3 = Vec::with_capacity(est_n);
+    let mut temp_k = Vec::with_capacity(est_n);
+    let mut metallicity_zsun = Vec::with_capacity(est_n);
+    let mut hsml_kpc = Vec::with_capacity(est_n);
+    let mut mass_msun = Vec::with_capacity(est_n);
+    let mut x_hi = Vec::with_capacity(est_n);
+
+    for iz in (0..nz).step_by(sz) {
+        let z_pos = (((iz as f64 + 0.5) / nz as f64) - 0.5) * box_size_kpc;
+        let vz = if is_vel_axis && cube.cdelt[2].is_finite() && cube.cdelt[2].abs() > 0.0 {
+            let v_raw =
+                (cube.crval[2] + ((iz as f64 + 1.0) - cube.crpix[2]) * cube.cdelt[2]) * vel_to_kms;
+            (v_raw - v_mid).clamp(-590.0, 590.0) as f32
+        } else if nz > 1 {
+            ((((iz as f64) / (nz as f64 - 1.0)) - 0.5) * 500.0) as f32
+        } else {
+            0.0
+        };
+
+        for iy in (0..ny).step_by(sy) {
+            let y_pos = (((iy as f64 + 0.5) / ny as f64) - 0.5) * box_size_kpc;
+            for ix in (0..nx).step_by(sx) {
+                let Some(raw_val) = cube.get(ix, iy, iz) else {
+                    continue;
+                };
+                if !raw_val.is_finite() {
+                    continue;
+                }
+                let x_pos = (((ix as f64 + 0.5) / nx as f64) - 0.5) * box_size_kpc;
+                let u = ((raw_val - lo) / span).clamp(0.0, 1.0);
+                // Map normalized FITS intensity into LocalViz nH transfer range [-4.5, +0.3] dex
+                // while preserving exact extensive density n_H * V_cell = nh_stored * V_h.
+                let nh_target = 10.0_f64.powf(-4.5 + 4.8 * (u as f64));
+                let nh = (nh_target * vol_boost) as f32;
+                let mass = (nh as f64 * RHO_MSUN_PER_KPC3_PER_NH * vol_h_kpc3).max(1.0) as f32;
+                let temp = 10.0_f32.powf(4.2 + 2.4 * u);
+                let z_met = 0.1 + 1.4 * u;
+
+                x_kpc.push(x_pos as f32);
+                y_kpc.push(y_pos as f32);
+                z_kpc.push(z_pos as f32);
+                vx_kms.push(0.0);
+                vy_kms.push(0.0);
+                vz_kms.push(vz);
+                nh_cm3.push(nh);
+                temp_k.push(temp);
+                metallicity_zsun.push(z_met);
+                hsml_kpc.push(hsml_val);
+                mass_msun.push(mass);
+                x_hi.push(0.0);
+            }
+        }
+    }
+
+    let num_cells = x_kpc.len();
+    let display_name = if !cube.object.trim().is_empty() {
+        format!("{} (FITS {}x{}x{})", cube.object.trim(), nx, ny, nz)
+    } else {
+        format!("{fallback_name} (FITS {nx}x{ny}x{nz})")
+    };
+
+    GasSnapshot {
+        meta: SnapshotMeta {
+            name: display_name,
+            format: SimFormat::CgsBinary,
+            num_cells,
+            redshift: 0.0,
+            box_size_kpc,
+            center_kpc: [0.0, 0.0, 0.0],
+            rvir_kpc: (box_size_kpc * 0.45).max(1.0),
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        },
+        x_kpc,
+        y_kpc,
+        z_kpc,
+        vx_kms,
+        vy_kms,
+        vz_kms,
+        nh_cm3,
+        temp_k,
+        metallicity_zsun,
+        hsml_kpc,
+        mass_msun,
+        x_hi,
+        stars: None,
+    }
+}
+
+fn map_sim_code_label(label: &str) -> SimCodeKind {
+    let low = label.to_ascii_lowercase();
+    if low.contains("tng") || low.contains("arepo") {
+        SimCodeKind::ArepoTng
+    } else if low.contains("simba") {
+        SimCodeKind::Simba
+    } else if low.contains("fire") || low.contains("gizmo") {
+        SimCodeKind::GizmoFire
+    } else if low.contains("eagle") {
+        SimCodeKind::Eagle
+    } else if low.contains("swift") {
+        SimCodeKind::Swift
+    } else if low.contains("gadget") {
+        SimCodeKind::Gadget4
+    } else if low.contains("athena") {
+        SimCodeKind::AthenaGrid
+    } else if low.contains("enzo") {
+        SimCodeKind::EnzoGrid
+    } else if low.contains("fits") {
+        SimCodeKind::FitsCube
+    } else if low.contains("numpy") || low.contains("npz") || low.contains("npy") {
+        SimCodeKind::NumpyNpz
+    } else {
+        SimCodeKind::GenericHdf5
+    }
+}
+
+fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectResponse, String> {
+    let t0 = Instant::now();
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing 'path' parameter".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
+
+    let mut hubble: Option<f64> = None;
+    let mut is_cutout = false;
+    let mut part_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut gas_fields: Vec<String> = Vec::new();
+    let mut star_fields: Vec<String> = Vec::new();
+    let mut dm_fields: Vec<String> = Vec::new();
+    let mut bh_fields: Vec<String> = Vec::new();
+    let mut arrays: Option<serde_json::Value> = None;
+
+    match manifest.format {
+        FileFormat::Fits => {
+            // Pure-Rust FITS header inspection is already complete (< 1 ms)
+            gas_fields.push("flux".to_string());
+        }
+        FileFormat::Hdf5 => {
+            // Enrich pure-Rust shard topology with fast header-only HDF5 attribute metadata
+            // Pass the already-resolved primary shard with `primary_only = true` so Python
+            // skips redundant directory scans and shares cache entries between dir and shard-0.
+            let inspect_target = manifest
+                .shards
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| path.clone());
+            if let Ok(bridge_json) = run_bridge_inspect(&inspect_target, true) {
+                if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
+                    manifest.redshift = Some(z);
+                }
+                if let Some(bx) = bridge_json.get("box_size_kpc").and_then(|v| v.as_f64()) {
+                    manifest.box_size_kpc = Some(bx);
+                }
+                hubble = bridge_json.get("hubble").and_then(|v| v.as_f64());
+                is_cutout = bridge_json
+                    .get("is_cutout")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let str_vec = |key: &str| -> Vec<String> {
+                    bridge_json
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                gas_fields = str_vec("gas_fields");
+                star_fields = str_vec("star_fields");
+                dm_fields = str_vec("dm_fields");
+                bh_fields = str_vec("bh_fields");
+                let top_groups = str_vec("top_groups");
+                let header_attrs = str_vec("header_attrs");
+
+                if let Some(pc_obj) = bridge_json.get("part_counts").and_then(|v| v.as_object()) {
+                    for (k, v) in pc_obj {
+                        if let Some(n) = v.as_u64() {
+                            part_counts.insert(k.clone(), n);
+                        }
+                    }
+                }
+                manifest.part_types = PartTypeCounts {
+                    gas: bridge_json
+                        .get("gas_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType0").unwrap_or(&0)),
+                    dm: bridge_json
+                        .get("dm_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType1").unwrap_or(&0)),
+                    stars: bridge_json
+                        .get("stars_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType4").unwrap_or(&0)),
+                    bh: bridge_json
+                        .get("bh_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType5").unwrap_or(&0)),
+                };
+
+                let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
+                let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
+                let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
+                let detected =
+                    SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
+                manifest.sim_code = if detected != SimCodeKind::GenericHdf5 {
+                    detected
+                } else if let Some(lbl) = bridge_json.get("sim_code").and_then(|v| v.as_str()) {
+                    map_sim_code_label(lbl)
+                } else {
+                    SimCodeKind::GenericHdf5
+                };
+                if !gas_refs.is_empty() {
+                    let table = FieldAliasTable::new();
+                    manifest.fields = table.discover_fields(&gas_refs);
+                }
+            }
+        }
+        FileFormat::Npz | FileFormat::Npy => {
+            if let Ok(bridge_json) = run_bridge_inspect(&path, true) {
+                arrays = bridge_json.get("arrays").cloned();
+                if let Some(arr) = bridge_json.get("gas_fields").and_then(|v| v.as_array()) {
+                    gas_fields = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect();
+                }
+                if let Some(gas) = bridge_json.get("gas_count").and_then(|v| v.as_u64()) {
+                    manifest.part_types.gas = gas;
+                    part_counts.insert("PartType0".to_string(), gas);
+                }
+            }
+        }
+        FileFormat::CgsSnap | FileFormat::Unknown => {}
+    }
+
+    manifest.inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(SimulationInspectResponse {
+        manifest,
+        hubble,
+        is_cutout,
+        part_counts,
+        gas_fields,
+        star_fields,
+        dm_fields,
+        bh_fields,
+        arrays,
+    })
+}
+
+async fn simulation_inspect_handler(Json(req): Json<SimulationInspectRequest>) -> Response {
+    let path = req.path;
+    let res = tokio::task::spawn_blocking(move || inspect_simulation_blocking(&path)).await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Simulation inspect worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn open_simulation_blocking(
+    state: &AppState,
+    target: String,
+    max_cells: Option<usize>,
+    bbox: Option<[f64; 6]>,
+) -> Result<SimulationOpenResponse, String> {
+    let clean = target.trim().to_string();
+    if clean.is_empty() {
+        return Err("Missing 'path' parameter".to_string());
+    }
+
+    // 1. Instant built-in synthetic presets
+    if let Some(preset_snap) = GasSnapshot::load_preset(&clean, max_cells) {
+        let base = state.load_snapshot_blocking(preset_snap, clean);
+        return Ok(SimulationOpenResponse {
+            status: base.status,
+            source: base.source,
+            format: "preset".to_string(),
+            shard_count: 1,
+            kdtree_build_ms: base.kdtree_build_ms,
+            meta: base.meta,
+            fits_dims: None,
+            local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+        });
+    }
+
+    // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
+    let path = PathBuf::from(&clean);
+    let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    let shard_count = shard_set.shards.len();
+
+    let (snap, format_label, fits_dims) = match shard_set.format {
+        FileFormat::Fits => {
+            let cube = load_fits_cube(&shard_set.shards[0]).map_err(|e| e.to_string())?;
+            let dims = [cube.nx, cube.ny, cube.nz];
+            let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, max_cells);
+            (snap, "fits".to_string(), Some(dims))
+        }
+        FileFormat::Hdf5 => {
+            let snap = load_hdf5_via_bridge_generalized(
+                &path,
+                shard_set.display_name.clone(),
+                max_cells,
+                bbox,
+            )?;
+            let fmt = if shard_set.is_multifile {
+                "hdf5-multifile".to_string()
+            } else {
+                "hdf5".to_string()
+            };
+            (snap, fmt, None)
+        }
+        FileFormat::Npz => {
+            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
+                .map_err(|e| e.to_string())?;
+            (snap, "npz".to_string(), None)
+        }
+        FileFormat::CgsSnap => {
+            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
+                .map_err(|e| e.to_string())?;
+            (snap, "cgs1".to_string(), None)
+        }
+        FileFormat::Npy => {
+            return Err(
+                "Standalone .npy arrays cannot be opened directly as 3D gas snapshots; package arrays into .npz or .fits"
+                    .to_string(),
+            );
+        }
+        FileFormat::Unknown => {
+            return Err(format!("Unsupported simulation format: {clean}"));
+        }
+    };
+
+    let base = state.load_snapshot_blocking(snap, clean);
+    Ok(SimulationOpenResponse {
+        status: base.status,
+        source: base.source,
+        format: format_label,
+        shard_count,
+        kdtree_build_ms: base.kdtree_build_ms,
+        meta: base.meta,
+        fits_dims,
+        local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+    })
+}
+
+async fn simulation_open_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SimulationOpenRequest>,
+) -> Response {
+    let state_clone = state.clone();
+    let target = req.effective_path();
+    let max_cells = req.effective_max_cells();
+    let bbox = req.bbox;
+    let res = tokio::task::spawn_blocking(move || {
+        open_simulation_blocking(&state_clone, target, max_cells, bbox)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Simulation open worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 async fn snapshot_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SnapshotOpenRequest>,
 ) -> Response {
-    let target = req.path_or_preset.trim().to_string();
-    let num_cells = req.num_cells;
     let state_clone = state.clone();
-
-    let res = tokio::task::spawn_blocking(move || -> Result<SnapshotOpenResponse, String> {
-        let snap = if let Some(preset_snap) = GasSnapshot::load_preset(&target, num_cells) {
-            preset_snap
-        } else {
-            GasSnapshot::load_from_path(&target).map_err(|e| e.to_string())?
-        };
-        Ok(state_clone.load_snapshot_blocking(snap, target))
+    let res = tokio::task::spawn_blocking(move || {
+        open_simulation_blocking(&state_clone, req.path_or_preset, req.num_cells, req.bbox)
     })
     .await;
 
@@ -3696,6 +4514,14 @@ pub struct FsEntry {
     pub is_dir: bool,
     pub size_bytes: u64,
     pub is_hdf5: bool,
+    #[serde(default)]
+    pub is_simulation: bool,
+    #[serde(default)]
+    pub is_snapshot_dir: bool,
+    #[serde(default)]
+    pub shard_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3718,6 +4544,89 @@ fn is_hdf5_path(path: &std::path::Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5"))
         .unwrap_or(false)
+}
+
+fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("hdf5" | "h5") => Some("hdf5"),
+        Some("fits" | "fit" | "fts") => Some("fits"),
+        Some("npz") => Some("npz"),
+        Some("npy") => Some("npy"),
+        Some("cgs-snap") => Some("cgs1"),
+        _ => None,
+    }
+}
+
+/// Parse `<prefix>.<digits>.(hdf5|h5)` for fast multi-file shard collapsing in `/api/fs/list`.
+fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, String)> {
+    let dot_ext = file_name.rfind('.')?;
+    let ext = file_name[dot_ext + 1..].to_ascii_lowercase();
+    if ext != "hdf5" && ext != "h5" {
+        return None;
+    }
+    let stem = &file_name[..dot_ext];
+    let dot_idx = stem.rfind('.')?;
+    let prefix = &stem[..dot_idx];
+    let digits = &stem[dot_idx + 1..];
+    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<u32>().ok()?;
+    Some((prefix.to_string(), idx, ext))
+}
+
+/// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
+/// without opening any HDF5 files or stalling on massive non-simulation directories.
+fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
+    if matches!(
+        dir_name,
+        "node_modules" | "target" | ".git" | "proc" | "sys" | "dev" | "__pycache__"
+    ) {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir_path).ok()?;
+    let mut groups: HashMap<(String, String), Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut scanned = 0usize;
+
+    for item in rd {
+        scanned += 1;
+        if scanned > 4096 {
+            break;
+        }
+        let Ok(ent) = item else { continue };
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
+            groups
+                .entry((prefix, ext))
+                .or_default()
+                .push((idx, ent.path()));
+        }
+    }
+
+    let best = groups.into_values().max_by_key(|v| v.len())?;
+    let count = best.len();
+    let looks_like_snapdir = dir_name.to_ascii_lowercase().starts_with("snapdir");
+    if count >= 2 || (looks_like_snapdir && count >= 1) {
+        let total_bytes = if count <= 32 {
+            best.iter()
+                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum()
+        } else {
+            let first_len = best
+                .iter()
+                .min_by_key(|(idx, _)| *idx)
+                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            first_len.saturating_mul(count as u64)
+        };
+        Some((count, total_bytes))
+    } else {
+        None
+    }
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -3809,6 +4718,12 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
         .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?;
 
     let mut entries = Vec::new();
+    // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
+    // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
+    type ShardGroupKey = (String, String);
+    type ShardItem = (u32, String, String, u64);
+    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+
     for item in read_dir {
         let Ok(entry) = item else {
             continue;
@@ -3826,13 +4741,18 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
 
         let (is_dir, is_file, size_bytes, is_symlink) = if file_type.is_symlink() {
             match std::fs::metadata(&entry_path) {
-                Ok(meta) => (meta.is_dir(), meta.is_file(), if meta.is_dir() { 0 } else { meta.len() }, true),
+                Ok(meta) => (
+                    meta.is_dir(),
+                    meta.is_file(),
+                    if meta.is_dir() { 0 } else { meta.len() },
+                    true,
+                ),
                 Err(_) => continue,
             }
         } else if file_type.is_dir() {
             (true, false, 0, false)
         } else if file_type.is_file() {
-            if !is_hdf5_path(&entry_path) {
+            if simulation_format_badge(&entry_path).is_none() {
                 continue;
             }
             match entry.metadata() {
@@ -3843,8 +4763,12 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
             continue;
         };
 
-        let is_hdf5 = !is_dir && is_file && is_hdf5_path(&entry_path);
-        if !is_dir && !is_hdf5 {
+        let fmt_badge = if !is_dir && is_file {
+            simulation_format_badge(&entry_path)
+        } else {
+            None
+        };
+        if !is_dir && fmt_badge.is_none() {
             continue;
         }
 
@@ -3857,13 +4781,92 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
             canonical.join(&name)
         };
 
+        if is_dir {
+            if let Some((shard_count, snap_bytes)) = peek_snapshot_dir(&resolved_path, &name) {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: snap_bytes,
+                    is_hdf5: true,
+                    is_simulation: true,
+                    is_snapshot_dir: true,
+                    shard_count,
+                    format: Some("hdf5-multifile".to_string()),
+                });
+            } else {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: 0,
+                    is_hdf5: false,
+                    is_simulation: false,
+                    is_snapshot_dir: false,
+                    shard_count: 0,
+                    format: None,
+                });
+            }
+            continue;
+        }
+
+        // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
+        if is_hdf5_path(&entry_path) {
+            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry((prefix, ext)).or_default().push((
+                    idx,
+                    name,
+                    resolved_path.to_string_lossy().into_owned(),
+                    size_bytes,
+                ));
+                continue;
+            }
+        }
+
+        let is_hdf5 = is_hdf5_path(&entry_path);
         entries.push(FsEntry {
             name,
             path: resolved_path.to_string_lossy().into_owned(),
-            is_dir,
+            is_dir: false,
             size_bytes,
             is_hdf5,
+            is_simulation: true,
+            is_snapshot_dir: false,
+            shard_count: 1,
+            format: fmt_badge.map(String::from),
         });
+    }
+
+    for (_group_key, mut shards) in shard_groups {
+        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        let count = shards.len();
+        let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
+        let (_, first_name, first_path, _) = shards.remove(0);
+        if count >= 2 {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: true,
+                shard_count: count,
+                format: Some("hdf5-multifile".to_string()),
+            });
+        } else {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: false,
+                shard_count: 1,
+                format: Some("hdf5".to_string()),
+            });
+        }
     }
 
     entries.sort_by(|a, b| {
@@ -3948,6 +4951,7 @@ fn guess_content_type(path: &str) -> &'static str {
 
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
@@ -6295,5 +7299,352 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    fn build_test_fits_cube_3d(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        object: &str,
+        bunit: &str,
+    ) -> Vec<u8> {
+        let cards = [
+            "SIMPLE  =                    T / Standard FITS".to_string(),
+            "BITPIX  =                  -32 / IEEE float32".to_string(),
+            "NAXIS   =                    3".to_string(),
+            format!("NAXIS1  = {nx:>20}"),
+            format!("NAXIS2  = {ny:>20}"),
+            format!("NAXIS3  = {nz:>20}"),
+            format!("BUNIT   = '{bunit:<18}'"),
+            format!("OBJECT  = '{object:<18}'"),
+            "CTYPE1  = 'RA---SIN'".to_string(),
+            "CTYPE2  = 'DEC--SIN'".to_string(),
+            "CTYPE3  = 'VRAD    '".to_string(),
+            "CUNIT1  = 'deg     '".to_string(),
+            "CUNIT2  = 'deg     '".to_string(),
+            "CUNIT3  = 'km/s    '".to_string(),
+            "CRVAL1  =   1.854787500000E+02".to_string(),
+            "CDELT1  =  -2.777777777778E-03".to_string(),
+            "CRPIX1  =   4.000000000000E+00".to_string(),
+            "CRVAL3  =   0.000000000000E+00".to_string(),
+            "CDELT3  =   2.500000000000E+01".to_string(),
+            "CRPIX3  =   4.000000000000E+00".to_string(),
+        ];
+
+        let mut hdr = Vec::new();
+        for c in &cards {
+            let mut card = [b' '; 80];
+            let b = c.as_bytes();
+            let n = b.len().min(80);
+            card[..n].copy_from_slice(&b[..n]);
+            hdr.extend_from_slice(&card);
+        }
+        let mut end_card = [b' '; 80];
+        end_card[..3].copy_from_slice(b"END");
+        hdr.extend_from_slice(&end_card);
+        let rem = hdr.len() % 2880;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (2880 - rem), b' ');
+        }
+
+        let mut payload = Vec::with_capacity(nx * ny * nz * 4);
+        let cx = (nx as f32 - 1.0) * 0.5;
+        let cy = (ny as f32 - 1.0) * 0.5;
+        let cz = (nz as f32 - 1.0) * 0.5;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let dz = z as f32 - cz;
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    let flux = 0.05 + 10.0 * (-r2 / 6.0).exp();
+                    payload.extend_from_slice(&flux.to_be_bytes());
+                }
+            }
+        }
+        let mut out = hdr;
+        out.extend_from_slice(&payload);
+        let drem = payload.len() % 2880;
+        if drem != 0 {
+            out.resize(out.len() + (2880 - drem), 0u8);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_multifile_collapsing_and_all_formats() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-multifile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let snapdir = tmp_root.join("snapdir_600");
+        let flat_dir = tmp_root.join("flat_shards");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        std::fs::create_dir_all(&flat_dir).unwrap();
+
+        // 8 shards + sidecar inside snapdir_600
+        for idx in 0..8usize {
+            std::fs::write(
+                snapdir.join(format!("snapshot_600.{idx}.hdf5")),
+                vec![0u8; 1024],
+            )
+            .unwrap();
+        }
+        std::fs::write(snapdir.join("snapshot_600.0.hdf5.ewah"), vec![0u8; 256]).unwrap();
+
+        // 16 shards inside flat_shards (simulating 680-shard collapse)
+        for idx in 0..16usize {
+            std::fs::write(flat_dir.join(format!("snap_099.{idx}.hdf5")), vec![1u8; 512]).unwrap();
+        }
+
+        // Single files of every supported format + ignored text file
+        std::fs::write(tmp_root.join("alma_m61.fits"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("muse_cube.fit"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("halo.npz"), vec![0u8; 256]).unwrap();
+        std::fs::write(tmp_root.join("density.npy"), vec![0u8; 128]).unwrap();
+        std::fs::write(tmp_root.join("cutout.hdf5"), vec![0u8; 1024]).unwrap();
+        std::fs::write(tmp_root.join("notes.txt"), b"skip").unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-mf"));
+
+        // 1. Listing parent directory tags snapdir_600 & flat_shards as snapshot dirs and recognizes all formats
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_root.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        let snapdir_entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "snapdir_600")
+            .expect("snapdir_600 must be listed");
+        assert!(snapdir_entry.is_dir);
+        assert!(snapdir_entry.is_snapshot_dir);
+        assert!(snapdir_entry.is_simulation);
+        assert_eq!(snapdir_entry.shard_count, 8);
+        assert_eq!(snapdir_entry.size_bytes, 8 * 1024);
+        assert_eq!(snapdir_entry.format.as_deref(), Some("hdf5-multifile"));
+
+        let fmt_for = |fname: &str| {
+            parsed
+                .entries
+                .iter()
+                .find(|e| e.name == fname)
+                .and_then(|e| e.format.as_deref())
+        };
+        assert_eq!(fmt_for("alma_m61.fits"), Some("fits"));
+        assert_eq!(fmt_for("muse_cube.fit"), Some("fits"));
+        assert_eq!(fmt_for("halo.npz"), Some("npz"));
+        assert_eq!(fmt_for("density.npy"), Some("npy"));
+        assert_eq!(fmt_for("cutout.hdf5"), Some("hdf5"));
+        assert!(parsed.entries.iter().all(|e| e.name != "notes.txt"));
+
+        // 2. Listing inside flat_shards collapses all 16 shard files into ONE single entry pointing to shard 0
+        let canon_flat = std::fs::canonicalize(&flat_dir).unwrap();
+        let resp_flat = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_flat.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_flat.status(), StatusCode::OK);
+        let flat_body = resp_flat.into_body().collect().await.unwrap().to_bytes();
+        let flat_parsed: FsListResponse = serde_json::from_slice(&flat_body).unwrap();
+
+        assert_eq!(
+            flat_parsed.entries.len(),
+            1,
+            "16 multi-file shards must collapse into 1 entry, got {:?}",
+            flat_parsed.entries
+        );
+        let collapsed = &flat_parsed.entries[0];
+        assert_eq!(collapsed.name, "snap_099.0.hdf5");
+        assert!(collapsed.is_snapshot_dir);
+        assert!(collapsed.is_hdf5);
+        assert_eq!(collapsed.shard_count, 16);
+        assert_eq!(collapsed.size_bytes, 16 * 512);
+        assert_eq!(collapsed.format.as_deref(), Some("hdf5-multifile"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_inspect_synthetic_fits_cube() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("alma_m61_co21.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 6, 4, "ALMA-M61-CO21", "Jy/beam"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fits-ins"));
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.manifest.format, FileFormat::Fits);
+        assert_eq!(parsed.manifest.sim_code, SimCodeKind::FitsCube);
+        assert_eq!(parsed.manifest.shard_count, 1);
+        assert_eq!(parsed.manifest.grid_dims, Some([8, 6, 4]));
+        assert_eq!(parsed.manifest.display_name, "ALMA-M61-CO21");
+        assert!(parsed.manifest.inspect_ms < 150.0);
+        let hdr = parsed
+            .manifest
+            .fits_header
+            .expect("fits_header must be populated");
+        assert_eq!(hdr.bitpix, -32);
+        assert_eq!(hdr.unit, "Jy/beam");
+        assert_eq!(hdr.ctype, ["RA---SIN", "DEC--SIN", "VRAD"]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_open_synthetic_fits_cube_into_local_viz() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-open-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("muse_lya_cube.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 8, 8, "MUSE-LyA-Halo", "erg/s/cm2"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-fits-open",
+        ));
+
+        // 1. Open FITS 3D cube purely in Rust (zero Python)
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+        let open_bytes = resp_open.into_body().collect().await.unwrap().to_bytes();
+        let open_parsed: SimulationOpenResponse = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_parsed.status, "ok");
+        assert_eq!(open_parsed.format, "fits");
+        assert_eq!(open_parsed.fits_dims, Some([8, 8, 8]));
+        assert_eq!(open_parsed.meta.num_cells, 512);
+        assert!(open_parsed.meta.name.contains("MUSE-LyA-Halo"));
+        assert_eq!(
+            open_parsed.local_viz_manifest_url,
+            "/api/local-viz/manifest_v2.json"
+        );
+
+        // 2. Verify /api/local-viz/manifest_v2.json serves the live FITS cube immediately
+        let resp_manifest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_manifest.status(), StatusCode::OK);
+        let m_bytes = resp_manifest.into_body().collect().await.unwrap().to_bytes();
+        let m_json: serde_json::Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["schema"], "tng50-viz/2");
+        assert!(m_json["galaxy"]["subhalo_id"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MUSE-LyA-Halo"));
+
+        // 3. Verify /api/local-viz/gas/L0/nH.u8.gz returns a valid non-empty 16^3 voxel cube
+        let resp_cube = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cube.status(), StatusCode::OK);
+        let gz_bytes = resp_cube.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+        let mut raw_cube = Vec::new();
+        decoder.read_to_end(&mut raw_cube).unwrap();
+        assert_eq!(raw_cube.len(), 16 * 16 * 16);
+        assert!(
+            raw_cube.iter().any(|&v| v > 128),
+            "Expected bright non-zero voxels from synthetic FITS Gaussian core"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_hdf5_open_backward_compat_alias() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-hdf5-compat",
+        ));
+        let req_body = serde_json::json!({ "path": "demo-cgm", "max_cells": 2048 });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hdf5/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SnapshotOpenResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(parsed.meta.num_cells, 2048);
     }
 }
