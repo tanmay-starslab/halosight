@@ -1,0 +1,530 @@
+//! Bounded LRU+TTL in-memory caches and per-host upstream circuit breaker.
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Default consecutive upstream failure count before tripping a host circuit breaker.
+pub const DEFAULT_CB_FAILURE_THRESHOLD: u32 = 3;
+/// Default open-circuit cooldown before allowing a half-open probe request.
+pub const DEFAULT_CB_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+struct CacheEntry<V> {
+    value: V,
+    created_at: Instant,
+    last_access: Instant,
+    access_seq: u64,
+    byte_size: usize,
+}
+
+/// Bounded LRU + TTL in-memory cache enforcing both a maximum entry count and a maximum byte
+/// budget. Active entries refresh `last_access` on every lookup so the currently viewed galaxy
+/// or cube is never evicted ahead of colder entries.
+#[derive(Debug)]
+pub struct LruTtlCache<K, V> {
+    entries: HashMap<K, CacheEntry<V>>,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    ttl: Duration,
+    seq: u64,
+}
+
+impl<K, V> LruTtlCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    pub fn new(max_entries: usize, max_bytes: usize, ttl: Duration) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            max_bytes,
+            total_bytes: 0,
+            ttl,
+            seq: 0,
+        }
+    }
+
+    #[inline]
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.wrapping_add(1);
+        self.seq
+    }
+
+    #[inline]
+    fn is_expired(&self, entry: &CacheEntry<V>, now: Instant) -> bool {
+        now.saturating_duration_since(entry.created_at) >= self.ttl
+    }
+
+    /// Look up `key`, refreshing `last_access` on hit. Expired entries are removed on access.
+    pub fn get(&mut self, key: &K) -> Option<&V> {
+        self.get_at(key, Instant::now())
+    }
+
+    /// Clock-injectable lookup for deterministic testing.
+    pub fn get_at(&mut self, key: &K, now: Instant) -> Option<&V> {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| self.is_expired(e, now));
+        if expired {
+            if let Some(removed) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+            return None;
+        }
+        let seq = self.next_seq();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access = now;
+        entry.access_seq = seq;
+        Some(&entry.value)
+    }
+
+    /// Look up and clone the value, also reporting how many expired entries were evicted (`0` or `1`).
+    pub fn get_tracked(&mut self, key: &K) -> (Option<V>, usize)
+    where
+        V: Clone,
+    {
+        self.get_tracked_at(key, Instant::now())
+    }
+
+    /// Clock-injectable tracked lookup for deterministic testing.
+    pub fn get_tracked_at(&mut self, key: &K, now: Instant) -> (Option<V>, usize)
+    where
+        V: Clone,
+    {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|e| self.is_expired(e, now));
+        if expired {
+            if let Some(removed) = self.entries.remove(key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+            }
+            return (None, 1);
+        }
+        let seq = self.next_seq();
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.last_access = now;
+            entry.access_seq = seq;
+            (Some(entry.value.clone()), 0)
+        } else {
+            (None, 0)
+        }
+    }
+
+    /// Insert or replace `key` with `value` and estimated `byte_size`.
+    /// Returns the number of entries evicted (expired purges + LRU evictions).
+    pub fn insert(&mut self, key: K, value: V, byte_size: usize) -> usize {
+        self.insert_at(key, value, byte_size, Instant::now())
+    }
+
+    /// Clock-injectable insert for deterministic testing.
+    pub fn insert_at(&mut self, key: K, value: V, byte_size: usize, now: Instant) -> usize {
+        if self.max_entries == 0 || byte_size > self.max_bytes {
+            return 0;
+        }
+
+        let mut evicted = self.purge_expired_at(now);
+
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_size);
+        }
+
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(byte_size) > self.max_bytes
+        {
+            let Some(victim_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| (e.last_access, e.access_seq))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                evicted += 1;
+            }
+        }
+
+        let seq = self.next_seq();
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
+        self.entries.insert(
+            key,
+            CacheEntry {
+                value,
+                created_at: now,
+                last_access: now,
+                access_seq: seq,
+                byte_size,
+            },
+        );
+        evicted
+    }
+
+    /// Non-mutating freshness check (does not refresh LRU recency).
+    pub fn contains_fresh(&self, key: &K) -> bool {
+        self.contains_fresh_at(key, Instant::now())
+    }
+
+    pub fn contains_fresh_at(&self, key: &K, now: Instant) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|e| !self.is_expired(e, now))
+    }
+
+    /// Remove all expired entries and return how many were evicted.
+    pub fn purge_expired(&mut self) -> usize {
+        self.purge_expired_at(Instant::now())
+    }
+
+    pub fn purge_expired_at(&mut self, now: Instant) -> usize {
+        let expired_keys: Vec<K> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| self.is_expired(e, now))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = 0usize;
+        for k in expired_keys {
+            if let Some(removed) = self.entries.remove(&k) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.entries.remove(key)?;
+        self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
+        Some(removed.value)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[inline]
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    #[inline]
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    #[inline]
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+}
+
+/// Circuit breaker state for an upstream host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HostCircuit {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+    probe_in_flight: bool,
+}
+
+/// Lightweight per-host circuit breaker:
+/// `failure_threshold` consecutive failures -> open for `cooldown` -> single half-open probe
+/// -> auto-reset on success or re-open on failure.
+#[derive(Debug, Clone)]
+pub struct CircuitBreakerRegistry {
+    failure_threshold: u32,
+    cooldown: Duration,
+    hosts: Arc<Mutex<HashMap<String, HostCircuit>>>,
+}
+
+impl Default for CircuitBreakerRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_CB_FAILURE_THRESHOLD, DEFAULT_CB_COOLDOWN)
+    }
+}
+
+impl CircuitBreakerRegistry {
+    pub fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+            hosts: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Check whether an upstream request to `host` should be attempted right now.
+    /// Transitions an elapsed open circuit into half-open and permits a single probe request.
+    pub fn allow_request(&self, host: &str) -> bool {
+        self.allow_request_at(host, Instant::now())
+    }
+
+    pub fn allow_request_at(&self, host: &str, now: Instant) -> bool {
+        let key = host.trim().to_ascii_lowercase();
+        let Ok(mut guard) = self.hosts.lock() else {
+            return true;
+        };
+        let Some(entry) = guard.get_mut(&key) else {
+            return true;
+        };
+        if let Some(until) = entry.open_until {
+            if now < until {
+                return false;
+            }
+            // Cooldown elapsed -> allow a single half-open probe at a time.
+            if entry.probe_in_flight {
+                return false;
+            }
+            entry.probe_in_flight = true;
+            return true;
+        }
+        true
+    }
+
+    /// Record a successful upstream response, resetting the host circuit to `Closed`.
+    pub fn record_success(&self, host: &str) {
+        let key = host.trim().to_ascii_lowercase();
+        if let Ok(mut guard) = self.hosts.lock() {
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.consecutive_failures = 0;
+                entry.open_until = None;
+                entry.probe_in_flight = false;
+            }
+        }
+    }
+
+    /// Record an upstream failure. Trips the circuit after `failure_threshold` consecutive
+    /// failures, or immediately re-opens if a half-open probe fails.
+    pub fn record_failure(&self, host: &str) {
+        self.record_failure_at(host, Instant::now());
+    }
+
+    pub fn record_failure_at(&self, host: &str, now: Instant) {
+        let key = host.trim().to_ascii_lowercase();
+        let Ok(mut guard) = self.hosts.lock() else {
+            return;
+        };
+        let entry = guard.entry(key).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.probe_in_flight || entry.consecutive_failures >= self.failure_threshold {
+            entry.open_until = Some(now + self.cooldown);
+            entry.probe_in_flight = false;
+        }
+    }
+
+    /// Inspect current circuit state for `host`.
+    pub fn state(&self, host: &str) -> CircuitState {
+        self.state_at(host, Instant::now())
+    }
+
+    pub fn state_at(&self, host: &str, now: Instant) -> CircuitState {
+        let key = host.trim().to_ascii_lowercase();
+        let Ok(guard) = self.hosts.lock() else {
+            return CircuitState::Closed;
+        };
+        let Some(entry) = guard.get(&key) else {
+            return CircuitState::Closed;
+        };
+        match entry.open_until {
+            Some(until) if now < until => CircuitState::Open,
+            Some(_) => CircuitState::HalfOpen,
+            None => CircuitState::Closed,
+        }
+    }
+}
+
+/// Extract a normalized host (lowercase, optional port stripped) from an HTTP(S) URL.
+pub fn extract_url_host(url: &str) -> String {
+    let without_scheme = url
+        .trim()
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| url.trim());
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("unknown");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.starts_with('[') {
+        if let Some(end) = host_port.find(']') {
+            return host_port[..=end].to_ascii_lowercase();
+        }
+    }
+    host_port
+        .split(':')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_lru_ttl_cache_eviction_order_and_active_refresh() {
+        let t0 = Instant::now();
+        let mut cache = LruTtlCache::new(3, 1024, Duration::from_secs(60));
+
+        assert_eq!(cache.insert_at("a", 1usize, 10, t0), 0);
+        assert_eq!(cache.insert_at("b", 2usize, 10, t0 + Duration::from_millis(1)), 0);
+        assert_eq!(cache.insert_at("c", 3usize, 10, t0 + Duration::from_millis(2)), 0);
+
+        // Actively access "a" so "b" becomes the least recently used entry.
+        assert_eq!(cache.get_at(&"a", t0 + Duration::from_millis(3)), Some(&1));
+
+        // Inserting "d" must evict "b", NEVER the actively accessed "a".
+        let evicted = cache.insert_at("d", 4usize, 10, t0 + Duration::from_millis(4));
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.total_bytes(), 30);
+        assert!(cache.get_at(&"b", t0 + Duration::from_millis(5)).is_none());
+        assert_eq!(cache.get_at(&"a", t0 + Duration::from_millis(5)), Some(&1));
+        assert_eq!(cache.get_at(&"c", t0 + Duration::from_millis(5)), Some(&3));
+        assert_eq!(cache.get_at(&"d", t0 + Duration::from_millis(5)), Some(&4));
+    }
+
+    #[test]
+    fn test_lru_ttl_cache_ttl_expiry() {
+        let t0 = Instant::now();
+        let mut cache = LruTtlCache::new(8, 1024, Duration::from_secs(10));
+
+        cache.insert_at("k1", "v1", 32, t0);
+        cache.insert_at("k2", "v2", 32, t0 + Duration::from_secs(5));
+
+        assert_eq!(cache.get_at(&"k1", t0 + Duration::from_secs(9)), Some(&"v1"));
+        // Even though "k1" was accessed at t+9s, its created_at is t0, so at t+10s it expires.
+        let (val, expired_evictions) = cache.get_tracked_at(&"k1", t0 + Duration::from_secs(10));
+        assert!(val.is_none());
+        assert_eq!(expired_evictions, 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), 32);
+
+        // "k2" is still fresh at t+10s, expires at t+15s.
+        assert!(cache.contains_fresh_at(&"k2", t0 + Duration::from_secs(10)));
+        assert!(!cache.contains_fresh_at(&"k2", t0 + Duration::from_secs(15)));
+        assert_eq!(cache.purge_expired_at(t0 + Duration::from_secs(15)), 1);
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn test_lru_ttl_cache_byte_budget_capping() {
+        let t0 = Instant::now();
+        let mut cache = LruTtlCache::new(100, 100, Duration::from_secs(60));
+
+        assert_eq!(cache.insert_at("k1", vec![1u8; 40], 40, t0), 0);
+        assert_eq!(
+            cache.insert_at("k2", vec![2u8; 40], 40, t0 + Duration::from_millis(1)),
+            0
+        );
+        assert_eq!(cache.total_bytes(), 80);
+
+        // Touch k1 so k2 is LRU
+        assert!(cache.get_at(&"k1", t0 + Duration::from_millis(2)).is_some());
+
+        // Inserting 50 bytes needs 30 bytes freed -> evicts k2 (40 bytes), leaving k1 + k3 = 90 bytes
+        let evicted = cache.insert_at("k3", vec![3u8; 50], 50, t0 + Duration::from_millis(3));
+        assert_eq!(evicted, 1);
+        assert_eq!(cache.total_bytes(), 90);
+        assert!(cache.total_bytes() <= cache.max_bytes());
+        assert!(cache.contains_fresh_at(&"k1", t0 + Duration::from_millis(4)));
+        assert!(!cache.contains_fresh_at(&"k2", t0 + Duration::from_millis(4)));
+        assert!(cache.contains_fresh_at(&"k3", t0 + Duration::from_millis(4)));
+
+        // Oversize item larger than max_bytes is rejected safely without corrupting cache
+        assert_eq!(
+            cache.insert_at("huge", vec![9u8; 200], 200, t0 + Duration::from_millis(5)),
+            0
+        );
+        assert_eq!(cache.total_bytes(), 90);
+    }
+
+    #[test]
+    fn test_circuit_breaker_trip_cooldown_probe_and_recovery() {
+        let t0 = Instant::now();
+        let cb = CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        let host = "huggingface.co";
+
+        assert_eq!(cb.state_at(host, t0), CircuitState::Closed);
+        assert!(cb.allow_request_at(host, t0));
+
+        // 2 failures -> still closed
+        cb.record_failure_at(host, t0);
+        cb.record_failure_at(host, t0 + Duration::from_secs(1));
+        assert_eq!(cb.state_at(host, t0 + Duration::from_secs(1)), CircuitState::Closed);
+        assert!(cb.allow_request_at(host, t0 + Duration::from_secs(1)));
+
+        // 3rd consecutive failure -> trips open for 60s
+        cb.record_failure_at(host, t0 + Duration::from_secs(2));
+        assert_eq!(cb.state_at(host, t0 + Duration::from_secs(3)), CircuitState::Open);
+        assert!(!cb.allow_request_at(host, t0 + Duration::from_secs(3)));
+        assert!(!cb.allow_request_at(host, t0 + Duration::from_secs(61)));
+
+        // Different host remains unaffected
+        assert!(cb.allow_request_at("api.github.com", t0 + Duration::from_secs(3)));
+
+        // After 60s cooldown -> HalfOpen allows exactly one probe
+        let t_probe = t0 + Duration::from_secs(62);
+        assert_eq!(cb.state_at(host, t_probe), CircuitState::HalfOpen);
+        assert!(cb.allow_request_at(host, t_probe));
+        assert!(!cb.allow_request_at(host, t_probe)); // concurrent second probe blocked
+
+        // Failed half-open probe immediately re-opens circuit
+        cb.record_failure_at(host, t_probe);
+        assert_eq!(cb.state_at(host, t_probe + Duration::from_secs(1)), CircuitState::Open);
+        assert!(!cb.allow_request_at(host, t_probe + Duration::from_secs(1)));
+
+        // Next cooldown expiry -> probe succeeds -> auto-resets to Closed
+        let t_recover = t_probe + Duration::from_secs(60);
+        assert!(cb.allow_request_at(host, t_recover));
+        cb.record_success(host);
+        assert_eq!(cb.state_at(host, t_recover), CircuitState::Closed);
+        assert!(cb.allow_request_at(host, t_recover));
+    }
+
+    #[test]
+    fn test_extract_url_host() {
+        assert_eq!(
+            extract_url_host("https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json"),
+            "huggingface.co"
+        );
+        assert_eq!(
+            extract_url_host("https://api.github.com/repos/tanmay-starslab/cosmic-gas-studio/releases/latest"),
+            "api.github.com"
+        );
+        assert_eq!(extract_url_host("http://127.0.0.1:8795/api/health"), "127.0.0.1");
+        assert_eq!(extract_url_host("http://[::1]:8795/api/health"), "[::1]");
+    }
+}
