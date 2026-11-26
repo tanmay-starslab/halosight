@@ -11,6 +11,7 @@ pub mod interop_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod macro_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
@@ -758,6 +759,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
         .route("/api/vo/citations", post(vo_api::vo_citations_handler))
         .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route(
+            "/api/macro/compile-python",
+            post(macro_api::macro_compile_python_handler),
+        )
+        .route(
+            "/api/macro/compile-ipynb",
+            post(macro_api::macro_compile_ipynb_handler),
+        )
+        .route("/api/macro/validate", post(macro_api::macro_validate_handler))
+        .route(
+            "/api/macro/batch-plan",
+            post(macro_api::macro_batch_plan_handler),
+        )
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
