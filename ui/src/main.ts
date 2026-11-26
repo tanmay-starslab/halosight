@@ -1772,6 +1772,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
@@ -1791,6 +1792,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {

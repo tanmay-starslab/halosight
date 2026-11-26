@@ -165,6 +165,25 @@ function fmtNum(val: number, digits = 1): string {
   return val.toFixed(digits);
 }
 
+function robustPercentileRange(
+  grid: Array<number | null>,
+  loQ: number,
+  hiQ: number,
+  fallbackMin: number,
+  fallbackMax: number,
+): [number, number] {
+  const vals: number[] = [];
+  for (let i = 0; i < grid.length; i++) {
+    const v = grid[i];
+    if (v !== null && Number.isFinite(v)) vals.push(v);
+  }
+  if (vals.length < 8) return [fallbackMin, fallbackMax];
+  vals.sort((a, b) => a - b);
+  const loIdx = Math.max(0, Math.min(vals.length - 1, Math.floor((vals.length - 1) * loQ)));
+  const hiIdx = Math.max(loIdx, Math.min(vals.length - 1, Math.ceil((vals.length - 1) * hiQ)));
+  return [vals[loIdx], vals[hiIdx]];
+}
+
 function triggerDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -332,7 +351,7 @@ function ensureIfuStyles(): void {
       flex: 1;
       min-height: 0;
       display: grid;
-      grid-template-rows: minmax(275px, 1.08fr) minmax(245px, 0.92fr);
+      grid-template-rows: minmax(0, 1.08fr) minmax(0, 0.92fr);
       gap: 10px;
       padding: 12px 16px 14px;
       overflow: hidden;
@@ -385,8 +404,8 @@ function ensureIfuStyles(): void {
     }
     .ifu-map-canvas {
       display: block;
-      width: min(100%, 286px);
-      height: auto;
+      width: auto;
+      height: min(100%, 286px);
       max-width: 100%;
       max-height: 100%;
       aspect-ratio: 1 / 1;
@@ -502,7 +521,7 @@ function ensureIfuStyles(): void {
     .ifu-spec-canvas-wrap {
       position: relative;
       flex: 1;
-      min-height: 160px;
+      min-height: 0;
       overflow: hidden;
     }
     .ifu-spec-canvas {
@@ -847,6 +866,7 @@ export class IfuViewerModal {
           b.classList.toggle('active', Number(b.dataset.ifuAperture) === this.boxRadius);
         });
         uisfx.play('select');
+        this.updateHoverReadout();
         void this.fetchSpaxel(this.selectedX, this.selectedY);
       });
     });
@@ -1128,13 +1148,26 @@ export class IfuViewerModal {
     const m1Stops = CMAP_BLUE_IVORY_VERMILION;
     const m2Stops = isCvd ? CMAP_CIVIDIS : CMAP_INFERNO;
 
-    const m1AbsMax = Math.max(
-      10,
-      Math.abs(this.moments.m1_min),
-      Math.abs(this.moments.m1_max),
+    const [m1P02, m1P98] = robustPercentileRange(
+      this.moments.m1,
+      0.02,
+      0.98,
+      this.moments.m1_min,
+      this.moments.m1_max,
     );
-    const m1Min = this.moments.m1_min < 0 && this.moments.m1_max > 0 ? -m1AbsMax : this.moments.m1_min;
-    const m1Max = this.moments.m1_min < 0 && this.moments.m1_max > 0 ? m1AbsMax : this.moments.m1_max;
+    const m1AbsMax = Math.max(10, Math.abs(m1P02), Math.abs(m1P98));
+    const m1Min = m1P02 < 0 && m1P98 > 0 ? -m1AbsMax : m1P02;
+    const m1Max = m1P02 < 0 && m1P98 > 0 ? m1AbsMax : m1P98;
+
+    const [m2P02, m2P98] = robustPercentileRange(
+      this.moments.m2,
+      0.02,
+      0.97,
+      Math.max(0, this.moments.m2_min),
+      this.moments.m2_max,
+    );
+    const m2Min = Math.max(0, m2P02);
+    const m2Max = Math.max(m2P98, m2Min + 1.0);
 
     this.renderMapCanvas(
       this.m0Canvas,
@@ -1163,8 +1196,8 @@ export class IfuViewerModal {
       this.moments.m2,
       this.moments.nx,
       this.moments.ny,
-      Math.max(0, this.moments.m2_min),
-      Math.max(this.moments.m2_max, this.moments.m2_min + 1e-6),
+      m2Min,
+      m2Max,
       m2Stops,
       true,
       isLight,
@@ -1191,8 +1224,8 @@ export class IfuViewerModal {
     this.m0MaxEl.textContent = fmtNum(this.moments.m0_max, 1);
     this.m1MinEl.textContent = fmtNum(m1Min, 0);
     this.m1MaxEl.textContent = fmtNum(m1Max, 0);
-    this.m2MinEl.textContent = fmtNum(Math.max(0, this.moments.m2_min), 0);
-    this.m2MaxEl.textContent = fmtNum(this.moments.m2_max, 0);
+    this.m2MinEl.textContent = fmtNum(m2Min, 0);
+    this.m2MaxEl.textContent = fmtNum(m2Max, 0);
   }
 
   private renderMapCanvas(
