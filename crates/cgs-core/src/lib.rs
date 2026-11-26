@@ -23,6 +23,7 @@
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
+pub mod bayesian_absorber;
 pub mod catalog;
 pub mod clipmap;
 pub mod compare;
@@ -42,6 +43,7 @@ pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
 pub mod obs_benchmarks;
+pub mod outflows;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
@@ -65,6 +67,15 @@ pub mod xray;
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,
+};
+pub use bayesian_absorber::{
+    builtin_absorber_presets, censored_ion_log_likelihood, compare_absorber_models, erfc_approx,
+    format_bayesian_apj_latex, format_bayesian_csv, infer_absorber, jeffreys_scale_label,
+    ln_half_erfc, log10_ionization_param, log10_uvb_phi_h, nested_sample_box,
+    synthesize_single_phase_columns, synthesize_two_phase_columns, AbsorberModelKind,
+    AbsorberPreset, BayesianInferRequest, BayesianInferResult, CornerPair2D, GenericNestedOutput,
+    IonConstraint, IonPredictiveCheck, McmcDiagnostics, ModelCompareRequest, ModelComparisonResult,
+    NestedEvidenceResult, ObsCensorFlag, ParameterPosterior, ParameterTrace, PriorBounds,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
@@ -193,6 +204,17 @@ pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
     filter_survey_points, parse_obs_table, parse_obs_table_with_meta, two_sample_ks,
     CrossmatchResult, ObsDomain, ObsEnvelopeBand, ObsLimitFlag, ObsPoint, ObsSurvey, ObsTableMeta,
+};
+pub use outflows::{
+    adiabatic_sound_speed_kms, analyze_outflows, bernoulli_speed_pos_kms,
+    build_demo_outflow_snapshot, builtin_outflow_benchmarks, compute_bernoulli_diagnostics,
+    compute_loading_profiles, evaluate_bernoulli, format_outflows_apj_latex, format_outflows_csv,
+    halo_escape_velocity_kms, halo_potential_abs_kms2, invert_doublet_covering_fraction,
+    isothermal_cs2_kms2, mean_molecular_weight, specific_enthalpy_kms2, synthesize_down_the_barrel,
+    BernoulliDiagnosticsResult, DownTheBarrelResult, DtbIonId, DtbIonSpec, LoadingProfileResult,
+    ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
+    OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
+    ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
 };
 pub use phase_space::{
     analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,
