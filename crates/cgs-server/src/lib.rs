@@ -26,8 +26,8 @@ use cgs_core::{
         SimulationManifest,
     },
     ionization::{
-        compute_cloudy_ion_ratio, ion_fraction_slice, CloudyIonRatio, CloudyIonSlice, IonId,
-        ALL_IONS, ION_SPECS,
+        compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction_slice,
+        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, ALL_IONS, ION_SPECS,
     },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
@@ -504,6 +504,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
         .route("/api/cloudy/ion-ratio", get(cloudy_ion_ratio_handler))
+        .route(
+            "/api/cloudy/ion-fractions",
+            get(cloudy_ion_fractions_handler),
+        )
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
@@ -1350,6 +1354,67 @@ async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Respo
         )
             .into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudyIonFractionsQuery {
+    #[serde(default)]
+    log_nh: Option<String>,
+    #[serde(default)]
+    log_t: Option<String>,
+    #[serde(default)]
+    z: Option<String>,
+}
+
+fn parse_finite_query_f64(
+    name: &str,
+    raw: Option<&str>,
+    default: Option<f64>,
+) -> Result<f64, Box<Response>> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        if let Some(d) = default {
+            return Ok(d);
+        }
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Missing required numeric query parameter '{name}'"),
+                })),
+            )
+                .into_response(),
+        ));
+    };
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Query parameter '{name}' must be a finite number, got '{s}'"),
+                })),
+            )
+                .into_response(),
+        )),
+    }
+}
+
+async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFractionsQuery>) -> Response {
+    let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let z = match parse_finite_query_f64("z", q.z.as_deref(), Some(0.0)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let res = evaluate_all_ion_fractions(log_nh, log_t, z);
+    (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -9604,6 +9669,127 @@ mod tests {
         assert_eq!(tel.disk_cache_hits, 1);
         assert_eq!(tel.stale_serves, 2);
         assert_eq!(tel.circuit_open_skips, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_valid_and_clamping() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Standard warm-hot CGM point with explicit z=0.0
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let data: CloudyIonFractionsResponse = serde_json::from_slice(&body).unwrap();
+        assert!((data.log_nh - (-3.8)).abs() < 1e-12);
+        assert!((data.log_t - 5.45).abs() < 1e-12);
+        assert!((data.z - 0.0).abs() < 1e-12);
+        assert_eq!(data.fractions.len(), 16);
+        for item in &data.fractions {
+            assert!(item.f_ion.is_finite() && (0.0..=1.0).contains(&item.f_ion));
+            assert!(item.log_f_ion.is_finite() && (-12.0..=0.0).contains(&item.log_f_ion));
+        }
+        let ovi = data
+            .fractions
+            .iter()
+            .find(|p| p.ion == "OVI")
+            .expect("OVI present");
+        assert!(ovi.f_ion > 0.1, "expected OVI > 0.1, got {}", ovi.f_ion);
+
+        // 2. Out-of-range coordinates clamp gracefully to valid CLOUDY table bounds
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-99.0&log_t=15.0&z=9.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let clamped_body = resp_clamped.into_body().collect().await.unwrap().to_bytes();
+        let clamped: CloudyIonFractionsResponse = serde_json::from_slice(&clamped_body).unwrap();
+        assert!((clamped.log_nh - (-7.0)).abs() < 1e-12);
+        assert!((clamped.log_t - 9.0).abs() < 1e-12);
+        assert!((clamped.z - 3.0).abs() < 1e-12);
+        assert_eq!(clamped.fractions.len(), 16);
+
+        // 3. Omitting optional z defaults to z=0.0
+        let resp_default_z = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=0.0&log_t=3.8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_default_z.status(), StatusCode::OK);
+        let default_body = resp_default_z
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let default_data: CloudyIonFractionsResponse =
+            serde_json::from_slice(&default_body).unwrap();
+        assert!((default_data.z - 0.0).abs() < 1e-12);
+        let hi = default_data
+            .fractions
+            .iter()
+            .find(|p| p.ion == "HI")
+            .expect("HI present");
+        assert!(hi.f_ion > 0.5);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_rejects_non_finite_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        for uri in [
+            "/api/cloudy/ion-fractions?log_nh=NaN&log_t=5.45&z=0.0",
+            "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=inf&z=0.0",
+            "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=-Infinity",
+            "/api/cloudy/ion-fractions?log_nh=abc&log_t=5.45&z=0.0",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for {uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                err["error"].as_str().unwrap_or("").contains("finite"),
+                "expected descriptive finite-number error for {uri}, got {err}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }

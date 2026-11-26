@@ -4,8 +4,9 @@
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
 //!   Springel & Hernquist (2003) eEOS cold-phase reconstruction, and synthetic benchmark halos.
 //! - [`ionization`]: 16-ion atomic data, exact CLOUDY c17.03 4D CIE + PIE ionization
-//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), and CIE/PIE ion-ratio
-//!   diagnostics (`compute_cloudy_ion_ratio`).
+//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), 16-ion point evaluation
+//!   (`evaluate_all_ion_fractions`), and CIE/PIE ion-ratio diagnostics
+//!   (`compute_cloudy_ion_ratio`).
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
@@ -45,9 +46,10 @@ pub use emissivity::{
     LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use ionization::{
-    all_16_ion_densities, compute_cloudy_ion_ratio, ion_fraction, ion_fraction_cloudy,
-    ion_fraction_slice, ion_number_density, log10_ion_fraction, CloudyIonRatio, CloudyIonSlice,
-    IonId, IonSpec, ALL_IONS, CLOUDY_ION_PROVENANCE,
+    all_16_ion_densities, compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction,
+    ion_fraction_cloudy, ion_fraction_slice, ion_number_density, log10_ion_fraction,
+    CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonFractionPoint, IonId, IonSpec,
+    ALL_IONS, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
     compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,

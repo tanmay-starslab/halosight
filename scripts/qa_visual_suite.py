@@ -52,13 +52,15 @@ Chromium:
   - Wave 18 Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
   - Wave 19A Ask Chat Drawer (`[data-action='toggle-ask']`, `[data-ask-drawer]`, `[data-ask-input]`, `[data-ask-send]`, 0 overlaps & 0 middle dots)
   - Wave 19A 5-Case Interactive Spectrum Explainer Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, `ism`/`cgm`/`icm`/`igm`/`voronoi`, live `[data-explainer-canvas]`, Dark Obsidian & Light Alabaster contrast)
+  - Analysis Phase Diagram CLOUDY f_ion Color Mode (`analysis_fion_color_mode`: CGM Analysis Radial & Phase -> `[data-phase-color='fion']` -> non-blank Phase canvas with 0 middle dots & 0 overlaps in Dark Obsidian `analysis_fion_color_dark.png` and Light Alabaster `analysis_fion_color_light.png` with WCAG contrast, then restore Dark Obsidian)
+  - Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (62 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer):
+Asserts (64 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -9494,6 +9496,366 @@ def run_suite(args: argparse.Namespace) -> int:
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
                                 page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                                 page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 63: Analysis Phase Diagram CLOUDY f_ion Color Mode
+                    #          (CGM Analysis Radial & Phase -> [data-phase-color='fion'] -> wait for
+                    #           CLOUDY locus render -> non-blank Phase canvas, 0 middle dots & 0 overlaps
+                    #           in Dark Obsidian (analysis_fion_color_dark.png) -> Light Alabaster
+                    #           (analysis_fion_color_light.png) with WCAG contrast & 0 overlaps ->
+                    #           restore Dark Obsidian while staying on Analysis for Step 64)
+                    def _ensure_cgm_analysis_radial_view() -> None:
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click()
+                            page.wait_for_timeout(350)
+
+                        radial_btn = page.locator(
+                            ".analysis-root button[data-analysis-mode='radial'], "
+                            ".analysis-root button[data-analysis-mode*='radial' i], "
+                            ".analysis-root button[data-submode*='radial' i], "
+                            ".analysis-root button[data-mode*='radial' i], "
+                            ".analysis-root button:has-text('Radial')"
+                        ).first
+                        if radial_btn.count() > 0 and radial_btn.is_visible():
+                            r_cls = radial_btn.get_attribute("class") or ""
+                            r_pressed = radial_btn.get_attribute("aria-pressed") or ""
+                            if "active" not in r_cls and r_pressed != "true":
+                                radial_btn.click()
+                                page.wait_for_timeout(350)
+
+                    def _step_analysis_fion_color_mode() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        _ensure_cgm_analysis_radial_view()
+
+                        fion_btn = page.locator("[data-phase-color='fion']").first
+                        fion_btn.wait_for(state="visible", timeout=10000)
+                        fion_btn.click()
+                        page.wait_for_timeout(450)
+
+                        fion_active = page.evaluate(
+                            """() => {
+                                const b = document.querySelector("[data-phase-color='fion']");
+                                if (!b) return false;
+                                return b.classList.contains('active')
+                                    || b.getAttribute('aria-pressed') === 'true'
+                                    || b.getAttribute('data-active') === 'true';
+                            }"""
+                        )
+                        if not fion_active:
+                            raise AssertionError(
+                                "Expected [data-phase-color='fion'] to become active after click"
+                            )
+
+                        canvas_info = wait_for_analysis_canvases(page, timeout_ms=20000)
+                        page.wait_for_timeout(250)
+
+                        dark_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.analysis-root') || document.querySelector('.spectra-root') || document.body;
+                                return ((root.innerText || '').match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if dark_dots > 0:
+                            raise AssertionError(
+                                f"Found {dark_dots} forbidden middle-dot (U+00B7) separator(s) in Analysis f_ion mode (dark)"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"analysis_fion_color_mode (dark) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "fion_button_active": fion_active,
+                            "phase_canvas_dark": canvas_info["phase"],
+                            "radial_canvas_dark": canvas_info["radial"],
+                            "middle_dot_count_dark": 0,
+                        }
+
+                    def _after_analysis_fion_color_mode() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Switch to Light Alabaster theme and verify WCAG contrast + 0 overlaps
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(450)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed in Analysis f_ion mode: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        canvas_light = wait_for_analysis_canvases(page, timeout_ms=15000)
+                        contrast = check_analysis_light_contrast(page)
+                        if contrast["toolbarBgLum"] < 0.65:
+                            raise AssertionError(
+                                f"Analysis f_ion Light toolbar background luminance too dark: {contrast}"
+                            )
+                        if contrast["toolbarContrast"] < 4.5:
+                            raise AssertionError(
+                                f"Analysis f_ion Light toolbar WCAG contrast {contrast['toolbarContrast']} < 4.5 ({contrast})"
+                            )
+                        if contrast["canvasCount"] < 2:
+                            raise AssertionError(
+                                f"Expected >= 2 visible Analysis canvases in f_ion Light theme, found {contrast['canvasCount']}"
+                            )
+                        bad_canvases = [c for c in contrast["canvases"] if not c.get("ok")]
+                        if bad_canvases:
+                            raise AssertionError(
+                                f"Analysis f_ion Light canvases failed contrast check: {bad_canvases}"
+                            )
+
+                        light_dots = page.evaluate(
+                            """() => {
+                                const root = document.querySelector('.analysis-root') || document.querySelector('.spectra-root') || document.body;
+                                return ((root.innerText || '').match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if light_dots > 0:
+                            raise AssertionError(
+                                f"Found {light_dots} forbidden middle-dot (U+00B7) separator(s) in Analysis f_ion mode (light)"
+                            )
+
+                        light_overlaps = check_layout_overlaps(page, "analysis_fion_color_light")
+                        if light_overlaps:
+                            overlap_violations.extend(light_overlaps)
+                            raise AssertionError(
+                                f"Analysis f_ion Light mode has {len(light_overlaps)} bounding-box overlap(s): {light_overlaps[:4]}"
+                            )
+
+                        light_shot = out_dir / "analysis_fion_color_light.png"
+                        page.screenshot(
+                            path=str(light_shot),
+                            full_page=False,
+                            animations="disabled",
+                            timeout=60000,
+                        )
+
+                        # Restore Dark Obsidian theme cleanly (stay on Analysis for Step 64)
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(400)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian after Analysis f_ion mode: got {restored_theme!r}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"analysis_fion_color_mode (light/restore) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "light_screenshot": "analysis_fion_color_light.png",
+                            "phase_canvas_light": canvas_light["phase"],
+                            "wcag_contrast": contrast,
+                            "middle_dot_count_light": 0,
+                            "light_overlap_count": 0,
+                            "restored_theme": restored_theme,
+                        }
+
+                    try:
+                        record_step(
+                            "analysis_fion_color_mode",
+                            _step_analysis_fion_color_mode,
+                            screenshot_name="analysis_fion_color_dark.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_analysis_fion_color_mode,
+                        )
+                    finally:
+                        try:
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                page.wait_for_timeout(300)
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 64: Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export
+                    #          (GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0 HTTP 200 JSON
+                    #           with 16 ions in [0, 1] -> while still on Analysis view open Export Studio
+                    #           [data-open-export] -> toggle [data-export-theme='light'] Light Journal Paper ->
+                    #           verify [data-export-preview] renders non-blank composite 3D + Analysis
+                    #           publication preview (export_analysis_paper.png) -> close modal cleanly)
+                    def _step_cloudy_ion_fractions_api_and_export() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0
+                        frac_url = (
+                            f"http://127.0.0.1:{args.port}"
+                            "/api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0"
+                        )
+                        t0 = time.perf_counter()
+                        with urllib.request.urlopen(frac_url, timeout=10.0) as resp:
+                            frac_status = resp.status
+                            frac_payload = json.loads(resp.read().decode("utf-8"))
+                        frac_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+                        if frac_status != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/ion-fractions returned HTTP {frac_status}"
+                            )
+                        fractions = frac_payload.get("fractions")
+                        if not isinstance(fractions, list) or len(fractions) != 16:
+                            raise AssertionError(
+                                f"Expected 16 ions in /api/cloudy/ion-fractions response, got: {frac_payload}"
+                            )
+                        ovi_f = None
+                        for entry in fractions:
+                            ion_name = entry.get("ion")
+                            f_ion = entry.get("f_ion")
+                            log_f_ion = entry.get("log_f_ion")
+                            if not isinstance(ion_name, str) or not ion_name:
+                                raise AssertionError(f"Invalid ion name in entry: {entry}")
+                            if (
+                                not isinstance(f_ion, (int, float))
+                                or not (0.0 <= float(f_ion) <= 1.0)
+                            ):
+                                raise AssertionError(
+                                    f"Ion {ion_name} f_ion out of [0, 1]: {entry}"
+                                )
+                            if (
+                                not isinstance(log_f_ion, (int, float))
+                                or not (-12.0 <= float(log_f_ion) <= 0.0)
+                            ):
+                                raise AssertionError(
+                                    f"Ion {ion_name} log_f_ion out of [-12, 0]: {entry}"
+                                )
+                            if ion_name == "OVI":
+                                ovi_f = float(f_ion)
+                        if ovi_f is None or ovi_f <= 0.1:
+                            raise AssertionError(
+                                f"Expected OVI f_ion > 0.1 at (log_nh=-3.8, log_t=5.45, z=0.0), got {ovi_f}"
+                            )
+
+                        # 2. Ensure Dark Obsidian & still on Analysis view (self-heal if Step 63 exited early)
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+                        _ensure_cgm_analysis_radial_view()
+                        wait_for_analysis_canvases(page, timeout_ms=15000)
+
+                        # 3. Open Export Studio ([data-open-export]) and toggle Light Journal Paper
+                        open_btn = page.locator("[data-open-export]").first
+                        open_btn.wait_for(state="visible", timeout=10000)
+                        open_btn.click()
+
+                        initial_preview = wait_for_canvas_non_blank(
+                            page, "[data-export-preview]", timeout_ms=15000
+                        )
+
+                        light_theme_btn = page.locator("[data-export-theme='light']").first
+                        light_theme_btn.wait_for(state="visible", timeout=10000)
+                        light_theme_btn.click()
+                        page.wait_for_timeout(400)
+
+                        paper_preview = wait_for_canvas_non_blank(
+                            page, "[data-export-preview]", timeout_ms=15000
+                        )
+                        if paper_preview.get("medianLum", 0.0) < 0.45:
+                            raise AssertionError(
+                                f"Expected Light Journal Paper [data-export-preview] to render bright paper background, got {paper_preview}"
+                            )
+
+                        modal_dots = page.evaluate(
+                            """() => {
+                                const modal = document.querySelector('[data-export-preview]')?.closest("[role='dialog'], .modal-card, .export-modal") || document.body;
+                                return ((modal.innerText || '').match(/\\u00b7/g) || []).length;
+                            }"""
+                        )
+                        if modal_dots > 0:
+                            raise AssertionError(
+                                f"Found {modal_dots} forbidden middle-dot (U+00B7) separator(s) in Export Studio modal"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"cloudy_ion_fractions_api_and_export triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_ion_fractions": {
+                                "status": frac_status,
+                                "latency_ms": frac_ms,
+                                "log_nh": frac_payload.get("log_nh"),
+                                "log_t": frac_payload.get("log_t"),
+                                "z": frac_payload.get("z"),
+                                "ion_count": len(fractions),
+                                "ovi_f_ion": round(ovi_f, 4),
+                            },
+                            "initial_preview": initial_preview,
+                            "paper_preview": paper_preview,
+                            "middle_dot_count": 0,
+                        }
+
+                    def _after_cloudy_ion_fractions_api_and_export() -> dict[str, Any]:
+                        page.keyboard.press("Escape")
+                        page.locator("[data-export-preview]").first.wait_for(
+                            state="hidden", timeout=5000
+                        )
+                        page.wait_for_timeout(200)
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+                        return {"modal_closed": True, "restored_spectra_view": True}
+
+                    try:
+                        record_step(
+                            "cloudy_ion_fractions_api_and_export",
+                            _step_cloudy_ion_fractions_api_and_export,
+                            screenshot_name="export_analysis_paper.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_cloudy_ion_fractions_api_and_export,
+                        )
+                    finally:
+                        try:
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(150)
+                            spec_btn = page.locator("[data-view='spectra']").first
+                            if spec_btn.count() > 0 and spec_btn.is_visible():
+                                if "active" not in (spec_btn.get_attribute("class") or ""):
+                                    spec_btn.click()
+                                    page.wait_for_timeout(200)
                         except Exception:  # noqa: BLE001
                             pass
                 finally:
