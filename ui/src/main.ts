@@ -18,6 +18,7 @@ import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
+import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -34,6 +35,7 @@ import { TopHeader } from './components/TopHeader';
 import {
   Viewport3D,
   type CameraPreset,
+  type DopplerRayProfile,
   type ProjectionMode,
   type RayPickResult,
   type RoiSelectionResult,
@@ -852,9 +854,11 @@ function bootstrap(): void {
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
   let openDiskIsmLab = (): void => {};
+  let openMergerHistory = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
+    onOpenMergerHistory: () => openMergerHistory(),
   });
   const viewport = new Viewport3D();
 
@@ -874,6 +878,7 @@ function bootstrap(): void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenDiskIsm: () => openDiskIsmLab(),
+    onOpenMergerHistory: () => openMergerHistory(),
   });
 
   const showToast = createToastController(root);
@@ -919,6 +924,7 @@ function bootstrap(): void {
   let activeProjectionMode: ProjectionMode = 'persp';
   let dmHaloOverlayActive = false;
   let smbhMarkerActive = false;
+  let dopplerRayActive = false;
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1217,6 +1223,15 @@ function bootstrap(): void {
       store.closeAllModals();
       hdf5Modal.setActiveTab('catalogs');
       store.patch({ hdf5ModalOpen: true });
+    },
+    onOpenMergerHistory: () => {
+      openMergerHistory();
+    },
+  });
+
+  const mergerHistoryModal = new MergerHistoryModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
     },
   });
 
@@ -1598,10 +1613,24 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     scalingExplorerModal.open(mode);
+  };
+
+  openMergerHistory = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    mergerHistoryModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1610,6 +1639,7 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1628,6 +1658,9 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) {
       scalingExplorerModal.close({ silent: true });
     }
+    if (mergerHistoryModal.isOpen()) {
+      mergerHistoryModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1638,6 +1671,7 @@ function bootstrap(): void {
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1654,6 +1688,7 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1844,6 +1879,20 @@ function bootstrap(): void {
     showToast(
       next ? 'SMBH Marker enabled' : 'SMBH Marker hidden',
       'PartType5 central supermassive black hole',
+    );
+  };
+
+  const toggleDopplerRay = () => {
+    const next = !dopplerRayActive;
+    dopplerRayActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setDopplerRayEnabled(next);
+    showToast(
+      next ? '3D Doppler Sightline Ribbon enabled' : '3D Doppler Sightline Ribbon hidden',
+      'v_los blue-to-amber velocity ribbon with absorber beads',
     );
   };
 
@@ -2065,12 +2114,14 @@ function bootstrap(): void {
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
       onToggleDarkMatterHalo: toggleDarkMatterHaloOverlay,
       onToggleSmbhMarker: toggleSmbhMarker,
+      onToggleDopplerRay: toggleDopplerRay,
       onSwitchCloudyModel: switchCloudyIonizationModel,
       onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenDiskIsm: () => openDiskIsmLab(),
+      onOpenMergerHistory: () => openMergerHistory(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2335,6 +2386,7 @@ function bootstrap(): void {
     explainerModal.el,
     scalingExplorerModal.el,
     diskIsmModal.el,
+    mergerHistoryModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2383,6 +2435,18 @@ function bootstrap(): void {
       dmHaloOverlayActive = detail.enabled;
     } else if (detail.layer === 'smbh') {
       smbhMarkerActive = detail.enabled;
+    }
+  });
+  window.addEventListener('cgs:doppler-ray-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ enabled?: boolean } | null>).detail;
+    if (detail && typeof detail.enabled === 'boolean') {
+      dopplerRayActive = detail.enabled;
+    }
+  });
+  window.addEventListener('cgs:los-profile-updated', (ev) => {
+    const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
+    if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
+      viewport.setDopplerRayProfile(detail);
     }
   });
   window.addEventListener('cgs:ion-selected', (ev) => {
@@ -2442,6 +2506,7 @@ function bootstrap(): void {
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+      if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2557,6 +2622,7 @@ function bootstrap(): void {
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+      if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2572,6 +2638,7 @@ function bootstrap(): void {
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+      if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2611,6 +2678,7 @@ function bootstrap(): void {
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+      if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2623,6 +2691,10 @@ function bootstrap(): void {
     if (e.key === 'Escape') {
       if (spectra.isSightlineFinderOpen()) {
         spectra.closeSightlineFinder();
+        return;
+      }
+      if (mergerHistoryModal.isOpen()) {
+        mergerHistoryModal.close();
         return;
       }
       if (scalingExplorerModal.isOpen()) {
@@ -2685,6 +2757,7 @@ function bootstrap(): void {
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
         diskIsmModal.isModalOpen() ||
+        mergerHistoryModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2707,6 +2780,7 @@ function bootstrap(): void {
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
       diskIsmModal.isModalOpen() ||
+      mergerHistoryModal.isOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))

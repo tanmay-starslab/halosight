@@ -10,6 +10,7 @@ Inspects and extracts IllustrisTNG supplementary catalogs (`stellar_circs`, `hih
 Usage:
   python3 scripts/tng_catalog_bridge.py --inspect <path_or_dir>
   python3 scripts/tng_catalog_bridge.py --extract <path> [--snapshot 99] [--group Subhalo] [--max-rows 100000]
+  python3 scripts/tng_catalog_bridge.py --extract-tree <path> [--bh-mergers <path>] [--bh-details <path>] [--subhalo-id <id>]
   python3 scripts/tng_catalog_bridge.py --generate-demo-tng-bundle <out_dir>
 """
 
@@ -676,10 +677,363 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
     }
 
 
+def _snap_to_redshift_tng(snap_num: int) -> float:
+    """Canonical 100-snapshot IllustrisTNG redshift lookup table."""
+    table = (
+        20.0465, 14.9892, 11.9802, 10.9756, 9.9966, 9.3888, 9.0023, 8.4495, 8.0122, 7.5951,
+        7.2363, 7.0054, 6.4916, 6.0108, 5.8466, 5.5298, 5.2276, 4.9959, 4.6645, 4.4280,
+        4.1768, 4.0079, 3.7088, 3.4909, 3.2830, 3.0081, 2.8958, 2.7331, 2.5773, 2.4442,
+        2.3161, 2.2079, 2.1033, 2.0020, 1.9041, 1.8227, 1.7436, 1.6669, 1.6042, 1.5312,
+        1.4955, 1.4141, 1.3576, 1.3024, 1.2485, 1.2063, 1.1546, 1.1142, 1.0745, 1.0355,
+        0.9973, 0.9505, 0.9230, 0.8869, 0.8515, 0.8167, 0.7911, 0.7574, 0.7326, 0.7001,
+        0.6761, 0.6446, 0.6214, 0.5985, 0.5760, 0.5464, 0.5246, 0.5030, 0.4818, 0.4609,
+        0.4403, 0.4200, 0.3999, 0.3802, 0.3607, 0.3479, 0.3288, 0.3100, 0.2977, 0.2734,
+        0.2613, 0.2435, 0.2260, 0.2144, 0.1973, 0.1804, 0.1693, 0.1527, 0.1419, 0.1258,
+        0.1150, 0.0994, 0.0890, 0.0737, 0.0585, 0.0485, 0.0337, 0.0240, 0.0095, 0.0000,
+    )
+    if snap_num <= 0:
+        return table[0]
+    if snap_num >= len(table):
+        return table[-1]
+    return table[snap_num]
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
+
+
+def _read_optional_bh_details(bh_details_path: str | None) -> dict[int, tuple[float, float]]:
+    """Optional TNG blackhole_details.hdf5 reader returning {snap_num: (cum_egy_therm, cum_egy_kin)}."""
+    if not bh_details_path:
+        return {}
+    p = Path(bh_details_path)
+    if not p.is_file():
+        return {}
+    out: dict[int, tuple[float, float]] = {}
+    try:
+        with h5py.File(p, "r") as bf:
+            grp = bf["BlackholeDetails"] if "BlackholeDetails" in bf else bf
+            keys = {k.lower(): k for k in grp.keys()}
+            snap_k = keys.get("snapnum") or keys.get("snap_num")
+            therm_k = keys.get("bh_cumegyinjection_qm") or keys.get("cum_egy_therm") or keys.get("egy_therm")
+            kin_k = keys.get("bh_cumegyinjection_rm") or keys.get("cum_egy_kin") or keys.get("egy_kin")
+            if snap_k and (therm_k or kin_k):
+                snaps = np.asarray(grp[snap_k][:], dtype=np.int64)
+                therms = np.asarray(grp[therm_k][:], dtype=np.float64) if therm_k else np.zeros_like(snaps, dtype=np.float64)
+                kins = np.asarray(grp[kin_k][:], dtype=np.float64) if kin_k else np.zeros_like(snaps, dtype=np.float64)
+                for s, et, ek in zip(snaps.tolist(), therms.tolist(), kins.tolist()):
+                    out[int(s)] = (_safe_float(et), _safe_float(ek))
+    except Exception:
+        return {}
+    return out
+
+
+def _read_optional_bh_mergers(bh_mergers_path: str | None) -> list[dict[str, Any]]:
+    """Optional TNG blackhole_mergers.hdf5 reader."""
+    if not bh_mergers_path:
+        return []
+    p = Path(bh_mergers_path)
+    if not p.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    try:
+        with h5py.File(p, "r") as bf:
+            keys = {k.lower(): k for k in bf.keys()}
+            time_k = keys.get("time") or keys.get("scale_factor")
+            m_in_k = keys.get("mass_in")
+            m_out_k = keys.get("mass_out")
+            if time_k and m_in_k and m_out_k:
+                times = np.asarray(bf[time_k][:], dtype=np.float64)
+                m_in = np.asarray(bf[m_in_k][:], dtype=np.float64)
+                m_out = np.asarray(bf[m_out_k][:], dtype=np.float64)
+                for a, mi, mo in zip(times[:500].tolist(), m_in[:500].tolist(), m_out[:500].tolist()):
+                    if a > 0 and math.isfinite(a):
+                        events.append(
+                            {
+                                "scale_factor": _safe_float(a, 1.0),
+                                "redshift": _safe_float((1.0 / a) - 1.0, 0.0),
+                                "mass_in_msun": _safe_float(mi * 1e10 / 0.6774),
+                                "mass_out_msun": _safe_float(mo * 1e10 / 0.6774),
+                            }
+                        )
+    except Exception:
+        return []
+    return events
+
+
+def extract_merger_tree(
+    raw_path: str,
+    bh_mergers_path: str | None = None,
+    bh_details_path: str | None = None,
+    subhalo_id: int | None = None,
+    max_nodes: int = 8000,
+) -> dict[str, Any]:
+    """Extract SubLink (`mpb.hdf5`, `tree_extended.*.hdf5`), LHaloTree, or CAESAR tree_data
+    into normalized physical units (Msun, kpc, Msun/yr, Zsun) for `cgs-core::merger_tree`."""
+    path = Path(raw_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Merger tree HDF5 file not found: {raw_path}")
+
+    bh_egy_by_snap = _read_optional_bh_details(bh_details_path)
+    bh_mergers = _read_optional_bh_mergers(bh_mergers_path)
+
+    with h5py.File(path, "r") as f:
+        header = _read_header_meta(f)
+        h = float(header.get("HubbleParam", 0.6774))
+        if not (0.3 <= h <= 1.2):
+            h = 0.6774
+        mass_to_msun = 1e10 / h
+        # TNG internal BHMdot: (1e10 Msun/h) / (0.9778 Gyr/h) = 10.227 Msun/yr
+        bh_mdot_to_msun_yr = 10.2271216505
+
+        top_keys = list(f.keys())
+        source_kind = "sublink"
+        grp: Any = f
+
+        # Detect LHaloTree (`Tree0`, `Tree1`, ...) or CAESAR (`tree_data`)
+        tree_groups = [k for k in top_keys if re.match(r"^Tree\d+$", k)]
+        if "tree_data" in f and isinstance(f["tree_data"], h5py.Group):
+            grp = f["tree_data"]
+            source_kind = "caesar_tree"
+        elif tree_groups and "SnapNum" not in f:
+            grp = f[sorted(tree_groups, key=lambda s: int(s[4:]))[0]]
+            source_kind = "lhalotree"
+        elif "SubLink" in f and isinstance(f["SubLink"], h5py.Group):
+            grp = f["SubLink"]
+            source_kind = "sublink"
+        elif "mpb" in path.name.lower():
+            source_kind = "sublink_mpb"
+
+        ds_map = {k.lower(): k for k in grp.keys() if isinstance(grp[k], h5py.Dataset)}
+
+        def read_1d_i64(candidates: tuple[str, ...], n: int, default: int = -1) -> np.ndarray:
+            for c in candidates:
+                k = ds_map.get(c.lower())
+                if k is not None:
+                    arr = np.asarray(grp[k][:], dtype=np.int64).ravel()
+                    if arr.size >= n:
+                        return arr[:n]
+            return np.full(n, default, dtype=np.int64)
+
+        def read_1d_f64(candidates: tuple[str, ...], n: int, default: float = 0.0) -> np.ndarray:
+            for c in candidates:
+                k = ds_map.get(c.lower())
+                if k is not None:
+                    arr = np.asarray(grp[k][:], dtype=np.float64).ravel()
+                    if arr.size >= n:
+                        return arr[:n]
+            return np.full(n, default, dtype=np.float64)
+
+        # Determine number of tree entries
+        snap_key = ds_map.get("snapnum") or ds_map.get("snap_num") or ds_map.get("snapshot")
+        if snap_key is None:
+            raise ValueError(
+                f"Merger tree file '{path.name}' is missing a 'SnapNum' dataset (keys: {list(grp.keys())[:12]})"
+            )
+        snap_all = np.asarray(grp[snap_key][:], dtype=np.int64).ravel()
+        total_n = int(snap_all.size)
+        if total_n == 0:
+            raise ValueError(f"Merger tree file '{path.name}' contains zero snapshot entries")
+
+        # SubhaloID / FirstProgenitorID / NextProgenitorID / DescendantID
+        subhalo_ids_all = read_1d_i64(("SubhaloID", "subhalo_id", "SubhaloNumber", "node_id"), total_n, -1)
+        if bool(np.all(subhalo_ids_all < 0)):
+            subhalo_ids_all = np.arange(total_n, dtype=np.int64)
+
+        subfind_ids_all = read_1d_i64(("SubfindID", "subfind_id", "SubhaloNumber", "GroupID"), total_n, -1)
+        if bool(np.all(subfind_ids_all < 0)):
+            subfind_ids_all = subhalo_ids_all.copy()
+
+        fp_all = read_1d_i64(("FirstProgenitorID", "FirstProgenitor", "first_progenitor_id"), total_n, -1)
+        np_all = read_1d_i64(("NextProgenitorID", "NextProgenitor", "next_progenitor_id"), total_n, -1)
+        desc_all = read_1d_i64(("DescendantID", "Descendant", "descendant_id"), total_n, -1)
+
+        # If a specific subhalo_id is requested inside a multi-tree SubLink file, slice its exact subtree
+        # using RootDescendantID / LastProgenitorID or BFS from root!
+        selected_indices: np.ndarray
+        root_subhalo_id: int | None = None
+        root_subfind_id: int | None = None
+        root_snap: int | None = None
+
+        max_snap = int(np.max(snap_all))
+        root_idx = 0
+        if subhalo_id is not None:
+            # Match by SubfindID at highest snapshot first, then by SubhaloID
+            cand = np.where((subfind_ids_all == subhalo_id) & (snap_all == max_snap))[0]
+            if cand.size == 0:
+                cand = np.where(subfind_ids_all == subhalo_id)[0]
+            if cand.size == 0:
+                cand = np.where(subhalo_ids_all == subhalo_id)[0]
+            if cand.size > 0:
+                root_idx = int(cand[0])
+        else:
+            # Pick highest-snapshot entry with DescendantID < 0 (or row 0 for mpb.hdf5)
+            roots = np.where((snap_all == max_snap) & (desc_all < 0))[0]
+            if roots.size > 0:
+                root_idx = int(roots[0])
+            else:
+                roots = np.where(snap_all == max_snap)[0]
+                root_idx = int(roots[0]) if roots.size > 0 else 0
+
+        root_subhalo_id = int(subhalo_ids_all[root_idx])
+        root_subfind_id = int(subfind_ids_all[root_idx])
+        root_snap = int(snap_all[root_idx])
+
+        # Slice subtree if file is large (> max_nodes)
+        if total_n <= max_nodes:
+            selected_indices = np.arange(total_n, dtype=np.int64)
+        else:
+            id_to_row = {int(sid): idx for idx, sid in enumerate(subhalo_ids_all.tolist())}
+            visited: list[int] = []
+            seen_ids: set[int] = set()
+            queue: list[int] = [root_subhalo_id]
+            while queue and len(visited) < max_nodes:
+                cid = queue.pop(0)
+                if cid < 0 or cid in seen_ids:
+                    continue
+                row = id_to_row.get(cid)
+                if row is None:
+                    continue
+                seen_ids.add(cid)
+                visited.append(row)
+                fp = int(fp_all[row])
+                if fp >= 0 and fp not in seen_ids:
+                    queue.append(fp)
+                    # Enqueue siblings via NextProgenitorID
+                    cur_np = int(np_all[id_to_row[fp]]) if fp in id_to_row else -1
+                    guard = 0
+                    while cur_np >= 0 and guard < 64:
+                        guard += 1
+                        if cur_np not in seen_ids:
+                            queue.append(cur_np)
+                        cur_np = int(np_all[id_to_row[cur_np]]) if cur_np in id_to_row else -1
+            selected_indices = np.array(visited, dtype=np.int64)
+
+        sel = selected_indices
+        n_sel = int(sel.size)
+
+        # Read physical arrays (only indexing selected rows)
+        snaps = snap_all[sel]
+        subhalo_ids = subhalo_ids_all[sel]
+        subfind_ids = subfind_ids_all[sel]
+        fps = fp_all[sel]
+        nps = np_all[sel]
+        descs = desc_all[sel]
+
+        # Redshift (explicit if present, otherwise canonical TNG table)
+        z_key = ds_map.get("redshift")
+        if z_key is not None:
+            z_arr = np.asarray(grp[z_key][:], dtype=np.float64).ravel()[sel]
+        else:
+            z_arr = np.array([_snap_to_redshift_tng(int(s)) for s in snaps.tolist()], dtype=np.float64)
+
+        # SubhaloMassType (N, 6) or scalar columns
+        mstar_arr = np.zeros(n_sel, dtype=np.float64)
+        mgas_arr = np.zeros(n_sel, dtype=np.float64)
+        mbh_arr = np.zeros(n_sel, dtype=np.float64)
+
+        mtype_key = ds_map.get("subhalomasstype")
+        if mtype_key is not None and grp[mtype_key].ndim == 2 and grp[mtype_key].shape[1] >= 6:
+            mtype = np.asarray(grp[mtype_key][:], dtype=np.float64)[sel]
+            mgas_arr = mtype[:, 0] * mass_to_msun
+            mstar_arr = mtype[:, 4] * mass_to_msun
+            mbh_arr = mtype[:, 5] * mass_to_msun
+        else:
+            mstar_raw = read_1d_f64(("SubhaloMassStellar", "M_star", "mstar_msun", "mass_stars"), total_n)[sel]
+            mgas_raw = read_1d_f64(("SubhaloMassGas", "M_gas", "mgas_msun", "mass_gas"), total_n)[sel]
+            # Heuristic: TNG units are ~1e-4..1e4 (1e10 Msun/h), physical Msun are > 1e5
+            mstar_arr = np.where(mstar_raw > 1e5, mstar_raw, mstar_raw * mass_to_msun)
+            mgas_arr = np.where(mgas_raw > 1e5, mgas_raw, mgas_raw * mass_to_msun)
+
+        bhmass_key = ds_map.get("subhalobhmass") or ds_map.get("mbh_msun")
+        if bhmass_key is not None:
+            bh_raw = np.asarray(grp[bhmass_key][:], dtype=np.float64).ravel()[sel]
+            mbh_arr = np.where(bh_raw > 1e4, bh_raw, bh_raw * mass_to_msun)
+
+        m200_raw = read_1d_f64(("Group_M_Crit200", "M_Crit200", "m200c_msun", "SubhaloMass"), total_n)[sel]
+        m200_arr = np.where(m200_raw > 1e6, m200_raw, m200_raw * mass_to_msun)
+
+        sfr_arr = read_1d_f64(("SubhaloSFR", "SubhaloSFRinRad", "sfr", "sfr_msun_yr"), total_n)[sel]
+        zgas_raw = read_1d_f64(("SubhaloGasMetallicity", "SubhaloGasMetallicityHalfRad", "z_gas"), total_n)[sel]
+        # Convert mass fraction (Z_sun = 0.0127) if values are small mass fractions (< 0.2)
+        zgas_zsun = np.where(zgas_raw < 0.2, zgas_raw / 0.0127, zgas_raw)
+
+        rhalf_arr = np.zeros(n_sel, dtype=np.float64)
+        rht_key = ds_map.get("subhalohalfmassradtype")
+        if rht_key is not None and grp[rht_key].ndim == 2 and grp[rht_key].shape[1] >= 5:
+            rht = np.asarray(grp[rht_key][:], dtype=np.float64)[sel, 4]
+            a_arr = 1.0 / (1.0 + np.maximum(z_arr, 0.0))
+            rhalf_arr = rht * a_arr / h
+        else:
+            rh_raw = read_1d_f64(("SubhaloHalfmassRad", "rhalf_star_kpc"), total_n)[sel]
+            a_arr = 1.0 / (1.0 + np.maximum(z_arr, 0.0))
+            rhalf_arr = rh_raw * a_arr / h
+
+        bhmdot_raw = read_1d_f64(("SubhaloBHMdot", "mdot_bh_msun_yr"), total_n)[sel]
+        bhmdot_arr = bhmdot_raw * bh_mdot_to_msun_yr
+
+        # Infer simulation name from parent directories or filename
+        sim_name = "TNG50-1"
+        path_str = str(path)
+        for cand_sim in ("TNG-Cluster", "TNG50-1", "TNG50-2", "TNG100-1", "TNG300-1", "SIMBA", "FIRE-2", "EAGLE"):
+            if cand_sim.lower() in path_str.lower():
+                sim_name = cand_sim
+                break
+
+        nodes_out: list[dict[str, Any]] = []
+        for i in range(n_sel):
+            s_num = int(snaps[i])
+            et, ek = bh_egy_by_snap.get(s_num, (None, None))
+            node_dict: dict[str, Any] = {
+                "subhalo_id": int(subhalo_ids[i]),
+                "subfind_id": int(subfind_ids[i]),
+                "snap_num": s_num,
+                "redshift": _safe_float(z_arr[i], _snap_to_redshift_tng(s_num)),
+                "first_progenitor_id": int(fps[i]),
+                "next_progenitor_id": int(nps[i]),
+                "descendant_id": int(descs[i]),
+                "m200c_msun": _safe_float(m200_arr[i]),
+                "mstar_msun": _safe_float(mstar_arr[i]),
+                "mgas_msun": _safe_float(mgas_arr[i]),
+                "sfr_msun_yr": _safe_float(sfr_arr[i]),
+                "z_gas_zsun": _safe_float(zgas_zsun[i]),
+                "rhalf_star_kpc": _safe_float(rhalf_arr[i]),
+                "mbh_msun": _safe_float(mbh_arr[i]),
+                "mdot_bh_msun_yr": _safe_float(bhmdot_arr[i]),
+            }
+            if et is not None:
+                node_dict["cum_egy_therm_erg"] = et
+            if ek is not None:
+                node_dict["cum_egy_kin_erg"] = ek
+            nodes_out.append(node_dict)
+
+    return {
+        "source_kind": source_kind,
+        "sim_name": sim_name,
+        "root_subhalo_id": root_subhalo_id,
+        "root_subfind_id": root_subfind_id,
+        "root_snap": root_snap,
+        "nodes": nodes_out,
+        "bh_mergers": bh_mergers,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cosmic Gas Studio HDF5 Catalog Bridge")
     parser.add_argument("--inspect", metavar="PATH", help="Inspect an HDF5 catalog file or directory")
     parser.add_argument("--extract", metavar="PATH", help="Extract numeric columns from an HDF5 catalog")
+    parser.add_argument(
+        "--extract-tree",
+        metavar="PATH",
+        help="Extract SubLink / LHaloTree / CAESAR merger tree HDF5 into physical JSON",
+    )
+    parser.add_argument("--bh-mergers", metavar="PATH", default=None, help="Optional blackhole_mergers.hdf5 path")
+    parser.add_argument("--bh-details", metavar="PATH", default=None, help="Optional blackhole_details.hdf5 path")
+    parser.add_argument("--subhalo-id", type=int, default=None, help="Target root SubfindID/SubhaloID in a multi-tree HDF5")
     parser.add_argument("--snapshot", type=int, default=None, help="Snapshot number (e.g. 99)")
     parser.add_argument("--group", default=None, help="Specific HDF5 group path (e.g. Subhalo, Snapshot_99)")
     parser.add_argument("--max-rows", type=int, default=100_000, help="Maximum rows to extract")
@@ -699,6 +1053,13 @@ def main() -> int:
                 snapshot=args.snapshot,
                 group_name=args.group,
                 max_rows=max(1, args.max_rows),
+            )
+        elif args.extract_tree:
+            payload = extract_merger_tree(
+                args.extract_tree,
+                bh_mergers_path=args.bh_mergers,
+                bh_details_path=args.bh_details,
+                subhalo_id=args.subhalo_id,
             )
         elif args.generate_demo_tng_bundle:
             payload = generate_demo_tng_bundle(args.generate_demo_tng_bundle)

@@ -37,6 +37,7 @@ export interface TopHeaderActions {
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
+  onOpenMergerHistory?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -210,6 +211,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-disk-ism">
                 <span>Disk Kinematics &amp; HI/H2 Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
+                <span>Cosmic History &amp; Merger Tree</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -701,6 +705,9 @@ export class TopHeader {
         break;
       case 'open-disk-ism':
         this.actions.onOpenDiskIsm?.();
+        break;
+      case 'open-merger-history':
+        this.actions.onOpenMergerHistory?.();
         break;
       case 'help-docs':
       case 'help-about':

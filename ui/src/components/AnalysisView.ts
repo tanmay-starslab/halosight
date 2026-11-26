@@ -2590,6 +2590,87 @@ export class AnalysisView {
    * Inject real Rust SALSA Voronoi 1D line-of-sight profile samples directly
    * from an active raycast response (or pass null/empty to revert to derived multiphase profile).
    */
+  private lastDopplerEmitSig = '';
+
+  private buildDopplerRayProfile(): {
+    parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }>;
+    sightlineId: string | null;
+    source: string;
+    vMaxKms: number;
+  } | null {
+    const src = this.losSamples;
+    if (!src || src.length < 2) return null;
+    const sMin = src[0].s_kpc;
+    const sMax = src[src.length - 1].s_kpc;
+    const sSpan = Math.max(1e-6, sMax - sMin);
+
+    let maxLogNh = -99;
+    for (let i = 0; i < src.length; i++) {
+      if (Number.isFinite(src[i].log_nh) && src[i].log_nh > maxLogNh) {
+        maxLogNh = src[i].log_nh;
+      }
+    }
+    const floorLogNh = Math.max(-7.0, maxLogNh - 3.2);
+    const denom = Math.max(0.45, maxLogNh - floorLogNh);
+
+    const maxPoints = 128;
+    const step = src.length > maxPoints ? Math.ceil(src.length / maxPoints) : 1;
+    const parcels: Array<{ s_frac: number; v_los_kms: number; log_nh: number; log_t?: number; weight: number }> = [];
+
+    for (let i = 0; i < src.length; i += step) {
+      let pick = src[i];
+      if (step > 1) {
+        const end = Math.min(src.length, i + step);
+        for (let j = i + 1; j < end; j++) {
+          if (src[j].isCloudPeak || src[j].log_nh > pick.log_nh) {
+            pick = src[j];
+          }
+        }
+      }
+      const sFrac = Math.max(0, Math.min(1, (pick.s_kpc - sMin) / sSpan));
+      const relNh = Math.max(0, Math.min(1, (pick.log_nh - floorLogNh) / denom));
+      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (pick.isCloudPeak ? 0.14 : 0)));
+      parcels.push({
+        s_frac: Number(sFrac.toFixed(4)),
+        v_los_kms: Number(pick.v_los_kms.toFixed(2)),
+        log_nh: Number(pick.log_nh.toFixed(3)),
+        ...(Number.isFinite(pick.log_t) ? { log_t: Number(pick.log_t.toFixed(3)) } : {}),
+        weight: Number(weight.toFixed(4)),
+      });
+    }
+
+    const last = src[src.length - 1];
+    if (parcels.length > 0 && parcels[parcels.length - 1].s_frac < 0.995) {
+      const relNh = Math.max(0, Math.min(1, (last.log_nh - floorLogNh) / denom));
+      const weight = Math.max(0, Math.min(1, Math.pow(relNh, 1.35) + (last.isCloudPeak ? 0.14 : 0)));
+      parcels.push({
+        s_frac: 1,
+        v_los_kms: Number(last.v_los_kms.toFixed(2)),
+        log_nh: Number(last.log_nh.toFixed(3)),
+        ...(Number.isFinite(last.log_t) ? { log_t: Number(last.log_t.toFixed(3)) } : {}),
+        weight: Number(weight.toFixed(4)),
+      });
+    }
+
+    return {
+      parcels,
+      sightlineId: this.lastUpdate?.activeHosted?.sid ?? null,
+      source: this.losFromSalsa ? 'salsa-los' : 'hosted-los',
+      vMaxKms: 250,
+    };
+  }
+
+  private emitDopplerRayProfile(): void {
+    const profile = this.buildDopplerRayProfile();
+    if (!profile || profile.parcels.length < 2) return;
+    const p = profile.parcels;
+    const mid = p[p.length >> 1];
+    const sig = `${profile.sightlineId ?? 'custom'}|${profile.source}|${p.length}|${p[0].v_los_kms}|${mid.v_los_kms}|${p[p.length - 1].v_los_kms}`;
+    if (sig === this.lastDopplerEmitSig) return;
+    this.lastDopplerEmitSig = sig;
+    window.dispatchEvent(new CustomEvent('cgs:los-profile-updated', { detail: profile }));
+  }
+
   setLosProfile(
     samples: Array<{
       s_kpc: number;
@@ -2614,6 +2695,7 @@ export class AnalysisView {
     this.hoveredLosIdx = null;
     this.clearLosVelocityHighlight();
     this.syncLosToolbarMeta();
+    this.emitDopplerRayProfile();
     if (this.isVisible && this.analysisMode === 'los') {
       this.draw();
     }
@@ -2690,7 +2772,10 @@ export class AnalysisView {
       this.ensureDataLoaded(nextRayKey !== prevRayKey);
       this.rebuildPlotsData();
       this.draw();
+    } else {
+      this.rebuildLosProfile();
     }
+    this.emitDopplerRayProfile();
   }
 
   resize(): void {
@@ -3688,6 +3773,7 @@ export class AnalysisView {
           }
         }
         this.syncLosToolbarMeta();
+        this.emitDopplerRayProfile();
         this.draw();
       }
     } catch {

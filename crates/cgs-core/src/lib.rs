@@ -33,6 +33,7 @@ pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
+pub mod merger_tree;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -101,6 +102,13 @@ pub use kinematics::{
     RadialEnsembleBin, RadialEnsembleStats, SpectrumKinematics, ThermalDecompResult,
     ThermalRegime, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN,
     C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS, TWO_KB_OVER_MP_KMS2_PER_K,
+};
+pub use merger_tree::{
+    build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
+    detect_quenching_epoch, eddington_mdot_msun_yr, parse_sublink_json,
+    planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
+    AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
+    TreeNode, TNG_SNAP_REDSHIFTS,
 };
 pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,

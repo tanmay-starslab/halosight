@@ -96,12 +96,14 @@ export interface CommandPaletteActions {
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
   onToggleDarkMatterHalo?: () => void;
   onToggleSmbhMarker?: () => void;
+  onToggleDopplerRay?: () => void;
   onSwitchCloudyModel?: (model: 'c17-fg11' | 'c23-fg20') => void;
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
+  onOpenMergerHistory?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -259,6 +261,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Cosmic History & Merger Tree (SubLink / SMBH)',
+      'SubLink / LHaloTree DAG, mass assembly, quenching & Weinberger+17 AGN feedback timeline',
+      'cosmic history merger tree sublink lhalotree mpb smbh agn kinetic feedback quenching eddington ex-situ',
+      29,
+      () => this.extraActions.onOpenMergerHistory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'How Was This Spectrum Made? (5-Case Explainer)',
       'Interactive ISM, CGM, ICM, IGM & SALSA Voronoi radiative-transfer lab',
       'how spectrum made explainer synthetic spectra voigt salsa voronoi cloudy tutorial walkthrough',
@@ -399,6 +410,15 @@ export class CommandPalette {
       'smbh black hole bh parttype5 marker photon ring 3d overlay layer',
       27,
       () => this.extraActions.onToggleSmbhMarker?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle 3D Doppler Sightline Ribbon (v_los)',
+      'Velocity-encoded 3D ray (blue approaching to amber receding) with cloud beads',
+      'doppler ray v_los vlos velocity ribbon 3d sightline beads approaching receding blueshift redshift',
+      27,
+      () => this.extraActions.onToggleDopplerRay?.(),
     );
     this.pushItem(
       items,
