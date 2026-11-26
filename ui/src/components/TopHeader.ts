@@ -54,10 +54,12 @@ export interface TopHeaderActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenIgmEor?: () => void;
+  onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
 }
@@ -300,6 +302,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom &amp; Multi-Component Analysis</span></span>
                       <span class="menu-kbd">↵</span>
@@ -319,6 +324,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
@@ -1025,6 +1033,9 @@ export class TopHeader {
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
         break;
+      case 'open-bayesian-lab':
+        this.actions.onOpenBayesianLab?.();
+        break;
       case 'open-ion-zoom':
         uisfx.play('popover-open');
         if (this.actions.onOpenIonZoom) {
@@ -1054,6 +1065,9 @@ export class TopHeader {
         break;
       case 'open-igm-eor':
         this.actions.onOpenIgmEor?.();
+        break;
+      case 'open-outflows-lab':
+        this.actions.onOpenOutflowsLab?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
