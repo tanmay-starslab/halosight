@@ -618,6 +618,318 @@ pub fn compute_cog_curves(ion_key: &str, b_values_kms: &[f64]) -> Option<CogResp
     })
 }
 
+/// Multi-ion absorption velocity cross-correlation $\xi(\Delta v)$ result.
+///
+/// Computed on continuum-normalized absorption decrements
+/// $d(v) = \max(0, 1 - F(v))$ using exact zero-mean normalized Pearson correlation
+/// with parabolic sub-pixel peak interpolation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VelocityXcorrResult {
+    /// Peak velocity offset $\Delta v_{\mathrm{peak}}$ of Ion B relative to Ion A [km/s].
+    /// Positive values indicate Ion B is redshifted relative to Ion A ($v_B > v_A$).
+    pub dv_peak_kms: f64,
+    /// Peak normalized Pearson correlation coefficient $r_{\max} \in [-1, 1]$.
+    pub r_max: f64,
+    /// Full-width at half-maximum of the primary correlation peak [km/s].
+    pub fwhm_kms: f64,
+    /// Sampled velocity lags $\Delta v$ [km/s].
+    pub lags_kms: Vec<f64>,
+    /// Normalized zero-mean cross-correlation $\xi(\Delta v) \in [-1, 1]$ at each lag.
+    pub xi: Vec<f64>,
+    /// True when the ions are kinematically aligned (`|dv_peak_kms| <= 15.0 && r_max >= 0.5`).
+    pub aligned: bool,
+}
+
+impl Default for VelocityXcorrResult {
+    fn default() -> Self {
+        Self {
+            dv_peak_kms: 0.0,
+            r_max: 0.0,
+            fwhm_kms: 0.0,
+            lags_kms: Vec::new(),
+            xi: Vec::new(),
+            aligned: false,
+        }
+    }
+}
+
+/// Linearly interpolate `y(x_target)` on an ascending `(x, y)` grid.
+fn interp_sorted(xs: &[f64], ys: &[f64], x_target: f64) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return 0.0;
+    }
+    if x_target <= xs[0] {
+        return ys[0];
+    }
+    if x_target >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    let idx = xs.partition_point(|&v| v < x_target);
+    if idx == 0 {
+        return ys[0];
+    }
+    if idx >= n {
+        return ys[n - 1];
+    }
+    let x0 = xs[idx - 1];
+    let x1 = xs[idx];
+    let dx = x1 - x0;
+    if dx.abs() <= 1e-12 {
+        return ys[idx];
+    }
+    let t = ((x_target - x0) / dx).clamp(0.0, 1.0);
+    ys[idx - 1] + t * (ys[idx] - ys[idx - 1])
+}
+
+/// Compute exact zero-mean normalized cross-correlation $\xi(\Delta v)$ between two
+/// continuum-normalized absorption spectra on their absorption decrements
+/// $d(v) = \max(0, 1 - F(v))$, with parabolic sub-pixel peak interpolation and FWHM.
+///
+/// Sign convention: positive `dv_peak_kms` means Ion B is shifted to higher velocity
+/// relative to Ion A ($d_B(v + \Delta v) \approx d_A(v)$).
+pub fn compute_velocity_xcorr(
+    vel_kms: &[f64],
+    flux_a: &[f64],
+    flux_b: &[f64],
+    max_lag_kms: f64,
+) -> VelocityXcorrResult {
+    let n_raw = vel_kms.len().min(flux_a.len()).min(flux_b.len());
+    if n_raw < 3 {
+        return VelocityXcorrResult::default();
+    }
+
+    // Collect finite velocity samples and absorption decrements d(v) = max(0, 1 - F(v)).
+    let mut samples: Vec<(f64, f64, f64)> = Vec::with_capacity(n_raw);
+    for i in 0..n_raw {
+        let v = vel_kms[i];
+        if !v.is_finite() {
+            continue;
+        }
+        let fa = if flux_a[i].is_finite() {
+            flux_a[i]
+        } else {
+            1.0
+        };
+        let fb = if flux_b[i].is_finite() {
+            flux_b[i]
+        } else {
+            1.0
+        };
+        samples.push((v, (1.0 - fa).max(0.0), (1.0 - fb).max(0.0)));
+    }
+    if samples.len() < 3 {
+        return VelocityXcorrResult::default();
+    }
+    if samples[0].0 > samples[samples.len() - 1].0 {
+        samples.reverse();
+    }
+
+    let n = samples.len();
+    let v_start = samples[0].0;
+    let v_end = samples[n - 1].0;
+    let span = v_end - v_start;
+    if !span.is_finite() || span <= 1e-9 {
+        return VelocityXcorrResult::default();
+    }
+
+    let dv = span / ((n - 1) as f64);
+
+    // Check grid uniformity; resample linearly onto a uniform grid if non-uniform.
+    let mut uniform = true;
+    for w in samples.windows(2) {
+        let step = w[1].0 - w[0].0;
+        if step <= 0.0 || (step - dv).abs() > 0.01 * dv {
+            uniform = false;
+            break;
+        }
+    }
+
+    let (da, db): (Vec<f64>, Vec<f64>) = if uniform {
+        (
+            samples.iter().map(|s| s.1).collect(),
+            samples.iter().map(|s| s.2).collect(),
+        )
+    } else {
+        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let xs: Vec<f64> = samples.iter().map(|s| s.0).collect();
+        let ya: Vec<f64> = samples.iter().map(|s| s.1).collect();
+        let yb: Vec<f64> = samples.iter().map(|s| s.2).collect();
+        let mut ua = Vec::with_capacity(n);
+        let mut ub = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = v_start + (i as f64) * dv;
+            ua.push(interp_sorted(&xs, &ya, v));
+            ub.push(interp_sorted(&xs, &yb, v));
+        }
+        (ua, ub)
+    };
+
+    let eff_max_lag = if max_lag_kms.is_finite() && max_lag_kms > 0.0 {
+        max_lag_kms.min(0.85 * span)
+    } else {
+        (0.5 * span).min(250.0)
+    };
+    let max_lag_pix = ((eff_max_lag / dv).floor() as isize)
+        .min((n as isize) - 3)
+        .max(0);
+
+    let total_lags = (2 * max_lag_pix + 1) as usize;
+    let mut lags_kms = Vec::with_capacity(total_lags);
+    let mut xi = Vec::with_capacity(total_lags);
+
+    // Global variance guard: flat/zero-signal spectra have zero correlation everywhere.
+    let mean_a_all = da.iter().sum::<f64>() / (n as f64);
+    let mean_b_all = db.iter().sum::<f64>() / (n as f64);
+    let var_a_all = da.iter().map(|&x| (x - mean_a_all).powi(2)).sum::<f64>();
+    let var_b_all = db.iter().map(|&x| (x - mean_b_all).powi(2)).sum::<f64>();
+    if var_a_all <= 1e-12 || var_b_all <= 1e-12 {
+        for k in -max_lag_pix..=max_lag_pix {
+            lags_kms.push((k as f64) * dv);
+            xi.push(0.0);
+        }
+        return VelocityXcorrResult {
+            dv_peak_kms: 0.0,
+            r_max: 0.0,
+            fwhm_kms: 0.0,
+            lags_kms,
+            xi,
+            aligned: false,
+        };
+    }
+
+    // Exact zero-mean normalized Pearson cross-correlation at each integer pixel lag k:
+    // lag k pairs d_A[i] with d_B[i + k] so positive k corresponds to v_B > v_A.
+    for k in -max_lag_pix..=max_lag_pix {
+        lags_kms.push((k as f64) * dv);
+        let (start_a, start_b, len) = if k >= 0 {
+            let ku = k as usize;
+            (0usize, ku, n.saturating_sub(ku))
+        } else {
+            let ku = (-k) as usize;
+            (ku, 0usize, n.saturating_sub(ku))
+        };
+
+        if len < 3 {
+            xi.push(0.0);
+            continue;
+        }
+
+        let mut sum_a = 0.0_f64;
+        let mut sum_b = 0.0_f64;
+        for j in 0..len {
+            sum_a += da[start_a + j];
+            sum_b += db[start_b + j];
+        }
+        let inv_len = 1.0 / (len as f64);
+        let mean_a = sum_a * inv_len;
+        let mean_b = sum_b * inv_len;
+
+        let mut num = 0.0_f64;
+        let mut den_a = 0.0_f64;
+        let mut den_b = 0.0_f64;
+        for j in 0..len {
+            let xa = da[start_a + j] - mean_a;
+            let xb = db[start_b + j] - mean_b;
+            num += xa * xb;
+            den_a += xa * xa;
+            den_b += xb * xb;
+        }
+
+        let r = if den_a > 1e-12 && den_b > 1e-12 {
+            (num / (den_a * den_b).sqrt()).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        xi.push(r);
+    }
+
+    // Locate discrete maximum (breaking ties in favor of smaller |lag|).
+    let mut best_idx = 0usize;
+    let mut best_val = f64::NEG_INFINITY;
+    for (idx, &val) in xi.iter().enumerate() {
+        if val > best_val + 1e-12
+            || ((val - best_val).abs() <= 1e-12
+                && lags_kms[idx].abs() < lags_kms[best_idx].abs())
+        {
+            best_val = val;
+            best_idx = idx;
+        }
+    }
+
+    // Parabolic 3-point sub-pixel peak interpolation
+    let (dv_peak_kms, r_max) = if best_idx > 0 && best_idx + 1 < xi.len() {
+        let y_m = xi[best_idx - 1];
+        let y_0 = xi[best_idx];
+        let y_p = xi[best_idx + 1];
+        let denom = y_m - 2.0 * y_0 + y_p;
+        if denom < -1e-12 {
+            let delta = (0.5 * (y_m - y_p) / denom).clamp(-0.5, 0.5);
+            let peak_v = lags_kms[best_idx] + delta * dv;
+            let peak_r = (y_0 - 0.25 * (y_m - y_p) * delta).clamp(-1.0, 1.0);
+            (peak_v, peak_r)
+        } else {
+            (lags_kms[best_idx], y_0.clamp(-1.0, 1.0))
+        }
+    } else {
+        (lags_kms[best_idx], xi[best_idx].clamp(-1.0, 1.0))
+    };
+
+    // Full-width at half-maximum around the primary correlation peak
+    let fwhm_kms = if r_max > 1e-9 && xi.len() >= 3 {
+        let half = 0.5 * r_max;
+
+        let mut v_left = lags_kms[0];
+        let mut i = best_idx;
+        while i > 0 {
+            if xi[i - 1] <= half {
+                let y_hi = xi[i];
+                let y_lo = xi[i - 1];
+                let frac = if (y_hi - y_lo).abs() > 1e-12 {
+                    ((y_hi - half) / (y_hi - y_lo)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                v_left = lags_kms[i] - frac * (lags_kms[i] - lags_kms[i - 1]);
+                break;
+            }
+            i -= 1;
+        }
+
+        let mut v_right = lags_kms[xi.len() - 1];
+        let mut j = best_idx;
+        while j + 1 < xi.len() {
+            if xi[j + 1] <= half {
+                let y_hi = xi[j];
+                let y_lo = xi[j + 1];
+                let frac = if (y_hi - y_lo).abs() > 1e-12 {
+                    ((y_hi - half) / (y_hi - y_lo)).clamp(0.0, 1.0)
+                } else {
+                    0.5
+                };
+                v_right = lags_kms[j] + frac * (lags_kms[j + 1] - lags_kms[j]);
+                break;
+            }
+            j += 1;
+        }
+
+        (v_right - v_left).max(0.0)
+    } else {
+        0.0
+    };
+
+    let aligned = dv_peak_kms.abs() <= 15.0 && r_max >= 0.5;
+
+    VelocityXcorrResult {
+        dv_peak_kms,
+        r_max,
+        fwhm_kms,
+        lags_kms,
+        xi,
+        aligned,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1338,5 +1650,119 @@ mod tests {
             "Narrow sub-pixel centroid out of window: {}",
             k_narrow.v_centroid_kms
         );
+    }
+
+    #[test]
+    fn test_velocity_xcorr_known_synthetic_shift_subpixel() {
+        // Coarse 2.0 km/s pixel grid so parabolic sub-pixel interpolation is exercised on +42.5 km/s
+        let v = uniform_grid(-350.0, 350.0, 2.0);
+        let shift_kms = 42.5_f64;
+        let sigma_kms = 18.0_f64;
+
+        let flux_a: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let t1 = 1.4 * (-0.5 * ((vi + 20.0) / sigma_kms).powi(2)).exp();
+                let t2 = 0.7 * (-0.5 * ((vi - 35.0) / 12.0).powi(2)).exp();
+                (-(t1 + t2)).exp()
+            })
+            .collect();
+        let flux_b: Vec<f64> = v
+            .iter()
+            .map(|&vi| {
+                let vs = vi - shift_kms;
+                let t1 = 1.4 * (-0.5 * ((vs + 20.0) / sigma_kms).powi(2)).exp();
+                let t2 = 0.7 * (-0.5 * ((vs - 35.0) / 12.0).powi(2)).exp();
+                (-(t1 + t2)).exp()
+            })
+            .collect();
+
+        let res = compute_velocity_xcorr(&v, &flux_a, &flux_b, 150.0);
+        assert!(
+            (res.dv_peak_kms - shift_kms).abs() < 0.5,
+            "Expected dv_peak ≈ +{shift_kms} km/s, got {:.4} km/s",
+            res.dv_peak_kms
+        );
+        assert!(
+            res.r_max > 0.99,
+            "Expected r_max > 0.99 for exact shifted profile, got {:.5}",
+            res.r_max
+        );
+        assert!(res.fwhm_kms > 20.0 && res.fwhm_kms.is_finite());
+        assert!(!res.aligned, "Shift of +42.5 km/s must not be marked aligned");
+        assert_eq!(res.lags_kms.len(), res.xi.len());
+
+        // Swapping A and B must invert sign to -42.5 km/s
+        let res_rev = compute_velocity_xcorr(&v, &flux_b, &flux_a, 150.0);
+        assert!(
+            (res_rev.dv_peak_kms + shift_kms).abs() < 0.5,
+            "Expected reversed dv_peak ≈ -{shift_kms} km/s, got {:.4} km/s",
+            res_rev.dv_peak_kms
+        );
+    }
+
+    #[test]
+    fn test_velocity_xcorr_identical_profiles() {
+        let v = uniform_grid(-300.0, 300.0, 1.5);
+        let flux: Vec<f64> = v
+            .iter()
+            .map(|&vi| (-1.1 * (-0.5 * ((vi - 10.0) / 20.0).powi(2)).exp()).exp())
+            .collect();
+
+        let res = compute_velocity_xcorr(&v, &flux, &flux, 120.0);
+        assert!(
+            res.dv_peak_kms.abs() < 1e-6,
+            "Identical profiles should peak at 0 km/s, got {}",
+            res.dv_peak_kms
+        );
+        assert!(
+            (res.r_max - 1.0).abs() < 1e-6,
+            "Identical profiles should have r_max = 1.0, got {}",
+            res.r_max
+        );
+        assert!(res.aligned, "Identical profiles must be marked aligned");
+        assert!(res.fwhm_kms > 30.0 && res.fwhm_kms < 120.0);
+    }
+
+    #[test]
+    fn test_velocity_xcorr_uncorrelated_noise_and_zero_signal() {
+        let v = uniform_grid(-300.0, 300.0, 1.0);
+        let flat = vec![1.0_f64; v.len()];
+        let signal: Vec<f64> = v
+            .iter()
+            .map(|&vi| (-0.8 * (-0.5 * (vi / 22.0).powi(2)).exp()).exp())
+            .collect();
+
+        // Zero-signal edge case (flat continuum)
+        let res_flat = compute_velocity_xcorr(&v, &signal, &flat, 150.0);
+        assert_eq!(res_flat.dv_peak_kms, 0.0);
+        assert_eq!(res_flat.r_max, 0.0);
+        assert_eq!(res_flat.fwhm_kms, 0.0);
+        assert!(!res_flat.aligned);
+        assert!(res_flat.xi.iter().all(|&x| x == 0.0));
+
+        // Uncorrelated deterministic pseudo-random noise profiles
+        let mut s1 = 0x1234_5678_9abc_def0_u64;
+        let mut s2 = 0xfedc_ba98_7654_3210_u64;
+        let next_f = |state: &mut u64| -> f64 {
+            *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((*state >> 33) as f64) / ((1u64 << 31) as f64);
+            1.0 - 0.05 * u
+        };
+        let noise_a: Vec<f64> = (0..v.len()).map(|_| next_f(&mut s1)).collect();
+        let noise_b: Vec<f64> = (0..v.len()).map(|_| next_f(&mut s2)).collect();
+
+        let res_noise = compute_velocity_xcorr(&v, &noise_a, &noise_b, 150.0);
+        assert!(res_noise.r_max.is_finite() && res_noise.r_max >= -1.0 && res_noise.r_max <= 1.0);
+        assert!(
+            res_noise.r_max < 0.35,
+            "Uncorrelated noise should have low correlation, got r_max = {:.4}",
+            res_noise.r_max
+        );
+        assert!(!res_noise.aligned);
+
+        // Short / empty input edge case
+        let res_empty = compute_velocity_xcorr(&[], &[], &[], 100.0);
+        assert_eq!(res_empty, VelocityXcorrResult::default());
     }
 }

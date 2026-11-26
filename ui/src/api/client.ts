@@ -2351,3 +2351,260 @@ function synthesize16IonSpectra(
     };
   });
 }
+
+export interface VelocityXcorrResult {
+  dv_peak_kms: number;
+  r_max: number;
+  fwhm_kms: number;
+  lags_kms: number[];
+  xi: number[];
+  aligned: boolean;
+}
+
+/**
+ * Pure TypeScript fallback mirror of `cgs_core::kinematics::compute_velocity_xcorr`
+ * used only when `POST /api/kinematics/xcorr` is unavailable (static/offline mode).
+ */
+export function computeVelocityXcorrLocal(
+  velKms: ArrayLike<number>,
+  fluxA: ArrayLike<number>,
+  fluxB: ArrayLike<number>,
+  maxLagKms = 250,
+): VelocityXcorrResult {
+  const n = Math.min(velKms.length, fluxA.length, fluxB.length);
+  if (n < 3) {
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
+  }
+  const v0 = Number(velKms[0]);
+  const v1 = Number(velKms[n - 1]);
+  const ascending = v1 >= v0;
+  const span = Math.abs(v1 - v0);
+  if (!Number.isFinite(span) || span <= 1e-9) {
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
+  }
+  const dv = span / (n - 1);
+  const da = new Float64Array(n);
+  const db = new Float64Array(n);
+  let meanAAll = 0;
+  let meanBAll = 0;
+  for (let i = 0; i < n; i++) {
+    const idx = ascending ? i : n - 1 - i;
+    const fa = Number.isFinite(fluxA[idx]) ? Number(fluxA[idx]) : 1;
+    const fb = Number.isFinite(fluxB[idx]) ? Number(fluxB[idx]) : 1;
+    da[i] = Math.max(0, 1 - fa);
+    db[i] = Math.max(0, 1 - fb);
+    meanAAll += da[i];
+    meanBAll += db[i];
+  }
+  meanAAll /= n;
+  meanBAll /= n;
+  let varAAll = 0;
+  let varBAll = 0;
+  for (let i = 0; i < n; i++) {
+    varAAll += (da[i] - meanAAll) ** 2;
+    varBAll += (db[i] - meanBAll) ** 2;
+  }
+
+  const effMaxLag = Number.isFinite(maxLagKms) && maxLagKms > 0 ? Math.min(maxLagKms, 0.85 * span) : Math.min(250, 0.5 * span);
+  const maxLagPix = Math.max(0, Math.min(n - 3, Math.floor(effMaxLag / dv)));
+  const lags: number[] = [];
+  const xi: number[] = [];
+
+  if (varAAll <= 1e-12 || varBAll <= 1e-12) {
+    for (let k = -maxLagPix; k <= maxLagPix; k++) {
+      lags.push(k * dv);
+      xi.push(0);
+    }
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: lags, xi, aligned: false };
+  }
+
+  for (let k = -maxLagPix; k <= maxLagPix; k++) {
+    lags.push(k * dv);
+    const startA = k >= 0 ? 0 : -k;
+    const startB = k >= 0 ? k : 0;
+    const len = n - Math.abs(k);
+    if (len < 3) {
+      xi.push(0);
+      continue;
+    }
+    let sumA = 0;
+    let sumB = 0;
+    for (let j = 0; j < len; j++) {
+      sumA += da[startA + j];
+      sumB += db[startB + j];
+    }
+    const mA = sumA / len;
+    const mB = sumB / len;
+    let num = 0;
+    let denA = 0;
+    let denB = 0;
+    for (let j = 0; j < len; j++) {
+      const xa = da[startA + j] - mA;
+      const xb = db[startB + j] - mB;
+      num += xa * xb;
+      denA += xa * xa;
+      denB += xb * xb;
+    }
+    xi.push(denA > 1e-12 && denB > 1e-12 ? Math.max(-1, Math.min(1, num / Math.sqrt(denA * denB))) : 0);
+  }
+
+  let bestIdx = 0;
+  let bestVal = -Infinity;
+  for (let i = 0; i < xi.length; i++) {
+    if (xi[i] > bestVal + 1e-12 || (Math.abs(xi[i] - bestVal) <= 1e-12 && Math.abs(lags[i]) < Math.abs(lags[bestIdx]))) {
+      bestVal = xi[i];
+      bestIdx = i;
+    }
+  }
+
+  let dvPeak = lags[bestIdx];
+  let rMax = Math.max(-1, Math.min(1, xi[bestIdx]));
+  if (bestIdx > 0 && bestIdx + 1 < xi.length) {
+    const ym = xi[bestIdx - 1];
+    const y0 = xi[bestIdx];
+    const yp = xi[bestIdx + 1];
+    const denom = ym - 2 * y0 + yp;
+    if (denom < -1e-12) {
+      const delta = Math.max(-0.5, Math.min(0.5, (0.5 * (ym - yp)) / denom));
+      dvPeak = lags[bestIdx] + delta * dv;
+      rMax = Math.max(-1, Math.min(1, y0 - 0.25 * (ym - yp) * delta));
+    }
+  }
+
+  let fwhm = 0;
+  if (rMax > 1e-9 && xi.length >= 3) {
+    const half = 0.5 * rMax;
+    let vLeft = lags[0];
+    for (let i = bestIdx; i > 0; i--) {
+      if (xi[i - 1] <= half) {
+        const yHi = xi[i];
+        const yLo = xi[i - 1];
+        const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
+        vLeft = lags[i] - frac * (lags[i] - lags[i - 1]);
+        break;
+      }
+    }
+    let vRight = lags[xi.length - 1];
+    for (let j = bestIdx; j + 1 < xi.length; j++) {
+      if (xi[j + 1] <= half) {
+        const yHi = xi[j];
+        const yLo = xi[j + 1];
+        const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
+        vRight = lags[j] + frac * (lags[j + 1] - lags[j]);
+        break;
+      }
+    }
+    fwhm = Math.max(0, vRight - vLeft);
+  }
+
+  return {
+    dv_peak_kms: dvPeak,
+    r_max: rMax,
+    fwhm_kms: fwhm,
+    lags_kms: lags,
+    xi,
+    aligned: Math.abs(dvPeak) <= 15 && rMax >= 0.5,
+  };
+}
+
+/**
+ * Compute multi-ion velocity cross-correlation ξ(Δv) via Rust cgs-server (`POST /api/kinematics/xcorr`),
+ * falling back cleanly to the identical local algorithm if offline.
+ */
+export async function computeVelocityXcorr(params: {
+  vel_kms: ArrayLike<number>;
+  flux_a: ArrayLike<number>;
+  flux_b: ArrayLike<number>;
+  max_lag_kms?: number;
+  signal?: AbortSignal;
+}): Promise<VelocityXcorrResult> {
+  const maxLag = params.max_lag_kms ?? 220;
+  try {
+    const res = await fetch(`${API_BASE}/api/kinematics/xcorr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        vel_kms: Array.from(params.vel_kms),
+        flux_a: Array.from(params.flux_a),
+        flux_b: Array.from(params.flux_b),
+        max_lag_kms: maxLag,
+      }),
+      signal: params.signal,
+    });
+    if (res.ok) {
+      const json = (await res.json()) as VelocityXcorrResult;
+      if (
+        typeof json.dv_peak_kms === 'number' &&
+        typeof json.r_max === 'number' &&
+        Array.isArray(json.lags_kms) &&
+        Array.isArray(json.xi)
+      ) {
+        return json;
+      }
+    }
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+  }
+  return computeVelocityXcorrLocal(params.vel_kms, params.flux_a, params.flux_b, maxLag);
+}
+
+export interface SpectrumExportParams {
+  format: 'fits' | 'ascii';
+  object: string;
+  ion: string;
+  lambda_rest_a: number;
+  redshift: number;
+  resolving_power: number;
+  snr: number;
+  vel_kms: ArrayLike<number>;
+  flux: ArrayLike<number>;
+  error?: ArrayLike<number>;
+  tau?: ArrayLike<number>;
+}
+
+/**
+ * Request an observer-ready 1D FITS (`application/fits`) or VPFIT/linetools ASCII `.dat`
+ * (`text/plain`) spectrum from `POST /api/spectrum/export`.
+ */
+export async function exportSpectrumFile(
+  params: SpectrumExportParams,
+): Promise<{ blob: Blob; filename: string }> {
+  const safeObj = (params.object || 'sightline').replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const safeIon = (params.ion || 'ion').replace(/[^a-zA-Z0-9_.-]/g, '_');
+  const fallbackName = `cgs_${safeObj}_${safeIon}.${params.format === 'fits' ? 'fits' : 'dat'}`;
+
+  const res = await fetch(`${API_BASE}/api/spectrum/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      format: params.format,
+      object: params.object,
+      ion: params.ion,
+      lambda_rest_a: params.lambda_rest_a,
+      redshift: params.redshift,
+      resolving_power: params.resolving_power,
+      snr: params.snr,
+      vel_kms: Array.from(params.vel_kms),
+      flux: Array.from(params.flux),
+      error: params.error ? Array.from(params.error) : [],
+      tau: params.tau ? Array.from(params.tau) : [],
+    }),
+  });
+
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const j = (await res.json()) as { error?: string };
+      if (j.error) detail = j.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(`Spectrum export failed: ${detail}`);
+  }
+
+  const disp = res.headers.get('content-disposition') || '';
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] || fallbackName;
+  const blob = await res.blob();
+  return { blob, filename };
+}

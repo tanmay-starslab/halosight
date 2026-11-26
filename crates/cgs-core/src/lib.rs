@@ -69,9 +69,9 @@ pub use ionization::{
     ALL_IONS, CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
-    compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
-    CogCurve, CogResponse, SpectrumKinematics, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX,
-    COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
+    compute_cog_curves, compute_kinematics, compute_velocity_xcorr, compute_windowed_kinematics,
+    curve_of_growth_ew_ma, CogCurve, CogResponse, SpectrumKinematics, VelocityXcorrResult,
+    AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
 pub use roi::{
@@ -80,7 +80,8 @@ pub use roi::{
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
 };
 pub use io::{
-    filter_snapshot_subvolume, load_hdf5_subvolume, load_multifile_subvolume, StreamingLoadStats,
+    filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
+    load_multifile_subvolume, write_spectrum_fits_1d, SpectrumExportMeta, StreamingLoadStats,
     SubvolumeFilter,
 };
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};

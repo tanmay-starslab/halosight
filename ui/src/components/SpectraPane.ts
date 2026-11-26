@@ -1,6 +1,7 @@
 import {
   API_BASE,
   castSightlineRay,
+  computeVelocityXcorr,
   formatPhysicalLength,
   getPhysicalRayBounds,
   resolveHostedBaseUrl,
@@ -9,6 +10,7 @@ import {
   unitToKpcFactor,
   type HostedComponentDetail,
   type HostedSightlineMeta,
+  type VelocityXcorrResult,
 } from '../api/client';
 import {
   clearPinnedRef,
@@ -1933,6 +1935,25 @@ export class SpectraPane {
   private caliperLatexTimer: number | null = null;
   private caliperRange: [number, number] | null = null;
   private caliperDrag: CaliperDragState | null = null;
+  private xcorrStripEl!: HTMLElement;
+  private xcorrTriggerBtn!: HTMLButtonElement;
+  private xcorrPairEl!: HTMLElement;
+  private xcorrDvEl!: HTMLElement;
+  private xcorrREl!: HTMLElement;
+  private xcorrRefGroupEl!: HTMLElement;
+  private xcorrPopoverEl!: HTMLElement;
+  private xcorrCanvasEl!: HTMLCanvasElement;
+  private xcorrPopoverTitleEl!: HTMLElement;
+  private xcorrPopoverStatusEl!: HTMLElement;
+  private xcorrPopoverMetaEl!: HTMLElement;
+  private xcorrRefSpecies = 'HI';
+  private xcorrPairLabel = 'OVI vs HI';
+  private xcorrResult: VelocityXcorrResult | null = null;
+  private xcorrLastKey = '';
+  private xcorrReqId = 0;
+  private xcorrPinned = false;
+  private xcorrHovered = false;
+  private xcorrHoverTimer: number | null = null;
   private lastStackLayout: StackLayout | null = null;
   private suppressNextCanvasClick = false;
   private pendingStackClickTimer: number | null = null;
@@ -2034,6 +2055,10 @@ export class SpectraPane {
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.onWindowClickBound = () => {
       if (this.controlsOpen) this.setControlsOpen(false);
+      if (this.xcorrPinned) {
+        this.xcorrPinned = false;
+        this.syncXcorrPopoverVisibility();
+      }
     };
     this.onWindowKeyDownBound = (e: KeyboardEvent) => this.handleWindowKeyDown(e);
     this.onZoomStepIonBound = (ev: Event) => {
@@ -2218,6 +2243,9 @@ export class SpectraPane {
     if (e.key === 'Escape') {
       if (this.controlsOpen) {
         this.setControlsOpen(false);
+      } else if (this.xcorrPinned) {
+        this.xcorrPinned = false;
+        this.syncXcorrPopoverVisibility();
       } else if (this.viewMode === 'spectra' && this.spectraLayoutMode === 'stack' && this.caliperRange) {
         this.clearCaliper();
       } else if (this.selectedIonId) {
@@ -2978,6 +3006,48 @@ export class SpectraPane {
             title="Copy windowed [v_min, v_max] 12-ion LaTeX table"
           >LaTeX</button>
         </div>
+        <div
+          class="spectra-xcorr-strip mono"
+          data-xcorr-strip
+          hidden
+          role="region"
+          aria-label="Multi-ion velocity cross-correlation"
+        >
+          <button
+            type="button"
+            class="spectra-xcorr-trigger"
+            data-xcorr-trigger
+            aria-expanded="false"
+            title="Inspect ξ(Δv) velocity cross-correlation curve"
+          >
+            <span class="spectra-xcorr-kicker">xcorr:</span>
+            <span class="spectra-xcorr-pair" data-slot="xcorr-pair">OVI vs HI</span>
+            <span class="spectra-xcorr-dv" data-slot="xcorr-dv">Δv 0 km/s</span>
+            <span class="spectra-xcorr-r" data-slot="xcorr-r">r --</span>
+          </button>
+          <span class="spectra-xcorr-sep" aria-hidden="true"></span>
+          <div class="spectra-xcorr-ref-group" data-slot="xcorr-ref-group" role="group" aria-label="Cross-correlation reference ion">
+            <button type="button" class="spectra-xcorr-ref-btn active" data-xcorr-ref="HI" aria-pressed="true" title="Reference ion: HI">HI</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="MgII" aria-pressed="false" title="Reference ion: MgII">MgII</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="SiII" aria-pressed="false" title="Reference ion: SiII">SiII</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="CIV" aria-pressed="false" title="Reference ion: CIV">CIV</button>
+            <button type="button" class="spectra-xcorr-ref-btn" data-xcorr-ref="OVI" aria-pressed="false" title="Reference ion: OVI">OVI</button>
+          </div>
+        </div>
+        <div
+          class="spectra-xcorr-popover"
+          data-xcorr-popover
+          hidden
+          role="dialog"
+          aria-label="Velocity cross-correlation sparkline"
+        >
+          <div class="spectra-xcorr-popover-head">
+            <span class="spectra-xcorr-popover-title" data-slot="xcorr-pop-title">ξ(Δv) OVI vs HI</span>
+            <span class="spectra-xcorr-status" data-slot="xcorr-pop-status">Aligned</span>
+          </div>
+          <canvas class="spectra-xcorr-canvas" data-slot="xcorr-canvas" width="524" height="196"></canvas>
+          <div class="spectra-xcorr-popover-meta" data-slot="xcorr-pop-meta"></div>
+        </div>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
       </div>
 
@@ -3026,6 +3096,59 @@ export class SpectraPane {
     this.caliperRatiosEl = this.el.querySelector('[data-caliper-ratios]')!;
     this.caliperClearBtn = this.el.querySelector('[data-action="clear-caliper"]')!;
     this.caliperLatexBtn = this.el.querySelector('[data-caliper-latex]')!;
+    this.xcorrStripEl = this.el.querySelector('[data-xcorr-strip]')!;
+    this.xcorrTriggerBtn = this.el.querySelector('[data-xcorr-trigger]')!;
+    this.xcorrPairEl = this.el.querySelector('[data-slot="xcorr-pair"]')!;
+    this.xcorrDvEl = this.el.querySelector('[data-slot="xcorr-dv"]')!;
+    this.xcorrREl = this.el.querySelector('[data-slot="xcorr-r"]')!;
+    this.xcorrRefGroupEl = this.el.querySelector('[data-slot="xcorr-ref-group"]')!;
+    this.xcorrPopoverEl = this.el.querySelector('[data-xcorr-popover]')!;
+    this.xcorrCanvasEl = this.el.querySelector('[data-slot="xcorr-canvas"]')!;
+    this.xcorrPopoverTitleEl = this.el.querySelector('[data-slot="xcorr-pop-title"]')!;
+    this.xcorrPopoverStatusEl = this.el.querySelector('[data-slot="xcorr-pop-status"]')!;
+    this.xcorrPopoverMetaEl = this.el.querySelector('[data-slot="xcorr-pop-meta"]')!;
+
+    this.xcorrStripEl.addEventListener('click', (e) => e.stopPropagation());
+    this.xcorrPopoverEl.addEventListener('click', (e) => e.stopPropagation());
+
+    const scheduleHoverClose = () => {
+      if (this.xcorrHoverTimer !== null) window.clearTimeout(this.xcorrHoverTimer);
+      this.xcorrHoverTimer = window.setTimeout(() => {
+        this.xcorrHoverTimer = null;
+        this.xcorrHovered = false;
+        this.syncXcorrPopoverVisibility();
+      }, 140);
+    };
+    const openHover = () => {
+      if (this.xcorrHoverTimer !== null) {
+        window.clearTimeout(this.xcorrHoverTimer);
+        this.xcorrHoverTimer = null;
+      }
+      this.xcorrHovered = true;
+      this.syncXcorrPopoverVisibility();
+    };
+
+    this.xcorrTriggerBtn.addEventListener('mouseenter', openHover);
+    this.xcorrTriggerBtn.addEventListener('mouseleave', scheduleHoverClose);
+    this.xcorrPopoverEl.addEventListener('mouseenter', openHover);
+    this.xcorrPopoverEl.addEventListener('mouseleave', scheduleHoverClose);
+    this.xcorrTriggerBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.xcorrPinned = !this.xcorrPinned;
+      this.syncXcorrPopoverVisibility();
+    });
+
+    this.xcorrRefGroupEl.querySelectorAll<HTMLButtonElement>('[data-xcorr-ref]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sp = btn.dataset.xcorrRef;
+        if (!sp || sp === this.xcorrRefSpecies) return;
+        uisfx.play('select');
+        this.xcorrRefSpecies = sp;
+        this.xcorrLastKey = '';
+        this.syncXcorrStrip();
+      });
+    });
+
     this.inspectorEl = this.el.querySelector('[data-slot="ion-inspector"]')!;
     this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
     this.provenanceFooterEl = this.el.querySelector('[data-slot="provenance-bar"]')!;
@@ -3489,6 +3612,7 @@ export class SpectraPane {
         this.caliperRatiosEl.hidden = true;
         this.caliperRatiosEl.textContent = '';
       }
+      this.syncXcorrStrip(preOrdered);
       return;
     }
 
@@ -3550,6 +3674,286 @@ export class SpectraPane {
         this.caliperRatiosEl.title = `Per-cloud AOD ion ratios log10(N_A / N_B) over [${s1}, ${s2}] km/s: ${tooltipParts.join(', ')}`;
       }
     }
+    this.syncXcorrStrip(ordered);
+  }
+
+  private resolveXcorrPair(ordered: ReadonlyArray<IonSpectrum>): {
+    refSpec: IonSpectrum;
+    refLabel: string;
+    targetSpec: IonSpectrum;
+    targetLabel: string;
+  } | null {
+    if (ordered.length < 2) return null;
+
+    const findBySpecies = (sp: string): IonSpectrum | undefined =>
+      ordered.find((s) => this.getIonSpeciesKey(s).toLowerCase() === sp.toLowerCase());
+
+    const refSpec =
+      findBySpecies(this.xcorrRefSpecies) ??
+      findBySpecies('HI') ??
+      ordered[0];
+    const refLabel = this.getIonSpeciesKey(refSpec);
+
+    let targetSpec: IonSpectrum | undefined;
+    if (this.selectedIonId) {
+      const sel = ordered.find((s) => s.ionId === this.selectedIonId);
+      if (sel && sel.ionId !== refSpec.ionId) {
+        targetSpec = sel;
+      }
+    }
+    if (!targetSpec) {
+      const preferredOrder = ['OVI', 'CIV', 'MgII', 'SiII', 'HI'];
+      for (const sp of preferredOrder) {
+        if (sp.toLowerCase() === refLabel.toLowerCase()) continue;
+        const cand = findBySpecies(sp);
+        if (cand && cand.ionId !== refSpec.ionId) {
+          targetSpec = cand;
+          break;
+        }
+      }
+    }
+    if (!targetSpec) {
+      targetSpec = ordered.find((s) => s.ionId !== refSpec.ionId);
+    }
+    if (!targetSpec) return null;
+
+    return {
+      refSpec,
+      refLabel,
+      targetSpec,
+      targetLabel: this.getIonSpeciesKey(targetSpec),
+    };
+  }
+
+  private syncXcorrStrip(preOrdered?: ReadonlyArray<IonSpectrum>): void {
+    if (!this.xcorrStripEl) return;
+    const ordered = preOrdered ?? this.getOrderedStackSpectra();
+    const pair = this.resolveXcorrPair(ordered);
+    const show =
+      this.viewMode === 'spectra' &&
+      this.spectraLayoutMode === 'stack' &&
+      this.caliperRange === null &&
+      pair !== null;
+
+    this.xcorrStripEl.hidden = !show;
+    if (!show || !pair) {
+      this.xcorrPinned = false;
+      this.xcorrHovered = false;
+      this.syncXcorrPopoverVisibility();
+      return;
+    }
+
+    const activeRefLower = pair.refLabel.toLowerCase();
+    const availableSpecies = new Set(ordered.map((s) => this.getIonSpeciesKey(s).toLowerCase()));
+    this.xcorrRefGroupEl.querySelectorAll<HTMLButtonElement>('[data-xcorr-ref]').forEach((btn) => {
+      const sp = (btn.dataset.xcorrRef ?? '').toLowerCase();
+      const exists = availableSpecies.has(sp);
+      btn.hidden = !exists;
+      const active = sp === activeRefLower;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const pairText = `${pair.targetLabel} vs ${pair.refLabel}`;
+    this.xcorrPairLabel = pairText;
+    this.xcorrPairEl.textContent = pairText;
+    this.xcorrPopoverTitleEl.textContent = `ξ(Δv) ${pairText}`;
+
+    const st = store.get();
+    const useNoise = st.spectraControls.showNoise;
+    const fluxA = useNoise && pair.refSpec.noisy.length === pair.refSpec.velocity.length
+      ? pair.refSpec.noisy
+      : pair.refSpec.intrinsic;
+    const fluxB = useNoise && pair.targetSpec.noisy.length === pair.targetSpec.velocity.length
+      ? pair.targetSpec.noisy
+      : pair.targetSpec.intrinsic;
+    const vArr = pair.refSpec.velocity;
+    const midIdx = Math.floor(vArr.length * 0.5);
+    const sigKey = `${pair.refSpec.ionId}|${pair.targetSpec.ionId}|${vArr.length}|${useNoise ? 1 : 0}|${st.spectraControls.velWindow}|${(fluxA[midIdx] ?? 0).toFixed(4)}|${(fluxB[midIdx] ?? 0).toFixed(4)}|${pair.refSpec.ewMilliA.toFixed(2)}|${pair.targetSpec.ewMilliA.toFixed(2)}`;
+
+    if (sigKey === this.xcorrLastKey && this.xcorrResult) {
+      this.applyXcorrReadout(this.xcorrResult);
+      if (!this.xcorrPopoverEl.hidden) {
+        this.drawXcorrSparkline();
+      }
+      return;
+    }
+    this.xcorrLastKey = sigKey;
+    const reqId = ++this.xcorrReqId;
+    const maxLag = Math.min(240, Math.max(80, st.spectraControls.velWindow * 0.45));
+
+    void computeVelocityXcorr({
+      vel_kms: vArr,
+      flux_a: fluxA,
+      flux_b: fluxB,
+      max_lag_kms: maxLag,
+    }).then((res) => {
+      if (reqId !== this.xcorrReqId) return;
+      this.xcorrResult = res;
+      this.applyXcorrReadout(res);
+      if (!this.xcorrPopoverEl.hidden) {
+        this.drawXcorrSparkline();
+      }
+    });
+  }
+
+  private applyXcorrReadout(res: VelocityXcorrResult): void {
+    const dvRounded = Math.round(res.dv_peak_kms);
+    const dvStr = dvRounded === 0 ? '0' : dvRounded > 0 ? `+${dvRounded}` : `${dvRounded}`;
+    this.xcorrDvEl.textContent = `Δv ${dvStr} km/s`;
+    this.xcorrDvEl.classList.toggle('is-aligned', res.aligned);
+    this.xcorrREl.textContent = `r ${res.r_max.toFixed(2)}`;
+    this.xcorrTriggerBtn.title = `Velocity cross-correlation ${this.xcorrPairLabel}: Δv = ${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s, r_max = ${res.r_max.toFixed(3)}, FWHM = ${res.fwhm_kms.toFixed(1)} km/s`;
+
+    this.xcorrPopoverStatusEl.textContent = res.aligned ? 'Aligned' : 'Offset';
+    this.xcorrPopoverStatusEl.classList.toggle('is-aligned', res.aligned);
+    const dvPrec = `${res.dv_peak_kms >= 0 ? '+' : ''}${res.dv_peak_kms.toFixed(1)} km/s`;
+    this.xcorrPopoverMetaEl.innerHTML = `<span>Δv ${dvPrec}</span><span>r ${res.r_max.toFixed(2)}</span><span>FWHM ${res.fwhm_kms.toFixed(0)} km/s</span>`;
+  }
+
+  private syncXcorrPopoverVisibility(): void {
+    if (!this.xcorrPopoverEl || !this.xcorrTriggerBtn) return;
+    const open =
+      !this.xcorrStripEl.hidden &&
+      (this.xcorrPinned || this.xcorrHovered) &&
+      this.xcorrResult !== null;
+    this.xcorrPopoverEl.hidden = !open;
+    this.xcorrTriggerBtn.setAttribute('aria-expanded', String(open));
+    if (open) {
+      this.drawXcorrSparkline();
+    }
+  }
+
+  private drawXcorrSparkline(): void {
+    const res = this.xcorrResult;
+    if (!res || res.lags_kms.length < 2 || !this.xcorrCanvasEl) return;
+    const ctx = this.xcorrCanvasEl.getContext('2d');
+    if (!ctx) return;
+
+    const w = 262;
+    const h = 98;
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    if (this.xcorrCanvasEl.width !== Math.round(w * dpr) || this.xcorrCanvasEl.height !== Math.round(h * dpr)) {
+      this.xcorrCanvasEl.width = Math.round(w * dpr);
+      this.xcorrCanvasEl.height = Math.round(h * dpr);
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const pal = readThemePalette(store.get().theme === 'light');
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.cardBg;
+    ctx.beginPath();
+    ctx.roundRect(0, 0, w, h, 5);
+    ctx.fill();
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const padL = 26;
+    const padR = 8;
+    const padT = 8;
+    const padB = 18;
+    const pw = w - padL - padR;
+    const ph = h - padT - padB;
+
+    const lagMin = res.lags_kms[0];
+    const lagMax = res.lags_kms[res.lags_kms.length - 1];
+    const lagSpan = Math.max(1, lagMax - lagMin);
+
+    let yMin = 0;
+    let yMax = 1;
+    for (const v of res.xi) {
+      if (v < yMin) yMin = v;
+      if (v > yMax) yMax = v;
+    }
+    yMin = Math.max(-1, Math.min(-0.1, Math.floor(yMin * 5) / 5));
+    yMax = Math.min(1.05, Math.max(0.5, Math.ceil(yMax * 10) / 10));
+    const ySpan = Math.max(0.2, yMax - yMin);
+
+    const mapX = (lag: number) => padL + ((lag - lagMin) / lagSpan) * pw;
+    const mapY = (val: number) => padT + (1 - (val - yMin) / ySpan) * ph;
+
+    // Horizontal zero baseline
+    const yZero = Math.round(mapY(0)) + 0.5;
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, yZero);
+    ctx.lineTo(padL + pw, yZero);
+    ctx.stroke();
+
+    // Vertical Δv = 0 reference line
+    const xZero = Math.round(mapX(0)) + 0.5;
+    ctx.strokeStyle = pal.isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(244, 245, 247, 0.24)';
+    ctx.setLineDash([2.5, 2.5]);
+    ctx.beginPath();
+    ctx.moveTo(xZero, padT);
+    ctx.lineTo(xZero, padT + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Filled area under positive ξ(Δv)
+    ctx.beginPath();
+    ctx.moveTo(mapX(res.lags_kms[0]), mapY(0));
+    for (let i = 0; i < res.lags_kms.length; i++) {
+      ctx.lineTo(mapX(res.lags_kms[i]), mapY(res.xi[i]));
+    }
+    ctx.lineTo(mapX(res.lags_kms[res.lags_kms.length - 1]), mapY(0));
+    ctx.closePath();
+    ctx.fillStyle = res.aligned
+      ? pal.isLight
+        ? 'rgba(21, 128, 61, 0.14)'
+        : 'rgba(74, 222, 128, 0.14)'
+      : pal.isLight
+        ? 'rgba(154, 101, 8, 0.14)'
+        : 'rgba(220, 168, 67, 0.16)';
+    ctx.fill();
+
+    // Crisp ξ(Δv) curve
+    ctx.beginPath();
+    for (let i = 0; i < res.lags_kms.length; i++) {
+      const px = mapX(res.lags_kms[i]);
+      const py = mapY(res.xi[i]);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = res.aligned ? (pal.isLight ? '#15803d' : '#4ade80') : pal.gold;
+    ctx.lineWidth = 1.65;
+    ctx.stroke();
+
+    // Peak marker drop-line and dot
+    const pxPeak = mapX(res.dv_peak_kms);
+    const pyPeak = mapY(res.r_max);
+    ctx.strokeStyle = pal.gold;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath();
+    ctx.moveTo(pxPeak, pyPeak);
+    ctx.lineTo(pxPeak, padT + ph);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = pal.gold;
+    ctx.strokeStyle = pal.cardBg;
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(pxPeak, pyPeak, 3.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Axis tick labels
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('1.0', padL - 4, mapY(Math.min(1, yMax)));
+    ctx.fillText('0', padL - 4, yZero);
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(`${Math.round(lagMin)}`, padL + 8, padT + ph + 4);
+    ctx.fillText('0', xZero, padT + ph + 4);
+    ctx.fillText(`+${Math.round(lagMax)}`, padL + pw - 10, padT + ph + 4);
   }
 
   private getOrderedStackSpectra(): IonSpectrum[] {
@@ -5435,11 +5839,12 @@ export class SpectraPane {
     const bandColor = (band: SpectralBand): string =>
       band === 'UV' ? pal.bandUV : band === 'EUV' ? pal.bandEUV : pal.bandXray;
 
-    // Crisp top column headers inside the reserved 32px header lane (zero layout jump when caliper activates)
+    // Crisp top column headers inside the reserved 32px header lane (zero layout jump when caliper or xcorr activates)
     ctx.save();
     ctx.textBaseline = 'middle';
     const headerMidY = 17;
-    if (!caliperActive) {
+    const xcorrVisible = !caliperActive && ordered.length >= 2;
+    if (!caliperActive && !xcorrVisible) {
       ctx.font = `600 10.5px ${UI_SANS}`;
       ctx.fillStyle = pal.textMuted;
       ctx.textAlign = 'left';
