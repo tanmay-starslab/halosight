@@ -3321,6 +3321,38 @@ export interface TngSimulationInfo {
   description: string;
 }
 
+export interface TngSearchCategory {
+  id: string;
+  label: string;
+  short_label: string;
+}
+
+export interface TngSearchFieldSpec {
+  key: string;
+  category: string;
+  label: string;
+  short_label: string;
+  unit: string;
+  value_kind: 'log_mass' | 'float' | 'int' | 'bool' | string;
+  valid_min: number;
+  valid_max: number;
+  default_min: number | null;
+  default_max: number | null;
+  description: string;
+}
+
+export interface TngSearchFieldsResponse {
+  categories: TngSearchCategory[];
+  fields: TngSearchFieldSpec[];
+}
+
+export interface TngSearchFilter {
+  field: string;
+  min?: number;
+  max?: number;
+  eq?: string;
+}
+
 export interface TngSubhaloMeta {
   sim: string;
   snap: number;
@@ -3336,7 +3368,12 @@ export interface TngSubhaloMeta {
   len_gas: number | null;
   len_stars: number | null;
   len_dm: number | null;
+  len_bhs?: number | null;
   pos_ckpc_h: [number, number, number] | null;
+  fields_preset?: string | null;
+  has_stars?: boolean | null;
+  has_bhs?: boolean | null;
+  has_dm?: boolean | null;
 }
 
 export interface CachedTngCutout {
@@ -3347,6 +3384,10 @@ export interface CachedTngCutout {
   size_bytes: number;
   has_mpb: boolean;
   mpb_path: string | null;
+  fields_preset?: string | null;
+  has_stars?: boolean | null;
+  has_bhs?: boolean | null;
+  has_dm?: boolean | null;
   meta: TngSubhaloMeta | null;
 }
 
@@ -3356,6 +3397,8 @@ export interface TngSimulationsResponse {
   cosmology: TngCosmology;
   has_server_key: boolean;
   cached_cutouts: CachedTngCutout[];
+  search_categories?: TngSearchCategory[];
+  search_fields?: TngSearchFieldSpec[];
 }
 
 export interface TngSearchRequest {
@@ -3367,7 +3410,9 @@ export interface TngSearchRequest {
   sfr_max?: number;
   log_mbh_min?: number;
   primary_only?: boolean;
+  filters?: TngSearchFilter[];
   limit?: number;
+  offset?: number;
   order_by?: string;
 }
 
@@ -3376,19 +3421,34 @@ export interface TngSearchRow {
   sim: string;
   snap: number;
   log_mstar: number | null;
+  log_mtot?: number | null;
   mass_log_msun: number | null;
   sfr: number | null;
   log_mbh: number | null;
   mass_gas: number | null;
   log_mgas: number | null;
+  halfmassrad_stars?: number | null;
+  vmax?: number | null;
+  veldisp?: number | null;
+  gasmetallicity?: number | null;
+  starmetallicity?: number | null;
+  len_gas?: number | null;
+  len_stars?: number | null;
   primary_flag: boolean | null;
+  grnr?: number | null;
+  extra_fields?: Record<string, unknown>;
   cached: boolean;
+  cached_preset?: string | null;
 }
 
 export interface TngSearchResponse {
   sim: string;
   snap: number;
   count: number;
+  limit?: number;
+  offset?: number;
+  has_next?: boolean;
+  has_prev?: boolean;
   results: TngSearchRow[];
   elapsed_ms: number;
 }
@@ -3484,6 +3544,18 @@ export async function fetchTngSimulations(): Promise<TngSimulationsResponse> {
     throw new Error(await parseTngError(res));
   }
   return (await res.json()) as TngSimulationsResponse;
+}
+
+/**
+ * Fetch the full allowlisted IllustrisTNG multi-category subhalo search field catalog
+ * via `GET /api/tng/search-fields`.
+ */
+export async function fetchTngSearchFields(): Promise<TngSearchFieldsResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/search-fields`);
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngSearchFieldsResponse;
 }
 
 /**

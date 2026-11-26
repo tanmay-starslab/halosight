@@ -13,10 +13,14 @@ import {
   type CachedTngCutout,
   type TngFetchCutoutResponse,
   type TngRedshiftPreset,
+  type TngSearchCategory,
+  type TngSearchFieldSpec,
+  type TngSearchFilter,
   type TngSearchRow,
   type TngSimulationInfo,
   type TngSubhaloMeta,
 } from '../api/client';
+import { formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -72,6 +76,158 @@ const FALLBACK_PRESETS: TngRedshiftPreset[] = [
   { snap: 25, redshift: 3.0, label: 'Snap 25 (z=3.0)' },
 ];
 
+const FALLBACK_SEARCH_CATEGORIES: TngSearchCategory[] = [
+  { id: 'masses', label: 'Masses & Components', short_label: 'Masses' },
+  { id: 'bh_agn', label: 'Black Holes & AGN', short_label: 'BH & AGN' },
+  { id: 'sf_metals', label: 'Star Formation & Metals', short_label: 'SF & Metals' },
+  { id: 'sizes_kinematics', label: 'Sizes & Kinematics', short_label: 'Sizes & Kin.' },
+  { id: 'photometry', label: 'Optical / NIR Photometry', short_label: 'Photometry' },
+  { id: 'halo_resolution', label: 'Halo, Environment & Counts', short_label: 'Halo & Counts' },
+];
+
+const FALLBACK_SEARCH_FIELDS: TngSearchFieldSpec[] = [
+  { key: 'mass', category: 'masses', label: 'Total Subhalo Mass (log M_tot)', short_label: 'log M_tot', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound subhalo mass' },
+  { key: 'mass_stars', category: 'masses', label: 'Stellar Mass (log M*)', short_label: 'log M*', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 10.2, default_max: 11.2, description: 'Total bound stellar mass' },
+  { key: 'mass_gas', category: 'masses', label: 'Gas Mass (log M_gas)', short_label: 'log M_gas', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 9.5, default_max: 11.5, description: 'Total bound gas mass' },
+  { key: 'mass_dm', category: 'masses', label: 'Dark Matter Mass (log M_DM)', short_label: 'log M_DM', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 5, valid_max: 16, default_min: 11.5, default_max: 13.0, description: 'Total bound DM mass' },
+  { key: 'massinrad_stars', category: 'masses', label: 'Stellar Mass within 2 R_1/2,*', short_label: 'log M*(<2R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 10.0, default_max: 11.2, description: 'Stellar mass within 2 R_1/2,*' },
+  { key: 'massinrad_gas', category: 'masses', label: 'Gas Mass within 2 R_1/2,*', short_label: 'log M_gas(<2R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 9.0, default_max: 11.0, description: 'Gas mass within 2 R_1/2,*' },
+  { key: 'massinhalfrad_stars', category: 'masses', label: 'Stellar Mass within R_1/2,*', short_label: 'log M*(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 14, default_min: 9.8, default_max: 11.0, description: 'Stellar mass within R_1/2,*' },
+  { key: 'massinhalfrad_gas', category: 'masses', label: 'Gas Mass within R_1/2,*', short_label: 'log M_gas(<R_1/2)', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 15, default_min: 8.5, default_max: 10.5, description: 'Gas mass within R_1/2,*' },
+  { key: 'mass_bhs', category: 'bh_agn', label: 'Total BH Mass (log M_BH,tot)', short_label: 'log M_BH', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 8.0, default_max: null, description: 'Total black hole mass' },
+  { key: 'bhmass', category: 'bh_agn', label: 'Central SMBH Mass (log M_BH)', short_label: 'log M_SMBH', unit: 'log10(M/Msun)', value_kind: 'log_mass', valid_min: 4, valid_max: 12, default_min: 8.0, default_max: null, description: 'Internal SMBH mass' },
+  { key: 'bhmdot', category: 'bh_agn', label: 'SMBH Accretion Rate (Mdot_BH)', short_label: 'BH Mdot', unit: '10^10 Msun/Gyr', value_kind: 'float', valid_min: 0, valid_max: 1e4, default_min: 0.001, default_max: null, description: 'Instantaneous BH accretion rate' },
+  { key: 'sfr', category: 'sf_metals', label: 'Star Formation Rate (SFR)', short_label: 'SFR', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.5, default_max: 10.0, description: 'Total star formation rate' },
+  { key: 'sfrinrad', category: 'sf_metals', label: 'SFR within 2 R_1/2,*', short_label: 'SFR(<2R_1/2)', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.5, default_max: null, description: 'SFR within 2 R_1/2,*' },
+  { key: 'sfrinhalfrad', category: 'sf_metals', label: 'SFR within R_1/2,*', short_label: 'SFR(<R_1/2)', unit: 'Msun/yr', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 0.2, default_max: null, description: 'SFR within R_1/2,*' },
+  { key: 'gasmetallicity', category: 'sf_metals', label: 'Gas Metallicity (Z_gas)', short_label: 'Z_gas', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'Gas metallicity within 2 R_1/2,*' },
+  { key: 'gasmetallicityhalf', category: 'sf_metals', label: 'Gas Metallicity (< R_1/2,*)', short_label: 'Z_gas,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.002, default_max: 0.04, description: 'Gas metallicity within R_1/2,*' },
+  { key: 'gasmetallicitysfr', category: 'sf_metals', label: 'Star-Forming Gas Metallicity', short_label: 'Z_gas,SF', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.05, description: 'Metallicity of SF gas' },
+  { key: 'starmetallicity', category: 'sf_metals', label: 'Stellar Metallicity (Z*)', short_label: 'Z*', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'Stellar metallicity within 2 R_1/2,*' },
+  { key: 'starmetallicityhalf', category: 'sf_metals', label: 'Stellar Metallicity (< R_1/2,*)', short_label: 'Z*,half', unit: 'mass frac', value_kind: 'float', valid_min: 0, valid_max: 1, default_min: 0.005, default_max: 0.04, description: 'Stellar metallicity within R_1/2,*' },
+  { key: 'windmass', category: 'sf_metals', label: 'Galactic Wind Mass', short_label: 'M_wind', unit: '10^10 Msun/h', value_kind: 'float', valid_min: 0, valid_max: 1e4, default_min: 0.001, default_max: null, description: 'Hydrodynamical wind particle mass' },
+  { key: 'halfmassrad', category: 'sizes_kinematics', label: 'Total Half-Mass Radius (R_1/2)', short_label: 'R_1/2', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 10, default_max: 250, description: 'Total half-mass radius' },
+  { key: 'halfmassrad_stars', category: 'sizes_kinematics', label: 'Stellar Half-Mass Radius (R_1/2,*)', short_label: 'R_1/2,*', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 1, default_max: 15, description: 'Stellar half-mass radius' },
+  { key: 'halfmassrad_gas', category: 'sizes_kinematics', label: 'Gas Half-Mass Radius (R_1/2,gas)', short_label: 'R_1/2,gas', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 5, default_max: 200, description: 'Gas half-mass radius' },
+  { key: 'halfmassrad_dm', category: 'sizes_kinematics', label: 'DM Half-Mass Radius (R_1/2,DM)', short_label: 'R_1/2,DM', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 10, default_max: 300, description: 'DM half-mass radius' },
+  { key: 'vmax', category: 'sizes_kinematics', label: 'Peak Circular Velocity (V_max)', short_label: 'V_max', unit: 'km/s', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 120, default_max: 300, description: 'Peak rotation curve velocity' },
+  { key: 'vmaxrad', category: 'sizes_kinematics', label: 'Radius of V_max (R_max)', short_label: 'R_max', unit: 'ckpc/h', value_kind: 'float', valid_min: 0, valid_max: 1e6, default_min: 5, default_max: 100, description: 'Radius of V_max' },
+  { key: 'veldisp', category: 'sizes_kinematics', label: '1D Velocity Dispersion (sigma_v)', short_label: 'sigma_v', unit: 'km/s', value_kind: 'float', valid_min: 0, valid_max: 1e5, default_min: 80, default_max: 350, description: '1D velocity dispersion' },
+  { key: 'spin_x', category: 'sizes_kinematics', label: 'Specific Spin X (j_x)', short_label: 'j_x', unit: '(kpc/h) km/s', value_kind: 'float', valid_min: -1e7, valid_max: 1e7, default_min: null, default_max: null, description: 'Spin vector X' },
+  { key: 'spin_y', category: 'sizes_kinematics', label: 'Specific Spin Y (j_y)', short_label: 'j_y', unit: '(kpc/h) km/s', value_kind: 'float', valid_min: -1e7, valid_max: 1e7, default_min: null, default_max: null, description: 'Spin vector Y' },
+  { key: 'spin_z', category: 'sizes_kinematics', label: 'Specific Spin Z (j_z)', short_label: 'j_z', unit: '(kpc/h) km/s', value_kind: 'float', valid_min: -1e7, valid_max: 1e7, default_min: null, default_max: null, description: 'Spin vector Z' },
+  { key: 'stellarphotometrics_u', category: 'photometry', label: 'U-band Magnitude (M_U)', short_label: 'M_U', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -23, default_max: -18, description: 'U-band AB mag' },
+  { key: 'stellarphotometrics_b', category: 'photometry', label: 'B-band Magnitude (M_B)', short_label: 'M_B', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -23, default_max: -18, description: 'B-band AB mag' },
+  { key: 'stellarphotometrics_v', category: 'photometry', label: 'V-band Magnitude (M_V)', short_label: 'M_V', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -23, default_max: -19, description: 'V-band AB mag' },
+  { key: 'stellarphotometrics_k', category: 'photometry', label: 'K-band Magnitude (M_K)', short_label: 'M_K', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -25, default_max: -20, description: 'K-band AB mag' },
+  { key: 'stellarphotometrics_g', category: 'photometry', label: 'SDSS g-band Magnitude (M_g)', short_label: 'M_g', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -23, default_max: -19, description: 'SDSS g-band AB mag' },
+  { key: 'stellarphotometrics_r', category: 'photometry', label: 'SDSS r-band Magnitude (M_r)', short_label: 'M_r', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -24, default_max: -19.5, description: 'SDSS r-band AB mag' },
+  { key: 'stellarphotometrics_i', category: 'photometry', label: 'SDSS i-band Magnitude (M_i)', short_label: 'M_i', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -24, default_max: -20, description: 'SDSS i-band AB mag' },
+  { key: 'stellarphotometrics_z', category: 'photometry', label: 'SDSS z-band Magnitude (M_z)', short_label: 'M_z', unit: 'AB mag', value_kind: 'float', valid_min: -35, valid_max: 10, default_min: -24, default_max: -20, description: 'SDSS z-band AB mag' },
+  { key: 'primary_flag', category: 'halo_resolution', label: 'Central / Primary Subhalo', short_label: 'Central', unit: 'flag', value_kind: 'bool', valid_min: 0, valid_max: 1, default_min: 1, default_max: 1, description: '1=central, 0=satellite' },
+  { key: 'subhaloflag', category: 'halo_resolution', label: 'Cosmological Origin Flag', short_label: 'SubhaloFlag', unit: 'flag', value_kind: 'bool', valid_min: 0, valid_max: 1, default_min: 1, default_max: 1, description: '1=cosmological origin' },
+  { key: 'grnr', category: 'halo_resolution', label: 'Parent FoF Group ID (GrNr)', short_label: 'FoF GrNr', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e9, default_min: 0, default_max: 100, description: 'Parent FoF group index' },
+  { key: 'len', category: 'halo_resolution', label: 'Total Particle Count (N_tot)', short_label: 'N_tot', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e11, default_min: 10000, default_max: null, description: 'Total particles' },
+  { key: 'len_gas', category: 'halo_resolution', label: 'Gas Cell Count (N_gas)', short_label: 'N_gas', unit: 'cells', value_kind: 'int', valid_min: 0, valid_max: 1e11, default_min: 5000, default_max: null, description: 'Gas cell count' },
+  { key: 'len_stars', category: 'halo_resolution', label: 'Star Particle Count (N_*)', short_label: 'N_*', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e11, default_min: 1000, default_max: null, description: 'Star particle count' },
+  { key: 'len_dm', category: 'halo_resolution', label: 'DM Particle Count (N_DM)', short_label: 'N_DM', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e11, default_min: 10000, default_max: null, description: 'DM particle count' },
+  { key: 'len_bhs', category: 'halo_resolution', label: 'BH Particle Count (N_BH)', short_label: 'N_BH', unit: 'particles', value_kind: 'int', valid_min: 0, valid_max: 1e6, default_min: 1, default_max: null, description: 'BH particle count' },
+  { key: 'parent', category: 'halo_resolution', label: 'Subfind Parent Index', short_label: 'Parent', unit: 'index', value_kind: 'int', valid_min: 0, valid_max: 1e9, default_min: 0, default_max: 0, description: 'Subfind parent index' },
+];
+
+interface ScienceSearchPreset {
+  id: string;
+  label: string;
+  snap?: number;
+  orderField: string;
+  orderDesc: boolean;
+  filters: TngSearchFilter[];
+}
+
+const SCIENCE_SEARCH_PRESETS: ScienceSearchPreset[] = [
+  {
+    id: 'mw_analogs',
+    label: 'Milky Way Analogs',
+    orderField: 'mass_stars',
+    orderDesc: true,
+    filters: [
+      { field: 'mass_stars', min: 10.4, max: 10.9 },
+      { field: 'sfr', min: 0.5, max: 5.0 },
+      { field: 'primary_flag', eq: '1' },
+    ],
+  },
+  {
+    id: 'quenched_ellipticals',
+    label: 'Quenched Ellipticals',
+    orderField: 'mass_stars',
+    orderDesc: true,
+    filters: [
+      { field: 'mass_stars', min: 11.0 },
+      { field: 'sfr', max: 0.1 },
+      { field: 'primary_flag', eq: '1' },
+    ],
+  },
+  {
+    id: 'highz_starbursts',
+    label: 'High-z Starbursts',
+    snap: 33,
+    orderField: 'sfr',
+    orderDesc: true,
+    filters: [
+      { field: 'mass_stars', min: 10.0 },
+      { field: 'sfr', min: 30.0 },
+    ],
+  },
+  {
+    id: 'active_agn',
+    label: 'Active AGN / SMBHs',
+    orderField: 'mass_bhs',
+    orderDesc: true,
+    filters: [
+      { field: 'mass_bhs', min: 8.5 },
+      { field: 'bhmdot', min: 0.001 },
+    ],
+  },
+  {
+    id: 'metal_poor_dwarfs',
+    label: 'Metal-Poor Dwarfs',
+    orderField: 'mass_gas',
+    orderDesc: true,
+    filters: [
+      { field: 'mass_stars', min: 8.0, max: 9.5 },
+      { field: 'gasmetallicity', max: 0.006 },
+      { field: 'len_gas', min: 1000 },
+    ],
+  },
+  {
+    id: 'cluster_centrals',
+    label: 'Group / Cluster Centrals',
+    orderField: 'mass',
+    orderDesc: true,
+    filters: [
+      { field: 'mass', min: 13.5 },
+      { field: 'primary_flag', eq: '1' },
+    ],
+  },
+];
+
+interface OptionalColSpec {
+  id: string;
+  label: string;
+  defaultOn: boolean;
+}
+
+const OPTIONAL_COLUMNS: OptionalColSpec[] = [
+  { id: 'log_mtot', label: 'log M_tot', defaultOn: true },
+  { id: 'log_mgas', label: 'log M_gas', defaultOn: false },
+  { id: 'log_mbh', label: 'log M_BH', defaultOn: false },
+  { id: 'halfmassrad_stars', label: 'R_1/2,*', defaultOn: true },
+  { id: 'vmax', label: 'V_max', defaultOn: false },
+  { id: 'gasmetallicity', label: 'Z_gas', defaultOn: false },
+  { id: 'counts', label: 'N_gas / N_*', defaultOn: false },
+  { id: 'grnr', label: 'FoF GrNr', defaultOn: false },
+];
+
 export interface TngOpenCutoutPayload {
   path: string;
   sim: string;
@@ -119,10 +275,49 @@ function formatSfr(val: number | null | undefined): string {
   return val.toFixed(2);
 }
 
+function formatCompactCount(val: number | null | undefined): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return '-';
+  if (val >= 1e6) return `${(val / 1e6).toFixed(1)}M`;
+  if (val >= 1e4) return `${(val / 1e3).toFixed(1)}k`;
+  return String(Math.round(val));
+}
+
+function formatNumericValue(val: unknown, kind?: string): string {
+  if (val === null || val === undefined) return 'N/A';
+  if (typeof val === 'boolean') return val ? 'Yes' : 'No';
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    if (kind === 'int') return formatCompactCount(val);
+    if (kind === 'log_mass') return val.toFixed(2);
+    if (Math.abs(val) > 0 && Math.abs(val) < 0.01) return val.toExponential(2);
+    if (Math.abs(val) >= 100) return val.toFixed(0);
+    return val.toFixed(2);
+  }
+  return String(val);
+}
+
+function presetBadgeMeta(
+  preset: string | null | undefined,
+  sim: string,
+  hasStars: boolean | null | undefined,
+): { label: string; cls: string; isGasOnly: boolean } {
+  const isDark = sim.endsWith('-Dark');
+  if (isDark || preset === 'dark') {
+    return { label: 'Dark Matter', cls: '', isGasOnly: false };
+  }
+  if (preset === 'gas_only' || hasStars === false) {
+    return { label: 'Gas Only', cls: 'is-gas-only', isGasOnly: true };
+  }
+  if (preset === 'full') {
+    return { label: 'Full + DM', cls: 'is-full', isGasOnly: false };
+  }
+  return { label: 'Gas+Stars+BH', cls: 'is-standard', isGasOnly: false };
+}
+
 /**
  * Modular `"Fetch from TNG API"` tab mounted inside `Hdf5Modal`.
- * Connects to `/api/tng/simulations`, `/api/tng/search`, `/api/tng/fetch-cutout`,
- * and `/api/tng/fetch-tree` with session-only API key handling and offline SSD cache reopen.
+ * Connects to `/api/tng/simulations`, `/api/tng/search-fields`, `/api/tng/search`,
+ * `/api/tng/fetch-cutout`, and `/api/tng/fetch-tree` with session-only API key handling,
+ * full multi-category subhalo search builder, and preset-aware offline SSD cache reopen.
  */
 export class TngApiTab {
   readonly el: HTMLElement;
@@ -147,21 +342,56 @@ export class TngApiTab {
   private statusTextEl!: HTMLElement;
   private progressBarEl!: HTMLElement;
 
-  private mstarMinInput!: HTMLInputElement;
-  private mstarMaxInput!: HTMLInputElement;
-  private sfrMinInput!: HTMLInputElement;
-  private primaryOnlyCheckbox!: HTMLInputElement;
+  // Multi-Category Search Builder refs
+  private presetsStripEl!: HTMLElement;
+  private builderBarEl!: HTMLElement;
+  private filterCategorySelect!: HTMLSelectElement;
+  private filterFieldSelect!: HTMLSelectElement;
+  private filterMinWrapEl!: HTMLElement;
+  private filterMaxWrapEl!: HTMLElement;
+  private filterBoolWrapEl!: HTMLElement;
+  private filterMinLabelEl!: HTMLElement;
+  private filterMaxLabelEl!: HTMLElement;
+  private filterMinInput!: HTMLInputElement;
+  private filterMaxInput!: HTMLInputElement;
+  private filterBoolSelect!: HTMLSelectElement;
+  private addFilterBtn!: HTMLButtonElement;
+  private chipsTrayEl!: HTMLElement;
+  private sortFieldSelect!: HTMLSelectElement;
+  private sortDirBtn!: HTMLButtonElement;
+  private colsToggleBtn!: HTMLButtonElement;
+  private colsBarEl!: HTMLElement;
   private searchBtn!: HTMLButtonElement;
   private searchCountEl!: HTMLElement;
+  private searchTableHeadEl!: HTMLElement;
   private searchTableBodyEl!: HTMLElement;
+  private paginationBarEl!: HTMLElement;
+  private paginationInfoEl!: HTMLElement;
+  private prevPageBtn!: HTMLButtonElement;
+  private nextPageBtn!: HTMLButtonElement;
 
   private cachedCountEl!: HTMLElement;
   private cachedStripEl!: HTMLElement;
 
   private simulations: TngSimulationInfo[] = FALLBACK_SIMULATIONS;
   private presets: TngRedshiftPreset[] = FALLBACK_PRESETS;
+  private searchCategories: TngSearchCategory[] = FALLBACK_SEARCH_CATEGORIES;
+  private searchFields: TngSearchFieldSpec[] = FALLBACK_SEARCH_FIELDS;
   private cachedCutouts: CachedTngCutout[] = [];
   private searchRows: TngSearchRow[] = [];
+  private totalCount = 0;
+  private pageLimit = 20;
+  private pageOffset = 0;
+  private activePresetId: string | null = null;
+  private activeFilters: TngSearchFilter[] = [
+    { field: 'mass_stars', min: 10.2, max: 11.2 },
+    { field: 'primary_flag', eq: '1' },
+  ];
+  private sortField = 'mass_stars';
+  private sortDesc = true;
+  private visibleOptionalCols = new Set<string>(
+    OPTIONAL_COLUMNS.filter((c) => c.defaultOn).map((c) => c.id),
+  );
   private hasServerKey = false;
   private busy = false;
   private metadataLoaded = false;
@@ -181,11 +411,18 @@ export class TngApiTab {
       const data = await fetchTngSimulations();
       this.simulations = data.simulations.length > 0 ? data.simulations : FALLBACK_SIMULATIONS;
       this.presets = data.redshift_presets.length > 0 ? data.redshift_presets : FALLBACK_PRESETS;
+      if (Array.isArray(data.search_categories) && data.search_categories.length > 0) {
+        this.searchCategories = data.search_categories;
+      }
+      if (Array.isArray(data.search_fields) && data.search_fields.length > 0) {
+        this.searchFields = data.search_fields;
+      }
       this.hasServerKey = Boolean(data.has_server_key);
       this.cachedCutouts = Array.isArray(data.cached_cutouts) ? data.cached_cutouts : [];
       this.metadataLoaded = true;
       this.populateSimulationsSelect();
       this.populatePresetsSelect();
+      this.populateSearchCatalogControls();
       this.serverKeyBadgeEl.hidden = !this.hasServerKey;
       this.renderCachedCutouts();
       if (this.searchRows.length > 0) {
@@ -196,6 +433,7 @@ export class TngApiTab {
       if (!this.metadataLoaded) {
         this.populateSimulationsSelect();
         this.populatePresetsSelect();
+        this.populateSearchCatalogControls();
         this.renderCachedCutouts();
       }
     }
@@ -203,6 +441,10 @@ export class TngApiTab {
 
   focusPrimaryInput(): void {
     this.subhaloIdInput?.focus();
+  }
+
+  private getFieldSpec(key: string): TngSearchFieldSpec | undefined {
+    return this.searchFields.find((f) => f.key === key);
   }
 
   private render(): void {
@@ -337,50 +579,79 @@ export class TngApiTab {
 
       <div class="tng-section-card" data-slot="tng-search-panel">
         <div class="tng-card-head">
-          <span class="tng-card-title">Search TNG Catalog</span>
-          <span class="tng-card-sub mono" data-slot="tng-search-count">Filter by M*, SFR, Central</span>
+          <span class="tng-card-title">Multi-Category Subhalo Search Builder</span>
+          <span class="tng-card-sub mono" data-slot="tng-search-count">6 categories | 39 TNG Subfind fields</span>
         </div>
 
-        <div class="tng-search-filters">
+        <div class="tng-presets-strip" data-slot="tng-presets-strip" aria-label="Science search presets"></div>
+
+        <div class="tng-builder-bar" data-slot="tng-builder-bar">
           <label class="tng-field">
-            <span class="tng-label">log M* min</span>
-            <input type="number" class="studio-input mono tng-num-input" data-slot="tng-mstar-min" step="0.1" value="10.2" placeholder="10.0" aria-label="Minimum log stellar mass" />
-          </label>
-          <label class="tng-field">
-            <span class="tng-label">log M* max</span>
-            <input type="number" class="studio-input mono tng-num-input" data-slot="tng-mstar-max" step="0.1" value="11.2" placeholder="11.5" aria-label="Maximum log stellar mass" />
+            <span class="tng-label">Category</span>
+            <select class="studio-select tng-select" data-slot="tng-filter-category" aria-label="Subhalo filter category"></select>
           </label>
           <label class="tng-field">
-            <span class="tng-label">SFR min (Msun/yr)</span>
-            <input type="number" class="studio-input mono tng-num-input" data-slot="tng-sfr-min" step="0.1" min="0" placeholder="0.5" aria-label="Minimum star formation rate" />
+            <span class="tng-label">Subfind Field</span>
+            <select class="studio-select tng-select" data-slot="tng-filter-field" aria-label="Subhalo filter field"></select>
           </label>
-          <label class="tng-check-label tng-primary-check">
-            <input type="checkbox" data-slot="tng-primary-only" checked />
-            <span>Central only</span>
+          <label class="tng-field" data-slot="tng-filter-min-wrap">
+            <span class="tng-label" data-slot="tng-filter-min-label">Min</span>
+            <input type="number" class="studio-input mono tng-num-input" data-slot="tng-filter-min" step="any" placeholder="Min" aria-label="Filter minimum value" />
           </label>
-          <button type="button" class="mini-pill-btn tng-search-btn" data-action="tng-search">
-            ${iconSvg('search', 13)}
-            <span>Search</span>
+          <label class="tng-field" data-slot="tng-filter-max-wrap">
+            <span class="tng-label" data-slot="tng-filter-max-label">Max</span>
+            <input type="number" class="studio-input mono tng-num-input" data-slot="tng-filter-max" step="any" placeholder="Max" aria-label="Filter maximum value" />
+          </label>
+          <label class="tng-field" data-slot="tng-filter-bool-wrap" hidden>
+            <span class="tng-label">Flag Value</span>
+            <select class="studio-select tng-select" data-slot="tng-filter-bool" aria-label="Boolean flag value">
+              <option value="1">Yes (1)</option>
+              <option value="0">No (0)</option>
+            </select>
+          </label>
+          <button type="button" class="mini-pill-btn tng-add-filter-btn" data-action="tng-add-filter" title="Add or update filter chip">
+            + Add Filter
           </button>
         </div>
 
+        <div class="tng-chips-tray" data-slot="tng-active-chips" aria-label="Active search filters"></div>
+
+        <div class="tng-search-toolbar">
+          <div class="tng-toolbar-left">
+            <select class="studio-select tng-select tng-sort-select" data-slot="tng-sort-field" aria-label="Sort results by field"></select>
+            <button type="button" class="mini-pill-btn tng-sort-dir-btn" data-action="tng-sort-dir" title="Toggle sort direction">
+              Desc
+            </button>
+            <button type="button" class="mini-pill-btn tng-cols-toggle-btn" data-action="tng-cols-toggle" aria-expanded="false" title="Choose visible result columns">
+              ${iconSvg('sliders', 12)}
+              <span>Columns</span>
+            </button>
+          </div>
+          <button type="button" class="primary-btn tng-search-btn" data-action="tng-search">
+            ${iconSvg('search', 13)}
+            <span>Search Catalog</span>
+          </button>
+        </div>
+
+        <div class="tng-cols-bar" data-slot="tng-cols-bar" hidden></div>
+
         <div class="tng-table-wrap">
           <table class="tng-results-table" aria-label="IllustrisTNG catalog search results">
-            <thead>
-              <tr>
-                <th>SubhaloID</th>
-                <th>log M*</th>
-                <th>SFR</th>
-                <th>Cache</th>
-                <th class="tng-col-act">Action</th>
-              </tr>
-            </thead>
+            <thead data-slot="tng-search-thead"></thead>
             <tbody data-slot="tng-search-tbody">
               <tr>
-                <td colspan="5" class="tng-table-empty">Set filters and click Search to query the IllustrisTNG subhalo catalog.</td>
+                <td colspan="7" class="tng-table-empty">Pick a science preset or add category filters, then click Search Catalog.</td>
               </tr>
             </tbody>
           </table>
+        </div>
+
+        <div class="tng-pagination-bar" data-slot="tng-pagination-bar" hidden>
+          <span class="mono" data-slot="tng-pagination-info">Showing 0 of 0</span>
+          <div class="tng-pagination-actions">
+            <button type="button" class="mini-pill-btn tng-page-btn" data-action="tng-page-prev">Prev</button>
+            <button type="button" class="mini-pill-btn tng-page-btn" data-action="tng-page-next">Next</button>
+          </div>
         </div>
       </div>
 
@@ -388,7 +659,7 @@ export class TngApiTab {
         <div class="tng-card-head">
           <span class="tng-card-title">Cached Local Cutouts (Offline Ready)</span>
           <div class="tng-card-head-right">
-            <span class="tng-card-sub mono" data-slot="tng-cached-count">0 cached</span>
+            <span class="tng-card-sub mono" data-slot="tng-cached-count">0 cutouts</span>
             <button type="button" class="hdf5-fs-pill" data-action="tng-refresh-cache" title="Refresh cached cutouts list" aria-label="Refresh cached cutouts">
               ${iconSvg('refresh', 12)}
             </button>
@@ -418,19 +689,43 @@ export class TngApiTab {
     this.statusTextEl = this.el.querySelector('[data-slot="tng-status-text"]')!;
     this.progressBarEl = this.el.querySelector('[data-slot="tng-progress-bar"]')!;
 
-    this.mstarMinInput = this.el.querySelector('[data-slot="tng-mstar-min"]')!;
-    this.mstarMaxInput = this.el.querySelector('[data-slot="tng-mstar-max"]')!;
-    this.sfrMinInput = this.el.querySelector('[data-slot="tng-sfr-min"]')!;
-    this.primaryOnlyCheckbox = this.el.querySelector('[data-slot="tng-primary-only"]')!;
+    this.presetsStripEl = this.el.querySelector('[data-slot="tng-presets-strip"]')!;
+    this.builderBarEl = this.el.querySelector('[data-slot="tng-builder-bar"]')!;
+    this.filterCategorySelect = this.el.querySelector('[data-slot="tng-filter-category"]')!;
+    this.filterFieldSelect = this.el.querySelector('[data-slot="tng-filter-field"]')!;
+    this.filterMinWrapEl = this.el.querySelector('[data-slot="tng-filter-min-wrap"]')!;
+    this.filterMaxWrapEl = this.el.querySelector('[data-slot="tng-filter-max-wrap"]')!;
+    this.filterBoolWrapEl = this.el.querySelector('[data-slot="tng-filter-bool-wrap"]')!;
+    this.filterMinLabelEl = this.el.querySelector('[data-slot="tng-filter-min-label"]')!;
+    this.filterMaxLabelEl = this.el.querySelector('[data-slot="tng-filter-max-label"]')!;
+    this.filterMinInput = this.el.querySelector('[data-slot="tng-filter-min"]')!;
+    this.filterMaxInput = this.el.querySelector('[data-slot="tng-filter-max"]')!;
+    this.filterBoolSelect = this.el.querySelector('[data-slot="tng-filter-bool"]')!;
+    this.addFilterBtn = this.el.querySelector('[data-action="tng-add-filter"]')!;
+    this.chipsTrayEl = this.el.querySelector('[data-slot="tng-active-chips"]')!;
+    this.sortFieldSelect = this.el.querySelector('[data-slot="tng-sort-field"]')!;
+    this.sortDirBtn = this.el.querySelector('[data-action="tng-sort-dir"]')!;
+    this.colsToggleBtn = this.el.querySelector('[data-action="tng-cols-toggle"]')!;
+    this.colsBarEl = this.el.querySelector('[data-slot="tng-cols-bar"]')!;
     this.searchBtn = this.el.querySelector('[data-action="tng-search"]')!;
     this.searchCountEl = this.el.querySelector('[data-slot="tng-search-count"]')!;
+    this.searchTableHeadEl = this.el.querySelector('[data-slot="tng-search-thead"]')!;
     this.searchTableBodyEl = this.el.querySelector('[data-slot="tng-search-tbody"]')!;
+    this.paginationBarEl = this.el.querySelector('[data-slot="tng-pagination-bar"]')!;
+    this.paginationInfoEl = this.el.querySelector('[data-slot="tng-pagination-info"]')!;
+    this.prevPageBtn = this.el.querySelector('[data-action="tng-page-prev"]')!;
+    this.nextPageBtn = this.el.querySelector('[data-action="tng-page-next"]')!;
 
     this.cachedCountEl = this.el.querySelector('[data-slot="tng-cached-count"]')!;
     this.cachedStripEl = this.el.querySelector('[data-slot="tng-cached-strip"]')!;
 
     this.populateSimulationsSelect();
     this.populatePresetsSelect();
+    this.renderSciencePresets();
+    this.populateSearchCatalogControls();
+    this.renderActiveFilterChips();
+    this.renderColumnsBar();
+    this.renderSearchTableHeader();
 
     this.snapPresetSelect.addEventListener('change', () => {
       const val = this.snapPresetSelect.value;
@@ -522,24 +817,426 @@ export class TngApiTab {
       void this.fetchSubhaloTree(this.getSelectedSim(), this.getSelectedSnap(), id);
     });
 
-    this.searchBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.runSearch();
+    // Multi-Category Filter Builder listeners
+    this.filterCategorySelect.addEventListener('change', () => {
+      this.populateFieldsForCategory(this.filterCategorySelect.value);
     });
 
-    for (const inp of [this.mstarMinInput, this.mstarMaxInput, this.sfrMinInput]) {
+    this.filterFieldSelect.addEventListener('change', () => {
+      this.syncBuilderInputsForField(this.filterFieldSelect.value);
+    });
+
+    this.addFilterBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.addOrUpdateFilterFromBuilder();
+    });
+
+    for (const inp of [this.filterMinInput, this.filterMaxInput]) {
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
-          void this.runSearch();
+          this.addOrUpdateFilterFromBuilder();
         }
       });
     }
+
+    this.sortFieldSelect.addEventListener('change', () => {
+      this.sortField = this.sortFieldSelect.value || 'mass_stars';
+      if (this.searchRows.length > 0) {
+        void this.runSearch(0);
+      }
+    });
+
+    this.sortDirBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.sortDesc = !this.sortDesc;
+      this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+      if (this.searchRows.length > 0) {
+        void this.runSearch(0);
+      }
+    });
+
+    this.colsToggleBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      const nextHidden = !this.colsBarEl.hidden;
+      this.colsBarEl.hidden = nextHidden;
+      this.colsToggleBtn.setAttribute('aria-expanded', String(!nextHidden));
+    });
+
+    this.searchBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.runSearch(0);
+    });
+
+    this.prevPageBtn.addEventListener('click', () => {
+      if (this.pageOffset <= 0 || this.busy) return;
+      uisfx.play('click');
+      void this.runSearch(Math.max(0, this.pageOffset - this.pageLimit));
+    });
+
+    this.nextPageBtn.addEventListener('click', () => {
+      if (this.busy || this.pageOffset + this.searchRows.length >= this.totalCount) return;
+      uisfx.play('click');
+      void this.runSearch(this.pageOffset + this.pageLimit);
+    });
 
     this.el.querySelector('[data-action="tng-refresh-cache"]')?.addEventListener('click', () => {
       uisfx.play('click');
       void this.refreshMetadata();
     });
+  }
+
+  private renderSciencePresets(): void {
+    this.presetsStripEl.innerHTML = '';
+    const lbl = document.createElement('span');
+    lbl.className = 'tng-presets-label';
+    lbl.textContent = 'Presets:';
+    this.presetsStripEl.appendChild(lbl);
+
+    for (const preset of SCIENCE_SEARCH_PRESETS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tng-preset-pill';
+      if (this.activePresetId === preset.id) {
+        btn.classList.add('is-active');
+      }
+      btn.dataset.presetId = preset.id;
+      btn.textContent = preset.label;
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        this.applySciencePreset(preset);
+      });
+      this.presetsStripEl.appendChild(btn);
+    }
+  }
+
+  private applySciencePreset(preset: ScienceSearchPreset): void {
+    this.activePresetId = preset.id;
+    this.activeFilters = preset.filters.map((f) => ({ ...f }));
+    this.sortField = preset.orderField;
+    this.sortDesc = preset.orderDesc;
+    if (typeof preset.snap === 'number') {
+      this.snapNumInput.value = String(preset.snap);
+      const matched = this.presets.find((p) => p.snap === preset.snap);
+      this.snapPresetSelect.value = matched ? String(matched.snap) : 'custom';
+    }
+    this.sortFieldSelect.value = this.sortField;
+    this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+
+    // Auto-enable relevant columns when presets filter on BH or metallicity
+    if (preset.filters.some((f) => f.field === 'mass_bhs' || f.field === 'bhmass' || f.field === 'bhmdot')) {
+      this.visibleOptionalCols.add('log_mbh');
+    }
+    if (preset.filters.some((f) => f.field === 'gasmetallicity')) {
+      this.visibleOptionalCols.add('gasmetallicity');
+    }
+    if (preset.filters.some((f) => f.field === 'len_gas' || f.field === 'len_stars')) {
+      this.visibleOptionalCols.add('counts');
+    }
+    if (preset.filters.some((f) => f.field === 'mass')) {
+      this.visibleOptionalCols.add('log_mtot');
+    }
+
+    this.renderSciencePresets();
+    this.renderActiveFilterChips();
+    this.renderColumnsBar();
+    this.renderSearchTableHeader();
+    if (this.searchRows.length > 0) {
+      this.renderSearchRows();
+    }
+  }
+
+  private populateSearchCatalogControls(): void {
+    const prevCat = this.filterCategorySelect.value || this.searchCategories[0]?.id || 'masses';
+    this.filterCategorySelect.innerHTML = this.searchCategories
+      .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)}</option>`)
+      .join('');
+    if (this.searchCategories.some((c) => c.id === prevCat)) {
+      this.filterCategorySelect.value = prevCat;
+    }
+
+    this.populateFieldsForCategory(this.filterCategorySelect.value);
+
+    // Populate Sort By dropdown grouped by category
+    const prevSort = this.sortField || 'mass_stars';
+    const groupsHtml = this.searchCategories
+      .map((cat) => {
+        const catFields = this.searchFields.filter((f) => f.category === cat.id);
+        if (catFields.length === 0) return '';
+        return `<optgroup label="${escapeHtml(cat.label)}">${catFields
+          .map((f) => `<option value="${escapeHtml(f.key)}">Sort: ${escapeHtml(f.short_label)}</option>`)
+          .join('')}</optgroup>`;
+      })
+      .join('');
+    this.sortFieldSelect.innerHTML = `
+      ${groupsHtml}
+      <optgroup label="Identifier">
+        <option value="id">Sort: Subhalo ID</option>
+      </optgroup>
+    `;
+    this.sortFieldSelect.value = prevSort;
+    this.sortDirBtn.textContent = this.sortDesc ? 'Desc' : 'Asc';
+  }
+
+  private populateFieldsForCategory(categoryId: string): void {
+    const fields = this.searchFields.filter((f) => f.category === categoryId);
+    const prev = this.filterFieldSelect.value;
+    this.filterFieldSelect.innerHTML = fields
+      .map((f) => `<option value="${escapeHtml(f.key)}">${escapeHtml(f.label)} [${escapeHtml(f.unit)}]</option>`)
+      .join('');
+    if (fields.some((f) => f.key === prev)) {
+      this.filterFieldSelect.value = prev;
+    }
+    this.syncBuilderInputsForField(this.filterFieldSelect.value);
+  }
+
+  private syncBuilderInputsForField(fieldKey: string): void {
+    const spec = this.getFieldSpec(fieldKey);
+    const existing = this.activeFilters.find((f) => f.field === fieldKey);
+    const isBool = spec?.value_kind === 'bool';
+    this.builderBarEl.classList.toggle('is-bool-field', isBool);
+    this.filterMinWrapEl.hidden = isBool;
+    this.filterMaxWrapEl.hidden = isBool;
+    this.filterBoolWrapEl.hidden = !isBool;
+
+    if (isBool) {
+      this.filterBoolSelect.value = existing?.eq === '0' ? '0' : '1';
+      return;
+    }
+
+    const unitText = spec?.unit ? ` (${spec.unit})` : '';
+    this.filterMinLabelEl.innerHTML = `Min <span class="tng-builder-unit-hint">${escapeHtml(unitText)}</span>`;
+    this.filterMaxLabelEl.innerHTML = `Max <span class="tng-builder-unit-hint">${escapeHtml(unitText)}</span>`;
+    const step = spec?.value_kind === 'int' ? '1' : 'any';
+    this.filterMinInput.step = step;
+    this.filterMaxInput.step = step;
+    this.filterMinInput.placeholder =
+      spec?.default_min !== null && spec?.default_min !== undefined ? String(spec.default_min) : 'Min';
+    this.filterMaxInput.placeholder =
+      spec?.default_max !== null && spec?.default_max !== undefined ? String(spec.default_max) : 'Max';
+
+    if (existing) {
+      this.filterMinInput.value = existing.min !== undefined ? String(existing.min) : '';
+      this.filterMaxInput.value = existing.max !== undefined ? String(existing.max) : '';
+    } else {
+      this.filterMinInput.value =
+        spec?.default_min !== null && spec?.default_min !== undefined ? String(spec.default_min) : '';
+      this.filterMaxInput.value =
+        spec?.default_max !== null && spec?.default_max !== undefined ? String(spec.default_max) : '';
+    }
+  }
+
+  private addOrUpdateFilterFromBuilder(): void {
+    const fieldKey = this.filterFieldSelect.value;
+    const spec = this.getFieldSpec(fieldKey);
+    if (!spec) return;
+
+    let nextFilter: TngSearchFilter;
+    if (spec.value_kind === 'bool') {
+      nextFilter = { field: fieldKey, eq: this.filterBoolSelect.value === '0' ? '0' : '1' };
+    } else {
+      const minVal = this.parseOptionalNum(this.filterMinInput);
+      const maxVal = this.parseOptionalNum(this.filterMaxInput);
+      if (minVal === undefined && maxVal === undefined) {
+        this.setStatus(`Enter at least a Min or Max value for ${spec.short_label}.`, 'error');
+        return;
+      }
+      if (minVal !== undefined && maxVal !== undefined && minVal > maxVal) {
+        this.setStatus(`${spec.short_label}: Min (${minVal}) must be <= Max (${maxVal}).`, 'error');
+        return;
+      }
+      nextFilter = { field: fieldKey };
+      if (minVal !== undefined) nextFilter.min = minVal;
+      if (maxVal !== undefined) nextFilter.max = maxVal;
+    }
+
+    const idx = this.activeFilters.findIndex((f) => f.field === fieldKey);
+    if (idx >= 0) {
+      this.activeFilters[idx] = nextFilter;
+    } else {
+      this.activeFilters.push(nextFilter);
+    }
+    this.activePresetId = null;
+    this.renderSciencePresets();
+    this.renderActiveFilterChips();
+    this.renderSearchTableHeader();
+    if (this.searchRows.length > 0) {
+      this.renderSearchRows();
+    }
+  }
+
+  private formatFilterChipHtml(filter: TngSearchFilter): string {
+    const spec = this.getFieldSpec(filter.field);
+    const labelHtml = formatMathHtml(spec?.short_label ?? filter.field);
+    if (spec?.value_kind === 'bool') {
+      const valLabel = filter.eq === '0' ? 'No (0)' : 'Yes (1)';
+      return `${labelHtml} = ${escapeHtml(valLabel)}`;
+    }
+    if (filter.eq !== undefined && filter.eq !== '') {
+      return `${labelHtml} = ${escapeHtml(filter.eq)}`;
+    }
+    if (filter.min !== undefined && filter.max !== undefined) {
+      return `${escapeHtml(String(filter.min))} &le; ${labelHtml} &le; ${escapeHtml(String(filter.max))}`;
+    }
+    if (filter.min !== undefined) {
+      return `${labelHtml} &ge; ${escapeHtml(String(filter.min))}`;
+    }
+    if (filter.max !== undefined) {
+      return `${labelHtml} &le; ${escapeHtml(String(filter.max))}`;
+    }
+    return labelHtml;
+  }
+
+  private renderActiveFilterChips(): void {
+    this.chipsTrayEl.innerHTML = '';
+    if (this.activeFilters.length === 0) {
+      const empty = document.createElement('span');
+      empty.className = 'tng-chips-empty';
+      empty.textContent = 'No active filters (will query top subhalos by sort order).';
+      this.chipsTrayEl.appendChild(empty);
+      return;
+    }
+
+    for (const filter of this.activeFilters) {
+      const chip = document.createElement('span');
+      chip.className = 'tng-filter-chip';
+      chip.dataset.filterField = filter.field;
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'tng-filter-chip-text';
+      textSpan.title = 'Click to edit this filter in the builder above';
+      textSpan.innerHTML = this.formatFilterChipHtml(filter);
+      textSpan.addEventListener('click', () => {
+        const spec = this.getFieldSpec(filter.field);
+        if (spec) {
+          this.filterCategorySelect.value = spec.category;
+          this.populateFieldsForCategory(spec.category);
+          this.filterFieldSelect.value = spec.key;
+          this.syncBuilderInputsForField(spec.key);
+          this.filterMinInput.focus();
+        }
+      });
+
+      const rmBtn = document.createElement('button');
+      rmBtn.type = 'button';
+      rmBtn.className = 'tng-filter-chip-rm';
+      rmBtn.setAttribute('aria-label', `Remove ${filter.field} filter`);
+      rmBtn.textContent = '×';
+      rmBtn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.activeFilters = this.activeFilters.filter((f) => f.field !== filter.field);
+        this.activePresetId = null;
+        this.renderSciencePresets();
+        this.renderActiveFilterChips();
+        this.renderSearchTableHeader();
+        if (this.searchRows.length > 0) {
+          this.renderSearchRows();
+        }
+      });
+
+      chip.appendChild(textSpan);
+      chip.appendChild(rmBtn);
+      this.chipsTrayEl.appendChild(chip);
+    }
+
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.className = 'tng-clear-chips-btn';
+    clearBtn.textContent = 'Clear All';
+    clearBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.activeFilters = [];
+      this.activePresetId = null;
+      this.renderSciencePresets();
+      this.renderActiveFilterChips();
+      this.renderSearchTableHeader();
+      if (this.searchRows.length > 0) {
+        this.renderSearchRows();
+      }
+    });
+    this.chipsTrayEl.appendChild(clearBtn);
+  }
+
+  private renderColumnsBar(): void {
+    this.colsBarEl.innerHTML = '';
+    const title = document.createElement('span');
+    title.className = 'tng-presets-label';
+    title.textContent = 'Columns:';
+    this.colsBarEl.appendChild(title);
+
+    for (const col of OPTIONAL_COLUMNS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tng-col-chip';
+      if (this.visibleOptionalCols.has(col.id)) {
+        btn.classList.add('is-on');
+      }
+      btn.dataset.colId = col.id;
+      btn.innerHTML = formatMathHtml(col.label);
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        if (this.visibleOptionalCols.has(col.id)) {
+          this.visibleOptionalCols.delete(col.id);
+        } else {
+          this.visibleOptionalCols.add(col.id);
+        }
+        this.renderColumnsBar();
+        this.renderSearchTableHeader();
+        this.renderSearchRows();
+      });
+      this.colsBarEl.appendChild(btn);
+    }
+  }
+
+  private getExtraDisplayFieldKeys(): string[] {
+    const standardCols = new Set([
+      'mass_stars',
+      'sfr',
+      'mass',
+      'mass_gas',
+      'mass_bhs',
+      'halfmassrad_stars',
+      'vmax',
+      'gasmetallicity',
+      'len_gas',
+      'len_stars',
+      'grnr',
+      'primary_flag',
+    ]);
+    const keys: string[] = [];
+    for (const f of this.activeFilters) {
+      if (!standardCols.has(f.field) && !keys.includes(f.field)) {
+        keys.push(f.field);
+      }
+    }
+    return keys.slice(0, 3);
+  }
+
+  private getActiveColumns(): Array<{ id: string; html: string }> {
+    const cols: Array<{ id: string; html: string }> = [
+      { id: 'id', html: 'SubhaloID' },
+      { id: 'log_mstar', html: formatMathHtml('log M*') },
+      { id: 'sfr', html: 'SFR' },
+    ];
+    for (const opt of OPTIONAL_COLUMNS) {
+      if (this.visibleOptionalCols.has(opt.id)) {
+        cols.push({ id: opt.id, html: formatMathHtml(opt.label) });
+      }
+    }
+    for (const extraKey of this.getExtraDisplayFieldKeys()) {
+      const spec = this.getFieldSpec(extraKey);
+      cols.push({ id: `extra:${extraKey}`, html: formatMathHtml(spec?.short_label ?? extraKey) });
+    }
+    cols.push({ id: 'cache', html: 'Cache' });
+    cols.push({ id: 'action', html: 'Action' });
+    return cols;
+  }
+
+  private renderSearchTableHeader(): void {
+    const cols = this.getActiveColumns();
+    this.searchTableHeadEl.innerHTML = `<tr>${cols
+      .map((c) => `<th${c.id === 'action' ? ' class="tng-col-act"' : ''}>${c.html}</th>`)
+      .join('')}</tr>`;
   }
 
   private cleanApiKeyInput(raw: string): string {
@@ -613,6 +1310,8 @@ export class TngApiTab {
     this.fetchTreeBtn.disabled = busy;
     this.searchBtn.disabled = busy;
     this.verifyKeyBtn.disabled = busy;
+    this.prevPageBtn.disabled = busy || this.pageOffset <= 0;
+    this.nextPageBtn.disabled = busy || this.pageOffset + this.searchRows.length >= this.totalCount;
   }
 
   private setKeyStatus(
@@ -689,36 +1388,35 @@ export class TngApiTab {
     return Number.isFinite(n) ? n : undefined;
   }
 
-  private async runSearch(): Promise<void> {
+  private async runSearch(offset = 0): Promise<void> {
     if (this.busy) return;
     const sim = this.getSelectedSim();
     const snap = this.getSelectedSnap();
-
-    const logMstarMin = this.parseOptionalNum(this.mstarMinInput);
-    const logMstarMax = this.parseOptionalNum(this.mstarMaxInput);
-    const sfrMin = this.parseOptionalNum(this.sfrMinInput);
+    const orderBy = `${this.sortDesc ? '-' : ''}${this.sortField || 'mass_stars'}`;
 
     this.setBusy(true);
     this.searchCountEl.textContent = 'Querying TNG API...';
-    this.setStatus(`Searching ${sim} Snap ${snap} subhalos...`, 'loading');
+    this.setStatus(`Searching ${sim} Snap ${snap} subhalos (${this.activeFilters.length} filters)...`, 'loading');
 
     try {
       const res = await searchTngSubhalos(
         {
           sim,
           snap,
-          log_mstar_min: logMstarMin,
-          log_mstar_max: logMstarMax,
-          sfr_min: sfrMin,
-          primary_only: this.primaryOnlyCheckbox.checked,
-          limit: 20,
-          order_by: '-mass_stars',
+          filters: this.activeFilters,
+          limit: this.pageLimit,
+          offset,
+          order_by: orderBy,
         },
         this.getSessionApiKey(),
       );
       this.searchRows = res.results;
+      this.totalCount = res.count;
+      this.pageOffset = res.offset ?? offset;
       this.searchCountEl.textContent = `${res.results.length} shown (${res.count.toLocaleString('en-US')} total) | ${formatLatency(res.elapsed_ms)}`;
+      this.renderSearchTableHeader();
       this.renderSearchRows();
+      this.renderPagination();
       this.setStatus(
         `Found ${res.count.toLocaleString('en-US')} subhalos in ${sim} Snap ${snap} (${formatLatency(res.elapsed_ms)}).`,
         'success',
@@ -732,20 +1430,37 @@ export class TngApiTab {
     }
   }
 
+  private renderPagination(): void {
+    if (this.totalCount === 0 || this.searchRows.length === 0) {
+      this.paginationBarEl.hidden = true;
+      return;
+    }
+    const start = this.pageOffset + 1;
+    const end = this.pageOffset + this.searchRows.length;
+    this.paginationBarEl.hidden = false;
+    this.paginationInfoEl.textContent = `Showing ${start.toLocaleString('en-US')}-${end.toLocaleString('en-US')} of ${this.totalCount.toLocaleString('en-US')}`;
+    this.prevPageBtn.disabled = this.busy || this.pageOffset <= 0;
+    this.nextPageBtn.disabled = this.busy || end >= this.totalCount;
+  }
+
   private syncSearchCacheFlags(): void {
-    const cachedKeys = new Set(
-      this.cachedCutouts.map((c) => `${c.sim}:${c.snap}:${c.subhalo_id}`),
-    );
+    const cachedByKey = new Map<string, CachedTngCutout>();
+    for (const c of this.cachedCutouts) {
+      cachedByKey.set(`${c.sim}:${c.snap}:${c.subhalo_id}`, c);
+    }
     for (const row of this.searchRows) {
-      row.cached = cachedKeys.has(`${row.sim}:${row.snap}:${row.id}`);
+      const hit = cachedByKey.get(`${row.sim}:${row.snap}:${row.id}`);
+      row.cached = Boolean(hit);
+      row.cached_preset = hit?.fields_preset ?? null;
     }
   }
 
   private renderSearchRows(): void {
+    const cols = this.getActiveColumns();
     this.searchTableBodyEl.innerHTML = '';
     if (this.searchRows.length === 0) {
       const tr = document.createElement('tr');
-      tr.innerHTML = `<td colspan="5" class="tng-table-empty">No subhalos matched these filters. Try widening log M* or clearing SFR min.</td>`;
+      tr.innerHTML = `<td colspan="${cols.length}" class="tng-table-empty">No subhalos matched these filters. Try widening bounds or choosing another science preset.</td>`;
       this.searchTableBodyEl.appendChild(tr);
       return;
     }
@@ -755,27 +1470,69 @@ export class TngApiTab {
       const tr = document.createElement('tr');
       tr.dataset.tngSubhaloId = String(row.id);
 
-      const mstarText =
-        row.log_mstar !== null
-          ? formatMass(row.log_mstar)
-          : row.mass_log_msun !== null
-            ? `${formatMass(row.mass_log_msun)} (tot)`
-            : 'N/A';
+      const cellsHtml = cols
+        .map((col) => {
+          if (col.id === 'id') {
+            return `<td class="mono tng-id-cell">${row.id}</td>`;
+          }
+          if (col.id === 'log_mstar') {
+            const mstarText =
+              row.log_mstar !== null
+                ? formatMass(row.log_mstar)
+                : row.mass_log_msun !== null
+                  ? `${formatMass(row.mass_log_msun)} (tot)`
+                  : 'N/A';
+            return `<td class="mono">${escapeHtml(mstarText)}</td>`;
+          }
+          if (col.id === 'sfr') {
+            return `<td class="mono">${escapeHtml(formatSfr(row.sfr))}</td>`;
+          }
+          if (col.id === 'log_mtot') {
+            return `<td class="mono">${escapeHtml(formatMass(row.log_mtot ?? row.mass_log_msun))}</td>`;
+          }
+          if (col.id === 'log_mgas') {
+            return `<td class="mono">${escapeHtml(formatMass(row.log_mgas))}</td>`;
+          }
+          if (col.id === 'log_mbh') {
+            return `<td class="mono">${escapeHtml(formatMass(row.log_mbh))}</td>`;
+          }
+          if (col.id === 'halfmassrad_stars') {
+            return `<td class="mono">${escapeHtml(formatNumericValue(row.halfmassrad_stars, 'float'))}</td>`;
+          }
+          if (col.id === 'vmax') {
+            return `<td class="mono">${escapeHtml(formatNumericValue(row.vmax, 'float'))}</td>`;
+          }
+          if (col.id === 'gasmetallicity') {
+            return `<td class="mono">${escapeHtml(formatNumericValue(row.gasmetallicity, 'float'))}</td>`;
+          }
+          if (col.id === 'counts') {
+            const text =
+              row.len_gas !== null && row.len_gas !== undefined
+                ? `${formatCompactCount(row.len_gas)} / ${formatCompactCount(row.len_stars)}`
+                : 'N/A';
+            return `<td class="mono">${escapeHtml(text)}</td>`;
+          }
+          if (col.id === 'grnr') {
+            return `<td class="mono">${row.grnr !== null && row.grnr !== undefined ? String(row.grnr) : 'N/A'}</td>`;
+          }
+          if (col.id.startsWith('extra:')) {
+            const key = col.id.slice('extra:'.length);
+            const spec = this.getFieldSpec(key);
+            const val = row.extra_fields ? row.extra_fields[key] : undefined;
+            return `<td class="mono">${escapeHtml(formatNumericValue(val, spec?.value_kind))}</td>`;
+          }
+          if (col.id === 'cache') {
+            if (!row.cached) {
+              return `<td><span class="tng-cache-pill">API</span></td>`;
+            }
+            const tag = row.cached_preset === 'gas_only' ? 'SSD Gas' : 'SSD';
+            return `<td><span class="tng-cache-pill is-hit">${tag}</span></td>`;
+          }
+          return `<td class="tng-col-act"><button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-row-open">Open</button></td>`;
+        })
+        .join('');
 
-      const cachePill = row.cached
-        ? `<span class="tng-cache-pill is-hit">SSD</span>`
-        : `<span class="tng-cache-pill">API</span>`;
-
-      tr.innerHTML = `
-        <td class="mono tng-id-cell">${row.id}</td>
-        <td class="mono">${escapeHtml(mstarText)}</td>
-        <td class="mono">${escapeHtml(formatSfr(row.sfr))}</td>
-        <td>${cachePill}</td>
-        <td class="tng-col-act">
-          <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-row-open">Open</button>
-        </td>
-      `;
-
+      tr.innerHTML = cellsHtml;
       tr.querySelector<HTMLButtonElement>('[data-action="tng-row-open"]')?.addEventListener(
         'click',
         () => {
@@ -790,15 +1547,25 @@ export class TngApiTab {
     this.searchTableBodyEl.appendChild(frag);
   }
 
-  private async fetchAndOpenSubhalo(sim: string, snap: number, subhaloId: number): Promise<void> {
+  private async fetchAndOpenSubhalo(
+    sim: string,
+    snap: number,
+    subhaloId: number,
+    presetOverride?: 'standard' | 'full' | 'gas_only',
+    forceRefresh = false,
+  ): Promise<void> {
     if (this.busy) return;
-    const preset = (this.fieldsPresetSelect.value || 'standard') as
-      | 'standard'
-      | 'full'
-      | 'gas_only';
+    const preset =
+      presetOverride ??
+      ((this.fieldsPresetSelect.value || 'standard') as 'standard' | 'full' | 'gas_only');
 
     this.setBusy(true);
-    this.setStatus(`Fetching cutout.hdf5 for ${sim} Snap ${snap} Subhalo ${subhaloId}...`, 'loading');
+    this.setStatus(
+      forceRefresh
+        ? `Re-fetching cutout.hdf5 (${preset}) for ${sim} Snap ${snap} Subhalo ${subhaloId}...`
+        : `Fetching cutout.hdf5 for ${sim} Snap ${snap} Subhalo ${subhaloId}...`,
+      'loading',
+    );
 
     try {
       const res: TngFetchCutoutResponse = await fetchTngCutout(
@@ -807,6 +1574,7 @@ export class TngApiTab {
           snap,
           subhalo_id: subhaloId,
           fields_preset: preset,
+          force_refresh: forceRefresh,
           auto_open: true,
         },
         this.getSessionApiKey(),
@@ -814,7 +1582,7 @@ export class TngApiTab {
 
       const summary = res.cached
         ? `Loaded from SSD cache in ${formatLatency(res.elapsed_ms)} (${formatBytes(res.bytes)}). Opening in 3D...`
-        : `Downloaded ${formatBytes(res.bytes)} and cached on SSD in ${formatLatency(res.elapsed_ms)}. Opening in 3D...`;
+        : `Downloaded ${formatBytes(res.bytes)} (${res.fields_preset}) and cached on SSD in ${formatLatency(res.elapsed_ms)}. Opening in 3D...`;
       this.setStatus(summary, 'success');
 
       await this.refreshMetadata();
@@ -887,18 +1655,43 @@ export class TngApiTab {
           ? ` | log M* ${item.meta.log_mstar.toFixed(2)}`
           : '';
       const mpbBadge = item.has_mpb ? `<span class="tng-mpb-badge">MPB</span>` : '';
+      const presetInfo = presetBadgeMeta(
+        item.fields_preset ?? item.meta?.fields_preset,
+        item.sim,
+        item.has_stars ?? item.meta?.has_stars,
+      );
+      const presetBadge = `<span class="tng-preset-badge ${presetInfo.cls}">${escapeHtml(presetInfo.label)}</span>`;
+      const showRefetchStars =
+        presetInfo.isGasOnly &&
+        !item.sim.endsWith('-Dark') &&
+        item.meta?.len_stars !== 0;
+      const refetchBtnHtml = showRefetchStars
+        ? `<button type="button" class="tng-refetch-stars-btn" data-action="tng-refetch-stars" title="Re-fetch this cutout with Gas + Stars + BH (Standard preset)">Re-fetch w/ Stars</button>`
+        : '';
 
       chip.innerHTML = `
         <div class="tng-cached-chip-meta">
           <span class="tng-cached-sim">${escapeHtml(item.sim)}</span>
           <span class="mono tng-cached-sub">Snap ${item.snap} / Sub ${item.subhalo_id}</span>
+          ${presetBadge}
           ${mpbBadge}
         </div>
         <div class="tng-cached-chip-right">
           <span class="mono tng-cached-size">${escapeHtml(formatBytes(item.size_bytes))}${escapeHtml(mstarBit)}</span>
+          ${refetchBtnHtml}
           <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-open-cached">Open</button>
         </div>
       `;
+
+      chip.querySelector<HTMLButtonElement>('[data-action="tng-refetch-stars"]')?.addEventListener(
+        'click',
+        () => {
+          uisfx.play('select');
+          this.subhaloIdInput.value = String(item.subhalo_id);
+          this.fieldsPresetSelect.value = 'standard';
+          void this.fetchAndOpenSubhalo(item.sim, item.snap, item.subhalo_id, 'standard', true);
+        },
+      );
 
       chip.querySelector<HTMLButtonElement>('[data-action="tng-open-cached"]')?.addEventListener(
         'click',
