@@ -1,0 +1,861 @@
+//! Rayon-Parallel 2D Multi-Messenger Sky Projection Map Engine.
+//!
+//! Deposits unstructured 3D simulation gas cells (`GasSnapshot` `CGS1 v3`) onto a calibrated FP64
+//! 2D projection grid via mass- and integral-conserving normalized M4 cubic-spline kernel splatting:
+//!
+//! $$\mathrm{map}[p] = \frac{1}{dA_{\rm pix}} \sum_i (f_i\, V_i)\, W_i(p), \qquad \sum_p W_i(p) = 1$$
+//!
+//! guaranteeing that:
+//! 1. $\sum_p \mathrm{map}[p]\, dA_{\rm pix} = \sum_i f_i V_i$ (exact 3D volume integral conservation), and
+//! 2. Uniform slabs and pixel centers match closed-form & 3D SALSA sightline integrals!
+//!
+//! Supports 9 calibrated physical observables:
+//! 1. `XraySoftSb` (`0.5-2.0 keV` X-ray Surface Brightness [erg s^-1 cm^-2 arcmin^-2])
+//! 2. `XrayHardSb` (`2.0-10.0 keV` X-ray Surface Brightness [erg s^-1 cm^-2 arcmin^-2])
+//! 3. `Tsl` (Mazzotta+04 Spectroscopic-Like Temperature [keV])
+//! 4. `ComptonY` (Thermal SZ Compton-y [dimensionless], plus aperture-integrated $Y_{500}$ [kpc^2])
+//! 5. `Ksz` (Kinetic SZ $\Delta T_{\rm kSZ}$ [uK], signed diverging)
+//! 6. `FrbDm` (FRB Dispersion Measure DM [pc cm^-3])
+//! 7. `FaradayRm` (Faraday Rotation Measure RM [rad m^-2], signed diverging)
+//! 8. `HiColumn` (Neutral Hydrogen $N_{\rm HI}$ [cm^-2])
+//! 9. `HiMoment1` (HI 21 cm Intensity-Weighted Velocity Moment-1 [km s^-1], signed diverging)
+
+use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
+use crate::snapshot::GasSnapshot;
+use crate::xray::{
+    cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC3_TO_CM3,
+    KPC_TO_CM, K_B_ERG_K, K_B_KEV_K, TSL_T_MIN_K, XRAY_T_MIN_K,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::time::Instant;
+
+// Exact multi-messenger constants matching `crate::raycast`.
+const KPC_TO_PC: f64 = 1000.0;
+const SIGMA_T_CM2: f64 = 6.652_458_732_1e-25;
+const ME_C2_ERG: f64 = 8.187_105_776_9e-7;
+const C_CMS: f64 = 2.997_924_58e10;
+const T_CMB_K: f64 = 2.725_48;
+const RM_PREFACTOR: f64 = 0.8119;
+const MAX_KERNEL_RADIUS_PIX: i32 = 24;
+
+/// Calibrated physical sky-projection observables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionMapKind {
+    XraySoftSb,
+    XrayHardSb,
+    Tsl,
+    ComptonY,
+    Ksz,
+    FrbDm,
+    FaradayRm,
+    HiColumn,
+    HiMoment1,
+}
+
+impl ProjectionMapKind {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "xray_soft" | "xray_soft_sb" | "sx_soft" => Some(Self::XraySoftSb),
+            "xray_hard" | "xray_hard_sb" | "sx_hard" => Some(Self::XrayHardSb),
+            "t_sl" | "tsl" | "mazzotta_tsl" => Some(Self::Tsl),
+            "compton_y" | "tsz" | "y" => Some(Self::ComptonY),
+            "ksz" | "ksz_dt" | "dt_ksz" => Some(Self::Ksz),
+            "frb_dm" | "dm" => Some(Self::FrbDm),
+            "faraday_rm" | "rm" => Some(Self::FaradayRm),
+            "hi_column" | "nhi" | "n_hi" | "hi" => Some(Self::HiColumn),
+            "hi_moment1" | "hi_v1" | "v1_hi" | "moment1" => Some(Self::HiMoment1),
+            _ => None,
+        }
+    }
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::XraySoftSb => "xray_soft",
+            Self::XrayHardSb => "xray_hard",
+            Self::Tsl => "t_sl",
+            Self::ComptonY => "compton_y",
+            Self::Ksz => "ksz",
+            Self::FrbDm => "frb_dm",
+            Self::FaradayRm => "faraday_rm",
+            Self::HiColumn => "hi_column",
+            Self::HiMoment1 => "hi_moment1",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::XraySoftSb => "Soft X-Ray SB (0.5-2 keV)",
+            Self::XrayHardSb => "Hard X-Ray SB (2-10 keV)",
+            Self::Tsl => "Mazzotta T_sl",
+            Self::ComptonY => "tSZ Compton-y",
+            Self::Ksz => "Kinetic SZ ΔT_kSZ",
+            Self::FrbDm => "FRB Dispersion Measure",
+            Self::FaradayRm => "Faraday Rotation Measure",
+            Self::HiColumn => "HI 21 cm Column N_HI",
+            Self::HiMoment1 => "HI Velocity Moment-1",
+        }
+    }
+
+    pub const fn fits_bunit(self) -> &'static str {
+        match self {
+            Self::XraySoftSb | Self::XrayHardSb => "erg s^-1 cm^-2 arcmin^-2",
+            Self::Tsl => "keV",
+            Self::ComptonY => "dimensionless",
+            Self::Ksz => "uK",
+            Self::FrbDm => "pc cm^-3",
+            Self::FaradayRm => "rad m^-2",
+            Self::HiColumn => "cm^-2",
+            Self::HiMoment1 => "km s^-1",
+        }
+    }
+
+    pub const fn is_diverging(self) -> bool {
+        matches!(self, Self::Ksz | Self::FaradayRm | Self::HiMoment1)
+    }
+
+    /// True if this map is a ratio of two weighted projections (`num / den`).
+    const fn is_ratio(self) -> bool {
+        matches!(self, Self::Tsl | Self::HiMoment1)
+    }
+}
+
+/// Orthonormal 3D projection camera basis `(right, up, los)`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ProjectionCamera {
+    pub right: [f64; 3],
+    pub up: [f64; 3],
+    pub los: [f64; 3],
+    pub view_label: &'static str,
+}
+
+fn vec_norm(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+fn vec_normalize(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    let n = vec_norm(v);
+    if n > 1e-12 && n.is_finite() {
+        [v[0] / n, v[1] / n, v[2] / n]
+    } else {
+        fallback
+    }
+}
+
+fn vec_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn vec_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+impl ProjectionCamera {
+    /// Construct a guaranteed right-handed orthonormal basis from `(right, up, los)`.
+    pub fn from_basis(right: [f64; 3], up: [f64; 3], los: [f64; 3], view_label: &'static str) -> Self {
+        let l = vec_normalize(los, [0.0, 0.0, 1.0]);
+        let r_dot = vec_dot(right, l);
+        let r_orth = [
+            right[0] - r_dot * l[0],
+            right[1] - r_dot * l[1],
+            right[2] - r_dot * l[2],
+        ];
+        let fallback_r = if l[2].abs() < 0.9 {
+            vec_normalize(vec_cross([0.0, 0.0, 1.0], l), [1.0, 0.0, 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        let r = vec_normalize(r_orth, fallback_r);
+        let mut u = vec_normalize(vec_cross(l, r), [0.0, 1.0, 0.0]);
+        if vec_dot(u, up) < 0.0 {
+            u = [-u[0], -u[1], -u[2]];
+        }
+        Self {
+            right: r,
+            up: u,
+            los: l,
+            view_label,
+        }
+    }
+
+    /// Resolve a standard named view (`"face"`, `"edge"`, `"xy"`, `"xz"`, `"yz"`) for a snapshot.
+    pub fn from_view_name(snapshot: &GasSnapshot, view: &str) -> Self {
+        let xh = snapshot.meta.xhat;
+        let yh = snapshot.meta.yhat;
+        let lh = snapshot.meta.lhat;
+        match view.trim().to_ascii_lowercase().as_str() {
+            "edge" | "edge-on" | "edge_on" => {
+                Self::from_basis(xh, lh, [-yh[0], -yh[1], -yh[2]], "edge")
+            }
+            "xy" => Self::from_basis([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], "xy"),
+            "xz" => Self::from_basis([1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], "xz"),
+            "yz" => Self::from_basis([0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], "yz"),
+            _ => Self::from_basis(xh, yh, lh, "face"),
+        }
+    }
+}
+
+/// Request parameters for 2D sky projection bundle computation.
+#[derive(Debug, Clone)]
+pub struct ProjectionConfig {
+    pub maps: Vec<ProjectionMapKind>,
+    pub size: usize,
+    pub half_extent_kpc: f64,
+    pub camera: ProjectionCamera,
+}
+
+/// Single calibrated 2D sky projection map.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectedMap {
+    pub kind: String,
+    pub label: String,
+    pub unit: String,
+    pub diverging: bool,
+    pub width: usize,
+    pub height: usize,
+    pub min: f64,
+    pub max: f64,
+    pub p5: f64,
+    pub p99: f64,
+    /// Row-major (`y * width + x`) calibrated physical pixel values.
+    pub values: Vec<f32>,
+}
+
+/// Complete multi-messenger 2D projection bundle result with global cluster/halo integrals.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectionBundleResult {
+    pub snapshot_name: String,
+    pub num_cells: usize,
+    pub size: usize,
+    pub view: String,
+    pub half_extent_kpc: f64,
+    pub pixel_scale_kpc: f64,
+    pub redshift: f64,
+    pub rvir_kpc: f64,
+    pub r500_kpc: f64,
+    pub has_bfield: bool,
+    pub lx_soft_erg_s: f64,
+    pub lx_hard_erg_s: f64,
+    pub y500_kpc2: f64,
+    pub t_sl_global_kev: f64,
+    pub maps: Vec<ProjectedMap>,
+    pub elapsed_ms: f64,
+}
+
+/// Scale-invariant $O(N)$ percentile limits working accurately across arbitrary physical
+/// magnitudes (including X-ray surface brightness $\sim 10^{-16}\text{--}10^{-10}$).
+fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f64) -> (f64, f64) {
+    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return (0.0, 0.0);
+    }
+    if finite.len() == 1 {
+        let v = finite[0] as f64;
+        return (v, v);
+    }
+    let last = finite.len() - 1;
+    let idx_lo = ((lo_pct.clamp(0.0, 100.0) / 100.0) * (last as f64)).round() as usize;
+    let idx_hi = ((hi_pct.clamp(lo_pct, 100.0) / 100.0) * (last as f64)).round() as usize;
+    let idx_lo = idx_lo.min(last);
+    let idx_hi = idx_hi.min(last);
+    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(Ordering::Equal);
+    let (_, &mut z1, right) = finite.select_nth_unstable_by(idx_lo, cmp);
+    let z2 = if idx_hi <= idx_lo {
+        z1
+    } else {
+        let rel_hi = idx_hi - idx_lo - 1;
+        let (_, &mut hi_val, _) = right.select_nth_unstable_by(rel_hi, cmp);
+        hi_val
+    };
+    (z1 as f64, z2 as f64)
+}
+
+/// 2D M4 cubic B-spline kernel on normalized radius `q = r / r_max in [0, 1]`.
+#[inline]
+fn m4_kernel_weight(q: f64) -> f64 {
+    if q >= 1.0 {
+        0.0
+    } else if q < 0.5 {
+        1.0 - 6.0 * q * q + 6.0 * q * q * q
+    } else {
+        let omq = 1.0 - q;
+        2.0 * omq * omq * omq
+    }
+}
+
+/// Compute one or more 2D multi-messenger sky projection maps in a single `rayon`-parallel pass
+/// over all gas cells in `snapshot`.
+pub fn project_multi_messenger_maps(
+    snapshot: &GasSnapshot,
+    cfg: &ProjectionConfig,
+) -> ProjectionBundleResult {
+    let t0 = Instant::now();
+    let size = cfg.size.clamp(32, 512);
+    let n_pix = size * size;
+    let half_ext = if cfg.half_extent_kpc.is_finite() && cfg.half_extent_kpc > 0.0 {
+        cfg.half_extent_kpc
+    } else {
+        (snapshot.meta.rvir_kpc * 1.15).max(snapshot.meta.box_size_kpc * 0.5).max(1.0)
+    };
+    let pix_kpc = (2.0 * half_ext) / (size as f64);
+    let pix_area_kpc2 = pix_kpc * pix_kpc;
+    let inv_pix_kpc = 1.0 / pix_kpc;
+    let inv_pix_area = 1.0 / pix_area_kpc2;
+
+    let maps_req = if cfg.maps.is_empty() {
+        vec![
+            ProjectionMapKind::XraySoftSb,
+            ProjectionMapKind::ComptonY,
+            ProjectionMapKind::FrbDm,
+            ProjectionMapKind::FaradayRm,
+        ]
+    } else {
+        cfg.maps.clone()
+    };
+    let n_maps = maps_req.len();
+
+    let center = snapshot.meta.center_kpc;
+    let right = cfg.camera.right;
+    let up = cfg.camera.up;
+    let los = cfg.camera.los;
+    let z = snapshot.meta.redshift.max(0.0);
+    let inv_1pz = 1.0 / (1.0 + z);
+    let inv_1pz2 = inv_1pz * inv_1pz;
+    let sb_prefactor = 1.0 / (4.0 * std::f64::consts::PI * (1.0 + z).powi(4) * ARCMIN2_PER_SR);
+    let tsz_prefactor = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K;
+    let ksz_prefactor = -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * T_CMB_K * 1.0e6;
+    let has_bfield = snapshot.has_bfield();
+    let r500_kpc = (0.65 * snapshot.meta.rvir_kpc).max(1e-3);
+    let r500_sq = r500_kpc * r500_kpc;
+
+    // Track which maps need denominator grids (ratio fields: T_sl, HI Moment-1)
+    let ratio_slots: Vec<Option<usize>> = {
+        let mut idx = 0usize;
+        maps_req
+            .iter()
+            .map(|m| {
+                if m.is_ratio() {
+                    let cur = idx;
+                    idx += 1;
+                    Some(cur)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+    let n_ratios = ratio_slots.iter().filter(|s| s.is_some()).count();
+
+    struct ThreadAcc {
+        num_grids: Vec<Vec<f64>>,
+        den_grids: Vec<Vec<f64>>,
+        lx_soft: f64,
+        lx_hard: f64,
+        y500_3d: f64,
+        tsl_num_global: f64,
+        tsl_den_global: f64,
+    }
+
+    let make_acc = || ThreadAcc {
+        num_grids: (0..n_maps).map(|_| vec![0.0_f64; n_pix]).collect(),
+        den_grids: (0..n_ratios).map(|_| vec![0.0_f64; n_pix]).collect(),
+        lx_soft: 0.0,
+        lx_hard: 0.0,
+        y500_3d: 0.0,
+        tsl_num_global: 0.0,
+        tsl_den_global: 0.0,
+    };
+
+    let acc = (0..snapshot.len())
+        .into_par_iter()
+        .fold(make_acc, |mut a, i| {
+            let dx = snapshot.x_kpc[i] as f64 - center[0];
+            let dy = snapshot.y_kpc[i] as f64 - center[1];
+            let dz = snapshot.z_kpc[i] as f64 - center[2];
+            let r2_3d = dx * dx + dy * dy + dz * dz;
+
+            let nh = (snapshot.nh_cm3[i] as f64).max(0.0);
+            let ne = snapshot.electron_density(i);
+            let temp_k = (snapshot.temp_k[i] as f64).max(0.0);
+            let z_met = (snapshot.metallicity_zsun[i] as f64).max(0.0);
+            let x_hi = (snapshot.x_hi[i] as f64).clamp(0.0, 1.0);
+            let vol_kpc3 = cell_volume_kpc3(snapshot, i);
+            let vol_cm3 = vol_kpc3 * KPC3_TO_CM3;
+
+            // Global halo/cluster physical integrals
+            let eps_soft = if temp_k >= XRAY_T_MIN_K {
+                ne * nh * xray_cooling_soft_cgs(temp_k, z_met)
+            } else {
+                0.0
+            };
+            let eps_hard = if temp_k >= XRAY_T_MIN_K {
+                ne * nh * xray_cooling_hard_cgs(temp_k, z_met)
+            } else {
+                0.0
+            };
+            a.lx_soft += eps_soft * vol_cm3;
+            a.lx_hard += eps_hard * vol_cm3;
+            if temp_k >= TSL_T_MIN_K {
+                let w_sl = ne * nh * temp_k.powf(-0.75) * vol_kpc3;
+                a.tsl_num_global += w_sl * (temp_k * K_B_KEV_K);
+                a.tsl_den_global += w_sl;
+            }
+            let y_integrand_kpc2 = tsz_prefactor * ne * temp_k * (vol_kpc3 * KPC_TO_CM);
+            if r2_3d <= r500_sq {
+                a.y500_3d += y_integrand_kpc2;
+            }
+
+            // Project centroid into 2D sky coordinates (u, v) in [-half_ext, +half_ext]
+            let u = dx * right[0] + dy * right[1] + dz * right[2];
+            let v = dx * up[0] + dy * up[1] + dz * up[2];
+            let h_kpc = (snapshot.hsml_kpc[i] as f64).max(0.5 * pix_kpc);
+            let r_max_kpc = (2.0 * h_kpc)
+                .max(1.35 * pix_kpc)
+                .min((MAX_KERNEL_RADIUS_PIX as f64) * pix_kpc);
+
+            // Cull cells completely outside projection viewport + kernel support
+            if u + r_max_kpc < -half_ext
+                || u - r_max_kpc > half_ext
+                || v + r_max_kpc < -half_ext
+                || v - r_max_kpc > half_ext
+            {
+                return a;
+            }
+
+            let px_f = (u + half_ext) * inv_pix_kpc - 0.5;
+            let py_f = (v + half_ext) * inv_pix_kpc - 0.5;
+            let r_pix = (r_max_kpc * inv_pix_kpc).ceil() as i32;
+            let cx = px_f.round() as i32;
+            let cy = py_f.round() as i32;
+            let inv_r_max_pix = pix_kpc / r_max_kpc;
+
+            // Compute full-stencil kernel normalization BEFORE viewport clipping so boundary cells
+            // never pile up artificially on edge pixels while interior cells satisfy sum W_i(p) == 1.
+            let mut w_sum = 0.0_f64;
+            for oy in -r_pix..=r_pix {
+                let dy_p = (cy + oy) as f64 - py_f;
+                let dy2 = dy_p * dy_p;
+                for ox in -r_pix..=r_pix {
+                    let dx_p = (cx + ox) as f64 - px_f;
+                    let q = (dx_p * dx_p + dy2).sqrt() * inv_r_max_pix;
+                    w_sum += m4_kernel_weight(q);
+                }
+            }
+            if w_sum <= 1e-18 {
+                return a;
+            }
+            let inv_w_sum_area = inv_pix_area / w_sum;
+
+            // Precompute per-map integrated quantity `f_i * V_i` (divided by pix_area on deposit)
+            let v_los = (snapshot.vx_kms[i] as f64) * los[0]
+                + (snapshot.vy_kms[i] as f64) * los[1]
+                + (snapshot.vz_kms[i] as f64) * los[2];
+            let b_par = if has_bfield {
+                let b = snapshot.b_field_ug(i);
+                b[0] * los[0] + b[1] * los[1] + b[2] * los[2]
+            } else {
+                0.0
+            };
+
+            let mut vals_num = [0.0_f64; 12];
+            let mut vals_den = [0.0_f64; 12];
+            for (m_idx, &kind) in maps_req.iter().enumerate().take(12) {
+                match kind {
+                    ProjectionMapKind::XraySoftSb => {
+                        vals_num[m_idx] = eps_soft * (vol_kpc3 * KPC_TO_CM) * sb_prefactor;
+                    }
+                    ProjectionMapKind::XrayHardSb => {
+                        vals_num[m_idx] = eps_hard * (vol_kpc3 * KPC_TO_CM) * sb_prefactor;
+                    }
+                    ProjectionMapKind::Tsl => {
+                        if temp_k >= TSL_T_MIN_K {
+                            let w_sl = ne * nh * temp_k.powf(-0.75) * vol_kpc3;
+                            vals_num[m_idx] = w_sl * (temp_k * K_B_KEV_K);
+                            if let Some(r_idx) = ratio_slots[m_idx] {
+                                vals_den[r_idx] = w_sl;
+                            }
+                        }
+                    }
+                    ProjectionMapKind::ComptonY => {
+                        vals_num[m_idx] = y_integrand_kpc2;
+                    }
+                    ProjectionMapKind::Ksz => {
+                        vals_num[m_idx] = ksz_prefactor * ne * v_los * (vol_kpc3 * KPC_TO_CM);
+                    }
+                    ProjectionMapKind::FrbDm => {
+                        vals_num[m_idx] = ne * inv_1pz * (vol_kpc3 * KPC_TO_PC);
+                    }
+                    ProjectionMapKind::FaradayRm => {
+                        vals_num[m_idx] =
+                            RM_PREFACTOR * ne * b_par * inv_1pz2 * (vol_kpc3 * KPC_TO_PC);
+                    }
+                    ProjectionMapKind::HiColumn => {
+                        vals_num[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM);
+                    }
+                    ProjectionMapKind::HiMoment1 => {
+                        let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM);
+                        vals_num[m_idx] = w_hi * v_los;
+                        if let Some(r_idx) = ratio_slots[m_idx] {
+                            vals_den[r_idx] = w_hi;
+                        }
+                    }
+                }
+            }
+
+            let ix_min = (cx - r_pix).max(0);
+            let ix_max = (cx + r_pix).min((size as i32) - 1);
+            let iy_min = (cy - r_pix).max(0);
+            let iy_max = (cy + r_pix).min((size as i32) - 1);
+
+            for iy in iy_min..=iy_max {
+                let dy_p = (iy as f64) - py_f;
+                let dy2 = dy_p * dy_p;
+                let row_off = (iy as usize) * size;
+                for ix in ix_min..=ix_max {
+                    let dx_p = (ix as f64) - px_f;
+                    let q = (dx_p * dx_p + dy2).sqrt() * inv_r_max_pix;
+                    let w = m4_kernel_weight(q);
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    let coeff = w * inv_w_sum_area;
+                    let p_idx = row_off + (ix as usize);
+                    for m_idx in 0..n_maps.min(12) {
+                        a.num_grids[m_idx][p_idx] += vals_num[m_idx] * coeff;
+                    }
+                    for r_idx in 0..n_ratios.min(12) {
+                        a.den_grids[r_idx][p_idx] += vals_den[r_idx] * coeff;
+                    }
+                }
+            }
+
+            a
+        })
+        .reduce(make_acc, |mut a, b| {
+            for m in 0..n_maps {
+                for p in 0..n_pix {
+                    a.num_grids[m][p] += b.num_grids[m][p];
+                }
+            }
+            for r in 0..n_ratios {
+                for p in 0..n_pix {
+                    a.den_grids[r][p] += b.den_grids[r][p];
+                }
+            }
+            a.lx_soft += b.lx_soft;
+            a.lx_hard += b.lx_hard;
+            a.y500_3d += b.y500_3d;
+            a.tsl_num_global += b.tsl_num_global;
+            a.tsl_den_global += b.tsl_den_global;
+            a
+        });
+
+    let mut out_maps = Vec::with_capacity(n_maps);
+    for (m_idx, &kind) in maps_req.iter().enumerate() {
+        let mut values = Vec::with_capacity(n_pix);
+        if let Some(r_idx) = ratio_slots[m_idx] {
+            let num = &acc.num_grids[m_idx];
+            let den = &acc.den_grids[r_idx];
+            for p in 0..n_pix {
+                let d = den[p];
+                let v = if d > 1e-35 { num[p] / d } else { 0.0 };
+                values.push(v as f32);
+            }
+        } else {
+            for &v in &acc.num_grids[m_idx] {
+                values.push(v as f32);
+            }
+        }
+
+        let mut vmin = f64::INFINITY;
+        let mut vmax = f64::NEG_INFINITY;
+        for &v in &values {
+            let vf = v as f64;
+            if vf.is_finite() {
+                if vf < vmin {
+                    vmin = vf;
+                }
+                if vf > vmax {
+                    vmax = vf;
+                }
+            }
+        }
+        if !vmin.is_finite() || !vmax.is_finite() {
+            vmin = 0.0;
+            vmax = 0.0;
+        }
+        let (p5, p99) = scale_invariant_percentiles(&values, 5.0, 99.0);
+
+        out_maps.push(ProjectedMap {
+            kind: kind.id().to_string(),
+            label: kind.label().to_string(),
+            unit: kind.fits_bunit().to_string(),
+            diverging: kind.is_diverging(),
+            width: size,
+            height: size,
+            min: vmin,
+            max: vmax,
+            p5,
+            p99,
+            values,
+        });
+    }
+
+    let t_sl_global_kev = if acc.tsl_den_global > 0.0 {
+        acc.tsl_num_global / acc.tsl_den_global
+    } else {
+        0.0
+    };
+
+    ProjectionBundleResult {
+        snapshot_name: snapshot.meta.name.clone(),
+        num_cells: snapshot.len(),
+        size,
+        view: cfg.camera.view_label.to_string(),
+        half_extent_kpc: half_ext,
+        pixel_scale_kpc: pix_kpc,
+        redshift: z,
+        rvir_kpc: snapshot.meta.rvir_kpc,
+        r500_kpc,
+        has_bfield,
+        lx_soft_erg_s: acc.lx_soft,
+        lx_hard_erg_s: acc.lx_hard,
+        y500_kpc2: acc.y500_3d,
+        t_sl_global_kev,
+        maps: out_maps,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Export a single projected 2D map from a [`ProjectionBundleResult`] into a standards-compliant
+/// 2D FITS file with full WCS headers (`CTYPE1/2`, `CRPIX1/2`, `CRVAL1/2`, `CDELT1/2`, `CUNIT1/2`).
+pub fn export_projected_map_fits(bundle: &ProjectionBundleResult, map: &ProjectedMap) -> Vec<u8> {
+    let meta = ImageFitsMeta {
+        object: bundle.snapshot_name.clone(),
+        bunit: map.unit.clone(),
+        ctype1: "OFFSET-X".to_string(),
+        ctype2: "OFFSET-Y".to_string(),
+        cunit1: "kpc".to_string(),
+        cunit2: "kpc".to_string(),
+        crpix1: (map.width as f64 + 1.0) * 0.5,
+        crpix2: (map.height as f64 + 1.0) * 0.5,
+        crval1: 0.0,
+        crval2: 0.0,
+        cdelt1: bundle.pixel_scale_kpc,
+        cdelt2: bundle.pixel_scale_kpc,
+        redshift: bundle.redshift,
+        map_kind: map.kind.clone(),
+        view: bundle.view.clone(),
+    };
+    write_image_fits_2d(&map.values, map.width, map.height, &meta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raycast::{RaySpec, SpatialIndex};
+    use crate::snapshot::{SimFormat, SnapshotMeta};
+    use crate::xray::{MSUN_G, M_P_G, X_HYDROGEN};
+
+    /// Build a uniform 3D gas slab spanning [-half_xy, +half_xy]^2 x [-half_z, +half_z]
+    /// with exact physical cell masses `M_i = rho * V_cell`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_uniform_slab_snapshot(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        half_xy: f64,
+        half_z: f64,
+        nh: f64,
+        ne: f64,
+        temp_k: f64,
+        bz_ug: f64,
+        vz_kms: f64,
+    ) -> GasSnapshot {
+        let dx = (2.0 * half_xy) / (nx as f64);
+        let dy = (2.0 * half_xy) / (ny as f64);
+        let dz = (2.0 * half_z) / (nz as f64);
+        let vol_kpc3 = dx * dy * dz;
+        let rho_cgs = nh * M_P_G / X_HYDROGEN;
+        let mass_msun = (rho_cgs * vol_kpc3 * KPC3_TO_CM3) / MSUN_G;
+        let hsml = (dx.max(dy).max(dz) * 0.75) as f32;
+
+        let n = nx * ny * nz;
+        let mut x = Vec::with_capacity(n);
+        let mut y = Vec::with_capacity(n);
+        let mut z = Vec::with_capacity(n);
+        for kz in 0..nz {
+            let cz = -half_z + (kz as f64 + 0.5) * dz;
+            for ky in 0..ny {
+                let cy = -half_xy + (ky as f64 + 0.5) * dy;
+                for kx in 0..nx {
+                    let cx = -half_xy + (kx as f64 + 0.5) * dx;
+                    x.push(cx as f32);
+                    y.push(cy as f32);
+                    z.push(cz as f32);
+                }
+            }
+        }
+
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "uniform-slab-test".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 2.0 * half_xy,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: half_xy,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: x,
+            y_kpc: y,
+            z_kpc: z,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![vz_kms as f32; n],
+            nh_cm3: vec![nh as f32; n],
+            temp_k: vec![temp_k as f32; n],
+            metallicity_zsun: vec![0.5; n],
+            hsml_kpc: vec![hsml; n],
+            mass_msun: vec![mass_msun as f32; n],
+            x_hi: vec![1e-4; n],
+            bx_ug: vec![0.0; n],
+            by_ug: vec![0.0; n],
+            bz_ug: vec![bz_ug as f32; n],
+            ne_cm3: vec![ne as f32; n],
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn test_2d_projections_match_closed_form_and_salsa_sightline() {
+        let half_xy = 100.0;
+        let half_z = 50.0; // Total slab thickness L_z = 100 kpc
+        let length_kpc = 2.0 * half_z;
+        let nh = 1.0e-3;
+        let ne = 1.16e-3;
+        let temp_k = 3.5e7; // ~3.02 keV
+        let bz_ug = 4.2;
+        let vz_kms = 150.0;
+
+        let snap = build_uniform_slab_snapshot(
+            24, 24, 10, half_xy, half_z, nh, ne, temp_k, bz_ug, vz_kms,
+        );
+
+        let size = 64usize;
+        let cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::FrbDm,
+                ProjectionMapKind::FaradayRm,
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::Ksz,
+                ProjectionMapKind::Tsl,
+                ProjectionMapKind::XraySoftSb,
+                ProjectionMapKind::HiColumn,
+                ProjectionMapKind::HiMoment1,
+            ],
+            size,
+            half_extent_kpc: half_xy,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+        };
+
+        let bundle = project_multi_messenger_maps(&snap, &cfg);
+        assert_eq!(bundle.maps.len(), 8);
+
+        // Closed-form analytical integrals along z through thickness L_z = 100 kpc
+        let expected_dm = ne * (length_kpc * KPC_TO_PC);
+        let expected_rm = RM_PREFACTOR * ne * bz_ug * (length_kpc * KPC_TO_PC);
+        let expected_y = (SIGMA_T_CM2 / ME_C2_ERG) * K_B_ERG_K * ne * temp_k * (length_kpc * KPC_TO_CM);
+        let expected_ksz =
+            -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * T_CMB_K * 1.0e6 * ne * vz_kms * (length_kpc * KPC_TO_CM);
+        let expected_tsl = temp_k * K_B_KEV_K;
+        let expected_nhi = nh * 1e-4 * (length_kpc * KPC_TO_CM);
+
+        // Compare central pixel of each 2D map against BOTH closed-form AND exact 3D SALSA sightline!
+        let mid = size / 2;
+        let p_center = mid * size + mid;
+        let dm_pix = bundle.maps[0].values[p_center] as f64;
+        let rm_pix = bundle.maps[1].values[p_center] as f64;
+        let y_pix = bundle.maps[2].values[p_center] as f64;
+        let ksz_pix = bundle.maps[3].values[p_center] as f64;
+        let tsl_pix = bundle.maps[4].values[p_center] as f64;
+        let nhi_pix = bundle.maps[6].values[p_center] as f64;
+        let hi_v1_pix = bundle.maps[7].values[p_center] as f64;
+
+        let index = SpatialIndex::build(&snap);
+        let ray = index.cast_ray(
+            &snap,
+            &RaySpec {
+                origin_kpc: [0.0, 0.0, -half_z],
+                direction: [0.0, 0.0, 1.0],
+                length_kpc,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(0.0),
+            },
+        );
+
+        assert!(
+            ((dm_pix - expected_dm) / expected_dm).abs() < 0.02,
+            "DM mismatch: 2D={dm_pix}, analytic={expected_dm}"
+        );
+        assert!(
+            ((dm_pix - ray.multi_messenger.dm_pc_cm3) / ray.multi_messenger.dm_pc_cm3).abs() < 0.02,
+            "DM 2D vs SALSA mismatch: 2D={dm_pix}, SALSA={}",
+            ray.multi_messenger.dm_pc_cm3
+        );
+        assert!(
+            ((rm_pix - expected_rm) / expected_rm).abs() < 0.02,
+            "RM mismatch: 2D={rm_pix}, analytic={expected_rm}"
+        );
+        assert!(
+            ((rm_pix - ray.multi_messenger.rm_rad_m2) / ray.multi_messenger.rm_rad_m2).abs() < 0.02,
+            "RM 2D vs SALSA mismatch: 2D={rm_pix}, SALSA={}",
+            ray.multi_messenger.rm_rad_m2
+        );
+        assert!(
+            ((y_pix - expected_y) / expected_y).abs() < 0.02,
+            "Compton-y mismatch: 2D={y_pix}, analytic={expected_y}"
+        );
+        assert!(
+            ((y_pix - ray.multi_messenger.compton_y) / ray.multi_messenger.compton_y).abs() < 0.02,
+            "Compton-y 2D vs SALSA mismatch: 2D={y_pix}, SALSA={}",
+            ray.multi_messenger.compton_y
+        );
+        assert!(
+            ((ksz_pix - expected_ksz) / expected_ksz).abs() < 0.02,
+            "kSZ mismatch: 2D={ksz_pix}, analytic={expected_ksz}"
+        );
+        assert!(
+            ((tsl_pix - expected_tsl) / expected_tsl).abs() < 1e-4,
+            "T_sl mismatch: 2D={tsl_pix}, analytic={expected_tsl}"
+        );
+        assert!(
+            ((nhi_pix - expected_nhi) / expected_nhi).abs() < 0.02,
+            "N_HI mismatch: 2D={nhi_pix}, analytic={expected_nhi}"
+        );
+        assert!(
+            (hi_v1_pix - vz_kms).abs() < 1e-3,
+            "HI moment-1 mismatch: 2D={hi_v1_pix}, analytic={vz_kms}"
+        );
+    }
+}
