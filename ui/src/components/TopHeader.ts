@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
@@ -59,6 +60,7 @@ export interface TopHeaderActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenSubstructureLab?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
@@ -258,7 +260,7 @@ export class TopHeader {
               class="menu-trigger"
               data-menu="window"
               data-tip-title="Labs &amp; Window Menu"
-              data-tip="Launch all 18 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              data-tip="Launch all 19 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
               aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
@@ -312,6 +314,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>3D FITS IFU Viewer</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
@@ -327,6 +332,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
@@ -1027,6 +1035,9 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-mhd-topology':
+        this.actions.onOpenMhdTopology?.();
+        break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
         break;
@@ -1065,6 +1076,9 @@ export class TopHeader {
         break;
       case 'open-substructure-lab':
         this.actions.onOpenSubstructureLab?.();
+        break;
+      case 'open-igm-eor':
+        this.actions.onOpenIgmEor?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

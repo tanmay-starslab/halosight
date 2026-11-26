@@ -33,11 +33,13 @@ pub mod emissivity;
 pub mod environment;
 pub mod galaxy_props;
 pub mod hih2;
+pub mod igm_eor;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
 pub mod merger_tree;
+pub mod mhd_topology;
 pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
@@ -121,6 +123,20 @@ pub use hih2::{
     f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
     KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
 };
+pub use igm_eor::{
+    comoving_distance_mpc as igm_comoving_distance_mpc, compute_3d_power_spectra,
+    compute_eor_21cm_analysis, compute_lya_forest_analysis, compute_raw_p1d_modes,
+    differential_brightness_temp_mk, empirical_tau_eff_target, empirical_thermal_state,
+    fft_1d_radix2, fft_3d_radix2, fit_thermal_state_tdelta, foreground_wedge_slope,
+    format_igm_eor_apj_latex, format_igm_eor_csv, get_igm_eor_benchmarks, hubble_kms_mpc,
+    mean_nh_cm3, rescale_tau_bisection, t_cmb_k, velocity_to_comoving_k_factor, BibtexReference,
+    BubbleSizeBin, BubbleSizeDistribution, Complex64, DarkGapBin, DarkGapStats, Eor21cmRequest,
+    Eor21cmResult, Eor21cmUpperLimit, EorLimitScorecard, FluxPdfBin, HeiiHiOpacityStats,
+    IgmEorBenchmarksBundle, LyaForestRequest, LyaForestResult, LyaP1dBin, P1dBenchmarkDataset,
+    P1dBenchmarkPoint, P1dScorecard, Power21cmCylindrical, Power21cmSphericalBin,
+    SampleSkewerPreview, Ska1LowSensitivityPoint, SpinTempRegime, TauEffBenchmarkPoint,
+    TauEffEvolutionPoint, ThermalStateFit, DARK_GAP_FLUX_THRESHOLD,
+};
 pub use morphology::{
     analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
     is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
@@ -181,6 +197,17 @@ pub use merger_tree::{
     planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
+};
+pub use mhd_topology::{
+    analyze_mhd_topology, compute_lic_2d, compute_mhd_lic_slice, compute_mhd_turbulence,
+    deposit_mhd_grid, format_mhd_apj_latex, format_mhd_csv, generate_demo_mhd_cluster,
+    generate_demo_mhd_dynamo, helmholtz_hodge_fractions, run_rm_synthesis,
+    synthesize_burn_slab_channels, synthesize_faraday_thin_channels,
+    synthesize_sightline_rm_channels, trace_3d_streamlines, trace_rk4_streamline_fn,
+    FaradayComplexity, LicOverlayMode, LicSliceResult, MagneticStreamline, MhdAnalysisRequest,
+    MhdAnalysisResult, MhdCube3D, RadialMhdBin, RmChannelInput, RmCleanComponent, RmRadioBand,
+    RmSynthesisResult, SliceAxis, StreamlineVertex, StreamlinesResult, TurbulenceResult,
+    TurbulenceSpectrumBin, RM_PREFACTOR,
 };
 pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,

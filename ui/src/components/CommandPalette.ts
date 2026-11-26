@@ -118,6 +118,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
@@ -125,6 +126,7 @@ export interface CommandPaletteActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenSubstructureLab?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
@@ -334,6 +336,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      '3D MHD Topology, LIC & Faraday RM Synthesis Studio',
+      'Cabral & Leedom LIC magnetic drapery, 3D RK4 streamlines, E_K(k)/E_B(k) Helmholtz turbulence & RM-CLEAN',
+      'mhd magnetic field topology lic line integral convolution drapery rk4 streamlines helicity turbulence power spectrum kolmogorov burgers helmholtz solenoidal compressive faraday rm synthesis rm-clean rmtf rmsf brentjens de bruyn burn slab vla meerkat lofar ska plasma beta alfven mach',
+      31,
+      () => this.extraActions.onOpenMhdTopology?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Multi-Sim Comparison Studio (Side-by-Side & Residual Δ)',
       'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
       'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
@@ -411,6 +422,15 @@ export class CommandPalette {
       'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
       31,
       () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IGM Lyα P_1D(k) & 21 cm EoR Observatory',
+      'Ly-alpha forest P_1D(k) vs DESI/eBOSS, tau_eff(z), T_0-gamma thermal state, 21 cm Delta^2_21(k) wedge & bubbles',
+      'igm lya lyman alpha forest p1d power spectrum desi edr eboss dr14 xqr30 bosman becker tau eff thermal state t0 gamma hui gnedin dark gap heii 21cm eor reionization hera lofar mwa foreground wedge bubble tomography',
+      31,
+      () => this.extraActions.onOpenIgmEor?.(),
     );
     this.pushItem(
       items,
