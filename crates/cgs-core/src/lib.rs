@@ -28,10 +28,12 @@ pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
 pub mod emissivity;
+pub mod environment;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
+pub mod morphology;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -67,6 +69,17 @@ pub use emissivity::{
     log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
     EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
+};
+pub use environment::{
+    analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
+    eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
+    EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use morphology::{
+    analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
+    is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
+    synthesize_sersic_image, GalaxyPhotometry, MorphologyAnalysisResponse,
+    OpticalMorphologyMetrics, OpticalView, PopulationGalaxyPoint, SersicProfileResult,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,

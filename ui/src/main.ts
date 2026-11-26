@@ -18,6 +18,7 @@ import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
+import { MorphEnvModal } from './components/MorphEnvModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -853,10 +854,12 @@ function bootstrap(): void {
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
   let openMergerHistory = (): void => {};
+  let openMorphEnv = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenMorphEnv: () => openMorphEnv(),
   });
   const viewport = new Viewport3D();
 
@@ -876,6 +879,7 @@ function bootstrap(): void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenMorphEnv: () => openMorphEnv(),
   });
 
   const showToast = createToastController(root);
@@ -1227,6 +1231,12 @@ function bootstrap(): void {
   });
 
   const mergerHistoryModal = new MergerHistoryModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
+  const morphEnvModal = new MorphEnvModal({
     onNotify: (msg, sub) => {
       showToast(msg, sub);
     },
@@ -1599,6 +1609,7 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1612,10 +1623,25 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     mergerHistoryModal.open();
+  };
+
+  openMorphEnv = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    morphEnvModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1625,6 +1651,7 @@ function bootstrap(): void {
     }
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1646,6 +1673,9 @@ function bootstrap(): void {
     if (mergerHistoryModal.isOpen()) {
       mergerHistoryModal.close({ silent: true });
     }
+    if (morphEnvModal.isOpen()) {
+      morphEnvModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1657,6 +1687,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1674,6 +1705,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2106,6 +2138,7 @@ function bootstrap(): void {
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenMergerHistory: () => openMergerHistory(),
+      onOpenMorphEnv: () => openMorphEnv(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2370,6 +2403,7 @@ function bootstrap(): void {
     explainerModal.el,
     scalingExplorerModal.el,
     mergerHistoryModal.el,
+    morphEnvModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2490,6 +2524,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2606,6 +2641,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2622,6 +2658,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2662,6 +2699,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2674,6 +2712,10 @@ function bootstrap(): void {
     if (e.key === 'Escape') {
       if (spectra.isSightlineFinderOpen()) {
         spectra.closeSightlineFinder();
+        return;
+      }
+      if (morphEnvModal.isOpen()) {
+        morphEnvModal.close();
         return;
       }
       if (mergerHistoryModal.isOpen()) {
@@ -2736,6 +2778,7 @@ function bootstrap(): void {
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
         mergerHistoryModal.isOpen() ||
+        morphEnvModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2758,6 +2801,7 @@ function bootstrap(): void {
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
       mergerHistoryModal.isOpen() ||
+      morphEnvModal.isOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))

@@ -37,6 +37,7 @@ export interface TopHeaderActions {
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenMorphEnv?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -210,6 +211,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
+                <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -693,6 +697,9 @@ export class TopHeader {
         break;
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
+        break;
+      case 'open-morph-env':
+        this.actions.onOpenMorphEnv?.();
         break;
       case 'help-docs':
       case 'help-about':

@@ -34,6 +34,7 @@ export type IconName =
   | 'explainer'
   | 'scatter'
   | 'history-tree'
+  | 'morph-web'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -155,6 +156,14 @@ const SPRITE_MARKUP = `
       <circle cx="8" cy="3.1" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="3.9" cy="5.1" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="12.3" cy="3.4" r="1.15" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="cgs-morph-web" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <ellipse cx="8" cy="8" rx="6" ry="3.3" transform="rotate(-26 8 8)"/>
+      <circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none"/>
+      <path d="M2.2 3.2L6.6 6.8M13.8 12.8L9.4 9.2M13.4 2.8L9.4 6.6"/>
+      <circle cx="2.2" cy="3.2" r="1" fill="currentColor" stroke="none"/>
+      <circle cx="13.4" cy="2.8" r="1" fill="currentColor" stroke="none"/>
+      <circle cx="13.8" cy="12.8" r="1" fill="currentColor" stroke="none"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>
