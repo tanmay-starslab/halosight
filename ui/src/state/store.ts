@@ -29,6 +29,7 @@ export interface PersistedWorkspaceState {
   theme: ThemeMode;
   layoutMode: LayoutMode;
   soundMuted: boolean;
+  colorblindSafe?: boolean;
 }
 
 function isValidScale(v: unknown): v is ScaleId {
@@ -133,6 +134,9 @@ function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
     if (typeof parsed.soundMuted === 'boolean') {
       out.soundMuted = parsed.soundMuted;
     }
+    if (typeof parsed.colorblindSafe === 'boolean') {
+      out.colorblindSafe = parsed.colorblindSafe;
+    }
     return out;
   } catch {
     return {};
@@ -177,12 +181,14 @@ function resolveInitialWorkspace(): {
   theme: ThemeMode;
   layoutMode: LayoutMode;
   soundMuted: boolean;
+  colorblindSafe: boolean;
 } {
   const hashState = parseWorkspaceHash();
   const savedState = readPersistedWorkspace();
 
   const theme: ThemeMode = hashState.theme ?? savedState.theme ?? readLegacyTheme() ?? 'dark';
   const layoutMode: LayoutMode = hashState.layoutMode ?? savedState.layoutMode ?? 'split';
+  const colorblindSafe: boolean = Boolean(savedState.colorblindSafe);
 
   let hasQuerySfx = false;
   try {
@@ -224,6 +230,7 @@ function resolveInitialWorkspace(): {
     theme,
     layoutMode,
     soundMuted,
+    colorblindSafe,
   };
 }
 
@@ -241,6 +248,7 @@ export class StudioStore {
     const isLocal = Boolean(initial.object.hdf5Path) || initial.object.id.startsWith('native-');
 
     document.documentElement.setAttribute('data-theme', initial.theme);
+    document.documentElement.setAttribute('data-cvd', String(initial.colorblindSafe));
     if (uisfx.isEnabled() === initial.soundMuted) {
       uisfx.setEnabled(!initial.soundMuted);
     }
@@ -250,6 +258,7 @@ export class StudioStore {
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       layoutMode: initial.layoutMode,
       theme: initial.theme,
+      colorblindSafe: initial.colorblindSafe,
       railCollapsed: false,
       activeScale: initial.scale,
       activeObject: initial.object,
@@ -362,6 +371,7 @@ export class StudioStore {
       theme: this.state.theme,
       layoutMode: this.state.layoutMode,
       soundMuted: !uisfx.isEnabled(),
+      colorblindSafe: this.state.colorblindSafe,
     };
 
     try {
@@ -455,11 +465,16 @@ export class StudioStore {
       requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching'));
     }
 
+    if (changed.has('colorblindSafe')) {
+      document.documentElement.setAttribute('data-cvd', String(this.state.colorblindSafe));
+    }
+
     if (
       changed.has('activeScale') ||
       changed.has('activeObject') ||
       changed.has('theme') ||
-      changed.has('layoutMode')
+      changed.has('layoutMode') ||
+      changed.has('colorblindSafe')
     ) {
       this.persistWorkspace(true);
     }

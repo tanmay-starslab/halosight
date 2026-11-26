@@ -17,6 +17,10 @@ use axum::{
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache, DiskCacheEntryStatus},
     clipmap::AdaptiveClipmapBrick,
+    compare::{
+        compare_cubes, estimate_subpixel_shift_2d, CompareMode, SubpixelShift2D,
+    },
+    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
     emissivity::{
         evaluate_all_emissivities, CloudyEmissivitiesResponse, CLOUDY_PROVENANCE, EMISSION_LINES,
     },
@@ -28,8 +32,10 @@ use cgs_core::{
         SimulationManifest,
     },
     ionization::{
-        compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction_slice,
-        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, ALL_IONS, ION_SPECS,
+        all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
+        evaluate_all_ion_fractions, ion_fraction_slice_with_model, ionization_model_catalog,
+        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, IonizationModel,
+        IonizationModelInfo, ALL_IONS, ION_SPECS,
     },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
@@ -38,8 +44,12 @@ use cgs_core::{
         RoiBox, RoiHistogramResult,
     },
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
+    stretch::{compute_stretch_limits, StretchMode},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
-    volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
+    volume::{
+        voxelize_cube, voxelize_multilevel_with_stretch, MultilevelVolumeRequest, VolumeField,
+        VolumeRequest,
+    },
     voronoi_render::{
         render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField,
     },
@@ -178,11 +188,19 @@ pub struct CachedTelemetryStats {
     pub cache_mb: f64,
 }
 
+pub struct CachedVoronoiIndex {
+    pub snapshot_version: u64,
+    pub target_kpc: [f64; 3],
+    pub half_extent_kpc: Option<f64>,
+    pub index: Arc<LocalVoronoiIndex>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
+    pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
@@ -211,6 +229,7 @@ impl AppState {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
+            voronoi_index_cache: Arc::new(RwLock::new(None)),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -504,6 +523,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/telemetry", get(telemetry_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
+        .route("/api/cloudy/models", get(cloudy_models_handler))
         .route("/api/cloudy/ion-locus", get(cloudy_ion_locus_handler))
         .route("/api/cloudy/ion-ratio", get(cloudy_ion_ratio_handler))
         .route(
@@ -521,6 +541,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
+        .route("/api/raycast", post(ray_cast_handler))
         .route("/api/roi/histogram", post(roi_histogram_handler))
         .route("/api/ray/bundle", post(ray_bundle_handler))
         .route(
@@ -532,6 +553,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/volume/compare", post(volume_compare_handler))
         .route(
             "/api/volume/multilevel",
             get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
@@ -1313,16 +1335,82 @@ async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearRe
     Json(res)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CloudyModelsResponse {
+    pub default_model: String,
+    pub models: Vec<IonizationModelInfo>,
+}
+
+async fn cloudy_models_handler() -> Json<CloudyModelsResponse> {
+    Json(CloudyModelsResponse {
+        default_model: IonizationModel::default().id().to_string(),
+        models: ionization_model_catalog(),
+    })
+}
+
+fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationModel, Box<Response>> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(IonizationModel::default()),
+        Some(s) => IonizationModel::from_name(s).ok_or_else(|| {
+            Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "Unknown ionization model '{s}'. Supported models: c17-fg11, c23-fg20"
+                        ),
+                    })),
+                )
+                    .into_response(),
+            )
+        }),
+    }
+}
+
+/// Re-evaluate per-cell 16-ion densities and integrated column densities on a completed
+/// [`RayCastResult`] when a non-default [`IonizationModel`] (e.g., `c23-fg20`) is requested.
+fn apply_ionization_model_to_raycast(
+    rc: &mut RayCastResult,
+    redshift: f64,
+    model: IonizationModel,
+) {
+    if model == IonizationModel::Cloudy17Fg11 {
+        return;
+    }
+    const KPC_TO_CM: f64 = 3.085677581491367e21;
+    let mut column_densities_cm2 = [0.0_f64; 16];
+    for sample in &mut rc.samples {
+        sample.ion_densities = all_16_ion_densities_with_model(
+            sample.nh_cm3,
+            sample.temp_k,
+            sample.z_zsun,
+            redshift,
+            model,
+        );
+        let dl_cm = sample.dl_kpc * KPC_TO_CM;
+        for (i, col) in column_densities_cm2.iter_mut().enumerate() {
+            *col += sample.ion_densities[i] * dl_cm;
+        }
+    }
+    rc.column_densities_cm2 = column_densities_cm2;
+}
+
 #[derive(Debug, Deserialize)]
 struct CloudyIonLocusQuery {
     ion: String,
     #[serde(default)]
     z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let z = q.z.unwrap_or(0.0);
-    match ion_fraction_slice(&q.ion, z) {
+    match ion_fraction_slice_with_model(&q.ion, z, model) {
         Some(slice) => (StatusCode::OK, Json::<CloudyIonSlice>(slice)).into_response(),
         None => (
             StatusCode::BAD_REQUEST,
@@ -1342,12 +1430,18 @@ struct CloudyIonRatioQuery {
     z: Option<f64>,
     #[serde(default, alias = "log_z_sun")]
     log_z: Option<f64>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let z = q.z.unwrap_or(0.0);
     let log_z = q.log_z.unwrap_or(-0.5);
-    match compute_cloudy_ion_ratio(&q.ion_num, &q.ion_den, z, log_z) {
+    match compute_cloudy_ion_ratio_with_model(&q.ion_num, &q.ion_den, z, log_z, model) {
         Some(ratio) => (StatusCode::OK, Json::<CloudyIonRatio>(ratio)).into_response(),
         None => (
             StatusCode::BAD_REQUEST,
@@ -1461,7 +1555,6 @@ async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -
     let res = evaluate_all_emissivities(log_nh, log_t, log_z, path_kpc);
     (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
 }
-
 
 #[derive(Debug, Deserialize)]
 struct KinematicsCogQuery {
@@ -2470,6 +2563,12 @@ async fn snapshot_open_handler(
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct RayCastQuery {
+    #[serde(default)]
+    model: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct RayCastApiRequest {
     pub ray: RaySpec,
@@ -2487,6 +2586,9 @@ pub struct RayCastApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional CLOUDY ionization grid (`c17-fg11` default, or `c23-fg20`).
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -2524,6 +2626,8 @@ fn attach_kinematics(spectra: Vec<IonSpectrum>, snr: f64) -> Vec<IonSpectrumWith
 
 #[derive(Debug, Serialize)]
 pub struct RayCastApiResponse {
+    pub model: &'static str,
+    pub model_label: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2533,6 +2637,10 @@ pub struct RayCastApiResponse {
     pub samples: Vec<cgs_core::RayCellSample>,
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
 }
 
 async fn resolve_snapshot_for_request(
@@ -2583,8 +2691,13 @@ async fn resolve_snapshot_for_request(
 
 async fn ray_cast_handler(
     State(state): State<AppState>,
+    Query(q): Query<RayCastQuery>,
     Json(req): Json<RayCastApiRequest>,
 ) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref().or(req.model.as_deref())) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let (loaded, _source) = match resolve_snapshot_for_request(
         &state,
         req.object_id,
@@ -2601,10 +2714,23 @@ async fn ray_cast_handler(
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
-        let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
+        let z_red = req.ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.snr.unwrap_or(30.0);
-        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &req.synthesis), snr);
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
+        let spectra = attach_kinematics(raw_spectra, snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            req.ray.redshift,
+        );
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -2615,6 +2741,8 @@ async fn ray_cast_handler(
         }
 
         RayCastApiResponse {
+            model: model.id(),
+            model_label: model.label(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -2628,6 +2756,8 @@ async fn ray_cast_handler(
             },
             los_profile: rc.los_profile,
             spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
         }
     })
     .await;
@@ -2914,6 +3044,8 @@ pub struct SpectrumQueryRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2942,6 +3074,8 @@ pub struct SpectrumPostRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -2951,6 +3085,8 @@ pub struct SpectrumApiResponse {
     pub suite: String,
     pub box_size_kpc: f64,
     pub source: String,
+    pub model: &'static str,
+    pub model_label: &'static str,
     pub raycast_ms: f64,
     pub voigt_ms: f64,
     pub total_ms: f64,
@@ -2960,6 +3096,10 @@ pub struct SpectrumApiResponse {
     pub samples: Vec<cgs_core::RayCellSample>,
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
 }
 
 fn default_impact_b() -> f64 {
@@ -3099,6 +3239,10 @@ async fn try_fetch_remote_hf_bytes(
 }
 
 async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> Response {
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let oid = req
         .object_id
         .clone()
@@ -3156,10 +3300,22 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
     let counters = state.counters.clone();
     let res = tokio::task::spawn_blocking(move || {
         let t_total = std::time::Instant::now();
-        let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let mut rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &ray);
+        let z_red = ray.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+        apply_ionization_model_to_raycast(&mut rc, z_red, model);
         let t_voigt = std::time::Instant::now();
         let snr = synthesis.snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            ray.redshift,
+        );
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -3175,6 +3331,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             suite: suite_label,
             box_size_kpc,
             source,
+            model: model.id(),
+            model_label: model.label(),
             raycast_ms: rc.elapsed_ms,
             voigt_ms,
             total_ms,
@@ -3188,6 +3346,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             },
             los_profile: rc.los_profile,
             spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
         }
     })
     .await;
@@ -3242,14 +3402,19 @@ async fn spectrum_get_handler(
         synthesis: Some(synth),
         include_samples: q.include_samples,
         remote_hf: q.remote_hf,
+        model: q.model,
     };
     execute_spectrum_request(state, req).await
 }
 
 async fn spectrum_post_handler(
     State(state): State<AppState>,
-    Json(req): Json<SpectrumPostRequest>,
+    Query(q): Query<RayCastQuery>,
+    Json(mut req): Json<SpectrumPostRequest>,
 ) -> Response {
+    if q.model.is_some() {
+        req.model = q.model;
+    }
     execute_spectrum_request(state, req).await
 }
 
@@ -3279,6 +3444,9 @@ pub struct VolumeApiRequest {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    /// Auto-stretch mode: `manifest` | `minmax` | `zscale` | `asinh` | `percentile`.
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3309,6 +3477,8 @@ pub struct VolumeQueryRequest {
     pub encoding: String,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 fn default_resolution() -> usize {
@@ -3386,6 +3556,11 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         redshift: req.redshift,
     };
     let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
@@ -3409,8 +3584,21 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         }
     };
 
+    let (z1, z2) = compute_stretch_limits(
+        &cube.data,
+        stretch_mode,
+        Some((cube.min_val, cube.max_val)),
+    );
+
     if encoding == "json" {
-        return (StatusCode::OK, Json(cube)).into_response();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+        let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(cube)).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -3418,6 +3606,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
     let _ = HeaderValue::from_str(&cube.resolution.to_string())
         .map(|v| headers.insert("x-cgs-resolution", v));
     let _ = HeaderValue::from_str(&cube.min_val.to_string())
@@ -3448,7 +3642,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 
     let body = if encoding == "u8" {
         headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
-        cube.to_u8_quantized()
+        if stretch_mode == StretchMode::Manifest {
+            cube.to_u8_quantized()
+        } else {
+            let (qbytes, _, _) = cube.to_u8_stretched(stretch_mode, Some((z1, z2)));
+            qbytes
+        }
     } else {
         headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
         cube.to_f32_le_bytes()
@@ -3491,8 +3690,320 @@ async fn volume_get_handler(
         suite: q.suite,
         box_size: q.box_size,
         remote_hf: q.remote_hf,
+        stretch: q.stretch,
     };
     execute_volume_request(state, req).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeCompareRequest {
+    #[serde(default = "default_field")]
+    pub field_a: String,
+    #[serde(default)]
+    pub field_b: Option<String>,
+    #[serde(default)]
+    pub object_id_a: Option<String>,
+    #[serde(default)]
+    pub scale_a: Option<String>,
+    #[serde(default)]
+    pub suite_a: Option<String>,
+    #[serde(default)]
+    pub box_size_a: Option<f64>,
+    #[serde(default)]
+    pub object_id_b: Option<String>,
+    #[serde(default)]
+    pub scale_b: Option<String>,
+    #[serde(default)]
+    pub suite_b: Option<String>,
+    #[serde(default)]
+    pub box_size_b: Option<f64>,
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_compare_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub stretch: Option<String>,
+    #[serde(default = "default_compare_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub include_quantized: bool,
+    #[serde(default)]
+    pub compute_shift_2d: bool,
+}
+
+fn default_compare_resolution() -> usize {
+    32
+}
+
+fn default_compare_encoding() -> String {
+    "json".into()
+}
+
+#[derive(Debug, Serialize)]
+pub struct VolumeCompareResponse {
+    pub mode: String,
+    pub stretch: String,
+    pub field_a: String,
+    pub field_b: String,
+    pub resolution: usize,
+    pub lo_shared: f32,
+    pub hi_shared: f32,
+    pub delta_min: f32,
+    pub delta_max: f32,
+    pub delta_abs_max: f32,
+    pub delta_median: f32,
+    pub delta_mad: f32,
+    pub sigma_mad: f32,
+    pub overlap_voxels: usize,
+    pub non_overlap_voxels: usize,
+    pub empty_both_voxels: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift_2d: Option<SubpixelShift2D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_a_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_b_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_delta_b64: Option<String>,
+}
+
+fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
+    let mut out = vec![f32::NAN; n * n];
+    for iy in 0..n {
+        for ix in 0..n {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for iz in 0..n {
+                let v = cube[ix + n * (iy + n * iz)];
+                if v.is_finite() {
+                    sum += v as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                out[iy * n + ix] = (sum / (cnt as f64)) as f32;
+            }
+        }
+    }
+    out
+}
+
+async fn volume_compare_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeCompareRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    let Some(field_a) = VolumeField::from_name(&req.field_a) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_a '{}'", req.field_a) })),
+        )
+            .into_response();
+    };
+    let field_b_raw = req.field_b.as_deref().unwrap_or(&req.field_a);
+    let Some(field_b) = VolumeField::from_name(field_b_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_b '{field_b_raw}'") })),
+        )
+            .into_response();
+    };
+    let mode = req
+        .mode
+        .as_deref()
+        .and_then(CompareMode::from_name)
+        .unwrap_or(CompareMode::Diff);
+    let stretch = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::ZScale);
+
+    let (loaded_a, _) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id_a,
+        req.scale_a,
+        req.suite_a,
+        req.box_size_a,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let loaded_b = if req
+        .object_id_b
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id_b,
+            req.scale_b,
+            req.suite_b,
+            req.box_size_b,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else {
+        Arc::clone(&loaded_a)
+    };
+
+    let resolution = req.resolution.clamp(8, 128);
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (loaded_a.snapshot.meta.box_size_kpc * 0.5).max(1e-3));
+    let center_kpc = req.center_kpc;
+    let redshift = req.redshift;
+    let encoding = req.encoding.to_ascii_lowercase();
+    let include_quantized = req.include_quantized;
+    let compute_shift_2d = req.compute_shift_2d;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let req_a = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_a,
+            redshift,
+        };
+        let req_b = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_b,
+            redshift,
+        };
+        let cube_a = voxelize_cube(&loaded_a.snapshot, &loaded_a.index, &req_a);
+        let cube_b = voxelize_cube(&loaded_b.snapshot, &loaded_b.index, &req_b);
+        let inputs_are_log10 =
+            !matches!(field_a, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach)
+            && !matches!(field_b, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach);
+        let cmp = compare_cubes(
+            &cube_a.data,
+            &cube_b.data,
+            resolution,
+            mode,
+            stretch,
+            inputs_are_log10,
+        )?;
+        let shift_2d = if compute_shift_2d {
+            let proj_a = project_z_mean_2d(&cube_a.data, resolution);
+            let proj_b = project_z_mean_2d(&cube_b.data, resolution);
+            estimate_subpixel_shift_2d(&proj_a, &proj_b, resolution, resolution).ok()
+        } else {
+            None
+        };
+        Ok::<_, String>((cmp, shift_2d))
+    })
+    .await;
+
+    let (cmp, shift_2d) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Compare worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-cgs-compare-mode",
+        HeaderValue::from_static(cmp.mode.as_str()),
+    );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(cmp.stretch.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.lo_shared))
+        .map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.hi_shared))
+        .map(|v| headers.insert("x-cgs-z2", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_min))
+        .map(|v| headers.insert("x-cgs-delta-min", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_max))
+        .map(|v| headers.insert("x-cgs-delta-max", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.sigma_mad))
+        .map(|v| headers.insert("x-cgs-sigma-mad", v));
+
+    if encoding == "u8" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
+        return (StatusCode::OK, headers, cmp.quantized_delta).into_response();
+    }
+    if encoding == "f32" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+        return (StatusCode::OK, headers, cmp.to_f32_le_bytes()).into_response();
+    }
+
+    let payload = VolumeCompareResponse {
+        mode: cmp.mode.as_str().to_string(),
+        stretch: cmp.stretch.as_str().to_string(),
+        field_a: field_a.canonical_name(),
+        field_b: field_b.canonical_name(),
+        resolution: cmp.resolution,
+        lo_shared: cmp.lo_shared,
+        hi_shared: cmp.hi_shared,
+        delta_min: cmp.delta_min,
+        delta_max: cmp.delta_max,
+        delta_abs_max: cmp.delta_abs_max,
+        delta_median: cmp.delta_median,
+        delta_mad: cmp.delta_mad,
+        sigma_mad: cmp.sigma_mad,
+        overlap_voxels: cmp.overlap_voxels,
+        non_overlap_voxels: cmp.non_overlap_voxels,
+        empty_both_voxels: cmp.empty_both_voxels,
+        elapsed_ms,
+        shift_2d,
+        quantized_a_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_a))
+        } else {
+            None
+        },
+        quantized_b_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_b))
+        } else {
+            None
+        },
+        quantized_delta_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_delta))
+        } else {
+            None
+        },
+    };
+    (StatusCode::OK, headers, Json(payload)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3519,6 +4030,8 @@ pub struct MultilevelVolumeApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3547,6 +4060,8 @@ pub struct MultilevelVolumeQueryRequest {
     pub redshift: Option<f64>,
     #[serde(default = "default_multilevel_encoding")]
     pub encoding: String,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 fn default_multilevel_encoding() -> String {
@@ -3597,10 +4112,22 @@ async fn execute_multilevel_volume_request(
         redshift: req.redshift,
     };
     let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let mv = voxelize_multilevel(&loaded.snapshot, &loaded.index, &ml_req);
+        let mv = voxelize_multilevel_with_stretch(
+            &loaded.snapshot,
+            &loaded.index,
+            &ml_req,
+            None,
+            None,
+            stretch_mode,
+        );
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(mv.elapsed_ms);
             c.total_voxelizations += 1;
@@ -3621,7 +4148,16 @@ async fn execute_multilevel_volume_request(
     };
 
     if encoding == "json" {
-        return (StatusCode::OK, Json(mv)).into_response();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(mv)).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -3629,6 +4165,12 @@ async fn execute_multilevel_volume_request(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
     let (format_tag, dtype_tag) = if mv.channels == 4 {
         ("raymarch-multilevel-rgba8", "rgba8")
     } else {
@@ -3736,6 +4278,7 @@ async fn volume_multilevel_get_handler(
         scale: q.scale,
         suite: q.suite,
         box_size: q.box_size,
+        stretch: q.stretch,
     };
     execute_multilevel_volume_request(state, req).await
 }
@@ -3962,6 +4505,12 @@ async fn local_viz_superres_handler(
     let seq = state.next_superres_seq();
     let cancel_token = Arc::clone(&state.superres_seq);
 
+    let has_object_id = req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
     let loaded = if req.demo_voronoi {
         match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
             Ok(snap) => snap,
@@ -3975,12 +4524,7 @@ async fn local_viz_superres_handler(
                     .into_response();
             }
         }
-    } else if req
-        .object_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
+    } else if has_object_id {
         match resolve_snapshot_for_request(
             &state,
             req.object_id,
@@ -4031,28 +4575,64 @@ async fn local_viz_superres_handler(
         && cam.target_kpc[0].abs() < 1e-6
         && cam.target_kpc[1].abs() < 1e-6
         && cam.target_kpc[2].abs() < 1e-6;
+    let is_active_local = !req.demo_voronoi && !has_object_id;
+    let snap_ver = if is_active_local {
+        Some(state.current_snapshot_version())
+    } else {
+        None
+    };
+    let index_cache = Arc::clone(&state.voronoi_index_cache);
     let cancel_for_worker = Arc::clone(&cancel_token);
     let render_res = tokio::task::spawn_blocking(move || -> Option<LocalVizSuperresResponse> {
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
-        let cached_idx = if is_demo_origin {
+        let cached_idx: Option<Arc<LocalVoronoiIndex>> = if is_demo_origin {
             Some(demo_voronoi_origin_index())
+        } else if let Some(ver) = snap_ver {
+            index_cache.read().ok().and_then(|guard| {
+                guard.as_ref().and_then(|entry| {
+                    let same_target = (entry.target_kpc[0] - cam.target_kpc[0]).abs() < 1e-6
+                        && (entry.target_kpc[1] - cam.target_kpc[1]).abs() < 1e-6
+                        && (entry.target_kpc[2] - cam.target_kpc[2]).abs() < 1e-6;
+                    let same_ext = match (entry.half_extent_kpc, half_extent) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-6,
+                        _ => false,
+                    };
+                    if entry.snapshot_version == ver && same_target && same_ext {
+                        Some(Arc::clone(&entry.index))
+                    } else {
+                        None
+                    }
+                })
+            })
         } else {
             None
         };
-        let built_idx = if cached_idx.is_none() {
-            Some(LocalVoronoiIndex::build(
+        let built_idx: Option<Arc<LocalVoronoiIndex>> = if cached_idx.is_none() {
+            let idx = Arc::new(LocalVoronoiIndex::build(
                 &loaded.snapshot,
                 cam.target_kpc,
                 half_extent,
-            ))
+            ));
+            if let Some(ver) = snap_ver {
+                if let Ok(mut guard) = index_cache.write() {
+                    *guard = Some(CachedVoronoiIndex {
+                        snapshot_version: ver,
+                        target_kpc: cam.target_kpc,
+                        half_extent_kpc: half_extent,
+                        index: Arc::clone(&idx),
+                    });
+                }
+            }
+            Some(idx)
         } else {
             None
         };
         let local_index: &LocalVoronoiIndex = cached_idx
             .as_deref()
-            .or(built_idx.as_ref())
+            .or(built_idx.as_deref())
             .expect("LocalVoronoiIndex initialized");
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
@@ -4697,22 +5277,50 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
     None
 }
 
-/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism|local3d|unified3d}/*`
-/// with transparent `portals/shared/js/*` fallback for deduplicated JS modules and
-/// local-SSD-cached upstream fallback for large optional assets.
+/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism|local3d|unified3d|learn}/*`
+/// with transparent `portals/shared/js/*` fallback for deduplicated JS modules, root shared asset
+/// aliases (`/portals/{js,fonts,img,data,favicon.ico,site.webmanifest}`) used by relative `../../`
+/// imports from `/portals/learn/how-a-spectrum-is-made/`, and local-SSD-cached upstream fallback
+/// for large optional assets.
 async fn portals_asset_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
+    let query_suffix = uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+
     // Redirect bare `/portals/{portal}` -> `/portals/{portal}/index.html` so relative URLs resolve cleanly
     if matches!(trimmed, "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d") {
         let mut headers = HeaderMap::new();
-        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/index.html")) {
+        if let Ok(loc) =
+            HeaderValue::from_str(&format!("/portals/{trimmed}/index.html{query_suffix}"))
+        {
             headers.insert(header::LOCATION, loc);
         }
         return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
     }
+
+    // Serve root-level shared portal assets resolved via `../../` from `/portals/learn/<story>/`
+    // (e.g. `/portals/js/*`, `/portals/fonts/*`, `/portals/img/*`, `/portals/data/*`,
+    //  `/portals/favicon.ico`, `/portals/site.webmanifest`).
+    if trimmed == "favicon.ico" || trimmed == "site.webmanifest" {
+        if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), trimmed) {
+            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(guess_content_type(trimmed)),
+                );
+                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+    }
+
     let effective_rel = if trimmed.ends_with('/') {
         format!("{trimmed}index.html")
     } else {
@@ -4722,9 +5330,66 @@ async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
+
+    // Root-level shared prefixes resolved by relative `../../` paths inside `/portals/learn/*`
+    if matches!(portal, "js" | "fonts" | "img" | "data") && !inside.is_empty() {
+        let content_type = guess_content_type(&effective_rel);
+        if portal == "js" {
+            let candidates = [
+                (
+                    state.portals_dir.join("learn").join("shared").join("js"),
+                    "bundled-learn-shared",
+                ),
+                (
+                    state.portals_dir.join("shared").join("js"),
+                    "bundled-shared",
+                ),
+                (state.portals_dir.join("cgm").join("js"), "bundled-cgm"),
+            ];
+            for (dir, source_tag) in candidates {
+                if let Some(path) = safe_join_relative(&dir, inside) {
+                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
+            }
+        } else if portal == "data" {
+            let candidates = [
+                (
+                    state.portals_dir.join("learn").join("shared").join("data"),
+                    "bundled-learn-shared",
+                ),
+                (state.portals_dir.join("cgm").join("data"), "bundled-cgm"),
+            ];
+            for (dir, source_tag) in candidates {
+                if let Some(path) = safe_join_relative(&dir, inside) {
+                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
+            }
+        } else if let Some(cgm_path) =
+            safe_join_relative(&state.portals_dir.join("cgm").join(portal), inside)
+        {
+            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+        return (StatusCode::NOT_FOUND, "Portal shared asset not found").into_response();
+    }
+
     if !matches!(
         portal,
-        "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d" | "shared"
+        "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d" | "shared" | "learn"
     ) {
         return (
             StatusCode::NOT_FOUND,
@@ -4740,6 +5405,16 @@ async fn portals_asset_handler(
         )
             .into_response();
     };
+
+    // Redirect bare subdirectory URLs (e.g. `/portals/learn/how-a-spectrum-is-made` or `.../clean`)
+    // to their trailing-slash URL so `<base href="../">` and relative fetches resolve cleanly.
+    if !trimmed.ends_with('/') && local_path.is_dir() && local_path.join("index.html").is_file() {
+        let mut headers = HeaderMap::new();
+        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/{query_suffix}")) {
+            headers.insert(header::LOCATION, loc);
+        }
+        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+    }
 
     let content_type = guess_content_type(&effective_rel);
 
@@ -6227,10 +6902,14 @@ fn guess_content_type(path: &str) -> &'static str {
         "font/ttf"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
+        "audio/mp4"
     } else if lower.ends_with(".wav") {
         "audio/wav"
     } else if lower.ends_with(".ogg") {
         "audio/ogg"
+    } else if lower.ends_with(".vtt") {
+        "text/vtt; charset=utf-8"
     } else if lower.ends_with(".csv") {
         "text/csv"
     } else {
@@ -7573,6 +8252,131 @@ mod tests {
                     "bundled-shared"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_portals_learn_offline_story_serving() {
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("portals");
+        let story_index = portals_root.join("learn/how-a-spectrum-is-made/index.html");
+        if !story_index.exists() {
+            return;
+        }
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-learn-story-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // 1. Trailing-slash story root and all 5 original cases serve 200 OK text/html
+        for uri in [
+            "/portals/learn/how-a-spectrum-is-made/",
+            "/portals/learn/how-a-spectrum-is-made/index.html",
+            "/portals/learn/how-a-spectrum-is-made/clean/",
+            "/portals/learn/how-a-spectrum-is-made/damped/",
+            "/portals/learn/how-a-spectrum-is-made/empty/",
+            "/portals/learn/how-a-spectrum-is-made/hot/",
+            "/portals/learn/how-a-spectrum-is-made/multiphase/",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.starts_with("text/html"), "{uri} content-type={ct}");
+        }
+
+        // 2. Bare directory routes redirect to trailing-slash preserving query string
+        for (uri, expected_loc) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/?embed=1",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/clean?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/clean/?embed=1",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::TEMPORARY_REDIRECT,
+                "{uri} should redirect to trailing slash"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected_loc
+            );
+        }
+
+        // 3. Local Three.js bundle, ../../ shared JS, fonts, icons, and m4a audio serve 200 OK
+        for (uri, expected_ct_prefix) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.module.min.js",
+                "application/javascript",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.core.min.js",
+                "application/javascript",
+            ),
+            ("/portals/js/fit.js", "application/javascript"),
+            ("/portals/js/vizdata.js", "application/javascript"),
+            ("/portals/js/colormaps.js", "application/javascript"),
+            ("/portals/js/state.js", "application/javascript"),
+            ("/portals/js/raymarch.js", "application/javascript"),
+            ("/portals/js/volcore.js", "application/javascript"),
+            ("/portals/js/tf.js", "application/javascript"),
+            ("/portals/js/liquidbg.js", "application/javascript"),
+            ("/portals/fonts/space-grotesk-latin.woff2", "font/woff2"),
+            (
+                "/portals/fonts/newsreader/newsreader-display-latin.woff2",
+                "font/woff2",
+            ),
+            ("/portals/img/icon/icon.svg", "image/svg+xml"),
+            ("/portals/favicon.ico", "image/x-icon"),
+            (
+                "/portals/data/s/rand_b062_a062.bin",
+                "application/octet-stream",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
+                "audio/mp4",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                ct.starts_with(expected_ct_prefix),
+                "{uri} expected {expected_ct_prefix}, got {ct}"
+            );
         }
     }
 
@@ -9801,6 +10605,8 @@ mod tests {
             .find(|p| p.ion == "HI")
             .expect("HI present");
         assert!(hi.f_ion > 0.5);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
     #[tokio::test]
@@ -9834,6 +10640,7 @@ mod tests {
                 "expected descriptive finite-number error for {uri}, got {err}"
             );
         }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
     #[tokio::test]
@@ -9910,6 +10717,8 @@ mod tests {
             assert_eq!(l10.id, l20.id);
             assert!(((l20.log_sb - l10.log_sb) - log10_2).abs() < 1e-6);
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
     #[tokio::test]
@@ -9945,5 +10754,422 @@ mod tests {
                 "expected descriptive JSON error for {uri}, got {err}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_stretch_headers_on_volume_multilevel_and_local_viz() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-stretch",
+        ));
+
+        for stretch in ["manifest", "minmax", "zscale", "asinh", "percentile"] {
+            let uri = format!(
+                "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=12&encoding=u8&stretch={stretch}"
+            );
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "stretch={stretch} failed");
+            assert_eq!(
+                resp.headers()
+                    .get("x-cgs-stretch")
+                    .and_then(|v| v.to_str().ok()),
+                Some(stretch)
+            );
+            let z1: f64 = resp
+                .headers()
+                .get("x-cgs-z1")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z1 header must be finite float");
+            let z2: f64 = resp
+                .headers()
+                .get("x-cgs-z2")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z2 header must be finite float");
+            assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+        }
+
+        // Multilevel volume with zscale stretch
+        let resp_ml = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=OVI&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("zscale")
+        );
+        assert!(resp_ml.headers().get("x-cgs-z1").is_some());
+        assert!(resp_ml.headers().get("x-cgs-z2").is_some());
+
+        // Local-viz manifest + gas cube with asinh stretch
+        let resp_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_m.status(), StatusCode::OK);
+        assert_eq!(
+            resp_m
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_m.headers().get("x-cgs-z1").is_some());
+        assert!(resp_m.headers().get("x-cgs-z2").is_some());
+
+        let resp_g = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_g.status(), StatusCode::OK);
+        assert_eq!(
+            resp_g
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_g.headers().get("x-cgs-z1").is_some());
+        assert!(resp_g.headers().get("x-cgs-z2").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_volume_compare_endpoint() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-compare",
+        ));
+        let req_body = serde_json::json!({
+            "field_a": "HI",
+            "field_b": "OVII",
+            "object_id_a": "cgm-488530",
+            "scale_a": "CGM",
+            "suite_a": "TNG50-1",
+            "box_size_a": 492.8,
+            "resolution": 16,
+            "mode": "robust_significance",
+            "stretch": "zscale",
+            "include_quantized": true,
+            "compute_shift_2d": true
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/compare")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("x-cgs-z1").is_some());
+        assert!(resp.headers().get("x-cgs-z2").is_some());
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["mode"], "robust_significance");
+        assert_eq!(parsed["stretch"], "zscale");
+        assert_eq!(parsed["resolution"], 16);
+        assert!(parsed["hi_shared"].as_f64().unwrap() > parsed["lo_shared"].as_f64().unwrap());
+        assert!(parsed["overlap_voxels"].as_u64().unwrap() > 0);
+        assert!(parsed["quantized_a_b64"].as_str().is_some());
+        assert!(parsed["quantized_b_b64"].as_str().is_some());
+        assert!(parsed["quantized_delta_b64"].as_str().is_some());
+        assert!(parsed["shift_2d"].is_object());
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_provenance_and_anomalies_on_ray_and_spectrum() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-prov",
+        ));
+
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let prov = parsed
+            .get("provenance")
+            .expect("/api/spectrum must include provenance capsule");
+        assert!(prov["cloudy_table"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CLOUDY"));
+        let stars_src = prov["stars_source"].as_str().unwrap_or("");
+        assert!(stars_src == "parttype4" || stars_src == "gas-proxy");
+        assert!(prov["eeos_applied"].is_boolean());
+        assert!(prov["lut_clamped_fraction"].is_number());
+
+        let ray_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            }
+        });
+        let resp_ray = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ray.status(), StatusCode::OK);
+        let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
+        let rparsed: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert!(
+            rparsed.get("provenance").is_some(),
+            "/api/ray/cast must include provenance capsule"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_models_and_c23_fg20_endpoints() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-models-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. GET /api/cloudy/models returns metadata for both c17-fg11 and c23-fg20
+        let resp_models = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/models")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_models.status(), StatusCode::OK);
+        let body_models = resp_models.into_body().collect().await.unwrap().to_bytes();
+        let catalog: CloudyModelsResponse = serde_json::from_slice(&body_models).unwrap();
+        assert_eq!(catalog.default_model, "c17-fg11");
+        assert_eq!(catalog.models.len(), 2);
+        assert_eq!(catalog.models[0].id, "c17-fg11");
+        assert_eq!(catalog.models[0].label, "CLOUDY c17.03 / FG11");
+        assert_eq!(catalog.models[1].id, "c23-fg20");
+        assert_eq!(catalog.models[1].label, "CLOUDY c23.01 / FG20");
+
+        // 2. GET /api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20
+        let resp_locus_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c17-fg11")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c17.status(), StatusCode::OK);
+        let locus_c17: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c17["model"], "c17-fg11");
+        assert_eq!(locus_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_locus_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_locus_c23.status(), StatusCode::OK);
+        let locus_c23: serde_json::Value = serde_json::from_slice(
+            &resp_locus_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(locus_c23["model"], "c23-fg20");
+        assert_eq!(locus_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert!(
+            locus_c23["pie_peak_log_nh"].as_f64().unwrap()
+                < locus_c17["pie_peak_log_nh"].as_f64().unwrap() - 0.05,
+            "Expected c23-fg20 OVI PIE peak log nH to shift lower than c17-fg11"
+        );
+
+        // 3. GET /api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20
+        let resp_ratio_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ratio_c23.status(), StatusCode::OK);
+        let ratio_c23: serde_json::Value = serde_json::from_slice(
+            &resp_ratio_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(ratio_c23["model"], "c23-fg20");
+        assert_eq!(ratio_c23["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(ratio_c23["ion_num"], "OVI");
+        assert_eq!(ratio_c23["ion_den"], "HI");
+
+        // 4. Unknown model parameter returns 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-locus?ion=OVI&z=0&model=not-a-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_raycast_with_selectable_ionization_model() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-raycast-model-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(4096, 42);
+        state.load_snapshot_blocking(snap, "synthetic-cgm-c23-test".to_string());
+        let app = build_router(state);
+
+        let ray_payload = serde_json::json!({
+            "ray": {
+                "origin_kpc": [45.0, 0.0, -180.0],
+                "direction": [0.0, 0.0, 1.0],
+                "length_kpc": 360.0,
+                "redshift": 0.0
+            },
+            "include_samples": false
+        });
+
+        let resp_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c17-fg11")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c17.status(), StatusCode::OK);
+        let json_c17: serde_json::Value = serde_json::from_slice(
+            &resp_c17.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c17["model"], "c17-fg11");
+        assert_eq!(json_c17["model_label"], "CLOUDY c17.03 / FG11");
+
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let json_c23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_c23["model"], "c23-fg20");
+        assert_eq!(json_c23["model_label"], "CLOUDY c23.01 / FG20");
+
+        let cols_c17 = json_c17["column_densities_cm2"].as_array().unwrap();
+        let cols_c23 = json_c23["column_densities_cm2"].as_array().unwrap();
+        assert_eq!(cols_c17.len(), 16);
+        assert_eq!(cols_c23.len(), 16);
+        let any_shifted = cols_c17.iter().zip(cols_c23.iter()).any(|(a, b)| {
+            let va = a.as_f64().unwrap_or(0.0);
+            let vb = b.as_f64().unwrap_or(0.0);
+            va > 0.0 && ((vb - va).abs() / va) > 1e-3
+        });
+        assert!(
+            any_shifted,
+            "Expected raycast column densities to shift measurably between c17-fg11 and c23-fg20"
+        );
+
+        // Also verify /api/ray/cast accepts ?model=c23
+        let resp_alias = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let json_alias: serde_json::Value = serde_json::from_slice(
+            &resp_alias.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json_alias["model"], "c23-fg20");
+        assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
     }
 }

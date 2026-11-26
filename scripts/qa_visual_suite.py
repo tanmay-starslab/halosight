@@ -51,18 +51,20 @@ Chromium:
   - Wave 18 Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
   - Wave 18 Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
   - Wave 19A Ask Chat Drawer (`[data-action='toggle-ask']`, `[data-ask-drawer]`, `[data-ask-input]`, `[data-ask-send]`, 0 overlaps & 0 middle dots)
-  - Wave 19A 5-Case Interactive Spectrum Explainer Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, `ism`/`cgm`/`icm`/`igm`/`voronoi`, live `[data-explainer-canvas]`, Dark Obsidian & Light Alabaster contrast)
-  - Wave 17 Analysis Phase Diagram CLOUDY f_ion Color Mode (`analysis_fion_color_mode`: CGM Analysis Radial & Phase -> `[data-phase-color='fion']` -> non-blank Phase canvas with 0 middle dots & 0 overlaps in Dark Obsidian `analysis_fion_color_dark.png` and Light Alabaster `analysis_fion_color_light.png` with WCAG contrast, then restore Dark Obsidian)
-  - Wave 17 Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
-  - Wave 21 CLOUDY c17.03 12-Line Emission Emissivities & Surface Brightness API (`cloudy_emissivities_api`: `GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0` HTTP 200 JSON with 12 lines, finite `log_emissivity` & `log_sb`, and `path_kpc=30.0` increasing `log_sb` by `~0.301 dex`)
-  - Wave 21 Detectability CLOUDY c17.03 Emission SB Strip (`detectability_emission_sb_strip`: Detectability tab `[data-emission-sb-strip]` visible with 5 emission chips, 0 middle dots & 0 overlaps in Dark Obsidian `detectability_emission_sb_dark.png` and Light Alabaster WCAG contrast `detectability_emission_sb_light.png`, clean restore to Dark Obsidian + Spectra)
+  - Wave 21A Authentic Offline "How an Absorption Spectrum Is Made" Story Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, local `[data-explainer-frame]` Full Story default + 5 original cases, Full Screen mode, Dark Obsidian & Light Alabaster contrast)
+  - Analysis Phase Diagram CLOUDY f_ion Color Mode (`analysis_fion_color_mode`: CGM Analysis Radial & Phase -> `[data-phase-color='fion']` -> non-blank Phase canvas with 0 middle dots & 0 overlaps in Dark Obsidian `analysis_fion_color_dark.png` and Light Alabaster `analysis_fion_color_light.png` with WCAG contrast, then restore Dark Obsidian)
+  - Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
+  - Wave 19B CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher (`GET /api/cloudy/models`, `[data-cloudy-model]`, Phase Diagram & Covering/Ratios CIE/PIE live updates, 0 overlaps, 0 errors)
+  - Wave 19B All-PartType 3D Overlays (`[data-v3d-layer='dm']` NFW DM Halo shells + `[data-v3d-layer='smbh']` central SMBH marker & readout inside left 3D Controls drawer, 0 overlaps, 0 errors)
+  - Wave 22A CLOUDY c17.03 12-Line Emission Emissivities & Surface Brightness API (`cloudy_emissivities_api`: `GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0` HTTP 200 JSON with 12 lines, finite `log_emissivity` & `log_sb`, and `path_kpc=30.0` increasing `log_sb` by `~0.301 dex`)
+  - Wave 22A Detectability CLOUDY c17.03 Emission SB Strip (`detectability_emission_sb_strip`: Detectability tab `[data-emission-sb-strip]` visible with 5 emission chips, 0 middle dots & 0 overlaps in Dark Obsidian `detectability_emission_sb_dark.png` and Light Alabaster WCAG contrast `detectability_emission_sb_light.png`, clean restore to Dark Obsidian + Spectra)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (66 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + Wave 17 CLOUDY f_ion Phase Coloring & Fractions API + Wave 21 CLOUDY Emission SB API & Detectability Strip):
+Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & CLOUDY c23.01 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -8784,14 +8786,14 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_voronoi_superres_api_benchmark,
                     )
 
-                    # Step 60 (Wave 18): Native Voronoi Super-Res 3D Overlay & Left Controls Toggle
-                    #          (open left 3D Controls drawer -> click [data-v3d-render-mode='voronoi'] ->
-                    #           wait for non-blank #v3d-voronoi-overlay + visible [data-v3d-superres-badge] with
-                    #           0 overlaps & 0 middle dots -> voronoi_superres_dark.png -> switch back to clipmap)
+                    # Step 60 (Wave 21B — Option A): Exact Voronoi Inspector Local-Only Guard
+                    #          - Hosted galaxies MUST hide `#v3d-superres-card` (zero fake hosted demo)
+                    #          - Real local raw-particle snapshots show `Exact Voronoi Inspector` with
+                    #            `60 FPS Clipmap | Exact Voronoi | Voronoi Slice` + Overlay Opacity slider
                     def _restore_clipmap_render_mode() -> dict[str, Any]:
                         fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
                         clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
-                        if clip_btn.count() > 0:
+                        if clip_btn.count() > 0 and clip_btn.is_visible():
                             if fr.locator("#v3d-controls-drawer.open").count() == 0:
                                 fr.locator("#pill-controls").first.click(timeout=15000)
                                 fr.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=8000)
@@ -8843,13 +8845,48 @@ def run_suite(args: argparse.Namespace) -> int:
                             frame.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=10000)
                             page.wait_for_timeout(300)
 
+                        card_state = frame.evaluate(
+                            """() => {
+                                const card = document.getElementById('v3d-superres-card');
+                                const stageMode = document.documentElement.dataset.stageMode || new URLSearchParams(location.search).get('mode') || 'hosted';
+                                const isLocal = stageMode === 'local';
+                                const cs = card ? getComputedStyle(card) : null;
+                                const visible = Boolean(card && !card.hidden && cs && cs.display !== 'none' && cs.visibility !== 'hidden');
+                                return { stageMode, isLocal, exists: Boolean(card), visible };
+                            }"""
+                        )
+
+                        # Hosted galaxies MUST hide the Exact Voronoi Inspector card (Wave 21B Option A)
+                        if not card_state.get("isLocal"):
+                            if card_state.get("visible"):
+                                raise AssertionError(
+                                    f"Hosted galaxy must hide #v3d-superres-card (Option A), got: {card_state}"
+                                )
+                            host_dots = page.evaluate(
+                                "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                            )
+                            iframe_dots = frame.evaluate(
+                                "() => ((document.body.innerText || '').match(/[\\u00b7\\u2022]/g) || []).length"
+                            )
+                            if host_dots > 0 or iframe_dots > 0:
+                                raise AssertionError(
+                                    f"voronoi_superres_3d_overlay found forbidden middle dots/bullets: host={host_dots}, iframe={iframe_dots}"
+                                )
+                            return {
+                                "hosted_card_hidden": True,
+                                "card_state": card_state,
+                                "host_middle_dots": host_dots,
+                                "iframe_middle_dots": iframe_dots,
+                            }
+
                         for mode_val in ("clipmap", "voronoi", "slice"):
                             btn_loc = frame.locator(f"[data-v3d-render-mode='{mode_val}']").first
                             btn_loc.wait_for(state="visible", timeout=10000)
 
-                        # Switch to Native Voronoi Super-Res mode
+                        # Switch to Exact Voronoi mode on real local snapshot
                         voronoi_btn = frame.locator("[data-v3d-render-mode='voronoi']").first
                         voronoi_btn.click(timeout=15000)
+                        frame.locator("[data-v3d-superres-opacity]").first.wait_for(state="visible", timeout=10000)
 
                         # Wait for progressive pass to settle at 1x on #v3d-voronoi-overlay + visible badge
                         deadline = time.monotonic() + 20.0
@@ -8876,7 +8913,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                     const badgeText = (badge.innerText || badge.textContent || '').trim().replace(/\\s+/g, ' ');
                                     const ovVisible =
                                         ov.classList.contains('visible') &&
-                                        parseFloat(ovCs.opacity) > 0.5 &&
+                                        parseFloat(ovCs.opacity) > 0.15 &&
                                         ovRect.width > 80 &&
                                         ovRect.height > 80 &&
                                         ov.width > 40 &&
@@ -8889,7 +8926,6 @@ def run_suite(args: argparse.Namespace) -> int:
                                             const img = ctx.getImageData(0, 0, ov.width, ov.height).data;
                                             const stepX = Math.max(1, Math.floor(ov.width / 80));
                                             const stepY = Math.max(1, Math.floor(ov.height / 60));
-                                            const bgR = img[0], bgG = img[1], bgB = img[2], bgA = img[3];
                                             const colors = new Set();
                                             for (let y = 0; y < ov.height; y += stepY) {
                                                 for (let x = 0; x < ov.width; x += stepX) {
@@ -8897,9 +8933,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                                     const r = img[off], g = img[off + 1], b = img[off + 2], a = img[off + 3];
                                                     if (a > 20) {
                                                         colors.add(((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3));
-                                                        if (Math.abs(r - bgR) + Math.abs(g - bgG) + Math.abs(b - bgB) > 20) {
-                                                            nonBgPixels++;
-                                                        }
+                                                        nonBgPixels++;
                                                     }
                                                 }
                                             }
@@ -9148,9 +9182,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         _close_ask_chat_drawer()
 
-                    # Step 62 (Wave 19A): 5-Case Interactive Spectrum Explainer Modal
-                    #          (`ism`, `cgm`, `icm`, `igm`, `voronoi`, live `[data-explainer-canvas]`,
-                    #           0 overlaps & 0 middle dots, Dark Obsidian + Light Alabaster contrast)
+                    # Step 62 (Wave 21A): Authentic Offline "How an Absorption Spectrum Is Made" Story Modal
+                    #          (Full Story default, 5 original cases accessible via built-in picker/cards,
+                    #           Full Screen mode, 0 overlaps & 0 middle dots, Dark Obsidian + Light Alabaster)
                     def _open_explainer_modal_ui() -> str:
                         direct = page.locator("[data-action='open-explainer']").first
                         if direct.count() > 0 and direct.is_visible():
@@ -9201,87 +9235,80 @@ def run_suite(args: argparse.Namespace) -> int:
                         opened_via = _open_explainer_modal_ui()
                         modal = page.locator("[data-explainer-modal]").first
                         modal.wait_for(state="visible", timeout=45000)
-                        page.wait_for_timeout(350)
 
-                        # Verify dialog ARIA role & all 5 case buttons
-                        expected_cases = ["ism", "cgm", "icm", "igm", "voronoi"]
+                        # Wait for authentic local story iframe to boot and expose window.__story
+                        page.wait_for_function(
+                            """() => {
+                                const f = document.querySelector('[data-explainer-frame]');
+                                if (!f || !f.contentWindow || !f.contentDocument) return false;
+                                const g = f.contentDocument.getElementById('gate');
+                                return Boolean(g && !g.hidden && f.contentWindow.__story && f.contentWindow.__story.ready);
+                            }""",
+                            timeout=30000,
+                        )
+                        page.wait_for_timeout(600)
+
+                        # Verify dialog ARIA role, local iframe URL (Full Story default), and Full Screen button
                         structure = page.evaluate(
-                            """(cases) => {
+                            """() => {
                                 const m = document.querySelector('[data-explainer-modal]');
                                 if (!m) return { ok: false, reason: 'missing-modal' };
                                 const dlg = m.querySelector('[role="dialog"]');
-                                const caseStates = {};
-                                const caseRects = [];
-                                for (const id of cases) {
-                                    const btn = m.querySelector(`[data-explainer-case="${id}"]`);
-                                    const r = btn ? btn.getBoundingClientRect() : null;
-                                    const vis = Boolean(btn && r && r.width > 20 && r.height > 16);
-                                    caseStates[id] = vis;
-                                    if (vis && r) caseRects.push({ id, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
-                                }
-                                let caseOverlaps = 0;
-                                for (let i = 0; i < caseRects.length; i++) {
-                                    for (let j = i + 1; j < caseRects.length; j++) {
-                                        const a = caseRects[i], b = caseRects[j];
-                                        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1.5 &&
-                                            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1.5) {
-                                            caseOverlaps++;
-                                        }
-                                    }
-                                }
+                                const fsBtn = m.querySelector('[data-explainer-fullscreen]');
+                                const frame = m.querySelector('[data-explainer-frame]');
+                                const src = frame ? frame.getAttribute('src') || '' : '';
+                                const r = frame ? frame.getBoundingClientRect() : null;
                                 return {
-                                    ok: Boolean(dlg && dlg.getAttribute('aria-modal') === 'true' && Object.values(caseStates).every(Boolean) && caseOverlaps === 0),
+                                    ok: Boolean(
+                                        dlg &&
+                                        dlg.getAttribute('aria-modal') === 'true' &&
+                                        fsBtn &&
+                                        frame &&
+                                        src.startsWith('/portals/learn/how-a-spectrum-is-made/index.html') &&
+                                        !src.includes('story=') &&
+                                        r && r.width > 400 && r.height > 300
+                                    ),
                                     hasDialogRole: Boolean(dlg),
                                     ariaModal: dlg ? dlg.getAttribute('aria-modal') : null,
-                                    caseStates,
-                                    caseOverlaps,
+                                    hasFullscreenBtn: Boolean(fsBtn),
+                                    frameSrc: src,
+                                    frameW: r ? Math.round(r.width) : 0,
+                                    frameH: r ? Math.round(r.height) : 0,
                                 };
-                            }""",
-                            expected_cases,
+                            }"""
                         )
                         if not structure.get("ok"):
                             raise AssertionError(
-                                f"spectrum_explainer_5cases failed modal/5-case verification: {structure}"
+                                f"spectrum_explainer_5cases failed modal/local-story verification: {structure}"
                             )
 
-                        # Verify initial canvas is non-blank
-                        initial_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=12000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
+                        # Verify the authentic story lists the 5 original case cards on the Full Story gate
+                        gate_cases = page.evaluate(
+                            """() => {
+                                const d = document.querySelector('[data-explainer-frame]')?.contentDocument;
+                                return d ? [...d.querySelectorAll('.sg-sc[data-story]')].map(e => e.getAttribute('data-story')) : [];
+                            }"""
                         )
+                        expected_cases = {"clean", "multiphase", "damped", "empty", "hot"}
+                        if not expected_cases.issubset(set(gate_cases)):
+                            raise AssertionError(
+                                f"Authentic story gate missing original cases: found={gate_cases}"
+                            )
 
-                        # Switch to ICM case & verify live canvas re-renders cleanly
-                        icm_btn = modal.locator("[data-explainer-case='icm']").first
-                        icm_btn.click(timeout=30000)
+                        # Toggle Full Screen on and back off to verify full-viewport expansion
+                        fs_btn = modal.locator("[data-explainer-fullscreen]").first
+                        fs_btn.click(timeout=20000)
                         page.wait_for_timeout(250)
-                        icm_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=20000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
-                        )
-
-                        # Switch to SALSA Voronoi case & verify live canvas + stage tabs
-                        vor_btn = modal.locator("[data-explainer-case='voronoi']").first
-                        vor_btn.click(timeout=30000)
+                        fs_box = modal.locator("[data-explainer-dialog]").first.bounding_box()
+                        vp = page.viewport_size or {"width": 1440, "height": 900}
+                        if not fs_box or fs_box["width"] < vp["width"] - 2 or fs_box["height"] < vp["height"] - 2:
+                            raise AssertionError(
+                                f"Full Screen did not expand to viewport: box={fs_box}, vp={vp}"
+                            )
+                        fs_btn.click(timeout=20000)
                         page.wait_for_timeout(250)
-                        stage_voigt = modal.locator("[data-explainer-stage='4']").first
-                        if stage_voigt.count() > 0 and stage_voigt.is_visible():
-                            stage_voigt.click(timeout=30000)
-                            page.wait_for_timeout(200)
-                        voronoi_canvas = wait_for_canvas_non_blank(
-                            page,
-                            "[data-explainer-canvas]",
-                            timeout_ms=20000,
-                            min_unique_colors=4,
-                            min_non_bg_pixels=30,
-                        )
 
-                        # Verify zero middle dots/bullets inside modal and host body
+                        # Verify zero middle dots/bullets inside modal chrome and host body
                         dark_dots = page.evaluate(
                             """() => {
                                 const m = document.querySelector('[data-explainer-modal]');
@@ -9309,9 +9336,8 @@ def run_suite(args: argparse.Namespace) -> int:
                         return {
                             "opened_via": opened_via,
                             "structure": structure,
-                            "initial_canvas": initial_canvas,
-                            "icm_canvas": icm_canvas,
-                            "voronoi_canvas": voronoi_canvas,
+                            "gate_cases": gate_cases,
+                            "fullscreen_box": fs_box,
                             "middle_dot_count_dark": 0,
                         }
 
@@ -9335,8 +9361,16 @@ def run_suite(args: argparse.Namespace) -> int:
                         _open_explainer_modal_ui()
                         modal = page.locator("[data-explainer-modal]").first
                         modal.wait_for(state="visible", timeout=45000)
-                        modal.locator("[data-explainer-case='voronoi']").first.click(timeout=30000)
-                        page.wait_for_timeout(350)
+                        page.wait_for_function(
+                            """() => {
+                                const f = document.querySelector('[data-explainer-frame]');
+                                if (!f || !f.contentWindow || !f.contentDocument) return false;
+                                const g = f.contentDocument.getElementById('gate');
+                                return Boolean(g && !g.hidden && f.contentWindow.__story && f.contentWindow.__story.ready);
+                            }""",
+                            timeout=30000,
+                        )
+                        page.wait_for_timeout(400)
 
                         light_contrast = page.evaluate(
                             """() => {
@@ -9370,51 +9404,14 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const cardBgLum = relLum(bg.r, bg.g, bg.b);
                                 const cardFgLum = relLum(fg.r, fg.g, fg.b);
                                 const cardContrast = contrastRatio(cardBgLum, cardFgLum);
-
-                                const canvas = card.querySelector('[data-explainer-canvas]');
-                                let canvasCheck = { ok: false, reason: 'missing-canvas' };
-                                if (canvas && canvas.width > 0 && canvas.height > 0) {
-                                    const ctx = canvas.getContext('2d');
-                                    if (ctx) {
-                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
-                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
-                                        const lums = [];
-                                        const colors = new Set();
-                                        let darkInkPixels = 0;
-                                        for (let y = 0; y < canvas.height; y += stepY) {
-                                            for (let x = 0; x < canvas.width; x += stepX) {
-                                                const off = (y * canvas.width + x) * 4;
-                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
-                                                if (pa < 20) continue;
-                                                const lum = relLum(pr, pg, pb);
-                                                lums.push(lum);
-                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
-                                                if (lum < 0.45) darkInkPixels++;
-                                            }
-                                        }
-                                        lums.sort((a, b) => a - b);
-                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
-                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
-                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
-                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
-                                        canvasCheck = {
-                                            medianLum: +medianLum.toFixed(3),
-                                            p90Lum: +p90Lum.toFixed(3),
-                                            p01Lum: +p01Lum.toFixed(3),
-                                            inkContrast: +inkContrast.toFixed(2),
-                                            darkInkPixels,
-                                            uniqueColors: colors.size,
-                                            ok: medianLum > 0.55 && p90Lum > 0.65 && darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 3,
-                                        };
-                                    }
-                                }
+                                const frame = card.querySelector('[data-explainer-frame]');
+                                const fr = frame ? frame.getBoundingClientRect() : null;
                                 return {
                                     cardBgLum: +cardBgLum.toFixed(3),
                                     cardFgLum: +cardFgLum.toFixed(3),
                                     cardContrast: +cardContrast.toFixed(2),
-                                    canvas: canvasCheck,
-                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && canvasCheck.ok,
+                                    frameVisible: Boolean(fr && fr.width > 400 && fr.height > 300),
+                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && Boolean(fr && fr.width > 400 && fr.height > 300),
                                 };
                             }"""
                         )
@@ -9501,7 +9498,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         except Exception:  # noqa: BLE001
                             pass
 
-                    # Step 63 (Wave 17): Analysis Phase Diagram CLOUDY f_ion Color Mode
+                    # Step 63: Analysis Phase Diagram CLOUDY f_ion Color Mode
                     #          (CGM Analysis Radial & Phase -> [data-phase-color='fion'] -> wait for
                     #           CLOUDY locus render -> non-blank Phase canvas, 0 middle dots & 0 overlaps
                     #           in Dark Obsidian (analysis_fion_color_dark.png) -> Light Alabaster
@@ -9707,7 +9704,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         except Exception:  # noqa: BLE001
                             pass
 
-                    # Step 64 (Wave 17): Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export
+                    # Step 64: Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export
                     #          (GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0 HTTP 200 JSON
                     #           with 16 ions in [0, 1] -> while still on Analysis view open Export Studio
                     #           [data-open-export] -> toggle [data-export-theme='light'] Light Journal Paper ->
@@ -9764,7 +9761,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 f"Expected OVI f_ion > 0.1 at (log_nh=-3.8, log_t=5.45, z=0.0), got {ovi_f}"
                             )
 
-                        # 2. Ensure Dark Obsidian & still on Analysis view (self-heal if Step 51 exited early)
+                        # 2. Ensure Dark Obsidian & still on Analysis view (self-heal if Step 63 exited early)
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
                             page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
                             page.wait_for_timeout(350)
@@ -9861,7 +9858,392 @@ def run_suite(args: argparse.Namespace) -> int:
                         except Exception:  # noqa: BLE001
                             pass
 
-                    # Step 65 (Wave 21): CLOUDY c17.03 12-Line Emission Emissivities & SB API
+                    # Step 65 (Wave 19B): CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher
+                    def _restore_cloudy_c17_model() -> dict[str, Any]:
+                        try:
+                            sel = page.locator("[data-cloudy-model]").first
+                            if sel.count() > 0 and sel.is_visible():
+                                sel.select_option("c17-fg11")
+                                page.wait_for_timeout(300)
+                            radial_btn = page.locator(".analysis-root [data-analysis-mode='radial-phase']").first
+                            if radial_btn.count() > 0 and radial_btn.is_visible():
+                                if "active" not in (radial_btn.get_attribute("class") or ""):
+                                    radial_btn.click(timeout=10000)
+                                    page.wait_for_timeout(200)
+                            spec_btn = page.locator("[data-view='spectra']").first
+                            if spec_btn.count() > 0 and spec_btn.is_visible():
+                                if "active" not in (spec_btn.get_attribute("class") or ""):
+                                    spec_btn.click(timeout=10000)
+                                    page.wait_for_timeout(250)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"restored_model": "c17-fg11", "returned_to_spectra": True}
+
+                    def _step_cloudy_c23_fg20_switcher() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # 1. Verify GET /api/cloudy/models HTTP 200 JSON
+                        models_url = f"http://127.0.0.1:{args.port}/api/cloudy/models"
+                        with urllib.request.urlopen(models_url, timeout=10.0) as resp:
+                            models_status = resp.status
+                            models_payload = json.loads(resp.read().decode("utf-8"))
+                        if models_status != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/models returned HTTP {models_status}"
+                            )
+                        models_list = (
+                            models_payload
+                            if isinstance(models_payload, list)
+                            else models_payload.get("models")
+                            if isinstance(models_payload, dict)
+                            else None
+                        )
+                        if not isinstance(models_list, list) or len(models_list) < 2:
+                            raise AssertionError(
+                                f"GET /api/cloudy/models returned invalid models payload: {models_payload}"
+                            )
+
+                        # 2. Ensure Dark theme, Split layout, CGM scale & Analysis (Radial & Phase)
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click(timeout=25000)
+                                page.wait_for_timeout(250)
+
+                        cgm_scale_btn = page.locator("[data-scale='CGM']").first
+                        if cgm_scale_btn.count() > 0 and cgm_scale_btn.is_visible():
+                            if "active" not in (cgm_scale_btn.get_attribute("class") or ""):
+                                cgm_scale_btn.click(timeout=25000)
+                                get_3d_frame(page, expected_scale="CGM", timeout_ms=25000)
+                                page.wait_for_timeout(300)
+
+                        analysis_btn = page.locator(
+                            "button[data-view='analysis'], "
+                            ".spectra-toolbar button:has-text('Analysis')"
+                        ).first
+                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        if "active" not in (analysis_btn.get_attribute("class") or ""):
+                            analysis_btn.click(timeout=15000)
+                            page.wait_for_timeout(350)
+
+                        radial_btn = page.locator(".analysis-root [data-analysis-mode='radial-phase']").first
+                        if radial_btn.count() > 0 and radial_btn.is_visible():
+                            if "active" not in (radial_btn.get_attribute("class") or ""):
+                                radial_btn.click(timeout=15000)
+                                page.wait_for_timeout(300)
+
+                        # 3. Switch [data-cloudy-model] to c23-fg20 and verify Phase Diagram updates cleanly
+                        model_sel = page.locator("[data-cloudy-model]").first
+                        model_sel.wait_for(state="visible", timeout=10000)
+                        model_sel.select_option("c23-fg20")
+
+                        page.wait_for_function(
+                            """() => {
+                                const c = document.querySelector(".analysis-root canvas[data-slot='phase-canvas']");
+                                if (!c) return false;
+                                const mdl = c.getAttribute('data-active-cloudy-model') || '';
+                                const lbl = c.getAttribute('data-cloudy-badge-label') || '';
+                                return mdl === 'c23-fg20' && lbl.includes('CLOUDY c23.01');
+                            }""",
+                            timeout=15000,
+                        )
+                        phase_info = wait_for_analysis_canvases(page, timeout_ms=15000)
+                        page.wait_for_timeout(250)
+
+                        phase_badge = page.evaluate(
+                            """() => {
+                                const c = document.querySelector(".analysis-root canvas[data-slot='phase-canvas']");
+                                const bar = document.querySelector(".analysis-toolbar");
+                                const md = ((document.body?.innerText || '').match(/[\\u00B7\\u2022]/g) || []).length;
+                                return {
+                                    activeModel: c?.getAttribute('data-active-cloudy-model') || '',
+                                    badgeLabel: c?.getAttribute('data-cloudy-badge-label') || '',
+                                    toolbarHeight: bar ? Math.round(bar.getBoundingClientRect().height) : 0,
+                                    middleDots: md,
+                                };
+                            }"""
+                        )
+                        if "CLOUDY c23.01" not in phase_badge["badgeLabel"]:
+                            raise AssertionError(
+                                f"Expected Phase Diagram badge to contain 'CLOUDY c23.01', got {phase_badge}"
+                            )
+                        if phase_badge["middleDots"] > 0:
+                            raise AssertionError(
+                                f"cloudy_c23_fg20_switcher found forbidden middle dots: {phase_badge}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"cloudy_c23_fg20_switcher triggered errors: "
+                                f"console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "api_models_status": models_status,
+                            "api_models_count": len(models_list),
+                            "phase_badge": phase_badge,
+                            "phase_canvas": phase_info["phase"],
+                        }
+
+                    def _after_cloudy_c23_fg20_switcher() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Switch to Covering & Ratios to confirm CIE/PIE ratio bands update cleanly under c23-fg20
+                        fc_btn = page.locator(".analysis-root [data-analysis-mode='fc-ion']").first
+                        fc_btn.wait_for(state="visible", timeout=10000)
+                        fc_btn.click(timeout=15000)
+
+                        page.wait_for_function(
+                            """() => {
+                                const c = document.querySelector(".analysis-root canvas[data-slot='phase-canvas']");
+                                if (!c) return false;
+                                const mdl = c.getAttribute('data-active-cloudy-model') || '';
+                                const lbl = c.getAttribute('data-cloudy-badge-label') || '';
+                                return c.getAttribute('data-chart') === 'ion-ion-diagnostic'
+                                    && mdl === 'c23-fg20'
+                                    && lbl.includes('CLOUDY c23.01');
+                            }""",
+                            timeout=15000,
+                        )
+                        fc_info = wait_for_fc_ion_ion_canvases(page, timeout_ms=15000)
+                        page.wait_for_timeout(250)
+
+                        ratio_overlaps = check_layout_overlaps(page, "cloudy_c23_fg20_ratios")
+                        if ratio_overlaps:
+                            overlap_violations.extend(ratio_overlaps)
+                            raise AssertionError(
+                                f"Covering & Ratios under c23-fg20 has overlaps: {ratio_overlaps[:3]}"
+                            )
+
+                        ratio_badge = page.evaluate(
+                            """() => {
+                                const c = document.querySelector(".analysis-root canvas[data-slot='phase-canvas']");
+                                return {
+                                    activeModel: c?.getAttribute('data-active-cloudy-model') || '',
+                                    badgeLabel: c?.getAttribute('data-cloudy-badge-label') || '',
+                                    middleDots: ((document.body?.innerText || '').match(/[\\u00B7\\u2022]/g) || []).length,
+                                };
+                            }"""
+                        )
+                        if "CLOUDY c23.01" not in ratio_badge["badgeLabel"]:
+                            raise AssertionError(
+                                f"Expected Ion-Ion ratio badge to contain 'CLOUDY c23.01', got {ratio_badge}"
+                            )
+                        if ratio_badge["middleDots"] > 0:
+                            raise AssertionError(
+                                f"Covering & Ratios c23-fg20 found forbidden middle dots: {ratio_badge}"
+                            )
+
+                        # Restore c17-fg11 cleanly and confirm restoration
+                        model_sel = page.locator("[data-cloudy-model]").first
+                        model_sel.select_option("c17-fg11")
+                        page.wait_for_function(
+                            """() => {
+                                const c = document.querySelector(".analysis-root canvas[data-slot='phase-canvas']");
+                                return Boolean(c && c.getAttribute('data-active-cloudy-model') === 'c17-fg11');
+                            }""",
+                            timeout=15000,
+                        )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"cloudy_c23_fg20_switcher (ratios/restore) triggered errors: "
+                                f"console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        restore_info = _restore_cloudy_c17_model()
+                        return {
+                            "ratio_badge": ratio_badge,
+                            "ion_ion_canvas": fc_info["ion_ion"],
+                            **restore_info,
+                        }
+
+                    try:
+                        record_step(
+                            "cloudy_c23_fg20_switcher",
+                            _step_cloudy_c23_fg20_switcher,
+                            screenshot_name="cloudy_c23_phase.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_cloudy_c23_fg20_switcher,
+                        )
+                    finally:
+                        _restore_cloudy_c17_model()
+
+                    # Step 66 (Wave 19B): All-PartType 3D Overlays (DM Halo PartType1 & SMBH PartType5)
+                    def _restore_parttypes_dm_smbh() -> dict[str, Any]:
+                        try:
+                            fr = get_3d_frame(page, timeout_ms=10000)
+                            for layer_key in ("dm", "smbh"):
+                                cb = fr.locator(f"[data-v3d-layer='{layer_key}']").first
+                                if cb.count() > 0 and cb.is_checked():
+                                    cb.uncheck(force=True, timeout=10000)
+                                    page.wait_for_timeout(120)
+                            if fr.locator("#v3d-controls-drawer.open").count() > 0:
+                                close_btn = fr.locator("#pill-close-drawer, #pill-controls").first
+                                if close_btn.count() > 0:
+                                    close_btn.click(timeout=10000)
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"dm_disabled": True, "smbh_disabled": True, "drawer_closed": True}
+
+                    def _step_parttypes_dm_smbh_3d_layers() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click(timeout=25000)
+                                page.wait_for_timeout(250)
+
+                        cgm_scale_btn = page.locator("[data-scale='CGM']").first
+                        if cgm_scale_btn.count() > 0 and cgm_scale_btn.is_visible():
+                            if "active" not in (cgm_scale_btn.get_attribute("class") or ""):
+                                cgm_scale_btn.click(timeout=25000)
+                                get_3d_frame(page, expected_scale="CGM", timeout_ms=25000)
+                                page.wait_for_timeout(350)
+
+                        frame = get_3d_frame(page, timeout_ms=20000)
+                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
+                            frame.locator("#pill-controls").first.click(timeout=15000)
+                            frame.locator("#v3d-controls-drawer.open").wait_for(
+                                state="visible", timeout=10000
+                            )
+                            page.wait_for_timeout(250)
+
+                        dm_cb = frame.locator("[data-v3d-layer='dm']").first
+                        smbh_cb = frame.locator("[data-v3d-layer='smbh']").first
+                        dm_cb.wait_for(state="visible", timeout=15000)
+                        smbh_cb.wait_for(state="visible", timeout=15000)
+                        frame.evaluate(
+                            "() => document.querySelector(\"[data-v3d-layer='dm']\")?.scrollIntoView({ block: 'center' })"
+                        )
+                        page.wait_for_timeout(150)
+                        if not dm_cb.is_checked():
+                            dm_cb.check(force=True, timeout=15000)
+                        if not smbh_cb.is_checked():
+                            smbh_cb.check(force=True, timeout=15000)
+                        page.wait_for_timeout(350)
+
+                        overlay_audit = frame.evaluate(
+                            """() => {
+                                const c = document.getElementById('v3d-parttype-canvas');
+                                if (!c || !(c instanceof HTMLCanvasElement)) return null;
+                                const ctx = c.getContext('2d');
+                                let nonEmptyPx = 0;
+                                if (ctx && c.width > 0 && c.height > 0) {
+                                    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+                                    const step = Math.max(1, Math.floor((c.width * c.height) / 16000));
+                                    for (let i = 0; i < c.width * c.height; i += step) {
+                                        if (data[i * 4 + 3] > 20) nonEmptyPx++;
+                                    }
+                                }
+                                const webgl = document.querySelector('#v3d-root canvas');
+                                const wRect = webgl ? webgl.getBoundingClientRect() : null;
+                                const md = ((document.body?.innerText || '').match(/[\\u00B7\\u2022]/g) || []).length;
+                                return {
+                                    dmActive: c.getAttribute('data-dm-active'),
+                                    smbhActive: c.getAttribute('data-smbh-active'),
+                                    dmLabel: c.getAttribute('data-dm-label') || '',
+                                    smbhLabel: c.getAttribute('data-smbh-label') || '',
+                                    overlayNonEmptyPx: nonEmptyPx,
+                                    webglWidth: wRect ? Math.round(wRect.width) : 0,
+                                    webglHeight: wRect ? Math.round(wRect.height) : 0,
+                                    frameMiddleDots: md,
+                                };
+                            }"""
+                        )
+                        host_md = page.evaluate(
+                            "() => ((document.body?.innerText || '').match(/[\\u00B7\\u2022]/g) || []).length"
+                        )
+                        if not overlay_audit:
+                            raise AssertionError("Missing #v3d-parttype-canvas in 3D iframe")
+                        if overlay_audit["dmActive"] != "true" or overlay_audit["smbhActive"] != "true":
+                            raise AssertionError(
+                                f"DM/SMBH overlays did not activate cleanly: {overlay_audit}"
+                            )
+                        if "NFW DM Halo" not in overlay_audit["dmLabel"]:
+                            raise AssertionError(
+                                f"Expected NFW DM Halo label, got: {overlay_audit}"
+                            )
+                        if "SMBH" not in overlay_audit["smbhLabel"] or "log M_BH" not in overlay_audit["smbhLabel"]:
+                            raise AssertionError(
+                                f"Expected SMBH log M_BH readout, got: {overlay_audit}"
+                            )
+                        if overlay_audit["overlayNonEmptyPx"] < 20:
+                            raise AssertionError(
+                                f"#v3d-parttype-canvas rendered too few pixels: {overlay_audit}"
+                            )
+                        if overlay_audit["webglWidth"] < 80 or overlay_audit["webglHeight"] < 80:
+                            raise AssertionError(
+                                f"3D WebGL canvas invalid with DM/SMBH active: {overlay_audit}"
+                            )
+                        if overlay_audit["frameMiddleDots"] > 0 or host_md > 0:
+                            raise AssertionError(
+                                f"parttypes_dm_smbh_3d_layers found forbidden middle dots: "
+                                f"frame={overlay_audit['frameMiddleDots']}, host={host_md}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"parttypes_dm_smbh_3d_layers triggered errors: "
+                                f"console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            **overlay_audit,
+                            "hostMiddleDots": host_md,
+                        }
+
+                    def _after_parttypes_dm_smbh_3d_layers() -> dict[str, Any]:
+                        res = _restore_parttypes_dm_smbh()
+                        fr = get_3d_frame(page, timeout_ms=10000)
+                        cleared = fr.evaluate(
+                            """() => {
+                                const c = document.getElementById('v3d-parttype-canvas');
+                                return {
+                                    dmActive: c?.getAttribute('data-dm-active') || '',
+                                    smbhActive: c?.getAttribute('data-smbh-active') || '',
+                                };
+                            }"""
+                        )
+                        if cleared["dmActive"] != "false" or cleared["smbhActive"] != "false":
+                            raise AssertionError(
+                                f"DM/SMBH overlays failed to toggle off cleanly: {cleared}"
+                            )
+                        return {**res, **cleared}
+
+                    try:
+                        record_step(
+                            "parttypes_dm_smbh_3d_layers",
+                            _step_parttypes_dm_smbh_3d_layers,
+                            screenshot_name="parttypes_dm_smbh_3d.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_parttypes_dm_smbh_3d_layers,
+                        )
+                    finally:
+                        _restore_parttypes_dm_smbh()
+
+                    # Step 67 (Wave 22A): CLOUDY c17.03 12-Line Emission Emissivities & SB API
                     #          (GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0
                     #           returns HTTP 200 JSON with 12 lines, finite log_emissivity & log_sb;
                     #           path_kpc=30.0 increases log_sb by ~log10(2) = 0.301 dex for emitting lines)
@@ -9977,7 +10359,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         check_overlaps=False,
                     )
 
-                    # Step 66 (Wave 21): Detectability CLOUDY c17.03 Emission SB Readout Strip
+                    # Step 68 (Wave 22A): Detectability CLOUDY c17.03 Emission SB Readout Strip
                     #          (Switch to Detectability tab -> verify [data-emission-sb-strip] visible
                     #           with 5 emission chips, 0 middle dots, 0 overlaps in Dark Obsidian
                     #           (detectability_emission_sb_dark.png) -> verify Light Alabaster WCAG

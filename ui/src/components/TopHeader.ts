@@ -2,56 +2,19 @@ import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { store } from '../state/store';
 import type { LayoutMode, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/cosmic-gas-studio';
 
-const GITHUB_ICON_SVG = `
-<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-  <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
-</svg>
-`;
-
-const SOUND_ON_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
-  <path d="M11 5.5a3.5 3.5 0 0 1 0 5"/>
-  <path d="M12.9 3.6a6 6 0 0 1 0 8.8"/>
-</svg>
-`;
-
-const SOUND_OFF_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
-  <path d="M11 6l3.5 4M14.5 6L11 10"/>
-</svg>
-`;
-
-const THEME_SUN_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-  <circle cx="8" cy="8" r="3"/>
-  <path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/>
-</svg>
-`;
-
-const THEME_MOON_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"/>
-</svg>
-`;
-
-const UPDATE_ICON_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/>
-  <path d="M13.5 2.5v2.9h-2.9"/>
-</svg>
-`;
-
-const ASK_ICON_SVG = `
-<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-  <path d="M8 1.75 9.65 5.9 14 7.5 9.65 9.1 8 13.25 6.35 9.1 2 7.5 6.35 5.9z"/>
-  <path d="M12.6 2.1v2.2M11.5 3.2h2.2"/>
-</svg>
-`;
+const GITHUB_ICON_SVG = iconSvg('github', 14);
+const SOUND_ON_SVG = iconSvg('sound-on', 13);
+const SOUND_OFF_SVG = iconSvg('sound-off', 13);
+const THEME_SUN_SVG = iconSvg('sun', 13);
+const THEME_MOON_SVG = iconSvg('moon', 13);
+const UPDATE_ICON_SVG = iconSvg('refresh', 13);
+const ASK_ICON_SVG = iconSvg('ask', 13);
+const HELP_ICON_SVG = iconSvg('help', 14);
+const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
 
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -130,10 +93,7 @@ export class TopHeader {
     this.el.innerHTML = `
       <div class="header-left">
         <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-            <rect x="3" y="4" width="18" height="16" rx="2"/>
-            <path d="M9 4v16"/>
-          </svg>
+          ${SIDEBAR_ICON_SVG}
         </button>
 
         <div class="brand-mark">
@@ -205,6 +165,10 @@ export class TopHeader {
                 <span class="menu-check" data-check="sightline"></span>
               </button>
               <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-cvd">
+                <span>Colorblind-Safe Palette (Cividis / Okabe-Ito)</span>
+                <span class="menu-check" data-check="colorblindSafe"></span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-sound">
                 <span>UI Sound Effects (uisfx)</span>
                 <span class="menu-check" data-check="sound"></span>
@@ -363,7 +327,7 @@ export class TopHeader {
         </a>
 
         <button class="icon-btn" data-action="open-help" title="Documentation &amp; Help" aria-label="Documentation &amp; Help">
-          <span style="font-weight:600;font-size:12px;">?</span>
+          ${HELP_ICON_SVG}
         </button>
       </div>
     `;
@@ -666,6 +630,10 @@ export class TopHeader {
         uisfx.play(st.layers.sightline ? 'toggle-off' : 'toggle-on');
         store.updateLayers({ sightline: !st.layers.sightline });
         break;
+      case 'toggle-cvd':
+        uisfx.play(st.colorblindSafe ? 'toggle-off' : 'toggle-on');
+        store.patch({ colorblindSafe: !st.colorblindSafe });
+        break;
       case 'toggle-sound':
         uisfx.toggle();
         break;
@@ -783,6 +751,9 @@ export class TopHeader {
 
     const hfNode = this.el.querySelector('[data-check="handsFree"]');
     if (hfNode) hfNode.textContent = state.handsFree ? '✓' : '';
+
+    const cvdNode = this.el.querySelector('[data-check="colorblindSafe"]');
+    if (cvdNode) cvdNode.textContent = state.colorblindSafe ? '✓' : '';
 
     this.el.querySelectorAll<HTMLElement>('[data-scale-check]').forEach((node) => {
       node.textContent = node.dataset.scaleCheck === state.activeScale ? '✓' : '';

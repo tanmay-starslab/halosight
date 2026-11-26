@@ -1,0 +1,167 @@
+/**
+ * Unified 16x16 Single-Copy SVG <symbol> Icon Sprite (SF-Symbol proportioned, stroke-width: 1.5).
+ *
+ * Replaces scattered inline chrome SVGs and raw Unicode glyphs (?, ✕, ★, ↻, ⬡) with a single
+ * crisp vector sprite mounted once into document.body.
+ */
+
+export type IconName =
+  | 'sidebar'
+  | 'chevron-left'
+  | 'search'
+  | 'sun'
+  | 'moon'
+  | 'sound-on'
+  | 'sound-off'
+  | 'refresh'
+  | 'ask'
+  | 'github'
+  | 'help'
+  | 'close'
+  | 'star'
+  | 'star-filled'
+  | 'hex'
+  | 'pin'
+  | 'download'
+  | 'sliders'
+  | 'folder'
+  | 'folder-layers'
+  | 'file'
+  | 'cvd'
+  | 'alert'
+  | 'shield-check'
+  | 'compare'
+  | 'explainer'
+  | 'fullscreen'
+  | 'exit-fullscreen';
+
+const SPRITE_ID = 'cgs-icon-sprite';
+
+const SPRITE_MARKUP = `
+<svg id="${SPRITE_ID}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none">
+  <defs>
+    <symbol id="cgs-sidebar" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2.5" width="12" height="11" rx="1.8"/>
+      <path d="M6 2.5v11"/>
+    </symbol>
+    <symbol id="cgs-chevron-left" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M10 3.5L5.5 8 10 12.5"/>
+    </symbol>
+    <symbol id="cgs-search" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="7.2" cy="7.2" r="4.6"/>
+      <path d="M13.5 13.5l-2.9-2.9"/>
+    </symbol>
+    <symbol id="cgs-sun" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="2.9"/>
+      <path d="M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/>
+    </symbol>
+    <symbol id="cgs-moon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"/>
+    </symbol>
+    <symbol id="cgs-sound-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+      <path d="M11 5.5a3.5 3.5 0 0 1 0 5"/>
+      <path d="M12.9 3.6a6 6 0 0 1 0 8.8"/>
+    </symbol>
+    <symbol id="cgs-sound-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6h2.6l3.4-2.8v9.6L5.1 10H2.5z"/>
+      <path d="M11 6l3.5 4M14.5 6L11 10"/>
+    </symbol>
+    <symbol id="cgs-refresh" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/>
+      <path d="M13.5 2.5v2.9h-2.9"/>
+    </symbol>
+    <symbol id="cgs-ask" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8L9.6 5.9 13.8 7.5 9.6 9.1 8 13.2 6.4 9.1 2.2 7.5 6.4 5.9z"/>
+      <path d="M12.6 2.1v2.1M11.55 3.15h2.1"/>
+    </symbol>
+    <symbol id="cgs-github" viewBox="0 0 16 16" fill="currentColor">
+      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38l-.01-1.49c-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48l-.01 2.2c0 .21.15.46.55.38A8 8 0 0 0 16 8c0-4.42-3.58-8-8-8z"/>
+    </symbol>
+    <symbol id="cgs-help" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="6"/>
+      <path d="M6.1 6.1a2 2 0 0 1 3.7 1c0 1.2-1.8 1.4-1.8 2.6"/>
+      <path d="M8 12.1h.01"/>
+    </symbol>
+    <symbol id="cgs-close" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M4 4l8 8M12 4l-8 8"/>
+    </symbol>
+    <symbol id="cgs-star" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.1l1.8 3.65 4.02.58-2.91 2.84.69 4.01L8 11.28l-3.6 1.9.69-4.01-2.91-2.84 4.02-.58z"/>
+    </symbol>
+    <symbol id="cgs-star-filled" viewBox="0 0 16 16" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round">
+      <path d="M8 2.1l1.8 3.65 4.02.58-2.91 2.84.69 4.01L8 11.28l-3.6 1.9.69-4.01-2.91-2.84 4.02-.58z"/>
+    </symbol>
+    <symbol id="cgs-hex" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8l5.2 3v6.4L8 14.2l-5.2-3V4.8z"/>
+    </symbol>
+    <symbol id="cgs-pin" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
+    </symbol>
+    <symbol id="cgs-download" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.2v8M4.6 7.1L8 10.5l3.4-3.4M2.5 13.2h11"/>
+    </symbol>
+    <symbol id="cgs-sliders" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+      <circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/>
+      <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+      <circle cx="6.8" cy="11.5" r="1.4" fill="currentColor"/>
+    </symbol>
+    <symbol id="cgs-folder" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/>
+    </symbol>
+    <symbol id="cgs-folder-layers" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/>
+      <path d="M4.8 8.6h6.4M4.8 10.6h4.2"/>
+    </symbol>
+    <symbol id="cgs-file" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M3.5 1.8h6l3 3v9.4h-9z"/>
+      <path d="M9.5 1.8v3h3M5.5 8.5h5M5.5 11h3.5"/>
+    </symbol>
+    <symbol id="cgs-cvd" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.6 8s2.4-4 6.4-4 6.4 4 6.4 4-2.4 4-6.4 4-6.4-4-6.4-4z"/>
+      <circle cx="8" cy="8" r="2"/>
+    </symbol>
+    <symbol id="cgs-alert" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 2.2L14 13H2z"/>
+      <path d="M8 6.2v3.2M8 11.4h.01"/>
+    </symbol>
+    <symbol id="cgs-shield-check" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8l5 2v4.1c0 3.1-2.1 5.1-5 6.3-2.9-1.2-5-3.2-5-6.3V3.8z"/>
+      <path d="M5.7 8.1l1.6 1.6 3.1-3.2"/>
+    </symbol>
+    <symbol id="cgs-compare" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="3" width="12" height="10" rx="1.5"/>
+      <path d="M8 2v12"/>
+    </symbol>
+    <symbol id="cgs-explainer" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.8 11.2h2.2l1.6-6.2 2 8.2 2-5.4 1.6 3.4h3"/>
+    </symbol>
+    <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>
+    </symbol>
+    <symbol id="cgs-exit-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/>
+    </symbol>
+  </defs>
+</svg>
+`;
+
+/** Mount the single-copy SVG <symbol> sprite into document.body (idempotent). */
+export function mountIconSprite(): void {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById(SPRITE_ID)) return;
+  const host = document.createElement('div');
+  host.innerHTML = SPRITE_MARKUP.trim();
+  const svg = host.firstElementChild;
+  if (svg && document.body) {
+    document.body.insertBefore(svg, document.body.firstChild);
+  }
+}
+
+/** Render a crisp 16x16 sprite reference `<svg><use href="#cgs-..."/></svg>`. */
+export function iconSvg(name: IconName, size = 14, extraClass = ''): string {
+  mountIconSprite();
+  const cls = extraClass ? `cgs-icon ${extraClass}` : 'cgs-icon';
+  return `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#cgs-${name}"></use></svg>`;
+}

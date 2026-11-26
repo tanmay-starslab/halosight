@@ -605,3 +605,74 @@ fn test_adaptive_clipmap_10x_and_100x_zoom_constant_vram_and_hysteresis() {
     assert!(updated);
     assert_eq!(cascade.total_vram_bytes(), vram_before);
 }
+
+#[test]
+fn test_centered_hdf5_nonzero_meta_center_and_interior_ortho_alignment() {
+    // Real HDF5 cutouts (e.g. TNG50-1) store gas cells centered at [0, 0, 0] while
+    // `meta.center_kpc` records the original cosmological box coordinate (~18,000 kpc).
+    // LocalVoronoiIndex must keep the AABB at [-half, +half]^3 around [0, 0, 0], NOT stretch
+    // to 18,000 kpc, and an orthographic camera inside the box must still integrate the full chord.
+    let box_len = 100.0_f64;
+    let half = 0.5 * box_len;
+    let grid_n = 6usize;
+    let dx = box_len / grid_n as f64;
+    let uniform_nh = 2.0e-3_f32;
+    let mut cells = Vec::with_capacity(grid_n * grid_n * grid_n);
+    for iz in 0..grid_n {
+        let z = -half + (iz as f64 + 0.5) * dx;
+        for iy in 0..grid_n {
+            let y = -half + (iy as f64 + 0.5) * dx;
+            for ix in 0..grid_n {
+                let x = -half + (ix as f64 + 0.5) * dx;
+                cells.push((x as f32, y as f32, z as f32, uniform_nh, 1.0e5, 0.5, dx as f32));
+            }
+        }
+    }
+
+    let snap = make_snapshot_from_cells(
+        "tng50-centered-cutout",
+        box_len,
+        [18_250.0, 24_100.0, 12_400.0],
+        &cells,
+    );
+    let idx = LocalVoronoiIndex::build(&snap, [0.0, 0.0, 0.0], None);
+
+    for a in 0..3 {
+        assert!(
+            (idx.aabb_min_local[a] - (-half)).abs() < 1e-6,
+            "aabb_min_local[{a}] = {}, expected {}",
+            idx.aabb_min_local[a],
+            -half
+        );
+        assert!(
+            (idx.aabb_max_local[a] - half).abs() < 1e-6,
+            "aabb_max_local[{a}] = {}, expected {}",
+            idx.aabb_max_local[a],
+            half
+        );
+    }
+
+    // Orthographic camera positioned INSIDE the box (z = -10 kpc) must still integrate the full 100 kpc box!
+    let cam = VoronoiCamera {
+        eye_kpc: [0.0, 0.0, -10.0],
+        target_kpc: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 22.0,
+        ortho: true,
+        ortho_half_height_kpc: 40.0,
+        width: 32,
+        height: 32,
+        depth_start_frac: 0.0,
+        depth_end_frac: 1.0,
+        field: VoronoiField::ColumnDensityNh,
+    };
+    let frame = render_voronoi_frame(&idx, &snap, &cam, 1, None, 1)
+        .expect("interior ortho render must succeed");
+    let expected = ((uniform_nh as f64) * box_len * KPC_TO_CM).log10();
+    for (i, &val) in frame.values.iter().enumerate() {
+        assert!(
+            val.is_finite() && (val as f64 - expected).abs() < 0.01,
+            "pixel {i}: got {val:.5}, expected {expected:.5}"
+        );
+    }
+}

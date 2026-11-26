@@ -329,10 +329,44 @@ export interface TelemetryState {
   lastError: string | null;
 }
 
+export interface SightlineProvenanceCapsule {
+  cloudy_table: string;
+  stars_source: 'parttype4' | 'gas-proxy' | string;
+  eeos_applied: boolean;
+  eeos_sightline_fraction: number;
+  lut_clamped_fraction: number;
+  median_log_nh: number | null;
+  median_log_nh_reason?: string | null;
+  median_log_t: number | null;
+  median_log_t_reason?: string | null;
+  log10_total_nh_cm2: number | null;
+  log10_total_nh_reason?: string | null;
+  redshift: number | null;
+  num_cells_intersected: number;
+  snapshot_format: string;
+}
+
+export type SightlineAnomalyKind =
+  | 'HiddenSaturation'
+  | 'EeosDominated'
+  | 'MultiphaseKinematicOffset'
+  | 'HighVelocityCloud'
+  | 'VoigtPoorFit'
+  | 'LutBoundaryClamped';
+
+export interface SightlineAnomalyFlag {
+  kind: SightlineAnomalyKind;
+  severity: 'info' | 'warning' | 'critical';
+  ion?: string | null;
+  metric_value?: number | null;
+  summary: string;
+}
+
 export interface StudioState {
   engineMode: EngineMode;
   layoutMode: LayoutMode;
   theme: ThemeMode;
+  colorblindSafe: boolean;
   railCollapsed: boolean;
   activeScale: ScaleId;
   activeObject: CosmicObject;

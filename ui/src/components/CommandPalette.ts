@@ -9,6 +9,7 @@ import {
 } from '../data/catalog';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 interface PaletteItem {
   group: string;
@@ -93,6 +94,9 @@ export interface CommandPaletteActions {
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
+  onToggleDarkMatterHalo?: () => void;
+  onToggleSmbhMarker?: () => void;
+  onSwitchCloudyModel?: (model: 'c17-fg11' | 'c23-fg20') => void;
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
@@ -137,10 +141,7 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2" aria-hidden="true">
-            <circle cx="11" cy="11" r="7"/>
-            <path d="M20 20l-3.5-3.5" stroke-linecap="round"/>
-          </svg>
+          ${iconSvg('search', 15, 'palette-search-icon')}
           <input
             type="text"
             class="palette-input"
@@ -344,6 +345,42 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Toggle Dark Matter Halo Overlay',
+      '3D PartType1 NFW iso-density shells & projected contours',
+      'dark matter dm halo parttype1 nfw 3d overlay contours layer',
+      27,
+      () => this.extraActions.onToggleDarkMatterHalo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle SMBH Marker',
+      '3D PartType5 central supermassive black hole & photon ring',
+      'smbh black hole bh parttype5 marker photon ring 3d overlay layer',
+      27,
+      () => this.extraActions.onToggleSmbhMarker?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch Ionization Grid: CLOUDY c23.01 / FG20',
+      'Select CLOUDY c23.01 + FG20 UV background in Analysis & Spectra',
+      'cloudy c23 c23.01 fg20 ionization grid switch model phase ratio uvb',
+      27,
+      () => this.extraActions.onSwitchCloudyModel?.('c23-fg20'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch Ionization Grid: CLOUDY c17.03 / FG11',
+      'Restore default CLOUDY c17.03 + FG11 ionization grid',
+      'cloudy c17 c17.03 fg11 ionization grid switch model default phase ratio',
+      25,
+      () => this.extraActions.onSwitchCloudyModel?.('c17-fg11'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Reset 3D Depth Slab',
       'Restore full [0.00, 1.00] 3D line-of-sight depth slab bounds',
       'depth slab clip slice near far bounds reset thor projection',
@@ -448,6 +485,19 @@ export class CommandPalette {
       'perf hud fps gpu telemetry renderer performance monitor',
       23,
       () => this.extraActions.onTogglePerfHud?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Colorblind-Safe Palette (Cividis / Okabe-Ito)',
+      'Locks 3D colormaps to Cividis and 2D series to Okabe-Ito + hollow saturated markers',
+      'colorblind cvd accessibility cividis okabe ito deuteranopia protanopia palette safe',
+      26,
+      () => {
+        const next = !store.get().colorblindSafe;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        store.patch({ colorblindSafe: next });
+      },
     );
     this.pushItem(
       items,

@@ -4,8 +4,9 @@
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
 //!   Springel & Hernquist (2003) eEOS cold-phase reconstruction, and synthetic benchmark halos.
 //! - [`ionization`]: 16-ion atomic data, exact CLOUDY c17.03 4D CIE + PIE ionization
-//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), and CIE/PIE ion-ratio
-//!   diagnostics (`compute_cloudy_ion_ratio`).
+//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), 16-ion point evaluation
+//!   (`evaluate_all_ion_fractions`), and CIE/PIE ion-ratio diagnostics
+//!   (`compute_cloudy_ion_ratio`).
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
@@ -23,6 +24,8 @@
 
 pub mod atlas;
 pub mod clipmap;
+pub mod compare;
+pub mod diagnostics;
 pub mod emissivity;
 pub mod io;
 pub mod ionization;
@@ -30,6 +33,7 @@ pub mod kinematics;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
+pub mod stretch;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
@@ -39,6 +43,14 @@ pub use atlas::{
     DiskPruneReport,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
+pub use compare::{
+    compare_cubes, estimate_subpixel_shift_2d, locked_joint_bounds, CompareMode, CompareResult,
+    SubpixelShift2D,
+};
+pub use diagnostics::{
+    flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
+    SightlineDiagnostics,
+};
 pub use emissivity::{
     emissivity_cgs, evaluate_all_emissivities, line_index_by_id, log10_emissivity,
     log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
@@ -46,10 +58,14 @@ pub use emissivity::{
     LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use ionization::{
-    all_16_ion_densities, compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction,
-    ion_fraction_cloudy, ion_fraction_slice, ion_number_density, log10_ion_fraction,
-    CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonFractionPoint, IonId, IonSpec,
-    ALL_IONS, CLOUDY_ION_PROVENANCE,
+    all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
+    compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions, ion_fraction,
+    ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
+    ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
+    ion_number_density_with_model, ionization_model_catalog, log10_ion_fraction,
+    log10_ion_fraction_with_model, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
+    IonFractionPoint, IonId, IonSpec, IonizationModel, IonizationModelInfo, ALL_IONIZATION_MODELS,
+    ALL_IONS, CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
     compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
@@ -63,14 +79,19 @@ pub use roi::{
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
 };
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
+pub use stretch::{
+    asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
+    zscale_limits, StretchMode,
+};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
     synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
-    voxelize_cube, voxelize_multilevel, voxelize_single_level_with_bounds, MultilevelLevel,
-    MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest,
-    MULTILEVEL_HALF_FRACTIONS,
+    voxelize_cube, voxelize_multilevel, voxelize_multilevel_with_bounds,
+    voxelize_multilevel_with_stretch, voxelize_single_level_with_bounds,
+    voxelize_single_level_with_stretch, MultilevelLevel, MultilevelVolume,
+    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,

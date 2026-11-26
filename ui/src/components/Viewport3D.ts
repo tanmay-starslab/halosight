@@ -12,6 +12,7 @@ const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
 export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
+export type PartTypeLayer = 'dm' | 'smbh';
 
 export interface DepthBounds {
   startFrac: number;
@@ -189,6 +190,59 @@ function ensureCameraPresetStyles(): void {
 [data-theme="light"] .cgs-cam-preset-sep {
   background: rgba(24, 24, 27, 0.12);
 }
+.v3d-stale-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.45;
+  pointer-events: none;
+  z-index: 12;
+  transition: opacity 180ms ease;
+}
+.v3d-loading-chip {
+  position: absolute;
+  left: 12px;
+  bottom: 52px;
+  z-index: 16;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(14, 14, 17, 0.84);
+  backdrop-filter: blur(16px) saturate(150%);
+  -webkit-backdrop-filter: blur(16px) saturate(150%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e4e4e7;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.36);
+}
+[data-theme="light"] .v3d-loading-chip {
+  background: rgba(250, 250, 248, 0.90);
+  border-color: rgba(24, 24, 27, 0.14);
+  color: #27272a;
+  box-shadow: 0 6px 18px rgba(24, 24, 27, 0.12);
+}
+.v3d-loading-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #d9a441;
+  animation: v3dPulseDot 1.1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .v3d-loading-dot { animation: none; }
+}
+@keyframes v3dPulseDot {
+  0%, 100% { opacity: 0.35; transform: scale(0.85); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
 `;
   document.head.appendChild(style);
 }
@@ -221,11 +275,15 @@ export class Viewport3D {
   private pendingFov: number | null = null;
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
+  private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
+  private voronoiCapable = false;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
+  private staleFrameEl: HTMLImageElement | null = null;
+  private loadingChipEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
@@ -247,6 +305,7 @@ export class Viewport3D {
   private onColorbarAutoRangeEventBound: (ev: Event) => void;
   private onRoiModeEventBound: (ev: Event) => void;
   private onSelectRoiEventBound: (ev: Event) => void;
+  private onPartTypeLayerEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -302,6 +361,13 @@ export class Viewport3D {
     };
     window.addEventListener('cgs:select-roi', this.onSelectRoiEventBound);
 
+    this.onPartTypeLayerEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
+      if (!d || (d.layer !== 'dm' && d.layer !== 'smbh') || typeof d.enabled !== 'boolean') return;
+      this.setPartTypeLayer(d.layer, d.enabled);
+    };
+    window.addEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
+
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
     if (typeof ResizeObserver !== 'undefined') {
@@ -315,6 +381,10 @@ export class Viewport3D {
       if (changed.has('theme')) {
         this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
         this.post({ type: 'cgs-set-theme', theme: state.theme });
+      }
+
+      if (changed.has('colorblindSafe')) {
+        this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
       }
 
       if (changed.has('layers')) {
@@ -386,6 +456,8 @@ export class Viewport3D {
         box_size: obj.boxSize,
         r200c: obj.r200c ?? obj.boxSize * 0.5,
         redshift: obj.redshift,
+        mstar: obj.mstar ?? null,
+        m200c: obj.m200c ?? null,
       };
     }
     return {
@@ -400,6 +472,8 @@ export class Viewport3D {
       box_size: obj.boxSize,
       r200c: obj.r200c ?? obj.boxSize * 0.5,
       redshift: obj.redshift,
+      mstar: obj.mstar ?? null,
+      m200c: obj.m200c ?? null,
     };
   }
 
@@ -407,6 +481,9 @@ export class Viewport3D {
     const params = new URLSearchParams();
     params.set('load_id', String(loadId));
     params.set('theme', state.theme);
+    if (state.colorblindSafe) {
+      params.set('cvd', '1');
+    }
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
     params.set('inclinationDeg', String(state.ray.inclinationDeg));
@@ -501,9 +578,55 @@ export class Viewport3D {
     this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
+  private showStaleLoadingState(label: string, frameDataUrl: string | null): void {
+    if (frameDataUrl) {
+      if (!this.staleFrameEl) {
+        const img = document.createElement('img');
+        img.className = 'v3d-stale-frame';
+        img.alt = '';
+        img.setAttribute('aria-hidden', 'true');
+        this.staleFrameEl = img;
+        this.el.appendChild(img);
+      }
+      this.staleFrameEl.src = frameDataUrl;
+      this.staleFrameEl.hidden = false;
+    } else if (this.iframe) {
+      this.iframe.style.opacity = '0.45';
+    }
+    if (!this.loadingChipEl) {
+      const chip = document.createElement('div');
+      chip.className = 'v3d-loading-chip';
+      chip.setAttribute('role', 'status');
+      chip.setAttribute('aria-live', 'polite');
+      chip.setAttribute('data-v3d-loading-chip', '');
+      chip.innerHTML = `<span class="v3d-loading-dot" aria-hidden="true"></span><span data-slot="v3d-loading-text">Loading 3D volume…</span>`;
+      this.loadingChipEl = chip;
+      this.el.appendChild(chip);
+    }
+    const txt = this.loadingChipEl.querySelector('[data-slot="v3d-loading-text"]');
+    if (txt) txt.textContent = label;
+    this.loadingChipEl.hidden = false;
+    this.el.setAttribute('aria-busy', 'true');
+  }
+
+  private clearStaleLoadingState(): void {
+    if (this.iframe) {
+      this.iframe.style.opacity = '1';
+    }
+    if (this.staleFrameEl) {
+      this.staleFrameEl.hidden = true;
+      this.staleFrameEl.removeAttribute('src');
+    }
+    if (this.loadingChipEl) {
+      this.loadingChipEl.hidden = true;
+    }
+    this.el.removeAttribute('aria-busy');
+  }
+
   private scheduleReload(): void {
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
+    const wasReady = this.iframeReady;
     this.iframeReady = false;
     const targetLoadId = this.activeLoadId;
 
@@ -517,8 +640,27 @@ export class Viewport3D {
       this.pendingVelocityHighlight = null;
     }
     this.drawerOpen = false;
+    this.voronoiCapable = false;
+    this.activeRenderMode = 'clipmap';
+    this.pendingRenderMode = null;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
+
+    const targetObjName = store.get().activeObject.name;
+    // Zero-flash continuity: grab outgoing frame synchronously if same-origin canvas is accessible
+    let outgoingDataUrl: string | null = null;
+    if (wasReady && this.iframe) {
+      try {
+        const doc = this.iframe.contentDocument;
+        const canvas = doc?.querySelector<HTMLCanvasElement>('canvas');
+        if (canvas && canvas.width > 0 && canvas.height > 0) {
+          outgoingDataUrl = canvas.toDataURL('image/jpeg', 0.72);
+        }
+      } catch {
+        // cross-origin or preserveDrawingBuffer fallback: dim iframe directly
+      }
+    }
+    this.showStaleLoadingState(`Loading ${targetObjName}…`, outgoingDataUrl);
 
     // Tell the outgoing stage to immediately cancel fetches and free its WebGL2 context
     this.postRaw({ type: 'cgs-cancel-load', loadId: targetLoadId });
@@ -551,6 +693,7 @@ export class Viewport3D {
   private syncLiveStateAfterReady(): void {
     const state = store.get();
     this.post({ type: 'cgs-set-theme', theme: state.theme });
+    this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post({
       type: 'cgs-sync-ray',
       impactB: state.ray.impactB,
@@ -597,6 +740,12 @@ export class Viewport3D {
       const active = this.pendingRoiMode;
       this.pendingRoiMode = null;
       this.post({ type: 'cgs:set-roi-mode', active, silent: true });
+    }
+    if (this.pendingPartTypeLayers.size > 0) {
+      for (const [layer, enabled] of this.pendingPartTypeLayers.entries()) {
+        this.post({ type: 'cgs:set-parttype-layer', layer, enabled, silent: true });
+      }
+      this.pendingPartTypeLayers.clear();
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
@@ -685,6 +834,12 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
+      this.voronoiCapable = Boolean(msg.voronoiCapable);
+      if (!this.voronoiCapable) {
+        this.activeRenderMode = 'clipmap';
+        this.pendingRenderMode = null;
+      }
+      this.clearStaleLoadingState();
       store.updateTelemetry({ lastError: null });
       this.syncLiveStateAfterReady();
     } else if (msg.type === 'cgs-handsfree-state') {
@@ -790,7 +945,8 @@ export class Viewport3D {
       msg.type === 'cgs:roi-mode-state' ||
       msg.type === 'cgs:depth-bounds-changed' ||
       msg.type === 'cgs:projection-changed' ||
-      msg.type === 'cgs:colorbar-autorange-changed'
+      msg.type === 'cgs:colorbar-autorange-changed' ||
+      msg.type === 'cgs:parttype-layer-changed'
     ) {
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     }
@@ -798,6 +954,7 @@ export class Viewport3D {
 
   setRenderMode(mode: RenderMode): void {
     if (mode !== 'clipmap' && mode !== 'voronoi' && mode !== 'slice') return;
+    if (mode !== 'clipmap' && !this.voronoiCapable) return;
     this.activeRenderMode = mode;
     if (!this.iframeReady) {
       this.pendingRenderMode = mode;
@@ -809,6 +966,10 @@ export class Viewport3D {
 
   getRenderMode(): RenderMode {
     return this.activeRenderMode;
+  }
+
+  isVoronoiInspectorAvailable(): boolean {
+    return this.voronoiCapable;
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -894,6 +1055,18 @@ export class Viewport3D {
     this.post({ type: 'cgs:select-roi', nx0, ny0, nx1, ny1 });
   }
 
+  setPartTypeLayer(layer: PartTypeLayer, enabled: boolean): void {
+    const normalized: PartTypeLayer = layer === 'smbh' ? 'smbh' : 'dm';
+    const next = Boolean(enabled);
+    if (!this.iframeReady) {
+      this.pendingPartTypeLayers.set(normalized, next);
+      this.postRaw({ type: 'cgs:set-parttype-layer', layer: normalized, enabled: next });
+      return;
+    }
+    this.pendingPartTypeLayers.delete(normalized);
+    this.post({ type: 'cgs:set-parttype-layer', layer: normalized, enabled: next });
+  }
+
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
     if (!this.iframe || !this.iframe.contentWindow) {
       return Promise.resolve(null);
@@ -960,6 +1133,7 @@ export class Viewport3D {
     window.removeEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
     window.removeEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
     window.removeEventListener('cgs:select-roi', this.onSelectRoiEventBound);
+    window.removeEventListener('cgs:set-parttype-layer', this.onPartTypeLayerEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingDepthBounds = null;
@@ -967,6 +1141,7 @@ export class Viewport3D {
     this.pendingFov = null;
     this.pendingColorbarAutoRange = null;
     this.pendingRoiMode = null;
+    this.pendingPartTypeLayers.clear();
     this.activeCameraPreset = null;
     this.pendingRenderMode = null;
     this.activeRenderMode = 'clipmap';
@@ -985,6 +1160,10 @@ export class Viewport3D {
     this.presetButtons.clear();
     this.presetPillEl?.remove();
     this.presetPillEl = null;
+    this.staleFrameEl?.remove();
+    this.staleFrameEl = null;
+    this.loadingChipEl?.remove();
+    this.loadingChipEl = null;
     this.unsubscribe();
     this.iframe?.remove();
     this.iframe = null;

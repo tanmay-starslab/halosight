@@ -16,6 +16,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
+import { mountIconSprite } from './components/IconSprite';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -44,8 +45,11 @@ import {
 } from './lib/observatories';
 import {
   clearPinnedRef,
+  cycleCompareMode,
+  getCompareMode,
   getPinnedRef,
   setPinnedRef,
+  toggleBlinkSide,
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
@@ -758,12 +762,14 @@ function readAnalysisSessionState(spectraEl: HTMLElement): Record<string, unknow
   const ionXSel = spectraEl.querySelector<HTMLSelectElement>('[data-slot="ion-x-select"]');
   const threshSlider = spectraEl.querySelector<HTMLInputElement>('[data-slot="fc-thresh-slider"]');
   const phaseColorBtn = spectraEl.querySelector<HTMLButtonElement>('[data-phase-color].active');
+  const cloudyModelSel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
   return {
     mode: modeBtn?.dataset.analysisMode ?? 'radial-phase',
     ion: ionSel?.value ?? 'OVI',
     ionX: ionXSel?.value ?? 'CIV',
     fcThreshold: threshSlider ? Number(threshSlider.value) : null,
     phaseColor: phaseColorBtn?.dataset.phaseColor ?? 'metallicity',
+    cloudyModel: cloudyModelSel?.value ?? 'c17-fg11',
   };
 }
 
@@ -804,6 +810,13 @@ function applyAnalysisSessionState(
       `[data-phase-color="${raw.phaseColor}"]`,
     );
     if (phaseBtn && !phaseBtn.classList.contains('active')) phaseBtn.click();
+  }
+  if (typeof raw.cloudyModel === 'string') {
+    const cloudySel = spectraEl.querySelector<HTMLSelectElement>('[data-cloudy-model]');
+    if (cloudySel && Array.from(cloudySel.options).some((o) => o.value === raw.cloudyModel)) {
+      cloudySel.value = raw.cloudyModel;
+      cloudySel.dispatchEvent(new Event('change', { bubbles: true }));
+    }
   }
 }
 
@@ -869,6 +882,7 @@ function bootstrap(): void {
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
+  mountIconSprite();
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
@@ -883,6 +897,8 @@ function bootstrap(): void {
   });
   let roiModeActive = false;
   let activeProjectionMode: ProjectionMode = 'persp';
+  let dmHaloOverlayActive = false;
+  let smbhMarkerActive = false;
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1303,13 +1319,21 @@ function bootstrap(): void {
   };
 
   const toggleVoronoiSuperres = () => {
+    if (!viewport.isVoronoiInspectorAvailable()) {
+      uisfx.play('click');
+      showToast(
+        'Exact Voronoi Inspector is local-only',
+        'Open a local HDF5/AREPO/FIRE-2 particle snapshot to inspect exact Voronoi cells',
+      );
+      return;
+    }
     const cur = viewport.getRenderMode();
     const next = cur === 'clipmap' ? 'voronoi' : 'clipmap';
     viewport.setRenderMode(next);
     uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
     showToast(
-      next === 'voronoi' ? 'Native Voronoi Super-Res' : '60 FPS Adaptive Clipmap',
-      next === 'voronoi' ? 'Rust SALSA Voronoi projection' : 'WebGL2 multi-level volume',
+      next === 'voronoi' ? 'Exact Voronoi Inspector' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Rust SALSA Voronoi bisector projection' : 'WebGL2 multi-level volume',
     );
   };
 
@@ -1350,6 +1374,55 @@ function bootstrap(): void {
     viewport.setDepthBounds(0, 1);
     liveRpcClient.pushUiState({ start_dist: 0, dist_max: 1 });
     showToast('Reset 3D depth slab', 'Full range 0% to 100%');
+  };
+
+  const toggleDarkMatterHaloOverlay = () => {
+    const next = !dmHaloOverlayActive;
+    dmHaloOverlayActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setPartTypeLayer('dm', next);
+    showToast(
+      next ? 'Dark Matter Halo Overlay enabled' : 'Dark Matter Halo Overlay hidden',
+      'PartType1 NFW iso-density contours',
+    );
+  };
+
+  const toggleSmbhMarker = () => {
+    const next = !smbhMarkerActive;
+    smbhMarkerActive = next;
+    if (store.get().layoutMode === 'spectra') {
+      store.patch({ layoutMode: 'split' });
+    }
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setPartTypeLayer('smbh', next);
+    showToast(
+      next ? 'SMBH Marker enabled' : 'SMBH Marker hidden',
+      'PartType5 central supermassive black hole',
+    );
+  };
+
+  const switchCloudyIonizationModel = (model: 'c17-fg11' | 'c23-fg20') => {
+    if (store.get().layoutMode === '3d') {
+      store.patch({ layoutMode: 'split' });
+    }
+    setActiveRightTab(spectra.el, 'analysis');
+    const sel = spectra.el.querySelector<HTMLSelectElement>('[data-cloudy-model]');
+    if (sel) {
+      if (sel.value !== model) {
+        sel.value = model;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    }
+    uisfx.play('select');
+    showToast(
+      model === 'c23-fg20'
+        ? 'Ionization Grid: CLOUDY c23.01 / FG20'
+        : 'Ionization Grid: CLOUDY c17.03 / FG11',
+      model === 'c23-fg20' ? 'CHIANTI v10 + FG20 UVB' : 'THOR / IllustrisTNG baseline',
+    );
   };
 
   const expandRoiBinsToSamples = (roi: RoiSelectionResult): number[] | undefined => {
@@ -1547,6 +1620,9 @@ function bootstrap(): void {
       onHistoryBack: navigateHistoryBack,
       onHistoryForward: navigateHistoryForward,
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
+      onToggleDarkMatterHalo: toggleDarkMatterHaloOverlay,
+      onToggleSmbhMarker: toggleSmbhMarker,
+      onSwitchCloudyModel: switchCloudyIonizationModel,
       onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
@@ -1802,6 +1878,15 @@ function bootstrap(): void {
         start_dist: Number(detail.startFrac),
         dist_max: Number(detail.endFrac),
       });
+    }
+  });
+  window.addEventListener('cgs:parttype-layer-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
+    if (!detail || typeof detail.enabled !== 'boolean') return;
+    if (detail.layer === 'dm') {
+      dmHaloOverlayActive = detail.enabled;
+    } else if (detail.layer === 'smbh') {
+      smbhMarkerActive = detail.enabled;
     }
   });
   window.addEventListener('cgs:ion-selected', (ev) => {
@@ -2214,9 +2299,35 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
       e.preventDefault();
       toggleAskDrawer();
+    } else if (noModifiers && e.shiftKey && lowerKey === 'b') {
+      if (getPinnedRef()) {
+        e.preventDefault();
+        const mode = cycleCompareMode();
+        const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+        uisfx.play('select');
+        showToast(`Comparison: ${lbl}`, 'Press Shift+B or B (in Spectra) to cycle');
+      }
     } else if (noModifiers && !e.shiftKey && lowerKey === 'b') {
       e.preventDefault();
-      toggleRoiProbe();
+      // When a comparison reference is pinned and user is in Spectra Focus (or right pane focused),
+      // B cycles Overlay -> Δ Diff -> Blink (or toggles blink frame); otherwise B toggles 3D ROI Probe.
+      const inRightPane =
+        st.layoutMode === 'spectra' ||
+        Boolean(!e.fromIframe && target?.closest('.spectra-root, .analysis-root'));
+      if (getPinnedRef() && inRightPane) {
+        if (getCompareMode() === 'blink') {
+          const side = toggleBlinkSide();
+          uisfx.play('click');
+          showToast(`Blink Frame: ${side === 'active' ? 'Active' : 'Reference'}`, 'Shift+B cycles mode');
+        } else {
+          const mode = cycleCompareMode();
+          const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+          uisfx.play('select');
+          showToast(`Comparison: ${lbl}`, 'Press B to cycle');
+        }
+      } else {
+        toggleRoiProbe();
+      }
     }
   };
 
