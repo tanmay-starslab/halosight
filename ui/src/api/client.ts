@@ -269,36 +269,110 @@ export async function checkBackendHealth(): Promise<HealthResponse | null> {
   }
 }
 
+export interface SimulationInspectResult {
+  format: string;
+  sim_code: string;
+  display_name: string;
+  root_path: string;
+  shard_count: number;
+  shards: string[];
+  total_bytes: number;
+  part_types?: {
+    gas: number;
+    dm: number;
+    stars: number;
+    bh: number;
+  };
+  redshift?: number | null;
+  box_size_kpc?: number | null;
+  grid_dims?: [number, number, number] | null;
+  is_multifile?: boolean;
+  estimated_ram_gb?: number;
+  recommended_mode?: string;
+  inspect_ms?: number;
+  [key: string]: unknown;
+}
+
 /**
- * Open a local HDF5 simulation snapshot via Rust cgs-server (POST /api/snapshot/open)
- * with graceful fallback if server is offline.
+ * Header-only fast inspection of local HDF5 snapshots, multi-file snapdirs,
+ * FITS 3D/4D spectral cubes, and NPZ/NPY volumes via POST /api/simulation/inspect.
+ */
+export async function inspectSimulation(path: string): Promise<SimulationInspectResult> {
+  const res = await fetch(`${API_BASE}/api/simulation/inspect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) detail = errJson.error;
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as SimulationInspectResult;
+}
+
+/**
+ * Open a local simulation snapshot, multi-file snapdir, FITS 3D cube, or NPZ volume
+ * via Rust cgs-server (POST /api/simulation/open with fallback to POST /api/snapshot/open)
+ * and graceful preview fallback if server is offline.
  */
 export async function openNativeSnapshot(
   pathOrPreset: string,
   presetObject?: CosmicObject,
 ): Promise<SnapshotOpenResponse> {
   const t0 = performance.now();
-  try {
-    const res = await fetch(`${API_BASE}/api/snapshot/open`, {
+  const lowerPath = pathOrPreset.toLowerCase();
+  const isFits = /\.(fits|fit|fts)$/.test(lowerPath);
+  const isNpz = /\.(npz|npy)$/.test(lowerPath);
+  const defaultFormatLabel = isFits
+    ? 'FITS 3D Cube'
+    : isNpz
+      ? 'NPZ Volume'
+      : /snapdir[_-]/i.test(lowerPath)
+        ? 'Multi-File HDF5'
+        : 'Local HDF5';
+
+  const postOpen = async (endpoint: string) =>
+    fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        path_or_preset: pathOrPreset,
-      }),
+      body: JSON.stringify(
+        endpoint === '/api/snapshot/open'
+          ? { path_or_preset: pathOrPreset }
+          : { path: pathOrPreset },
+      ),
     });
+
+  try {
+    let res = await postOpen('/api/simulation/open');
+    if (res.status === 404 || res.status === 405) {
+      res = await postOpen('/api/snapshot/open');
+    }
     if (res.ok) {
       const data = await res.json();
       const meta = data.meta ?? {};
       const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
+      const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
       const base = presetObject ?? {
         id: `native-${hashSeed(pathOrPreset).toString(16)}`,
-        name: meta.name || pathOrPreset.split('/').pop() || 'Native HDF5 Snapshot',
-        scale: (data.scale ?? 'CGM') as CosmicObject['scale'],
-        suite: String(meta.format ?? 'Local HDF5'),
+        name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
+        scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
+        suite: String(meta.format ?? data.format ?? defaultFormatLabel),
         redshift: Number(meta.redshift ?? data.redshift ?? 0.0),
-        massLabel: data.mass_label ?? 'Native Snapshot',
-        boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (data.box_size ?? 320)),
-        unit: (data.unit ?? 'kpc') as CosmicObject['unit'],
+        massLabel:
+          data.mass_label ??
+          (Number(data.shard_count) > 1
+            ? `${Number(data.shard_count)} shards`
+            : isFits
+              ? 'FITS 3D Cube'
+              : 'Local Simulation'),
+        boxSize: Number(meta.rvir_kpc ? meta.rvir_kpc * 2 : (meta.box_size_kpc ?? data.box_size ?? 320)),
+        unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
         cells: Number(meta.num_cells ?? data.cells ?? 100_000),
         hdf5Path: pathOrPreset,
       };
@@ -314,13 +388,12 @@ export async function openNativeSnapshot(
   }
 
   const latencyMs = Math.max(6.4, performance.now() - t0 + 9.2);
-  const lowerPath = pathOrPreset.toLowerCase();
   const inferredScale: ScaleId =
     lowerPath.includes('cluster') || lowerPath.includes('icm')
       ? 'ICM'
       : lowerPath.includes('igm') || lowerPath.includes('cosmic_web')
         ? 'IGM'
-        : lowerPath.includes('ism') || lowerPath.includes('rtml') || lowerPath.includes('gmc')
+        : isFits || lowerPath.includes('ism') || lowerPath.includes('rtml') || lowerPath.includes('gmc')
           ? 'ISM'
           : 'CGM';
   const inferredUnit = SCALE_PHYSICS[inferredScale].unit;
@@ -332,7 +405,7 @@ export async function openNativeSnapshot(
         id: `native-${hashSeed(pathOrPreset).toString(16)}`,
         name: pathOrPreset.split('/').pop() || 'snap_099.hdf5',
         scale: inferredScale,
-        suite: 'Local HDF5 (Sim)',
+        suite: `${defaultFormatLabel} (Preview)`,
         redshift: 0.0,
         massLabel: 'KD-Tree Ready',
         boxSize: inferredBox,

@@ -1,0 +1,9 @@
+flowchart LR
+    S1["1. Snapshot / Cutout<br/>HDF5 | FITS 3D | NPZ | CGS1<br/>eEOS T_cold = 10^3 K"]
+    S2["2. Exact Ray-Step<br/>SALSA Voronoi Bisector (kiddo)<br/>|Sum dl - L| &lt; 1e-12 kpc<br/>1D los_profile (&lt;= 256 pts)"]
+    S3["3. 4D CLOUDY c17.03 LUT<br/>f_ion(n_H, T, Z, z)<br/>FG11 UVB + GASS10<br/>&lt; 0.02 dex vs FP32"]
+    S4["4. FP64 Weideman Voigt<br/>40-Term Faddeeva H(a, u)<br/>16 UV/EUV/X-ray Ions<br/>&lt; 10^-12 accuracy"]
+    S5["5. LSF + Noise<br/>Gaussian R = 300..150,000<br/>Seeded SplitMix64 S/N<br/>Observatory z_obs bands"]
+    S6["6. Kinematics &amp; CoG<br/>W_r, dv_90, log N_AOD<br/>Voigt Curve of Growth<br/>Multi-Comp Fit + LaTeX"]
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6

@@ -6,18 +6,35 @@ import {
   getPhysicalRayBounds,
   openNativeSnapshot,
 } from './api/client';
+import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
+import {
+  AskChatDrawer,
+  type AskNavigateAction,
+  type AskStudioContext,
+} from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { PerfHud } from './components/PerfHud';
+import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
+import {
+  SpectrumExplainerModal,
+  type ExplainerCaseId,
+} from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
-import { Viewport3D, type CameraPreset, type RayPickResult } from './components/Viewport3D';
+import {
+  Viewport3D,
+  type CameraPreset,
+  type ProjectionMode,
+  type RayPickResult,
+  type RoiSelectionResult,
+} from './components/Viewport3D';
 import { CATALOG_OBJECTS } from './data/catalog';
 import {
   formatObservatoryWindow,
@@ -338,8 +355,12 @@ interface TauriGlobalLike {
   };
 }
 
-function isHdf5Filename(name: string): boolean {
-  return /\.(hdf5|h5)$/i.test(name.trim());
+function isSimulationFilename(name: string): boolean {
+  const trimmed = name.trim();
+  return (
+    /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap)$/i.test(trimmed) ||
+    /(?:^|[\\/])snapdir[_-][^\\/]*$/i.test(trimmed)
+  );
 }
 
 function basenameOf(path: string): string {
@@ -424,7 +445,10 @@ function installWindowHdf5DropOverlay(
   overlay.className = 'cgs-dnd-overlay';
   overlay.dataset.slot = 'window-dnd-overlay';
   overlay.setAttribute('role', 'region');
-  overlay.setAttribute('aria-label', 'Drop HDF5 simulation snapshot');
+  overlay.setAttribute(
+    'aria-label',
+    'Drop simulation snapshot or 3D cube (.hdf5, .h5, .fits, .fit, .npz, .npy)',
+  );
   overlay.setAttribute('aria-hidden', 'true');
   overlay.innerHTML = `
     <div class="cgs-dnd-card">
@@ -435,17 +459,18 @@ function installWindowHdf5DropOverlay(
           <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
         </svg>
       </div>
-      <div class="cgs-dnd-title">Drop .hdf5 / .h5 Simulation Snapshot to Load in Rust Engine</div>
+      <div class="cgs-dnd-title">Drop .hdf5, .h5, .fits, .fit, .npz, or .npy Simulation to Load</div>
       <div class="cgs-dnd-sub">
-        Streams Voronoi, SPH, or AMR gas cells directly into the local Rust KD-tree &amp; CLOUDY c17.03 engine
+        Streams snapshots, multi-file snapdirs, cutouts, FITS 3D cubes, and NPZ volumes into the local Rust KD-tree &amp; CLOUDY c17.03 engine
       </div>
       <div class="cgs-dnd-badges mono">
         <span>IllustrisTNG</span>
         <span>FIRE-2</span>
-        <span>EAGLE</span>
         <span>SIMBA</span>
-        <span>Enzo / FOGGIE</span>
-        <span>Athena++</span>
+        <span>EAGLE</span>
+        <span>SWIFT</span>
+        <span>FITS 3D</span>
+        <span>NPZ</span>
       </div>
     </div>
   `;
@@ -500,7 +525,7 @@ function installWindowHdf5DropOverlay(
   const loadNativePath = async (fullPath: string) => {
     const fileLabel = basenameOf(fullPath);
     uisfx.play('select');
-    showToast('Loading HDF5 snapshot…', fileLabel);
+    showToast('Loading simulation…', fileLabel);
     try {
       const res = await openNativeSnapshot(fullPath);
       const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
@@ -516,23 +541,23 @@ function installWindowHdf5DropOverlay(
       });
       showToast(
         `Loaded ${res.object.name}`,
-        `${res.latencyMs.toFixed(1)} ms (${res.source === 'rust-local' ? 'Rust KD-tree' : 'Preview'})`,
+        `${res.latencyMs.toFixed(1)} ms (${res.source === 'rust-local' ? 'Rust Engine' : 'Preview'})`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      openHdf5ModalPrefilled(fullPath, `Failed to open dropped snapshot: ${msg}`);
+      openHdf5ModalPrefilled(fullPath, `Failed to open dropped simulation: ${msg}`);
     }
   };
 
   const handleNativePaths = (paths: string[]) => {
     const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
     if (cleaned.length === 0) return;
-    const target = cleaned.find(isHdf5Filename) ?? cleaned[0];
-    if (isHdf5Filename(target)) {
+    const target = cleaned.find(isSimulationFilename) ?? cleaned[0];
+    if (isSimulationFilename(target)) {
       void loadNativePath(target);
     } else {
       uisfx.play('click');
-      showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(target));
+      showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(target));
     }
   };
 
@@ -563,7 +588,7 @@ function installWindowHdf5DropOverlay(
   const onDrop = (e: DragEvent) => {
     const dt = e.dataTransfer;
     const files = Array.from(dt?.files ?? []);
-    const targetFile = files.find((f) => isHdf5Filename(f.name)) ?? files[0] ?? null;
+    const targetFile = files.find((f) => isSimulationFilename(f.name)) ?? files[0] ?? null;
     const nativePath = extractNativePathFromDrop(targetFile, dt);
     const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
     resetOverlay();
@@ -573,23 +598,23 @@ function installWindowHdf5DropOverlay(
     e.stopPropagation();
 
     if (nativePath) {
-      if (isHdf5Filename(nativePath)) {
+      if (isSimulationFilename(nativePath)) {
         void loadNativePath(nativePath);
       } else {
         uisfx.play('click');
-        showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(nativePath));
+        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(nativePath));
       }
       return;
     }
 
     if (targetFile) {
-      if (isHdf5Filename(targetFile.name)) {
+      if (isSimulationFilename(targetFile.name)) {
         uisfx.play('popover-open');
         openHdf5ModalPrefilled(targetFile.name);
-        showToast('HDF5 file ready to load', targetFile.name);
+        showToast('Simulation file ready to load', targetFile.name);
       } else {
         uisfx.play('click');
-        showToast('Drop an .hdf5 or .h5 snapshot', targetFile.name);
+        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', targetFile.name);
       }
     }
   };
@@ -802,13 +827,23 @@ function bootstrap(): void {
 
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
-  const spectra = new SpectraPane();
+  let toggleAskDrawer = (): void => {};
+  let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
+
+  const spectra = new SpectraPane({
+    onIonFocusChange: (ionId) => {
+      spectra.getAnalysisView().setSelectedIon(ionId);
+    },
+    onOpenExplainer: () => openSpectrumExplainer(),
+  });
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
     onExportCsv: () => spectra.exportCsv(),
     onSavePng: () => viewport.exportSnapshotPng(),
     onToggleHandsFree: () => viewport.toggleHandsFree(),
+    onToggleAsk: () => toggleAskDrawer(),
+    onOpenExplainer: () => openSpectrumExplainer(),
   });
 
   const showToast = createToastController(root);
@@ -836,6 +871,18 @@ function bootstrap(): void {
   const helpModal = new HelpModal();
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
+  const roiBundlePanel = new RoiBundlePanel({
+    getActiveObject: () => store.get().activeObject,
+    getEngineMode: () => store.get().engineMode,
+    getHostedSightlines: () => spectra.getAnalysisView().getActiveCatalogEntries(),
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    onClose: () => {
+      roiModeActive = false;
+      viewport.setRoiMode(false);
+    },
+  });
+  let roiModeActive = false;
+  let activeProjectionMode: ProjectionMode = 'persp';
   const history = new NavigationHistory(50);
 
   // Seed initial navigation location so Alt+ArrowLeft immediately restores the starting halo
@@ -1037,7 +1084,106 @@ function bootstrap(): void {
     onImportSession: handleImportSession,
   });
 
+  const getAskContext = (): AskStudioContext => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    const activeTab = getActiveRightTab(spectra.el);
+    const topIons = spectra
+      .getActiveSpectra()
+      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
+      .sort((a, b) => b.logNTotal - a.logNTotal)
+      .slice(0, 8)
+      .map((s) => ({
+        name:
+          (s.label || s.ionId)
+            .replace(/\s+\d+(?:\.\d+)?(?:\s*Å)?$/u, '')
+            .replace(/_.*$/, '')
+            .trim() || s.ionId,
+        logN: s.logNTotal,
+      }));
+
+    return {
+      scale: st.activeScale,
+      galaxyName: obj.name,
+      suite: obj.suite,
+      redshift: obj.redshift,
+      bKpc,
+      activeTab,
+      topIons,
+    };
+  };
+
+  const explainerModal = new SpectrumExplainerModal({
+    onExploreScale: (scale) => {
+      jumpToScale(scale);
+    },
+  });
+
+  const handleAskNavigate = (action: AskNavigateAction): void => {
+    if (action.scale) {
+      const upper = action.scale.trim().toUpperCase();
+      if (upper === 'ISM' || upper === 'CGM' || upper === 'ICM' || upper === 'IGM') {
+        jumpToScale(upper);
+      }
+    }
+    if (action.tab) {
+      const lower = action.tab.trim().toLowerCase();
+      if (lower === 'spectra' || lower === 'analysis' || lower === 'detectability') {
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        setActiveRightTab(spectra.el, lower);
+      }
+    }
+    if (action.openExplainer) {
+      openSpectrumExplainer();
+    }
+  };
+
+  const askDrawer = new AskChatDrawer({
+    getContext: getAskContext,
+    onNavigate: handleAskNavigate,
+    onClose: () => {
+      header.setAskOpen(false);
+    },
+  });
+
+  openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    explainerModal.open(initialCase);
+  };
+
+  toggleAskDrawer = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+      return;
+    }
+    if (explainerModal.isOpen()) {
+      explainerModal.close({ silent: true });
+    }
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    askDrawer.open();
+    header.setAskOpen(true);
+  };
+
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
     shortcutsModal.close({ silent: true });
     store.closeAllModals();
     exportModal.open(mode);
@@ -1047,6 +1193,11 @@ function bootstrap(): void {
     if (shortcutsModal.isOpen()) {
       shortcutsModal.close();
       return;
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
     }
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1151,9 +1302,124 @@ function bootstrap(): void {
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
   };
 
+  const toggleVoronoiSuperres = () => {
+    const cur = viewport.getRenderMode();
+    const next = cur === 'clipmap' ? 'voronoi' : 'clipmap';
+    viewport.setRenderMode(next);
+    uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
+    showToast(
+      next === 'voronoi' ? 'Native Voronoi Super-Res' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Rust SALSA Voronoi projection' : 'WebGL2 multi-level volume',
+    );
+  };
+
   const applyCameraPreset = (preset: CameraPreset) => {
     uisfx.play('click');
     viewport.setCameraPreset(preset);
+  };
+
+  const toggleRoiProbe = () => {
+    const next = !roiModeActive;
+    roiModeActive = next;
+    uisfx.play(next ? 'toggle-on' : 'toggle-off');
+    viewport.setRoiMode(next);
+    if (next) {
+      roiBundlePanel.setActiveObject(store.get().activeObject, store.get().engineMode);
+      roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
+      roiBundlePanel.open();
+      showToast('3D ROI Probe active', 'Drag on 3D canvas or Alt+Drag');
+    } else {
+      showToast('3D ROI Probe paused');
+    }
+  };
+
+  const toggleProjectionMode = () => {
+    const next: ProjectionMode = activeProjectionMode === 'ortho' ? 'persp' : 'ortho';
+    activeProjectionMode = next;
+    uisfx.play('select');
+    viewport.setProjection(next);
+    liveRpcClient.pushUiState({ projection: next === 'ortho' ? 'ortho' : 'perspective' });
+    showToast(
+      next === 'ortho' ? 'Orthographic 3D Camera' : 'Perspective 3D Camera',
+      next === 'ortho' ? 'Zero-parallax parallel projection' : 'Perspective FOV projection',
+    );
+  };
+
+  const resetDepthSlab = () => {
+    uisfx.play('click');
+    viewport.setDepthBounds(0, 1);
+    liveRpcClient.pushUiState({ start_dist: 0, dist_max: 1 });
+    showToast('Reset 3D depth slab', 'Full range 0% to 100%');
+  };
+
+  const expandRoiBinsToSamples = (roi: RoiSelectionResult): number[] | undefined => {
+    const stats = roi.stats;
+    if (!stats || !Array.isArray(stats.bins) || stats.bins.length === 0) return undefined;
+    const total = stats.bins.reduce((acc, c) => acc + (Number.isFinite(c) && c > 0 ? c : 0), 0);
+    if (total <= 0) return undefined;
+    const lo = Number.isFinite(stats.fieldLo) ? stats.fieldLo : 0;
+    const hi = Number.isFinite(stats.fieldHi) && stats.fieldHi > lo ? stats.fieldHi : lo + 1;
+    const nBins = stats.bins.length;
+    const targetCount = Math.min(total, 1200);
+    const scale = targetCount / total;
+    const out: number[] = [];
+    for (let i = 0; i < nBins; i += 1) {
+      const rawCount = stats.bins[i];
+      if (!Number.isFinite(rawCount) || rawCount <= 0) continue;
+      const count = Math.max(1, Math.round(rawCount * scale));
+      const b0 = lo + (i / nBins) * (hi - lo);
+      const b1 = lo + ((i + 1) / nBins) * (hi - lo);
+      for (let k = 0; k < count; k += 1) {
+        const frac = (k + 0.5) / count;
+        out.push(b0 + frac * (b1 - b0));
+      }
+    }
+    return out.length > 0 ? out : undefined;
+  };
+
+  const handleViewportRoiSelected = (roi: RoiSelectionResult) => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const halfPhys = Math.max(1e-3, obj.boxSize * 0.5);
+    const nxMin = Math.min(roi.nx0, roi.nx1);
+    const nxMax = Math.max(roi.nx0, roi.nx1);
+    const nyMin = Math.min(roi.ny0, roi.ny1);
+    const nyMax = Math.max(roi.ny0, roi.ny1);
+
+    const cx = 0.5 * (nxMin + nxMax) * halfPhys;
+    const cy = 0.5 * (nyMin + nyMax) * halfPhys;
+    const wSpan =
+      typeof roi.widthKpc === 'number' && Number.isFinite(roi.widthKpc) && roi.widthKpc > 0
+        ? roi.widthKpc
+        : Math.max(1e-3, (nxMax - nxMin) * halfPhys);
+    const hSpan =
+      typeof roi.heightKpc === 'number' && Number.isFinite(roi.heightKpc) && roi.heightKpc > 0
+        ? roi.heightKpc
+        : Math.max(1e-3, (nyMax - nyMin) * halfPhys);
+
+    const db0 = Array.isArray(roi.depthBounds) && Number.isFinite(roi.depthBounds[0]) ? roi.depthBounds[0] : 0;
+    const db1 = Array.isArray(roi.depthBounds) && Number.isFinite(roi.depthBounds[1]) ? roi.depthBounds[1] : 1;
+
+    const payload: RoiBoxPayload = {
+      x0_kpc: cx - wSpan * 0.5,
+      x1_kpc: cx + wSpan * 0.5,
+      y0_kpc: cy - hSpan * 0.5,
+      y1_kpc: cy + hSpan * 0.5,
+      depth_start_frac: db0,
+      depth_end_frac: db1,
+      pixelValues: expandRoiBinsToSamples(roi),
+      fieldLabel: roi.field || st.activeField || 'log nH',
+      fieldUnit: roi.mode === 'emission' ? 'log SB' : 'dex',
+    };
+
+    roiBundlePanel.setActiveObject(obj, st.engineMode);
+    roiBundlePanel.setHostedSightlines(spectra.getAnalysisView().getActiveCatalogEntries());
+    roiBundlePanel.setRoiBox(payload, { openPanel: true });
+    uisfx.play('popover-open');
+    showToast(
+      'ROI Probe updated',
+      `${wSpan.toFixed(0)} × ${hSpan.toFixed(0)} ${obj.unit}`,
+    );
   };
 
   const copy12IonLatexTable = () => {
@@ -1261,6 +1527,7 @@ function bootstrap(): void {
   };
 
   viewport.onRayPick(handleViewportRayPick);
+  viewport.onRoiSelected(handleViewportRoiSelected);
 
   const palette = new CommandPalette(
     () => {
@@ -1272,11 +1539,17 @@ function bootstrap(): void {
       onOpenExport: () => openExportStudio('figure'),
       onTogglePerfHud: togglePerfHud,
       onCameraPreset: applyCameraPreset,
+      onToggleRoiProbe: toggleRoiProbe,
+      onToggleProjection: toggleProjectionMode,
+      onResetDepthSlab: resetDepthSlab,
       onCopyLatexTable: copy12IonLatexTable,
       onOpenShortcuts: toggleShortcutsModal,
       onHistoryBack: navigateHistoryBack,
       onHistoryForward: navigateHistoryForward,
       onSelectObservatoryPreset: selectObservatoryPresetAndView,
+      onToggleVoronoiSuperres: toggleVoronoiSuperres,
+      onToggleAsk: () => toggleAskDrawer(),
+      onOpenExplainer: () => openSpectrumExplainer(),
     },
   );
 
@@ -1287,7 +1560,7 @@ function bootstrap(): void {
     exportBtn.type = 'button';
     exportBtn.className = 'icon-btn';
     exportBtn.dataset.openExport = 'true';
-    exportBtn.title = 'Export Figure & Session (⌘⇧E)';
+    exportBtn.title = 'Export Figure & Session (E or ⌘⇧E)';
     exportBtn.setAttribute('aria-label', 'Export Figure & Session');
     exportBtn.innerHTML = EXPORT_ICON_SVG;
     exportBtn.addEventListener('click', () => {
@@ -1489,10 +1762,14 @@ function bootstrap(): void {
     helpModal.updateEl,
     exportModal.el,
     shortcutsModal.el,
+    explainerModal.el,
+    askDrawer.el,
     perfHud.el,
+    roiBundlePanel.el,
   );
 
   installModalFocusTrap();
+  initLiveRpcSync();
 
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
@@ -1502,6 +1779,38 @@ function bootstrap(): void {
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
+  });
+  window.addEventListener('cgs:roi-mode-state', (ev) => {
+    const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
+    if (detail && typeof detail.active === 'boolean') {
+      roiModeActive = detail.active;
+    }
+  });
+  window.addEventListener('cgs:projection-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ mode?: string } | null>).detail;
+    if (detail && typeof detail.mode === 'string') {
+      activeProjectionMode = detail.mode === 'ortho' ? 'ortho' : 'persp';
+      liveRpcClient.pushUiState({
+        projection: activeProjectionMode === 'ortho' ? 'ortho' : 'perspective',
+      });
+    }
+  });
+  window.addEventListener('cgs:depth-bounds-changed', (ev) => {
+    const detail = (ev as CustomEvent<{ startFrac?: number; endFrac?: number } | null>).detail;
+    if (detail && Number.isFinite(detail.startFrac) && Number.isFinite(detail.endFrac)) {
+      liveRpcClient.pushUiState({
+        start_dist: Number(detail.startFrac),
+        dist_max: Number(detail.endFrac),
+      });
+    }
+  });
+  window.addEventListener('cgs:ion-selected', (ev) => {
+    const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
+      .detail;
+    const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
+    if (typeof ionCandidate === 'string' && ionCandidate.trim().length > 0) {
+      spectra.getAnalysisView().setSelectedIon(ionCandidate);
+    }
   });
   window.addEventListener('cgs:select-sightline', (ev) => {
     if (history.isNavigating()) return;
@@ -1530,6 +1839,7 @@ function bootstrap(): void {
       if (!isLocal) {
         spectra.getAnalysisView().setLosProfile(null);
       }
+      roiBundlePanel.setActiveObject(state.activeObject, state.engineMode);
     }
     if (changed.has('activeObject') || changed.has('activeScale')) {
       history.push({
@@ -1549,6 +1859,11 @@ function bootstrap(): void {
     ) {
       if (exportModal.isOpen()) exportModal.close({ silent: true });
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
     }
   });
 
@@ -1631,46 +1946,88 @@ function bootstrap(): void {
     }
   }
 
-  window.addEventListener('keydown', (e) => {
-    const target = e.target as HTMLElement | null;
-    const isInput =
-      target?.tagName === 'INPUT' ||
-      target?.tagName === 'TEXTAREA' ||
-      target?.tagName === 'SELECT' ||
-      target?.isContentEditable;
+  interface ShortcutKeyInput {
+    key: string;
+    code: string;
+    metaKey: boolean;
+    ctrlKey: boolean;
+    altKey: boolean;
+    shiftKey: boolean;
+    target: HTMLElement | null;
+    fromIframe: boolean;
+    preventDefault: () => void;
+  }
 
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+  const handleGlobalShortcut = (e: ShortcutKeyInput): void => {
+    const target = e.target;
+    const isInput =
+      !e.fromIframe &&
+      (target?.tagName === 'INPUT' ||
+        target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
+        Boolean(target?.isContentEditable));
+    const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'k') {
       e.preventDefault();
       const next = !store.get().paletteOpen;
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
       store.closeAllModals();
       store.patch({ paletteOpen: next });
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === 'e') {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'b') {
+      if (!isInput) {
+        e.preventDefault();
+        uisfx.play('click');
+        store.patch({ railCollapsed: !store.get().railCollapsed });
+      }
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 's') {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 's') {
       e.preventDefault();
       openExportStudio('session');
       return;
     }
 
-    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+    if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && lowerKey === 'o') {
       e.preventDefault();
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
       store.closeAllModals();
       store.patch({ hdf5ModalOpen: true });
       return;
     }
 
     if (e.key === 'Escape') {
+      if (explainerModal.isOpen()) {
+        explainerModal.close();
+        return;
+      }
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+        return;
+      }
       if (shortcutsModal.isOpen()) {
         shortcutsModal.close();
         return;
@@ -1678,6 +2035,20 @@ function bootstrap(): void {
       if (exportModal.isOpen()) {
         exportModal.close();
         return;
+      }
+      if (roiBundlePanel.isVisible()) {
+        uisfx.play('popover-close');
+        roiBundlePanel.close();
+        return;
+      }
+      if (e.fromIframe) {
+        const zoomClose = document.querySelector<HTMLButtonElement>(
+          '.ion-zoom-backdrop.open [data-action="close"]',
+        );
+        if (zoomClose) {
+          zoomClose.click();
+          return;
+        }
       }
       const st = store.get();
       if (st.paletteOpen || st.hdf5ModalOpen || st.helpModalOpen || st.updateModalOpen) {
@@ -1697,6 +2068,8 @@ function bootstrap(): void {
         st.helpModalOpen ||
         st.updateModalOpen ||
         exportModal.isOpen() ||
+        explainerModal.isOpen() ||
+        askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
         e.preventDefault();
@@ -1714,30 +2087,56 @@ function bootstrap(): void {
       st.updateModalOpen ||
       exportModal.isOpen() ||
       shortcutsModal.isOpen() ||
+      explainerModal.isOpen() ||
+      askDrawer.isOpen() ||
       hasOpenOverlay ||
-      Boolean(target?.closest('[role="dialog"]'))
+      Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
     }
 
-    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowLeft') {
-      e.preventDefault();
-      navigateHistoryBack();
-      return;
-    }
-
-    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && e.key === 'ArrowRight') {
-      e.preventDefault();
-      navigateHistoryForward();
+    if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        navigateHistoryBack();
+        return;
+      }
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        navigateHistoryForward();
+        return;
+      }
+      if (e.code === 'Digit1' || e.key === '1') {
+        e.preventDefault();
+        if (st.layoutMode !== 'split') uisfx.play('select');
+        store.patch({ layoutMode: 'split' });
+        return;
+      }
+      if (e.code === 'Digit2' || e.key === '2') {
+        e.preventDefault();
+        if (st.layoutMode !== '3d') uisfx.play('select');
+        store.patch({ layoutMode: '3d' });
+        return;
+      }
+      if (e.code === 'Digit3' || e.key === '3') {
+        e.preventDefault();
+        if (st.layoutMode !== 'spectra') uisfx.play('select');
+        store.patch({ layoutMode: 'spectra' });
+        return;
+      }
       return;
     }
 
     const noModifiers = !e.metaKey && !e.ctrlKey && !e.altKey;
 
-    if (e.code === 'Space') {
+    if (e.code === 'Space' && noModifiers && !e.shiftKey) {
       e.preventDefault();
       uisfx.play('ray');
       void spectra.castRay();
+    } else if (noModifiers && !e.shiftKey && (e.key === '\\' || e.code === 'Backslash')) {
+      e.preventDefault();
+      uisfx.play('click');
+      store.patch({ railCollapsed: !st.railCollapsed });
     } else if (noModifiers && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
       e.preventDefault();
       const delta: -1 | 1 = e.key === 'ArrowLeft' ? -1 : 1;
@@ -1762,61 +2161,93 @@ function bootstrap(): void {
     } else if (noModifiers && e.shiftKey && (e.code === 'Digit4' || e.key === '$' || e.key === '4')) {
       e.preventDefault();
       jumpToScale('IGM');
-    } else if (noModifiers && !e.shiftKey && e.key === '1') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '1' || e.code === 'Digit1')) {
       e.preventDefault();
       applyCameraPreset('face-on');
-    } else if (noModifiers && !e.shiftKey && e.key === '2') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '2' || e.code === 'Digit2')) {
       e.preventDefault();
       applyCameraPreset('edge-on');
-    } else if (noModifiers && !e.shiftKey && e.key === '3') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '3' || e.code === 'Digit3')) {
       e.preventDefault();
       applyCameraPreset('iso');
-    } else if (noModifiers && !e.shiftKey && e.key === '0') {
+    } else if (noModifiers && !e.shiftKey && (e.key === '0' || e.code === 'Digit0')) {
       e.preventDefault();
       applyCameraPreset('reset');
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 't') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'v') {
+      if (st.layoutMode !== '3d' && getActiveRightTab(spectra.el) === 'spectra') {
+        e.preventDefault();
+        const nextMode = spectra.toggleSpectraViewMode();
+        showToast(
+          nextMode === 'stack' ? 'Aligned Velocity Stack' : 'Multi-Ion Spectra Grid',
+          'Press V to switch',
+        );
+      }
+    } else if (noModifiers && !e.shiftKey && lowerKey === 't') {
       e.preventDefault();
       uisfx.play('click');
       store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'f') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'f') {
       e.preventDefault();
       toggleCurrentFavorite();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'p') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'p') {
       e.preventDefault();
       if (getPinnedRef()) {
         clearComparisonReference();
       } else {
         pinComparisonReference();
       }
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'e') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'o') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'o') {
       uisfx.play('click');
       store.patch({ autoOrbit: !st.autoOrbit });
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'h') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'h') {
       uisfx.play('click');
       viewport.toggleHandsFree();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'r') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'r') {
       uisfx.play('click');
       viewport.recenterCamera();
-    } else if (noModifiers && !e.shiftKey && e.key.toLowerCase() === 'l') {
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
       e.preventDefault();
       void copyShareableLink();
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
+      e.preventDefault();
+      toggleAskDrawer();
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'b') {
+      e.preventDefault();
+      toggleRoiProbe();
     }
+  };
+
+  window.addEventListener('keydown', (e) => {
+    handleGlobalShortcut({
+      key: e.key,
+      code: e.code,
+      metaKey: e.metaKey,
+      ctrlKey: e.ctrlKey,
+      altKey: e.altKey,
+      shiftKey: e.shiftKey,
+      target: e.target as HTMLElement | null,
+      fromIframe: false,
+      preventDefault: () => e.preventDefault(),
+    });
   });
 
-  // Forward 3D iframe keyboard shortcuts (cgs:keydown) into the unified host keydown pipeline
+  // Forward 3D iframe keyboard shortcuts (cgs:keydown) into the unified host keydown pipeline (single listener)
   window.addEventListener('message', (ev: MessageEvent) => {
-    const data = ev.data as {
-      type?: unknown;
-      key?: unknown;
-      code?: unknown;
-      shiftKey?: unknown;
-      altKey?: unknown;
-      ctrlKey?: unknown;
-      metaKey?: unknown;
-    } | null;
+    const data = ev.data as
+      | {
+          type?: unknown;
+          key?: unknown;
+          code?: unknown;
+          metaKey?: unknown;
+          ctrlKey?: unknown;
+          altKey?: unknown;
+          shiftKey?: unknown;
+        }
+      | null
+      | undefined;
     if (!data || typeof data !== 'object' || data.type !== 'cgs:keydown') return;
     if (
       ev.origin &&
@@ -1833,18 +2264,17 @@ function bootstrap(): void {
     const key = typeof data.key === 'string' ? data.key : '';
     const code = typeof data.code === 'string' ? data.code : '';
     if (!key && !code) return;
-
-    const synthetic = new KeyboardEvent('keydown', {
+    handleGlobalShortcut({
       key,
       code,
-      shiftKey: Boolean(data.shiftKey),
-      altKey: Boolean(data.altKey),
-      ctrlKey: Boolean(data.ctrlKey),
       metaKey: Boolean(data.metaKey),
-      bubbles: true,
-      cancelable: true,
+      ctrlKey: Boolean(data.ctrlKey),
+      altKey: Boolean(data.altKey),
+      shiftKey: Boolean(data.shiftKey),
+      target: null,
+      fromIframe: true,
+      preventDefault: () => {},
     });
-    document.body.dispatchEvent(synthetic);
   });
 
   installWindowHdf5DropOverlay(root, hdf5Modal, showToast);

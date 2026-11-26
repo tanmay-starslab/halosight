@@ -25,6 +25,7 @@ uniform vec3 uGasHave, uWHave, uStarHave;
 uniform vec2 uGasRange, uWRange, uStarRange0, uStarRange1, uStarRange2;
 uniform float uMask0;
 uniform vec3 uCamDisk; uniform int uMode, uKind;
+uniform vec2 uDepthBounds; uniform int uOrtho; uniform vec3 uCamDir;
 uniform vec2 uWin; uniform sampler2D uLut; uniform float uOpacity, uSpv; uniform int uExact, uFrame;
 uniform float uGasMix, uStarMix, uStarQ, uStarS0; uniform vec3 uStarBal, uBg;
 uniform float uFadeDex, uStarKnee, uStarOcc;
@@ -168,9 +169,14 @@ vec3 lupton(vec3 S) {        /* S = (Σ_i, Σ_r, Σ_g) [L_AB0 kpc^-2] -> sRGB (d
 
 void main() {
   vec3 o = uCamDisk, d = normalize(vPos - uCamDisk);
+  if (uOrtho == 1) { d = normalize(uCamDir); o = vPos - d * (4.0 * uHalf.x); }
   d = mix(d, vec3(1e-7), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
   if (t1 <= t0) { fragColor = vec4(uBg, uAccW); return; }
+  float db0 = clamp(uDepthBounds.x, 0.0, 1.0), db1 = clamp(uDepthBounds.y, db0, 1.0);
+  float ct0 = mix(t0, t1, db0), ct1 = mix(t0, t1, db1);
+  t0 = ct0; t1 = ct1;
+  if (t1 <= t0 + 1e-6 * uHalf.x) { fragColor = vec4(uBg, uAccW); return; }
   /* vel3d: in a velocity view (uVq > 0) the gas layer is the velocity cube with its weight (uW*: n_H or an ion); a level
      is usable where both are resident */
   bool velMode = uVq > 0;
@@ -198,6 +204,7 @@ void main() {
     vec3 pm = o + d * (ta + 0.5 * tl);
     int lg = gasOn ? pick(gHave, pm, 3) : -1, lw = (weighted || tfW) ? pick(uWHave, pm, 3) : -1, ls = starOn ? pick(uStarHave, pm, 3) : -1;
     float fp = uPxAng * max(length(pm - o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0; int cg = -1, cw = -1, cs = -1;
+    if (uOrtho == 1) fp = uPxAng;
     lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);
     ls = lodLevel(uStarHave, pm, ls, fp, uLodC.y, cs, ms);
     bool doGas = lg >= 0 && !(uMode == 1 && A > 0.99);
@@ -321,7 +328,7 @@ export function makeMaterial(T, opts = {}) {
     uHalf: u(V3(400, 100, 25)), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
-    uMask0: u(400), uCamDisk: u(V3(0, 0, 1000)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
+    uMask0: u(400), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
     uOpacity: u(0.5), uSpv: u(1.0), uExact: u(1), uFrame: u(0),
     uGasMix: u(1.0), uStarMix: u(0.0), uStarQ: u(8.0), uStarS0: u(10 ** (0.4 * (36.57212566588 - 21.5))), uStarBal: u(V3(1, 1, 1)),
     uBg: u(V3(5 / 255, 7 / 255, 11 / 255)),

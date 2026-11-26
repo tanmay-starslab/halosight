@@ -1,7 +1,7 @@
 import { API_BASE, openNativeSnapshot } from '../api/client';
 import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { store } from '../state/store';
-import type { CosmicObject } from '../types';
+import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 
 interface FsEntry {
@@ -10,6 +10,18 @@ interface FsEntry {
   is_dir: boolean;
   size_bytes: number;
   is_hdf5: boolean;
+  kind?: string;
+  format?: string;
+  is_simulation?: boolean;
+  is_snapdir?: boolean;
+  is_multifile?: boolean;
+  is_fits?: boolean;
+  is_npz?: boolean;
+  shard_count?: number;
+  num_shards?: number;
+  file_count?: number;
+  total_bytes?: number;
+  total_size_bytes?: number;
 }
 
 interface FsShortcut {
@@ -25,15 +37,472 @@ interface FsListResponse {
   shortcuts?: FsShortcut[];
 }
 
+type FsEntryKind = 'dir' | 'snapdir' | 'hdf5' | 'fits' | 'npz';
+
+interface NormalizedInspection {
+  name: string;
+  path: string;
+  resolvedPath: string;
+  code: string;
+  format: string;
+  shardCount: number;
+  totalSizeBytes: number;
+  redshift: number | null;
+  boxSizeLabel: string;
+  boxSizeKpc: number | null;
+  dimensionsLabel: string | null;
+  gasCount: number;
+  dmCount: number;
+  starsCount: number;
+  bhCount: number;
+  extraPartCount: number;
+  voxelCount: number;
+  isFitsCube: boolean;
+  fields: string[];
+  inspectMs: number;
+  raw: Record<string, unknown>;
+}
+
+const SUPPORTED_EXT_RE = /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap)$/i;
+
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const tb = 1024 * 1024 * 1024 * 1024;
   const gb = 1024 * 1024 * 1024;
   const mb = 1024 * 1024;
   const kb = 1024;
+  if (bytes >= tb) return `${(bytes / tb).toFixed(2)} TB`;
   if (bytes >= gb) return `${(bytes / gb).toFixed(2)} GB`;
   if (bytes >= mb) return `${(bytes / mb).toFixed(1)} MB`;
   if (bytes >= kb) return `${(bytes / kb).toFixed(1)} KB`;
   return `${Math.round(bytes)} B`;
+}
+
+function formatCompactCount(count: number): string {
+  if (!Number.isFinite(count) || count <= 0) return '0';
+  if (count >= 1e9) return `${(count / 1e9).toFixed(2)}B`;
+  if (count >= 1e6) return `${(count / 1e6).toFixed(2)}M`;
+  if (count >= 1e4) return `${(count / 1e3).toFixed(1)}k`;
+  return Math.round(count).toLocaleString('en-US');
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function basenameOf(rawPath: string): string {
+  const trimmed = rawPath.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] || rawPath;
+}
+
+function hashSeed(str: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function classifyFsEntry(entry: FsEntry): {
+  kind: FsEntryKind;
+  isLoadable: boolean;
+  badgeText: string;
+  shardCount: number;
+  displayBytes: number;
+} {
+  const lower = entry.name.toLowerCase();
+  const rawKind = (entry.kind ?? entry.format ?? '').toLowerCase();
+  const shardCount = Number(entry.shard_count ?? entry.num_shards ?? entry.file_count ?? 0);
+  const displayBytes = Number(entry.total_bytes ?? entry.total_size_bytes ?? entry.size_bytes ?? 0);
+
+  if (entry.is_dir) {
+    const looksSnapdir =
+      Boolean(entry.is_snapdir) ||
+      Boolean(entry.is_multifile) ||
+      rawKind === 'snapdir' ||
+      rawKind === 'multifile' ||
+      rawKind === 'multifile_hdf5' ||
+      shardCount > 0 ||
+      /^snapdir[_-]/i.test(entry.name) ||
+      /^snapshot[_-]\d+$/i.test(entry.name);
+    if (looksSnapdir) {
+      return {
+        kind: 'snapdir',
+        isLoadable: true,
+        badgeText: shardCount > 0 ? `${shardCount} ${shardCount === 1 ? 'shard' : 'shards'}` : 'Snapdir',
+        shardCount,
+        displayBytes,
+      };
+    }
+    return {
+      kind: 'dir',
+      isLoadable: false,
+      badgeText: '',
+      shardCount: 0,
+      displayBytes: 0,
+    };
+  }
+
+  if (entry.is_fits || rawKind === 'fits' || rawKind === 'fits_cube' || /\.(fits|fit|fts)$/.test(lower)) {
+    return {
+      kind: 'fits',
+      isLoadable: true,
+      badgeText: 'FITS',
+      shardCount: Math.max(1, shardCount),
+      displayBytes,
+    };
+  }
+
+  if (entry.is_npz || rawKind === 'npz' || rawKind === 'npy' || /\.(npz|npy)$/.test(lower)) {
+    return {
+      kind: 'npz',
+      isLoadable: true,
+      badgeText: lower.endsWith('.npy') ? 'NPY' : 'NPZ',
+      shardCount: Math.max(1, shardCount),
+      displayBytes,
+    };
+  }
+
+  if (entry.is_hdf5 || rawKind === 'hdf5' || /\.(hdf5|h5|cgs-snap)$/.test(lower)) {
+    const isChunk = /\.\d+\.(hdf5|h5)$/.test(lower);
+    return {
+      kind: 'hdf5',
+      isLoadable: true,
+      badgeText: shardCount > 1 ? `${shardCount} shards` : isChunk ? 'Shard' : 'HDF5',
+      shardCount: Math.max(1, shardCount),
+      displayBytes,
+    };
+  }
+
+  return {
+    kind: 'hdf5',
+    isLoadable: Boolean(entry.is_simulation),
+    badgeText: 'Sim',
+    shardCount: Math.max(1, shardCount),
+    displayBytes,
+  };
+}
+
+function asNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string' && val.trim().length > 0) {
+    const n = Number(val);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function extractPartTypeCounts(raw: Record<string, unknown>): {
+  gas: number;
+  dm: number;
+  stars: number;
+  bh: number;
+  extra: number;
+  fieldsFromParts: string[];
+} {
+  let gas = 0;
+  let dm = 0;
+  let stars = 0;
+  let bh = 0;
+  let extra = 0;
+  const fieldsFromParts: string[] = [];
+
+  const applyMap = (obj: Record<string, unknown>) => {
+    for (const [k, v] of Object.entries(obj)) {
+      const key = k.toLowerCase();
+      let count = asNumber(v);
+      if (count === null && v && typeof v === 'object') {
+        const rec = v as Record<string, unknown>;
+        count = asNumber(rec.count ?? rec.num_particles ?? rec.n ?? rec.total ?? rec.length);
+        const flds = rec.fields ?? rec.datasets;
+        if (Array.isArray(flds)) {
+          for (const f of flds) {
+            if (typeof f === 'string' && f.trim()) fieldsFromParts.push(f.trim());
+          }
+        }
+      }
+      if (count === null || count < 0) continue;
+      if (key === 'parttype0' || key === '0' || key === 'gas' || key === 'cells') {
+        gas = Math.max(gas, count);
+      } else if (key === 'parttype1' || key === '1' || key === 'dm' || key === 'dark_matter' || key === 'darkmatter') {
+        dm = Math.max(dm, count);
+      } else if (key === 'parttype4' || key === '4' || key === 'stars' || key === 'star') {
+        stars = Math.max(stars, count);
+      } else if (key === 'parttype5' || key === '5' || key === 'bh' || key === 'black_holes' || key === 'blackholes') {
+        bh = Math.max(bh, count);
+      } else if (key === 'parttype2' || key === 'parttype3' || key === '2' || key === '3') {
+        extra += count;
+      }
+    }
+  };
+
+  const partSources = [
+    raw.part_types,
+    raw.part_counts,
+    raw.parttype_counts,
+    raw.part_type_counts,
+    raw.particle_counts,
+    raw.particles,
+  ];
+  for (const src of partSources) {
+    if (!src) continue;
+    if (Array.isArray(src)) {
+      for (const item of src) {
+        if (!item || typeof item !== 'object') continue;
+        const rec = item as Record<string, unknown>;
+        const label = String(rec.type ?? rec.part_type ?? rec.name ?? rec.label ?? rec.id ?? '').toLowerCase();
+        const count = asNumber(rec.count ?? rec.num_particles ?? rec.total ?? rec.n) ?? 0;
+        const flds = rec.fields ?? rec.datasets;
+        if (Array.isArray(flds)) {
+          for (const f of flds) {
+            if (typeof f === 'string' && f.trim()) fieldsFromParts.push(f.trim());
+          }
+        }
+        if (label.includes('parttype0') || label === '0' || label.includes('gas')) gas = Math.max(gas, count);
+        else if (label.includes('parttype1') || label === '1' || label.includes('dark') || label === 'dm') dm = Math.max(dm, count);
+        else if (label.includes('parttype4') || label === '4' || label.includes('star')) stars = Math.max(stars, count);
+        else if (label.includes('parttype5') || label === '5' || label.includes('black') || label === 'bh') bh = Math.max(bh, count);
+        else extra += count;
+      }
+    } else if (typeof src === 'object') {
+      applyMap(src as Record<string, unknown>);
+    }
+  }
+
+  const numPartTotal = raw.num_part_total ?? (raw.header as Record<string, unknown> | undefined)?.num_part_total;
+  if (Array.isArray(numPartTotal)) {
+    gas = Math.max(gas, asNumber(numPartTotal[0]) ?? 0);
+    dm = Math.max(dm, asNumber(numPartTotal[1]) ?? 0);
+    extra = Math.max(extra, (asNumber(numPartTotal[2]) ?? 0) + (asNumber(numPartTotal[3]) ?? 0));
+    stars = Math.max(stars, asNumber(numPartTotal[4]) ?? 0);
+    bh = Math.max(bh, asNumber(numPartTotal[5]) ?? 0);
+  }
+
+  // Top-level fallbacks
+  gas = Math.max(gas, asNumber(raw.parttype0_count ?? raw.part_type_0 ?? raw.gas_count ?? raw.num_gas ?? raw.num_cells) ?? 0);
+  dm = Math.max(dm, asNumber(raw.parttype1_count ?? raw.part_type_1 ?? raw.dm_count ?? raw.dark_matter_count ?? raw.num_dm) ?? 0);
+  stars = Math.max(stars, asNumber(raw.parttype4_count ?? raw.part_type_4 ?? raw.star_count ?? raw.stars_count ?? raw.num_stars) ?? 0);
+  bh = Math.max(bh, asNumber(raw.parttype5_count ?? raw.part_type_5 ?? raw.bh_count ?? raw.black_hole_count ?? raw.num_bh) ?? 0);
+
+  return { gas, dm, stars, bh, extra, fieldsFromParts };
+}
+
+const SIM_CODE_LABELS: Record<string, string> = {
+  arepotng: 'AREPO / TNG',
+  arepo_tng: 'AREPO / TNG',
+  gizmofire: 'GIZMO / FIRE-2',
+  gizmo_fire: 'GIZMO / FIRE-2',
+  simba: 'SIMBA',
+  gadget4: 'Gadget-4',
+  eagle: 'EAGLE',
+  swift: 'SWIFT',
+  athenagrid: 'Athena++ Grid',
+  athena_grid: 'Athena++ Grid',
+  enzogrid: 'Enzo AMR Grid',
+  enzo_grid: 'Enzo AMR Grid',
+  fitscube: 'FITS 3D Cube',
+  fits_cube: 'FITS 3D Cube',
+  numpynpz: 'NPZ Volume',
+  numpy_npz: 'NPZ Volume',
+  generichdf5: 'HDF5 Simulation',
+  generic_hdf5: 'HDF5 Simulation',
+};
+
+function formatSimCodeLabel(rawCode: string, isFitsCube: boolean, lowerPath: string): string {
+  const trimmed = rawCode.trim();
+  if (trimmed) {
+    const mapped = SIM_CODE_LABELS[trimmed.toLowerCase()];
+    if (mapped) return mapped;
+    return trimmed;
+  }
+  if (isFitsCube) return 'FITS 3D Cube';
+  if (/\.(npz|npy)$/.test(lowerPath)) return 'NPZ Volume';
+  return 'HDF5 Simulation';
+}
+
+function normalizeInspectionResponse(
+  requestedPath: string,
+  raw: Record<string, unknown>,
+  elapsedMs: number,
+): NormalizedInspection {
+  const header = (raw.header && typeof raw.header === 'object' ? raw.header : {}) as Record<string, unknown>;
+  const fitsHeader = (raw.fits_header && typeof raw.fits_header === 'object' ? raw.fits_header : {}) as Record<string, unknown>;
+  const resolvedPath = String(raw.resolved_path ?? raw.canonical_path ?? raw.root_path ?? raw.path ?? requestedPath);
+  const name = String(raw.display_name ?? raw.name ?? raw.title ?? basenameOf(resolvedPath));
+
+  const rawCode = String(
+    raw.code ??
+      raw.simulation_code ??
+      raw.detected_code ??
+      raw.sim_code ??
+      raw.format_label ??
+      raw.format ??
+      raw.kind ??
+      '',
+  ).trim();
+  const lowerPath = resolvedPath.toLowerCase();
+  const isFitsCube =
+    /\.(fits|fit|fts)$/.test(lowerPath) ||
+    rawCode.toLowerCase().includes('fits') ||
+    String(raw.format ?? '').toLowerCase().includes('fits') ||
+    Object.keys(fitsHeader).length > 0;
+
+  const code = formatSimCodeLabel(rawCode, isFitsCube, lowerPath);
+
+  const format = String(raw.format ?? (isFitsCube ? 'fits' : /\.(npz|npy)$/.test(lowerPath) ? 'npz' : 'hdf5'));
+
+  const shardsArr = Array.isArray(raw.shards) ? raw.shards : Array.isArray(raw.shard_paths) ? raw.shard_paths : null;
+  const shardCount = Math.max(
+    1,
+    Math.round(
+      asNumber(raw.shard_count ?? raw.num_shards ?? raw.num_files ?? header.num_files_per_snapshot) ??
+        (shardsArr ? shardsArr.length : 1),
+    ),
+  );
+
+  const totalSizeBytes =
+    asNumber(raw.total_bytes ?? raw.total_size_bytes ?? raw.size_bytes ?? raw.disk_bytes) ??
+    ((asNumber(raw.total_size_gb) ?? 0) * 1024 * 1024 * 1024 ||
+      (asNumber(raw.total_size_mb) ?? 0) * 1024 * 1024 ||
+      0);
+
+  const redshift = asNumber(raw.redshift ?? raw.z ?? header.redshift ?? header.Redshift);
+
+  const rawShape =
+    raw.grid_dims ??
+    fitsHeader.dims_3d ??
+    raw.shape ??
+    raw.cube_shape ??
+    raw.dimensions ??
+    raw.naxis_dims ??
+    raw.axes_shape ??
+    fitsHeader.axes;
+  let dimensionsLabel: string | null = null;
+  let shapeVoxelCount = 0;
+  if (Array.isArray(rawShape) && rawShape.length > 0) {
+    const dims = rawShape.map((d) => asNumber(d)).filter((d): d is number => d !== null && d > 0);
+    if (dims.length > 0) {
+      dimensionsLabel = dims.map((d) => Math.round(d)).join(' × ');
+      shapeVoxelCount = dims.reduce((acc, d) => acc * Math.round(d), 1);
+    }
+  } else if (typeof rawShape === 'string' && rawShape.trim().length > 0) {
+    dimensionsLabel = rawShape.trim();
+  }
+
+  const boxSizeVal = asNumber(
+    raw.box_size_kpc ??
+      raw.box_size ??
+      raw.box_size_ckpc_h ??
+      header.box_size_kpc ??
+      header.box_size ??
+      header.BoxSize,
+  );
+  const boxUnit = String(raw.box_unit ?? raw.unit ?? (raw.box_size_ckpc_h !== undefined ? 'ckpc/h' : 'kpc')).trim();
+  let boxSizeLabel = 'N/A';
+  let boxSizeKpc: number | null = null;
+  if (boxSizeVal !== null && boxSizeVal > 0) {
+    boxSizeKpc = boxUnit.toLowerCase().startsWith('mpc') ? boxSizeVal * 1000 : boxSizeVal;
+    if (boxUnit === 'kpc' && boxSizeVal >= 5000) {
+      boxSizeLabel = `${(boxSizeVal / 1000).toFixed(1)} Mpc`;
+    } else if (boxSizeVal >= 100) {
+      boxSizeLabel = `${Math.round(boxSizeVal).toLocaleString('en-US')} ${boxUnit}`;
+    } else {
+      boxSizeLabel = `${boxSizeVal.toFixed(1)} ${boxUnit}`;
+    }
+  } else if (dimensionsLabel) {
+    boxSizeLabel = dimensionsLabel;
+  }
+
+  const { gas, dm, stars, bh, extra, fieldsFromParts } = extractPartTypeCounts(raw);
+  const voxelCount = asNumber(raw.num_voxels ?? raw.voxel_count ?? raw.total_voxels) ?? shapeVoxelCount;
+
+  const fieldSet = new Set<string>();
+  const addFields = (arr: unknown) => {
+    if (!Array.isArray(arr)) return;
+    for (const item of arr) {
+      if (typeof item === 'string' && item.trim()) {
+        fieldSet.add(item.trim());
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const fname = rec.canonical ?? rec.name ?? rec.field ?? rec.label ?? rec.source_path;
+        if (typeof fname === 'string' && fname.trim()) fieldSet.add(fname.trim());
+      }
+    }
+  };
+  addFields(raw.fields);
+  addFields(raw.detected_fields);
+  addFields(raw.gas_fields);
+  addFields(raw.available_fields);
+  addFields(raw.axes);
+  addFields(raw.ctypes);
+  addFields(fitsHeader.ctype);
+  for (const f of fieldsFromParts) fieldSet.add(f);
+  if (typeof raw.bunit === 'string' && raw.bunit.trim()) {
+    fieldSet.add(`BUNIT: ${raw.bunit.trim()}`);
+  }
+  if (typeof fitsHeader.unit === 'string' && fitsHeader.unit.trim()) {
+    fieldSet.add(`BUNIT: ${fitsHeader.unit.trim()}`);
+  }
+  if (typeof header.BUNIT === 'string' && header.BUNIT.trim()) {
+    fieldSet.add(`BUNIT: ${header.BUNIT.trim()}`);
+  }
+
+  const inspectMs = asNumber(raw.inspect_ms ?? raw.elapsed_ms ?? raw.latency_ms) ?? elapsedMs;
+
+  return {
+    name,
+    path: requestedPath,
+    resolvedPath,
+    code,
+    format,
+    shardCount,
+    totalSizeBytes,
+    redshift,
+    boxSizeLabel,
+    boxSizeKpc,
+    dimensionsLabel,
+    gasCount: gas,
+    dmCount: dm,
+    starsCount: stars,
+    bhCount: bh,
+    extraPartCount: extra,
+    voxelCount,
+    isFitsCube,
+    fields: Array.from(fieldSet),
+    inspectMs,
+    raw,
+  };
+}
+
+function inferScaleFromPath(path: string, inspect: NormalizedInspection | null): ScaleId {
+  const lower = path.toLowerCase();
+  if (lower.includes('cluster') || lower.includes('icm')) return 'ICM';
+  if (lower.includes('igm') || lower.includes('cosmic_web')) return 'IGM';
+  if (
+    lower.includes('ism') ||
+    lower.includes('rtml') ||
+    lower.includes('gmc') ||
+    inspect?.isFitsCube ||
+    /\.(fits|fit|fts)$/.test(lower)
+  ) {
+    return 'ISM';
+  }
+  return 'CGM';
+}
+
+function inferFormatLabel(path: string): string {
+  const lower = path.toLowerCase();
+  if (/\.(fits|fit|fts)$/.test(lower)) return 'FITS 3D Cube';
+  if (/\.(npz|npy)$/.test(lower)) return 'NPZ Volume';
+  if (/snapdir[_-]/i.test(lower)) return 'Multi-File HDF5';
+  return 'Local HDF5';
 }
 
 let browserStylesInjected = false;
@@ -43,6 +512,212 @@ function ensureBrowserStyles(): void {
   const style = document.createElement('style');
   style.id = 'cgs-hdf5-browser-styles';
   style.textContent = `
+    .sim-modal-card {
+      width: min(680px, calc(100vw - 32px));
+      max-height: calc(100vh - 10vh);
+      overflow-y: auto;
+      padding: 16px;
+      gap: 10px;
+    }
+    .sim-modal-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .sim-modal-title {
+      font-size: 15.5px;
+      font-weight: 600;
+      color: var(--text-primary);
+      line-height: 1.25;
+    }
+    .sim-modal-sub {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      margin-top: 3px;
+      line-height: 1.35;
+    }
+    .sim-path-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .sim-inspect-btn {
+      height: 32px;
+      padding: 0 11px;
+      flex-shrink: 0;
+      font-size: 12.5px;
+    }
+    .sim-inspect-card {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--accent-border);
+      background: color-mix(in srgb, var(--bg-surface-2) 86%, var(--accent-soft) 14%);
+      box-shadow: var(--glass-specular);
+    }
+    .sim-inspect-card[hidden] {
+      display: none !important;
+    }
+    .sim-inspect-card.is-loading {
+      border-color: var(--border-hairline);
+      background: var(--bg-surface-2);
+    }
+    .sim-inspect-card.is-error {
+      border-color: rgba(248, 113, 113, 0.45);
+      background: rgba(248, 113, 113, 0.08);
+    }
+    .sim-inspect-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .sim-inspect-id {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      flex: 1;
+    }
+    .sim-code-badge {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 0 8px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .sim-inspect-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sim-inspect-pills {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .sim-meta-pill {
+      display: inline-flex;
+      align-items: center;
+      height: 21px;
+      padding: 0 7px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .sim-meta-pill.is-latency {
+      color: var(--text-muted);
+    }
+    .sim-stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .sim-stat-tile {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      min-width: 0;
+    }
+    .sim-stat-label {
+      font-size: 10.5px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sim-stat-val {
+      font-size: 13px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .sim-stat-val.is-zero {
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+    .sim-meta-strip {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+    .sim-meta-kv {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+    }
+    .sim-meta-k {
+      color: var(--text-muted);
+      font-size: 11.5px;
+    }
+    .sim-meta-v {
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+    .sim-fields-wrap {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+    .sim-fields-label {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-right: 4px;
+    }
+    .sim-field-chip {
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 11px;
+      background: var(--bg-hover);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .sim-inspect-path {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .hdf5-fs-panel {
       display: flex;
       flex-direction: column;
@@ -151,10 +826,16 @@ function ensureBrowserStyles(): void {
       background: var(--bg-hover);
       border-color: var(--border-hairline);
     }
-    .hdf5-fs-row.is-hdf5 {
-      background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+    .hdf5-fs-row.is-hdf5,
+    .hdf5-fs-row.is-loadable {
+      background: color-mix(in srgb, var(--accent-soft) 38%, transparent);
     }
-    .hdf5-fs-row.is-hdf5:hover {
+    .hdf5-fs-row.is-hdf5:hover,
+    .hdf5-fs-row.is-loadable:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+    }
+    .hdf5-fs-row.is-selected {
       background: var(--accent-soft);
       border-color: var(--accent-border);
     }
@@ -170,7 +851,8 @@ function ensureBrowserStyles(): void {
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .hdf5-fs-row.is-hdf5 .hdf5-fs-name {
+    .hdf5-fs-row.is-hdf5 .hdf5-fs-name,
+    .hdf5-fs-row.is-loadable .hdf5-fs-name {
       color: var(--accent-text);
       font-weight: 500;
     }
@@ -186,15 +868,55 @@ function ensureBrowserStyles(): void {
       padding: 2px 7px;
       border-radius: 999px;
       font-size: 11.5px;
+      font-variant-numeric: tabular-nums;
       background: var(--bg-surface-2);
       border: 1px solid var(--border-hairline);
       color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .hdf5-fs-kind-badge {
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      white-space: nowrap;
+    }
+    .hdf5-fs-inline-btn {
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .hdf5-fs-inline-btn:hover {
+      border-color: var(--accent-border);
+      color: var(--accent-text);
     }
     .hdf5-fs-empty {
       padding: 22px 12px;
       text-align: center;
       font-size: 12.5px;
       color: var(--text-muted);
+    }
+    [data-theme='light'] .sim-inspect-card {
+      background: rgba(255, 255, 253, 0.96);
+      border-color: rgba(17, 19, 24, 0.18);
+    }
+    [data-theme='light'] .sim-stat-tile,
+    [data-theme='light'] .sim-meta-pill {
+      background: rgba(244, 244, 239, 0.94);
+      border-color: rgba(17, 19, 24, 0.14);
+    }
+    @media (max-width: 600px) {
+      .sim-stats-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
     }
   `;
   document.head.appendChild(style);
@@ -204,6 +926,7 @@ export class Hdf5Modal {
   readonly el: HTMLElement;
   private pathInput!: HTMLInputElement;
   private dropzone!: HTMLElement;
+  private inspectCardEl!: HTMLElement;
   private feedbackEl!: HTMLElement;
   private fsCountEl!: HTMLElement;
   private fsShortcutsEl!: HTMLElement;
@@ -213,13 +936,17 @@ export class Hdf5Modal {
 
   private currentDir: string | null = null;
   private parentDir: string | null = null;
+  private selectedPath: string | null = null;
+  private lastInspection: NormalizedInspection | null = null;
   private browseReqId = 0;
+  private inspectReqId = 0;
 
   constructor() {
     ensureBrowserStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
     this.render();
+    this.syncWindowDropOverlayCopy();
 
     store.subscribe((state, changed) => {
       if (changed.has('hdf5ModalOpen')) {
@@ -234,39 +961,65 @@ export class Hdf5Modal {
     });
   }
 
+  private syncWindowDropOverlayCopy(): void {
+    if (typeof document === 'undefined') return;
+    const apply = () => {
+      const overlay = document.querySelector<HTMLElement>('[data-slot="window-dnd-overlay"]');
+      if (!overlay) return;
+      overlay.setAttribute(
+        'aria-label',
+        'Drop simulation snapshot or 3D cube (.hdf5, .h5, .fits, .fit, .npz)',
+      );
+      const titleEl = overlay.querySelector<HTMLElement>('.cgs-dnd-title');
+      if (titleEl) {
+        titleEl.textContent = 'Drop .hdf5, .h5, .fits, .fit, or .npz Simulation to Load';
+      }
+      const subEl = overlay.querySelector<HTMLElement>('.cgs-dnd-sub');
+      if (subEl) {
+        subEl.textContent =
+          'Streams snapshots, multi-file snapdirs, cutouts, FITS 3D cubes, and NPZ volumes into the Rust KD-tree & CLOUDY engine';
+      }
+    };
+    requestAnimationFrame(apply);
+  }
+
   private render(): void {
     this.el.innerHTML = `
-      <div class="palette-card" style="width:min(620px, calc(100vw - 32px));max-height:calc(100vh - 14vh);overflow-y:auto;padding:16px;gap:10px;" role="dialog" aria-modal="true" aria-label="Open Native HDF5">
-        <div style="display:flex;align-items:center;justify-content:space-between;">
+      <div class="palette-card sim-modal-card" role="dialog" aria-modal="true" aria-label="Open Simulation" data-sim-modal="true">
+        <div class="sim-modal-head">
           <div>
-            <div style="font-size:15px;font-weight:600;color:var(--text-primary);">Open Local HDF5 Simulation</div>
-            <div style="font-size:12.5px;color:var(--text-muted);margin-top:2px;">
-              Streams Voronoi / SPH / AMR gas cells into Rust KD-tree via <span class="mono">POST /api/snapshot/open</span>
+            <div class="sim-modal-title">Open Simulation</div>
+            <div class="sim-modal-sub">
+              Snapshots, multi-file snapdirs, cutouts, FITS 3D cubes &amp; NPZ (TNG, FIRE-2, SIMBA, EAGLE, SWIFT)
             </div>
           </div>
-          <button class="icon-btn" data-action="close" aria-label="Close">✕</button>
+          <button type="button" class="icon-btn" data-action="close" aria-label="Close">✕</button>
         </div>
 
-        <div class="hdf5-dropzone" style="padding:12px 14px;" data-slot="dropzone">
-          <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop an .hdf5 / .h5 snapshot file here</div>
-          <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, EAGLE, SIMBA, Auriga, Enzo/FOGGIE, Athena++</div>
+        <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
+          <div style="font-size:13px;font-weight:500;color:var(--text-primary);margin-bottom:3px;">Drop a simulation file or snapdir (.hdf5, .h5, .fits, .fit, .npz)</div>
+          <div style="font-size:12px;color:var(--text-muted);">Supports IllustrisTNG, FIRE-2, SIMBA, EAGLE, SWIFT, Auriga, Enzo/FOGGIE, Athena++, and FITS 3D cubes</div>
         </div>
 
-        <div style="display:flex;gap:6px;">
+        <div class="sim-path-row">
           <input
             type="text"
             class="studio-input mono"
-            style="height:32px;"
+            style="height:32px;flex:1;min-width:0;"
             data-slot="path-input"
-            placeholder="/data/simulations/TNG50-1/snap_099.hdf5"
+            aria-label="Simulation file or snapshot directory path"
+            placeholder="/scratch/.../snapdir_600 or cutout.hdf5 or cube.fits"
           />
-          <button class="primary-btn" style="height:32px;padding:0 14px;" data-action="submit-path">Open Snapshot</button>
+          <button type="button" class="mini-pill-btn sim-inspect-btn" data-action="inspect-path" title="Inspect simulation header, shards, and particle counts">Inspect</button>
+          <button type="button" class="primary-btn" style="height:32px;padding:0 14px;flex-shrink:0;" data-action="submit-path">Open Simulation</button>
         </div>
+
+        <div class="sim-inspect-card" data-sim-inspect-card="true" data-inspect-state="idle" hidden></div>
 
         <div class="hdf5-fs-panel" data-slot="fs-browser" aria-label="Browse Local Files">
           <div class="hdf5-fs-header">
             <div class="hdf5-fs-title-wrap">
-              <span class="hdf5-fs-title">Browse Local Files</span>
+              <span class="hdf5-fs-title">Browse Local Simulations</span>
               <span class="mono hdf5-fs-count" data-slot="fs-count">Loading…</span>
             </div>
             <div class="hdf5-fs-toolbar">
@@ -290,14 +1043,14 @@ export class Hdf5Modal {
           <div class="hdf5-fs-pathbar">
             <span class="mono hdf5-fs-path-text" data-slot="fs-current-dir" title="">…</span>
           </div>
-          <div class="hdf5-fs-list" data-slot="fs-entries" role="listbox" aria-label="Local directories and HDF5 files">
+          <div class="hdf5-fs-list" data-slot="fs-entries" role="listbox" aria-label="Local directories, snapdirs, HDF5, FITS, and NPZ files">
             <div class="hdf5-fs-empty">Scanning local filesystem…</div>
           </div>
         </div>
 
         <div style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
-          <button class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
+          <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-galaxy">Benchmark: TNG50-1 Galaxy Halo</button>
+          <button type="button" class="mini-pill-btn" style="height:28px;flex:1;" data-action="preset-cluster">Benchmark: TNG-Cluster ICM Core</button>
         </div>
 
         <div class="mono hdf5-feedback" data-slot="feedback"></div>
@@ -306,6 +1059,7 @@ export class Hdf5Modal {
 
     this.pathInput = this.el.querySelector('[data-slot="path-input"]')!;
     this.dropzone = this.el.querySelector('[data-slot="dropzone"]')!;
+    this.inspectCardEl = this.el.querySelector('[data-sim-inspect-card]')!;
     this.feedbackEl = this.el.querySelector('[data-slot="feedback"]')!;
     this.fsCountEl = this.el.querySelector('[data-slot="fs-count"]')!;
     this.fsShortcutsEl = this.el.querySelector('[data-slot="fs-shortcuts"]')!;
@@ -323,6 +1077,14 @@ export class Hdf5Modal {
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
       store.patch({ hdf5ModalOpen: false });
+    });
+
+    this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
+      const p = this.pathInput.value.trim();
+      if (p) {
+        uisfx.play('click');
+        void this.inspectPath(p);
+      }
     });
 
     this.el.querySelector('[data-action="submit-path"]')?.addEventListener('click', () => {
@@ -375,10 +1137,24 @@ export class Hdf5Modal {
       e.preventDefault();
       this.dropzone.classList.remove('dragover');
       const file = e.dataTransfer?.files?.[0];
-      if (file) {
-        uisfx.play('select');
-        this.pathInput.value = file.name;
-        void this.openPath(file.name);
+      if (!file) return;
+      const maybeNativePath = (file as File & { path?: unknown }).path;
+      const target =
+        typeof maybeNativePath === 'string' && maybeNativePath.trim().length > 0
+          ? maybeNativePath.trim()
+          : file.name;
+      uisfx.play('select');
+      this.pathInput.value = target;
+      if (!SUPPORTED_EXT_RE.test(target) && !target.includes('/')) {
+        this.feedbackEl.classList.add('is-error');
+        this.feedbackEl.textContent = 'Unsupported format. Drop .hdf5, .h5, .fits, .fit, or .npz.';
+        return;
+      }
+      if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
+        void this.inspectPath(target);
+      } else {
+        this.feedbackEl.classList.remove('is-error');
+        this.feedbackEl.textContent = `Dropped "${file.name}" — select it in Browse Local Simulations below or prepend its folder path above.`;
       }
     });
   }
@@ -455,34 +1231,45 @@ export class Hdf5Modal {
 
   private renderEntries(entries: FsEntry[]): void {
     let dirCount = 0;
-    let hdf5Count = 0;
+    let snapdirCount = 0;
+    let simFileCount = 0;
     for (const e of entries) {
-      if (e.is_dir) dirCount += 1;
-      else if (e.is_hdf5) hdf5Count += 1;
+      const cls = classifyFsEntry(e);
+      if (cls.kind === 'dir') dirCount += 1;
+      else if (cls.kind === 'snapdir') snapdirCount += 1;
+      else if (cls.isLoadable) simFileCount += 1;
     }
 
     const parts: string[] = [];
     if (dirCount > 0) parts.push(`${dirCount} ${dirCount === 1 ? 'folder' : 'folders'}`);
-    if (hdf5Count > 0) parts.push(`${hdf5Count} HDF5`);
+    if (snapdirCount > 0) parts.push(`${snapdirCount} ${snapdirCount === 1 ? 'snapdir' : 'snapdirs'}`);
+    if (simFileCount > 0) parts.push(`${simFileCount} ${simFileCount === 1 ? 'file' : 'files'}`);
     this.fsCountEl.textContent = parts.length > 0 ? parts.join(', ') : '0 items';
 
     this.fsEntriesEl.innerHTML = '';
     if (entries.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'hdf5-fs-empty';
-      empty.textContent = 'No subdirectories or .hdf5 / .h5 files in this folder.';
+      empty.textContent = 'No subdirectories, snapdirs, .hdf5, .fits, or .npz files in this folder.';
       this.fsEntriesEl.appendChild(empty);
       return;
     }
 
     const frag = document.createDocumentFragment();
     for (const entry of entries) {
+      const info = classifyFsEntry(entry);
+      const isSelected = this.selectedPath === entry.path;
+
       const row = document.createElement('button');
       row.type = 'button';
-      row.className = `hdf5-fs-row${entry.is_hdf5 ? ' is-hdf5' : ''}`;
+      row.className = `hdf5-fs-row${info.isLoadable ? ' is-loadable' : ''}${info.kind === 'hdf5' ? ' is-hdf5' : ''}${isSelected ? ' is-selected' : ''}`;
       row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', String(isSelected));
       row.dataset.fsPath = entry.path;
-      row.dataset.fsKind = entry.is_dir ? 'dir' : 'hdf5';
+      row.dataset.fsKind = info.kind;
+      if (info.isLoadable) {
+        row.dataset.simLoadable = 'true';
+      }
       row.title = entry.path;
 
       const left = document.createElement('span');
@@ -492,42 +1279,99 @@ export class Hdf5Modal {
       icon.setAttribute('aria-hidden', 'true');
       icon.style.display = 'inline-flex';
       icon.style.flexShrink = '0';
-      icon.style.color = entry.is_hdf5 ? 'var(--gold)' : 'var(--text-secondary)';
-      icon.innerHTML = entry.is_dir
-        ? `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/></svg>`
-        : `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>`;
+      icon.style.color = info.isLoadable ? 'var(--gold)' : 'var(--text-secondary)';
+      if (info.kind === 'dir') {
+        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/></svg>`;
+      } else if (info.kind === 'snapdir') {
+        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/><path d="M4.8 8.6h6.4M4.8 10.6h4.2"/></svg>`;
+      } else {
+        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>`;
+      }
 
       const nameEl = document.createElement('span');
-      nameEl.className = entry.is_hdf5 ? 'hdf5-fs-name mono' : 'hdf5-fs-name';
+      nameEl.className = info.isLoadable ? 'hdf5-fs-name mono' : 'hdf5-fs-name';
       nameEl.textContent = entry.name;
 
       left.append(icon, nameEl);
 
       const right = document.createElement('span');
       right.className = 'hdf5-fs-row-right mono';
-      if (entry.is_dir) {
+
+      if (info.kind === 'dir') {
         right.textContent = '›';
+      } else if (info.kind === 'snapdir') {
+        const badge = document.createElement('span');
+        badge.className = 'hdf5-fs-kind-badge';
+        badge.textContent =
+          info.shardCount > 0 && info.displayBytes > 0
+            ? `${info.shardCount} ${info.shardCount === 1 ? 'shard' : 'shards'}  ${formatFileSize(info.displayBytes)}`
+            : info.badgeText;
+        right.appendChild(badge);
+
+        if (info.shardCount === 0 && info.displayBytes > 0) {
+          const sizeBadge = document.createElement('span');
+          sizeBadge.className = 'hdf5-fs-size-badge';
+          sizeBadge.textContent = formatFileSize(info.displayBytes);
+          right.appendChild(sizeBadge);
+        }
+
+        const browseBtn = document.createElement('span');
+        browseBtn.className = 'hdf5-fs-inline-btn';
+        browseBtn.dataset.action = 'browse-snapdir';
+        browseBtn.title = 'Open folder to view individual shards';
+        browseBtn.textContent = 'Shards ›';
+        browseBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          uisfx.play('click');
+          void this.browseDir(entry.path);
+        });
+        right.appendChild(browseBtn);
       } else {
-        const sizeBadge = document.createElement('span');
-        sizeBadge.className = 'hdf5-fs-size-badge';
-        sizeBadge.textContent = formatFileSize(entry.size_bytes);
-        const loadTag = document.createElement('span');
-        loadTag.style.color = 'var(--accent-text)';
-        loadTag.textContent = 'Load';
-        right.append(sizeBadge, loadTag);
+        const kindBadge = document.createElement('span');
+        kindBadge.className = 'hdf5-fs-kind-badge';
+        kindBadge.textContent = info.badgeText;
+        right.appendChild(kindBadge);
+
+        if (info.displayBytes > 0) {
+          const sizeBadge = document.createElement('span');
+          sizeBadge.className = 'hdf5-fs-size-badge';
+          sizeBadge.textContent = formatFileSize(info.displayBytes);
+          right.appendChild(sizeBadge);
+        }
+
+        const openTag = document.createElement('span');
+        openTag.className = 'hdf5-fs-inline-btn';
+        openTag.style.color = 'var(--accent-text)';
+        openTag.textContent = 'Open';
+        openTag.title = 'Load immediately';
+        openTag.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          uisfx.play('select');
+          this.pathInput.value = entry.path;
+          void this.openPath(entry.path);
+        });
+        right.appendChild(openTag);
       }
 
       row.append(left, right);
 
       row.addEventListener('click', () => {
-        if (entry.is_dir) {
+        if (info.kind === 'dir') {
           uisfx.play('click');
           void this.browseDir(entry.path);
-        } else {
-          uisfx.play('select');
-          this.pathInput.value = entry.path;
-          void this.openPath(entry.path);
+          return;
         }
+        uisfx.play('click');
+        this.selectEntryRow(entry.path);
+        this.pathInput.value = entry.path;
+        void this.inspectPath(entry.path);
+      });
+
+      row.addEventListener('dblclick', () => {
+        if (!info.isLoadable) return;
+        uisfx.play('select');
+        this.pathInput.value = entry.path;
+        void this.openPath(entry.path);
       });
 
       frag.appendChild(row);
@@ -536,25 +1380,346 @@ export class Hdf5Modal {
     this.fsEntriesEl.appendChild(frag);
   }
 
+  private selectEntryRow(path: string): void {
+    this.selectedPath = path;
+    this.fsEntriesEl.querySelectorAll<HTMLElement>('.hdf5-fs-row').forEach((el) => {
+      const active = el.dataset.fsPath === path;
+      el.classList.toggle('is-selected', active);
+      el.setAttribute('aria-selected', String(active));
+    });
+  }
+
+  private async inspectPath(path: string): Promise<void> {
+    const reqId = ++this.inspectReqId;
+    const t0 = performance.now();
+
+    this.inspectCardEl.hidden = false;
+    this.inspectCardEl.dataset.inspectState = 'loading';
+    this.inspectCardEl.classList.remove('is-error');
+    this.inspectCardEl.classList.add('is-loading');
+    this.inspectCardEl.innerHTML = `
+      <div class="sim-inspect-top">
+        <span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span>
+        <span class="sim-meta-pill mono">POST /api/simulation/inspect</span>
+      </div>
+    `;
+
+    try {
+      const res = await fetch(`${API_BASE}/api/simulation/inspect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path }),
+      });
+      if (reqId !== this.inspectReqId) return;
+
+      const elapsedMs = performance.now() - t0;
+      if (!res.ok) {
+        let detail = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { error?: string };
+          if (errJson.error) detail = errJson.error;
+        } catch {
+          // ignore parse failure
+        }
+        this.lastInspection = null;
+        this.renderInspectError(path, detail);
+        return;
+      }
+
+      const raw = (await res.json()) as Record<string, unknown>;
+      if (reqId !== this.inspectReqId) return;
+
+      const info = normalizeInspectionResponse(path, raw, elapsedMs);
+      this.lastInspection = info;
+      this.renderInspectCard(info);
+    } catch (err) {
+      if (reqId !== this.inspectReqId) return;
+      this.lastInspection = null;
+      this.renderInspectError(path, err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private renderInspectError(path: string, detail: string): void {
+    this.inspectCardEl.hidden = false;
+    this.inspectCardEl.dataset.inspectState = 'error';
+    this.inspectCardEl.classList.remove('is-loading');
+    this.inspectCardEl.classList.add('is-error');
+    this.inspectCardEl.innerHTML = `
+      <div class="sim-inspect-top">
+        <span class="sim-inspect-name">Inspection unavailable for ${escapeHtml(basenameOf(path))}</span>
+      </div>
+      <div class="sim-inspect-path mono">${escapeHtml(detail)}</div>
+    `;
+  }
+
+  private renderInspectCard(info: NormalizedInspection): void {
+    this.inspectCardEl.hidden = false;
+    this.inspectCardEl.dataset.inspectState = 'ready';
+    this.inspectCardEl.classList.remove('is-loading', 'is-error');
+
+    const shardText =
+      info.shardCount > 1 ? `${info.shardCount} shards` : '1 file';
+    const sizeText =
+      info.totalSizeBytes > 0 ? formatFileSize(info.totalSizeBytes) : 'Unknown size';
+    const redshiftText =
+      info.redshift !== null ? `z = ${info.redshift.toFixed(3)}` : 'N/A';
+    const latencyText = `${Math.max(0.1, info.inspectMs).toFixed(info.inspectMs < 10 ? 1 : 0)} ms`;
+
+    const hasPartCounts =
+      info.gasCount > 0 || info.dmCount > 0 || info.starsCount > 0 || info.bhCount > 0;
+
+    const firstTileLabel = !hasPartCounts && info.isFitsCube ? 'Voxels' : 'Gas';
+    const firstTileCount = !hasPartCounts && info.isFitsCube ? info.voxelCount : info.gasCount;
+
+    const tiles: Array<{ label: string; count: number; detail: string }> = [
+      {
+        label: firstTileLabel,
+        count: firstTileCount,
+        detail: firstTileLabel === 'Voxels' ? 'Total 3D cube voxels' : 'PartType0 Gas cells / particles',
+      },
+      {
+        label: 'Dark Matter',
+        count: info.dmCount,
+        detail: 'PartType1 Dark Matter particles',
+      },
+      {
+        label: 'Stars',
+        count: info.starsCount,
+        detail: 'PartType4 Star particles',
+      },
+      {
+        label: 'Black Holes',
+        count: info.bhCount,
+        detail: 'PartType5 Black Hole particles',
+      },
+    ];
+
+    const tilesHtml = tiles
+      .map(
+        (t) => `
+        <div class="sim-stat-tile" title="${escapeHtml(`${t.detail}: ${Math.round(t.count).toLocaleString('en-US')}`)}">
+          <span class="sim-stat-label">${escapeHtml(t.label)}</span>
+          <span class="sim-stat-val mono${t.count <= 0 ? ' is-zero' : ''}">${escapeHtml(formatCompactCount(t.count))}</span>
+        </div>`,
+      )
+      .join('');
+
+    const visibleFields = info.fields.slice(0, 12);
+    const hiddenFieldCount = Math.max(0, info.fields.length - visibleFields.length);
+    const fieldsHtml =
+      visibleFields.length > 0
+        ? `
+          <div class="sim-fields-wrap">
+            <span class="sim-fields-label">Fields</span>
+            ${visibleFields.map((f) => `<span class="sim-field-chip mono">${escapeHtml(f)}</span>`).join('')}
+            ${hiddenFieldCount > 0 ? `<span class="sim-field-chip mono">+${hiddenFieldCount} more</span>` : ''}
+          </div>
+        `
+        : '';
+
+    const boxTitle = info.isFitsCube && info.dimensionsLabel ? 'Cube' : 'Box Size';
+    const boxDisplay =
+      info.isFitsCube && info.dimensionsLabel ? info.dimensionsLabel : info.boxSizeLabel;
+
+    this.inspectCardEl.innerHTML = `
+      <div class="sim-inspect-top">
+        <div class="sim-inspect-id">
+          <span class="sim-code-badge" data-sim-code>${escapeHtml(info.code)}</span>
+          <span class="sim-inspect-name mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.name)}</span>
+        </div>
+        <div class="sim-inspect-pills">
+          <span class="sim-meta-pill mono" data-sim-shards>${escapeHtml(shardText)}</span>
+          <span class="sim-meta-pill mono" data-sim-size>${escapeHtml(sizeText)}</span>
+          <span class="sim-meta-pill is-latency mono">${escapeHtml(latencyText)}</span>
+        </div>
+      </div>
+
+      <div class="sim-meta-strip">
+        <span class="sim-meta-kv"><span class="sim-meta-k">Redshift</span><span class="sim-meta-v mono">${escapeHtml(redshiftText)}</span></span>
+        <span class="sim-meta-kv"><span class="sim-meta-k">${escapeHtml(boxTitle)}</span><span class="sim-meta-v mono">${escapeHtml(boxDisplay)}</span></span>
+        ${info.extraPartCount > 0 ? `<span class="sim-meta-kv"><span class="sim-meta-k">Low-Res DM</span><span class="sim-meta-v mono">${escapeHtml(formatCompactCount(info.extraPartCount))}</span></span>` : ''}
+      </div>
+
+      <div class="sim-stats-grid" data-sim-parttypes>
+        ${tilesHtml}
+      </div>
+
+      ${fieldsHtml}
+
+      <div class="sim-inspect-path mono" title="${escapeHtml(info.resolvedPath)}">${escapeHtml(info.resolvedPath)}</div>
+    `;
+  }
+
+  private buildCosmicObjectFromOpenResponse(
+    path: string,
+    data: Record<string, unknown>,
+    elapsedMs: number,
+  ): { object: CosmicObject; latencyMs: number } {
+    const meta = (data.meta && typeof data.meta === 'object' ? data.meta : {}) as Record<string, unknown>;
+    const inspect =
+      this.lastInspection &&
+      (this.lastInspection.path === path || this.lastInspection.resolvedPath === path)
+        ? this.lastInspection
+        : null;
+
+    const scaleRaw = String(data.scale ?? meta.scale ?? '').toUpperCase();
+    const scale: ScaleId =
+      scaleRaw === 'ISM' || scaleRaw === 'CGM' || scaleRaw === 'ICM' || scaleRaw === 'IGM'
+        ? (scaleRaw as ScaleId)
+        : inferScaleFromPath(path, inspect);
+
+    const unitRaw = String(data.unit ?? meta.unit ?? '');
+    const unit: CosmicObject['unit'] =
+      unitRaw === 'AU' || unitRaw === 'pc' || unitRaw === 'kpc' || unitRaw === 'Mpc'
+        ? unitRaw
+        : scale === 'ICM' || scale === 'IGM'
+          ? 'Mpc'
+          : scale === 'ISM'
+            ? 'pc'
+            : 'kpc';
+
+    const rvirKpc = asNumber(meta.rvir_kpc);
+    const boxSize =
+      (rvirKpc !== null && rvirKpc > 0 ? rvirKpc * 2 : null) ??
+      asNumber(data.box_size_kpc ?? data.box_size ?? meta.box_size_kpc ?? meta.box_size) ??
+      inspect?.boxSizeKpc ??
+      (scale === 'ICM' ? 8 : scale === 'IGM' ? 20 : scale === 'ISM' ? 50 : 320);
+
+    const cells = Math.max(
+      1,
+      Math.round(
+        asNumber(meta.num_cells ?? data.num_cells ?? data.cells ?? data.num_voxels) ??
+          inspect?.gasCount ??
+          inspect?.voxelCount ??
+          100_000,
+      ),
+    );
+
+    const redshift = asNumber(meta.redshift ?? data.redshift) ?? inspect?.redshift ?? 0.0;
+    const shardCount = Math.max(
+      1,
+      Math.round(asNumber(data.shard_count ?? meta.shard_count) ?? inspect?.shardCount ?? 1),
+    );
+    const suite = String(
+      data.code ??
+        data.simulation_code ??
+        meta.format ??
+        inspect?.code ??
+        inferFormatLabel(path),
+    );
+    const name = String(meta.name ?? data.name ?? inspect?.name ?? basenameOf(path));
+    const massLabel = String(
+      data.mass_label ??
+        (shardCount > 1 ? `${shardCount} shards` : inspect?.isFitsCube ? 'FITS 3D Cube' : 'Local Sim'),
+    );
+
+    const latencyMs =
+      asNumber(data.kdtree_build_ms ?? data.load_ms ?? data.elapsed_ms ?? data.latency_ms) ??
+      elapsedMs;
+
+    const object: CosmicObject = {
+      id: `native-${hashSeed(path).toString(16)}`,
+      name,
+      scale,
+      suite,
+      redshift,
+      massLabel,
+      boxSize,
+      unit,
+      cells,
+      hdf5Path: path,
+    };
+
+    return { object, latencyMs };
+  }
+
+  private async postOpenEndpoint(
+    endpoint: string,
+    path: string,
+  ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+    const payload =
+      endpoint === '/api/snapshot/open' ? { path_or_preset: path } : { path };
+    const res = await fetch(`${API_BASE}${endpoint}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as Record<string, unknown>;
+      return { ok: true, data };
+    }
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) detail = errJson.error;
+    } catch {
+      // ignore parse failure
+    }
+    return { ok: false, status: res.status, error: detail };
+  }
+
   private async openPath(path: string, preset?: CosmicObject): Promise<void> {
     this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = `Loading ${path} into Rust KD-tree…`;
+    this.feedbackEl.textContent = `Loading ${basenameOf(path)} into Rust engine…`;
+    const t0 = performance.now();
+
     try {
-      const res = await openNativeSnapshot(path, preset);
-      const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
-      store.patch({
-        engineMode: 'rust-local',
-        nativeSnapshots: [res.object, ...existing],
-        hdf5ModalOpen: false,
-      });
-      store.selectObject(res.object);
-      store.updateTelemetry({
-        voxelizeLatencyMs: res.latencyMs,
-        lastError: null,
-      });
+      if (preset) {
+        const res = await openNativeSnapshot(path, preset);
+        this.commitLoadedSnapshot(res.object, res.latencyMs);
+        return;
+      }
+
+      // Primary: generalized POST /api/simulation/open
+      const primary = await this.postOpenEndpoint('/api/simulation/open', path);
+      if (primary.ok) {
+        const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
+          path,
+          primary.data,
+          performance.now() - t0,
+        );
+        this.commitLoadedSnapshot(object, latencyMs);
+        return;
+      }
+
+      // Graceful fallback when running against servers exposing /api/hdf5/open or /api/snapshot/open
+      if (primary.status === 404 || primary.status === 405) {
+        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path);
+        if (hdf5Fallback.ok) {
+          const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
+            path,
+            hdf5Fallback.data,
+            performance.now() - t0,
+          );
+          this.commitLoadedSnapshot(object, latencyMs);
+          return;
+        }
+        if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
+          const res = await openNativeSnapshot(path);
+          this.commitLoadedSnapshot(res.object, res.latencyMs);
+          return;
+        }
+        throw new Error(hdf5Fallback.error);
+      }
+
+      throw new Error(primary.error);
     } catch (err) {
       this.feedbackEl.classList.add('is-error');
-      this.feedbackEl.textContent = `Failed to open snapshot: ${err instanceof Error ? err.message : String(err)}`;
+      this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
     }
+  }
+
+  private commitLoadedSnapshot(object: CosmicObject, latencyMs: number): void {
+    const existing = store.get().nativeSnapshots.filter((s) => s.id !== object.id);
+    store.patch({
+      engineMode: 'rust-local',
+      nativeSnapshots: [object, ...existing],
+      hdf5ModalOpen: false,
+    });
+    store.selectObject(object);
+    store.updateTelemetry({
+      voxelizeLatencyMs: latencyMs,
+      lastError: null,
+    });
   }
 }

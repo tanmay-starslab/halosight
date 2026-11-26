@@ -12,46 +12,43 @@
     --uiz: 1 !important;
     --vh: 1vh !important;
     --vw: 1vw !important;
-    --sans: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif !important;
-    --font-ui: var(--sans) !important;
-    --body: var(--sans) !important;
-    --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Segoe UI Mono', Menlo, Consolas, monospace !important;
-    --font-mono: var(--mono) !important;
+    --sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    --mono: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     color-scheme: dark;
-    --cgs-glass-bg: rgba(14, 14, 17, 0.80);
-    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.90);
+    --cgs-glass-bg: rgba(14, 14, 17, 0.78);
+    --cgs-glass-bg-strong: rgba(14, 14, 17, 0.88);
     --cgs-glass-border: rgba(255, 255, 255, 0.12);
     --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.10);
     --cgs-glass-shadow: 0 16px 42px rgba(0, 0, 0, 0.54);
     --cgs-ink: #f2f2f3;
     --cgs-muted: #a1a1aa;
-    --cgs-faint: #84848e;
+    --cgs-faint: #71717a;
     --cgs-gold: #d9a441;
     --cgs-gold-ink: #e8c373;
-    --cgs-gold-bg: rgba(217, 164, 65, 0.17);
-    --cgs-gold-border: rgba(217, 164, 65, 0.46);
+    --cgs-gold-bg: rgba(217, 164, 65, 0.16);
+    --cgs-gold-border: rgba(217, 164, 65, 0.42);
     --cgs-gold-glow: rgba(217, 164, 65, 0.24);
-    --cgs-focus-ring: rgba(217, 164, 65, 0.82);
+    --cgs-focus-ring: rgba(217, 164, 65, 0.78);
     --cgs-focus-soft: rgba(217, 164, 65, 0.24);
     --cgs-tf-well: rgba(6, 7, 11, 0.80);
     --cgs-tf-well-edge: rgba(255, 255, 255, 0.14);
   }
   :root[data-theme="light"] {
     color-scheme: light;
-    --cgs-glass-bg: rgba(250, 250, 248, 0.88);
-    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.95);
-    --cgs-glass-border: rgba(24, 24, 27, 0.14);
-    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --cgs-glass-bg: rgba(250, 250, 248, 0.86);
+    --cgs-glass-bg-strong: rgba(250, 250, 248, 0.94);
+    --cgs-glass-border: rgba(24, 24, 27, 0.13);
+    --cgs-glass-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --cgs-glass-shadow: 0 14px 36px rgba(24, 24, 27, 0.16);
     --cgs-ink: #18181b;
     --cgs-muted: #52525b;
-    --cgs-faint: #63636e;
+    --cgs-faint: #71717a;
     --cgs-gold: #b88420;
     --cgs-gold-ink: #8c6212;
     --cgs-gold-bg: rgba(184, 132, 32, 0.14);
-    --cgs-gold-border: rgba(184, 132, 32, 0.44);
+    --cgs-gold-border: rgba(184, 132, 32, 0.42);
     --cgs-gold-glow: rgba(184, 132, 32, 0.18);
-    --cgs-focus-ring: rgba(154, 101, 8, 0.82);
+    --cgs-focus-ring: rgba(154, 101, 8, 0.80);
     --cgs-focus-soft: rgba(154, 101, 8, 0.20);
     --cgs-tf-well: rgba(244, 244, 240, 0.92);
     --cgs-tf-well-edge: rgba(24, 24, 27, 0.16);
@@ -73,8 +70,7 @@
     background: #05070b;
     background-image: none !important;
     color: var(--cgs-ink);
-    font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable', 'Segoe UI', 'Helvetica Neue', 'Liberation Sans', 'Noto Sans', system-ui, sans-serif;
-    -webkit-font-smoothing: antialiased;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
   }
   [data-theme="light"] body {
     background: #ecece8;
@@ -112,7 +108,7 @@
     height: 100%;
   }
 
-  /* ===== Unified Stage Overlay Positioning & Theme Sync (Jakob's Law — Left Rail + Right Scientific Overlays) ===== */
+  /* ===== Unified Stage Overlay Positioning & Theme Sync (Zero Overlap) ===== */
   #v3d-stage .v3d {
     --s-panel: #101014;
     --s-ink: var(--cgs-ink);
@@ -123,94 +119,111 @@
     --s-blur: blur(20px) saturate(165%);
     --s-edge: var(--cgs-glass-border);
     --s-hi: var(--cgs-glass-hi);
-    font-family: var(--sans);
   }
   [data-theme="light"] #v3d-stage .v3d {
     --s-panel: #fafaf8;
     --lib-line: #52525b;
   }
-  /* Scale bar anchored cleanly top-right so it never collides with the Left Tool Rail or Left Drawer */
+  /* Always keep scale bar at top-left above the vertical left tool rail */
   #v3d-stage .v3d-scale {
+    left: 12px !important;
     top: 12px !important;
-    right: 12px !important;
-    left: auto !important;
     bottom: auto !important;
+    right: auto !important;
     transform: none !important;
-    z-index: 8;
-    padding: 5px 10px;
-    font: 500 12px/1.25 var(--mono);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     font-variant-numeric: tabular-nums;
-    transition: opacity 180ms ease;
-  }
-  /* Status / LOD progress pill sits cleanly below top-right scale bar */
-  #v3d-stage .v3d-msg {
-    top: 52px !important;
-    right: 12px !important;
-    left: auto !important;
-    max-width: min(360px, calc(100% - 80px)) !important;
     z-index: 8;
-    padding: 5px 10px;
-    font: 500 12.5px/1.35 var(--sans);
-    transition: opacity 180ms ease;
+  }
+  /* Status / LOD progress pill sits cleanly to the right of the top-left scale bar */
+  #v3d-stage .v3d-msg {
+    left: 128px !important;
+    top: 12px !important;
+    right: auto !important;
+    max-width: min(440px, calc(100% - 296px)) !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    z-index: 8;
   }
   #v3d-stage .v3d-msg small {
-    font: 500 11.5px/1.3 var(--mono);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    white-space: nowrap !important;
+    overflow: hidden !important;
+    text-overflow: ellipsis !important;
   }
-  /* Colorbar legend anchored bottom-right with crisp 12px readable labels */
+  /* Colorbar legend: docked bottom-right so the entire bottom center of the 3D canvas stays unobstructed */
   #v3d-stage .v3d-leg {
     bottom: 14px !important;
     right: 14px !important;
     left: auto !important;
-    width: min(304px, calc(100% - 178px)) !important;
-    max-width: calc(100% - 76px) !important;
-    padding: 7px 10px;
-    font: 500 12px/1.3 var(--mono);
+    width: min(296px, calc(100% - 88px)) !important;
+    max-width: calc(100% - 88px) !important;
+    padding: 6px 10px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     font-variant-numeric: tabular-nums;
     z-index: 10;
-    transition: opacity 180ms ease, width 180ms ease;
+    transition: opacity 180ms ease;
   }
   #v3d-stage .v3d-leg .ttl {
-    font: 600 12.5px/1.3 var(--sans);
-    color: var(--s-ink);
-    margin-bottom: 4px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 13px !important;
+    font-weight: 600 !important;
+    line-height: 1.2 !important;
+    margin-bottom: 3px !important;
   }
   #v3d-stage .v3d-leg .bar {
-    height: 10px;
-    border-radius: 3px;
+    height: 9px !important;
   }
   #v3d-stage .v3d-leg .ticks {
-    height: 16px;
-    font: 500 12px/1.2 var(--mono);
+    height: 15px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-variant-numeric: tabular-nums;
   }
   #v3d-stage .v3d-leg .ends,
   #v3d-stage .v3d-leg .off,
   #v3d-stage .v3d-leg .gd {
-    font: 500 12px/1.35 var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.25 !important;
   }
   #v3d-stage .v3d-leg .st {
-    font: 500 12px/1.35 var(--sans);
+    margin-top: 2px !important;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.25 !important;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   #v3d-stage .v3d-leg .v3d-tag {
-    font: 600 11.5px/1.25 var(--sans);
-    padding: 1px 6px;
-    border-radius: 5px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    line-height: 1.2 !important;
     background: var(--cgs-gold-bg);
     color: var(--cgs-gold-ink);
     border-color: var(--cgs-gold-border);
   }
-  /* Sightline legend sits cleanly right beside the left rail at bottom-left; fades when left drawer is open */
+  /* Sightline legend: stacked cleanly above bottom-right colorbar; stays visible with left drawer open except < 520px */
+  #v3d-stage .v3d-lines:not([hidden]) {
+    display: flex;
+  }
   #v3d-stage .v3d-lines {
-    left: 62px !important;
-    right: auto !important;
-    bottom: 14px !important;
+    right: 14px !important;
+    bottom: 118px !important;
+    left: auto !important;
     top: auto !important;
     z-index: 9;
     gap: 3px;
-    padding: 6px 9px;
-    font: 500 12px/1.3 var(--sans);
+    padding: 6px 10px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
     transition: opacity 180ms ease;
   }
   #v3d-stage .v3d-lines > span {
@@ -220,7 +233,6 @@
     white-space: nowrap;
   }
   #v3d-stage .v3d-lines i {
-    width: 16px;
     margin-right: 0;
     border-radius: 1px;
   }
@@ -229,64 +241,48 @@
     outline: none !important;
     box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
   }
-  #unified3d-shell.drawer-open #v3d-stage .v3d-lines {
-    opacity: 0;
-    pointer-events: none;
+  /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
+  @media (min-width: 560px) and (max-width: 700px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      width: min(296px, calc(100% - 404px)) !important;
+    }
   }
-  /* Off-center pivot re-centre chip sits beside top-left rail (hidden unless user pans off-center) */
+  @media (max-width: 519px) {
+    #unified3d-shell.drawer-open #v3d-stage .v3d-lines,
+    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
+      opacity: 0;
+      pointer-events: none;
+    }
+  }
+  /* Top-right stage controls (orbit, save, fullscreen) styled consistently in Dark & Light themes */
+  #v3d-stage .v3d-orb,
+  #v3d-stage .v3d-fsb,
   #v3d-stage .v3d-pv {
-    position: absolute;
-    top: 12px !important;
-    left: 62px !important;
-    right: auto !important;
     z-index: 12;
-    height: 32px;
-    padding: 0 12px 0 10px;
-    font: 500 12.5px/1 var(--sans);
     color: var(--cgs-ink);
     border-color: var(--cgs-glass-border);
     background: var(--cgs-glass-bg);
     box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.28);
   }
-  #unified3d-shell.drawer-open #v3d-stage .v3d-pv {
-    opacity: 0;
-    pointer-events: none;
+  #v3d-stage .v3d-orb[aria-pressed="true"],
+  #v3d-stage .v3d-fsb[aria-pressed="true"] {
+    border-color: var(--cgs-gold-border);
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cgs-glass-bg);
+    color: var(--cgs-gold-ink);
   }
-  /* Save view popover opens cleanly right beside the Left Tool Rail */
+  #v3d-stage .v3d-orb[aria-pressed="true"] svg {
+    color: var(--cgs-gold);
+  }
+  /* Save view popover clears top-right buttons and sits above drawer */
   #v3d-stage .v3d-save-pop {
     z-index: 55;
-    top: 12px !important;
-    left: 62px !important;
-    right: auto !important;
-    bottom: auto !important;
-    width: min(300px, calc(100% - 76px)) !important;
-    max-height: calc(100% - 26px);
-    overflow-y: auto;
-    border-radius: 14px;
+    top: 48px !important;
+    right: 10px !important;
     background: var(--cgs-glass-bg-strong);
     border-color: var(--cgs-glass-border);
     color: var(--cgs-ink);
     color-scheme: inherit;
-    font: 400 13px/1.45 var(--sans);
     box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
-  }
-  #v3d-stage .v3d-save-pop h3 {
-    font: 600 12.5px/1.2 var(--sans);
-    letter-spacing: 0.02em;
-    text-transform: none;
-    color: var(--cgs-ink);
-  }
-  #v3d-stage .v3d-save-pop .k {
-    font: 500 12px/1.3 var(--sans);
-    color: var(--cgs-muted);
-  }
-  #v3d-stage .v3d-save-pop .v3s-checks {
-    font: 400 12.5px/1.35 var(--sans);
-  }
-  #v3d-stage .v3d-save-pop .v3c-seg span,
-  #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
-    font-family: var(--sans);
-    font-size: 12.5px;
   }
   [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn {
     color: #18181b;
@@ -305,13 +301,12 @@
     z-index: 44 !important;
     background: var(--cgs-glass-bg-strong) !important;
     color: var(--cgs-ink) !important;
-    font-family: var(--sans) !important;
     box-shadow: inset 0 0 0 1px var(--cgs-glass-border), var(--cgs-glass-hi), var(--cgs-glass-shadow) !important;
     backdrop-filter: blur(22px) saturate(165%) !important;
     -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
   }
   #v3d-stage .v3d-hc {
-    top: 12px !important;
+    top: 10px !important;
     left: 50% !important;
     transform: translateX(-50%) !important;
   }
@@ -322,13 +317,13 @@
   }
   @media (max-width: 640px) {
     #v3d-stage .v3d-hc {
-      top: 12px !important;
-      left: 62px !important;
+      top: 50px !important;
+      left: 12px !important;
       transform: none !important;
     }
     #v3d-stage .v3d-hp {
-      top: 66px !important;
-      left: 62px !important;
+      top: 106px !important;
+      left: 12px !important;
       transform: none !important;
     }
   }
@@ -343,62 +338,63 @@
     color: #b91c1c;
   }
 
-  /* ===== Liquid-Glass Left-Anchored Slide-Over Controls Drawer (Blender / ParaView / CARTA Pattern) ===== */
+  /* ===== Liquid-Glass Floating Left-Docked Inspector Drawer (Jakob's Law) ===== */
   #v3d-controls-drawer {
     position: absolute;
-    left: 62px;
-    top: 12px;
-    bottom: 14px;
+    top: 56px;
+    left: 68px;
     right: auto;
-    width: min(328px, calc(100% - 76px));
+    bottom: 14px;
+    width: min(316px, calc(100% - 82px));
     z-index: 45;
     display: flex;
     flex-direction: column;
     border-radius: 14px;
     background: var(--cgs-glass-bg);
-    backdrop-filter: blur(24px) saturate(170%);
-    -webkit-backdrop-filter: blur(24px) saturate(170%);
+    backdrop-filter: blur(22px) saturate(165%);
+    -webkit-backdrop-filter: blur(22px) saturate(165%);
     border: 1px solid var(--cgs-glass-border);
     box-shadow:
       0 20px 52px rgba(0, 0, 0, 0.56),
       var(--cgs-glass-hi);
-    transform: translateX(-16px);
+    transform: translateX(calc(-100% - 36px));
     opacity: 0;
     pointer-events: none;
     transition:
-      transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
     overflow: clip;
-    font-family: var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
 
-    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards */
+    /* Obsidian + Warm Gold tokens for all 6 viewer3d.js .v3c cards (zero AI blue/purple) */
     --ink: #f2f2f3;
-    --muted: #b0b0ba;
-    --faint: #84848e;
+    --muted: #a1a1aa;
+    --faint: #71717a;
     --accent: #d9a441;
     --accent-ink: #111114;
     --accent-ring: rgba(217, 164, 65, 0.55);
     --accent-glow: rgba(217, 164, 65, 0.28);
     --hl: rgba(217, 164, 65, 0.16);
-    --bline: rgba(255, 255, 255, 0.14);
+    --bline: rgba(255, 255, 255, 0.13);
     --gline: rgba(255, 255, 255, 0.11);
-    --mat-regular: rgba(24, 24, 28, 0.56);
-    --mat-thin: rgba(255, 255, 255, 0.06);
-    --mat-edge-c: rgba(255, 255, 255, 0.11);
+    --mat-regular: rgba(24, 24, 28, 0.52);
+    --mat-thin: rgba(255, 255, 255, 0.055);
+    --mat-edge-c: rgba(255, 255, 255, 0.10);
     --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --mat-shadow-s: 0 1px 2px rgba(0, 0, 0, 0.28);
     --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.085), rgba(255, 255, 255, 0.02));
     --mat-fill-hover: linear-gradient(180deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.05));
     --mat-press: linear-gradient(180deg, rgba(0, 0, 0, 0.24), rgba(0, 0, 0, 0.14));
     --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0.04) 55%, rgba(255, 255, 255, 0));
-    --mat-well: rgba(9, 9, 11, 0.62);
+    --mat-well: rgba(9, 9, 11, 0.60);
     --mat-raised: rgba(34, 34, 39, 0.94);
-    --mat-tint: rgba(255, 255, 255, 0.05);
-    --cg-well: rgba(9, 9, 11, 0.62);
+    --mat-tint: rgba(255, 255, 255, 0.045);
+    --cg-well: rgba(9, 9, 11, 0.60);
     --cg-raised: rgba(34, 34, 39, 0.94);
-    --cg-tint: rgba(255, 255, 255, 0.05);
-    --cg-edge: rgba(255, 255, 255, 0.11);
-    --cg-thin: rgba(255, 255, 255, 0.06);
+    --cg-tint: rgba(255, 255, 255, 0.045);
+    --cg-edge: rgba(255, 255, 255, 0.10);
+    --cg-thin: rgba(255, 255, 255, 0.055);
     --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     --cg-sheen: var(--mat-fill);
     --cg-sheen-h: var(--mat-fill-hover);
@@ -413,18 +409,18 @@
       var(--cgs-glass-hi);
     --ink: #18181b;
     --muted: #52525b;
-    --faint: #63636e;
+    --faint: #71717a;
     --accent: #b88420;
     --accent-ink: #ffffff;
     --accent-ring: rgba(184, 132, 32, 0.48);
     --accent-glow: rgba(184, 132, 32, 0.22);
     --hl: rgba(184, 132, 32, 0.14);
-    --bline: rgba(24, 24, 27, 0.16);
+    --bline: rgba(24, 24, 27, 0.15);
     --gline: rgba(24, 24, 27, 0.12);
-    --mat-regular: rgba(255, 255, 255, 0.72);
+    --mat-regular: rgba(255, 255, 255, 0.66);
     --mat-thin: rgba(24, 24, 27, 0.04);
-    --mat-edge-c: rgba(24, 24, 27, 0.12);
-    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --mat-edge-c: rgba(24, 24, 27, 0.11);
+    --mat-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --mat-shadow-s: 0 1px 2px rgba(24, 24, 27, 0.08);
     --mat-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(255, 255, 255, 0.64));
     --mat-fill-hover: linear-gradient(180deg, #ffffff, rgba(255, 255, 255, 0.86));
@@ -432,45 +428,17 @@
     --mat-gloss: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0.06) 55%, rgba(255, 255, 255, 0));
     --mat-well: rgba(24, 24, 27, 0.06);
     --mat-raised: rgba(255, 255, 255, 0.98);
-    --mat-tint: rgba(24, 24, 27, 0.04);
+    --mat-tint: rgba(24, 24, 27, 0.035);
     --cg-well: rgba(24, 24, 27, 0.06);
     --cg-raised: rgba(255, 255, 255, 0.98);
-    --cg-tint: rgba(24, 24, 27, 0.04);
-    --cg-edge: rgba(24, 24, 27, 0.12);
+    --cg-tint: rgba(24, 24, 27, 0.035);
+    --cg-edge: rgba(24, 24, 27, 0.11);
     --cg-thin: rgba(24, 24, 27, 0.04);
-    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.94);
+    --cg-hi: inset 0 1px 0 rgba(255, 255, 255, 0.92);
     --cg-sheen: var(--mat-fill);
     --cg-sheen-h: var(--mat-fill-hover);
     --cg-press: var(--mat-press);
     --cg-gloss: var(--mat-gloss);
-  }
-  /* Zero-overlap coordination placed AFTER #v3d-controls-drawer so media rules take full precedence */
-  @media (min-width: 680px) {
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      width: min(304px, calc(100% - 420px)) !important;
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg {
-      max-width: min(340px, calc(100% - 420px)) !important;
-    }
-  }
-  @media (min-width: 540px) and (max-width: 679px) {
-    #v3d-controls-drawer {
-      width: min(292px, calc(100% - 76px));
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      width: min(260px, calc(100% - 384px)) !important;
-    }
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg {
-      max-width: calc(100% - 384px) !important;
-    }
-  }
-  @media (max-width: 539px) {
-    #unified3d-shell.drawer-open #v3d-stage .v3d-scale,
-    #unified3d-shell.drawer-open #v3d-stage .v3d-msg,
-    #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
-      opacity: 0;
-      pointer-events: none;
-    }
   }
   #v3d-controls-drawer.open {
     transform: translateX(0);
@@ -481,29 +449,35 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 9px 12px;
     border-bottom: 1px solid var(--cg-edge);
     flex-shrink: 0;
   }
   .drawer-title {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    font: 600 13.5px/1.2 var(--sans);
+    gap: 7px;
+    font: 600 13.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     letter-spacing: -0.01em;
     color: var(--ink);
   }
+  .drawer-title-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent, #d9a441);
+  }
   .drawer-close-btn {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--muted);
     display: grid;
     place-items: center;
     cursor: pointer;
-    font-size: 16px;
+    font-size: 14px;
     line-height: 1;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
@@ -546,67 +520,6 @@
     visibility: visible !important;
     display: flex !important;
     flex-direction: column !important;
-    font: 400 13px/1.45 var(--sans) !important;
-  }
-  #v3d-controls .v3c-card > h2 {
-    margin: 0 0 9px;
-    font: 600 12px/1.25 var(--sans) !important;
-    letter-spacing: 0.05em;
-    text-transform: uppercase;
-    color: var(--muted);
-  }
-  #v3d-controls .v3c .k {
-    font: 500 12px/1.3 var(--sans) !important;
-    color: var(--muted);
-    margin: 3px 0 5px;
-  }
-  #v3d-controls .v3c-hint {
-    font: 500 11.5px/1.2 var(--sans) !important;
-    letter-spacing: 0.01em;
-  }
-  #v3d-controls .v3c-seg span {
-    height: 28px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-ions span {
-    height: 30px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-row {
-    grid-template-columns: 74px minmax(0, 1fr) 48px;
-    min-height: 28px;
-  }
-  #v3d-controls .v3c-row > label,
-  #v3d-controls .v3c-row > .lab {
-    font: 500 12.5px/1.25 var(--sans) !important;
-    color: var(--muted);
-  }
-  #v3d-controls .v3c-row output {
-    font: 500 12px/1.2 var(--mono) !important;
-    font-variant-numeric: tabular-nums;
-  }
-  #v3d-controls .v3c-speed label {
-    font: 500 12.5px/1.25 var(--sans) !important;
-  }
-  #v3d-controls .v3c-speed output {
-    font: 500 12px/1.2 var(--mono) !important;
-  }
-  #v3d-controls .v3c-row select {
-    height: 30px;
-    font: 400 12.5px/1.2 var(--sans) !important;
-  }
-  #v3d-controls .v3c-btn {
-    height: 32px;
-    font: 500 12.5px/1 var(--sans) !important;
-  }
-  #v3d-controls .v3c-sw {
-    font: 400 12.5px/1.35 var(--sans) !important;
-  }
-  #v3d-controls .v3c summary {
-    font: 500 12.5px/1.3 var(--sans) !important;
-  }
-  #v3d-controls .v3c-lod {
-    font: 400 12px/1.45 var(--mono) !important;
   }
   #v3d-controls::-webkit-scrollbar { width: 5px; height: 5px; }
   #v3d-controls::-webkit-scrollbar-track { background: transparent; }
@@ -642,9 +555,60 @@
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     min-width: 0;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
+  }
+  #v3d-controls .v3c-card > h2 {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.04em !important;
+  }
+  #v3d-controls .v3c-row,
+  #v3d-controls .v3c-row > label,
+  #v3d-controls .v3c-row output,
+  #v3d-controls .v3c-row select,
+  #v3d-controls .v3c-seg span,
+  #v3d-controls .v3c-ions span,
+  #v3d-controls .v3c-btn,
+  #v3d-controls .v3c-sw,
+  #v3d-controls .v3c-hint {
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif !important;
+    font-size: 12.5px !important;
+    font-variant-numeric: tabular-nums;
   }
   #v3d-controls .v3c-btns.presets {
     grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  #v3d-controls .v3c-range-row {
+    grid-template-columns: 62px minmax(0, 1fr) !important;
+  }
+  #v3d-controls .v3c-range-btns {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+  }
+  #v3d-controls .v3c-range-btns .v3c-btn {
+    height: 27px;
+    font-size: 12px !important;
+    padding: 0 3px;
+  }
+  #v3d-controls .v3c-proj-row {
+    margin-top: 7px;
+  }
+  #v3d-controls .v3c-proj-row > .v3c-proj-btns {
+    grid-column: 2 / 4;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+  #v3d-controls .v3c-proj-btns .v3c-btn {
+    height: 27px;
+  }
+  #v3d-controls .v3c-btn[aria-pressed="true"] {
+    background: var(--cgs-gold-bg) !important;
+    border-color: var(--cgs-gold-border) !important;
+    color: var(--cgs-gold-ink) !important;
   }
   #v3d-controls .ldrop {
     background:
@@ -728,7 +692,7 @@
     gap: 6px;
     margin-top: 4px;
     padding: 0 2px;
-    font: 500 11.5px/1.2 var(--mono);
+    font: 500 12.5px/1.25 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     color: var(--faint);
   }
@@ -739,12 +703,12 @@
     white-space: nowrap;
   }
   #v3d-controls .v3tf .v3c-row {
-    grid-template-columns: 74px minmax(0, 1fr) 48px;
+    grid-template-columns: 74px minmax(0, 1fr) 50px;
     gap: 7px;
     min-height: 28px;
   }
   #v3d-controls .v3tf #v3-tf-g-row {
-    grid-template-columns: 64px minmax(0, 1fr) 62px;
+    grid-template-columns: 64px minmax(0, 1fr) 64px;
     gap: 6px;
   }
   #v3d-controls .v3tf-g {
@@ -755,7 +719,7 @@
     min-width: 0;
   }
   #v3d-controls .v3tf #v3-tf-g-o {
-    font-size: 11.5px;
+    font-size: 12.5px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -768,7 +732,7 @@
   }
   #v3d-controls .v3tf-bands input[type="color"] {
     width: 32px;
-    height: 30px;
+    height: 28px;
     padding: 2px;
     border-radius: 7px !important;
     border: 1px solid var(--cg-edge) !important;
@@ -781,8 +745,8 @@
     border-color: var(--cgs-gold-border) !important;
   }
   #v3d-controls .v3tf-bands .v3c-btn {
-    height: 30px;
-    font-size: 12px;
+    height: 28px;
+    font-size: 12.5px;
     font-weight: 500;
     border-radius: 7px;
     padding: 0 5px;
@@ -790,7 +754,7 @@
   }
   #v3d-controls .v3tf .v3c-sw {
     margin: 4px 0 2px;
-    padding: 6px 9px;
+    padding: 5px 8px;
     border-radius: 8px;
     background: var(--cg-tint);
     border: 1px solid var(--cg-edge);
@@ -876,8 +840,7 @@
   #v3d-controls input[type="checkbox"] {
     accent-color: var(--accent);
   }
-  .v3d-rail-btn:focus-visible,
-  #v3d-left-rail button:focus-visible,
+  .v3d-pill-btn:focus-visible,
   .drawer-close-btn:focus-visible,
   #v3d-stage .v3d-orb:focus-visible,
   #v3d-stage .v3d-fsb:focus-visible,
@@ -1005,10 +968,8 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    width: max-content;
-    max-width: calc(100% - 140px);
-    padding: 5px 12px;
-    box-sizing: border-box;
+    max-width: min(360px, calc(100% - 28px));
+    padding: 5px 11px 5px 9px;
     border-radius: 999px;
     background: var(--cgs-glass-bg-strong);
     backdrop-filter: blur(22px) saturate(170%);
@@ -1019,7 +980,7 @@
       0 12px 32px rgba(0, 0, 0, 0.50),
       0 0 18px var(--parcel-glow);
     color: var(--cgs-ink);
-    font: 500 12px/1.2 var(--mono);
+    font: 500 12.5px/1.25 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     overflow: hidden;
@@ -1050,22 +1011,15 @@
     box-shadow: 0 0 8px var(--parcel-accent);
   }
   .parcel-ion {
-    font-family: var(--sans);
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-weight: 600;
-    font-size: 12.5px;
+    font-size: 13px;
     color: var(--cgs-ink);
     letter-spacing: -0.01em;
   }
   .parcel-sep {
-    display: inline-block;
-    width: 1px;
-    height: 11px;
-    flex-shrink: 0;
-    background: var(--cgs-glass-border);
-    opacity: 0.9;
-  }
-  .parcel-sep[hidden] {
-    display: none !important;
+    color: var(--cgs-faint);
+    opacity: 0.85;
   }
   .parcel-vel {
     color: var(--cgs-gold-ink);
@@ -1182,174 +1136,145 @@
     }
   }
 
-  /* ===== Jakob's Law Left Vertical 3D Tool Rail (Blender / ParaView / ChimeraX / CARTA Pattern) ===== */
-  #v3d-left-rail {
+  /* ===== 3D Interactive ROI Probe Selection Marquee (Gold Dashed) ===== */
+  #v3d-stage.roi-active canvas {
+    cursor: crosshair !important;
+  }
+  #v3d-roi-marquee {
     position: absolute;
-    left: 12px;
-    top: 12px;
-    z-index: 50;
+    left: 0;
+    top: 0;
+    width: 0;
+    height: 0;
+    z-index: 40;
+    pointer-events: none;
+    border: 1.5px dashed var(--cgs-gold);
+    border-radius: 4px;
+    background: var(--cgs-gold-bg);
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.32), 0 0 18px var(--cgs-gold-glow);
     box-sizing: border-box;
-    width: 44px;
+    transition: opacity 220ms ease;
+  }
+  #v3d-roi-marquee[hidden] {
+    display: none;
+  }
+  #v3d-roi-marquee.fading {
+    opacity: 0;
+  }
+  .roi-marquee-badge {
+    position: absolute;
+    left: 0;
+    top: -28px;
+    padding: 3px 8px;
+    border-radius: 7px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(18px) saturate(165%);
+    -webkit-backdrop-filter: blur(18px) saturate(165%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.42);
+    color: var(--cgs-gold-ink);
+    font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  /* ===== Liquid-Glass Vertical Left-Edge Tool Rail (Jakob's Law) ===== */
+  .v3d-left-rail {
+    position: absolute;
+    top: 56px;
+    left: 12px;
+    bottom: auto;
+    right: auto;
+    transform: none;
+    z-index: 50;
     display: flex;
     flex-direction: column;
-    align-items: center;
-    gap: 3px;
-    padding: 3px;
-    border-radius: 13px;
+    align-items: stretch;
+    padding: 6px;
+    gap: 4px;
+    border-radius: 12px;
+    width: 48px;
+    box-sizing: border-box;
     background: var(--cgs-glass-bg);
     backdrop-filter: blur(22px) saturate(165%);
     -webkit-backdrop-filter: blur(22px) saturate(165%);
-    border: 1px solid var(--cgs-glass-border);
+    border: 0;
     box-shadow:
-      0 12px 32px rgba(0, 0, 0, 0.50),
+      inset 0 0 0 1px var(--cgs-glass-border),
+      0 12px 32px rgba(0, 0, 0, 0.52),
       var(--cgs-glass-hi);
-    pointer-events: auto;
+    transition: box-shadow 220ms ease;
   }
-  [data-theme="light"] #v3d-left-rail {
+  [data-theme="light"] .v3d-left-rail {
     box-shadow:
-      0 12px 28px rgba(24, 24, 27, 0.16),
+      inset 0 0 0 1px var(--cgs-glass-border),
+      0 10px 28px rgba(24, 24, 27, 0.15),
       var(--cgs-glass-hi);
   }
-  .v3d-rail-group {
-    display: flex;
-    flex-direction: column;
+  .v3d-pill-btn {
+    position: relative;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    margin: 0 auto;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: #d4d4d8;
+    font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    display: inline-flex;
     align-items: center;
-    gap: 3px;
-    width: 100%;
-  }
-  .v3d-rail-group[hidden] {
-    display: none !important;
-  }
-  .v3d-rail-sep {
-    width: 22px;
-    height: 1px;
-    background: var(--cgs-glass-border);
-    margin: 2px 0;
-    flex-shrink: 0;
-  }
-  .v3d-rail-sep[hidden] {
-    display: none !important;
-  }
-  /* Uniform 36x36 icon tools for native & docked viewer3d.js buttons inside the left rail */
-  #v3d-left-rail .v3d-rail-btn,
-  #v3d-left-rail .v3d-orb,
-  #v3d-left-rail .v3d-fsb {
-    position: relative !important;
-    top: auto !important;
-    right: auto !important;
-    bottom: auto !important;
-    left: auto !important;
-    box-sizing: border-box !important;
-    width: 36px !important;
-    height: 36px !important;
-    padding: 0 !important;
-    margin: 0 !important;
-    border-radius: 9px !important;
-    border: 1px solid transparent !important;
-    background: transparent !important;
-    box-shadow: none !important;
-    backdrop-filter: none !important;
-    -webkit-backdrop-filter: none !important;
-    color: #d4d4d8 !important;
-    font-family: var(--sans) !important;
-    display: inline-flex !important;
-    align-items: center !important;
-    justify-content: center !important;
-    cursor: pointer !important;
+    justify-content: center;
+    box-sizing: border-box;
+    cursor: pointer;
     transition:
-      background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
-      color 150ms ease,
-      border-color 150ms ease,
-      transform 110ms ease !important;
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms ease,
+      border-color 160ms ease,
+      transform 120ms ease;
   }
-  [data-theme="light"] #v3d-left-rail .v3d-rail-btn,
-  [data-theme="light"] #v3d-left-rail .v3d-orb,
-  [data-theme="light"] #v3d-left-rail .v3d-fsb {
-    color: #3f3f46 !important;
+  [data-theme="light"] .v3d-pill-btn {
+    color: #3f3f46;
   }
-  #v3d-left-rail .v3d-rail-btn svg,
-  #v3d-left-rail .v3d-orb svg,
-  #v3d-left-rail .v3d-fsb svg {
-    width: 16px !important;
-    height: 16px !important;
+  .v3d-pill-btn svg {
+    width: 17px;
+    height: 17px;
     flex-shrink: 0;
   }
-  /* Keep accessible label inside docked #v3-orbit visually compact so every rail icon is a crisp 36x36 target */
-  #v3d-left-rail .v3d-orb > span,
-  #v3d-left-rail .v3d-rail-sr {
+  .v3d-pill-btn > span {
     position: absolute;
     width: 1px;
     height: 1px;
     padding: 0;
     margin: -1px;
     overflow: hidden;
-    clip-path: inset(50%);
+    clip: rect(0, 0, 0, 0);
     white-space: nowrap;
     border: 0;
   }
-  #v3d-left-rail .v3d-rail-btn:hover,
-  #v3d-left-rail .v3d-orb:hover,
-  #v3d-left-rail .v3d-fsb:hover {
-    background: rgba(255, 255, 255, 0.10) !important;
-    color: #f4f4f5 !important;
+  .v3d-pill-btn:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: #f4f4f5;
   }
-  [data-theme="light"] #v3d-left-rail .v3d-rail-btn:hover,
-  [data-theme="light"] #v3d-left-rail .v3d-orb:hover,
-  [data-theme="light"] #v3d-left-rail .v3d-fsb:hover {
-    background: rgba(24, 24, 27, 0.07) !important;
-    color: #18181b !important;
+  [data-theme="light"] .v3d-pill-btn:hover {
+    background: rgba(24, 24, 27, 0.06);
+    color: #18181b;
   }
-  #v3d-left-rail .v3d-rail-btn:active,
-  #v3d-left-rail .v3d-orb:active,
-  #v3d-left-rail .v3d-fsb:active {
-    transform: scale(0.95);
+  .v3d-pill-btn:active {
+    transform: scale(0.97);
   }
-  #v3d-left-rail .v3d-rail-btn.active,
-  #v3d-left-rail .v3d-rail-btn[aria-expanded="true"],
-  #v3d-left-rail .v3d-orb[aria-pressed="true"],
-  #v3d-left-rail .v3d-fsb[aria-pressed="true"],
-  #v3d-left-rail .v3d-fsb[aria-expanded="true"] {
-    background: var(--cgs-gold-bg) !important;
-    border-color: var(--cgs-gold-border) !important;
-    color: var(--cgs-gold-ink) !important;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+  .v3d-pill-btn.active {
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   }
-  #v3d-left-rail .v3d-orb[aria-pressed="true"] svg {
-    color: var(--cgs-gold-ink) !important;
-  }
-  /* Crisp right-pop frosted tooltips on hover/focus (neutralizes viewer3d.js .v3d-fsb::after hit-slop bleed) */
-  #v3d-left-rail button::after {
-    content: attr(data-label);
-    position: absolute !important;
-    inset: auto !important;
-    left: calc(100% + 10px) !important;
-    top: 50% !important;
-    transform: translate(-4px, -50%);
-    padding: 5px 9px;
-    border-radius: 8px;
-    background: var(--cgs-glass-bg-strong);
-    border: 1px solid var(--cgs-glass-border);
-    box-shadow: var(--cgs-glass-hi), 0 8px 22px rgba(0, 0, 0, 0.42);
-    color: var(--cgs-ink);
-    font: 500 12px/1.2 var(--sans);
-    white-space: nowrap;
-    pointer-events: none;
-    opacity: 0;
-    z-index: 60;
-    transition: opacity 130ms ease, transform 130ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-  #v3d-left-rail button:not([data-label])::after {
-    display: none;
-  }
-  #v3d-left-rail button:hover::after,
-  #v3d-left-rail button:focus-visible::after {
-    opacity: 1;
-    transform: translate(0, -50%);
-  }
-  /* Suppress rail tooltips whenever the left drawer or save dialog occupies left: 62px */
-  #unified3d-shell.drawer-open #v3d-left-rail button::after,
-  #unified3d-shell.save-open #v3d-left-rail button::after {
-    opacity: 0 !important;
+  .v3d-pill-sep {
+    width: 22px;
+    height: 1px;
+    background: var(--cgs-glass-border);
+    margin: -1px auto;
+    flex-shrink: 0;
   }
 
   /* ===== Polite Frosted-Glass Status Toast (Hands-Free / Actions) ===== */
@@ -1359,8 +1284,8 @@
     top: 12px;
     transform: translate(-50%, -6px);
     z-index: 52;
-    max-width: min(340px, calc(100% - 200px));
-    padding: 7px 14px;
+    max-width: min(340px, calc(100% - 210px));
+    padding: 7px 13px;
     border-radius: 999px;
     background: var(--cgs-glass-bg-strong);
     backdrop-filter: blur(20px) saturate(165%);
@@ -1368,7 +1293,7 @@
     border: 1px solid var(--cgs-glass-border);
     box-shadow: var(--cgs-glass-hi), var(--cgs-glass-shadow);
     color: var(--cgs-ink);
-    font: 500 12.5px/1.3 var(--sans);
+    font: 500 13px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     text-align: center;
     opacity: 0;
     pointer-events: none;
@@ -1385,30 +1310,187 @@
   .local-picker {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    font-size: 12.5px;
-    font-family: var(--sans);
+    gap: 6px;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-size: 13px;
   }
   .local-picker-row {
     display: grid;
-    grid-template-columns: 74px minmax(0, 1fr) 44px;
+    grid-template-columns: 64px minmax(0, 1fr) 44px;
     align-items: center;
     gap: 6px;
   }
   .local-picker-row label {
-    font: 500 12.5px/1.2 var(--sans);
-    color: var(--muted, #b0b0ba);
+    font: 500 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--muted, #a1a1aa);
   }
   .local-picker-row output {
-    font: 500 12px/1.2 var(--mono);
+    font: 500 12.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
     font-variant-numeric: tabular-nums;
     text-align: right;
     color: var(--ink, #f2f2f3);
   }
   .local-picker-note {
-    font: 400 12px/1.4 var(--sans);
-    color: var(--muted, #b0b0ba);
+    font: 500 12.5px/1.35 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    color: var(--faint, #71717a);
     margin-top: 2px;
+  }
+
+  /* ===== Wave 18: Native Voronoi Super-Res Overlay, Status Chip & Left-Drawer Mode Switcher ===== */
+  #v3d-voronoi-overlay {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 4;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 150ms cubic-bezier(0.22, 1, 0.36, 1);
+    display: block;
+  }
+  #v3d-voronoi-overlay.visible {
+    opacity: 1;
+  }
+  #v3d-superres-badge {
+    position: absolute;
+    top: 12px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 11;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(280px, calc(100% - 252px));
+    height: 26px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(20px) saturate(165%);
+    -webkit-backdrop-filter: blur(20px) saturate(165%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 8px 22px rgba(0, 0, 0, 0.42);
+    color: var(--cgs-ink);
+    font: 500 12.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-sizing: border-box;
+    transition: opacity 150ms ease, border-color 150ms ease;
+  }
+  [data-theme="light"] #v3d-superres-badge {
+    box-shadow: var(--cgs-glass-hi), 0 8px 20px rgba(24, 24, 27, 0.14);
+  }
+  #v3d-superres-badge[hidden] {
+    display: none !important;
+  }
+  #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-status,
+  #v3d-stage:has(#v3d-superres-badge:not([hidden])) .v3d-busy {
+    opacity: 0 !important;
+    pointer-events: none !important;
+  }
+  #v3d-superres-badge .superres-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--cgs-gold);
+    box-shadow: 0 0 8px var(--cgs-gold-glow);
+  }
+  #v3d-superres-badge.busy .superres-dot {
+    animation: cgs-superres-pulse 1.1s ease-in-out infinite;
+  }
+  #v3d-superres-badge .superres-label {
+    font-weight: 600;
+    color: var(--cgs-ink);
+  }
+  #v3d-superres-badge .superres-ms {
+    color: var(--cgs-gold-ink);
+    font-weight: 600;
+    margin-left: 2px;
+  }
+  @keyframes cgs-superres-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.42; transform: scale(0.8); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #v3d-superres-badge.busy .superres-dot {
+      animation: none;
+    }
+  }
+  .v3d-superres-card {
+    flex-shrink: 0;
+    padding: 8px 10px 9px;
+    border-bottom: 1px solid var(--cg-edge);
+    background: var(--cg-tint);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .v3d-superres-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .v3d-superres-title {
+    font: 600 12px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .v3d-superres-hint {
+    font: 500 11.5px/1.2 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    color: var(--faint);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .v3d-render-seg {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 3px;
+    padding: 3px;
+    border-radius: 10px;
+    background: var(--cg-well);
+    box-shadow: inset 0 0 0 1px var(--cg-edge), inset 0 1px 2px rgba(0, 0, 0, 0.14);
+  }
+  .v3d-render-btn {
+    appearance: none;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font: 500 11.5px/1.18 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    font-variant-numeric: tabular-nums;
+    padding: 6px 4px;
+    min-height: 30px;
+    cursor: pointer;
+    text-align: center;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease, transform 100ms ease;
+  }
+  .v3d-render-btn:hover {
+    color: var(--ink);
+    background: var(--cg-tint);
+  }
+  .v3d-render-btn:active {
+    transform: scale(0.97);
+  }
+  .v3d-render-btn.active {
+    background: linear-gradient(var(--cgs-gold-bg), var(--cgs-gold-bg)), var(--cg-raised);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    font-weight: 600;
+    box-shadow: var(--cg-hi);
+  }
+  .v3d-render-btn:focus-visible {
+    outline: 2px solid var(--cgs-focus-ring) !important;
+    outline-offset: 1px !important;
   }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
@@ -1417,6 +1499,13 @@
 <div id="unified3d-shell">
   <div id="v3d-stage">
     <div id="v3d-root"></div>
+    <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
+    <canvas id="v3d-voronoi-overlay" aria-hidden="true"></canvas>
+    <div id="v3d-superres-badge" data-v3d-superres-badge role="status" aria-live="polite" hidden>
+      <span class="superres-dot" aria-hidden="true"></span>
+      <span class="superres-label">Native Voronoi 1×</span>
+      <span class="superres-ms"></span>
+    </div>
     <!-- Linked 3D Ray-Parcel <-> Velocity-Space Callout Overlay -->
     <div id="v3d-parcel-overlay" aria-hidden="true">
       <div id="v3d-parcel-reticle">
@@ -1427,11 +1516,11 @@
       <div id="v3d-parcel-pill" role="status" aria-live="polite">
         <span class="parcel-dot"></span>
         <span class="parcel-ion"></span>
-        <span class="parcel-sep parcel-ion-sep" aria-hidden="true"></span>
+        <span class="parcel-sep parcel-ion-sep" aria-hidden="true">|</span>
         <span class="parcel-vel"></span>
-        <span class="parcel-sep parcel-logn-sep" aria-hidden="true"></span>
+        <span class="parcel-sep parcel-logn-sep" aria-hidden="true">|</span>
         <span class="parcel-logn"></span>
-        <span class="parcel-sep parcel-ew-sep" aria-hidden="true" hidden></span>
+        <span class="parcel-sep parcel-ew-sep" aria-hidden="true" hidden>|</span>
         <span class="parcel-ew" hidden></span>
       </div>
     </div>
@@ -1443,64 +1532,76 @@
       <span class="aim-reticle-v"></span>
       <span class="aim-reticle-dot"></span>
     </div>
+    <!-- 3D ROI Probe Drag Selection Box -->
+    <div id="v3d-roi-marquee" aria-hidden="true" hidden>
+      <span class="roi-marquee-badge"></span>
+    </div>
   </div>
 
-  <!-- Liquid-Glass Left-Anchored Slide-Over Controls Drawer (closed by default) -->
-  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true">
+  <!-- Liquid-Glass Floating Slide-Over Controls Drawer (closed by default) -->
+  <aside id="v3d-controls-drawer" aria-label="3D controls drawer" aria-hidden="true" inert>
     <div class="drawer-header">
-      <span class="drawer-title">3D Controls</span>
+      <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls</span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
+    <section class="v3d-superres-card" aria-label="3D Render Mode">
+      <div class="v3d-superres-head">
+        <span class="v3d-superres-title">Render Engine</span>
+        <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS WebGL2</span>
+      </div>
+      <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Native Voronoi render mode">
+        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" title="60 FPS adaptive multi-level WebGL2 clipmap">60 FPS Clipmap</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" title="Native Rust SALSA Voronoi cell super-resolution projection on camera settle">Native Voronoi</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" title="Native Rust Voronoi exact cross-section slice on camera settle">Voronoi Slice</button>
+      </div>
+    </section>
     <div id="v3d-controls"></div>
   </aside>
 
   <!-- Polite Frosted-Glass Toast -->
   <div id="v3d-toast" role="status" aria-live="polite"></div>
 
-  <!-- Jakob's Law Frosted-Glass Left Vertical 3D Tool Rail (bottom center stays 100% unobstructed) -->
-  <div id="v3d-left-rail" class="v3d-left-rail" data-v3d-left-rail role="toolbar" aria-orientation="vertical" aria-label="3D viewport tools">
-    <!-- Group 1: Inspector -->
-    <div class="v3d-rail-group" id="v3d-rail-inspector" data-rail-group="inspector">
-      <button type="button" class="v3d-rail-btn" id="pill-controls" data-v3d-controls data-testid="v3d-btn-controls" data-label="3D Controls" aria-label="3D Controls" aria-expanded="false" aria-controls="v3d-controls-drawer" title="Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-          <path d="M2 4h12M2 8h12M2 12h12"/>
-          <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
-          <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
-          <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
-        </svg>
-        <span class="v3d-rail-sr">Controls</span>
-      </button>
-    </div>
-
-    <span class="v3d-rail-sep" aria-hidden="true"></span>
-
-    <!-- Group 2: Navigation & Tracking (viewer3d.js #v3-orbit docks at top of this group) -->
-    <div class="v3d-rail-group" id="v3d-rail-nav" data-rail-group="navigation">
-      <button type="button" class="v3d-rail-btn" id="pill-handsfree" data-v3d-handsfree data-label="Hands-Free (H)" aria-label="Hands-Free Head and Hand Tracking" aria-pressed="false" title="Head &amp; Hand Tracking (H)">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
-        </svg>
-        <span class="v3d-rail-sr">Hands-Free</span>
-      </button>
-      <button type="button" class="v3d-rail-btn" id="pill-recenter" data-v3d-recenter data-label="Re-center (R)" aria-label="Re-center 3D Camera" title="Re-center 3D Camera (R)">
-        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-          <circle cx="8" cy="8" r="4.5"/>
-          <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
-        </svg>
-        <span class="v3d-rail-sr">Re-center</span>
-      </button>
-    </div>
-
-    <span class="v3d-rail-sep" id="v3d-rail-sep-export" aria-hidden="true" hidden></span>
-
-    <!-- Group 3: Export & View (viewer3d.js #v3-save-stage & #v3-fs-stage dock cleanly here on mount) -->
-    <div class="v3d-rail-group" id="v3d-rail-export" data-rail-group="export" hidden></div>
+  <!-- Minimal Liquid-Glass Vertical Left Tool Rail -->
+  <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" title="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+      </svg>
+      <span>Controls</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" title="Hands-Free Head &amp; Hand Tracking (H)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" title="Re-center 3D Camera (R)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.5"/>
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
+      </svg>
+      <span>Re-center</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" title="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
+        <path d="M8 5.5v5M5.5 8h5"/>
+      </svg>
+      <span>ROI Probe</span>
+    </button>
   </div>
 </div>
 
 <script type="module">
 import { ION_FALLBACK } from "/portals/cgm/js/vizdata.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
+import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 
 const qs = new URLSearchParams(location.search);
 const loadId = Number(qs.get("load_id") || 0) || 0;
@@ -1511,8 +1612,13 @@ if (themeParam === "light" || themeParam === "dark") {
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
 const scale = (qs.get("scale") || "CGM").toUpperCase();
-const viewerModulePath =
-  scale === "ICM" ? "/portals/icm/js/viewer3d.js"
+const vizBaseParam = qs.get("viz_base") || "";
+const manifestUrlParam = qs.get("manifest_url") || "";
+const catalogUrlParam = qs.get("catalog_url") || "";
+const isLocalViz = mode === "local" || (!vizBaseParam && !manifestUrlParam);
+const viewerModulePath = isLocalViz
+  ? "/portals/cgm/js/viewer3d.js"
+  : scale === "ICM" ? "/portals/icm/js/viewer3d.js"
   : scale === "IGM" ? "/portals/igm/js/viewer3d.js"
   : scale === "ISM" ? "/portals/ism/js/viewer3d.js"
   : "/portals/cgm/js/viewer3d.js";
@@ -1528,9 +1634,6 @@ function postToParent(payload) {
 }
 
 const { mount } = await import(viewerModulePath);
-const vizBaseParam = qs.get("viz_base") || "";
-const manifestUrlParam = qs.get("manifest_url") || "";
-const catalogUrlParam = qs.get("catalog_url") || "";
 
 function buildLocalManifestUrl() {
   const mp = new URLSearchParams();
@@ -1727,7 +1830,543 @@ const toastEl = document.getElementById("v3d-toast");
 const pillControlsBtn = document.getElementById("pill-controls");
 const pillHandsFreeBtn = document.getElementById("pill-handsfree");
 const pillRecenterBtn = document.getElementById("pill-recenter");
+const pillRoiModeBtn = document.getElementById("pill-roi-mode");
+const roiMarqueeEl = document.getElementById("v3d-roi-marquee");
+const roiBadgeEl = roiMarqueeEl?.querySelector(".roi-marquee-badge");
 const drawerCloseBtn = document.getElementById("pill-close-drawer");
+const voronoiOverlayCanvas = document.getElementById("v3d-voronoi-overlay");
+const superresBadgeEl = document.getElementById("v3d-superres-badge");
+const superresBadgeLabelEl = superresBadgeEl?.querySelector(".superres-label");
+const superresBadgeMsEl = superresBadgeEl?.querySelector(".superres-ms");
+const superresHintEl = document.getElementById("v3d-superres-hint");
+const renderModeButtons = Array.from(document.querySelectorAll("[data-v3d-render-mode]"));
+
+/* ===== Wave 18: Native Voronoi Super-Res Progressive R32F LUT Engine ===== */
+const SUPERRES_SETTLE_MS = 150;
+const SUPERRES_MAX_DIM = 256;
+let currentRenderMode = "clipmap";
+let superresSeq = 0;
+let superresAbort = null;
+let superresDebounceTimer = 0;
+let superresPointerDown = false;
+let superresLastFrame = null;
+let superresOffscreen = null;
+let superresControlsCleanup = null;
+
+function normalizeRenderMode(raw) {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim().toLowerCase();
+  if (v === "clipmap" || v === "voronoi" || v === "slice") return v;
+  return null;
+}
+
+function activeColormapName() {
+  const sel = document.getElementById("v3-cmap");
+  if (sel && typeof sel.value === "string" && sel.value.trim()) {
+    return sel.value.trim();
+  }
+  const snapCmap = viewer?.getSceneSnapshot?.()?.transfer?.cmap;
+  if (typeof snapCmap === "string" && snapCmap.trim()) return snapCmap.trim();
+  return "tng_dusk";
+}
+
+function activeSuperresField() {
+  const checked = document.querySelector('#v3-species input[name="v3-species"]:checked');
+  const raw =
+    (checked && typeof checked.value === "string" && checked.value.trim()) ||
+    viewer?.getSceneSnapshot?.()?.species ||
+    qs.get("species") ||
+    "nH";
+  const lower = String(raw).trim().toLowerCase();
+  if (currentRenderMode === "slice") {
+    return lower === "t" || lower === "temp" || lower === "temperature" ? "slice_t" : "slice_nh";
+  }
+  if (lower === "t" || lower === "temp" || lower === "temperature") return "T";
+  if (lower === "z" || lower === "metallicity") return "Z";
+  return "nH";
+}
+
+function updateSuperresBadge({ visible, label = "", ms = null, busy = false }) {
+  if (!superresBadgeEl) return;
+  if (!visible) {
+    superresBadgeEl.hidden = true;
+    superresBadgeEl.classList.remove("busy");
+    return;
+  }
+  superresBadgeEl.hidden = false;
+  superresBadgeEl.classList.toggle("busy", Boolean(busy));
+  if (superresBadgeLabelEl) superresBadgeLabelEl.textContent = label;
+  if (superresBadgeMsEl) {
+    if (Number.isFinite(ms) && ms !== null && ms >= 0) {
+      superresBadgeMsEl.textContent = `${Math.max(1, Math.round(ms))} ms`;
+      superresBadgeMsEl.hidden = false;
+    } else {
+      superresBadgeMsEl.textContent = "";
+      superresBadgeMsEl.hidden = true;
+    }
+  }
+}
+
+function syncRenderModeUI() {
+  for (const btn of renderModeButtons) {
+    const isAct = btn.dataset.v3dRenderMode === currentRenderMode;
+    btn.classList.toggle("active", isAct);
+    btn.setAttribute("aria-pressed", String(isAct));
+  }
+  if (superresHintEl) {
+    if (currentRenderMode === "clipmap") {
+      superresHintEl.textContent = "60 FPS WebGL2";
+    } else if (currentRenderMode === "slice") {
+      superresHintEl.textContent = mode === "hosted" ? "Rust Slice Demo" : "Rust Voronoi Slice";
+    } else {
+      superresHintEl.textContent = mode === "hosted" ? "Rust Voronoi Demo" : "Rust Native Voronoi";
+    }
+  }
+}
+
+function hideVoronoiOverlay() {
+  voronoiOverlayCanvas?.classList.remove("visible");
+}
+
+function cancelSuperresWork({ hideOverlay = true, hideBadge = false } = {}) {
+  superresSeq += 1;
+  if (superresDebounceTimer) {
+    clearTimeout(superresDebounceTimer);
+    superresDebounceTimer = 0;
+  }
+  if (superresAbort) {
+    try { superresAbort.abort(); } catch { /* ignore */ }
+    superresAbort = null;
+  }
+  if (hideOverlay) {
+    hideVoronoiOverlay();
+  }
+  if (hideBadge) {
+    updateSuperresBadge({ visible: false });
+  }
+}
+
+function paintSuperresFrame(frame) {
+  if (!frame || !voronoiOverlayCanvas || !stageEl) return;
+  const { data, width, height, stride, hdrMin, hdrMax } = frame;
+  if (!data || width <= 0 || height <= 0 || data.length < width * height) return;
+
+  const lutRgba = colormapLut(activeColormapName(), 256);
+  const isLight = document.documentElement.dataset.theme === "light";
+  const bgR = isLight ? 236 : 5;
+  const bgG = isLight ? 236 : 7;
+  const bgB = isLight ? 232 : 11;
+
+  // Compute robust finite range so native Voronoi cells always display full dynamic contrast
+  let scanMin = Infinity;
+  let scanMax = -Infinity;
+  const nPix = width * height;
+  const sampleStep = Math.max(1, Math.floor(nPix / 4096));
+  const samples = [];
+  for (let i = 0; i < nPix; i++) {
+    const v = data[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < scanMin) scanMin = v;
+    if (v > scanMax) scanMax = v;
+    if (i % sampleStep === 0) samples.push(v);
+  }
+  let lo = Number.isFinite(hdrMin) ? hdrMin : scanMin;
+  let hi = Number.isFinite(hdrMax) ? hdrMax : scanMax;
+  if (samples.length >= 16) {
+    samples.sort((a, b) => a - b);
+    const pLo = samples[Math.floor(samples.length * 0.02)];
+    const pHi = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.99))];
+    if (Number.isFinite(pLo) && Number.isFinite(pHi) && pHi - pLo > 1e-6) {
+      lo = pLo;
+      hi = pHi;
+    }
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo <= 1e-9) {
+    lo = Number.isFinite(scanMin) ? scanMin : 0;
+    hi = Number.isFinite(scanMax) && scanMax > lo ? scanMax : lo + 1;
+  }
+  const invSpan = 1 / (hi - lo);
+
+  if (!superresOffscreen) {
+    superresOffscreen = document.createElement("canvas");
+  }
+  if (superresOffscreen.width !== width || superresOffscreen.height !== height) {
+    superresOffscreen.width = width;
+    superresOffscreen.height = height;
+  }
+  const offCtx = superresOffscreen.getContext("2d");
+  if (!offCtx) return;
+  const imgData = offCtx.createImageData(width, height);
+  const dst = imgData.data;
+
+  for (let i = 0; i < nPix; i++) {
+    const v = data[i];
+    const o = i * 4;
+    if (!Number.isFinite(v)) {
+      dst[o] = bgR;
+      dst[o + 1] = bgG;
+      dst[o + 2] = bgB;
+      dst[o + 3] = 255;
+      continue;
+    }
+    let t = (v - lo) * invSpan;
+    if (t < 0) t = 0;
+    else if (t > 1) t = 1;
+    const li = (Math.round(t * 255) & 255) * 4;
+    dst[o] = lutRgba[li];
+    dst[o + 1] = lutRgba[li + 1];
+    dst[o + 2] = lutRgba[li + 2];
+    dst[o + 3] = 255;
+  }
+  offCtx.putImageData(imgData, 0, 0);
+
+  const stageW = Math.max(1, Math.round(stageEl.clientWidth || 320));
+  const stageH = Math.max(1, Math.round(stageEl.clientHeight || 320));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const targetW = Math.max(1, Math.round(stageW * dpr));
+  const targetH = Math.max(1, Math.round(stageH * dpr));
+  if (voronoiOverlayCanvas.width !== targetW || voronoiOverlayCanvas.height !== targetH) {
+    voronoiOverlayCanvas.width = targetW;
+    voronoiOverlayCanvas.height = targetH;
+  }
+  const ctx = voronoiOverlayCanvas.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, targetW, targetH);
+  ctx.imageSmoothingEnabled = stride > 1;
+  ctx.imageSmoothingQuality = stride > 1 ? "medium" : "high";
+  ctx.drawImage(superresOffscreen, 0, 0, width, height, 0, 0, targetW, targetH);
+  voronoiOverlayCanvas.classList.add("visible");
+}
+
+function computeSuperresDims() {
+  const stageW = Math.max(64, stageEl?.clientWidth || 320);
+  const stageH = Math.max(64, stageEl?.clientHeight || 320);
+  const aspect = stageW / stageH;
+  let w;
+  let h;
+  if (aspect >= 1) {
+    w = SUPERRES_MAX_DIM;
+    h = Math.round(SUPERRES_MAX_DIM / aspect);
+  } else {
+    h = SUPERRES_MAX_DIM;
+    w = Math.round(SUPERRES_MAX_DIM * aspect);
+  }
+  w = Math.max(64, Math.min(SUPERRES_MAX_DIM, Math.round(w / 4) * 4));
+  h = Math.max(64, Math.min(SUPERRES_MAX_DIM, Math.round(h / 4) * 4));
+  return { width: w, height: h };
+}
+
+function resolveSuperresPlaneDims(resp, floatLen, reqW, reqH, stride) {
+  const hdrW = Number(resp.headers.get("x-cgs-width") || 0);
+  const hdrH = Number(resp.headers.get("x-cgs-height") || 0);
+  if (hdrW > 0 && hdrH > 0 && hdrW * hdrH === floatLen) {
+    return { width: hdrW, height: hdrH };
+  }
+  const sw = Math.max(1, Math.ceil(reqW / stride));
+  const sh = Math.max(1, Math.ceil(reqH / stride));
+  if (sw * sh === floatLen) {
+    return { width: sw, height: sh };
+  }
+  if (reqW * reqH === floatLen) {
+    return { width: reqW, height: reqH };
+  }
+  const approxW = Math.max(1, Math.round(Math.sqrt(floatLen * (reqW / Math.max(1, reqH)))));
+  const approxH = Math.max(1, Math.floor(floatLen / approxW));
+  return { width: approxW, height: approxH };
+}
+
+function decodeBase64ToFloat32(b64) {
+  const bin = atob(b64);
+  const len = bin.length;
+  if (len < 4 || len % 4 !== 0) {
+    throw new Error(`superres invalid decoded f32 byte length ${len}`);
+  }
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Float32Array(bytes.buffer);
+}
+
+async function fetchSuperresPass(stride, reqDims, signal) {
+  const cam = viewer?.camera;
+  const ctl = viewer?.controls;
+  const half = app.halfKpc || 246.4;
+  const rawPos = cam?.position ? [cam.position.x, cam.position.y, cam.position.z] : [0, 0, half * 2.2];
+  const rawTarget = ctl?.target ? [ctl.target.x, ctl.target.y, ctl.target.z] : [0, 0, 0];
+  const camUp = cam?.up ? [cam.up.x, cam.up.y, cam.up.z] : [0, 1, 0];
+  const fovDeg = Number.isFinite(Number(cam?.fov)) ? Number(cam.fov) : 45.0;
+  const demoScale = mode === "hosted" ? 220.0 / Math.max(1e-3, half) : 1.0;
+  const camPos = demoScale === 1.0 ? rawPos : rawPos.map((v) => v * demoScale);
+  const camTarget = demoScale === 1.0 ? rawTarget : rawTarget.map((v) => v * demoScale);
+
+  const payload = {
+    eye_kpc: camPos,
+    target_kpc: camTarget,
+    up: camUp,
+    fov_deg: fovDeg,
+    ortho: false,
+    width: reqDims.width,
+    height: reqDims.height,
+    stride,
+    field: activeSuperresField(),
+    mode: currentRenderMode === "slice" ? "slice" : "projection",
+    demo_voronoi: mode === "hosted",
+  };
+
+  const t0 = performance.now();
+  const resp = await fetch("/api/local-viz/superres", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  if (resp.status === 409) {
+    return null;
+  }
+  if (!resp.ok) {
+    throw new Error(`superres HTTP ${resp.status}`);
+  }
+  const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    const json = await resp.json();
+    const clientMs = performance.now() - t0;
+    if (!json || typeof json.values_b64 !== "string") {
+      throw new Error("superres JSON payload missing values_b64");
+    }
+    const data = decodeBase64ToFloat32(json.values_b64);
+    const width = Number(json.width) > 0 ? Number(json.width) : resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride).width;
+    const height = Number(json.height) > 0 ? Number(json.height) : resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride).height;
+    const elapsedMs = Number.isFinite(Number(json.elapsed_ms)) && Number(json.elapsed_ms) > 0 ? Number(json.elapsed_ms) : clientMs;
+    const hdrMin = Number.isFinite(Number(json.sigma_clip_vmin)) ? Number(json.sigma_clip_vmin) : Number(json.vmin);
+    const hdrMax = Number.isFinite(Number(json.sigma_clip_vmax)) ? Number(json.sigma_clip_vmax) : Number(json.vmax);
+    return {
+      data,
+      width,
+      height,
+      stride: Number(json.stride) || stride,
+      elapsedMs,
+      hdrMin,
+      hdrMax,
+      mode: currentRenderMode,
+    };
+  }
+
+  const buf = await resp.arrayBuffer();
+  const clientMs = performance.now() - t0;
+  if (buf.byteLength < 4 || buf.byteLength % 4 !== 0) {
+    throw new Error(`superres invalid f32 byte length ${buf.byteLength}`);
+  }
+  const data = new Float32Array(buf);
+  const dims = resolveSuperresPlaneDims(resp, data.length, reqDims.width, reqDims.height, stride);
+  const hdrElapsed = Number(
+    resp.headers.get("x-cgs-elapsed-ms") || resp.headers.get("x-cgs-render-ms") || 0,
+  );
+  const elapsedMs = Number.isFinite(hdrElapsed) && hdrElapsed > 0 ? hdrElapsed : clientMs;
+  const hdrMinRaw = resp.headers.get("x-cgs-min");
+  const hdrMaxRaw = resp.headers.get("x-cgs-max");
+  const hdrMin = hdrMinRaw !== null && hdrMinRaw !== "" ? Number(hdrMinRaw) : NaN;
+  const hdrMax = hdrMaxRaw !== null && hdrMaxRaw !== "" ? Number(hdrMaxRaw) : NaN;
+
+  return {
+    data,
+    width: dims.width,
+    height: dims.height,
+    stride,
+    elapsedMs,
+    hdrMin,
+    hdrMax,
+    mode: currentRenderMode,
+  };
+}
+
+async function runProgressiveSuperres(seq) {
+  if (cancelled || currentRenderMode === "clipmap" || orbitActiveNow || superresPointerDown) {
+    return;
+  }
+  const reqDims = computeSuperresDims();
+  const modeTitle = currentRenderMode === "slice" ? "Voronoi Slice" : "Native Voronoi";
+  const ac = new AbortController();
+  superresAbort = ac;
+
+  updateSuperresBadge({
+    visible: true,
+    label: `${modeTitle} 1/4×`,
+    ms: null,
+    busy: true,
+  });
+
+  try {
+    // Progressive Pass 1: fast 1/4x preview (stride=4)
+    const coarse = await fetchSuperresPass(4, reqDims, ac.signal);
+    if (!coarse || cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    superresLastFrame = coarse;
+    paintSuperresFrame(coarse);
+    updateSuperresBadge({
+      visible: true,
+      label: `${modeTitle} 1/4×`,
+      ms: coarse.elapsedMs,
+      busy: true,
+    });
+
+    // Progressive Pass 2: full 1x native Voronoi cell tessellation (stride=1)
+    const full = await fetchSuperresPass(1, reqDims, ac.signal);
+    if (!full || cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    superresLastFrame = full;
+    paintSuperresFrame(full);
+    updateSuperresBadge({
+      visible: true,
+      label: `${modeTitle} 1×`,
+      ms: full.elapsedMs,
+      busy: false,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || cancelled || seq !== superresSeq) return;
+    console.warn("[unified3d] Native Voronoi super-res pass failed:", err);
+    hideVoronoiOverlay();
+    updateSuperresBadge({ visible: false });
+    showToast("Native Voronoi super-res unavailable for current view.", { warn: true, durationMs: 2800 });
+  } finally {
+    if (superresAbort === ac) superresAbort = null;
+  }
+}
+
+function scheduleSuperresRender(delayMs = SUPERRES_SETTLE_MS) {
+  if (cancelled || currentRenderMode === "clipmap") return;
+  if (orbitActiveNow || superresPointerDown) return;
+  cancelSuperresWork({ hideOverlay: false, hideBadge: false });
+  const seq = superresSeq;
+  if (delayMs <= 0) {
+    void runProgressiveSuperres(seq);
+    return;
+  }
+  superresDebounceTimer = window.setTimeout(() => {
+    superresDebounceTimer = 0;
+    if (cancelled || seq !== superresSeq || currentRenderMode === "clipmap") return;
+    if (orbitActiveNow || superresPointerDown) return;
+    void runProgressiveSuperres(seq);
+  }, delayMs);
+}
+
+function onSuperresCameraInteractStart() {
+  if (currentRenderMode === "clipmap") return;
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+}
+
+function onSuperresCameraSettling() {
+  if (currentRenderMode === "clipmap") return;
+  if (superresPointerDown || orbitActiveNow) {
+    cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    return;
+  }
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+  scheduleSuperresRender(SUPERRES_SETTLE_MS);
+}
+
+function setRenderMode(rawMode, { silent = false } = {}) {
+  const next = normalizeRenderMode(rawMode);
+  if (!next) return false;
+  const changed = next !== currentRenderMode;
+  currentRenderMode = next;
+  syncRenderModeUI();
+  postToParent({ type: "cgs-render-mode-state", mode: currentRenderMode });
+  if (!silent && changed) sfx("select");
+
+  if (currentRenderMode === "clipmap") {
+    superresLastFrame = null;
+    cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+    return true;
+  }
+
+  // Trigger progressive Native Voronoi / Voronoi Slice render cleanly once settled
+  superresLastFrame = null;
+  if (orbitActiveNow) {
+    const orbBtn = document.getElementById("v3-orbit");
+    if (orbBtn && orbBtn.getAttribute("aria-pressed") === "true") {
+      orbBtn.click();
+    }
+  }
+  scheduleSuperresRender(0);
+  return true;
+}
+
+window.__cgsSetRenderMode = setRenderMode;
+for (const btn of renderModeButtons) {
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const targetMode = btn.dataset.v3dRenderMode;
+    if (targetMode) setRenderMode(targetMode);
+  });
+}
+syncRenderModeUI();
+
+function attachSuperresCameraHooks(v) {
+  detachSuperresCameraHooks();
+  const canvas = v?.canvas || stageEl?.querySelector("canvas");
+  const ctl = v?.controls;
+
+  const onPointerDown = () => {
+    superresPointerDown = true;
+    onSuperresCameraInteractStart();
+  };
+  const onPointerUp = () => {
+    if (!superresPointerDown) return;
+    superresPointerDown = false;
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  };
+  const onWheel = () => {
+    if (currentRenderMode !== "clipmap") {
+      onSuperresCameraSettling();
+    }
+  };
+  const onCtlStart = () => {
+    superresPointerDown = true;
+    onSuperresCameraInteractStart();
+  };
+  const onCtlChange = () => {
+    if (currentRenderMode !== "clipmap") {
+      if (superresPointerDown || orbitActiveNow) {
+        onSuperresCameraInteractStart();
+      } else {
+        onSuperresCameraSettling();
+      }
+    }
+  };
+  const onCtlEnd = () => {
+    superresPointerDown = false;
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  };
+
+  canvas?.addEventListener("pointerdown", onPointerDown, true);
+  window.addEventListener("pointerup", onPointerUp, true);
+  window.addEventListener("pointercancel", onPointerUp, true);
+  canvas?.addEventListener("wheel", onWheel, { passive: true });
+  ctl?.addEventListener?.("start", onCtlStart);
+  ctl?.addEventListener?.("change", onCtlChange);
+  ctl?.addEventListener?.("end", onCtlEnd);
+
+  superresControlsCleanup = () => {
+    canvas?.removeEventListener("pointerdown", onPointerDown, true);
+    window.removeEventListener("pointerup", onPointerUp, true);
+    window.removeEventListener("pointercancel", onPointerUp, true);
+    canvas?.removeEventListener("wheel", onWheel);
+    ctl?.removeEventListener?.("start", onCtlStart);
+    ctl?.removeEventListener?.("change", onCtlChange);
+    ctl?.removeEventListener?.("end", onCtlEnd);
+  };
+}
+
+function detachSuperresCameraHooks() {
+  if (superresControlsCleanup) {
+    superresControlsCleanup();
+    superresControlsCleanup = null;
+  }
+  superresPointerDown = false;
+}
 
 /* ===== Linked 3D Ray-Parcel <-> Velocity-Space Highlighting Engine ===== */
 const parcelOverlayEl = document.getElementById("v3d-parcel-overlay");
@@ -2006,10 +2645,9 @@ function updateParcelOverlayDOM() {
 
   const stageW = stageEl.clientWidth || 600;
   const stageH = stageEl.clientHeight || 400;
-  const drawerRightEdge = drawerOpen ? 62 + (drawer?.offsetWidth || 328) + 10 : 64;
-  const leftSafe = Math.min(drawerRightEdge, Math.max(64, stageW - 140));
-  const rightSafe = 16;
-  const topSafe = 54;
+  const leftSafe = drawerOpen ? Math.min(396, stageW * 0.62) : 68;
+  const rightSafe = 14;
+  const topSafe = 50;
   const bottomSafe = 18;
 
   let sx = stageW * 0.5;
@@ -2332,20 +2970,16 @@ function attachRayPicker() {
 }
 
 let drawerOpen = false;
+if (drawer) drawer.inert = true;
 function setDrawerOpen(open, { silent = false } = {}) {
   drawerOpen = !!open;
-  if (drawerOpen) {
-    // Close Save 3D View popover if open so it never collides with the left drawer at left: 62px
-    const savePop = document.getElementById("v3-save-pop");
-    const saveStageBtn = document.getElementById("v3-save-stage");
-    if (savePop && !savePop.hidden) {
-      savePop.hidden = true;
-      saveStageBtn?.setAttribute("aria-expanded", "false");
-      shell?.classList.remove("save-open");
-    }
-  }
+  const focusWasInsideDrawer = Boolean(drawer && drawer.contains(document.activeElement));
   drawer?.classList.toggle("open", drawerOpen);
   drawer?.setAttribute("aria-hidden", String(!drawerOpen));
+  if (drawer) drawer.inert = !drawerOpen;
+  if (!drawerOpen && focusWasInsideDrawer) {
+    pillControlsBtn?.focus?.({ preventScroll: true });
+  }
   shell?.classList.toggle("drawer-open", drawerOpen);
   pillControlsBtn?.classList.toggle("active", drawerOpen);
   pillControlsBtn?.setAttribute("aria-expanded", String(drawerOpen));
@@ -2548,6 +3182,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   }
 
   cancelCameraPresetAnimation({ clearActive: false });
+  onSuperresCameraInteractStart();
   currentCameraPreset = preset;
   postToParent({ type: "cgs:camera-preset-applied", preset });
   if (!silent) sfx("snap");
@@ -2586,6 +3221,9 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (done) {
       // Trigger an exact settle draw so progressive accumulation starts crisply
       viewer.render?.();
+      if (currentRenderMode !== "clipmap") {
+        scheduleSuperresRender(SUPERRES_SETTLE_MS);
+      }
     }
   };
 
@@ -2776,6 +3414,367 @@ function detachCanvasAimPicker() {
   aimReticleEl?.classList.remove("pulsing");
 }
 
+/* ===== Wave 16: THOR-Inspired 3D ROI Probe Box Selection (B / Alt+Drag) ===== */
+let roiMode = false;
+let roiCleanup = null;
+let roiDragState = null;
+let roiFadeTimer = 0;
+
+function formatPhysicalSpan(kpc) {
+  if (!Number.isFinite(kpc) || kpc <= 0) return "0 kpc";
+  if (kpc >= 1000) return `${(kpc / 1000).toFixed(2)} Mpc`;
+  if (kpc >= 1) return `${kpc >= 100 ? Math.round(kpc) : kpc.toFixed(1)} kpc`;
+  return `${Math.round(kpc * 1000)} pc`;
+}
+
+function setRoiMode(active, { silent = false } = {}) {
+  const next = Boolean(active);
+  if (next === roiMode && silent) return;
+  roiMode = next;
+  pillRoiModeBtn?.classList.toggle("active", roiMode);
+  pillRoiModeBtn?.setAttribute("aria-pressed", String(roiMode));
+  stageEl?.classList.toggle("roi-active", roiMode);
+  if (!roiMode && roiDragState) {
+    cancelActiveRoiDrag();
+  }
+  postToParent({ type: "cgs:roi-mode-state", active: roiMode });
+  if (!silent) {
+    sfx(roiMode ? "toggle-on" : "toggle-off");
+    if (roiMode) {
+      showToast("ROI Probe active: drag on the 3D stage (or Alt+Drag anytime) to sample 2D/3D histograms and bundles.", { durationMs: 2800 });
+    }
+  }
+}
+
+function positionRoiMarquee(x0, y0, x1, y1, rect, stageRect) {
+  if (!roiMarqueeEl) return;
+  const left = rect.left - stageRect.left + x0;
+  const top = rect.top - stageRect.top + y0;
+  const w = Math.max(1, x1 - x0);
+  const h = Math.max(1, y1 - y0);
+  roiMarqueeEl.hidden = false;
+  roiMarqueeEl.classList.remove("fading");
+  roiMarqueeEl.style.left = `${left.toFixed(1)}px`;
+  roiMarqueeEl.style.top = `${top.toFixed(1)}px`;
+  roiMarqueeEl.style.width = `${w.toFixed(1)}px`;
+  roiMarqueeEl.style.height = `${h.toFixed(1)}px`;
+  if (roiBadgeEl) {
+    const hv = typeof viewer?.hVis === "function" ? viewer.hVis() : app.halfKpc * 0.5;
+    const wKpc = (w / Math.max(rect.height, 1)) * 2 * hv;
+    const hKpc = (h / Math.max(rect.height, 1)) * 2 * hv;
+    roiBadgeEl.textContent = `${formatPhysicalSpan(wKpc)} × ${formatPhysicalSpan(hKpc)} (${Math.round(w)}×${Math.round(h)} px)`;
+    roiBadgeEl.style.top = top < 34 ? `${Math.round(h + 6)}px` : "-28px";
+  }
+}
+
+function sampleCanvasRoiStats(x0, y0, x1, y1, rect) {
+  const win = viewer?.uniforms?.uWin?.value;
+  const fieldLo = Number.isFinite(win?.x) ? Number(win.x) : 0;
+  const fieldHi = Number.isFinite(win?.y) ? Number(win.y) : 1;
+  const empty = {
+    sampleCount: 0,
+    nonBgCount: 0,
+    min: 0,
+    max: 0,
+    mean: 0,
+    std: 0,
+    p16: 0,
+    p50: 0,
+    p84: 0,
+    sigmaClipMean: 0,
+    sigmaClipStd: 0,
+    bins: new Array(32).fill(0),
+    fieldLo,
+    fieldHi,
+    fieldMean: fieldLo,
+    fieldP50: fieldLo,
+    fieldP16: fieldLo,
+    fieldP84: fieldHi,
+  };
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  const gl = viewer?.renderer?.getContext?.();
+  if (!canvas || !gl || rect.width <= 0 || rect.height <= 0 || canvas.width <= 0 || canvas.height <= 0) {
+    return empty;
+  }
+  try {
+    viewer?.drawNow?.();
+    const sx = canvas.width / rect.width;
+    const sy = canvas.height / rect.height;
+    const px0 = clampNum(Math.floor(x0 * sx), 0, Math.max(0, canvas.width - 1));
+    const px1 = clampNum(Math.ceil(x1 * sx), px0 + 1, canvas.width);
+    const pyTop = clampNum(Math.floor(y0 * sy), 0, Math.max(0, canvas.height - 1));
+    const pyBot = clampNum(Math.ceil(y1 * sy), pyTop + 1, canvas.height);
+    const pw = Math.max(1, px1 - px0);
+    const ph = Math.max(1, pyBot - pyTop);
+    const glY = Math.max(0, canvas.height - pyBot);
+    const buf = new Uint8Array(pw * ph * 4);
+    gl.readPixels(px0, glY, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+
+    const totalPx = pw * ph;
+    const stride = totalPx > 65536 ? Math.ceil(totalPx / 65536) : 1;
+    const vals = [];
+    const bins = new Array(32).fill(0);
+    let sum = 0;
+    let minV = 1;
+    let maxV = 0;
+    let nonBgCount = 0;
+    for (let i = 0; i < totalPx; i += stride) {
+      const o = i * 4;
+      const r = buf[o], g = buf[o + 1], b = buf[o + 2];
+      const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+      vals.push(lum);
+      sum += lum;
+      if (lum < minV) minV = lum;
+      if (lum > maxV) maxV = lum;
+      if (r > 12 || g > 14 || b > 18) nonBgCount++;
+      const bi = Math.min(31, Math.max(0, Math.floor(lum * 32)));
+      bins[bi]++;
+    }
+    const n = vals.length;
+    if (!n) return empty;
+    const mean = sum / n;
+    let s2 = 0;
+    for (let i = 0; i < n; i++) {
+      const d = vals[i] - mean;
+      s2 += d * d;
+    }
+    const std = Math.sqrt(s2 / n);
+    vals.sort((a, b) => a - b);
+    const qAt = (p) => vals[Math.min(n - 1, Math.max(0, Math.floor(p * (n - 1))))];
+    const p16 = qAt(0.16);
+    const p50 = qAt(0.50);
+    const p84 = qAt(0.84);
+
+    // 3-sigma iterative clip on luminance samples
+    let cMean = mean;
+    let cStd = std;
+    let activeIdx = vals;
+    for (let iter = 0; iter < 4 && activeIdx.length > 4 && cStd > 1e-5; iter++) {
+      const next = activeIdx.filter((v) => Math.abs(v - cMean) <= 3.0 * cStd);
+      if (next.length === activeIdx.length || next.length < 2) break;
+      activeIdx = next;
+      let s1 = 0;
+      for (let i = 0; i < activeIdx.length; i++) s1 += activeIdx[i];
+      cMean = s1 / activeIdx.length;
+      let ss = 0;
+      for (let i = 0; i < activeIdx.length; i++) {
+        const d = activeIdx[i] - cMean;
+        ss += d * d;
+      }
+      cStd = Math.sqrt(ss / activeIdx.length);
+    }
+
+    const span = fieldHi - fieldLo;
+    const r4 = (v) => Math.round(v * 10000) / 10000;
+    return {
+      sampleCount: n,
+      nonBgCount,
+      min: r4(minV),
+      max: r4(maxV),
+      mean: r4(mean),
+      std: r4(std),
+      p16: r4(p16),
+      p50: r4(p50),
+      p84: r4(p84),
+      sigmaClipMean: r4(cMean),
+      sigmaClipStd: r4(cStd),
+      bins,
+      fieldLo: r4(fieldLo),
+      fieldHi: r4(fieldHi),
+      fieldMean: r4(fieldLo + mean * span),
+      fieldP50: r4(fieldLo + p50 * span),
+      fieldP16: r4(fieldLo + p16 * span),
+      fieldP84: r4(fieldLo + p84 * span),
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function emitRoiSelection(x0Raw, y0Raw, x1Raw, y1Raw, rect) {
+  const x0 = clampNum(Math.min(x0Raw, x1Raw), 0, rect.width);
+  const x1 = clampNum(Math.max(x0Raw, x1Raw), 0, rect.width);
+  const y0 = clampNum(Math.min(y0Raw, y1Raw), 0, rect.height);
+  const y1 = clampNum(Math.max(y0Raw, y1Raw), 0, rect.height);
+  if (x1 - x0 < 6 || y1 - y0 < 6) return null;
+
+  const r4 = (v) => Math.round(v * 10000) / 10000;
+  const nx0 = r4(clampNum((x0 / rect.width) * 2 - 1, -1, 1));
+  const nx1 = r4(clampNum((x1 / rect.width) * 2 - 1, -1, 1));
+  const ny0 = r4(clampNum(1 - (y1 / rect.height) * 2, -1, 1));
+  const ny1 = r4(clampNum(1 - (y0 / rect.height) * 2, -1, 1));
+  const hv = typeof viewer?.hVis === "function" ? viewer.hVis() : app.halfKpc * 0.5;
+  const widthKpc = r4(((x1 - x0) / Math.max(rect.height, 1)) * 2 * hv);
+  const heightKpc = r4(((y1 - y0) / Math.max(rect.height, 1)) * 2 * hv);
+  const stats = sampleCanvasRoiStats(x0, y0, x1, y1, rect);
+
+  const payload = {
+    type: "cgs:roi-selected",
+    x0: Math.round(x0),
+    y0: Math.round(y0),
+    x1: Math.round(x1),
+    y1: Math.round(y1),
+    nx0,
+    ny0,
+    nx1,
+    ny1,
+    widthKpc,
+    heightKpc,
+    depthBounds: viewer?.depthBounds ?? [0, 1],
+    projection: viewer?.projectionMode ?? "persp",
+    fov: viewer?.fov ?? 22,
+    field: viewer?.species ?? "nH",
+    mode: viewer?.mode ?? "integral",
+    stats,
+  };
+
+  sfx("snap");
+  postToParent(payload);
+
+  clearTimeout(roiFadeTimer);
+  roiFadeTimer = window.setTimeout(() => {
+    if (!roiMarqueeEl || roiDragState) return;
+    roiMarqueeEl.classList.add("fading");
+    window.setTimeout(() => {
+      if (roiMarqueeEl && !roiDragState) {
+        roiMarqueeEl.hidden = true;
+        roiMarqueeEl.classList.remove("fading");
+      }
+    }, 240);
+  }, 1600);
+  return payload;
+}
+
+function handleProgrammaticRoiSelect(msg) {
+  const canvas = viewer?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas || !stageEl) return;
+  const rect = canvas.getBoundingClientRect();
+  const stageRect = stageEl.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return;
+  const nx0 = clampNum(Number(msg.nx0 ?? -0.25), -1, 1);
+  const ny0 = clampNum(Number(msg.ny0 ?? -0.25), -1, 1);
+  const nx1 = clampNum(Number(msg.nx1 ?? 0.25), -1, 1);
+  const ny1 = clampNum(Number(msg.ny1 ?? 0.25), -1, 1);
+  const x0 = ((Math.min(nx0, nx1) + 1) * 0.5) * rect.width;
+  const x1 = ((Math.max(nx0, nx1) + 1) * 0.5) * rect.width;
+  const y0 = ((1 - Math.max(ny0, ny1)) * 0.5) * rect.height;
+  const y1 = ((1 - Math.min(ny0, ny1)) * 0.5) * rect.height;
+  positionRoiMarquee(x0, y0, x1, y1, rect, stageRect);
+  emitRoiSelection(x0, y0, x1, y1, rect);
+}
+
+function cancelActiveRoiDrag() {
+  if (!roiDragState) return;
+  const st = roiDragState;
+  roiDragState = null;
+  if (viewer?.controls) viewer.controls.enabled = st.prevControlsEnabled;
+  if (roiMarqueeEl) {
+    roiMarqueeEl.hidden = true;
+    roiMarqueeEl.classList.remove("fading");
+  }
+}
+
+function attachCanvasRoiSelector(v) {
+  detachCanvasRoiSelector();
+  const canvas = v?.canvas || stageEl?.querySelector("canvas");
+  if (!canvas || !stageEl) return;
+
+  const onPointerDown = (e) => {
+    if (e.button !== 0) return;
+    const triggerRoi = roiMode || Boolean(e.altKey);
+    if (!triggerRoi) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.stopImmediatePropagation();
+    clearTimeout(roiFadeTimer);
+    const rect = canvas.getBoundingClientRect();
+    const stageRect = stageEl.getBoundingClientRect();
+    const startX = clampNum(e.clientX - rect.left, 0, rect.width);
+    const startY = clampNum(e.clientY - rect.top, 0, rect.height);
+    const prevControlsEnabled = v.controls ? Boolean(v.controls.enabled) : true;
+    if (v.controls) v.controls.enabled = false;
+    roiDragState = {
+      pointerId: e.pointerId,
+      startX,
+      startY,
+      curX: startX,
+      curY: startY,
+      rect,
+      stageRect,
+      prevControlsEnabled,
+    };
+    positionRoiMarquee(startX, startY, startX + 1, startY + 1, rect, stageRect);
+  };
+
+  const onPointerMove = (e) => {
+    if (!roiDragState || e.pointerId !== roiDragState.pointerId) return;
+    e.preventDefault();
+    const { rect, stageRect, startX, startY } = roiDragState;
+    const curX = clampNum(e.clientX - rect.left, 0, rect.width);
+    const curY = clampNum(e.clientY - rect.top, 0, rect.height);
+    roiDragState.curX = curX;
+    roiDragState.curY = curY;
+    positionRoiMarquee(
+      Math.min(startX, curX),
+      Math.min(startY, curY),
+      Math.max(startX, curX),
+      Math.max(startY, curY),
+      rect,
+      stageRect,
+    );
+  };
+
+  const onPointerUp = (e) => {
+    if (!roiDragState || e.pointerId !== roiDragState.pointerId) return;
+    e.preventDefault();
+    const st = roiDragState;
+    roiDragState = null;
+    if (v.controls) v.controls.enabled = st.prevControlsEnabled;
+    const x0 = Math.min(st.startX, st.curX);
+    const y0 = Math.min(st.startY, st.curY);
+    const x1 = Math.max(st.startX, st.curX);
+    const y1 = Math.max(st.startY, st.curY);
+    if (x1 - x0 >= 6 && y1 - y0 >= 6) {
+      positionRoiMarquee(x0, y0, x1, y1, st.rect, st.stageRect);
+      emitRoiSelection(x0, y0, x1, y1, st.rect);
+    } else if (roiMarqueeEl) {
+      roiMarqueeEl.hidden = true;
+    }
+  };
+
+  const onPointerCancel = (e) => {
+    if (roiDragState && e.pointerId === roiDragState.pointerId) {
+      cancelActiveRoiDrag();
+    }
+  };
+
+  canvas.addEventListener("pointerdown", onPointerDown, true);
+  window.addEventListener("pointermove", onPointerMove, true);
+  window.addEventListener("pointerup", onPointerUp, true);
+  window.addEventListener("pointercancel", onPointerCancel, true);
+
+  roiCleanup = () => {
+    cancelActiveRoiDrag();
+    canvas.removeEventListener("pointerdown", onPointerDown, true);
+    window.removeEventListener("pointermove", onPointerMove, true);
+    window.removeEventListener("pointerup", onPointerUp, true);
+    window.removeEventListener("pointercancel", onPointerCancel, true);
+  };
+}
+
+function detachCanvasRoiSelector() {
+  if (roiCleanup) {
+    roiCleanup();
+    roiCleanup = null;
+  }
+  clearTimeout(roiFadeTimer);
+  roiFadeTimer = 0;
+  if (roiMarqueeEl) {
+    roiMarqueeEl.hidden = true;
+    roiMarqueeEl.classList.remove("fading");
+  }
+}
+
 function triggerRecenter() {
   if (!applyCameraPreset("reset")) {
     sfx("snap");
@@ -2800,6 +3799,28 @@ pillHandsFreeBtn?.addEventListener("click", () => {
   sfx("press");
   void triggerHandsFree();
 });
+pillRoiModeBtn?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  setRoiMode(!roiMode);
+});
+
+function forwardKeyToParent(e) {
+  if (cancelled) return;
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage(
+      {
+        type: "cgs:keydown",
+        key: e.key,
+        code: e.code,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+        altKey: e.altKey,
+        shiftKey: e.shiftKey,
+      },
+      "*",
+    );
+  }
+}
 
 window.addEventListener("keydown", (e) => {
   if (e.isComposing) return;
@@ -2811,10 +3832,21 @@ window.addEventListener("keydown", (e) => {
     tag === "SELECT" ||
     Boolean(target?.isContentEditable) ||
     Boolean(target?.closest?.("input, textarea, select"));
-  if (typing) return;
 
   if (e.key === "Escape") {
     if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    if (roiDragState) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelActiveRoiDrag();
+      return;
+    }
+    if (roiMode) {
+      e.preventDefault();
+      e.stopPropagation();
+      setRoiMode(false);
+      return;
+    }
     if (drawerOpen) {
       e.preventDefault();
       e.stopPropagation();
@@ -2826,87 +3858,85 @@ window.addEventListener("keydown", (e) => {
   const key = typeof e.key === "string" ? e.key : "";
   const lower = key.toLowerCase();
   const code = typeof e.code === "string" ? e.code : "";
-  const noCmdMods = !e.ctrlKey && !e.metaKey && !e.altKey;
+  const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
-  const isHostShortcut =
-    (noCmdMods && !e.shiftKey && (
-      key === "1" || key === "2" || key === "3" || key === "0" ||
-      key === "[" || key === "]" ||
-      lower === "t" || lower === "f" || lower === "p" || lower === "e" ||
-      key === "Escape"
-    )) ||
-    (noCmdMods && (key === "?" || (e.shiftKey && code === "Slash"))) ||
-    ((e.metaKey || e.ctrlKey) && !e.altKey && lower === "k") ||
-    (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (key === "ArrowLeft" || key === "ArrowRight"));
-
-  if (isHostShortcut) {
+  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b")) {
     e.preventDefault();
     e.stopPropagation();
-    postToParent({
-      type: "cgs:keydown",
-      key,
-      code,
-      shiftKey: Boolean(e.shiftKey),
-      altKey: Boolean(e.altKey),
-      ctrlKey: Boolean(e.ctrlKey),
-      metaKey: Boolean(e.metaKey),
-    });
+    forwardKeyToParent(e);
     return;
   }
 
-  if (!noCmdMods) return;
-  if (lower === "h") {
+  if (typing) return;
+
+  if (key === "Escape") {
+    e.preventDefault();
+    e.stopPropagation();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+    if (
+      code === "Digit1" ||
+      code === "Digit2" ||
+      code === "Digit3" ||
+      key === "1" ||
+      key === "2" ||
+      key === "3" ||
+      key === "ArrowLeft" ||
+      key === "ArrowRight"
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      forwardKeyToParent(e);
+      return;
+    }
+    return;
+  }
+
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+  const isQuestion = key === "?" || (e.shiftKey && code === "Slash");
+  const isUnshiftedGlobal =
+    !e.shiftKey &&
+    (key === "\\" ||
+      code === "Backslash" ||
+      key === "[" ||
+      key === "]" ||
+      key === "1" ||
+      key === "2" ||
+      key === "3" ||
+      key === "0" ||
+      lower === "t" ||
+      lower === "e" ||
+      lower === "p" ||
+      lower === "v" ||
+      lower === "f" ||
+      lower === "r" ||
+      lower === "o" ||
+      lower === "l");
+
+  if (isQuestion || isUnshiftedGlobal) {
+    e.preventDefault();
+    e.stopPropagation();
+    forwardKeyToParent(e);
+    return;
+  }
+
+  if (!e.shiftKey && lower === "h") {
     e.preventDefault();
     sfx("press");
     void triggerHandsFree();
+  } else if (!e.shiftKey && lower === "b") {
+    e.preventDefault();
+    setRoiMode(!roiMode);
   }
 }, true);
 
 let headObserver = null;
 let orbitObserver = null;
 let tfVisObserver = null;
-let savePopObserver = null;
-let fsObserver = null;
-
-function dockStageToolsIntoLeftRail() {
-  const rail = document.getElementById("v3d-left-rail");
-  const navGroup = document.getElementById("v3d-rail-nav");
-  const exportGroup = document.getElementById("v3d-rail-export");
-  const exportSep = document.getElementById("v3d-rail-sep-export");
-  const v3dHost = root?.querySelector(".v3d");
-  if (!rail || !v3dHost) return;
-
-  // Move the left rail inside .v3d so viewer3d.js's scoped q() queries still find docked stage controls
-  // and so the left rail remains available in fullscreen mode as well.
-  if (rail.parentElement !== v3dHost) {
-    v3dHost.appendChild(rail);
-  }
-
-  const orbitBtn = document.getElementById("v3-orbit");
-  if (orbitBtn && navGroup) {
-    orbitBtn.dataset.label = orbitBtn.getAttribute("aria-pressed") === "true" ? "Stop Orbit" : "Auto-Orbit";
-    orbitBtn.setAttribute("title", "Auto-Orbit Camera");
-    navGroup.insertBefore(orbitBtn, navGroup.firstChild);
-  }
-
-  const saveStageBtn = document.getElementById("v3-save-stage");
-  const fsStageBtn = document.getElementById("v3-fs-stage");
-  let hasExport = false;
-  if (saveStageBtn && exportGroup) {
-    saveStageBtn.dataset.label = "Save 3D View";
-    saveStageBtn.setAttribute("title", "Save 3D figure or interactive snapshot");
-    exportGroup.appendChild(saveStageBtn);
-    hasExport = true;
-  }
-  if (fsStageBtn && exportGroup) {
-    fsStageBtn.dataset.label = fsStageBtn.getAttribute("aria-pressed") === "true" ? "Exit Fullscreen" : "Fullscreen (Shift+F)";
-    fsStageBtn.setAttribute("title", "Fullscreen (Shift+F)");
-    exportGroup.appendChild(fsStageBtn);
-    hasExport = true;
-  }
-  if (exportGroup) exportGroup.hidden = !hasExport;
-  if (exportSep) exportSep.hidden = !hasExport;
-}
 
 /* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
 let telemetryEnabled = false;
@@ -3049,7 +4079,24 @@ function capture3dFrameToParent(requestId) {
       if (gl && typeof gl.flush === "function") {
         gl.flush();
       }
-      const dataUrl = canvas.toDataURL("image/png");
+      let dataUrl = canvas.toDataURL("image/png");
+      if (
+        currentRenderMode !== "clipmap" &&
+        voronoiOverlayCanvas &&
+        voronoiOverlayCanvas.classList.contains("visible") &&
+        voronoiOverlayCanvas.width > 0 &&
+        voronoiOverlayCanvas.height > 0
+      ) {
+        const comp = document.createElement("canvas");
+        comp.width = canvas.width;
+        comp.height = canvas.height;
+        const cctx = comp.getContext("2d");
+        if (cctx) {
+          cctx.drawImage(canvas, 0, 0, comp.width, comp.height);
+          cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
+          dataUrl = comp.toDataURL("image/png");
+        }
+      }
       postToParent({
         type: "cgs:capture-frame-result",
         requestId,
@@ -3100,26 +4147,20 @@ function bindViewerObservers() {
     const syncOrbit = () => {
       const active = orbitBtn.getAttribute("aria-pressed") === "true";
       orbitActiveNow = active;
-      orbitBtn.dataset.label = active ? "Stop Orbit" : "Auto-Orbit";
       syncOrbitTrackingLoop();
+      if (currentRenderMode !== "clipmap") {
+        if (active) {
+          onSuperresCameraInteractStart();
+        } else {
+          scheduleSuperresRender(SUPERRES_SETTLE_MS);
+        }
+      }
       postToParent({ type: "cgs-orbit-state", active });
     };
     syncOrbit();
     orbitObserver?.disconnect();
     orbitObserver = new MutationObserver(syncOrbit);
     orbitObserver.observe(orbitBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
-  }
-
-  const fsStageBtn = document.getElementById("v3-fs-stage");
-  if (fsStageBtn) {
-    const syncFs = () => {
-      const active = fsStageBtn.getAttribute("aria-pressed") === "true";
-      fsStageBtn.dataset.label = active ? "Exit Fullscreen" : "Fullscreen (Shift+F)";
-    };
-    syncFs();
-    fsObserver?.disconnect();
-    fsObserver = new MutationObserver(syncFs);
-    fsObserver.observe(fsStageBtn, { attributes: true, attributeFilter: ["aria-pressed"] });
   }
 
   // Redraw tfeditor canvas smoothly whenever Volume mode reveals #v3-tf inside the drawer
@@ -3141,28 +4182,37 @@ function bindViewerObservers() {
     }
   });
 
-  // Close drawer cleanly if stage save popover is opened so they never collide at left: 62px
+  // Close drawer cleanly if stage save popover is opened so they never collide
   const saveStageBtn = document.getElementById("v3-save-stage");
   saveStageBtn?.addEventListener("click", () => {
     if (drawerOpen) setDrawerOpen(false, { silent: true });
   });
-  const savePop = document.getElementById("v3-save-pop");
-  if (savePop) {
-    const syncSaveOpen = () => {
-      shell?.classList.toggle("save-open", !savePop.hidden);
-    };
-    syncSaveOpen();
-    savePopObserver?.disconnect();
-    savePopObserver = new MutationObserver(syncSaveOpen);
-    savePopObserver.observe(savePop, { attributes: true, attributeFilter: ["hidden"] });
-  }
+
+  // Live colormap & field sync for Native Voronoi Super-Res overlay
+  const cmapSel = document.getElementById("v3-cmap");
+  cmapSel?.addEventListener("change", () => {
+    if (currentRenderMode !== "clipmap" && superresLastFrame) {
+      paintSuperresFrame(superresLastFrame);
+    }
+  });
+  const speciesGroup = document.getElementById("v3-species");
+  speciesGroup?.addEventListener("change", () => {
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+  });
 }
 
 function disposeStage() {
   if (cancelled) return;
   cancelled = true;
   cancelCameraPresetAnimation({ clearActive: false });
+  cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+  detachSuperresCameraHooks();
+  superresLastFrame = null;
   detachCanvasAimPicker();
+  detachCanvasRoiSelector();
+  roiMode = false;
   homeCameraPose = null;
   pendingCameraPreset = null;
   currentCameraPreset = null;
@@ -3172,8 +4222,6 @@ function disposeStage() {
   headObserver?.disconnect();
   orbitObserver?.disconnect();
   tfVisObserver?.disconnect();
-  savePopObserver?.disconnect();
-  fsObserver?.disconnect();
   disposeParcel3DLayer();
   try {
     viewer?.dispose?.();
@@ -3206,11 +4254,26 @@ app.loadHostedCatalog().finally(() => {
     }
     window.__unified3dViewer = v;
     captureHomeCameraPose(v);
-    dockStageToolsIntoLeftRail();
     attachRayPicker();
     bindViewerObservers();
     attachParcel3DLayer(v);
     attachCanvasAimPicker(v);
+    attachSuperresCameraHooks(v);
+    if (currentRenderMode !== "clipmap") {
+      scheduleSuperresRender(0);
+    }
+    attachCanvasRoiSelector(v);
+    if (v.hooks) {
+      v.hooks.onDepthBoundsChanged = (bounds) => {
+        postToParent({ type: "cgs:depth-bounds-changed", startFrac: bounds[0], endFrac: bounds[1] });
+      };
+      v.hooks.onProjectionChanged = (info) => {
+        postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
+      };
+      v.hooks.onColorbarAutoRangeChanged = (info) => {
+        postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
+      };
+    }
     if (pendingCameraPreset) {
       const queued = pendingCameraPreset;
       pendingCameraPreset = null;
@@ -3252,13 +4315,42 @@ window.addEventListener("message", (ev) => {
     requestAnimationFrame(() => {
       document.documentElement.classList.remove("theme-switching");
       viewer?.tfEditor?.redraw?.();
+      if (currentRenderMode !== "clipmap" && superresLastFrame) {
+        paintSuperresFrame(superresLastFrame);
+      }
       if (parcelState.active || parcelState.emphasis > 0.005) {
         syncParcelWebGL(true);
         updateParcelOverlayDOM();
       }
     });
+  } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
+    setRenderMode(msg.mode, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:camera-preset") {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:set-depth-bounds") {
+    const s = Number.isFinite(Number(msg.startFrac)) ? Number(msg.startFrac)
+      : Number.isFinite(Number(msg.near)) ? Number(msg.near)
+      : Array.isArray(msg.bounds) ? Number(msg.bounds[0]) : 0;
+    const e = Number.isFinite(Number(msg.endFrac)) ? Number(msg.endFrac)
+      : Number.isFinite(Number(msg.far)) ? Number(msg.far)
+      : Array.isArray(msg.bounds) ? Number(msg.bounds[1]) : 1;
+    viewer?.setDepthBounds?.(s, e);
+  } else if (msg.type === "cgs:set-projection") {
+    if (typeof msg.mode === "string") viewer?.setProjectionMode?.(msg.mode);
+    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+  } else if (msg.type === "cgs:set-fov") {
+    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+  } else if (msg.type === "cgs:colorbar-autorange") {
+    viewer?.setColorbarAutoRange?.({
+      auto: msg.auto,
+      sigmaClip: msg.sigmaClip,
+      smooth: msg.smooth,
+      snap: msg.snap,
+    });
+  } else if (msg.type === "cgs:set-roi-mode") {
+    setRoiMode(Boolean(msg.active), { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs:select-roi") {
+    handleProgrammaticRoiSelect(msg);
   } else if (msg.type === "cgs:aim-ray-pick") {
     handleProgrammaticAimPick(msg);
   } else if (msg.type === "cgs-highlight-velocity") {
@@ -3354,6 +4446,9 @@ window.addEventListener("message", (ev) => {
 
 window.addEventListener("resize", () => {
   viewer?.resize?.();
+  if (currentRenderMode !== "clipmap") {
+    scheduleSuperresRender(SUPERRES_SETTLE_MS);
+  }
   if (parcelState.active || parcelState.emphasis > 0.005) {
     syncParcelWebGL(false);
     updateParcelOverlayDOM();

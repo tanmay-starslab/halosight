@@ -10,6 +10,60 @@ const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
 export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
+export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
+export type ProjectionMode = 'persp' | 'ortho';
+
+export interface DepthBounds {
+  startFrac: number;
+  endFrac: number;
+}
+
+export interface ColorbarAutoRangeOptions {
+  auto?: boolean;
+  sigmaClip?: boolean;
+  smooth?: boolean;
+  snap?: boolean;
+}
+
+export interface RoiPixelStats {
+  sampleCount: number;
+  nonBgCount: number;
+  min: number;
+  max: number;
+  mean: number;
+  std: number;
+  p16: number;
+  p50: number;
+  p84: number;
+  sigmaClipMean: number;
+  sigmaClipStd: number;
+  bins: number[];
+  fieldLo: number;
+  fieldHi: number;
+  fieldMean: number;
+  fieldP50: number;
+  fieldP16: number;
+  fieldP84: number;
+}
+
+export interface RoiSelectionResult {
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  nx0: number;
+  ny0: number;
+  nx1: number;
+  ny1: number;
+  widthKpc?: number;
+  heightKpc?: number;
+  depthBounds?: [number, number];
+  projection?: ProjectionMode;
+  fov?: number;
+  field?: string;
+  mode?: string;
+  stats?: RoiPixelStats;
+}
 
 export interface RayPickResult {
   nx: number;
@@ -36,109 +90,104 @@ function ensureCameraPresetStyles(): void {
   const style = document.createElement('style');
   style.id = CAM_PRESET_STYLE_ID;
   style.textContent = `
-/* Jakob's Law Left-Edge Vertical Camera Preset Rail — aligns cleanly at left: 12px with #v3d-left-rail (width: 44px) */
-.viewport-root.local3d-viewport-root .cgs-cam-preset-pill {
-  position: absolute !important;
-  left: 12px !important;
-  bottom: 14px !important;
-  top: auto !important;
-  right: auto !important;
-  z-index: 15 !important;
-  box-sizing: border-box !important;
-  width: 44px !important;
-  display: flex !important;
-  flex-direction: column !important;
-  align-items: center !important;
-  gap: 3px !important;
-  padding: 3px 2px !important;
-  border-radius: 13px !important;
-  background: rgba(14, 14, 17, 0.80) !important;
-  backdrop-filter: blur(22px) saturate(165%) !important;
-  -webkit-backdrop-filter: blur(22px) saturate(165%) !important;
-  border: 1px solid rgba(255, 255, 255, 0.12) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 12px 32px rgba(0, 0, 0, 0.50) !important;
-  pointer-events: auto !important;
-  opacity: 1 !important;
-  transform: none !important;
-  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+.cgs-cam-preset-pill {
+  position: absolute;
+  left: 12px;
+  top: 246px;
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 48px;
+  box-sizing: border-box;
+  gap: 3px;
+  padding: 5px 4px;
+  border-radius: 12px;
+  background: rgba(14, 14, 17, 0.78);
+  backdrop-filter: blur(20px) saturate(165%);
+  -webkit-backdrop-filter: blur(20px) saturate(165%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 8px 24px rgba(0, 0, 0, 0.44);
+  pointer-events: auto;
+  transition: opacity 160ms ease, transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-pill {
-  background: rgba(250, 250, 248, 0.88) !important;
-  border-color: rgba(24, 24, 27, 0.14) !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.94), 0 12px 28px rgba(24, 24, 27, 0.16) !important;
+[data-theme="light"] .cgs-cam-preset-pill {
+  background: rgba(250, 250, 248, 0.86);
+  border-color: rgba(24, 24, 27, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 8px 22px rgba(24, 24, 27, 0.14);
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-pill.drawer-narrow-hidden {
-  opacity: 0 !important;
-  pointer-events: none !important;
-  transform: translateX(-6px) !important;
+.cgs-cam-preset-pill.drawer-narrow-hidden {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-4px);
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-btn {
-  appearance: none !important;
-  box-sizing: border-box !important;
-  width: 38px !important;
-  height: 28px !important;
-  padding: 0 2px !important;
-  border-radius: 8px !important;
-  border: 1px solid transparent !important;
-  background: transparent !important;
-  color: #d4d4d8 !important;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif !important;
-  font-size: 11.5px !important;
-  font-weight: 600 !important;
-  line-height: 1 !important;
-  letter-spacing: -0.01em !important;
-  white-space: nowrap !important;
-  cursor: pointer !important;
-  display: inline-flex !important;
-  align-items: center !important;
-  justify-content: center !important;
+.cgs-cam-preset-btn {
+  appearance: none;
+  height: 28px;
+  width: 100%;
+  padding: 0;
+  box-sizing: border-box;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: #d4d4d8;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.005em;
+  white-space: nowrap;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   transition:
     background-color 140ms ease,
     color 140ms ease,
     border-color 140ms ease,
-    transform 100ms ease !important;
+    transform 100ms ease;
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn {
-  color: #3f3f46 !important;
+[data-theme="light"] .cgs-cam-preset-btn {
+  color: #3f3f46;
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:hover {
-  background: rgba(255, 255, 255, 0.10) !important;
-  color: #f4f4f5 !important;
+.cgs-cam-preset-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f4f4f5;
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn:hover {
-  background: rgba(24, 24, 27, 0.07) !important;
-  color: #18181b !important;
+[data-theme="light"] .cgs-cam-preset-btn:hover {
+  background: rgba(24, 24, 27, 0.06);
+  color: #18181b;
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:active {
-  transform: scale(0.95) !important;
+.cgs-cam-preset-btn:active {
+  transform: scale(0.96);
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-btn.active {
-  background: rgba(217, 164, 65, 0.18) !important;
-  border-color: rgba(217, 164, 65, 0.46) !important;
-  color: #e8c373 !important;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08) !important;
+.cgs-cam-preset-btn.active {
+  background: rgba(217, 164, 65, 0.18);
+  border-color: rgba(217, 164, 65, 0.44);
+  color: #e8c373;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn.active {
-  background: rgba(184, 132, 32, 0.15) !important;
-  border-color: rgba(184, 132, 32, 0.46) !important;
-  color: #7a520c !important;
+[data-theme="light"] .cgs-cam-preset-btn.active {
+  background: rgba(184, 132, 32, 0.14);
+  border-color: rgba(184, 132, 32, 0.42);
+  color: #8c6212;
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-btn:focus-visible {
-  outline: 2px solid rgba(217, 164, 65, 0.82) !important;
-  outline-offset: 2px !important;
+.cgs-cam-preset-btn:focus-visible {
+  outline: 2px solid rgba(217, 164, 65, 0.80);
+  outline-offset: 2px;
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-btn:focus-visible {
-  outline-color: rgba(154, 101, 8, 0.82) !important;
+[data-theme="light"] .cgs-cam-preset-btn:focus-visible {
+  outline-color: rgba(154, 101, 8, 0.80);
 }
-.viewport-root.local3d-viewport-root .cgs-cam-preset-sep {
-  width: 22px !important;
-  height: 1px !important;
-  background: rgba(255, 255, 255, 0.14) !important;
-  margin: 2px 0 !important;
-  flex-shrink: 0 !important;
+.cgs-cam-preset-sep {
+  width: 22px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 2px auto;
+  flex-shrink: 0;
 }
-[data-theme="light"] .viewport-root.local3d-viewport-root .cgs-cam-preset-sep {
-  background: rgba(24, 24, 27, 0.14) !important;
+[data-theme="light"] .cgs-cam-preset-sep {
+  background: rgba(24, 24, 27, 0.12);
 }
 `;
   document.head.appendChild(style);
@@ -167,12 +216,20 @@ export class Viewport3D {
   private ignoreNextOrbitSync = false;
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private pendingCameraPreset: CameraPreset | null = null;
+  private pendingDepthBounds: DepthBounds | null = null;
+  private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
+  private pendingFov: number | null = null;
+  private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
+  private pendingRoiMode: boolean | null = null;
   private activeCameraPreset: CameraPreset | null = null;
+  private pendingRenderMode: RenderMode | null = null;
+  private activeRenderMode: RenderMode = 'clipmap';
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
+  private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
@@ -184,6 +241,12 @@ export class Viewport3D {
   >();
   private onMessageBound: (ev: MessageEvent) => void;
   private onHighlightVelocityBound: (ev: Event) => void;
+  private onDepthBoundsEventBound: (ev: Event) => void;
+  private onProjectionEventBound: (ev: Event) => void;
+  private onFovEventBound: (ev: Event) => void;
+  private onColorbarAutoRangeEventBound: (ev: Event) => void;
+  private onRoiModeEventBound: (ev: Event) => void;
+  private onSelectRoiEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -196,6 +259,48 @@ export class Viewport3D {
 
     this.onHighlightVelocityBound = (ev: Event) => this.handleVelocityHighlightEvent(ev);
     window.addEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
+
+    this.onDepthBoundsEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ startFrac?: number; endFrac?: number; near?: number; far?: number } | null>).detail;
+      if (!d) return;
+      const s = Number.isFinite(Number(d.startFrac)) ? Number(d.startFrac) : Number(d.near ?? 0);
+      const e = Number.isFinite(Number(d.endFrac)) ? Number(d.endFrac) : Number(d.far ?? 1);
+      this.setDepthBounds(s, e);
+    };
+    window.addEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
+
+    this.onProjectionEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ mode?: string; fov?: number } | null>).detail;
+      if (!d || typeof d.mode !== 'string') return;
+      const mode: ProjectionMode = d.mode === 'ortho' || d.mode === 'orthographic' ? 'ortho' : 'persp';
+      this.setProjection(mode, Number.isFinite(Number(d.fov)) ? Number(d.fov) : undefined);
+    };
+    window.addEventListener('cgs:set-projection', this.onProjectionEventBound);
+
+    this.onFovEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ fov?: number } | null>).detail;
+      if (d && Number.isFinite(Number(d.fov))) this.setFov(Number(d.fov));
+    };
+    window.addEventListener('cgs:set-fov', this.onFovEventBound);
+
+    this.onColorbarAutoRangeEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<ColorbarAutoRangeOptions | null>).detail;
+      if (d) this.setColorbarAutoRange(d);
+    };
+    window.addEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
+
+    this.onRoiModeEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ active?: boolean } | null>).detail;
+      if (d && typeof d.active === 'boolean') this.setRoiMode(d.active);
+    };
+    window.addEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
+
+    this.onSelectRoiEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ nx0?: number; ny0?: number; nx1?: number; ny1?: number } | null>).detail;
+      if (!d) return;
+      this.selectRoi(Number(d.nx0 ?? -0.25), Number(d.ny0 ?? -0.25), Number(d.nx1 ?? 0.25), Number(d.ny1 ?? 0.25));
+    };
+    window.addEventListener('cgs:select-roi', this.onSelectRoiEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -340,16 +445,14 @@ export class Viewport3D {
     const pill = document.createElement('div');
     pill.className = 'cgs-cam-preset-pill';
     pill.setAttribute('role', 'toolbar');
-    pill.setAttribute('aria-orientation', 'vertical');
     pill.setAttribute('aria-label', '3D camera presets');
     pill.setAttribute('data-camera-preset-pill', '');
-    pill.setAttribute('data-camera-presets', '');
 
     const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
-      { preset: 'face-on', label: 'Face', title: 'Face-on view (disk normal) (1)' },
-      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (90° inclination) (2)' },
-      { preset: 'iso', label: 'Iso', title: 'Isometric 35°/45° view (3)' },
-      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 / R)', sepBefore: true },
+      { preset: 'face-on', label: 'Face', title: 'Face-on view (1)' },
+      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (2)' },
+      { preset: 'iso', label: 'Iso', title: 'Isometric view (3)' },
+      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 or R)', sepBefore: true },
     ];
 
     for (const spec of specs) {
@@ -389,13 +492,13 @@ export class Viewport3D {
   }
 
   private updatePresetPillVisibility(): void {
-    this.el.dataset.drawerOpen = String(this.drawerOpen);
     if (!this.presetPillEl) return;
-    // Left camera preset rail (left: 12px, width: 44px) never collides with the left drawer (left: 62px);
-    // only hide if the 3D viewport is extremely short (< 410px) so it never touches the top-left tool rail.
+    // Left-docked camera rail (left: 12px, width: 48px) always clears the left-docked
+    // controls drawer (left: 68px); hide only if viewport height cannot fit the vertical rail.
     const height = this.el.clientHeight || 0;
-    const hideForShortStage = height > 0 && height < 410;
-    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForShortStage);
+    const hideForTinyHeight = height > 0 && height < 390;
+    this.presetPillEl.dataset.drawerOpen = String(this.drawerOpen);
+    this.presetPillEl.classList.toggle('drawer-narrow-hidden', hideForTinyHeight);
   }
 
   private scheduleReload(): void {
@@ -464,6 +567,36 @@ export class Viewport3D {
       const preset = this.pendingCameraPreset;
       this.pendingCameraPreset = null;
       this.post({ type: 'cgs:camera-preset', preset, silent: true });
+    }
+    if (this.pendingRenderMode || this.activeRenderMode !== 'clipmap') {
+      const renderMode = this.pendingRenderMode ?? this.activeRenderMode;
+      this.pendingRenderMode = null;
+      this.post({ type: 'cgs:set-render-mode', mode: renderMode, silent: true });
+    }
+    if (this.pendingDepthBounds) {
+      const db = this.pendingDepthBounds;
+      this.pendingDepthBounds = null;
+      this.post({ type: 'cgs:set-depth-bounds', startFrac: db.startFrac, endFrac: db.endFrac });
+    }
+    if (this.pendingProjection) {
+      const proj = this.pendingProjection;
+      this.pendingProjection = null;
+      this.post({ type: 'cgs:set-projection', mode: proj.mode, fov: proj.fov });
+    }
+    if (this.pendingFov !== null) {
+      const fov = this.pendingFov;
+      this.pendingFov = null;
+      this.post({ type: 'cgs:set-fov', fov });
+    }
+    if (this.pendingColorbarAutoRange) {
+      const cb = this.pendingColorbarAutoRange;
+      this.pendingColorbarAutoRange = null;
+      this.post({ type: 'cgs:colorbar-autorange', ...cb });
+    }
+    if (this.pendingRoiMode !== null) {
+      const active = this.pendingRoiMode;
+      this.pendingRoiMode = null;
+      this.post({ type: 'cgs:set-roi-mode', active, silent: true });
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
@@ -613,7 +746,69 @@ export class Viewport3D {
     } else if (msg.type === 'cgs-drawer-state') {
       this.drawerOpen = Boolean(msg.open);
       this.updatePresetPillVisibility();
+    } else if (msg.type === 'cgs-render-mode-state') {
+      const rm = msg.mode;
+      if (rm === 'clipmap' || rm === 'voronoi' || rm === 'slice') {
+        this.activeRenderMode = rm;
+      }
+    } else if (msg.type === 'cgs:roi-selected') {
+      const nx0 = Number(msg.nx0);
+      const ny0 = Number(msg.ny0);
+      const nx1 = Number(msg.nx1);
+      const ny1 = Number(msg.ny1);
+      if (Number.isFinite(nx0) && Number.isFinite(ny0) && Number.isFinite(nx1) && Number.isFinite(ny1)) {
+        const roi: RoiSelectionResult = {
+          x0: Number(msg.x0) || 0,
+          y0: Number(msg.y0) || 0,
+          x1: Number(msg.x1) || 0,
+          y1: Number(msg.y1) || 0,
+          nx0,
+          ny0,
+          nx1,
+          ny1,
+          widthKpc: Number.isFinite(Number(msg.widthKpc)) ? Number(msg.widthKpc) : undefined,
+          heightKpc: Number.isFinite(Number(msg.heightKpc)) ? Number(msg.heightKpc) : undefined,
+          depthBounds: Array.isArray(msg.depthBounds) && msg.depthBounds.length === 2
+            ? [Number(msg.depthBounds[0]) || 0, Number(msg.depthBounds[1]) || 1]
+            : undefined,
+          projection: msg.projection === 'ortho' ? 'ortho' : 'persp',
+          fov: Number.isFinite(Number(msg.fov)) ? Number(msg.fov) : undefined,
+          field: typeof msg.field === 'string' ? msg.field : undefined,
+          mode: typeof msg.mode === 'string' ? msg.mode : undefined,
+          stats: msg.stats && typeof msg.stats === 'object' ? (msg.stats as RoiPixelStats) : undefined,
+        };
+        for (const cb of this.roiListeners) {
+          try {
+            cb(roi);
+          } catch {
+            // isolate ROI listeners
+          }
+        }
+        window.dispatchEvent(new CustomEvent<RoiSelectionResult>('cgs:roi-selected', { detail: roi }));
+      }
+    } else if (
+      msg.type === 'cgs:roi-mode-state' ||
+      msg.type === 'cgs:depth-bounds-changed' ||
+      msg.type === 'cgs:projection-changed' ||
+      msg.type === 'cgs:colorbar-autorange-changed'
+    ) {
+      window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
     }
+  }
+
+  setRenderMode(mode: RenderMode): void {
+    if (mode !== 'clipmap' && mode !== 'voronoi' && mode !== 'slice') return;
+    this.activeRenderMode = mode;
+    if (!this.iframeReady) {
+      this.pendingRenderMode = mode;
+      return;
+    }
+    this.pendingRenderMode = null;
+    this.post({ type: 'cgs:set-render-mode', mode });
+  }
+
+  getRenderMode(): RenderMode {
+    return this.activeRenderMode;
   }
 
   setCameraPreset(preset: CameraPreset): void {
@@ -635,6 +830,68 @@ export class Viewport3D {
     return () => {
       this.rayPickListeners.delete(cb);
     };
+  }
+
+  onRoiSelected(cb: (roi: RoiSelectionResult) => void): () => void {
+    this.roiListeners.add(cb);
+    return () => {
+      this.roiListeners.delete(cb);
+    };
+  }
+
+  setDepthBounds(startFrac: number, endFrac: number): void {
+    const s = Math.max(0, Math.min(0.99, Number.isFinite(startFrac) ? startFrac : 0));
+    const e = Math.max(s + 0.01, Math.min(1, Number.isFinite(endFrac) ? endFrac : 1));
+    if (!this.iframeReady) {
+      this.pendingDepthBounds = { startFrac: s, endFrac: e };
+      return;
+    }
+    this.pendingDepthBounds = null;
+    this.post({ type: 'cgs:set-depth-bounds', startFrac: s, endFrac: e });
+  }
+
+  setProjection(mode: ProjectionMode, fov?: number): void {
+    const next: ProjectionMode = mode === 'ortho' ? 'ortho' : 'persp';
+    const nextFov = fov !== undefined && Number.isFinite(fov) ? Math.max(15, Math.min(90, fov)) : undefined;
+    if (!this.iframeReady) {
+      this.pendingProjection = { mode: next, fov: nextFov };
+      return;
+    }
+    this.pendingProjection = null;
+    this.post({ type: 'cgs:set-projection', mode: next, ...(nextFov !== undefined ? { fov: nextFov } : {}) });
+  }
+
+  setFov(fov: number): void {
+    const v = Math.max(15, Math.min(90, Number.isFinite(fov) ? fov : 22));
+    if (!this.iframeReady) {
+      this.pendingFov = v;
+      return;
+    }
+    this.pendingFov = null;
+    this.post({ type: 'cgs:set-fov', fov: v });
+  }
+
+  setColorbarAutoRange(opts: ColorbarAutoRangeOptions): void {
+    if (!this.iframeReady) {
+      this.pendingColorbarAutoRange = { ...opts };
+      return;
+    }
+    this.pendingColorbarAutoRange = null;
+    this.post({ type: 'cgs:colorbar-autorange', ...opts });
+  }
+
+  setRoiMode(active: boolean): void {
+    const next = Boolean(active);
+    if (!this.iframeReady) {
+      this.pendingRoiMode = next;
+      return;
+    }
+    this.pendingRoiMode = null;
+    this.post({ type: 'cgs:set-roi-mode', active: next });
+  }
+
+  selectRoi(nx0: number, ny0: number, nx1: number, ny1: number): void {
+    this.post({ type: 'cgs:select-roi', nx0, ny0, nx1, ny1 });
   }
 
   captureFrameDataUrl(timeoutMs = 2500): Promise<string | null> {
@@ -697,9 +954,22 @@ export class Viewport3D {
     this.postRaw({ type: 'cgs-cancel-load', loadId: this.activeLoadId });
     window.removeEventListener('message', this.onMessageBound);
     window.removeEventListener('cgs:highlight-velocity', this.onHighlightVelocityBound);
+    window.removeEventListener('cgs:set-depth-bounds', this.onDepthBoundsEventBound);
+    window.removeEventListener('cgs:set-projection', this.onProjectionEventBound);
+    window.removeEventListener('cgs:set-fov', this.onFovEventBound);
+    window.removeEventListener('cgs:colorbar-autorange', this.onColorbarAutoRangeEventBound);
+    window.removeEventListener('cgs:set-roi-mode', this.onRoiModeEventBound);
+    window.removeEventListener('cgs:select-roi', this.onSelectRoiEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
+    this.pendingDepthBounds = null;
+    this.pendingProjection = null;
+    this.pendingFov = null;
+    this.pendingColorbarAutoRange = null;
+    this.pendingRoiMode = null;
     this.activeCameraPreset = null;
+    this.pendingRenderMode = null;
+    this.activeRenderMode = 'clipmap';
     this.drawerOpen = false;
     for (const [, entry] of this.pendingCaptures) {
       window.clearTimeout(entry.timer);
@@ -708,6 +978,7 @@ export class Viewport3D {
     this.pendingCaptures.clear();
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
+    this.roiListeners.clear();
     this.telemetrySubscribed = false;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;

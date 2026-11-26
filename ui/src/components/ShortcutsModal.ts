@@ -21,8 +21,10 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     title: 'Navigation',
     items: [
       { keys: ['⌘K', 'Ctrl+K'], description: 'Command Palette' },
-      { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward' },
+      { keys: ['\\', '⌘B'], description: 'Toggle Object Sidebar' },
+      { keys: ['Alt+1', 'Alt+2', 'Alt+3'], description: 'Split / 3D / Spectra Layout' },
       { keys: ['[', ']'], description: 'Prev / Next Sightline' },
+      { keys: ['Alt+←', 'Alt+→'], description: 'History Back / Forward' },
       { keys: ['Shift+1..4'], description: 'Switch Scale (ISM/CGM/ICM/IGM)' },
     ],
   },
@@ -30,8 +32,12 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'camera',
     title: '3D Camera & Ray',
     items: [
-      { keys: ['1', '2', '3', '0'], description: 'Face-on / Edge-on / Iso / Reset' },
+      { keys: ['1', '2', '3', '0'], description: '3D Camera Presets (Face/Edge/Iso/Reset)' },
+      { keys: ['R'], description: 'Re-center 3D Camera' },
+      { keys: ['O'], description: 'Toggle Auto-Orbit' },
+      { keys: ['H'], description: 'Hands-Free Head & Hand' },
       { keys: ['Shift+Click'], description: 'Aim 3D Sightline' },
+      { keys: ['B', 'Alt+Drag'], description: '3D ROI Probe & n×n Bundle' },
       { keys: ['Drag', 'Scroll'], description: 'Orbit & Zoom' },
     ],
   },
@@ -39,8 +45,11 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'spectra',
     title: 'Spectra & Analysis',
     items: [
-      { keys: ['p'], description: 'Pin / Clear Comparison Ref' },
-      { keys: ['f'], description: 'Bookmark Favorite Halo' },
+      { keys: ['V'], description: 'Grid / Stack Spectra' },
+      { keys: ['Shift+Drag'], description: 'EW Caliper in Ion Zoom' },
+      { keys: ['←', '→'], description: 'Blink Ions in Ion Zoom' },
+      { keys: ['P'], description: 'Pin / Clear Comparison Ref' },
+      { keys: ['F'], description: 'Bookmark Favorite Halo' },
       { keys: ['Click Ion'], description: 'Open High-Res Voigt Zoom' },
     ],
   },
@@ -48,10 +57,13 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'studio',
     title: 'Studio & Export',
     items: [
-      { keys: ['e'], description: 'Export Studio & Session' },
-      { keys: ['t'], description: 'Dark / Light Theme' },
+      { keys: ['A'], description: 'Ask Cosmic Gas Studio (Chat)' },
+      { keys: ['E'], description: 'Export Studio & Session' },
+      { keys: ['T'], description: 'Dark / Light Theme' },
+      { keys: ['L'], description: 'Copy Shareable Link' },
+      { keys: ['⌘O'], description: 'Open Local HDF5 Snapshot' },
       { keys: ['?'], description: 'Keyboard Shortcuts' },
-      { keys: ['Esc'], description: 'Close Active Modal' },
+      { keys: ['Esc'], description: 'Close Active Modal / Drawer' },
     ],
   },
 ] as const;
@@ -91,7 +103,7 @@ function ensureShortcutsModalStyles(): void {
       padding: 20px;
     }
     .shortcuts-card {
-      width: min(700px, calc(100vw - 32px));
+      width: min(760px, calc(100vw - 32px));
       max-height: calc(100vh - 40px);
       background: var(--bg-glass-strong);
       backdrop-filter: var(--glass-blur);

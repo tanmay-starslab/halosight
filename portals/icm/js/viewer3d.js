@@ -420,6 +420,11 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3tf #v3-tf-g-o{white-space:nowrap;font-size:10px}
 .v3tf-g{display:grid;grid-template-columns:1fr 1fr;gap:6px;min-width:0}.v3tf-g input{width:100%;min-width:0;margin:0}
 /* ux4 pivot: View card "centre" row (galaxy | ray) and the kpc expander (x y z go) */
+.v3c-range-row{grid-template-columns:62px minmax(0,1fr)}
+.v3c-range-btns{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px}
+.v3c-range-btns .v3c-btn{height:26px;font-size:11.5px;padding:0 3px}
+.v3c-proj-row{margin-top:8px}.v3c-proj-row>.v3c-proj-btns{grid-column:2/4;display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.v3c-proj-btns .v3c-btn{height:27px}
 .v3c-pvrow{margin-top:8px}.v3c-pvrow>.v3c-pvb{grid-column:2/4;grid-template-columns:1fr 1fr}
 .v3c-pvxyz{grid-template-columns:repeat(3,minmax(0,1fr)) 44px;margin-top:4px}
 .v3c-pvxyz input{height:28px;border:1px solid var(--cg-edge);border-radius:8px;background:var(--cg-well);color:inherit;font:12px var(--mono,ui-monospace,monospace);padding:0 6px}
@@ -500,6 +505,8 @@ function stub(msg, frame) {
   const note = (host, text, cls) => { const p = document.createElement("p"); p.className = cls; p.textContent = text; host.appendChild(p); made.push(p); return p; };
   const v = {webgl2: false, message: msg, frame, hooks: {}, setSpecies: async () => false, setPreset: () => false, setTransfer: no, setLines: no, select: no,
     refreshLines: no, resize: no, render: no, setMode: () => false, setStars: no, setGuides: no, toggleFullscreen: async () => false, dock: () => false, docked: null,
+    setDepthBounds: () => [0, 1], setProjectionMode: () => "persp", setFov: () => FOV, setColorbarAutoRange: () => ({}),
+    depthBounds: [0, 1], projectionMode: "persp", fov: FOV, hVis: () => 100,
     levels: () => ({gas: {}, stars: {}}), gpuBytes: () => 0, stats: {},
     getSceneSnapshot: () => ({}), applySceneSnapshot: async () => false,
     exportPNG: async () => null, exportSVG: async () => null, exportPDF: async () => null, exportHTML: async () => null, exportJSON: async () => null,
@@ -636,6 +643,7 @@ async function create(app, opts = {}) {
         <span class="k">Velocity</span><div class="v3c-seg vel">${SPEC.filter(x => x.group === "vel").map(x => radio(x, "v3-species")).join("")}</div></div>
       <div class="v3c-row" id="v3-lo-row"><label for="v3-lo">low</label><input id="v3-lo" type="range" step="0.1" data-tip="Bottom of the colour scale, log10 of the field"><output id="v3-lo-o" for="v3-lo"></output></div>
       <div class="v3c-row" id="v3-hi-row"><label for="v3-hi">high</label><input id="v3-hi" type="range" step="0.1" data-tip="Top of the colour scale, log10 of the field"><output id="v3-hi-o" for="v3-hi"></output></div>
+      <div class="v3c-row v3c-range-row" id="v3-range-row"><span class="lab">range</span><div class="v3c-range-btns"><button type="button" class="v3c-btn" id="v3-range-auto" data-v3d-range-auto aria-pressed="false" data-tip="Auto-range colour scale from active scalar volume percentiles">Auto</button><button type="button" class="v3c-btn" id="v3-range-sigmaclip" data-v3d-range-sigmaclip aria-pressed="false" data-tip="Iterative 3-sigma clipped colour scale bounds">3σ Clip</button><button type="button" class="v3c-btn" id="v3-range-smooth" data-v3d-range-smooth aria-pressed="false" data-tip="Smooth EMA auto-range (instantly snaps when active field changes)">Smooth</button></div></div>
       <div class="v3c-row" id="v3-vw-row" hidden><label for="v3-vw">window</label><input id="v3-vw" type="range" step="10" data-tip="Velocity range of the colour scale, km/s; beyond it colours saturate"><output id="v3-vw-o" for="v3-vw"></output></div>
       <div class="v3c-row" id="v3-weight-row" hidden><label for="v3-weight">weight</label><select id="v3-weight" data-tip="Density that weights the velocities: all gas or one ion"></select></div>
       <div class="v3c-row" id="v3-cmap-row"><label for="v3-cmap">colours</label><select id="v3-cmap" data-tip="Colour map of the field"></select></div></section>
@@ -644,6 +652,10 @@ async function create(app, opts = {}) {
         <button type="button" class="v3c-btn" data-p="sightline" data-tip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tip="Default camera view (R)">Reset</button></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tip="Axis the orbit turns around"><option value="auto">auto</option><option value="spin">rotation axis</option><option value="major">major axis</option><option value="minor">minor axis</option></select></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="1" max="45" step="1" value="20" data-tip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
+      <div class="v3c-row v3c-proj-row" id="v3-proj-row"><span class="lab">camera</span><div class="v3c-proj-btns"><button type="button" class="v3c-btn" id="v3-proj-persp" data-v3d-proj="persp" aria-pressed="true" data-tip="Perspective camera projection">Persp</button><button type="button" class="v3c-btn" id="v3-proj-ortho" data-v3d-proj="ortho" aria-pressed="false" data-tip="Zero-parallax orthographic camera projection">Ortho</button></div></div>
+      <div class="v3c-row" id="v3-fov-row"><label for="v3-fov">FOV</label><input id="v3-fov" data-v3d-fov type="range" min="15" max="90" step="1" value="${FOV}" data-tip="Perspective vertical field of view (15 to 90 degrees)"><output id="v3-fov-o" for="v3-fov">${FOV}°</output></div>
+      <div class="v3c-row" id="v3-depth-near-row"><label for="v3-depth-near">near</label><input id="v3-depth-near" data-v3d-depth-near type="range" min="0" max="0.99" step="0.01" value="0" data-tip="Near depth-slab clip fraction along ray (0% to 99%)"><output id="v3-depth-near-o" for="v3-depth-near">0%</output></div>
+      <div class="v3c-row" id="v3-depth-far-row"><label for="v3-depth-far">far</label><input id="v3-depth-far" data-v3d-depth-far type="range" min="0.01" max="1" step="0.01" value="1" data-tip="Far depth-slab clip fraction along ray (1% to 100%)"><output id="v3-depth-far-o" for="v3-depth-far">100%</output></div>
       <div class="v3c-pair"><button type="button" class="v3c-btn v3c-wide" id="v3-fs" aria-pressed="false" data-tip="Fill the screen with the 3D view (Shift+F)"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg><span>Fullscreen</span></button>
       ${(t => `<button type="button" class="v3c-btn v3c-wide" id="v3-head" data-testid="v3-head" aria-pressed="false" data-tip="${t ? "Head, hands or tilt." : "Head steers, hands act."} Your camera video stays on your device."><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/></svg><span>Hands-free</span></button>`)(matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches)}</div>
       <div class="v3c-pair v3c-save-row"><button type="button" class="v3c-btn v3c-wide" id="v3-save-open" aria-haspopup="dialog" aria-controls="v3-save-pop" aria-expanded="false" data-tip="Save publication PNG, vector SVG or PDF, or HTML snapshot"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2v7.6M4.8 6.8 8 10l3.2-3.2M2.8 13.2h10.4"/></svg><span>Save view</span></button>
@@ -732,7 +744,10 @@ async function create(app, opts = {}) {
   };
   const camNear = H0 === 400 ? (manifest?.levels?.L3 ? 0.05 : 0.5) : Math.max(1e-4, 1e-4 * finestHalf);
   const camFar = H0 === 400 ? 20000 : Math.max(50 * H0, 20000);
-  const scene = new T.Scene(), volScene = new T.Scene(), camera = new T.PerspectiveCamera(FOV, 1, camNear, camFar);
+  const scene = new T.Scene(), volScene = new T.Scene();
+  const perspCam = new T.PerspectiveCamera(FOV, 1, camNear, camFar);
+  const orthoCam = new T.OrthographicCamera(-100, 100, 100, -100, -camFar, camFar);
+  let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
   const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
   controls.minDistance = H0 === 400 ? 0.4 : 0.25 * finestHalf; controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
   controls.zoomSpeed = 1.2; controls.keys = {};
@@ -997,15 +1012,18 @@ vec3 starAt(vec3 p, int l) {`)
   let BUDGET = (lowTier ? 128 : mobile ? 192 : 448) * 1e6;
   let hostErr = null, useMovingExact = true, calibrated = "";
   const keyOf = (kind, k, L) => `${kind}|${k || ""}|${L}`;
-  const hVis = () => camera.position.distanceTo(controls.target) * Math.tan(camera.fov * Math.PI / 360);
+  const hVis = () => projMode === "ortho"
+    ? Math.max(1e-4, orthoCam.top / Math.max(orthoCam.zoom || 1, 1e-4))
+    : camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360);
   /* final: footprint ratios of L1/L2/S1/S2 for viewPlan, as the shader's lodLevel computes them (voxel / (C * kpc per
      drawing-buffer pixel)), at the point of each level's box nearest the camera */
   function ratios(k) {
-    const bufH = Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(camera.fov * Math.PI / 360) / bufH;
+    const bufH = Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
+    const fpOrtho = (2 * hVis()) / bufH;
     const c = camera.position, cd = [c.dot(Xv), c.dot(Yv), c.dot(Lv)], cg = lodField(k), out = {};
     for (const [L, C] of [["L1", cg], ["L2", cg], ["L3", cg], ["L4", cg], ["S1", LOD_C.stars], ["S2", LOD_C.stars], ["S3", LOD_C.stars], ["S4", LOD_C.stars]]) {
       const hh = half(L), n = manifest?.levels?.[L]?.n || 256, d = Math.max(0.1, Math.hypot(...cd.map(x => x - Math.max(-hh, Math.min(hh, x)))));
-      out[L] = (2 * hh / n) / (C * pxAng * d); }
+      out[L] = (2 * hh / n) / (C * (projMode === "ortho" ? fpOrtho : pxAng * d)); }
     return out; }
   /* final (cold first load): the keys the current view uses, in load priority (vizdata.viewPlan): field L0 (+ nH weights for
      T / Z), L1, the star level, then L2 / S2 / S0 only when the view resolves them; other fields only once selected */
@@ -1365,6 +1383,8 @@ vec3 starAt(vec3 p, int l) {`)
       for (;;) { try { await ensure(); break; } catch (x) { if (!(x?.cancelled && tok === loadTok)) throw x; } }
       if (tok !== loadTok) return false;
       species = k; if (vel) boundW = velW; bindAll(); if (!vel) freeVel(); syncTfInputs(); applyTf(); tfUrl();
+      if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true});
+      else { const fk = activeFieldKey(), sCur = fieldTf(species); rangeState.lastFieldKey = fk; rangeState.emaLo = sCur.lo; rangeState.emaHi = sCur.hi; }
       const gl = renderer.getContext(), t1 = performance.now(); draw(true); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
       stats.firstFrameMs = performance.now() - t1; stats.firstBindMs = t1 - t0; stats.firstFrameAt ??= Math.round(performance.now());
       if (toInteg) { const m = `${lab(k)} shown${modeNote}.`; say(m, false, true); setTimeout(() => { if (msgEl.textContent === m) say(""); }, 5000); } else say(""); announce(`${lab(k)} shown${modeNote}`); hostErr = null; lodStatus(); thumbLabel(); spinKick();
@@ -1393,7 +1413,7 @@ vec3 starAt(vec3 p, int l) {`)
       if (isEmisLineMode(species) && !GAS_L.some(L => TEX.has(keyOf("emis", emisLine, L)))) {
         say(`computing ${EMIS_LINE_LABEL[emisLine] || emisLine} (CLOUDY c17.03)…`, false, false, "", true);
       }
-      ensure().then(() => { bindAll(); applyTf(); clearProg(); }).catch(() => {});
+      ensure().then(() => { bindAll(); applyTf(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); clearProg(); }).catch(() => {});
     } else { aria(); render(); } tfUrl(); return true; }
   function setEmissionLine(lineId) {
     if (!EMIS_LINE_LABEL[lineId]) return false;
@@ -1404,7 +1424,7 @@ vec3 starAt(vec3 p, int l) {`)
       if (!GAS_L.some(L => TEX.has(keyOf("emis", emisLine, L)))) {
         say(`computing ${EMIS_LINE_LABEL[emisLine]} (CLOUDY c17.03)…`, false, false, "", true);
       }
-      ensure().then(() => { bindAll(); applyTf(); clearProg(); announce(`${EMIS_LINE_LABEL[emisLine]} surface brightness shown`); }).catch(() => {});
+      ensure().then(() => { bindAll(); applyTf(); if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: true}); clearProg(); announce(`${EMIS_LINE_LABEL[emisLine]} surface brightness shown`); }).catch(() => {});
     }
     return true;
   }
@@ -1681,13 +1701,17 @@ vec3 starAt(vec3 p, int l) {`)
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
     const c = camera.position; U.uCamDisk.value.set(c.dot(Xv), c.dot(Yv), c.dot(Lv)); if (exact) U.uFrame.value = (++frameNo) % 1024;
+    if (U.uOrtho) U.uOrtho.value = projMode === "ortho" ? 1 : 0;
+    if (U.uCamDir) { const vd = controls.target.clone().sub(c); if (vd.lengthSq() < 1e-8) vd.set(0, 0, -1); else vd.normalize(); U.uCamDir.value.set(vd.dot(Xv), vd.dot(Yv), vd.dot(Lv)); }
+    if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
     U.uGasMix.value = species ? layer.gasMix : 0; U.uStarMix.value = layer.stars ? layer.starMix : 0;
     U.uStarQ.value = layer.Q; U.uStarSat.value = layer.sat; U.uStarS0.value = 10 ** (0.4 * (MU_ZERO - mu0Eff())); U.uStarBal.value.set(...layer.balance);
     if (guides.visible) guideFit();
     selUniforms();
-    renderer.getDrawingBufferSize(accSize); U.uPxAng.value = 2 * Math.tan(camera.fov * Math.PI / 360) / Math.max(accSize.y, 1);
+    renderer.getDrawingBufferSize(accSize);
+    U.uPxAng.value = projMode === "ortho" ? (2 * hVis()) / Math.max(accSize.y, 1) : 2 * Math.tan(perspCam.fov * Math.PI / 360) / Math.max(accSize.y, 1);
     U.uLodC.value.set(species ? lodField(species) : LOD_C.gas, LOD_C.stars);
-    const dT = camera.position.distanceTo(controls.target), nearD = U.uMode.value === 1 ? Math.min(dT * 0.12, 12.0 * boxScale) : 0;
+    const dT = camera.position.distanceTo(controls.target), nearD = (projMode === "ortho" || U.uMode.value !== 1) ? 0 : Math.min(dT * 0.12, 12.0 * boxScale);
     U.uNear.value.set(0.35 * nearD, nearD);
     if (exact && !isSoftGL) {
       if (accRT.width !== accSize.x || accRT.height !== accSize.y) { accRT.setSize(accSize.x, accSize.y); accK = 0; }
@@ -1702,7 +1726,8 @@ vec3 starAt(vec3 p, int l) {`)
   let ringR = 0;
   function guideFit() {
     ring.quaternion.copy(camera.quaternion);
-    const hv = hVis(), hh = hv * Math.min(camera.aspect || 1, 1);       // the smaller half-extent of the view at the target
+    const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+    const hv = hVis(), hh = hv * Math.min(aspect, 1);       // the smaller half-extent of the view at the target
     const r = frame.R200c <= 0.92 * hh ? frame.R200c : [2000, 1000, 500, 200, 100, 50, 20, 10, 5, 2, 1, 0.5, 0.2, 0.1, 0.05].find(v => v <= 0.8 * hh) || 0.05;
     ring.scale.setScalar(r / frame.R200c);
     const len = Math.min(150 * boxScale, 0.7 * hv); arrow.setLength(len, 0.16 * len, 0.08 * len);
@@ -1716,8 +1741,8 @@ vec3 starAt(vec3 p, int l) {`)
   function starLegend() { const t = `stars: g, r, i asinh (Q ${layer.Q}, μ₀,eff ${mu0Eff().toFixed(1)} mag/″²)`;
     if (t !== lastMuTxt) { q(".v3d-leg .st span").textContent = lastMuTxt = t; } }
   function scale() {   // a round length at the orbit target's distance, in CSS px
-    const sc = q(".v3d-scale"), h = scaleH || (scaleH = stage.clientHeight || 400), d = camera.position.distanceTo(controls.target);
-    const pxPerKpc = h / (2 * d * Math.tan(camera.fov * Math.PI / 360));
+    const sc = q(".v3d-scale"), h = scaleH || (scaleH = stage.clientHeight || 400);
+    const pxPerKpc = h / (2 * Math.max(hVis(), 1e-6));
     let best = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000].find(v => v * pxPerKpc >= 60) || 500;
     starLegend();
     if (scaleHidden !== !scaleOn) sc.hidden = scaleHidden = !scaleOn;
@@ -1725,7 +1750,9 @@ vec3 starAt(vec3 p, int l) {`)
     if (best !== scaleL) { scaleL = best; sc.querySelector("span").textContent = best < 1 ? `${Math.round(best * 1000)} pc` : `${best} kpc`; } }
   function resize() { const p = calcPR(); scaleH = stage.clientHeight || 400;
     if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; syncMovingRung(); calibrated = ""; }
-    const w = stage.clientWidth || 600, h = scaleH; curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false); camera.aspect = w / h; camera.updateProjectionMatrix();
+    const w = stage.clientWidth || 600, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
+    perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
+    const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
     if (calibrated && species && docked === "full") setTimeout(calibrate, 0);
     render(); }
   let dprMq = null; const onDpr = () => { watchDpr(); resize(); };
@@ -1904,8 +1931,15 @@ vec3 starAt(vec3 p, int l) {`)
      the TF histograms; a velocity view reads its weight field), else the point on the plane through the current centre
      facing the camera */
   function pickPivot(cx, cy) {
-    const r = canvas.getBoundingClientRect(), ndc = new T.Vector3((cx / r.width) * 2 - 1, 1 - (cy / r.height) * 2, 0.5);
-    const o = camera.position.clone(), d = ndc.unproject(camera).sub(o).normalize();
+    const r = canvas.getBoundingClientRect();
+    let o, d;
+    if (projMode === "ortho") {
+      o = new T.Vector3((cx / r.width) * 2 - 1, 1 - (cy / r.height) * 2, -1).unproject(camera);
+      d = camera.getWorldDirection(new T.Vector3()).normalize();
+    } else {
+      const ndc = new T.Vector3((cx / r.width) * 2 - 1, 1 - (cy / r.height) * 2, 0.5);
+      o = camera.position.clone(); d = ndc.unproject(camera).sub(o).normalize();
+    }
     const fk = species && (isVel(species) ? wKey(species) || "nH" : species);
     const cubes = fk ? ["L1", "L0"].map(L => { const it = TEX.get(keyOf("gas", fk, L)), m = (manifest?.levels?.[L]?.n || 256) >> 1;
       return it?.sub && it.sub.length === m * m * m ? {data: it.sub, m, half: half(L)} : null; }).filter(Boolean) : [];
@@ -1925,15 +1959,16 @@ vec3 starAt(vec3 p, int l) {`)
     if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); } }
 
   /* ---- picking a line: nearest within 8 px in screen space ---- */
-  const viewer = {webgl2: true, THREE: T, camera, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
+  const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
     lod: LOD_C, uniforms: U,
     presetError: null, loadError: null, get manifest() { return manifest; }, get species() { return species; },
     get res() { const lv = levels(); return GAS_L.filter(L => lv.gas[L] === "bound").pop() || null; }, get wanted() { return wanted; },
     get mode() { return mode; }, get emissionLine() { return emisLine; }, setEmissionLine, get weight() { return velW; }, get weightBound() { return boundW; }, get velocity() { return VELI; }, get message() { return msgEl.textContent; }, get fullscreen() { return isFs(); }, get stars() { return layer.stars; },
+    get depthBounds() { return [...depthBounds]; }, get projectionMode() { return projMode; }, get fov() { return curFov; },
     tune: {SMOOTH, WIN_DEFAULT, FADE_DEX, VOL, SEL_GAL, CMAP_DEFAULT, STAR_COMP, STAR_ZOOM, STAR_CLOSE, LOD_C}};
   function nearestLine(x, y, maxPx = 8) {
     const r = canvas.getBoundingClientRect(), v = new T.Vector3(); let best = null, bd = maxPx;
-    const toS = p => { v.set(p[0], p[1], p[2]).applyMatrix4(camera.matrixWorldInverse); if (v.z > -camera.near) return null;
+    const toS = p => { v.set(p[0], p[1], p[2]).applyMatrix4(camera.matrixWorldInverse); if (projMode !== "ortho" && v.z > -camera.near) return null;
       v.applyMatrix4(camera.projectionMatrix); return [(v.x + 1) / 2 * r.width, (1 - v.y) / 2 * r.height]; };
     if (!lines.visible) return null;
     LINE_P.forEach(([p0, p1], i) => { const a = toS(p0), b = toS(p1); if (!a || !b) return;
@@ -2006,14 +2041,24 @@ vec3 starAt(vec3 p, int l) {`)
   q("#v3-ctl-toggle").addEventListener("click", () => setPanel(ctlBox.hidden));
 
   /* ---- keyboard on the canvas ---- */
+  const STUDIO_PASSTHROUGH_KEYS = new Set(["v", "t", "e", "p", "f", "[", "]", "\\"]);
   canvas.addEventListener("keydown", ev => {
     if (ev.ctrlKey || ev.metaKey || ev.altKey || ev.isComposing || docked !== "full") return;     // fix-ui FE-07: Cmd/Ctrl/Alt shortcuts stay the browser's
-    const k = ev.key, tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
+    const k = ev.key;
+    let isEmbedded = false;
+    try { isEmbedded = window.self !== window.top; } catch { isEmbedded = true; }
+    if (isEmbedded) {
+      const kl = typeof k === "string" ? k.toLowerCase() : "";
+      if (k === "?" || (ev.shiftKey && ev.code === "Slash")) return;
+      if (!ev.shiftKey && (STUDIO_PASSTHROUGH_KEYS.has(kl) || ev.code === "Backslash")) return;
+      if (k === "Escape" && !viewer.picking) return;
+    }
+    const tgt = controls.target, off = camera.position.clone().sub(tgt), rot = (axis, deg) => { off.applyAxisAngle(axis, deg * Math.PI / 180); camera.position.copy(tgt).add(off); camera.lookAt(tgt); controls.update(); };
     const right = new T.Vector3().crossVectors(off, camera.up).normalize();
     if (k === "ArrowLeft") rot(camera.up, -5); else if (k === "ArrowRight") rot(camera.up, 5);
     else if (k === "ArrowUp") { rot(right, -5); } else if (k === "ArrowDown") rot(right, 5);
-    else if (k === "+" || k === "=") { camera.position.copy(tgt).add(off.multiplyScalar(0.87)); controls.update(); }
-    else if (k === "-" || k === "_") { camera.position.copy(tgt).add(off.multiplyScalar(1.15)); controls.update(); }
+    else if (k === "+" || k === "=") { if (projMode === "ortho") { orthoCam.zoom = Math.min(200, (orthoCam.zoom || 1) * 1.15); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(0.87)); } controls.update(); }
+    else if (k === "-" || k === "_") { if (projMode === "ortho") { orthoCam.zoom = Math.max(0.05, (orthoCam.zoom || 1) * 0.87); orthoCam.updateProjectionMatrix(); } else { camera.position.copy(tgt).add(off.multiplyScalar(1.15)); } controls.update(); }
     else if ((k === "F" || k === "f") && ev.shiftKey) toggleFullscreen();
     else if (k === "f" || k === "F") { sfx("snap"); setPreset("face-on"); } else if (k === "e" || k === "E") { sfx("snap"); setPreset("edge-on"); }
     else if (k === "r" || k === "R") { sfx("snap"); setPreset("reset"); } else if (k === "a" || k === "A") { sfx("snap"); setPreset("sightline"); }
@@ -2036,8 +2081,188 @@ vec3 starAt(vec3 p, int l) {`)
   q("#v3-species").addEventListener("change", ev => { if (ev.target.name === "v3-species" && ev.target.checked) { sfx("select"); setSpecies(ev.target.value); } });
   q("#v3-mode").addEventListener("change", ev => { if (ev.target.name === "v3-mode" && ev.target.checked) { sfx("select"); setMode(ev.target.value); } });
   q("#v3-emis-line").addEventListener("change", ev => { sfx("select"); setEmissionLine(ev.target.value); });
-  q("#v3-lo").addEventListener("input", ev => tfWinMode() ? setTfWin(+ev.target.value, null) : setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}));
-  q("#v3-hi").addEventListener("input", ev => tfWinMode() ? setTfWin(null, +ev.target.value) : setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}));
+  /* ---- THOR-inspired Depth-Slab Slicing, Ortho/Persp + FOV, & Field-Smart Auto/3sigma/Smooth Colorbar ---- */
+  const rangeState = {auto: false, sigmaClip: false, smooth: false, alpha: 0.20, lastFieldKey: "", emaLo: null, emaHi: null};
+  const activeFieldKey = () => (mode === "emission" ? `emission:${emisLine}` : `${mode}:${species || ""}`);
+  function syncRangeBtns() {
+    q("[data-v3d-range-auto]")?.setAttribute("aria-pressed", String(rangeState.auto));
+    q("[data-v3d-range-sigmaclip]")?.setAttribute("aria-pressed", String(rangeState.sigmaClip));
+    q("[data-v3d-range-smooth]")?.setAttribute("aria-pressed", String(rangeState.smooth));
+  }
+  function activeScalarCodes() {
+    if (!manifest || !species || isVel(species)) return null;
+    for (const L of ["L1", "L0", "L2"]) {
+      const it = mode === "emission" ? (TEX.get(keyOf("emis", emisLine, L)) || TEX.get(keyOf("gas", species, L))) : TEX.get(keyOf("gas", species, L));
+      if (it?.codes) return {codes: it.codes, level: L};
+    }
+    return null;
+  }
+  function computeRangeFromCodes(codes, vmin, vmax, sigmaClip) {
+    if (!codes || !(vmax > vmin)) return null;
+    const step = (vmax - vmin) / 254;
+    let total = 0;
+    for (let qv = 1; qv < 256; qv++) total += codes[qv] || 0;
+    if (!(total > 0)) return null;
+    if (!sigmaClip) {
+      const loT = total * 0.02, hiT = total * 0.985;
+      let acc = 0, lo = vmin, hi = vmax, gotLo = false;
+      for (let qv = 1; qv < 256; qv++) {
+        const c = codes[qv] || 0; if (!c) continue;
+        const v = vmin + (qv - 1) * step; acc += c;
+        if (!gotLo && acc >= loT) { lo = v; gotLo = true; }
+        if (acc >= hiT) { hi = v; break; }
+      }
+      return hi > lo + 0.15 ? [lo, hi] : [lo, lo + 0.25];
+    }
+    const active = new Uint8Array(256);
+    for (let qv = 1; qv < 256; qv++) if (codes[qv] > 0) active[qv] = 1;
+    let mu = 0, sd = 0;
+    for (let iter = 0; iter < 5; iter++) {
+      let wSum = 0, s1 = 0;
+      for (let qv = 1; qv < 256; qv++) { if (!active[qv]) continue; const c = codes[qv]; wSum += c; s1 += c * (vmin + (qv - 1) * step); }
+      if (!(wSum > 0)) break;
+      mu = s1 / wSum;
+      let s2 = 0;
+      for (let qv = 1; qv < 256; qv++) { if (!active[qv]) continue; const dv = (vmin + (qv - 1) * step) - mu; s2 += codes[qv] * dv * dv; }
+      sd = Math.sqrt(s2 / wSum);
+      if (sd <= 1e-5) break;
+      let dropped = 0;
+      for (let qv = 1; qv < 256; qv++) { if (!active[qv]) continue; if (Math.abs((vmin + (qv - 1) * step) - mu) > 3.0 * sd) { active[qv] = 0; dropped++; } }
+      if (!dropped) break;
+    }
+    let minV = vmax, maxV = vmin;
+    for (let qv = 1; qv < 256; qv++) if (active[qv]) { const v = vmin + (qv - 1) * step; if (v < minV) minV = v; if (v > maxV) maxV = v; }
+    const lo = Math.max(minV, mu - 3.0 * sd), hi = Math.min(maxV, mu + 3.0 * sd);
+    return hi > lo + 0.15 ? [lo, hi] : [mu - 0.5, mu + 0.5];
+  }
+  function computeAutoTargetRange(useSigmaClip) {
+    if (!manifest || !species) return null;
+    if (isVel(species)) {
+      const V = VELI?.V || 1000, W = Math.round(Math.min(V, useSigmaClip ? VEL_W * 0.75 : VEL_W));
+      return {velW: Math.max(VEL_WMIN, W)};
+    }
+    const [a, b] = winRange(species);
+    const slabFrac = Math.max(0.05, depthBounds[1] - depthBounds[0]);
+    const slabShift = (mode === "integral" && !weighted(species)) || mode === "emission" ? Math.log10(slabFrac) : 0;
+    const sc = activeScalarCodes();
+    let lo, hi;
+    const f = fld(species);
+    const raw = f && sc && mode !== "emission" ? computeRangeFromCodes(sc.codes, f.vmin, f.vmax, useSigmaClip) : null;
+    if (raw) {
+      if (mode === "volume" || weighted(species)) { [lo, hi] = raw; }
+      else {
+        const projLo = f.proj?.vmin ?? (f.vmin + 21.5), projHi = f.proj?.vmax ?? (f.vmax + 21.5);
+        const span = Math.max(0.4, projHi - projLo);
+        const fSpan = Math.max(0.4, f.vmax - f.vmin);
+        const qLo = Math.max(0, Math.min(0.22, ((raw[0] - f.vmin) / fSpan) * 0.35));
+        const qHi = useSigmaClip ? 0.94 : 0.98;
+        lo = projLo + qLo * span + slabShift;
+        hi = projLo + qHi * span + slabShift;
+      }
+    } else { const s0 = fieldTf(species); lo = s0.lo + slabShift; hi = s0.hi + slabShift; }
+    lo = Math.max(a, Math.min(b - 0.2, lo));
+    hi = Math.max(lo + 0.2, Math.min(b, hi));
+    return {lo: +lo.toFixed(2), hi: +hi.toFixed(2)};
+  }
+  function applyAutoRange({forceSnap = false} = {}) {
+    if (!manifest || !species) return null;
+    const fk = activeFieldKey(), fieldChanged = fk !== rangeState.lastFieldKey;
+    if (!rangeState.auto && !rangeState.sigmaClip) {
+      if (fieldChanged) { const sCur = fieldTf(species); rangeState.lastFieldKey = fk; rangeState.emaLo = sCur.lo; rangeState.emaHi = sCur.hi; }
+      return null;
+    }
+    const target = computeAutoTargetRange(rangeState.sigmaClip);
+    if (!target) return null;
+    if (target.velW !== undefined) { rangeState.lastFieldKey = fk; setTransfer({W: target.velW}); return {W: target.velW, snapped: true}; }
+    const snap = fieldChanged || forceSnap || !rangeState.smooth || rangeState.emaLo === null || rangeState.emaHi === null;
+    if (snap) { rangeState.emaLo = target.lo; rangeState.emaHi = target.hi; rangeState.lastFieldKey = fk; }
+    else {
+      const al = rangeState.alpha;
+      rangeState.emaLo = +(rangeState.emaLo + al * (target.lo - rangeState.emaLo)).toFixed(2);
+      rangeState.emaHi = +(rangeState.emaHi + al * (target.hi - rangeState.emaHi)).toFixed(2);
+      if (rangeState.emaHi <= rangeState.emaLo + 0.1) rangeState.emaHi = +(rangeState.emaLo + 0.2).toFixed(2);
+    }
+    setTransfer({lo: rangeState.emaLo, hi: rangeState.emaHi});
+    viewer?.hooks?.onColorbarAutoRangeChanged?.({...rangeState, lo: rangeState.emaLo, hi: rangeState.emaHi, snapped: snap, fieldKey: fk});
+    return {lo: rangeState.emaLo, hi: rangeState.emaHi, snapped: snap};
+  }
+  function setColorbarAutoRange(opts = {}) {
+    if (opts.auto !== undefined) { rangeState.auto = !!opts.auto; if (rangeState.auto) rangeState.sigmaClip = false; }
+    if (opts.sigmaClip !== undefined) { rangeState.sigmaClip = !!opts.sigmaClip; if (rangeState.sigmaClip) rangeState.auto = false; }
+    if (opts.smooth !== undefined) rangeState.smooth = !!opts.smooth;
+    syncRangeBtns();
+    if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: Boolean(opts.snap)});
+    else viewer?.hooks?.onColorbarAutoRangeChanged?.({...rangeState, fieldKey: activeFieldKey()});
+    return {...rangeState};
+  }
+  function setProjectionMode(m) {
+    const next = (m === "ortho" || m === "orthographic") ? "ortho" : "persp";
+    const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+    if (next !== projMode) {
+      const hv = hVis();
+      if (next === "ortho") {
+        orthoCam.position.copy(perspCam.position); orthoCam.up.copy(perspCam.up).normalize();
+        orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+        orthoCam.zoom = 1; orthoCam.lookAt(controls.target); orthoCam.updateProjectionMatrix();
+        camera = orthoCam;
+      } else {
+        const dir = orthoCam.position.clone().sub(controls.target);
+        if (dir.lengthSq() < 1e-8) dir.copy(DEF_DIR); else dir.normalize();
+        const tanHalf = Math.tan(curFov * Math.PI / 360);
+        const dMatch = Math.max(controls.minDistance, Math.min(controls.maxDistance, hv / Math.max(tanHalf, 1e-4)));
+        perspCam.position.copy(controls.target).addScaledVector(dir, dMatch);
+        perspCam.up.copy(orthoCam.up).normalize(); perspCam.fov = curFov; perspCam.aspect = aspect;
+        perspCam.lookAt(controls.target); perspCam.updateProjectionMatrix();
+        camera = perspCam;
+      }
+      projMode = next; controls.object = camera; controls.update();
+    }
+    q('[data-v3d-proj="persp"]')?.setAttribute("aria-pressed", String(projMode === "persp"));
+    q('[data-v3d-proj="ortho"]')?.setAttribute("aria-pressed", String(projMode === "ortho"));
+    const fovRow = q("#v3-fov-row"); if (fovRow) fovRow.style.opacity = projMode === "ortho" ? "0.55" : "";
+    render();
+    viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov});
+    return projMode;
+  }
+  function setFov(deg) {
+    const v = Math.max(15, Math.min(90, Math.round(Number(deg) || FOV)));
+    curFov = v; perspCam.fov = v; perspCam.updateProjectionMatrix();
+    const elF = q("[data-v3d-fov]"), outF = q("#v3-fov-o");
+    if (elF) elF.value = String(v);
+    if (outF) outF.textContent = `${v}°`;
+    fillRanges(); render();
+    viewer?.hooks?.onProjectionChanged?.({mode: projMode, fov: curFov});
+    return curFov;
+  }
+  function setDepthBounds(startFrac = 0, endFrac = 1) {
+    let s = Number.isFinite(+startFrac) ? Math.max(0, Math.min(0.99, +startFrac)) : 0;
+    let e = Number.isFinite(+endFrac) ? Math.max(0.01, Math.min(1, +endFrac)) : 1;
+    if (e < s + 0.01) { e = Math.min(1, s + 0.01); s = Math.max(0, e - 0.01); }
+    depthBounds = [+(s.toFixed(3)), +(e.toFixed(3))];
+    if (U.uDepthBounds) U.uDepthBounds.value.set(depthBounds[0], depthBounds[1]);
+    const nEl = q("[data-v3d-depth-near]"), fEl = q("[data-v3d-depth-far]");
+    const nOut = q("#v3-depth-near-o"), fOut = q("#v3-depth-far-o");
+    if (nEl) nEl.value = String(depthBounds[0]);
+    if (fEl) fEl.value = String(depthBounds[1]);
+    if (nOut) nOut.textContent = `${Math.round(depthBounds[0] * 100)}%`;
+    if (fOut) fOut.textContent = `${Math.round(depthBounds[1] * 100)}%`;
+    fillRanges();
+    if (rangeState.auto || rangeState.sigmaClip) applyAutoRange({forceSnap: false});
+    render();
+    viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
+    return [...depthBounds];
+  }
+
+  q("#v3-lo").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(+ev.target.value, null); else { setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}); rangeState.emaLo = fieldTf(species).lo; } });
+  q("#v3-hi").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(null, +ev.target.value); else { setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}); rangeState.emaHi = fieldTf(species).hi; } });
+  q("[data-v3d-range-auto]")?.addEventListener("click", () => { sfx("select"); setColorbarAutoRange({auto: !rangeState.auto}); });
+  q("[data-v3d-range-sigmaclip]")?.addEventListener("click", () => { sfx("select"); setColorbarAutoRange({sigmaClip: !rangeState.sigmaClip}); });
+  q("[data-v3d-range-smooth]")?.addEventListener("click", () => { sfx("select"); setColorbarAutoRange({smooth: !rangeState.smooth}); });
+  q('[data-v3d-proj="persp"]')?.addEventListener("click", () => { sfx("select"); setProjectionMode("persp"); });
+  q('[data-v3d-proj="ortho"]')?.addEventListener("click", () => { sfx("select"); setProjectionMode("ortho"); });
+  q("[data-v3d-fov]")?.addEventListener("input", ev => setFov(+ev.target.value));
+  q("[data-v3d-depth-near]")?.addEventListener("input", ev => setDepthBounds(+ev.target.value, Math.max(+ev.target.value + 0.01, depthBounds[1])));
+  q("[data-v3d-depth-far]")?.addEventListener("input", ev => setDepthBounds(Math.min(depthBounds[0], +ev.target.value - 0.01), +ev.target.value));
   q("#v3-op").addEventListener("input", ev => setTransfer({opacity: +ev.target.value}));
   q("#v3-cmap").addEventListener("change", ev => setTransfer({cmap: ev.target.value}));
   q("#v3-vw").addEventListener("input", ev => setTransfer({W: +ev.target.value}));
@@ -2115,8 +2340,10 @@ vec3 starAt(vec3 p, int l) {`)
         position: camera.position.toArray().map(r2),
         target: controls.target.toArray().map(r2),
         up: camera.up.toArray().map(r2),
-        fov: camera.fov
+        fov: curFov,
+        projection: projMode
       },
+      depthBounds: [...depthBounds],
       pivot: pivotArr().map(r1),
       layers: {...layer, stars: !!layer.stars, guides: !!guides.visible, scaleBar: !!scaleOn},
       linesMode,
@@ -2226,6 +2453,7 @@ vec3 starAt(vec3 p, int l) {`)
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
+    setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       document.removeEventListener("pointerdown", onDocClickSave);

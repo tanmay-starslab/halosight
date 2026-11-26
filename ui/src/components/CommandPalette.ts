@@ -85,11 +85,17 @@ export interface CommandPaletteActions {
   onOpenExport?: () => void;
   onTogglePerfHud?: () => void;
   onCameraPreset?: (preset: 'face-on' | 'edge-on' | 'iso' | 'reset') => void;
+  onToggleRoiProbe?: () => void;
+  onToggleProjection?: () => void;
+  onResetDepthSlab?: () => void;
   onCopyLatexTable?: () => void;
   onOpenShortcuts?: () => void;
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
+  onToggleVoronoiSuperres?: () => void;
+  onToggleAsk?: () => void;
+  onOpenExplainer?: () => void;
 }
 
 export class CommandPalette {
@@ -146,9 +152,11 @@ export class CommandPalette {
         </div>
         <div class="palette-results" data-slot="results"></div>
         <div class="palette-footer">
-          <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:12px;">
+          <span class="palette-footer-hint" style="display:inline-flex;align-items:center;gap:8px;">
             <span>↑↓ Navigate</span>
+            <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>↵ Select</span>
+            <span aria-hidden="true" style="width:1px;height:10px;background:var(--border-hairline);"></span>
             <span>Esc Close</span>
           </span>
           <span class="mono palette-footer-meta" data-slot="meta"></span>
@@ -219,9 +227,27 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      '+ Open Local HDF5 Simulation…',
-      'POST /api/snapshot/open (Rust KD-Tree)',
-      'hdf5 open local native snapshot file load',
+      'Ask Cosmic Gas Studio (Chat)',
+      'A — Context-aware astrophysics assistant (ISM/CGM/ICM/IGM & CLOUDY)',
+      'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
+      29,
+      () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'How Was This Spectrum Made? (5-Case Explainer)',
+      'Interactive ISM, CGM, ICM, IGM & SALSA Voronoi radiative-transfer lab',
+      'how spectrum made explainer synthetic spectra voigt salsa voronoi cloudy tutorial walkthrough',
+      29,
+      () => this.extraActions.onOpenExplainer?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      '+ Open Simulation / Snapshot…',
+      'Snapshots, multi-file snapdirs, FITS 3D cubes & NPZ (/api/simulation/open)',
+      'open simulation hdf5 h5 fits fit npz npy snapdir multi-file cutout local native snapshot file load inspect',
       30,
       () => store.patch({ hdf5ModalOpen: true }),
     );
@@ -296,6 +322,33 @@ export class CommandPalette {
       'camera preset reset home recenter 3d stage 0 r',
       26,
       () => this.extraActions.onCameraPreset?.('reset'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      '3D ROI Probe: Histograms & n×n 16-Ion Bundle',
+      'B / Alt+Drag — Interactive 2D/3D ROI histograms and 16-ion sightline bundle',
+      'roi probe box selection histogram bundle 16-ion covering fraction thor b',
+      27,
+      () => this.extraActions.onToggleRoiProbe?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Ortho / Perspective Camera',
+      'Switch 3D viewport between zero-parallax Orthographic & Perspective projection',
+      'projection ortho orthographic perspective camera fov thor parallel',
+      26,
+      () => this.extraActions.onToggleProjection?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Reset 3D Depth Slab',
+      'Restore full [0.00, 1.00] 3D line-of-sight depth slab bounds',
+      'depth slab clip slice near far bounds reset thor projection',
+      25,
+      () => this.extraActions.onResetDepthSlab?.(),
     );
     this.pushItem(
       items,
@@ -381,6 +434,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Toggle Native Voronoi Super-Res',
+      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
+      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      27,
+      () => this.extraActions.onToggleVoronoiSuperres?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Toggle GPU/FPS Perf HUD',
       'Opt-in WebGL2 FPS, frame time, GPU renderer & Rust RSS pill',
       'perf hud fps gpu telemetry renderer performance monitor',
@@ -409,7 +471,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus',
-      '1 / 2 / 3 — Workspace Layout',
+      'Alt+1 / Alt+2 / Alt+3 — Workspace Layout',
       'layout split 3d spectra focus pane',
       20,
       () => {
@@ -471,7 +533,7 @@ export class CommandPalette {
         items,
         `CLOUDY c17.03 Emission / ${line.band}`,
         `${line.label} Surface Brightness`,
-        `SB_${line.id}  [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
+        `SB_${line.id} — [${line.sb_min}, ${line.sb_max}] erg s⁻¹ cm⁻² arcsec⁻²`,
         `emission sb cloudy ${line.id} ${line.label} ${line.short} ${line.band}`,
         14,
         () => store.patch({ renderMode: 'emission', activeEmissionLine: line.id }),
@@ -485,7 +547,7 @@ export class CommandPalette {
         items,
         `Objects / ${obj.scale}`,
         obj.name,
-        `${obj.suite}  ${obj.massLabel}  z=${obj.redshift.toFixed(1)}`,
+        `${obj.suite} / ${obj.massLabel} / z=${obj.redshift.toFixed(1)}`,
         `${obj.id} ${obj.rawId ?? ''} ${obj.name} ${obj.suite} ${obj.scale} ${obj.massLabel}`,
         objPrio,
         () => store.selectObject(obj),

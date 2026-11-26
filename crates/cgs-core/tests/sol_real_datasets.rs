@@ -1,0 +1,461 @@
+//! Synthetic unit-style integration tests and guarded live ASU Sol dataset tests
+//! for Wave 17 `cgs_core::io` (multi-file shard discovery, pure-Rust FITS 2D/3D/4D
+//! parsing, 63-bit Morton spatial brick directories, and schema-agnostic field aliases).
+
+use cgs_core::io::{
+    inspect_fits_header, inspect_path_fast, load_fits_cube, morton3_decode, morton3_encode,
+    morton3_from_pos, parse_fits_cube_from_bytes, resolve_snapshot_shards, BrickDirectory,
+    CanonicalField, FieldAliasTable, FileFormat, PartTypeCounts, RecommendedLoadMode, SimCodeKind,
+    SpatialBrick, CGS_IDX_MAGIC, FITS_BLOCK_BYTES, FITS_CARD_BYTES, HDF5_SIGNATURE,
+};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after epoch")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("cgs_w17_{label}_{nanos}"));
+    fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+fn build_synthetic_fits(cards: &[&str], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &c in cards {
+        let mut card = [b' '; FITS_CARD_BYTES];
+        let b = c.as_bytes();
+        let n = b.len().min(FITS_CARD_BYTES);
+        card[..n].copy_from_slice(&b[..n]);
+        out.extend_from_slice(&card);
+    }
+    let mut end = [b' '; FITS_CARD_BYTES];
+    end[..3].copy_from_slice(b"END");
+    out.extend_from_slice(&end);
+    let hrem = out.len() % FITS_BLOCK_BYTES;
+    if hrem != 0 {
+        out.resize(out.len() + (FITS_BLOCK_BYTES - hrem), b' ');
+    }
+    out.extend_from_slice(payload);
+    let drem = payload.len() % FITS_BLOCK_BYTES;
+    if drem != 0 {
+        out.resize(out.len() + (FITS_BLOCK_BYTES - drem), 0u8);
+    }
+    out
+}
+
+// ============================================================================
+// Always-passing synthetic tests
+// ============================================================================
+
+#[test]
+fn synthetic_multifile_resolution_from_dir_chunk0_and_chunk3() {
+    let dir = unique_temp_dir("multifile");
+    // 16 shards (0..15) so lexicographic order ("10" < "2") would fail if broken
+    for idx in 0..16u32 {
+        let p = dir.join(format!("snapshot_600.{idx}.hdf5"));
+        let mut f = File::create(&p).unwrap();
+        f.write_all(HDF5_SIGNATURE).unwrap();
+        f.write_all(&vec![idx as u8; 128 + idx as usize]).unwrap();
+    }
+    // Real-world sidecars that must be ignored
+    fs::write(dir.join("snapshot_600.0.hdf5.ewah"), b"ewah-index").unwrap();
+    fs::write(dir.join("snapshot_600.cgs-idx"), b"CGSI").unwrap();
+
+    let from_dir = resolve_snapshot_shards(&dir).unwrap();
+    let from_0 = resolve_snapshot_shards(&dir.join("snapshot_600.0.hdf5")).unwrap();
+    let from_3 = resolve_snapshot_shards(&dir.join("snapshot_600.3.hdf5")).unwrap();
+
+    for set in [&from_dir, &from_0, &from_3] {
+        assert_eq!(set.format, FileFormat::Hdf5);
+        assert_eq!(set.display_name, "snapshot_600");
+        assert!(set.is_multifile);
+        assert!(set.is_contiguous_from_zero);
+        assert_eq!(set.shards.len(), 16);
+        assert_eq!(set.shard_indices, (0..16u32).collect::<Vec<_>>());
+        assert!(set.shards[2].ends_with("snapshot_600.2.hdf5"));
+        assert!(set.shards[10].ends_with("snapshot_600.10.hdf5"));
+        assert!(set.shards[15].ends_with("snapshot_600.15.hdf5"));
+    }
+    assert_eq!(from_dir.shards, from_0.shards);
+    assert_eq!(from_dir.shards, from_3.shards);
+
+    let manifest = inspect_path_fast(&dir.join("snapshot_600.3.hdf5")).unwrap();
+    assert_eq!(manifest.shard_count, 16);
+    assert!(manifest.is_multifile);
+    assert_eq!(manifest.recommended_mode, RecommendedLoadMode::StreamingSubbox);
+    assert_eq!(manifest.format, FileFormat::Hdf5);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_fits_3d_and_4d_degenerate_axis_parsing() {
+    let dir = unique_temp_dir("fits");
+
+    // 1) Pure 3D cube with BITPIX = 32 + BSCALE/BZERO
+    let (nx, ny, nz) = (5, 4, 3);
+    let mut payload32 = Vec::with_capacity(nx * ny * nz * 4);
+    for z in 0..nz {
+        for y in 0..ny {
+            for x in 0..nx {
+                let raw = (x + 10 * y + 100 * z) as i32;
+                payload32.extend_from_slice(&raw.to_be_bytes());
+            }
+        }
+    }
+    let fits3d = build_synthetic_fits(
+        &[
+            "SIMPLE  =                    T",
+            "BITPIX  =                   32",
+            "NAXIS   =                    3",
+            "NAXIS1  =                    5",
+            "NAXIS2  =                    4",
+            "NAXIS3  =                    3",
+            "BSCALE  =   1.000000000000E-02",
+            "BZERO   =  -1.000000000000E+00",
+            "BUNIT   = 'K       '",
+            "OBJECT  = 'SYNTH-3D'",
+            "CTYPE1  = 'GLON-CAR'",
+            "CTYPE2  = 'GLAT-CAR'",
+            "CTYPE3  = 'VRAD    '",
+        ],
+        &payload32,
+    );
+    let p3d = dir.join("synth_3d.fits");
+    fs::write(&p3d, &fits3d).unwrap();
+
+    let hdr3d = inspect_fits_header(&p3d).unwrap();
+    assert_eq!(hdr3d.dims_3d, [5, 4, 3]);
+    assert_eq!(hdr3d.bitpix, 32);
+    assert_eq!(hdr3d.unit, "K");
+    assert_eq!(hdr3d.object, "SYNTH-3D");
+
+    let cube3d = load_fits_cube(&p3d).unwrap();
+    assert_eq!((cube3d.nx, cube3d.ny, cube3d.nz), (5, 4, 3));
+    assert_eq!(cube3d.finite_count, 60);
+    // raw(4, 3, 2) = 234 -> 234 * 0.01 - 1.0 = 1.34
+    let sample = cube3d.get(4, 3, 2).unwrap();
+    assert!((sample - 1.34).abs() < 1e-5, "got {sample}");
+    assert!((cube3d.vmin - (-1.0)).abs() < 1e-5);
+    assert!((cube3d.vmax - 1.34).abs() < 1e-5);
+
+    // 2) 4D cube with NAXIS4 = 1 (Stokes I squeeze) and BITPIX = -32
+    let mut payload4d = Vec::with_capacity(2 * 3 * 4 * 4);
+    for idx in 0..(2 * 3 * 4) {
+        let v = (idx as f32) * 0.25 - 1.5;
+        payload4d.extend_from_slice(&v.to_be_bytes());
+    }
+    let fits4d = build_synthetic_fits(
+        &[
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    4",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    3",
+            "NAXIS3  =                    4",
+            "NAXIS4  =                    1",
+            "BUNIT   = 'Jy/beam '",
+            "CTYPE1  = 'RA---SIN'",
+            "CTYPE2  = 'DEC--SIN'",
+            "CTYPE3  = 'VOPT    '",
+            "CTYPE4  = 'STOKES  '",
+        ],
+        &payload4d,
+    );
+    let cube4d = parse_fits_cube_from_bytes(&fits4d).unwrap();
+    assert_eq!((cube4d.nx, cube4d.ny, cube4d.nz), (2, 3, 4));
+    assert_eq!(cube4d.unit, "Jy/beam");
+    assert_eq!(cube4d.ctype, ["RA---SIN", "DEC--SIN", "VOPT"]);
+    assert_eq!(cube4d.finite_count, 24);
+    assert!((cube4d.vmin - (-1.5)).abs() < 1e-6);
+    assert!((cube4d.vmax - 4.25).abs() < 1e-6);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_morton_brick_directory_aabb_query_and_disk_roundtrip() {
+    let dir = unique_temp_dir("brick_idx");
+    let dmin = [-500.0, -500.0, -500.0];
+    let dmax = [500.0, 500.0, 500.0];
+
+    // Check 63-bit Morton invertibility
+    let k = morton3_encode(12345, 67890, 111111);
+    assert_eq!(k >> 63, 0);
+    assert_eq!(morton3_decode(k), (12345, 67890, 111111));
+
+    let mut bricks = Vec::new();
+    let mut cell_offset = 0u64;
+    for iz in 0..5u32 {
+        for iy in 0..5u32 {
+            for ix in 0..5u32 {
+                let bmin = [
+                    -500.0 + ix as f32 * 200.0,
+                    -500.0 + iy as f32 * 200.0,
+                    -500.0 + iz as f32 * 200.0,
+                ];
+                let bmax = [bmin[0] + 200.0, bmin[1] + 200.0, bmin[2] + 200.0];
+                let center = [bmin[0] + 100.0, bmin[1] + 100.0, bmin[2] + 100.0];
+                bricks.push(SpatialBrick {
+                    key: morton3_from_pos(center, dmin, dmax),
+                    shard_idx: (ix + iy + iz) % 8,
+                    cell_offset,
+                    cell_count: 65_536,
+                    bbox_min: bmin,
+                    bbox_max: bmax,
+                });
+                cell_offset += 65_536;
+            }
+        }
+    }
+
+    let bdir = BrickDirectory::new(dmin, dmax, 8, bricks);
+    assert_eq!(bdir.len(), 125);
+    assert_eq!(bdir.total_cells, 125 * 65_536);
+
+    // Central brick covers [-100, 100]^3 -> querying [-50, 50]^3 hits exactly 1 brick
+    let central = bdir.query_frustum_aabb([-50.0, -50.0, -50.0], [50.0, 50.0, 50.0]);
+    assert_eq!(central.len(), 1);
+    assert_eq!(central[0].bbox_min, [-100.0, -100.0, -100.0]);
+
+    // Write and reload .cgs-idx sidecar
+    let idx_path = dir.join("snapshot_600.cgs-idx");
+    bdir.write_to_file(&idx_path).unwrap();
+    let raw = fs::read(&idx_path).unwrap();
+    assert_eq!(&raw[..4], CGS_IDX_MAGIC);
+
+    let loaded = BrickDirectory::read_from_file(&idx_path).unwrap();
+    assert_eq!(loaded, bdir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_schema_alias_detection_all_major_codes() {
+    let cases: &[(&[&str], &[&str], SimCodeKind, &str)] = &[
+        (
+            &[
+                "PartType0/Coordinates",
+                "PartType0/Masses",
+                "PartType0/Density",
+                "PartType0/InternalEnergy",
+                "PartType0/ElectronAbundance",
+                "PartType0/GFM_Metallicity",
+                "PartType0/Velocities",
+            ],
+            &["Header", "PartType0", "PartType4"],
+            SimCodeKind::ArepoTng,
+            "PartType0/GFM_Metallicity",
+        ),
+        (
+            &[
+                "PartType0/Coordinates",
+                "PartType0/Masses",
+                "PartType0/Density",
+                "PartType0/InternalEnergy",
+                "PartType0/ElectronAbundance",
+                "PartType0/Metallicity",
+                "PartType0/SmoothingLength",
+                "PartType0/Velocities",
+            ],
+            &["Header", "PartType0", "PartType4"],
+            SimCodeKind::GizmoFire,
+            "PartType0/Metallicity",
+        ),
+        (
+            &[
+                "PartType0/Coordinates",
+                "PartType0/Masses",
+                "PartType0/Density",
+                "PartType0/InternalEnergy",
+                "PartType0/GrackleHI",
+                "PartType0/Dust_Masses",
+                "PartType0/Metallicity",
+                "PartType0/AGS-Softening",
+            ],
+            &["Header", "PartType0"],
+            SimCodeKind::Simba,
+            "PartType0/Metallicity",
+        ),
+        (
+            &[
+                "PartType0/Coordinates",
+                "PartType0/Masses",
+                "PartType0/Densities",
+                "PartType0/InternalEnergies",
+                "PartType0/MetalMassFractions",
+                "PartType0/SmoothingLengths",
+            ],
+            &["Header", "Units", "Cosmology", "PartType0"],
+            SimCodeKind::Swift,
+            "PartType0/MetalMassFractions",
+        ),
+        (
+            &[
+                "PartType0/Coordinates",
+                "PartType0/Masses",
+                "PartType0/Density",
+                "PartType0/Temperature",
+                "PartType0/SmoothedMetallicity",
+            ],
+            &["Header", "PartType0"],
+            SimCodeKind::Eagle,
+            "PartType0/SmoothedMetallicity",
+        ),
+    ];
+
+    for &(fields, groups, expected_code, expected_metal) in cases {
+        let detected = SimCodeKind::detect_from_hdf5_schema(fields, groups, &[]);
+        assert_eq!(detected, expected_code);
+        let table = FieldAliasTable::for_code(detected);
+        let resolved = table.resolve_all(fields);
+        assert!(resolved.has_minimum_gas_fields());
+        assert_eq!(
+            table.resolve_field(CanonicalField::Metallicity, fields).as_deref(),
+            Some(expected_metal)
+        );
+    }
+
+    let counts = PartTypeCounts {
+        gas: 100,
+        dm: 200,
+        stars: 50,
+        bh: 1,
+    };
+    assert_eq!(counts.total(), 351);
+}
+
+// ============================================================================
+// Guarded real ASU Sol dataset integration tests
+// ============================================================================
+
+#[test]
+fn sol_fire2_snapdir_600_resolves_all_8_shards_from_dir_and_chunk0() {
+    let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
+    let chunk0 = snapdir.join("snapshot_600.0.hdf5");
+    if !snapdir.exists() || !chunk0.exists() {
+        return;
+    }
+
+    let t0 = Instant::now();
+    let from_dir = resolve_snapshot_shards(snapdir).expect("resolve FIRE-2 snapdir_600");
+    let from_chunk0 = resolve_snapshot_shards(&chunk0).expect("resolve FIRE-2 snapshot_600.0.hdf5");
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    assert_eq!(from_dir.format, FileFormat::Hdf5);
+    assert_eq!(from_dir.display_name, "snapshot_600");
+    assert!(from_dir.is_multifile);
+    assert!(from_dir.is_contiguous_from_zero);
+    assert_eq!(from_dir.shards.len(), 8);
+    assert_eq!(from_dir.shard_indices, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(from_dir.shards, from_chunk0.shards);
+    assert_eq!(from_dir.total_bytes, from_chunk0.total_bytes);
+    assert!(
+        from_dir.total_bytes > 8_000_000_000,
+        "FIRE-2 snapdir_600 should exceed 8 GB, got {}",
+        from_dir.total_bytes
+    );
+
+    let manifest = inspect_path_fast(snapdir).expect("inspect FIRE-2 snapdir_600");
+    assert_eq!(manifest.shard_count, 8);
+    assert!(manifest.is_multifile);
+    assert_eq!(manifest.recommended_mode, RecommendedLoadMode::StreamingSubbox);
+    assert!(
+        elapsed_ms < 250.0,
+        "shard resolution should be fast (<250 ms), took {elapsed_ms:.2} ms"
+    );
+}
+
+#[test]
+fn sol_tng50_cutout_590218_fast_inspect() {
+    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
+    if !path.exists() {
+        return;
+    }
+
+    let manifest = inspect_path_fast(path).expect("inspect TNG50-1 cutout_590218.hdf5");
+    assert_eq!(manifest.format, FileFormat::Hdf5);
+    assert_eq!(manifest.shard_count, 1);
+    assert!(!manifest.is_multifile);
+    assert_eq!(manifest.display_name, "cutout_590218");
+    assert!(manifest.total_bytes > 200_000_000);
+    assert_eq!(manifest.recommended_mode, RecommendedLoadMode::InCore);
+    assert!(
+        manifest.inspect_ms < 100.0,
+        "header-only inspect should be < 100 ms, took {:.2} ms",
+        manifest.inspect_ms
+    );
+}
+
+#[test]
+fn sol_simba_31gb_fullbox_fast_inspect() {
+    let path = Path::new("/scratch/tsingh65/SIMBA_143_normal/snap_m50n512_143.hdf5");
+    if !path.exists() {
+        return;
+    }
+
+    let manifest = inspect_path_fast(path).expect("inspect SIMBA 31 GB full box");
+    assert_eq!(manifest.format, FileFormat::Hdf5);
+    assert_eq!(manifest.shard_count, 1);
+    assert!(!manifest.is_multifile);
+    assert_eq!(manifest.display_name, "snap_m50n512_143");
+    assert!(
+        manifest.total_bytes > 30_000_000_000,
+        "SIMBA snapshot should exceed 30 GB, got {}",
+        manifest.total_bytes
+    );
+    assert_eq!(manifest.recommended_mode, RecommendedLoadMode::StreamingSubbox);
+    assert!(
+        manifest.inspect_ms < 100.0,
+        "SIMBA 31 GB header-only inspect must stay < 100 ms, took {:.2} ms",
+        manifest.inspect_ms
+    );
+}
+
+#[test]
+fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
+    let path = Path::new(
+        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits",
+    );
+    if !path.exists() {
+        return;
+    }
+
+    // 1) Header-only fast inspection
+    let t0 = Instant::now();
+    let hdr = inspect_fits_header(path).expect("inspect M61 FITS header");
+    let hdr_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(hdr.naxis, 4);
+    assert_eq!(hdr.axes, vec![71, 71, 26, 1]);
+    assert_eq!(hdr.dims_3d, [71, 71, 26]);
+    assert_eq!(hdr.bitpix, -32);
+    assert_eq!(hdr.unit, "Jy/beam");
+    assert_eq!(hdr.ctype, ["RA---SIN", "DEC--SIN", "VOPT"]);
+    assert_eq!(hdr.cunit, ["deg", "deg", "m/s"]);
+    assert!(
+        hdr_ms < 50.0,
+        "FITS header inspect should be instant, took {hdr_ms:.2} ms"
+    );
+
+    // 2) Unified manifest fast inspection
+    let manifest = inspect_path_fast(path).expect("inspect M61 FITS manifest");
+    assert_eq!(manifest.format, FileFormat::Fits);
+    assert_eq!(manifest.sim_code, SimCodeKind::FitsCube);
+    assert_eq!(manifest.grid_dims, Some([71, 71, 26]));
+    assert_eq!(manifest.recommended_mode, RecommendedLoadMode::DirectGrid);
+    assert!(!manifest.fields.is_empty());
+
+    // 3) Full 3D cube load (degenerate NAXIS4=1 squeezed cleanly)
+    let cube = load_fits_cube(path).expect("load M61 FITS cube");
+    assert_eq!((cube.nx, cube.ny, cube.nz), (71, 71, 26));
+    assert_eq!(cube.data.len(), 71 * 71 * 26);
+    assert_eq!(cube.finite_count, 71 * 71 * 26);
+    assert!(cube.data.iter().all(|v| v.is_finite()));
+    assert!(cube.vmin < 0.0 && cube.vmax > 0.01);
+    assert!(cube.vmin < cube.vmax);
+    assert_eq!(cube.unit, "Jy/beam");
+}

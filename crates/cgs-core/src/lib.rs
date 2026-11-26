@@ -3,30 +3,43 @@
 //! Modules:
 //! - [`snapshot`]: Native simulation snapshot loader (`.cgs-snap`, `.npz`, HDF5 via zero-copy bridge),
 //!   Springel & Hernquist (2003) eEOS cold-phase reconstruction, and synthetic benchmark halos.
-//! - [`ionization`]: 16-ion atomic data and fast analytic CIE + PIE ionization equilibrium tables.
+//! - [`ionization`]: 16-ion atomic data, exact CLOUDY c17.03 4D CIE + PIE ionization
+//!   equilibrium tables, 2D phase slices (`ion_fraction_slice`), 16-ion point evaluation
+//!   (`evaluate_all_ion_fractions`), and CIE/PIE ion-ratio diagnostics
+//!   (`compute_cloudy_ion_ratio`).
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
 //! - [`kinematics`]: Observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
-//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag),
-//!   windowed velocity-caliper kinematics (`compute_windowed_kinematics`), and exact Voigt
-//!   Curve-of-Growth solver (`curve_of_growth_ew_ma`, `compute_cog_curves`).
+//!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag; full &
+//!   windowed via `compute_windowed_kinematics`) and exact Voigt Curve-of-Growth solver
+//!   (`curve_of_growth_ew_ma`, `compute_cog_curves`).
 //! - [`emissivity`]: Scientifically exact CLOUDY c17.03 12-line volume emissivity & surface
 //!   brightness engine (`Ha_6563` through `FeXXV_1.85`).
 //! - [`volume`]: Dynamic on-demand $N^3$ voxelizer with TEMET derived thermodynamic fields
 //!   (`Pth`, `K`, `EM`, `tcool`, `Mach`) and exact CLOUDY c17.03 line emission cubes.
 //! - [`atlas`]: Unified 4-scale Hugging Face Atlas registry (ISM, CGM, ICM, IGM) + disk cache.
+//! - [`io`]: Pure-Rust multi-format, multi-file shard discovery, FITS 2D/3D/4D cube parser,
+//!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
+pub mod clipmap;
 pub mod emissivity;
+pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod raycast;
+pub mod roi;
 pub mod snapshot;
 pub mod voigt;
 pub mod volume;
+pub mod voronoi_render;
 
-pub use atlas::{AtlasEntry, AtlasRegistry, AtlasScale, DiskCache};
+pub use atlas::{
+    AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
+    DiskPruneReport,
+};
+pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use emissivity::{
     emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
     surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
@@ -44,14 +57,23 @@ pub use kinematics::{
     COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
+pub use roi::{
+    cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
+    compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
+    sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
     synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
-    voxelize_cube, voxelize_multilevel, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_cube, voxelize_multilevel, voxelize_single_level_with_bounds, MultilevelLevel,
+    MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest,
+    MULTILEVEL_HALF_FRACTIONS,
+};
+pub use voronoi_render::{
+    render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
 };
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

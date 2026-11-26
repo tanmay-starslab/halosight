@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+title: "Cosmic Gas Studio: Real-Time Multiphase Astrophysics Engine and Native Workstation"
+message: "If you use Cosmic Gas Studio in your research, please cite this software alongside the underlying simulation suites and CLOUDY c17.03 documented in USEOFDATA.md."
+type: software
+version: "0.6.0"
+date-released: "2026-04-01"
+license: MIT
+repository-code: "https://github.com/tanmay-starslab/cosmic-gas-studio"
+url: "https://github.com/tanmay-starslab/cosmic-gas-studio"
+authors:
+  - family-names: "Singh"
+    given-names: "Tanmay"
+    email: "tsingh65@asu.edu"
+    affiliation: "Arizona State University (StarsLab)"
+keywords:
+  - astrophysics
+  - circumgalactic-medium
+  - interstellar-medium
+  - intracluster-medium
+  - intergalactic-medium
+  - absorption-line-spectroscopy
+  - voigt-profiles
+  - cloudy
+  - voronoi-raytracing
+  - webgl2
+  - rust
+abstract: >-
+  Cosmic Gas Studio is a pure-Rust astrophysical compute engine (cgs-core),
+  Tokio/Axum workstation server (cgs-server), CLI (cgs-cli), and WebGL2 + Tauri 2.0
+  desktop application for interactive 3D volumetric exploration and exact 16-ion FP64
+  Voigt absorption-line spectroscopy across ISM, CGM, ICM, and IGM cosmic scales.

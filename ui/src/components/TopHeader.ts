@@ -39,6 +39,20 @@ const THEME_MOON_SVG = `
 </svg>
 `;
 
+const UPDATE_ICON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.62"/>
+  <path d="M13.5 2.5v2.9h-2.9"/>
+</svg>
+`;
+
+const ASK_ICON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 1.75 9.65 5.9 14 7.5 9.65 9.1 8 13.25 6.35 9.1 2 7.5 6.35 5.9z"/>
+  <path d="M12.6 2.1v2.2M11.5 3.2h2.2"/>
+</svg>
+`;
+
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
   <ellipse cx="12" cy="12" rx="9.5" ry="5.6" transform="rotate(-24 12 12)" stroke="currentColor" stroke-width="1.35" opacity="0.88"/>
@@ -56,9 +70,39 @@ export interface TopHeaderActions {
   onExportCsv: () => void;
   onSavePng: () => void;
   onToggleHandsFree: () => void;
+  onToggleAsk?: () => void;
+  onOpenExplainer?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
+type OpenMenuName = Exclude<MenuName, null>;
+
+const MENU_ORDER: readonly OpenMenuName[] = ['file', 'view', 'window', 'help'];
+
+let topHeaderStylesInjected = false;
+function ensureTopHeaderStyles(): void {
+  if (topHeaderStylesInjected || typeof document === 'undefined') return;
+  topHeaderStylesInjected = true;
+  if (document.getElementById('cgs-topheader-ux-styles')) return;
+  const style = document.createElement('style');
+  style.id = 'cgs-topheader-ux-styles';
+  style.textContent = `
+    .header-breadcrumb .crumb-sep:empty {
+      display: inline-block;
+      width: 1px;
+      height: 12px;
+      background: var(--border-strong);
+      opacity: 0.7;
+      flex-shrink: 0;
+    }
+    .menu-option:focus-visible {
+      background: var(--bg-active);
+      outline: 2px solid var(--accent-border, var(--gold));
+      outline-offset: -2px;
+    }
+  `;
+  document.head.appendChild(style);
+}
 
 export class TopHeader {
   readonly el: HTMLElement;
@@ -66,10 +110,12 @@ export class TopHeader {
   private breadcrumbEl!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
+  private askBtn!: HTMLButtonElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
   constructor(actions: TopHeaderActions) {
+    ensureTopHeaderStyles();
     this.actions = actions;
     this.el = document.createElement('header');
     this.el.className = 'top-header';
@@ -83,7 +129,7 @@ export class TopHeader {
   private render(): void {
     this.el.innerHTML = `
       <div class="header-left">
-        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar ([)" aria-label="Toggle Object Sidebar">
+        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
             <rect x="3" y="4" width="18" height="16" rx="2"/>
             <path d="M9 4v16"/>
@@ -100,7 +146,8 @@ export class TopHeader {
             <button class="menu-trigger" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Local HDF5 Snapshot…</span>
+                <span>Open Simulation / Snapshot…</span>
+                <span class="menu-kbd">⌘O</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="export-csv">
                 <span>Export Spectrum (CSV)</span>
@@ -120,15 +167,18 @@ export class TopHeader {
             <div class="menu-dropdown" data-dropdown="view" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="toggle-rail">
                 <span>Toggle Object Sidebar</span>
-                <span class="menu-kbd">[</span>
+                <span class="menu-kbd">\\ / ⌘B</span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="recenter">
+              <button class="menu-option" role="menuitem" data-cmd="recenter" title="3D Camera Presets: 1 Face-on, 2 Edge-on, 3 Iso, 0 Reset">
                 <span>Re-center 3D Camera</span>
-                <span class="menu-kbd">R</span>
+                <span class="menu-kbd">0 / R</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-handsfree">
                 <span>Hands-Free (Head &amp; Hand)</span>
-                <span class="menu-check" data-check="handsFree"></span>
+                <span class="menu-meta">
+                  <span class="menu-check" data-check="handsFree"></span>
+                  <span class="menu-kbd">H</span>
+                </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="toggle-orbit">
                 <span data-label="orbit-check">Auto-Orbit</span>
@@ -186,28 +236,29 @@ export class TopHeader {
                 <span class="menu-check" data-scale-check="IGM"></span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Local HDF5…</span>
+                <span>Open Simulation…</span>
+                <span class="menu-kbd">⌘O</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
                 <span>Split 3D + Spectra</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-layout-check="split"></span>
-                  <span class="menu-kbd">1</span>
+                  <span class="menu-kbd">Alt+1</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="layout-3d">
                 <span>3D Focus</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-layout-check="3d"></span>
-                  <span class="menu-kbd">2</span>
+                  <span class="menu-kbd">Alt+2</span>
                 </span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="layout-spectra">
                 <span>Spectra Focus</span>
                 <span class="menu-meta">
                   <span class="menu-check" data-layout-check="spectra"></span>
-                  <span class="menu-kbd">3</span>
+                  <span class="menu-kbd">Alt+3</span>
                 </span>
               </button>
               <div class="menu-divider"></div>
@@ -221,6 +272,13 @@ export class TopHeader {
           <div class="menu-item-wrap">
             <button class="menu-trigger" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
             <div class="menu-dropdown" data-dropdown="help" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-ask">
+                <span>Ask Cosmic Gas Studio</span>
+                <span class="menu-kbd">A</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-explainer">
+                <span>How Was This Spectrum Made?</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="help-docs">
                 <span>Documentation &amp; User Guide</span>
               </button>
@@ -247,7 +305,7 @@ export class TopHeader {
 
       <button
         type="button"
-        class="header-breadcrumb mono"
+        class="header-breadcrumb"
         data-slot="breadcrumb"
         data-action="open-palette"
         title="Search 901 Objects, Scales, Fields &amp; Commands (⌘K)"
@@ -256,17 +314,33 @@ export class TopHeader {
 
       <div class="header-right">
         <div class="segmented" role="group" aria-label="Workspace layout">
-          <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (1)">Split</button>
-          <button class="segmented-btn" data-layout="3d" title="3D Focus (2)">3D</button>
-          <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (3)">Spectra</button>
+          <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (Alt+1)">Split</button>
+          <button class="segmented-btn" data-layout="3d" title="3D Focus (Alt+2)">3D</button>
+          <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (Alt+3)">Spectra</button>
         </div>
 
-        <button class="header-pill-btn" data-action="open-hdf5" title="Open Local HDF5 Snapshot (AREPO / GIZMO / Gadget-4 / Athena++)">
-          <span>HDF5</span>
+        <button
+          type="button"
+          class="header-pill-btn"
+          data-cmd="open-hdf5"
+          title="Open Simulation, Snapshot, Multi-File Snapdir, or FITS 3D Cube (⌘O)"
+          aria-label="Open Simulation"
+        >Open Sim</button>
+
+        <button
+          type="button"
+          class="header-pill-btn header-ask-btn"
+          data-action="toggle-ask"
+          title="Ask Cosmic Gas Studio (A)"
+          aria-label="Ask Cosmic Gas Studio"
+          aria-expanded="false"
+        >
+          ${ASK_ICON_SVG}
+          <span class="header-ask-label">Ask</span>
         </button>
 
-        <button class="header-pill-btn" data-action="open-update" title="Check for Cosmic Gas Studio Updates">
-          <span>Update</span>
+        <button class="icon-btn" data-action="open-update" title="Check for Updates" aria-label="Check for Updates">
+          ${UPDATE_ICON_SVG}
         </button>
 
         <button class="icon-btn" data-action="toggle-theme" title="Switch Dark / Light Theme (T)" aria-label="Switch Dark / Light Theme">
@@ -297,6 +371,7 @@ export class TopHeader {
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
+    this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
 
     this.breadcrumbEl.addEventListener('click', () => {
       uisfx.play('popover-open');
@@ -328,11 +403,6 @@ export class TopHeader {
       store.patch({ railCollapsed: !store.get().railCollapsed });
     });
 
-    this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
-      uisfx.play('popover-open');
-      store.patch({ hdf5ModalOpen: true });
-    });
-
     this.el.querySelector('[data-action="open-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.openUpdateModal();
@@ -343,19 +413,111 @@ export class TopHeader {
       store.openHelp('quickstart');
     });
 
+    this.askBtn?.addEventListener('click', () => {
+      this.actions.onToggleAsk?.();
+    });
+
     this.el.querySelector('.github-btn')?.addEventListener('click', () => {
       uisfx.play('click');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
-      const menu = btn.dataset.menu as Exclude<MenuName, null>;
+      const menu = btn.dataset.menu as OpenMenuName;
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.setMenu(this.openMenu === menu ? null : menu);
+        const nextMenu = this.openMenu === menu ? null : menu;
+        this.setMenu(nextMenu);
+        if (nextMenu && e.detail === 0) {
+          this.focusMenuItem(nextMenu, 0);
+        }
       });
       btn.addEventListener('mouseenter', () => {
         if (this.openMenu && this.openMenu !== menu) {
           this.setMenu(menu);
+        }
+      });
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setMenu(menu);
+          this.focusMenuItem(menu, 0);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setMenu(menu);
+          this.focusMenuItem(menu, -1);
+        } else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.key === 'ArrowRight' ? 1 : -1;
+          const nextMenu = this.adjacentMenu(menu, delta);
+          if (this.openMenu) {
+            this.setMenu(nextMenu);
+            this.focusMenuItem(nextMenu, 0);
+          } else {
+            this.focusMenuTrigger(nextMenu);
+          }
+        } else if (e.key === 'Home' || e.key === 'End') {
+          e.preventDefault();
+          e.stopPropagation();
+          const targetMenu = e.key === 'Home' ? MENU_ORDER[0] : MENU_ORDER[MENU_ORDER.length - 1];
+          if (this.openMenu) {
+            this.setMenu(targetMenu);
+            this.focusMenuItem(targetMenu, 0);
+          } else {
+            this.focusMenuTrigger(targetMenu);
+          }
+        } else if (e.key === 'Escape' && this.openMenu) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeMenuAndRestoreFocus();
+        }
+      });
+    });
+
+    this.el.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((dd) => {
+      const menu = dd.dataset.dropdown as OpenMenuName;
+      dd.addEventListener('keydown', (e) => {
+        const items = this.getMenuItems(menu);
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          this.closeMenuAndRestoreFocus(menu);
+          return;
+        }
+        if (e.key === 'Tab') {
+          this.setMenu(null);
+          return;
+        }
+        if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+          e.preventDefault();
+          e.stopPropagation();
+          const nextMenu = this.adjacentMenu(menu, e.key === 'ArrowRight' ? 1 : -1);
+          this.setMenu(nextMenu);
+          this.focusMenuItem(nextMenu, 0);
+          return;
+        }
+        if (items.length === 0) return;
+        const activeIdx = items.findIndex((item) => item === document.activeElement);
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          e.stopPropagation();
+          const nextIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
+          items[nextIdx]?.focus();
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          e.stopPropagation();
+          const prevIdx = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
+          items[prevIdx]?.focus();
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          e.stopPropagation();
+          items[0]?.focus();
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          e.stopPropagation();
+          items[items.length - 1]?.focus();
         }
       });
     });
@@ -375,9 +537,42 @@ export class TopHeader {
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.openMenu) {
-        this.setMenu(null);
+        e.preventDefault();
+        this.closeMenuAndRestoreFocus();
       }
     });
+  }
+
+  private adjacentMenu(current: OpenMenuName, delta: -1 | 1): OpenMenuName {
+    const idx = MENU_ORDER.indexOf(current);
+    const nextIdx = (idx + delta + MENU_ORDER.length) % MENU_ORDER.length;
+    return MENU_ORDER[nextIdx];
+  }
+
+  private getMenuItems(menu: OpenMenuName): HTMLButtonElement[] {
+    const dd = this.el.querySelector<HTMLElement>(`[data-dropdown="${menu}"]`);
+    if (!dd) return [];
+    return Array.from(dd.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+  }
+
+  private focusMenuTrigger(menu: OpenMenuName): void {
+    const trigger = this.el.querySelector<HTMLButtonElement>(`[data-menu="${menu}"]`);
+    trigger?.focus({ preventScroll: true });
+  }
+
+  private focusMenuItem(menu: OpenMenuName, index: number): void {
+    const items = this.getMenuItems(menu);
+    if (items.length === 0) return;
+    const resolved = index < 0 ? items.length - 1 : Math.min(index, items.length - 1);
+    items[resolved]?.focus({ preventScroll: true });
+  }
+
+  private closeMenuAndRestoreFocus(fallbackMenu?: OpenMenuName): void {
+    const targetMenu = this.openMenu ?? fallbackMenu ?? null;
+    this.setMenu(null);
+    if (targetMenu) {
+      this.focusMenuTrigger(targetMenu);
+    }
   }
 
   private setMenu(name: MenuName, playCloseSound = true): void {
@@ -511,6 +706,12 @@ export class TopHeader {
         store.closeAllModals();
         store.patch({ paletteOpen: true });
         break;
+      case 'toggle-ask':
+        this.actions.onToggleAsk?.();
+        break;
+      case 'open-explainer':
+        this.actions.onOpenExplainer?.();
+        break;
       case 'help-docs':
       case 'help-about':
         uisfx.play('popover-open');
@@ -534,17 +735,24 @@ export class TopHeader {
 
     const obj = state.activeObject;
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
-    const sourceBadge = isLocal ? 'Rust Local HDF5' : '256³ SSD';
+    const localPathLower = (obj.hdf5Path ?? '').toLowerCase();
+    const localBadge = /\.(fits|fit|fts)$/.test(localPathLower)
+      ? 'Local FITS'
+      : /\.(npz|npy)$/.test(localPathLower)
+        ? 'Local NPZ'
+        : 'Local HDF5';
+    this.breadcrumbEl.dataset.source = isLocal ? 'rust-local' : 'catalog';
     this.breadcrumbEl.innerHTML = `
       <span class="crumb-track">
         <span class="crumb-scale">${obj.scale}</span>
-        <span class="crumb-sep" aria-hidden="true">›</span>
-        <span class="crumb-name crumb-obj">${obj.name}</span>
+        <span class="crumb-sep" aria-hidden="true"></span>
+        <span class="crumb-name">${obj.name}</span>${
+          isLocal
+            ? `<span class="crumb-sep" aria-hidden="true"></span><span class="crumb-src">${localBadge}</span>`
+            : ''
+        }
       </span>
-      <span class="crumb-right" style="display:inline-flex;align-items:center;gap:8px;flex-shrink:0;">
-        <span class="crumb-src">${sourceBadge}</span>
-        <span class="kbd crumb-kbd">⌘K</span>
-      </span>
+      <kbd class="kbd crumb-kbd">⌘K</kbd>
     `;
 
     if (this.themeBtn) {
@@ -574,7 +782,7 @@ export class TopHeader {
     if (orbitNode) orbitNode.textContent = state.autoOrbit ? '✓' : '';
 
     const hfNode = this.el.querySelector('[data-check="handsFree"]');
-    if (hfNode) hfNode.textContent = state.handsFree ? '✓' : 'H';
+    if (hfNode) hfNode.textContent = state.handsFree ? '✓' : '';
 
     this.el.querySelectorAll<HTMLElement>('[data-scale-check]').forEach((node) => {
       node.textContent = node.dataset.scaleCheck === state.activeScale ? '✓' : '';
@@ -583,5 +791,11 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-layout-check]').forEach((node) => {
       node.textContent = node.dataset.layoutCheck === state.layoutMode ? '✓' : '';
     });
+  }
+
+  setAskOpen(open: boolean): void {
+    if (!this.askBtn) return;
+    this.askBtn.classList.toggle('active', open);
+    this.askBtn.setAttribute('aria-expanded', String(open));
   }
 }

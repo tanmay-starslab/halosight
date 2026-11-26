@@ -1,5 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod cache;
+pub mod live_rpc;
 pub mod local_viz;
 
 use axum::{
@@ -13,17 +15,32 @@ use axum::{
     Json, Router,
 };
 use cgs_core::{
-    atlas::{AtlasEntry, AtlasRegistry, DiskCache},
+    atlas::{AtlasEntry, AtlasRegistry, DiskCache, DiskCacheEntryStatus},
+    clipmap::AdaptiveClipmapBrick,
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
+    io::{
+        fits_loader::{load_fits_cube, FitsCube3D},
+        inspect_path_fast,
+        multifile::{resolve_snapshot_shards, FileFormat},
+        schema::{FieldAliasTable, PartTypeCounts, SimCodeKind},
+        SimulationManifest,
+    },
     ionization::{
         compute_cloudy_ion_ratio, evaluate_all_ion_fractions, ion_fraction_slice,
-        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, ION_SPECS,
+        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, ALL_IONS, ION_SPECS,
     },
     kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
-    snapshot::{GasSnapshot, SnapshotMeta},
+    roi::{
+        cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
+        RoiBox, RoiHistogramResult,
+    },
+    snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
+    voronoi_render::{
+        render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField,
+    },
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
@@ -32,12 +49,12 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc, RwLock,
+    Arc, Mutex, OnceLock, RwLock,
 };
 use std::time::{Duration, Instant};
 use sysinfo::System;
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 const GITHUB_RELEASES_API_URL: &str =
@@ -46,7 +63,11 @@ const GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/tanmay-starslab/cosmic-gas-studio/releases";
 const HF_ALLOWED_PREFIX: &str = "https://huggingface.co/datasets/tanmay-starslab/";
 const OBJECT_CACHE_LIMIT: usize = 16;
+const OBJECT_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+const OBJECT_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 const OBJECT_SYNTH_CELLS: usize = 24_000;
+const STATS_CACHE_TTL: Duration = Duration::from_secs(5);
+const SYSINFO_CACHE_TTL: Duration = Duration::from_secs(2);
 const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Resolve the default persistent local SSD cache directory (`~/.cache/cosmic-gas-studio`),
@@ -79,14 +100,70 @@ pub struct LoadedSnapshot {
     pub source: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct PerfCounters {
     pub last_raycast_ms: Option<f64>,
     pub last_voigt_ms: Option<f64>,
     pub last_voxelize_ms: Option<f64>,
     pub total_raycasts: u64,
     pub total_voxelizations: u64,
+    pub object_cache_hits: AtomicU64,
+    pub object_cache_misses: AtomicU64,
+    pub object_cache_evictions: AtomicU64,
+    pub local_viz_hits: AtomicU64,
+    pub local_viz_misses: AtomicU64,
+    pub local_viz_evictions: AtomicU64,
+    pub disk_cache_hits: AtomicU64,
+    pub disk_cache_misses: AtomicU64,
+    pub stale_serves: AtomicU64,
+    pub circuit_open_skips: AtomicU64,
 }
+
+impl Clone for PerfCounters {
+    fn clone(&self) -> Self {
+        Self {
+            last_raycast_ms: self.last_raycast_ms,
+            last_voigt_ms: self.last_voigt_ms,
+            last_voxelize_ms: self.last_voxelize_ms,
+            total_raycasts: self.total_raycasts,
+            total_voxelizations: self.total_voxelizations,
+            object_cache_hits: AtomicU64::new(self.object_cache_hits.load(Ordering::Relaxed)),
+            object_cache_misses: AtomicU64::new(self.object_cache_misses.load(Ordering::Relaxed)),
+            object_cache_evictions: AtomicU64::new(
+                self.object_cache_evictions.load(Ordering::Relaxed),
+            ),
+            local_viz_hits: AtomicU64::new(self.local_viz_hits.load(Ordering::Relaxed)),
+            local_viz_misses: AtomicU64::new(self.local_viz_misses.load(Ordering::Relaxed)),
+            local_viz_evictions: AtomicU64::new(self.local_viz_evictions.load(Ordering::Relaxed)),
+            disk_cache_hits: AtomicU64::new(self.disk_cache_hits.load(Ordering::Relaxed)),
+            disk_cache_misses: AtomicU64::new(self.disk_cache_misses.load(Ordering::Relaxed)),
+            stale_serves: AtomicU64::new(self.stale_serves.load(Ordering::Relaxed)),
+            circuit_open_skips: AtomicU64::new(self.circuit_open_skips.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+fn estimate_loaded_snapshot_bytes(loaded: &LoadedSnapshot) -> usize {
+    let gas_cells = loaded.snapshot.len();
+    // 12 f32 SoA columns (48 B) + kiddo KD-tree node overhead (~64 B) per gas cell
+    let gas_bytes = gas_cells.saturating_mul(112);
+    let star_bytes = loaded
+        .snapshot
+        .stars
+        .as_ref()
+        .map_or(0, |s| s.len().saturating_mul(28));
+    gas_bytes.saturating_add(star_bytes).saturating_add(1024)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetrySnapshot {
+    pub process_rss_bytes: Option<u64>,
+    pub ram_used_mb: u64,
+    pub ram_total_mb: u64,
+}
+
+pub type StatsCache = Arc<Mutex<Option<(Instant, StatsResponse)>>>;
+pub type SysinfoTelemetryCache = Arc<Mutex<Option<(Instant, TelemetrySnapshot)>>>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CachedTelemetryStats {
@@ -103,14 +180,19 @@ pub struct CachedTelemetryStats {
 pub struct AppState {
     pub loaded: Arc<RwLock<Option<Arc<LoadedSnapshot>>>>,
     pub snapshot_version: Arc<AtomicU64>,
-    pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCacheMap>>,
-    pub object_cache: Arc<RwLock<HashMap<String, Arc<LoadedSnapshot>>>>,
+    pub superres_seq: Arc<AtomicU64>,
+    pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
+    pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
+    pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
+    pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub cache: Arc<DiskCache>,
+    pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
+    pub live_rpc: live_rpc::LiveRpcHub,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -126,22 +208,139 @@ impl AppState {
         Self {
             loaded: Arc::new(RwLock::new(None)),
             snapshot_version: Arc::new(AtomicU64::new(1)),
-            local_viz_cache: Arc::new(RwLock::new(HashMap::new())),
-            object_cache: Arc::new(RwLock::new(HashMap::new())),
+            superres_seq: Arc::new(AtomicU64::new(0)),
+            local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
+            local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
+            object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
+                OBJECT_CACHE_LIMIT,
+                OBJECT_CACHE_MAX_BYTES,
+                OBJECT_CACHE_TTL,
+            ))),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
+            stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
+            circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
+            live_rpc: live_rpc::LiveRpcHub::new(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
+        }
+    }
+
+    /// Monotonically allocate the next Voronoi super-resolution camera sequence ID,
+    /// immediately cancelling any in-flight render with a lower sequence ID.
+    pub fn next_superres_seq(&self) -> u64 {
+        self.superres_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Read the latest Voronoi super-resolution sequence ID.
+    pub fn current_superres_seq(&self) -> u64 {
+        self.superres_seq.load(Ordering::SeqCst)
+    }
+
+    pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
+        self.cache = Arc::new(cache);
+        self
+    }
+
+    pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
+        self.circuit_breaker = cb;
+        self
+    }
+
+    /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
+    pub fn with_live_token(mut self, token: impl Into<String>) -> Self {
+        self.live_rpc = self.live_rpc.with_token(token);
+        self
+    }
+
+    /// Invalidate the cached `/api/stats` response so the next poll re-scans the cache directory.
+    pub fn invalidate_stats_cache(&self) {
+        if let Ok(mut guard) = self.stats_cache.lock() {
+            *guard = None;
         }
     }
 
     pub fn with_portals_dir(mut self, portals_dir: impl Into<PathBuf>) -> Self {
         self.portals_dir = portals_dir.into();
         self
+    }
+
+    #[inline]
+    pub fn inc_object_cache_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.object_cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_object_cache_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.object_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_object_cache_evictions(&self, n: u64) {
+        if n > 0 {
+            if let Ok(c) = self.counters.read() {
+                c.object_cache_evictions.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_local_viz_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.local_viz_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_local_viz_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.local_viz_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn add_local_viz_evictions(&self, n: u64) {
+        if n > 0 {
+            if let Ok(c) = self.counters.read() {
+                c.local_viz_evictions.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn inc_disk_cache_hit(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.disk_cache_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_disk_cache_miss(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.disk_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_stale_serve(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.stale_serves.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub fn inc_circuit_open_skip(&self) {
+        if let Ok(c) = self.counters.read() {
+            c.circuit_open_skips.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn current_snapshot_version(&self) -> u64 {
@@ -162,6 +361,9 @@ impl AppState {
         let ver = self.snapshot_version.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut cache) = self.local_viz_cache.write() {
             cache.clear();
+        }
+        if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
+            inflight.clear();
         }
         ver
     }
@@ -203,12 +405,19 @@ impl AppState {
         let box_key = box_size.filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
         let cache_key = format!("{id_clean}|{scale_clean}|{suite_clean}|{box_key:.6}");
 
-        if let Ok(guard) = self.object_cache.read() {
-            if let Some(hit) = guard.get(&cache_key) {
-                return Arc::clone(hit);
+        if let Ok(mut guard) = self.object_cache.write() {
+            let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+            if expired_evicted > 0 {
+                self.add_object_cache_evictions(expired_evicted as u64);
+            }
+            if let Some(hit) = hit {
+                drop(guard);
+                self.inc_object_cache_hit();
+                return hit;
             }
         }
 
+        self.inc_object_cache_miss();
         let snapshot = GasSnapshot::generate_for_object(
             id_clean,
             scale,
@@ -222,25 +431,70 @@ impl AppState {
             index,
             source: format!("rust-object:{id_clean}"),
         });
+        let byte_size = estimate_loaded_snapshot_bytes(&entry);
 
         if let Ok(mut guard) = self.object_cache.write() {
-            if guard.len() >= OBJECT_CACHE_LIMIT {
-                if let Some(evict_key) = guard.keys().next().cloned() {
-                    guard.remove(&evict_key);
-                }
+            let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+            if evicted > 0 {
+                self.add_object_cache_evictions(evicted as u64);
             }
-            guard.insert(cache_key, Arc::clone(&entry));
         }
 
         entry
     }
 }
 
-/// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
-/// WebSocket telemetry, updater check, and static `ui/dist` frontend serving.
-pub fn build_router(state: AppState) -> Router {
+/// Parse comma-separated extra CORS origins from `CGS_CORS_ORIGINS`.
+pub fn parse_cors_origins_env(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn is_valid_numeric_port(port: &str) -> bool {
+    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+}
+
+/// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
+/// `http://127.0.0.1[:port]`, `http://[::1][:port]`), Tauri desktop origins
+/// (`tauri://localhost`, `https://tauri.localhost`), and explicit entries configured via
+/// `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
+pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "http://localhost"
+            | "http://127.0.0.1"
+            | "http://[::1]"
+            | "tauri://localhost"
+            | "https://tauri.localhost"
+    ) {
+        return true;
+    }
+    for prefix in ["http://localhost:", "http://127.0.0.1:", "http://[::1]:"] {
+        if let Some(port) = normalized.strip_prefix(prefix) {
+            return is_valid_numeric_port(port);
+        }
+    }
+    extra_origins.iter().any(|allowed| allowed == &normalized)
+}
+
+/// Build the complete Axum router with explicit extra CORS origin allowlist entries.
+pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String>) -> Router {
     let ui_dir = state.ui_dir.clone();
     let index_html = ui_dir.join("index.html");
+    let extra_origins_arc: Arc<Vec<String>> = Arc::new(
+        extra_origins
+            .into_iter()
+            .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect(),
+    );
 
     let api = Router::new()
         .route("/api/health", get(health_handler))
@@ -259,8 +513,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
+        .route("/api/simulation/inspect", post(simulation_inspect_handler))
+        .route("/api/simulation/open", post(simulation_open_handler))
+        .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
+        .route("/api/roi/histogram", post(roi_histogram_handler))
+        .route("/api/ray/bundle", post(ray_bundle_handler))
         .route(
             "/api/spectrum",
             get(spectrum_get_handler).post(spectrum_post_handler),
@@ -298,12 +557,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/local-viz/cloudy_emissivity_meta.json",
             get(local_viz::cloudy_meta_handler),
         )
+        .route("/api/local-viz/superres", post(local_viz_superres_handler))
+        .route("/api/local-viz/clipmap", post(local_viz_clipmap_handler))
         .route("/api/hf-cache", get(hf_cache_query_handler))
         .route("/api/hf/{*path}", get(hf_proxy_handler))
         .route("/api/hosted/catalog", get(hosted_catalog_handler))
         .route("/api/hosted/spectrum", get(hosted_spectrum_handler))
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
+        .route("/ws/live", get(live_rpc::ws_live_handler))
         .with_state(state);
 
     let router = if ui_dir.exists() {
@@ -313,15 +575,29 @@ pub fn build_router(state: AppState) -> Router {
         api
     };
 
-    router
-        .layer(CompressionLayer::new())
-        .layer(
-            CorsLayer::new()
-                .allow_origin(Any)
-                .allow_methods(Any)
-                .allow_headers(Any)
-                .expose_headers(Any),
-        )
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
+                origin
+                    .to_str()
+                    .is_ok_and(|o| is_cors_origin_allowed(o, &extra_origins_arc))
+            },
+        ))
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers(Any);
+
+    router.layer(CompressionLayer::new()).layer(cors)
+}
+
+/// Build the complete Axum router with REST API, binary volume streaming, HF cache proxy,
+/// WebSocket telemetry, updater check, loopback/Tauri CORS pinning (plus optional
+/// `CGS_CORS_ORIGINS` env overrides), and static `ui/dist` frontend serving.
+pub fn build_router(state: AppState) -> Router {
+    let extra_origins = std::env::var("CGS_CORS_ORIGINS")
+        .map(|raw| parse_cors_origins_env(&raw))
+        .unwrap_or_default();
+    build_router_with_cors_origins(state, extra_origins)
 }
 
 #[derive(Serialize)]
@@ -404,7 +680,18 @@ fn fallback_update_response() -> CheckUpdateResponse {
     }
 }
 
+#[inline]
+fn is_upstream_circuit_failure(status: reqwest::StatusCode) -> bool {
+    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdateResponse> {
+    let host = cache::extract_url_host(GITHUB_RELEASES_API_URL);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        return Json(fallback_update_response());
+    }
+
     let mut req = state
         .http_client
         .get(GITHUB_RELEASES_API_URL)
@@ -421,18 +708,28 @@ async fn check_update_handler(State(state): State<AppState>) -> Json<CheckUpdate
 
     let resp = match req.send().await {
         Ok(r) => r,
-        Err(_) => return Json(fallback_update_response()),
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
         // 401/403/404 (e.g. private repo without token) or rate limit -> graceful fallback
         return Json(fallback_update_response());
     }
 
     let bytes = match resp.bytes().await {
         Ok(b) => b,
-        Err(_) => return Json(fallback_update_response()),
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            return Json(fallback_update_response());
+        }
     };
+    state.circuit_breaker.record_success(&host);
 
     let Ok(release) = serde_json::from_slice::<GitHubReleasePayload>(&bytes) else {
         return Json(fallback_update_response());
@@ -497,22 +794,167 @@ pub struct TelemetryResponse {
     pub last_voxelize_ms: Option<f64>,
     pub total_raycasts: u64,
     pub total_voxelizations: u64,
+    #[serde(default)]
+    pub object_cache_hits: u64,
+    #[serde(default)]
+    pub object_cache_misses: u64,
+    #[serde(default)]
+    pub object_cache_evictions: u64,
+    #[serde(default)]
+    pub local_viz_hits: u64,
+    #[serde(default)]
+    pub local_viz_misses: u64,
+    #[serde(default)]
+    pub local_viz_evictions: u64,
+    #[serde(default)]
+    pub disk_cache_hits: u64,
+    #[serde(default)]
+    pub disk_cache_misses: u64,
+    #[serde(default)]
+    pub stale_serves: u64,
+    #[serde(default)]
+    pub circuit_open_skips: u64,
+    #[serde(default)]
+    pub object_cache_entries: usize,
+    #[serde(default)]
+    pub object_cache_bytes: usize,
+    #[serde(default)]
+    pub local_viz_entries: usize,
+    #[serde(default)]
+    pub local_viz_bytes: usize,
 }
 
-fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats {
+fn cached_cpu_cores() -> usize {
+    static CPU_CORES: OnceLock<usize> = OnceLock::new();
+    *CPU_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_page_size() -> u64 {
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        const AT_PAGESZ: usize = 6;
+        let word = std::mem::size_of::<usize>();
+        if let Ok(bytes) = std::fs::read("/proc/self/auxv") {
+            for chunk in bytes.chunks_exact(word * 2) {
+                let Ok(key_bytes) = chunk[..word].try_into() else {
+                    break;
+                };
+                let Ok(val_bytes) = chunk[word..].try_into() else {
+                    break;
+                };
+                let key = usize::from_ne_bytes(key_bytes);
+                let val = usize::from_ne_bytes(val_bytes);
+                if key == 0 {
+                    break;
+                }
+                if key == AT_PAGESZ && val > 0 {
+                    return val as u64;
+                }
+            }
+        }
+        4096
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_rss_bytes() -> Option<u64> {
+    let content = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let rss_pages = content.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+    Some(rss_pages.saturating_mul(linux_page_size()))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_total_memory_bytes() -> Option<u64> {
+    static TOTAL_MEMORY_BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_MEMORY_BYTES.get_or_init(|| {
+        let content = std::fs::read_to_string("/proc/meminfo").ok()?;
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        if kb > 0 {
+                            return Some(kb.saturating_mul(1024));
+                        }
+                    }
+                }
+            }
+        }
+        None
+    })
+}
+
+fn shared_sysinfo_telemetry_cache() -> SysinfoTelemetryCache {
+    static CACHE: OnceLock<SysinfoTelemetryCache> = OnceLock::new();
+    Arc::clone(CACHE.get_or_init(|| Arc::new(Mutex::new(None))))
+}
+
+fn sample_sysinfo_telemetry() -> TelemetrySnapshot {
     let mut sys = System::new();
     sys.refresh_memory();
-    let proc_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
+    let process_rss_bytes = sysinfo::get_current_pid().ok().and_then(|pid| {
         sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
         sys.process(pid).map(|p| p.memory())
     });
-    let rss_bytes = proc_bytes.unwrap_or_else(|| sys.used_memory());
-    let rss_mb = (((rss_bytes as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
-    let ram_used_mb = rss_bytes / (1024 * 1024);
+    let ram_used_mb = process_rss_bytes
+        .map(|bytes| bytes / (1024 * 1024))
+        .unwrap_or_else(|| sys.used_memory() / (1024 * 1024));
     let ram_total_mb = sys.total_memory() / (1024 * 1024);
-    let cpu_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
+    TelemetrySnapshot {
+        process_rss_bytes,
+        ram_used_mb,
+        ram_total_mb,
+    }
+}
+
+fn read_cached_sysinfo_telemetry(
+    cache: &Mutex<Option<(Instant, TelemetrySnapshot)>>,
+) -> TelemetrySnapshot {
+    if let Ok(guard) = cache.lock() {
+        if let Some((refreshed_at, snapshot)) = *guard {
+            if refreshed_at.elapsed() < SYSINFO_CACHE_TTL {
+                return snapshot;
+            }
+        }
+    }
+    let fresh = sample_sysinfo_telemetry();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh));
+    }
+    fresh
+}
+
+fn sample_telemetry_stats(cache_root: &std::path::Path) -> CachedTelemetryStats {
+    let (rss_mb, ram_used_mb, ram_total_mb) = {
+        #[cfg(target_os = "linux")]
+        let fast = match (linux_process_rss_bytes(), linux_total_memory_bytes()) {
+            (Some(rss_bytes), Some(total_bytes)) => {
+                let rss_mb = (((rss_bytes as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0;
+                Some((rss_mb, rss_bytes / (1024 * 1024), total_bytes / (1024 * 1024)))
+            }
+            _ => None,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let fast: Option<(f64, u64, u64)> = None;
+
+        match fast {
+            Some(vals) => vals,
+            None => {
+                let cache = shared_sysinfo_telemetry_cache();
+                let snap = read_cached_sysinfo_telemetry(&cache);
+                let rss_mb = snap
+                    .process_rss_bytes
+                    .map(|b| (((b as f64) / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
+                    .unwrap_or(snap.ram_used_mb as f64);
+                (rss_mb, snap.ram_used_mb, snap.ram_total_mb)
+            }
+        }
+    };
+    let cpu_cores = cached_cpu_cores();
 
     let (cache_files, cache_bytes) = if cache_root.is_dir() {
         walk_dir_stats(cache_root)
@@ -559,6 +1001,16 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let (object_cache_entries, object_cache_bytes) = state
+        .object_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
+    let (local_viz_entries, local_viz_bytes) = state
+        .local_viz_cache
+        .read()
+        .map(|g| (g.len(), g.total_bytes()))
+        .unwrap_or((0, 0));
 
     TelemetryResponse {
         rss_mb: cached.rss_mb,
@@ -578,6 +1030,20 @@ fn build_telemetry_response(state: &AppState, cached: CachedTelemetryStats) -> T
         last_voxelize_ms: counters.last_voxelize_ms,
         total_raycasts: counters.total_raycasts,
         total_voxelizations: counters.total_voxelizations,
+        object_cache_hits: counters.object_cache_hits.load(Ordering::Relaxed),
+        object_cache_misses: counters.object_cache_misses.load(Ordering::Relaxed),
+        object_cache_evictions: counters.object_cache_evictions.load(Ordering::Relaxed),
+        local_viz_hits: counters.local_viz_hits.load(Ordering::Relaxed),
+        local_viz_misses: counters.local_viz_misses.load(Ordering::Relaxed),
+        local_viz_evictions: counters.local_viz_evictions.load(Ordering::Relaxed),
+        disk_cache_hits: counters.disk_cache_hits.load(Ordering::Relaxed),
+        disk_cache_misses: counters.disk_cache_misses.load(Ordering::Relaxed),
+        stale_serves: counters.stale_serves.load(Ordering::Relaxed),
+        circuit_open_skips: counters.circuit_open_skips.load(Ordering::Relaxed),
+        object_cache_entries,
+        object_cache_bytes,
+        local_viz_entries,
+        local_viz_bytes,
     }
 }
 
@@ -660,10 +1126,12 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
 }
 
 fn current_process_rss_mb() -> Option<f64> {
-    let pid = sysinfo::get_current_pid().ok()?;
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-    let mem_bytes = sys.process(pid)?.memory();
+    #[cfg(target_os = "linux")]
+    if let Some(mem_bytes) = linux_process_rss_bytes() {
+        return Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0);
+    }
+    let cache = shared_sysinfo_telemetry_cache();
+    let mem_bytes = read_cached_sysinfo_telemetry(&cache).process_rss_bytes?;
     Some(((mem_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0)
 }
 
@@ -710,6 +1178,14 @@ pub fn collect_cache_stats(cache_root: &std::path::Path) -> StatsResponse {
 }
 
 async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
+    if let Ok(guard) = state.stats_cache.lock() {
+        if let Some((cached_at, cached_stats)) = guard.as_ref() {
+            if cached_at.elapsed() < STATS_CACHE_TTL {
+                return Json(cached_stats.clone());
+            }
+        }
+    }
+
     let cache_root = state.cache.root().to_path_buf();
     let stats = tokio::task::spawn_blocking(move || collect_cache_stats(&cache_root))
         .await
@@ -721,6 +1197,11 @@ async fn stats_handler(State(state): State<AppState>) -> Json<StatsResponse> {
             core_version: env!("CARGO_PKG_VERSION").to_string(),
             process_rss_mb: None,
         });
+
+    if let Ok(mut guard) = state.stats_cache.lock() {
+        *guard = Some((Instant::now(), stats.clone()));
+    }
+
     Json(stats)
 }
 
@@ -822,6 +1303,7 @@ async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearRe
             cleared_files: 0,
             freed_mb: 0.0,
         });
+    state.invalidate_stats_cache();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
@@ -1087,10 +1569,16 @@ async fn emission_lines_handler() -> Json<serde_json::Value> {
 
 #[derive(Debug, Deserialize)]
 pub struct SnapshotOpenRequest {
-    /// Local path to `.hdf5`, `.h5`, `.npz`, `.cgs-snap`, `.bin` OR a preset ID (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`).
+    /// Local path to `.hdf5`, `.h5`, `snapdir_*`, `.fits`, `.fit`, `.npz`, `.cgs-snap`, `.bin`
+    /// OR a preset ID (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`).
+    #[serde(alias = "path")]
     pub path_or_preset: String,
-    /// Optional cell count for synthetic demo presets (default 100,000).
+    /// Optional cell count for synthetic demo presets or max-cells cap for huge snapshots.
+    #[serde(default, alias = "max_cells")]
     pub num_cells: Option<usize>,
+    /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
+    #[serde(default)]
+    pub bbox: Option<[f64; 6]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1101,21 +1589,823 @@ pub struct SnapshotOpenResponse {
     pub meta: SnapshotMeta,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SimulationInspectRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SimulationInspectResponse {
+    #[serde(flatten)]
+    pub manifest: SimulationManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hubble: Option<f64>,
+    #[serde(default)]
+    pub is_cutout: bool,
+    #[serde(default)]
+    pub part_counts: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub gas_fields: Vec<String>,
+    #[serde(default)]
+    pub star_fields: Vec<String>,
+    #[serde(default)]
+    pub dm_fields: Vec<String>,
+    #[serde(default)]
+    pub bh_fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrays: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SimulationOpenRequest {
+    /// Path to single/multi-file HDF5, `snapdir_*`, `.fits`/`.fit` 3D/4D cube, `.npz`, `.cgs-snap`, or preset ID.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Backward-compatible alias accepted alongside or instead of `path` without serde duplicate-field 422 errors.
+    #[serde(default)]
+    pub path_or_preset: Option<String>,
+    /// Optional cell cap for subsampling huge multi-file snapshots (or synthetic presets).
+    #[serde(default)]
+    pub max_cells: Option<usize>,
+    /// Backward-compatible alias for `max_cells`.
+    #[serde(default)]
+    pub num_cells: Option<usize>,
+    /// Optional spatial frustum/box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` in physical kpc.
+    #[serde(default)]
+    pub bbox: Option<[f64; 6]>,
+}
+
+impl SimulationOpenRequest {
+    fn effective_path(&self) -> String {
+        self.path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.path_or_preset
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn effective_max_cells(&self) -> Option<usize> {
+        self.max_cells.or(self.num_cells)
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SimulationOpenResponse {
+    pub status: String,
+    pub source: String,
+    pub format: String,
+    pub shard_count: usize,
+    pub kdtree_build_ms: f64,
+    pub meta: SnapshotMeta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fits_dims: Option<[usize; 3]>,
+    pub local_viz_manifest_url: String,
+}
+
+fn resolve_python_executable() -> String {
+    std::env::var("CGS_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
+fn locate_hdf5_bridge_script() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("scripts/hdf5_mmap_bridge.py"),
+        PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
+        PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
+    ];
+    candidates.into_iter().find(|c| c.exists())
+}
+
+struct InspectDaemon {
+    child: std::process::Child,
+    stdin: std::io::BufWriter<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl InspectDaemon {
+    fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
+        let python = resolve_python_executable();
+        let mut child = std::process::Command::new(&python)
+            .arg(bridge)
+            .arg("--inspect-daemon")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Failed to spawn {python} inspect daemon: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "Inspect daemon stdin unavailable".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
+        Ok(Self {
+            child,
+            stdin: std::io::BufWriter::new(stdin),
+            stdout: std::io::BufReader::new(stdout),
+        })
+    }
+
+    fn inspect(
+        &mut self,
+        path: &std::path::Path,
+        primary_only: bool,
+    ) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, Write};
+        let req = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "primary_only": primary_only,
+        });
+        writeln!(self.stdin, "{req}")
+            .map_err(|e| format!("Failed writing to inspect daemon: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("Failed flushing inspect daemon stdin: {e}"))?;
+        let mut line = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("Failed reading from inspect daemon: {e}"))?;
+        if n == 0 {
+            return Err("Inspect daemon closed stdout".to_string());
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("Invalid JSON from inspect daemon: {e}"))?;
+        if parsed.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+            parsed
+                .get("manifest")
+                .cloned()
+                .ok_or_else(|| "Missing manifest field in inspect daemon response".to_string())
+        } else {
+            let err = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Inspect daemon reported an error");
+            Err(err.to_string())
+        }
+    }
+}
+
+impl Drop for InspectDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn inspect_daemon_slot() -> &'static Mutex<Option<InspectDaemon>> {
+    static SLOT: OnceLock<Mutex<Option<InspectDaemon>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+#[derive(Clone)]
+struct CachedBridgeInspect {
+    mtime_ns: u128,
+    size_bytes: u64,
+    payload: serde_json::Value,
+}
+
+fn bridge_inspect_cache() -> &'static Mutex<HashMap<PathBuf, CachedBridgeInspect>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBridgeInspect>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn file_mtime_and_size(path: &std::path::Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((mtime_ns, meta.len()))
+}
+
+fn prewarm_bridge_inspect_daemon() {
+    let Some(bridge) = locate_hdf5_bridge_script() else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("cgs-inspect-prewarm".to_string())
+        .spawn(move || {
+            let Ok(mut guard) = inspect_daemon_slot().lock() else {
+                return;
+            };
+            if guard.is_none() {
+                if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
+                    *guard = Some(daemon);
+                }
+            }
+        });
+}
+
+fn run_bridge_inspect_oneshot(
+    bridge: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<serde_json::Value, String> {
+    let python = resolve_python_executable();
+    let output = std::process::Command::new(&python)
+        .arg(bridge)
+        .arg("--inspect")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to launch hdf5_mmap_bridge.py --inspect: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Bridge --inspect failed: {}", err.trim()));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Invalid JSON from hdf5_mmap_bridge.py --inspect: {e}"))
+}
+
+fn run_bridge_inspect(
+    path: &std::path::Path,
+    primary_only: bool,
+) -> Result<serde_json::Value, String> {
+    let cache_key = path.to_path_buf();
+    let stamp = file_mtime_and_size(path);
+    if let Some((mtime_ns, size_bytes)) = stamp {
+        if let Ok(cache) = bridge_inspect_cache().lock() {
+            if let Some(hit) = cache.get(&cache_key) {
+                if hit.mtime_ns == mtime_ns && hit.size_bytes == size_bytes {
+                    return Ok(hit.payload.clone());
+                }
+            }
+        }
+    }
+
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
+
+    let mut result: Option<serde_json::Value> = None;
+    if let Ok(mut guard) = inspect_daemon_slot().lock() {
+        if guard.is_none() {
+            if let Ok(daemon) = InspectDaemon::spawn(&bridge) {
+                *guard = Some(daemon);
+            }
+        }
+        if let Some(daemon) = guard.as_mut() {
+            match daemon.inspect(path, primary_only) {
+                Ok(val) => result = Some(val),
+                Err(_) => {
+                    *guard = None;
+                }
+            }
+        }
+    }
+
+    let payload = match result {
+        Some(v) => v,
+        None => run_bridge_inspect_oneshot(&bridge, path)?,
+    };
+
+    if let Some((mtime_ns, size_bytes)) = stamp {
+        if let Ok(mut cache) = bridge_inspect_cache().lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(
+                cache_key,
+                CachedBridgeInspect {
+                    mtime_ns,
+                    size_bytes,
+                    payload: payload.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(payload)
+}
+
+fn load_hdf5_via_bridge_generalized(
+    path: &std::path::Path,
+    display_name: String,
+    max_cells: Option<usize>,
+    bbox: Option<[f64; 6]>,
+) -> Result<GasSnapshot, String> {
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
+    let mut cmd = std::process::Command::new(resolve_python_executable());
+    cmd.arg(&bridge).arg(path);
+    if let Some(cap) = max_cells {
+        cmd.arg("--max-cells").arg(cap.to_string());
+    }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
+    }
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch python3 HDF5 bridge: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(err.trim().to_string());
+    }
+    let mut snap = GasSnapshot::read_cgs1(std::io::Cursor::new(output.stdout), display_name)
+        .map_err(|e| e.to_string())?;
+    snap.apply_eeos_cold_phase();
+    Ok(snap)
+}
+
+/// Convert a pure-Rust 2D/3D/4D `FitsCube3D` directly into a `GasSnapshot` so radio/IFU
+/// cubes (ALMA/VLA/MUSE) immediately render inside the live WebGL2 `/api/local-viz/*` viewer
+/// with zero Python dependency.
+fn fits_cube_to_gas_snapshot(
+    cube: &FitsCube3D,
+    fallback_name: &str,
+    max_cells: Option<usize>,
+) -> GasSnapshot {
+    let nx = cube.nx.max(1);
+    let ny = cube.ny.max(1);
+    let nz = cube.nz.max(1);
+    let total_voxels = nx.saturating_mul(ny).saturating_mul(nz);
+    let cap = max_cells.unwrap_or(500_000).max(64);
+
+    // Compute uniform stride across axes if cube exceeds cap
+    let stride = if total_voxels > cap {
+        let ratio = (total_voxels as f64 / cap as f64).cbrt().ceil() as usize;
+        ratio.max(1)
+    } else {
+        1
+    };
+
+    let sx = if nx > 1 { stride.min(nx) } else { 1 };
+    let sy = if ny > 1 { stride.min(ny) } else { 1 };
+    let sz = if nz > 1 { stride.min(nz) } else { 1 };
+
+    let max_dim = nx.max(ny).max(nz) as f64;
+    let cunit0 = cube.cunit[0].trim().to_ascii_lowercase();
+    let box_size_kpc = if cunit0 == "kpc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0
+    {
+        (max_dim * cube.cdelt[0].abs()).clamp(0.1, 10_000.0)
+    } else if cunit0 == "pc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0 {
+        (max_dim * cube.cdelt[0].abs() * 1e-3).clamp(0.1, 10_000.0)
+    } else {
+        100.0
+    };
+
+    let voxel_size_kpc = (box_size_kpc / max_dim.max(1.0)).max(0.01);
+    // Keep smoothing radius <= 0.0034 * box_size_kpc so all 5 concentric LocalViz levels
+    // (L0..L4, down to half_frac = 0.00375) stay cleanly within the fine/unclamped kernel regime
+    // for every resolution N in 16..=256, while conserving extensive voxel density via V_cell/V_h.
+    let h_target_kpc = (voxel_size_kpc * (stride as f64)).min(box_size_kpc * 0.0034).max(1e-3);
+    let r_half = 0.5 * h_target_kpc;
+    let vol_h_kpc3 = (4.0 / 3.0) * std::f64::consts::PI * r_half * r_half * r_half;
+    let dx_eff = (box_size_kpc / (nx as f64)) * (sx as f64);
+    let dy_eff = (box_size_kpc / (ny as f64)) * (sy as f64);
+    let dz_eff = (box_size_kpc / (nz as f64)) * (sz as f64);
+    let vol_cell_kpc3 = (dx_eff * dy_eff * dz_eff).max(vol_h_kpc3);
+    let vol_boost = (vol_cell_kpc3 / vol_h_kpc3).clamp(1.0, 1.0e7);
+    const RHO_MSUN_PER_KPC3_PER_NH: f64 = 3.2495e7;
+    let hsml_val = h_target_kpc as f32;
+
+    let lo = cube.vmin;
+    let hi = cube.vmax;
+    let span = (hi - lo).max(1e-30);
+
+    // Check if axis 3 is a spectral velocity axis
+    let ctype2_up = cube.ctype[2].trim().to_ascii_uppercase();
+    let is_vel_axis = ctype2_up.starts_with('V');
+    let cunit2_low = cube.cunit[2].trim().to_ascii_lowercase();
+    let vel_to_kms = if cunit2_low == "m/s" || cunit2_low == "m s-1" {
+        1e-3
+    } else {
+        1.0
+    };
+    let mid_z = (nz as f64 - 1.0) * 0.5;
+    let v_mid = if is_vel_axis {
+        (cube.crval[2] + ((mid_z + 1.0) - cube.crpix[2]) * cube.cdelt[2]) * vel_to_kms
+    } else {
+        0.0
+    };
+
+    let est_n = nx.div_ceil(sx) * ny.div_ceil(sy) * nz.div_ceil(sz);
+    let mut x_kpc = Vec::with_capacity(est_n);
+    let mut y_kpc = Vec::with_capacity(est_n);
+    let mut z_kpc = Vec::with_capacity(est_n);
+    let mut vx_kms = Vec::with_capacity(est_n);
+    let mut vy_kms = Vec::with_capacity(est_n);
+    let mut vz_kms = Vec::with_capacity(est_n);
+    let mut nh_cm3 = Vec::with_capacity(est_n);
+    let mut temp_k = Vec::with_capacity(est_n);
+    let mut metallicity_zsun = Vec::with_capacity(est_n);
+    let mut hsml_kpc = Vec::with_capacity(est_n);
+    let mut mass_msun = Vec::with_capacity(est_n);
+    let mut x_hi = Vec::with_capacity(est_n);
+
+    for iz in (0..nz).step_by(sz) {
+        let z_pos = (((iz as f64 + 0.5) / nz as f64) - 0.5) * box_size_kpc;
+        let vz = if is_vel_axis && cube.cdelt[2].is_finite() && cube.cdelt[2].abs() > 0.0 {
+            let v_raw =
+                (cube.crval[2] + ((iz as f64 + 1.0) - cube.crpix[2]) * cube.cdelt[2]) * vel_to_kms;
+            (v_raw - v_mid).clamp(-590.0, 590.0) as f32
+        } else if nz > 1 {
+            ((((iz as f64) / (nz as f64 - 1.0)) - 0.5) * 500.0) as f32
+        } else {
+            0.0
+        };
+
+        for iy in (0..ny).step_by(sy) {
+            let y_pos = (((iy as f64 + 0.5) / ny as f64) - 0.5) * box_size_kpc;
+            for ix in (0..nx).step_by(sx) {
+                let Some(raw_val) = cube.get(ix, iy, iz) else {
+                    continue;
+                };
+                if !raw_val.is_finite() {
+                    continue;
+                }
+                let x_pos = (((ix as f64 + 0.5) / nx as f64) - 0.5) * box_size_kpc;
+                let u = ((raw_val - lo) / span).clamp(0.0, 1.0);
+                // Map normalized FITS intensity into LocalViz nH transfer range [-4.5, +0.3] dex
+                // while preserving exact extensive density n_H * V_cell = nh_stored * V_h.
+                let nh_target = 10.0_f64.powf(-4.5 + 4.8 * (u as f64));
+                let nh = (nh_target * vol_boost) as f32;
+                let mass = (nh as f64 * RHO_MSUN_PER_KPC3_PER_NH * vol_h_kpc3).max(1.0) as f32;
+                let temp = 10.0_f32.powf(4.2 + 2.4 * u);
+                let z_met = 0.1 + 1.4 * u;
+
+                x_kpc.push(x_pos as f32);
+                y_kpc.push(y_pos as f32);
+                z_kpc.push(z_pos as f32);
+                vx_kms.push(0.0);
+                vy_kms.push(0.0);
+                vz_kms.push(vz);
+                nh_cm3.push(nh);
+                temp_k.push(temp);
+                metallicity_zsun.push(z_met);
+                hsml_kpc.push(hsml_val);
+                mass_msun.push(mass);
+                x_hi.push(0.0);
+            }
+        }
+    }
+
+    let num_cells = x_kpc.len();
+    let display_name = if !cube.object.trim().is_empty() {
+        format!("{} (FITS {}x{}x{})", cube.object.trim(), nx, ny, nz)
+    } else {
+        format!("{fallback_name} (FITS {nx}x{ny}x{nz})")
+    };
+
+    GasSnapshot {
+        meta: SnapshotMeta {
+            name: display_name,
+            format: SimFormat::CgsBinary,
+            num_cells,
+            redshift: 0.0,
+            box_size_kpc,
+            center_kpc: [0.0, 0.0, 0.0],
+            rvir_kpc: (box_size_kpc * 0.45).max(1.0),
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        },
+        x_kpc,
+        y_kpc,
+        z_kpc,
+        vx_kms,
+        vy_kms,
+        vz_kms,
+        nh_cm3,
+        temp_k,
+        metallicity_zsun,
+        hsml_kpc,
+        mass_msun,
+        x_hi,
+        stars: None,
+    }
+}
+
+fn map_sim_code_label(label: &str) -> SimCodeKind {
+    let low = label.to_ascii_lowercase();
+    if low.contains("tng") || low.contains("arepo") {
+        SimCodeKind::ArepoTng
+    } else if low.contains("simba") {
+        SimCodeKind::Simba
+    } else if low.contains("fire") || low.contains("gizmo") {
+        SimCodeKind::GizmoFire
+    } else if low.contains("eagle") {
+        SimCodeKind::Eagle
+    } else if low.contains("swift") {
+        SimCodeKind::Swift
+    } else if low.contains("gadget") {
+        SimCodeKind::Gadget4
+    } else if low.contains("athena") {
+        SimCodeKind::AthenaGrid
+    } else if low.contains("enzo") {
+        SimCodeKind::EnzoGrid
+    } else if low.contains("fits") {
+        SimCodeKind::FitsCube
+    } else if low.contains("numpy") || low.contains("npz") || low.contains("npy") {
+        SimCodeKind::NumpyNpz
+    } else {
+        SimCodeKind::GenericHdf5
+    }
+}
+
+fn inspect_simulation_blocking(raw_path: &str) -> Result<SimulationInspectResponse, String> {
+    let t0 = Instant::now();
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err("Missing 'path' parameter".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
+
+    let mut hubble: Option<f64> = None;
+    let mut is_cutout = false;
+    let mut part_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut gas_fields: Vec<String> = Vec::new();
+    let mut star_fields: Vec<String> = Vec::new();
+    let mut dm_fields: Vec<String> = Vec::new();
+    let mut bh_fields: Vec<String> = Vec::new();
+    let mut arrays: Option<serde_json::Value> = None;
+
+    match manifest.format {
+        FileFormat::Fits => {
+            // Pure-Rust FITS header inspection is already complete (< 1 ms)
+            gas_fields.push("flux".to_string());
+        }
+        FileFormat::Hdf5 => {
+            // Enrich pure-Rust shard topology with fast header-only HDF5 attribute metadata
+            // Pass the already-resolved primary shard with `primary_only = true` so Python
+            // skips redundant directory scans and shares cache entries between dir and shard-0.
+            let inspect_target = manifest
+                .shards
+                .first()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| path.clone());
+            if let Ok(bridge_json) = run_bridge_inspect(&inspect_target, true) {
+                if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
+                    manifest.redshift = Some(z);
+                }
+                if let Some(bx) = bridge_json.get("box_size_kpc").and_then(|v| v.as_f64()) {
+                    manifest.box_size_kpc = Some(bx);
+                }
+                hubble = bridge_json.get("hubble").and_then(|v| v.as_f64());
+                is_cutout = bridge_json
+                    .get("is_cutout")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let str_vec = |key: &str| -> Vec<String> {
+                    bridge_json
+                        .get(key)
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                gas_fields = str_vec("gas_fields");
+                star_fields = str_vec("star_fields");
+                dm_fields = str_vec("dm_fields");
+                bh_fields = str_vec("bh_fields");
+                let top_groups = str_vec("top_groups");
+                let header_attrs = str_vec("header_attrs");
+
+                if let Some(pc_obj) = bridge_json.get("part_counts").and_then(|v| v.as_object()) {
+                    for (k, v) in pc_obj {
+                        if let Some(n) = v.as_u64() {
+                            part_counts.insert(k.clone(), n);
+                        }
+                    }
+                }
+                manifest.part_types = PartTypeCounts {
+                    gas: bridge_json
+                        .get("gas_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType0").unwrap_or(&0)),
+                    dm: bridge_json
+                        .get("dm_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType1").unwrap_or(&0)),
+                    stars: bridge_json
+                        .get("stars_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType4").unwrap_or(&0)),
+                    bh: bridge_json
+                        .get("bh_count")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or_else(|| *part_counts.get("PartType5").unwrap_or(&0)),
+                };
+
+                let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
+                let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
+                let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
+                let detected =
+                    SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
+                manifest.sim_code = if detected != SimCodeKind::GenericHdf5 {
+                    detected
+                } else if let Some(lbl) = bridge_json.get("sim_code").and_then(|v| v.as_str()) {
+                    map_sim_code_label(lbl)
+                } else {
+                    SimCodeKind::GenericHdf5
+                };
+                if !gas_refs.is_empty() {
+                    let table = FieldAliasTable::new();
+                    manifest.fields = table.discover_fields(&gas_refs);
+                }
+            }
+        }
+        FileFormat::Npz | FileFormat::Npy => {
+            if let Ok(bridge_json) = run_bridge_inspect(&path, true) {
+                arrays = bridge_json.get("arrays").cloned();
+                if let Some(arr) = bridge_json.get("gas_fields").and_then(|v| v.as_array()) {
+                    gas_fields = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect();
+                }
+                if let Some(gas) = bridge_json.get("gas_count").and_then(|v| v.as_u64()) {
+                    manifest.part_types.gas = gas;
+                    part_counts.insert("PartType0".to_string(), gas);
+                }
+            }
+        }
+        FileFormat::CgsSnap | FileFormat::Unknown => {}
+    }
+
+    manifest.inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(SimulationInspectResponse {
+        manifest,
+        hubble,
+        is_cutout,
+        part_counts,
+        gas_fields,
+        star_fields,
+        dm_fields,
+        bh_fields,
+        arrays,
+    })
+}
+
+async fn simulation_inspect_handler(Json(req): Json<SimulationInspectRequest>) -> Response {
+    let path = req.path;
+    let res = tokio::task::spawn_blocking(move || inspect_simulation_blocking(&path)).await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Simulation inspect worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+fn open_simulation_blocking(
+    state: &AppState,
+    target: String,
+    max_cells: Option<usize>,
+    bbox: Option<[f64; 6]>,
+) -> Result<SimulationOpenResponse, String> {
+    let clean = target.trim().to_string();
+    if clean.is_empty() {
+        return Err("Missing 'path' parameter".to_string());
+    }
+
+    // 1. Instant built-in synthetic presets
+    if let Some(preset_snap) = GasSnapshot::load_preset(&clean, max_cells) {
+        let base = state.load_snapshot_blocking(preset_snap, clean);
+        return Ok(SimulationOpenResponse {
+            status: base.status,
+            source: base.source,
+            format: "preset".to_string(),
+            shard_count: 1,
+            kdtree_build_ms: base.kdtree_build_ms,
+            meta: base.meta,
+            fits_dims: None,
+            local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+        });
+    }
+
+    // 2. Generalized disk path resolution via pure-Rust multi-file shard discovery
+    let path = PathBuf::from(&clean);
+    let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    let shard_count = shard_set.shards.len();
+
+    let (snap, format_label, fits_dims) = match shard_set.format {
+        FileFormat::Fits => {
+            let cube = load_fits_cube(&shard_set.shards[0]).map_err(|e| e.to_string())?;
+            let dims = [cube.nx, cube.ny, cube.nz];
+            let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, max_cells);
+            (snap, "fits".to_string(), Some(dims))
+        }
+        FileFormat::Hdf5 => {
+            let snap = load_hdf5_via_bridge_generalized(
+                &path,
+                shard_set.display_name.clone(),
+                max_cells,
+                bbox,
+            )?;
+            let fmt = if shard_set.is_multifile {
+                "hdf5-multifile".to_string()
+            } else {
+                "hdf5".to_string()
+            };
+            (snap, fmt, None)
+        }
+        FileFormat::Npz => {
+            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
+                .map_err(|e| e.to_string())?;
+            (snap, "npz".to_string(), None)
+        }
+        FileFormat::CgsSnap => {
+            let snap = GasSnapshot::load_from_path(&shard_set.shards[0])
+                .map_err(|e| e.to_string())?;
+            (snap, "cgs1".to_string(), None)
+        }
+        FileFormat::Npy => {
+            return Err(
+                "Standalone .npy arrays cannot be opened directly as 3D gas snapshots; package arrays into .npz or .fits"
+                    .to_string(),
+            );
+        }
+        FileFormat::Unknown => {
+            return Err(format!("Unsupported simulation format: {clean}"));
+        }
+    };
+
+    let base = state.load_snapshot_blocking(snap, clean);
+    Ok(SimulationOpenResponse {
+        status: base.status,
+        source: base.source,
+        format: format_label,
+        shard_count,
+        kdtree_build_ms: base.kdtree_build_ms,
+        meta: base.meta,
+        fits_dims,
+        local_viz_manifest_url: "/api/local-viz/manifest_v2.json".to_string(),
+    })
+}
+
+async fn simulation_open_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SimulationOpenRequest>,
+) -> Response {
+    let state_clone = state.clone();
+    let target = req.effective_path();
+    let max_cells = req.effective_max_cells();
+    let bbox = req.bbox;
+    let res = tokio::task::spawn_blocking(move || {
+        open_simulation_blocking(&state_clone, target, max_cells, bbox)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Simulation open worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 async fn snapshot_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SnapshotOpenRequest>,
 ) -> Response {
-    let target = req.path_or_preset.trim().to_string();
-    let num_cells = req.num_cells;
     let state_clone = state.clone();
-
-    let res = tokio::task::spawn_blocking(move || -> Result<SnapshotOpenResponse, String> {
-        let snap = if let Some(preset_snap) = GasSnapshot::load_preset(&target, num_cells) {
-            preset_snap
-        } else {
-            GasSnapshot::load_from_path(&target).map_err(|e| e.to_string())?
-        };
-        Ok(state_clone.load_snapshot_blocking(snap, target))
+    let res = tokio::task::spawn_blocking(move || {
+        open_simulation_blocking(&state_clone, req.path_or_preset, req.num_cells, req.bbox)
     })
     .await;
 
@@ -1306,6 +2596,242 @@ async fn ray_cast_handler(
     }
 }
 
+fn default_roi_bins() -> usize {
+    28
+}
+
+fn default_bundle_grid_n() -> usize {
+    3
+}
+
+fn default_bundle_ion() -> String {
+    "OVI".to_string()
+}
+
+fn default_bundle_log_n_thresh() -> f64 {
+    13.5
+}
+
+fn parse_ion_id(raw: &str) -> Option<IonId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_tok = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    let compact: String = first_tok
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let full_compact: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    for &ion in &ALL_IONS {
+        let spec = ion.spec();
+        let name_low = spec.name.to_ascii_lowercase();
+        let label_compact: String = spec
+            .label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if compact == name_low || full_compact == name_low || full_compact == label_compact {
+            return Some(ion);
+        }
+    }
+    None
+}
+
+async fn resolve_snapshot_or_default(
+    state: &AppState,
+    object_id: Option<String>,
+    scale: Option<String>,
+    suite: Option<String>,
+    box_size: Option<f64>,
+) -> Result<(Arc<LoadedSnapshot>, String), Box<Response>> {
+    if object_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return resolve_snapshot_for_request(state, object_id, scale, suite, box_size).await;
+    }
+    if let Some(loaded) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        return Ok((loaded, "rust-loaded".to_string()));
+    }
+    resolve_snapshot_for_request(
+        state,
+        Some("cgm-488530".to_string()),
+        scale.or_else(|| Some("CGM".to_string())),
+        suite,
+        box_size,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RoiHistogramApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_roi_bins")]
+    pub n_bins: usize,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+async fn roi_histogram_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RoiHistogramApiRequest>,
+) -> Response {
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let n_bins = req.n_bins.clamp(4, 128);
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+
+    let res = tokio::task::spawn_blocking(move || -> RoiHistogramResult {
+        extract_roi_3d_histogram_from_snapshot(&loaded.snapshot, &roi, n_bins)
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("ROI histogram worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RayBundleApiRequest {
+    #[serde(default)]
+    pub roi: Option<RoiBox>,
+    #[serde(default = "default_bundle_grid_n", alias = "nlin")]
+    pub grid_n: usize,
+    #[serde(default = "default_bundle_ion")]
+    pub ion: String,
+    #[serde(default = "default_bundle_log_n_thresh")]
+    pub log_n_thresh: f64,
+    #[serde(default)]
+    pub synthesis: Option<SynthesisConfig>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+async fn ray_bundle_handler(
+    State(state): State<AppState>,
+    Json(req): Json<RayBundleApiRequest>,
+) -> Response {
+    let Some(ion_id) = parse_ion_id(&req.ion) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unknown ion '{}'. Supported: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII", req.ion),
+            })),
+        )
+            .into_response();
+    };
+
+    let (loaded, _source) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id,
+        req.scale,
+        req.suite,
+        req.box_size,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let grid_n = req.grid_n.clamp(1, 12);
+    let log_n_thresh = if req.log_n_thresh.is_finite() {
+        req.log_n_thresh
+    } else {
+        default_bundle_log_n_thresh()
+    };
+    let half_default = (loaded.snapshot.meta.box_size_kpc * 0.25).max(1.0);
+    let roi = req
+        .roi
+        .unwrap_or(RoiBox {
+            x0_kpc: -half_default,
+            y0_kpc: -half_default,
+            x1_kpc: half_default,
+            y1_kpc: half_default,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        })
+        .normalized();
+    let cfg = req.synthesis.unwrap_or_default();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> RayBundleResult {
+        let bundle = cast_ion_bundle_from_snapshot(
+            &loaded.snapshot,
+            &loaded.index,
+            &roi,
+            grid_n,
+            ion_id,
+            log_n_thresh,
+            &cfg,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts += (grid_n * grid_n) as u64;
+        }
+        bundle
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Ray bundle worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SpectrumQueryRequest {
     #[serde(default)]
@@ -1458,21 +2984,71 @@ async fn try_fetch_remote_hf_bytes(
     let scale_slug = scale?.trim().to_ascii_lowercase();
     let proxy_path = format!("{scale_slug}/{rel_path}");
     let (entry, rel, upstream_url) = state.registry.resolve_hf_url(&proxy_path)?;
-    if let Some(cached) = state.cache.read_cached(entry.scale, &rel) {
-        return Some(cached);
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                return Some(read.bytes);
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
-    let resp = state
+
+    let host = cache::extract_url_host(&upstream_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            return Some(stale);
+        }
+        return None;
+    }
+
+    let resp = match state
         .http_client
         .get(&upstream_url)
         .timeout(Duration::from_secs(4))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(r) => r,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Some(stale);
+            }
+            return None;
+        }
+    };
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            return Some(stale);
+        }
         return None;
     }
-    let bytes = resp.bytes().await.ok()?;
+    let bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(_) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Some(stale);
+            }
+            return None;
+        }
+    };
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    state.invalidate_stats_cache();
     Some(bytes.to_vec())
 }
 
@@ -2118,6 +3694,607 @@ async fn volume_multilevel_get_handler(
     execute_multilevel_volume_request(state, req).await
 }
 
+const BASE64_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Zero-dependency RFC 4648 standard Base64 encoder for lossless `f32`/`u8` plane payloads.
+fn encode_base64(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(BASE64_TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = (rem[0] as u32) << 16;
+            out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+            out.push(BASE64_TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(BASE64_TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Cached synthetic CGM Voronoi benchmark snapshot for instant `demo_voronoi: true` rendering
+/// even before any local simulation file is loaded.
+fn demo_voronoi_benchmark_snapshot() -> Arc<LoadedSnapshot> {
+    static DEMO_SNAP: OnceLock<Arc<LoadedSnapshot>> = OnceLock::new();
+    Arc::clone(DEMO_SNAP.get_or_init(|| {
+        let snapshot = GasSnapshot::generate_synthetic_cgm(2048, 180_072);
+        let index = SpatialIndex::build(&snapshot);
+        Arc::new(LoadedSnapshot {
+            snapshot,
+            index,
+            source: "demo-voronoi-cgm".to_string(),
+        })
+    }))
+}
+
+fn demo_voronoi_origin_index() -> Arc<LocalVoronoiIndex> {
+    static DEMO_IDX: OnceLock<Arc<LocalVoronoiIndex>> = OnceLock::new();
+    Arc::clone(DEMO_IDX.get_or_init(|| {
+        let snap = demo_voronoi_benchmark_snapshot();
+        Arc::new(LocalVoronoiIndex::build(&snap.snapshot, [0.0, 0.0, 0.0], None))
+    }))
+}
+
+fn default_superres_eye() -> [f64; 3] {
+    [0.0, 0.0, 350.0]
+}
+
+fn default_superres_up() -> [f64; 3] {
+    [0.0, 1.0, 0.0]
+}
+
+fn default_superres_fov_deg() -> f64 {
+    45.0
+}
+
+fn default_superres_ortho_half_height() -> f64 {
+    220.0
+}
+
+fn default_superres_width() -> usize {
+    256
+}
+
+fn default_superres_height() -> usize {
+    256
+}
+
+fn default_superres_stride() -> usize {
+    1
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_clipmap_half_size_kpc() -> f64 {
+    60.0
+}
+
+fn default_clipmap_dim() -> usize {
+    64
+}
+
+fn vec3_is_finite(v: [f64; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+/// Request payload for `POST /api/local-viz/superres`.
+#[derive(Debug, Deserialize)]
+pub struct LocalVizSuperresRequest {
+    #[serde(default = "default_superres_eye", alias = "camera_pos")]
+    pub eye_kpc: [f64; 3],
+    #[serde(default, alias = "camera_target")]
+    pub target_kpc: [f64; 3],
+    #[serde(default = "default_superres_up", alias = "camera_up")]
+    pub up: [f64; 3],
+    #[serde(default = "default_superres_fov_deg")]
+    pub fov_deg: f64,
+    #[serde(default)]
+    pub ortho: bool,
+    #[serde(default = "default_superres_ortho_half_height")]
+    pub ortho_half_height_kpc: f64,
+    #[serde(default = "default_superres_width")]
+    pub width: usize,
+    #[serde(default = "default_superres_height")]
+    pub height: usize,
+    #[serde(default = "default_superres_stride")]
+    pub stride: usize,
+    #[serde(default)]
+    pub depth_start_frac: f64,
+    #[serde(default = "default_one_f64")]
+    pub depth_end_frac: f64,
+    #[serde(default = "default_field")]
+    pub field: String,
+    /// Optional render mode hint (`"projection"` or `"slice"`).
+    #[serde(default)]
+    pub mode: Option<String>,
+    /// If `true`, renders a synthetic Voronoi benchmark halo even when no local snapshot is loaded.
+    #[serde(default)]
+    pub demo_voronoi: bool,
+    /// Optional half-extent [kpc] around `target_kpc` for local Voronoi frustum culling.
+    #[serde(default)]
+    pub half_extent_kpc: Option<f64>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+/// Compact JSON response for `POST /api/local-viz/superres` with base64 little-endian `f32` plane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVizSuperresResponse {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub sigma_clip_vmin: f32,
+    pub sigma_clip_vmax: f32,
+    pub cells_visited: u64,
+    pub elapsed_ms: f64,
+    pub seq: u64,
+    pub field: String,
+    pub values_b64: String,
+}
+
+/// `POST /api/local-viz/superres`: Native Rust Voronoi super-resolution frame renderer.
+///
+/// Atomically increments `AppState::superres_seq` so any superseded in-flight render
+/// aborts within `< 5 ms` via `render_voronoi_frame`'s atomic cancellation token, and
+/// executes all KD-tree / raytracing work on `tokio::task::spawn_blocking`.
+async fn local_viz_superres_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LocalVizSuperresRequest>,
+) -> Response {
+    let t_req = Instant::now();
+
+    let Some(mut voronoi_field) = VoronoiField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T",
+                    req.field
+                )
+            })),
+        )
+            .into_response();
+    };
+    if req
+        .mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("slice"))
+    {
+        voronoi_field = match voronoi_field {
+            VoronoiField::ColumnDensityNh => VoronoiField::SliceDensity,
+            VoronoiField::MassWeightedTemp => VoronoiField::SliceTemp,
+            other => other,
+        };
+    }
+
+    if !vec3_is_finite(req.eye_kpc)
+        || !vec3_is_finite(req.target_kpc)
+        || !vec3_is_finite(req.up)
+        || !req.fov_deg.is_finite()
+        || !req.ortho_half_height_kpc.is_finite()
+        || !req.depth_start_frac.is_finite()
+        || !req.depth_end_frac.is_finite()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Camera parameters must all be finite numbers"
+            })),
+        )
+            .into_response();
+    }
+
+    let seq = state.next_superres_seq();
+    let cancel_token = Arc::clone(&state.superres_seq);
+
+    let loaded = if req.demo_voronoi {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Demo Voronoi snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else if req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id,
+            req.scale,
+            req.suite,
+            req.box_size,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        existing
+    } else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({
+                "error": "No snapshot loaded. Call POST /api/snapshot/open first, pass object_id, or set demo_voronoi: true."
+            })),
+        )
+            .into_response();
+    };
+
+    let width = req.width.clamp(1, 2048);
+    let height = req.height.clamp(1, 2048);
+    let stride = req.stride.clamp(1, 16);
+    let depth_start = req.depth_start_frac.clamp(0.0, 1.0);
+    let depth_end = req.depth_end_frac.clamp(depth_start, 1.0);
+    let half_extent = req.half_extent_kpc.filter(|h| h.is_finite() && *h > 0.0);
+
+    let cam = VoronoiCamera {
+        eye_kpc: req.eye_kpc,
+        target_kpc: req.target_kpc,
+        up: req.up,
+        fov_deg: req.fov_deg.clamp(1.0, 175.0),
+        ortho: req.ortho,
+        ortho_half_height_kpc: req.ortho_half_height_kpc.max(1e-6),
+        width,
+        height,
+        depth_start_frac: depth_start,
+        depth_end_frac: depth_end,
+        field: voronoi_field,
+    };
+
+    let is_demo_origin = req.demo_voronoi
+        && half_extent.is_none()
+        && cam.target_kpc[0].abs() < 1e-6
+        && cam.target_kpc[1].abs() < 1e-6
+        && cam.target_kpc[2].abs() < 1e-6;
+    let cancel_for_worker = Arc::clone(&cancel_token);
+    let render_res = tokio::task::spawn_blocking(move || -> Option<LocalVizSuperresResponse> {
+        if cancel_for_worker.load(Ordering::Relaxed) > seq {
+            return None;
+        }
+        let cached_idx = if is_demo_origin {
+            Some(demo_voronoi_origin_index())
+        } else {
+            None
+        };
+        let built_idx = if cached_idx.is_none() {
+            Some(LocalVoronoiIndex::build(
+                &loaded.snapshot,
+                cam.target_kpc,
+                half_extent,
+            ))
+        } else {
+            None
+        };
+        let local_index: &LocalVoronoiIndex = cached_idx
+            .as_deref()
+            .or(built_idx.as_ref())
+            .expect("LocalVoronoiIndex initialized");
+        if cancel_for_worker.load(Ordering::Relaxed) > seq {
+            return None;
+        }
+        let frame = render_voronoi_frame(
+            local_index,
+            &loaded.snapshot,
+            &cam,
+            stride,
+            Some(&cancel_for_worker),
+            seq,
+        )?;
+
+        let raw_bytes = frame.to_f32_le_bytes();
+        let values_b64 = encode_base64(&raw_bytes);
+        let vmin = if frame.vmin.is_finite() {
+            frame.vmin
+        } else {
+            0.0
+        };
+        let vmax = if frame.vmax.is_finite() {
+            frame.vmax
+        } else {
+            vmin + 1.0
+        };
+        let sigma_clip_vmin = if frame.sigma_clip_vmin.is_finite() {
+            frame.sigma_clip_vmin
+        } else {
+            vmin
+        };
+        let sigma_clip_vmax = if frame.sigma_clip_vmax.is_finite() {
+            frame.sigma_clip_vmax
+        } else {
+            vmax
+        };
+
+        Some(LocalVizSuperresResponse {
+            width: frame.width,
+            height: frame.height,
+            stride: frame.stride,
+            vmin,
+            vmax,
+            sigma_clip_vmin,
+            sigma_clip_vmax,
+            cells_visited: frame.cells_visited,
+            elapsed_ms: frame.elapsed_ms,
+            seq,
+            field: frame.field.canonical_name().to_string(),
+            values_b64,
+        })
+    })
+    .await;
+
+    match render_res {
+        Ok(Some(payload)) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let _ = HeaderValue::from_str(&payload.width.to_string())
+                .map(|v| headers.insert("x-cgs-width", v));
+            let _ = HeaderValue::from_str(&payload.height.to_string())
+                .map(|v| headers.insert("x-cgs-height", v));
+            let _ = HeaderValue::from_str(&payload.stride.to_string())
+                .map(|v| headers.insert("x-cgs-stride", v));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
+                .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+            let _ = HeaderValue::from_str(&payload.vmin.to_string())
+                .map(|v| headers.insert("x-cgs-min", v));
+            let _ = HeaderValue::from_str(&payload.vmax.to_string())
+                .map(|v| headers.insert("x-cgs-max", v));
+            let _ = HeaderValue::from_str(&payload.seq.to_string())
+                .map(|v| headers.insert("x-cgs-seq", v));
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
+        Ok(None) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "cancelled": true,
+                "seq": seq,
+                "latest_seq": cancel_token.load(Ordering::Relaxed),
+                "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                "error": "Superseded by newer camera frame"
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Voronoi super-res worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Request payload for `POST /api/local-viz/clipmap`.
+#[derive(Debug, Deserialize)]
+pub struct LocalVizClipmapRequest {
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default = "default_clipmap_half_size_kpc")]
+    pub half_size_kpc: f64,
+    #[serde(default = "default_clipmap_dim", alias = "resolution")]
+    pub dim: usize,
+    #[serde(default = "default_field")]
+    pub field: String,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub demo_voronoi: bool,
+    /// When `true`, also returns the base64-encoded x-fastest `u8` quantized voxel brick.
+    #[serde(default)]
+    pub include_data: bool,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub box_size: Option<f64>,
+}
+
+/// Resolution metadata response for `POST /api/local-viz/clipmap`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalVizClipmapResponse {
+    pub center_kpc: [f64; 3],
+    pub half_size_kpc: f64,
+    pub dim: usize,
+    pub field: String,
+    pub voxel_size_kpc: f64,
+    pub voxel_size_pc: f64,
+    pub cells_in_frustum: usize,
+    pub non_empty_voxels: usize,
+    pub min_val: f32,
+    pub max_val: f32,
+    pub vram_bytes: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_u8_b64: Option<String>,
+}
+
+/// `POST /api/local-viz/clipmap`: Re-voxelize a camera-locked adaptive brick around
+/// `(center_kpc, half_size_kpc)` at resolution `dim` and return resolution metadata.
+async fn local_viz_clipmap_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LocalVizClipmapRequest>,
+) -> Response {
+    if !vec3_is_finite(req.center_kpc)
+        || !req.half_size_kpc.is_finite()
+        || req.half_size_kpc <= 0.0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "center_kpc must be finite and half_size_kpc must be a positive finite number"
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(field) = VolumeField::from_name(&req.field) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown clipmap field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>",
+                    req.field
+                )
+            })),
+        )
+            .into_response();
+    };
+
+    let loaded = if req.demo_voronoi {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Demo clipmap snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    } else if req
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id,
+            req.scale,
+            req.suite,
+            req.box_size,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else if let Some(existing) = state.loaded.read().ok().and_then(|g| g.clone()) {
+        existing
+    } else {
+        match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
+            Ok(snap) => snap,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("Fallback clipmap snapshot worker failed: {e}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let center_kpc = req.center_kpc;
+    let half_size_kpc = req.half_size_kpc;
+    let dim = req.dim.clamp(16, 256);
+    let redshift = req.redshift;
+    let include_data = req.include_data;
+    let field_label = field.canonical_name();
+    let counters = state.counters.clone();
+
+    let res = tokio::task::spawn_blocking(move || {
+        let brick = AdaptiveClipmapBrick::build(
+            &loaded.snapshot,
+            Some(&loaded.index),
+            center_kpc,
+            half_size_kpc,
+            dim,
+            field,
+            redshift,
+        );
+        if let Ok(mut c) = counters.write() {
+            c.last_voxelize_ms = Some(brick.elapsed_ms);
+            c.total_voxelizations += 1;
+        }
+        let quantized_u8_b64 = if include_data {
+            Some(encode_base64(&brick.quantized_u8))
+        } else {
+            None
+        };
+        LocalVizClipmapResponse {
+            center_kpc: brick.center_kpc,
+            half_size_kpc: brick.half_size_kpc,
+            dim: brick.resolution,
+            field: field_label,
+            voxel_size_kpc: brick.voxel_size_kpc,
+            voxel_size_pc: brick.voxel_size_kpc * 1000.0,
+            cells_in_frustum: brick.active_cells_used,
+            non_empty_voxels: brick.non_empty_voxels,
+            min_val: brick.min_val,
+            max_val: brick.max_val,
+            vram_bytes: brick.vram_bytes(),
+            elapsed_ms: brick.elapsed_ms,
+            quantized_u8_b64,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.voxel_size_pc))
+                .map(|v| headers.insert("x-cgs-voxel-size-pc", v));
+            let _ = HeaderValue::from_str(&payload.cells_in_frustum.to_string())
+                .map(|v| headers.insert("x-cgs-cells-in-frustum", v));
+            let _ = HeaderValue::from_str(&format!("{:.3}", payload.elapsed_ms))
+                .map(|v| headers.insert("x-cgs-elapsed-ms", v));
+            (StatusCode::OK, headers, Json(payload)).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("Adaptive clipmap worker failed: {e}")
+            })),
+        )
+            .into_response(),
+    }
+}
+
 /// Local-disk-cached Hugging Face streaming proxy for all 4 public atlases:
 /// `GET /api/hf/{scale}/{rel_path}` (e.g. `/api/hf/cgm/catalog.json`).
 async fn hf_proxy_handler(
@@ -2136,29 +4313,76 @@ async fn hf_proxy_handler(
 
     let content_type = guess_content_type(&rel);
 
-    // 1. Check local disk cache first
-    if let Some(cached) = state.cache.read_cached(entry.scale, &rel) {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-        return (StatusCode::OK, headers, cached).into_response();
+    // 1. Check local disk cache first (with TTL freshness for stale-while-revalidate)
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_cached_checked(entry.scale, &rel) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                return (StatusCode::OK, headers, read.bytes).into_response();
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
 
-    // 2. Fetch from Hugging Face and store in local disk cache
+    // 2. Check per-host circuit breaker before hitting upstream
+    let host = cache::extract_url_host(&upstream_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Upstream circuit breaker open for host {host}")
+            })),
+        )
+            .into_response();
+    }
+
+    // 3. Fetch from Hugging Face and store atomically in local disk cache
     let resp = match state.http_client.get(&upstream_url).send().await {
         Ok(r) => r,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
                     "error": format!("Upstream HF fetch failed for {upstream_url}: {e}")
                 })),
             )
-                .into_response()
+                .into_response();
         }
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
         return (
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             Json(serde_json::json!({
@@ -2171,15 +4395,26 @@ async fn hf_proxy_handler(
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
             )
-                .into_response()
+                .into_response();
         }
     };
 
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
     let _ = state.cache.write_cached(entry.scale, &rel, &bytes);
+    state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -2192,26 +4427,14 @@ struct HfCacheQuery {
     url: String,
 }
 
-static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(1);
-
-async fn atomic_write_file(dest: &std::path::Path, bytes: &[u8]) {
-    if let Some(parent) = dest.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
-    }
-    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("cache");
-    let tmp_name = format!(".{file_name}.{}.{seq}.cgs-tmp", std::process::id());
-    let tmp_path = dest.with_file_name(tmp_name);
-    if tokio::fs::write(&tmp_path, bytes).await.is_ok() {
-        if tokio::fs::rename(&tmp_path, dest).await.is_err() {
-            let _ = tokio::fs::remove_file(&tmp_path).await;
-        }
-    } else {
-        let _ = tokio::fs::remove_file(&tmp_path).await;
-    }
+async fn atomic_write_disk_cache(cache: &Arc<DiskCache>, dest: &std::path::Path, bytes: &[u8]) {
+    let cache_clone = Arc::clone(cache);
+    let dest_owned = dest.to_path_buf();
+    let payload = bytes.to_vec();
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = cache_clone.write_path_atomic(&dest_owned, &payload);
+    })
+    .await;
 }
 
 /// Sanitize a relative path into safe normal components, rejecting path traversal (`..`, root, prefix).
@@ -2277,22 +4500,63 @@ async fn hf_cache_query_handler(
 
     let content_type = guess_content_type(path_part);
 
-    // 1. Local SSD cache hit (< 2 ms)
-    if let Ok(cached) = tokio::fs::read(&cache_path).await {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-        headers.insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=86400"),
-        );
-        return (StatusCode::OK, headers, cached).into_response();
+    // 1. Local SSD cache hit (< 2 ms), with stale fallback if TTL expired
+    let mut stale_fallback: Option<Vec<u8>> = None;
+    if let Some(read) = state.cache.read_path_checked(&cache_path) {
+        match read.status {
+            DiskCacheEntryStatus::Fresh => {
+                state.inc_disk_cache_hit();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                headers.insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=86400"),
+                );
+                return (StatusCode::OK, headers, read.bytes).into_response();
+            }
+            DiskCacheEntryStatus::Stale => {
+                stale_fallback = Some(read.bytes);
+            }
+        }
     }
 
-    // 2. Cache miss: fetch once from Hugging Face and persist to local SSD
+    // 2. Per-host circuit breaker check
+    let host = cache::extract_url_host(raw_url);
+    if !state.circuit_breaker.allow_request(&host) {
+        state.inc_circuit_open_skip();
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=300"),
+            );
+            return (StatusCode::OK, headers, stale).into_response();
+        }
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": format!("Upstream circuit breaker open for host {host}")
+            })),
+        )
+            .into_response();
+    }
+
+    // 3. Cache miss or stale revalidation: fetch from Hugging Face and persist atomically
     let resp = match state.http_client.get(raw_url).send().await {
         Ok(r) => r,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({
@@ -2304,6 +4568,16 @@ async fn hf_cache_query_handler(
     };
 
     if !resp.status().is_success() {
+        if is_upstream_circuit_failure(resp.status()) {
+            state.circuit_breaker.record_failure(&host);
+        }
+        if let Some(stale) = stale_fallback {
+            state.inc_stale_serve();
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+            headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+            return (StatusCode::OK, headers, stale).into_response();
+        }
         return (
             StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             Json(serde_json::json!({
@@ -2316,6 +4590,14 @@ async fn hf_cache_query_handler(
     let bytes = match resp.bytes().await {
         Ok(b) => b,
         Err(e) => {
+            state.circuit_breaker.record_failure(&host);
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                return (StatusCode::OK, headers, stale).into_response();
+            }
             return (
                 StatusCode::BAD_GATEWAY,
                 Json(serde_json::json!({ "error": format!("Failed reading HF body: {e}") })),
@@ -2324,7 +4606,10 @@ async fn hf_cache_query_handler(
         }
     };
 
-    atomic_write_file(&cache_path, &bytes).await;
+    state.circuit_breaker.record_success(&host);
+    state.inc_disk_cache_miss();
+    atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+    state.invalidate_stats_cache();
 
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
@@ -2458,22 +4743,65 @@ async fn portals_asset_handler(
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
-            if let Ok(cached) = tokio::fs::read(&cache_path).await {
-                let mut headers = HeaderMap::new();
-                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
-                return (StatusCode::OK, headers, cached).into_response();
-            }
-
-            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        atomic_write_file(&cache_path, &bytes).await;
+            let mut stale_fallback: Option<Vec<u8>> = None;
+            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+                match read.status {
+                    DiskCacheEntryStatus::Fresh => {
+                        state.inc_disk_cache_hit();
                         let mut headers = HeaderMap::new();
                         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-                        headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
-                        return (StatusCode::OK, headers, bytes).into_response();
+                        headers.insert("x-cgs-cache", HeaderValue::from_static("HIT"));
+                        return (StatusCode::OK, headers, read.bytes).into_response();
                     }
+                    DiskCacheEntryStatus::Stale => {
+                        stale_fallback = Some(read.bytes);
+                    }
+                }
+            }
+
+            let host = cache::extract_url_host(&upstream_url);
+            if !state.circuit_breaker.allow_request(&host) {
+                state.inc_circuit_open_skip();
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                    return (StatusCode::OK, headers, stale).into_response();
+                }
+            } else {
+                match state.http_client.get(&upstream_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await {
+                            state.circuit_breaker.record_success(&host);
+                            state.inc_disk_cache_miss();
+                            atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+                            state.invalidate_stats_cache();
+                            let mut headers = HeaderMap::new();
+                            headers.insert(
+                                header::CONTENT_TYPE,
+                                HeaderValue::from_static(content_type),
+                            );
+                            headers.insert("x-cgs-cache", HeaderValue::from_static("MISS"));
+                            return (StatusCode::OK, headers, bytes).into_response();
+                        }
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                    Ok(resp) => {
+                        if is_upstream_circuit_failure(resp.status()) {
+                            state.circuit_breaker.record_failure(&host);
+                        }
+                    }
+                    Err(_) => {
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                }
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    let mut headers = HeaderMap::new();
+                    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                    headers.insert("x-cgs-cache", HeaderValue::from_static("STALE"));
+                    return (StatusCode::OK, headers, stale).into_response();
                 }
             }
         }
@@ -3049,25 +5377,69 @@ async fn fetch_hosted_asset_bytes(
         let cache_path = safe_join_relative(&hf_cache_root, path_part)
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid HF cache path".to_string()))?;
 
-        if let Ok(cached) = tokio::fs::read(&cache_path).await {
-            return Ok((cached, "HIT"));
+        let mut stale_fallback: Option<Vec<u8>> = None;
+        if let Some(read) = state.cache.read_path_checked(&cache_path) {
+            match read.status {
+                DiskCacheEntryStatus::Fresh => {
+                    state.inc_disk_cache_hit();
+                    return Ok((read.bytes, "HIT"));
+                }
+                DiskCacheEntryStatus::Stale => {
+                    stale_fallback = Some(read.bytes);
+                }
+            }
         }
 
-        let resp = state
-            .http_client
-            .get(&full_url)
-            .send()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")))?;
+        let host = cache::extract_url_host(&full_url);
+        if !state.circuit_breaker.allow_request(&host) {
+            state.inc_circuit_open_skip();
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Ok((stale, "STALE"));
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Upstream circuit breaker open for host {host}"),
+            ));
+        }
+
+        let resp = match state.http_client.get(&full_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                state.circuit_breaker.record_failure(&host);
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+                return Err((StatusCode::BAD_GATEWAY, format!("Upstream HF fetch failed: {e}")));
+            }
+        };
         if !resp.status().is_success() {
+            if is_upstream_circuit_failure(resp.status()) {
+                state.circuit_breaker.record_failure(&host);
+            }
+            if let Some(stale) = stale_fallback {
+                state.inc_stale_serve();
+                return Ok((stale, "STALE"));
+            }
             let st = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             return Err((st, format!("Upstream HF returned HTTP {}", resp.status())));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")))?;
-        atomic_write_file(&cache_path, &bytes).await;
+        let bytes = match resp.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                state.circuit_breaker.record_failure(&host);
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+                return Err((StatusCode::BAD_GATEWAY, format!("Failed reading HF body: {e}")));
+            }
+        };
+        state.circuit_breaker.record_success(&host);
+        state.inc_disk_cache_miss();
+        atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+        state.invalidate_stats_cache();
         return Ok((bytes.to_vec(), "MISS"));
     }
 
@@ -3090,15 +5462,49 @@ async fn fetch_hosted_asset_bytes(
             let fallback_root = state.cache.root().join("portals-fallback");
             let cache_path = safe_join_relative(&fallback_root, &effective_rel)
                 .ok_or_else(|| (StatusCode::BAD_REQUEST, "Invalid fallback cache path".to_string()))?;
-            if let Ok(cached) = tokio::fs::read(&cache_path).await {
-                return Ok((cached, "HIT"));
-            }
-            if let Ok(resp) = state.http_client.get(&upstream_url).send().await {
-                if resp.status().is_success() {
-                    if let Ok(bytes) = resp.bytes().await {
-                        atomic_write_file(&cache_path, &bytes).await;
-                        return Ok((bytes.to_vec(), "MISS"));
+            let mut stale_fallback: Option<Vec<u8>> = None;
+            if let Some(read) = state.cache.read_path_checked(&cache_path) {
+                match read.status {
+                    DiskCacheEntryStatus::Fresh => {
+                        state.inc_disk_cache_hit();
+                        return Ok((read.bytes, "HIT"));
                     }
+                    DiskCacheEntryStatus::Stale => {
+                        stale_fallback = Some(read.bytes);
+                    }
+                }
+            }
+            let host = cache::extract_url_host(&upstream_url);
+            if !state.circuit_breaker.allow_request(&host) {
+                state.inc_circuit_open_skip();
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
+                }
+            } else {
+                match state.http_client.get(&upstream_url).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(bytes) = resp.bytes().await {
+                            state.circuit_breaker.record_success(&host);
+                            state.inc_disk_cache_miss();
+                            atomic_write_disk_cache(&state.cache, &cache_path, &bytes).await;
+                            state.invalidate_stats_cache();
+                            return Ok((bytes.to_vec(), "MISS"));
+                        }
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                    Ok(resp) => {
+                        if is_upstream_circuit_failure(resp.status()) {
+                            state.circuit_breaker.record_failure(&host);
+                        }
+                    }
+                    Err(_) => {
+                        state.circuit_breaker.record_failure(&host);
+                    }
+                }
+                if let Some(stale) = stale_fallback {
+                    state.inc_stale_serve();
+                    return Ok((stale, "STALE"));
                 }
             }
         }
@@ -3314,7 +5720,9 @@ async fn hosted_spectrum_handler(
     };
 
     let v_sys = decoded.v_sys.unwrap_or(entry.v_sys);
-    let cache_status = if bin_cache == "HIT" || cat_cache == "HIT" {
+    let cache_status = if bin_cache == "STALE" || cat_cache == "STALE" {
+        "STALE"
+    } else if bin_cache == "HIT" || cat_cache == "HIT" {
         "HIT"
     } else {
         bin_cache
@@ -3349,6 +5757,14 @@ pub struct FsEntry {
     pub is_dir: bool,
     pub size_bytes: u64,
     pub is_hdf5: bool,
+    #[serde(default)]
+    pub is_simulation: bool,
+    #[serde(default)]
+    pub is_snapshot_dir: bool,
+    #[serde(default)]
+    pub shard_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3371,6 +5787,89 @@ fn is_hdf5_path(path: &std::path::Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("hdf5") || ext.eq_ignore_ascii_case("h5"))
         .unwrap_or(false)
+}
+
+fn simulation_format_badge(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("hdf5" | "h5") => Some("hdf5"),
+        Some("fits" | "fit" | "fts") => Some("fits"),
+        Some("npz") => Some("npz"),
+        Some("npy") => Some("npy"),
+        Some("cgs-snap") => Some("cgs1"),
+        _ => None,
+    }
+}
+
+/// Parse `<prefix>.<digits>.(hdf5|h5)` for fast multi-file shard collapsing in `/api/fs/list`.
+fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, String)> {
+    let dot_ext = file_name.rfind('.')?;
+    let ext = file_name[dot_ext + 1..].to_ascii_lowercase();
+    if ext != "hdf5" && ext != "h5" {
+        return None;
+    }
+    let stem = &file_name[..dot_ext];
+    let dot_idx = stem.rfind('.')?;
+    let prefix = &stem[..dot_idx];
+    let digits = &stem[dot_idx + 1..];
+    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<u32>().ok()?;
+    Some((prefix.to_string(), idx, ext))
+}
+
+/// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
+/// without opening any HDF5 files or stalling on massive non-simulation directories.
+fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
+    if matches!(
+        dir_name,
+        "node_modules" | "target" | ".git" | "proc" | "sys" | "dev" | "__pycache__"
+    ) {
+        return None;
+    }
+    let rd = std::fs::read_dir(dir_path).ok()?;
+    let mut groups: HashMap<(String, String), Vec<(u32, PathBuf)>> = HashMap::new();
+    let mut scanned = 0usize;
+
+    for item in rd {
+        scanned += 1;
+        if scanned > 4096 {
+            break;
+        }
+        let Ok(ent) = item else { continue };
+        let fname = ent.file_name().to_string_lossy().into_owned();
+        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
+            groups
+                .entry((prefix, ext))
+                .or_default()
+                .push((idx, ent.path()));
+        }
+    }
+
+    let best = groups.into_values().max_by_key(|v| v.len())?;
+    let count = best.len();
+    let looks_like_snapdir = dir_name.to_ascii_lowercase().starts_with("snapdir");
+    if count >= 2 || (looks_like_snapdir && count >= 1) {
+        let total_bytes = if count <= 32 {
+            best.iter()
+                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .sum()
+        } else {
+            let first_len = best
+                .iter()
+                .min_by_key(|(idx, _)| *idx)
+                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+                .unwrap_or(0);
+            first_len.saturating_mul(count as u64)
+        };
+        Some((count, total_bytes))
+    } else {
+        None
+    }
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -3462,6 +5961,12 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
         .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?;
 
     let mut entries = Vec::new();
+    // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
+    // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
+    type ShardGroupKey = (String, String);
+    type ShardItem = (u32, String, String, u64);
+    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+
     for item in read_dir {
         let Ok(entry) = item else {
             continue;
@@ -3479,13 +5984,18 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
 
         let (is_dir, is_file, size_bytes, is_symlink) = if file_type.is_symlink() {
             match std::fs::metadata(&entry_path) {
-                Ok(meta) => (meta.is_dir(), meta.is_file(), if meta.is_dir() { 0 } else { meta.len() }, true),
+                Ok(meta) => (
+                    meta.is_dir(),
+                    meta.is_file(),
+                    if meta.is_dir() { 0 } else { meta.len() },
+                    true,
+                ),
                 Err(_) => continue,
             }
         } else if file_type.is_dir() {
             (true, false, 0, false)
         } else if file_type.is_file() {
-            if !is_hdf5_path(&entry_path) {
+            if simulation_format_badge(&entry_path).is_none() {
                 continue;
             }
             match entry.metadata() {
@@ -3496,8 +6006,12 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
             continue;
         };
 
-        let is_hdf5 = !is_dir && is_file && is_hdf5_path(&entry_path);
-        if !is_dir && !is_hdf5 {
+        let fmt_badge = if !is_dir && is_file {
+            simulation_format_badge(&entry_path)
+        } else {
+            None
+        };
+        if !is_dir && fmt_badge.is_none() {
             continue;
         }
 
@@ -3510,13 +6024,92 @@ fn list_local_fs_dir(requested_dir: Option<String>) -> Result<FsListResponse, St
             canonical.join(&name)
         };
 
+        if is_dir {
+            if let Some((shard_count, snap_bytes)) = peek_snapshot_dir(&resolved_path, &name) {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: snap_bytes,
+                    is_hdf5: true,
+                    is_simulation: true,
+                    is_snapshot_dir: true,
+                    shard_count,
+                    format: Some("hdf5-multifile".to_string()),
+                });
+            } else {
+                entries.push(FsEntry {
+                    name,
+                    path: resolved_path.to_string_lossy().into_owned(),
+                    is_dir: true,
+                    size_bytes: 0,
+                    is_hdf5: false,
+                    is_simulation: false,
+                    is_snapshot_dir: false,
+                    shard_count: 0,
+                    format: None,
+                });
+            }
+            continue;
+        }
+
+        // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
+        if is_hdf5_path(&entry_path) {
+            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry((prefix, ext)).or_default().push((
+                    idx,
+                    name,
+                    resolved_path.to_string_lossy().into_owned(),
+                    size_bytes,
+                ));
+                continue;
+            }
+        }
+
+        let is_hdf5 = is_hdf5_path(&entry_path);
         entries.push(FsEntry {
             name,
             path: resolved_path.to_string_lossy().into_owned(),
-            is_dir,
+            is_dir: false,
             size_bytes,
             is_hdf5,
+            is_simulation: true,
+            is_snapshot_dir: false,
+            shard_count: 1,
+            format: fmt_badge.map(String::from),
         });
+    }
+
+    for (_group_key, mut shards) in shard_groups {
+        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        let count = shards.len();
+        let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
+        let (_, first_name, first_path, _) = shards.remove(0);
+        if count >= 2 {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: true,
+                shard_count: count,
+                format: Some("hdf5-multifile".to_string()),
+            });
+        } else {
+            entries.push(FsEntry {
+                name: first_name,
+                path: first_path,
+                is_dir: false,
+                size_bytes: total_bytes,
+                is_hdf5: true,
+                is_simulation: true,
+                is_snapshot_dir: false,
+                shard_count: 1,
+                format: Some("hdf5".to_string()),
+            });
+        }
     }
 
     entries.sort_by(|a, b| {
@@ -3601,6 +6194,7 @@ fn guess_content_type(path: &str) -> &'static str {
 
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!("Cosmic Gas Studio server listening on http://{bind_addr}");
@@ -5093,6 +7687,22 @@ mod tests {
 
         let app = build_router(AppState::new("ui/dist", &tmp_cache));
 
+        // Warm /api/stats first to verify /api/cache/clear invalidates the 5s TTL stats cache.
+        let resp_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_before.status(), StatusCode::OK);
+        let before_body = resp_before.into_body().collect().await.unwrap().to_bytes();
+        let stats_before: StatsResponse = serde_json::from_slice(&before_body).unwrap();
+        assert_eq!(stats_before.cache_files, 3);
+
         let resp = app
             .clone()
             .oneshot(
@@ -5257,6 +7867,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_api_telemetry_fast_repeat_latency() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-telemetry-latency");
+        let app = build_router(state);
+
+        // Warm up OnceLock & TTL caches (page size, total RAM, CPU count, disk stats)
+        let warmup = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(warmup.status(), StatusCode::OK);
+
+        let mut samples = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/telemetry")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let elapsed = t0.elapsed();
+            samples.push(elapsed);
+
+            let tel: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(tel["version"].as_str(), Some(ENGINE_VERSION));
+            assert!(tel["cpu_cores"].as_u64().unwrap_or(0) > 0);
+            assert!(
+                tel["ram_used_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_used_mb, got {:?}",
+                tel["ram_used_mb"]
+            );
+            assert!(
+                tel["ram_total_mb"].as_u64().unwrap_or(0) > 0,
+                "expected positive ram_total_mb, got {:?}",
+                tel["ram_total_mb"]
+            );
+            assert!(tel.get("engine_mode").is_some());
+            assert!(tel.get("total_raycasts").is_some());
+            assert!(tel.get("total_voxelizations").is_some());
+        }
+
+        samples.sort();
+        let median = samples[samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/telemetry x20: min={:.3} ms median={:.3} ms max={:.3} ms",
+            samples[0].as_secs_f64() * 1000.0,
+            median.as_secs_f64() * 1000.0,
+            samples[samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            median < Duration::from_secs_f64(0.002),
+            "expected GET /api/telemetry median < 2.0 ms, got {:.3} ms",
+            median.as_secs_f64() * 1000.0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_stats_ttl_cache_repeat_hits_and_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-stats-ttl-cache-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        std::fs::create_dir_all(tmp_cache.join("cgm")).unwrap();
+        std::fs::write(tmp_cache.join("cgm/first.bin"), vec![1_u8; 2048]).unwrap();
+
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // 1. Cold call populates the 5s TTL cache
+        let resp1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        let stats1: StatsResponse = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(stats1.cache_files, 1);
+        assert!(stats1.process_rss_mb.unwrap_or(0.0) > 0.0);
+
+        // 2. Mutate directory on disk directly; repeat calls within 5s TTL must serve cached hit
+        std::fs::write(tmp_cache.join("cgm/second.bin"), vec![2_u8; 4096]).unwrap();
+
+        let mut hit_samples = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let t0 = Instant::now();
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/stats")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            hit_samples.push(t0.elapsed());
+
+            let cached: StatsResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(cached.cache_files, 1);
+            assert_eq!(cached.scales.get("cgm"), Some(&1));
+            assert_eq!(cached.process_rss_mb, stats1.process_rss_mb);
+        }
+        hit_samples.sort();
+        let hit_median = hit_samples[hit_samples.len() / 2];
+        eprintln!(
+            "[bench] GET /api/stats (cached hit) x10: min={:.3} ms median={:.3} ms max={:.3} ms",
+            hit_samples[0].as_secs_f64() * 1000.0,
+            hit_median.as_secs_f64() * 1000.0,
+            hit_samples[hit_samples.len() - 1].as_secs_f64() * 1000.0
+        );
+        assert!(
+            hit_median < Duration::from_secs_f64(0.002),
+            "expected cached GET /api/stats median < 2.0 ms, got {:.3} ms",
+            hit_median.as_secs_f64() * 1000.0
+        );
+
+        // 3. Explicit invalidation forces fresh directory scan on next call
+        state.invalidate_stats_cache();
+        let resp_fresh = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stats")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fresh.status(), StatusCode::OK);
+        let body_fresh = resp_fresh.into_body().collect().await.unwrap().to_bytes();
+        let fresh: StatsResponse = serde_json::from_slice(&body_fresh).unwrap();
+        assert_eq!(fresh.cache_files, 2);
+        assert_eq!(fresh.scales.get("cgm"), Some(&2));
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_linux_proc_memory_readers() {
+        let page_size = linux_page_size();
+        assert!(page_size >= 4096 && page_size.is_power_of_two());
+        let rss_bytes = linux_process_rss_bytes().expect("/proc/self/statm should be readable");
+        assert!(rss_bytes > 0);
+        let total_bytes =
+            linux_total_memory_bytes().expect("/proc/meminfo MemTotal should be readable");
+        assert!(total_bytes > 0);
+    }
+
+    #[tokio::test]
     async fn test_api_cloudy_ion_ratio_valid_and_defaults() {
         let tmp_cache = std::env::temp_dir().join(format!(
             "cgs-server-cloudy-ratio-valid-{}",
@@ -5284,15 +8064,40 @@ mod tests {
         assert!((ratio.log_z_sun_assumed - (-0.5)).abs() < 1e-12);
         assert!(ratio.cie_ratio_min <= ratio.cie_ratio_peak);
         assert!(ratio.cie_ratio_peak <= ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_log_ratio_min, ratio.cie_ratio_min);
+        assert_eq!(ratio.cie_log_ratio_max, ratio.cie_ratio_max);
+        assert_eq!(ratio.cie_peak_log_ratio, ratio.cie_ratio_peak);
         assert!(ratio.pie_ratio_min <= ratio.pie_ratio_peak);
         assert!(ratio.pie_ratio_peak <= ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_log_ratio_min, ratio.pie_ratio_min);
+        assert_eq!(ratio.pie_log_ratio_max, ratio.pie_ratio_max);
+        assert_eq!(ratio.pie_peak_log_ratio, ratio.pie_ratio_peak);
         assert!(
             (5.2..=5.7).contains(&ratio.cie_peak_log_t),
             "expected OVI/HI cie_peak_log_t in [5.2, 5.7], got {}",
             ratio.cie_peak_log_t
         );
 
-        // 2. Normalized aliases + explicit z and log_z for CIV / SiIV
+        // 2. Normalized aliases ("OVI 1032" -> "OVI", "HI 1216" -> "HI") match canonical ratio
+        let resp_alias = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-ratio?ion_num=OVI%201032&ion_den=HI%201216&z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_alias.status(), StatusCode::OK);
+        let body_alias = resp_alias.into_body().collect().await.unwrap().to_bytes();
+        let alias_ratio: CloudyIonRatio = serde_json::from_slice(&body_alias).unwrap();
+        assert_eq!(alias_ratio.ion_num, "OVI");
+        assert_eq!(alias_ratio.ion_den, "HI");
+        assert!((alias_ratio.cie_ratio_peak - ratio.cie_ratio_peak).abs() < 1e-12);
+        assert!((alias_ratio.pie_ratio_peak - ratio.pie_ratio_peak).abs() < 1e-12);
+
+        // 3. Normalized aliases + explicit z and log_z for CIV / SiIV
         let resp_civ = app
             .oneshot(
                 Request::builder()
@@ -5348,6 +8153,254 @@ mod tests {
         let body_d = resp_bad_den.into_body().collect().await.unwrap().to_bytes();
         let err_d: serde_json::Value = serde_json::from_slice(&body_d).unwrap();
         assert!(err_d["error"].as_str().unwrap_or("").contains("Unknown ion"));
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_get_state_capabilities() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-state-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+
+        let reply_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"get_state","params":{}}"#,
+        )
+        .await
+        .expect("get_state should return a JSON-RPC response");
+        let reply: serde_json::Value = serde_json::from_str(&reply_raw).unwrap();
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert_eq!(reply["id"], 1);
+        assert!(reply.get("error").is_none());
+        let res = &reply["result"];
+        assert_eq!(res["capabilities"]["projection_bounds_supported"], true);
+        assert_eq!(res["capabilities"]["roi_bundle_supported"], true);
+        assert_eq!(res["capabilities"]["ions_supported"], 16);
+        assert_eq!(res["depth_bounds"]["start_dist"], 0.0);
+        assert_eq!(res["depth_bounds"]["dist_max"], 1.0);
+        assert_eq!(res["projection"], "perspective");
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_set_projection_bounds_and_superseded_guard() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-bounds-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let mut rx = state.live_rpc.subscribe();
+
+        // Advance sequence to 5 with valid bounds
+        let ok_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":2,"method":"set_projection_bounds","params":{"start_dist":0.15,"dist_max":0.85,"sequence":5}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_resp: serde_json::Value = serde_json::from_str(&ok_raw).unwrap();
+        assert!(ok_resp.get("error").is_none(), "unexpected error: {ok_resp}");
+        assert_eq!(ok_resp["result"]["sequence"], 5);
+        assert!((ok_resp["result"]["depth_bounds"]["start_dist"].as_f64().unwrap() - 0.15).abs() < 1e-9);
+        assert!((ok_resp["result"]["depth_bounds"]["dist_max"].as_f64().unwrap() - 0.85).abs() < 1e-9);
+
+        // Verify connected UI subscriber received the broadcast notification
+        let bcast_str = rx.try_recv().expect("expected state_updated broadcast");
+        let bcast: serde_json::Value = serde_json::from_str(&bcast_str).unwrap();
+        assert_eq!(bcast["method"], "state_updated");
+        assert_eq!(bcast["params"]["change"], "projection_bounds");
+        assert_eq!(bcast["params"]["state"]["sequence"], 5);
+
+        // Stale sequence (3 <= 5) MUST be rejected with Superseded (-32001)
+        let stale_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":3,"method":"set_projection_bounds","params":{"start_dist":0.25,"dist_max":0.75,"sequence":3}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_resp: serde_json::Value = serde_json::from_str(&stale_raw).unwrap();
+        assert_eq!(stale_resp["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_resp["error"]["message"], "Superseded");
+        assert_eq!(stale_resp["error"]["data"]["current_sequence"], 5);
+
+        // Bounds remain unchanged after rejected stale request
+        let cur = state.live_rpc.snapshot_state();
+        assert!((cur.depth_bounds.start_dist - 0.15).abs() < 1e-9);
+        assert!((cur.depth_bounds.dist_max - 0.85).abs() < 1e-9);
+
+        // Stale get_frame (sequence 4 < 5) is also Superseded; current sequence 5 succeeds with float32 payload
+        let stale_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":4,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":4}}"#,
+        )
+        .await
+        .unwrap();
+        let stale_frame: serde_json::Value = serde_json::from_str(&stale_frame_raw).unwrap();
+        assert_eq!(stale_frame["error"]["code"], live_rpc::RPC_ERR_SUPERSEDED);
+        assert_eq!(stale_frame["error"]["message"], "Superseded");
+
+        let ok_frame_raw = live_rpc::dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":5,"method":"get_frame","params":{"nx":4,"ny":4,"sequence":5,"components":["value","weight"]}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_frame: serde_json::Value = serde_json::from_str(&ok_frame_raw).unwrap();
+        assert!(ok_frame.get("error").is_none(), "unexpected get_frame error: {ok_frame}");
+        assert_eq!(ok_frame["result"]["nx"], 4);
+        assert_eq!(ok_frame["result"]["ny"], 4);
+        assert!(ok_frame["result"]["value_f32_b64"].as_str().unwrap().len() > 8);
+        assert!(ok_frame["result"]["weight_f32_b64"].as_str().unwrap().len() > 8);
+    }
+
+    #[tokio::test]
+    async fn test_live_rpc_token_auth_enforcement() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-live-rpc-auth-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_live_token("secret-thor-token");
+        let app = build_router(state);
+
+        // 1. Direct helper check for query param & Authorization Bearer header
+        let mut good_headers = HeaderMap::new();
+        good_headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-thor-token"),
+        );
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("secret-thor-token"),
+            &HeaderMap::new()
+        ));
+        assert!(live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &good_headers
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            Some("wrong-token"),
+            &HeaderMap::new()
+        ));
+        assert!(!live_rpc::verify_live_token(
+            Some("secret-thor-token"),
+            None,
+            &HeaderMap::new()
+        ));
+
+        // 2. HTTP route /ws/live rejects unauthorized upgrade attempts with 401 UNAUTHORIZED
+        let resp_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. HTTP route /ws/live with wrong query token also returns 401 UNAUTHORIZED
+        let resp_wrong = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=nope")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wrong.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_api_roi_histogram_and_ray_bundle_http_200() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-roi-bundle-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. POST /api/roi/histogram returns HTTP 200 with log_nh/log_t/log_z distributions
+        let hist_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -60.0,
+                "y0_kpc": -60.0,
+                "x1_kpc": 60.0,
+                "y1_kpc": 60.0,
+                "depth_start_frac": 0.0,
+                "depth_end_frac": 1.0
+            },
+            "n_bins": 24,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_hist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/roi/histogram")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(hist_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hist.status(), StatusCode::OK);
+        let bytes_h = resp_hist.into_body().collect().await.unwrap().to_bytes();
+        let hist: RoiHistogramResult = serde_json::from_slice(&bytes_h).unwrap();
+        assert!(hist.sample_count > 0, "expected non-empty ROI cells");
+        assert_eq!(hist.n_bins, 24);
+        assert_eq!(hist.log_nh.counts.len(), 24);
+        assert_eq!(hist.log_t.counts.len(), 24);
+        assert_eq!(hist.log_z.counts.len(), 24);
+
+        // 2. POST /api/ray/bundle returns HTTP 200 with n x n ion absorption summary
+        let bundle_body = serde_json::json!({
+            "roi": {
+                "x0_kpc": -40.0,
+                "y0_kpc": -40.0,
+                "x1_kpc": 40.0,
+                "y1_kpc": 40.0,
+                "depth_start_frac": 0.1,
+                "depth_end_frac": 0.9
+            },
+            "grid_n": 2,
+            "ion": "OVI",
+            "log_n_thresh": 13.5,
+            "object_id": "cgm-488530",
+            "scale": "CGM"
+        });
+        let resp_bundle = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/bundle")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(bundle_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bundle.status(), StatusCode::OK);
+        let bytes_b = resp_bundle.into_body().collect().await.unwrap().to_bytes();
+        let bundle: RayBundleResult = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(bundle.grid_n, 2);
+        assert_eq!(bundle.summary.n_rays, 4);
+        assert_eq!(bundle.summary.ion_name, "OVI");
+        assert!(!bundle.summary.v_kms.is_empty());
+        assert_eq!(bundle.ray_fluxes.len(), 4);
     }
 
     #[tokio::test]
@@ -5491,6 +8544,1135 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
+    fn decode_base64_for_test(input: &str) -> Result<Vec<u8>, String> {
+        let bytes = input.as_bytes();
+        if !bytes.len().is_multiple_of(4) {
+            return Err(format!("invalid base64 length {}", bytes.len()));
+        }
+        let decode_char = |c: u8| -> Result<u8, String> {
+            match c {
+                b'A'..=b'Z' => Ok(c - b'A'),
+                b'a'..=b'z' => Ok(c - b'a' + 26),
+                b'0'..=b'9' => Ok(c - b'0' + 52),
+                b'+' => Ok(62),
+                b'/' => Ok(63),
+                _ => Err(format!("invalid base64 byte {c}")),
+            }
+        };
+        let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for chunk in chunks {
+            let a = decode_char(chunk[0])?;
+            let b = decode_char(chunk[1])?;
+            out.push((a << 2) | (b >> 4));
+            if chunk[2] != b'=' {
+                let c = decode_char(chunk[2])?;
+                out.push(((b & 0x0f) << 4) | (c >> 2));
+                if chunk[3] != b'=' {
+                    let d = decode_char(chunk[3])?;
+                    out.push(((c & 0x03) << 6) | d);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_demo_voronoi_strides_4_and_1() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-demo-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // 1. Without a loaded snapshot and demo_voronoi=false -> 412 PRECONDITION_FAILED
+        let resp_unloaded = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 64,
+                            "height": 48,
+                            "stride": 4,
+                            "field": "nH"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unloaded.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Coarse pass (stride = 4) with demo_voronoi = true -> HTTP 200 & valid base64 f32 plane
+        let resp_coarse = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 45.0,
+                            "ortho": false,
+                            "ortho_half_height_kpc": 200.0,
+                            "width": 64,
+                            "height": 48,
+                            "stride": 4,
+                            "depth_start_frac": 0.0,
+                            "depth_end_frac": 1.0,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_coarse.status(), StatusCode::OK);
+        let body_coarse = resp_coarse.into_body().collect().await.unwrap().to_bytes();
+        let frame_coarse: LocalVizSuperresResponse =
+            serde_json::from_slice(&body_coarse).unwrap();
+        assert_eq!(frame_coarse.width, 16);
+        assert_eq!(frame_coarse.height, 12);
+        assert_eq!(frame_coarse.stride, 4);
+        assert_eq!(frame_coarse.field, "column_density_nh");
+        assert!(frame_coarse.vmin.is_finite() && frame_coarse.vmax.is_finite());
+        assert!(frame_coarse.vmax >= frame_coarse.vmin);
+        assert!(frame_coarse.sigma_clip_vmin.is_finite() && frame_coarse.sigma_clip_vmax.is_finite());
+        assert!(frame_coarse.cells_visited > 0);
+        assert!(frame_coarse.elapsed_ms >= 0.0);
+
+        let raw_coarse = decode_base64_for_test(&frame_coarse.values_b64).unwrap();
+        assert_eq!(raw_coarse.len(), frame_coarse.width * frame_coarse.height * 4);
+        let finite_coarse = raw_coarse
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .filter(|v| v.is_finite())
+            .count();
+        assert!(finite_coarse > 0, "expected finite Voronoi pixels in coarse pass");
+
+        // 3. Full pass (stride = 1) with demo_voronoi = true -> HTTP 200 & 16x more pixels
+        let resp_full = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "fov_deg": 45.0,
+                            "ortho": false,
+                            "ortho_half_height_kpc": 200.0,
+                            "width": 64,
+                            "height": 48,
+                            "stride": 1,
+                            "depth_start_frac": 0.0,
+                            "depth_end_frac": 1.0,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_full.status(), StatusCode::OK);
+        let body_full = resp_full.into_body().collect().await.unwrap().to_bytes();
+        let frame_full: LocalVizSuperresResponse = serde_json::from_slice(&body_full).unwrap();
+        assert_eq!(frame_full.width, 64);
+        assert_eq!(frame_full.height, 48);
+        assert_eq!(frame_full.stride, 1);
+        assert!(frame_full.seq > frame_coarse.seq);
+        assert!(frame_full.vmin.is_finite() && frame_full.vmax.is_finite());
+        assert!(frame_full.cells_visited > frame_coarse.cells_visited);
+
+        let raw_full = decode_base64_for_test(&frame_full.values_b64).unwrap();
+        assert_eq!(raw_full.len(), frame_full.width * frame_full.height * 4);
+
+        // 4. Unknown field returns 400 BAD_REQUEST
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "field": "not_a_voronoi_field",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_sequence_cancellation_semantics() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-cancel-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        // Warm up the cached demo snapshot so render timing measures pure Voronoi work.
+        let demo = demo_voronoi_benchmark_snapshot();
+        assert!(!demo.snapshot.is_empty());
+
+        // 1. Direct atomic cancellation check via AppState::superres_seq (< 5 ms abort).
+        let stale_seq = state.next_superres_seq();
+        let newer_seq = state.next_superres_seq();
+        assert!(newer_seq > stale_seq);
+
+        let local_index = LocalVoronoiIndex::build(&demo.snapshot, [0.0, 0.0, 0.0], None);
+        let cam = VoronoiCamera {
+            eye_kpc: [0.0, 0.0, 320.0],
+            target_kpc: [0.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            fov_deg: 45.0,
+            ortho: false,
+            ortho_half_height_kpc: 200.0,
+            width: 512,
+            height: 512,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+            field: VoronoiField::ColumnDensityNh,
+        };
+        let t_cancel = Instant::now();
+        let cancelled_frame = render_voronoi_frame(
+            &local_index,
+            &demo.snapshot,
+            &cam,
+            1,
+            Some(&state.superres_seq),
+            stale_seq,
+        );
+        let cancel_elapsed = t_cancel.elapsed();
+        assert!(
+            cancelled_frame.is_none(),
+            "stale sequence render must abort when AppState::superres_seq has advanced"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_millis(5),
+            "expected < 5 ms cancellation latency, got {:.3} ms",
+            cancel_elapsed.as_secs_f64() * 1000.0
+        );
+
+        // 2. Concurrent HTTP superseding: launch a heavy full-res frame and immediately
+        // supersede it with a newer frame so the older request observes cancellation (409 CONFLICT).
+        let heavy_app = app.clone();
+        let heavy_task = tokio::spawn(async move {
+            heavy_app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/superres")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "eye_kpc": [0.0, 0.0, 320.0],
+                                "target_kpc": [0.0, 0.0, 0.0],
+                                "width": 512,
+                                "height": 512,
+                                "stride": 1,
+                                "field": "nH",
+                                "demo_voronoi": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        });
+
+        // Wait briefly until the heavy handler has incremented superres_seq, then fire a newer request.
+        let seq_before = state.current_superres_seq();
+        for _ in 0..50 {
+            if state.current_superres_seq() > seq_before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let resp_newer = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [15.0, 0.0, 320.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "width": 64,
+                            "height": 64,
+                            "stride": 4,
+                            "field": "nH",
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_newer.status(), StatusCode::OK);
+        let newer_body = resp_newer.into_body().collect().await.unwrap().to_bytes();
+        let newer_frame: LocalVizSuperresResponse = serde_json::from_slice(&newer_body).unwrap();
+        assert!(newer_frame.seq > seq_before + 1);
+
+        let resp_heavy = heavy_task.await.unwrap();
+        assert_eq!(
+            resp_heavy.status(),
+            StatusCode::CONFLICT,
+            "superseded in-flight 512x512 render should abort with 409 CONFLICT"
+        );
+        let heavy_body = resp_heavy.into_body().collect().await.unwrap().to_bytes();
+        let heavy_json: serde_json::Value = serde_json::from_slice(&heavy_body).unwrap();
+        assert_eq!(heavy_json["cancelled"].as_bool(), Some(true));
+        assert!(heavy_json["latest_seq"].as_u64().unwrap_or(0) > heavy_json["seq"].as_u64().unwrap_or(u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_clipmap_adaptive_brick_and_zoom_refinement() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-clipmap-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state);
+
+        // 1. Coarse halo clipmap brick (half_size = 100 kpc, dim = 32 -> 6250 pc voxels)
+        let resp_wide = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "half_size_kpc": 100.0,
+                            "dim": 32
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_wide.status(), StatusCode::OK);
+        let body_wide = resp_wide.into_body().collect().await.unwrap().to_bytes();
+        let wide: LocalVizClipmapResponse = serde_json::from_slice(&body_wide).unwrap();
+        assert_eq!(wide.dim, 32);
+        assert!((wide.voxel_size_pc - 6250.0).abs() < 1e-6);
+        assert!(wide.cells_in_frustum > 0);
+        assert!(wide.elapsed_ms >= 0.0);
+        assert_eq!(wide.vram_bytes, 32 * 32 * 32);
+        assert!(wide.quantized_u8_b64.is_none());
+
+        // 2. 10x deeper camera-locked zoom brick around off-center focus (half_size = 10 kpc, dim = 32 -> 625 pc)
+        let resp_zoom = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [4.0, -2.5, 1.0],
+                            "half_size_kpc": 10.0,
+                            "dim": 32,
+                            "field": "nH",
+                            "include_data": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_zoom.status(), StatusCode::OK);
+        let body_zoom = resp_zoom.into_body().collect().await.unwrap().to_bytes();
+        let zoom: LocalVizClipmapResponse = serde_json::from_slice(&body_zoom).unwrap();
+        assert_eq!(zoom.dim, 32);
+        assert!((zoom.voxel_size_pc - 625.0).abs() < 1e-6);
+        assert!((wide.voxel_size_pc / zoom.voxel_size_pc - 10.0).abs() < 1e-6);
+        assert_eq!(zoom.vram_bytes, wide.vram_bytes);
+        assert!(zoom.cells_in_frustum > 0);
+        let u8_bytes = decode_base64_for_test(zoom.quantized_u8_b64.as_deref().unwrap()).unwrap();
+        assert_eq!(u8_bytes.len(), 32 * 32 * 32);
+
+        // 3. Reject invalid half_size_kpc <= 0
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "center_kpc": [0.0, 0.0, 0.0],
+                            "half_size_kpc": -5.0,
+                            "dim": 32
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_loaded_snapshot_and_slice_mode() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-loaded-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(2048, 4242);
+        let _ = state.load_snapshot_blocking(snap, "unit-test-cgm".to_string());
+        let app = build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 260.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "up": [0.0, 1.0, 0.0],
+                            "ortho": true,
+                            "ortho_half_height_kpc": 120.0,
+                            "width": 48,
+                            "height": 48,
+                            "stride": 2,
+                            "field": "T",
+                            "mode": "slice",
+                            "demo_voronoi": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let frame: LocalVizSuperresResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(frame.width, 24);
+        assert_eq!(frame.height, 24);
+        assert_eq!(frame.stride, 2);
+        assert_eq!(frame.field, "slice_temp");
+        assert!(frame.vmin.is_finite() && frame.vmax.is_finite());
+        assert!(frame.cells_visited > 0);
+        let raw = decode_base64_for_test(&frame.values_b64).unwrap();
+        assert_eq!(raw.len(), 24 * 24 * 4);
+    }
+
+    fn build_test_fits_cube_3d(
+        nx: usize,
+        ny: usize,
+        nz: usize,
+        object: &str,
+        bunit: &str,
+    ) -> Vec<u8> {
+        let cards = [
+            "SIMPLE  =                    T / Standard FITS".to_string(),
+            "BITPIX  =                  -32 / IEEE float32".to_string(),
+            "NAXIS   =                    3".to_string(),
+            format!("NAXIS1  = {nx:>20}"),
+            format!("NAXIS2  = {ny:>20}"),
+            format!("NAXIS3  = {nz:>20}"),
+            format!("BUNIT   = '{bunit:<18}'"),
+            format!("OBJECT  = '{object:<18}'"),
+            "CTYPE1  = 'RA---SIN'".to_string(),
+            "CTYPE2  = 'DEC--SIN'".to_string(),
+            "CTYPE3  = 'VRAD    '".to_string(),
+            "CUNIT1  = 'deg     '".to_string(),
+            "CUNIT2  = 'deg     '".to_string(),
+            "CUNIT3  = 'km/s    '".to_string(),
+            "CRVAL1  =   1.854787500000E+02".to_string(),
+            "CDELT1  =  -2.777777777778E-03".to_string(),
+            "CRPIX1  =   4.000000000000E+00".to_string(),
+            "CRVAL3  =   0.000000000000E+00".to_string(),
+            "CDELT3  =   2.500000000000E+01".to_string(),
+            "CRPIX3  =   4.000000000000E+00".to_string(),
+        ];
+
+        let mut hdr = Vec::new();
+        for c in &cards {
+            let mut card = [b' '; 80];
+            let b = c.as_bytes();
+            let n = b.len().min(80);
+            card[..n].copy_from_slice(&b[..n]);
+            hdr.extend_from_slice(&card);
+        }
+        let mut end_card = [b' '; 80];
+        end_card[..3].copy_from_slice(b"END");
+        hdr.extend_from_slice(&end_card);
+        let rem = hdr.len() % 2880;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (2880 - rem), b' ');
+        }
+
+        let mut payload = Vec::with_capacity(nx * ny * nz * 4);
+        let cx = (nx as f32 - 1.0) * 0.5;
+        let cy = (ny as f32 - 1.0) * 0.5;
+        let cz = (nz as f32 - 1.0) * 0.5;
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let dx = x as f32 - cx;
+                    let dy = y as f32 - cy;
+                    let dz = z as f32 - cz;
+                    let r2 = dx * dx + dy * dy + dz * dz;
+                    let flux = 0.05 + 10.0 * (-r2 / 6.0).exp();
+                    payload.extend_from_slice(&flux.to_be_bytes());
+                }
+            }
+        }
+        let mut out = hdr;
+        out.extend_from_slice(&payload);
+        let drem = payload.len() % 2880;
+        if drem != 0 {
+            out.resize(out.len() + (2880 - drem), 0u8);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn test_fs_list_multifile_collapsing_and_all_formats() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-multifile-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        let snapdir = tmp_root.join("snapdir_600");
+        let flat_dir = tmp_root.join("flat_shards");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        std::fs::create_dir_all(&flat_dir).unwrap();
+
+        // 8 shards + sidecar inside snapdir_600
+        for idx in 0..8usize {
+            std::fs::write(
+                snapdir.join(format!("snapshot_600.{idx}.hdf5")),
+                vec![0u8; 1024],
+            )
+            .unwrap();
+        }
+        std::fs::write(snapdir.join("snapshot_600.0.hdf5.ewah"), vec![0u8; 256]).unwrap();
+
+        // 16 shards inside flat_shards (simulating 680-shard collapse)
+        for idx in 0..16usize {
+            std::fs::write(flat_dir.join(format!("snap_099.{idx}.hdf5")), vec![1u8; 512]).unwrap();
+        }
+
+        // Single files of every supported format + ignored text file
+        std::fs::write(tmp_root.join("alma_m61.fits"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("muse_cube.fit"), vec![0u8; 2880]).unwrap();
+        std::fs::write(tmp_root.join("halo.npz"), vec![0u8; 256]).unwrap();
+        std::fs::write(tmp_root.join("density.npy"), vec![0u8; 128]).unwrap();
+        std::fs::write(tmp_root.join("cutout.hdf5"), vec![0u8; 1024]).unwrap();
+        std::fs::write(tmp_root.join("notes.txt"), b"skip").unwrap();
+
+        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-mf"));
+
+        // 1. Listing parent directory tags snapdir_600 & flat_shards as snapshot dirs and recognizes all formats
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_root.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: FsListResponse = serde_json::from_slice(&body).unwrap();
+
+        let snapdir_entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.name == "snapdir_600")
+            .expect("snapdir_600 must be listed");
+        assert!(snapdir_entry.is_dir);
+        assert!(snapdir_entry.is_snapshot_dir);
+        assert!(snapdir_entry.is_simulation);
+        assert_eq!(snapdir_entry.shard_count, 8);
+        assert_eq!(snapdir_entry.size_bytes, 8 * 1024);
+        assert_eq!(snapdir_entry.format.as_deref(), Some("hdf5-multifile"));
+
+        let fmt_for = |fname: &str| {
+            parsed
+                .entries
+                .iter()
+                .find(|e| e.name == fname)
+                .and_then(|e| e.format.as_deref())
+        };
+        assert_eq!(fmt_for("alma_m61.fits"), Some("fits"));
+        assert_eq!(fmt_for("muse_cube.fit"), Some("fits"));
+        assert_eq!(fmt_for("halo.npz"), Some("npz"));
+        assert_eq!(fmt_for("density.npy"), Some("npy"));
+        assert_eq!(fmt_for("cutout.hdf5"), Some("hdf5"));
+        assert!(parsed.entries.iter().all(|e| e.name != "notes.txt"));
+
+        // 2. Listing inside flat_shards collapses all 16 shard files into ONE single entry pointing to shard 0
+        let canon_flat = std::fs::canonicalize(&flat_dir).unwrap();
+        let resp_flat = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/fs/list?dir={}", canon_flat.to_string_lossy()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_flat.status(), StatusCode::OK);
+        let flat_body = resp_flat.into_body().collect().await.unwrap().to_bytes();
+        let flat_parsed: FsListResponse = serde_json::from_slice(&flat_body).unwrap();
+
+        assert_eq!(
+            flat_parsed.entries.len(),
+            1,
+            "16 multi-file shards must collapse into 1 entry, got {:?}",
+            flat_parsed.entries
+        );
+        let collapsed = &flat_parsed.entries[0];
+        assert_eq!(collapsed.name, "snap_099.0.hdf5");
+        assert!(collapsed.is_snapshot_dir);
+        assert!(collapsed.is_hdf5);
+        assert_eq!(collapsed.shard_count, 16);
+        assert_eq!(collapsed.size_bytes, 16 * 512);
+        assert_eq!(collapsed.format.as_deref(), Some("hdf5-multifile"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_inspect_synthetic_fits_cube() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("alma_m61_co21.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 6, 4, "ALMA-M61-CO21", "Jy/beam"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fits-ins"));
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.manifest.format, FileFormat::Fits);
+        assert_eq!(parsed.manifest.sim_code, SimCodeKind::FitsCube);
+        assert_eq!(parsed.manifest.shard_count, 1);
+        assert_eq!(parsed.manifest.grid_dims, Some([8, 6, 4]));
+        assert_eq!(parsed.manifest.display_name, "ALMA-M61-CO21");
+        assert!(parsed.manifest.inspect_ms < 150.0);
+        let hdr = parsed
+            .manifest
+            .fits_header
+            .expect("fits_header must be populated");
+        assert_eq!(hdr.bitpix, -32);
+        assert_eq!(hdr.unit, "Jy/beam");
+        assert_eq!(hdr.ctype, ["RA---SIN", "DEC--SIN", "VRAD"]);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_open_synthetic_fits_cube_into_local_viz() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-open-fits-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fits_path = tmp_dir.join("muse_lya_cube.fits");
+        std::fs::write(
+            &fits_path,
+            build_test_fits_cube_3d(8, 8, 8, "MUSE-LyA-Halo", "erg/s/cm2"),
+        )
+        .unwrap();
+
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-fits-open",
+        ));
+
+        // 1. Open FITS 3D cube purely in Rust (zero Python)
+        let req_body = serde_json::json!({ "path": fits_path.to_string_lossy() });
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+        let open_bytes = resp_open.into_body().collect().await.unwrap().to_bytes();
+        let open_parsed: SimulationOpenResponse = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_parsed.status, "ok");
+        assert_eq!(open_parsed.format, "fits");
+        assert_eq!(open_parsed.fits_dims, Some([8, 8, 8]));
+        assert_eq!(open_parsed.meta.num_cells, 512);
+        assert!(open_parsed.meta.name.contains("MUSE-LyA-Halo"));
+        assert_eq!(
+            open_parsed.local_viz_manifest_url,
+            "/api/local-viz/manifest_v2.json"
+        );
+
+        // 2. Verify /api/local-viz/manifest_v2.json serves the live FITS cube immediately
+        let resp_manifest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_manifest.status(), StatusCode::OK);
+        let m_bytes = resp_manifest.into_body().collect().await.unwrap().to_bytes();
+        let m_json: serde_json::Value = serde_json::from_slice(&m_bytes).unwrap();
+        assert_eq!(m_json["schema"], "tng50-viz/2");
+        assert!(m_json["galaxy"]["subhalo_id"]
+            .as_str()
+            .unwrap_or("")
+            .contains("MUSE-LyA-Halo"));
+
+        // 3. Verify /api/local-viz/gas/L0/nH.u8.gz returns a valid non-empty 16^3 voxel cube
+        let resp_cube = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cube.status(), StatusCode::OK);
+        let gz_bytes = resp_cube.into_body().collect().await.unwrap().to_bytes();
+        let mut decoder = flate2::read::GzDecoder::new(gz_bytes.as_ref());
+        let mut raw_cube = Vec::new();
+        decoder.read_to_end(&mut raw_cube).unwrap();
+        assert_eq!(raw_cube.len(), 16 * 16 * 16);
+        assert!(
+            raw_cube.iter().any(|&v| v > 128),
+            "Expected bright non-zero voxels from synthetic FITS Gaussian core"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_hdf5_open_backward_compat_alias() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-hdf5-compat",
+        ));
+        let req_body = serde_json::json!({ "path": "demo-cgm", "max_cells": 2048 });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/hdf5/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SnapshotOpenResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.status, "ok");
+        assert_eq!(parsed.meta.num_cells, 2048);
+    }
+
+    #[tokio::test]
+    async fn test_cors_loopback_tauri_env_allow_and_evil_reject() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cors");
+        let extra = parse_cors_origins_env(" https://lab.example.org , https://viz.starslab.edu/ ");
+        let app = build_router_with_cors_origins(state, extra);
+
+        let allowed_origins = [
+            "http://127.0.0.1:8795",
+            "http://127.0.0.1",
+            "http://localhost:5173",
+            "http://localhost",
+            "http://[::1]:8795",
+            "http://[::1]",
+            "tauri://localhost",
+            "https://tauri.localhost",
+            "https://lab.example.org",
+            "https://viz.starslab.edu",
+        ];
+
+        for origin in allowed_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok());
+            assert_eq!(
+                acao,
+                Some(origin),
+                "Expected CORS allow for origin {origin}, got {acao:?}"
+            );
+        }
+
+        let rejected_origins = [
+            "https://evil.example",
+            "http://localhost.evil.com",
+            "http://127.0.0.1.evil.com",
+            "http://localhost:99999",
+            "http://127.0.0.1:8795/path",
+            "https://attacker.local",
+        ];
+
+        for origin in rejected_origins {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/health")
+                        .header(header::ORIGIN, origin)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let acao = resp.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+            assert!(
+                acao.is_none(),
+                "Expected NO Access-Control-Allow-Origin for evil origin {origin}, got {acao:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_local_viz_progressive_l0_first_and_background_prewarm() {
+        use flate2::read::GzDecoder;
+
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-l0-progressive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(16_000)).unwrap();
+        let _ = state.load_snapshot_blocking(snap, "demo-cgm".to_string());
+        let app = build_router(state.clone());
+
+        // 1. Initial L0 request computes ONLY L0 and returns immediately (cache MISS)
+        let resp_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("MISS")
+        );
+        let l0_gz = resp_l0.into_body().collect().await.unwrap().to_bytes();
+        let mut dec = GzDecoder::new(l0_gz.as_ref());
+        let mut raw_l0 = Vec::new();
+        dec.read_to_end(&mut raw_l0).unwrap();
+        assert_eq!(raw_l0.len(), 16 * 16 * 16);
+
+        // 2. Repeat L0 request hits the per-level LRU+TTL cache
+        let resp_l0_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_l0_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_l0_hit
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 3. Background prewarm populates L1..L4 asynchronously without blocking L0
+        let ver = state.current_snapshot_version();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all_warm = state.local_viz_cache.read().unwrap().contains_fresh(&(
+                ver,
+                "nH".to_string(),
+                16,
+                4,
+            ));
+            if all_warm || Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        for li in 1..5 {
+            let uri = format!("/api/local-viz/gas/L{li}/nH.u8.gz?n=16");
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+                Some("HIT"),
+                "Expected background-prewarmed L{li} to be a cache HIT"
+            );
+            let gz = resp.into_body().collect().await.unwrap().to_bytes();
+            let mut d = GzDecoder::new(gz.as_ref());
+            let mut raw = Vec::new();
+            d.read_to_end(&mut raw).unwrap();
+            assert_eq!(raw.len(), 16 * 16 * 16);
+        }
+
+        // 4. Verify telemetry exposes live local_viz cache hit/miss counters
+        let tel_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let tel_body = tel_resp.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_body).unwrap();
+        assert_eq!(tel.local_viz_misses, 1);
+        assert!(tel.local_viz_hits >= 5);
+        assert_eq!(tel.local_viz_entries, 5);
+        assert!(tel.local_viz_bytes > 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_hf_stale_while_revalidate_circuit_breaker_and_telemetry() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-test-swr-cb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+
+        // Configure DiskCache with 150ms JSON TTL so seeded catalog.json starts Fresh during
+        // seeding (surviving the initial prune_if_due) and then becomes Stale after 200ms,
+        // while binary cube remains Fresh (3600s TTL).
+        let disk_cache = DiskCache::new(&tmp_cache)
+            .with_ttls(Duration::from_millis(150), Duration::from_secs(3600));
+        let catalog_payload = br#"{"galaxy":{"R200c_kpc":246.4},"ions":["HI"],"entries":[]}"#;
+        disk_cache
+            .write_cached(cgs_core::atlas::AtlasScale::Cgm, "catalog.json", catalog_payload)
+            .unwrap();
+        let hf_catalog_path = tmp_cache.join("hf/cgm-atlas/resolve/main/catalog.json");
+        disk_cache
+            .write_path_atomic(&hf_catalog_path, catalog_payload)
+            .unwrap();
+        let hf_fresh_bin = tmp_cache.join("hf/cgm-atlas/resolve/main/cube.bin");
+        disk_cache
+            .write_path_atomic(&hf_fresh_bin, b"FRESH_BIN_PAYLOAD")
+            .unwrap();
+
+        // Trip circuit breaker for huggingface.co (3 failures -> open for 60s)
+        let cb = cache::CircuitBreakerRegistry::new(3, Duration::from_secs(60));
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        cb.record_failure("huggingface.co");
+        assert_eq!(cb.state("huggingface.co"), cache::CircuitState::Open);
+
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_disk_cache(disk_cache)
+            .with_circuit_breaker(cb);
+
+        // Also exercise object_cache miss + hit
+        let _o1 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+        let _o2 = state.get_or_build_object_snapshot("cgm-488530", Some("CGM"), Some("TNG50-1"), Some(400.0));
+
+        let app = build_router(state);
+
+        // 1. Fresh binary cube -> HIT (no network, disk_cache_hits += 1)
+        let resp_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-cache").and_then(|v| v.to_str().ok()),
+            Some("HIT")
+        );
+
+        // 2. Wait past the 150ms JSON TTL so catalog.json is Stale, then hit /api/hf/cgm/catalog.json
+        // with open circuit -> STALE fallback
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let resp_stale_proxy = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_proxy.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_proxy
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+        let stale_body = resp_stale_proxy.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(stale_body.as_ref(), catalog_payload);
+
+        // 3. Stale hosted catalog via /api/hosted/catalog with open circuit -> STALE fallback
+        let resp_stale_hosted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hosted/catalog?base_url=https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_stale_hosted.status(), StatusCode::OK);
+        assert_eq!(
+            resp_stale_hosted
+                .headers()
+                .get("x-cgs-cache")
+                .and_then(|v| v.to_str().ok()),
+            Some("STALE")
+        );
+
+        // 4. Uncached file with open circuit -> immediate 503 Service Unavailable without network call
+        let resp_503 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/missing_file.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // 5. Verify /api/telemetry exposes all per-tier counters accurately
+        let resp_tel = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_tel.status(), StatusCode::OK);
+        let tel_bytes = resp_tel.into_body().collect().await.unwrap().to_bytes();
+        let tel: TelemetryResponse = serde_json::from_slice(&tel_bytes).unwrap();
+        assert_eq!(tel.object_cache_misses, 1);
+        assert_eq!(tel.object_cache_hits, 1);
+        assert_eq!(tel.object_cache_entries, 1);
+        assert!(tel.object_cache_bytes > 0);
+        assert_eq!(tel.disk_cache_hits, 1);
+        assert_eq!(tel.stale_serves, 2);
+        assert_eq!(tel.circuit_open_skips, 3);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
     #[tokio::test]
     async fn test_api_cloudy_ion_fractions_valid_and_clamping() {
         let tmp_cache = std::env::temp_dir().join(format!(
@@ -5573,6 +9755,8 @@ mod tests {
             .find(|p| p.ion == "HI")
             .expect("HI present");
         assert!(hi.f_ion > 0.5);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
     #[tokio::test]
@@ -5606,5 +9790,7 @@ mod tests {
                 "expected descriptive finite-number error for {uri}, got {err}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 }
