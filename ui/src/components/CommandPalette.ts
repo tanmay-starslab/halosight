@@ -115,6 +115,7 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -343,6 +344,15 @@ export class CommandPalette {
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
     );
     this.pushItem(
       items,

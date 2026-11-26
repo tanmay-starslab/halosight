@@ -35,6 +35,7 @@ import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
+import { XrismSzModal } from './components/XrismSzModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
@@ -929,6 +930,7 @@ function bootstrap(): void {
   let openOutflowsLab = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
+  let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
@@ -977,6 +979,7 @@ function bootstrap(): void {
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenXrismSz: () => openXrismSz(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
@@ -1074,6 +1077,9 @@ function bootstrap(): void {
   const helpModal = new HelpModal();
   mountIconSprite();
   const multiMessengerModal = new MultiMessengerModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const xrismSzModal = new XrismSzModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
@@ -2258,6 +2264,12 @@ function bootstrap(): void {
     close: (opts) => multiMessengerModal.close(opts),
   });
   modalManager.register({
+    id: 'xrismSz',
+    el: xrismSzModal.el,
+    isOpen: () => xrismSzModal.isOpen(),
+    close: (opts) => xrismSzModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2468,6 +2480,10 @@ function bootstrap(): void {
 
   openChemEvo = () => {
     modalManager.open('chemEvo', () => chemEvoModal.open());
+  };
+
+  openXrismSz = () => {
+    modalManager.open('xrismSz', () => xrismSzModal.open());
   };
 
   openVoigtLab = () => {
@@ -3163,6 +3179,7 @@ function bootstrap(): void {
       onOpenIfuViewer: () => openIfuViewer(),
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
+      onOpenXrismSz: () => openXrismSz(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
@@ -3468,6 +3485,7 @@ function bootstrap(): void {
     ifuViewerModal.el,
     morphEnvModal.el,
     multiMessengerModal.el,
+    xrismSzModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,

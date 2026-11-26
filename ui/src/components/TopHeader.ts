@@ -50,6 +50,7 @@ export interface TopHeaderActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -419,6 +420,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xrism-sz">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>XRISM Fe-K, SZ &amp; Hydrostatic Bias Lab</span></span>
                     </button>
                   </div>
 
@@ -1180,6 +1184,9 @@ export class TopHeader {
         break;
       case 'open-multimessenger':
         this.actions.onOpenMultiMessenger?.();
+        break;
+      case 'open-xrism-sz':
+        this.actions.onOpenXrismSz?.();
         break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
