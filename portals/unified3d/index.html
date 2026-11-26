@@ -1307,6 +1307,50 @@
     border-color: var(--cgs-gold-border);
   }
 
+  /* ===== All-PartType 3D Overlays (NFW DM Halo & SMBH) ===== */
+  #v3d-parttype-canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 7;
+    pointer-events: none;
+  }
+  #v3d-controls .v3c-row.v3c-parttype-row {
+    grid-template-columns: minmax(0, 1fr) auto !important;
+    gap: 6px;
+    min-height: 24px;
+    align-items: center;
+  }
+  #v3d-controls .v3c-row.v3c-parttype-row label.lab {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    cursor: pointer;
+    color: var(--ink);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #v3d-controls .v3c-parttype-swatch {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  #v3d-controls .v3c-parttype-swatch.is-dm {
+    background: #818cf8;
+    box-shadow: 0 0 6px rgba(129, 140, 248, 0.55);
+  }
+  [data-theme="light"] #v3d-controls .v3c-parttype-swatch.is-dm {
+    background: #4f46e5;
+    box-shadow: 0 0 5px rgba(79, 70, 229, 0.35);
+  }
+  #v3d-controls .v3c-parttype-swatch.is-smbh {
+    background: var(--cgs-gold);
+    box-shadow: 0 0 6px var(--cgs-gold-glow);
+  }
+
   .local-picker {
     display: flex;
     flex-direction: column;
@@ -1611,6 +1655,8 @@
 <div id="unified3d-shell">
   <div id="v3d-stage">
     <div id="v3d-root"></div>
+    <!-- All-PartType 3D Scientific Overlay Canvas (NFW DM Halo & SMBH) -->
+    <canvas id="v3d-parttype-canvas" aria-hidden="true" data-dm-active="false" data-smbh-active="false"></canvas>
     <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
     <canvas id="v3d-voronoi-overlay" aria-hidden="true"></canvas>
     <!-- Wave 20B Locked-Bounds 3D Swipe Curtain / Blink / Diff Comparator Overlay -->
@@ -3274,12 +3320,15 @@ function kickParcelAnimation() {
 }
 
 function syncOrbitTrackingLoop() {
-  if (orbitActiveNow && parcelState.active && !cancelled) {
+  const needsTrack = parcelState.active || partTypeState.dm || partTypeState.smbh;
+  if (orbitActiveNow && needsTrack && !cancelled) {
     if (!orbitTrackRaf) {
       const tick = () => {
         orbitTrackRaf = 0;
-        if (!orbitActiveNow || !parcelState.active || cancelled) return;
-        updateParcelOverlayDOM();
+        const stillNeeds = parcelState.active || partTypeState.dm || partTypeState.smbh;
+        if (!orbitActiveNow || !stillNeeds || cancelled) return;
+        if (parcelState.active) updateParcelOverlayDOM();
+        if (partTypeState.dm || partTypeState.smbh) renderPartTypeOverlay2D();
         orbitTrackRaf = requestAnimationFrame(tick);
       };
       orbitTrackRaf = requestAnimationFrame(tick);
@@ -3287,6 +3336,670 @@ function syncOrbitTrackingLoop() {
   } else if (orbitTrackRaf) {
     cancelAnimationFrame(orbitTrackRaf);
     orbitTrackRaf = 0;
+  }
+}
+
+/* ===== Wave 19B: All-PartType 3D Overlays (NFW DM Halo PartType1 & SMBH PartType5) ===== */
+const partTypeCanvasEl = document.getElementById("v3d-parttype-canvas");
+const partTypeState = {
+  dm: false,
+  smbh: false,
+};
+let partTypeGroup = null;
+let dmHaloGroup = null;
+let smbhMarkerGroup = null;
+let partTypeControlsHandler = null;
+let pendingPartTypeLayers = new Map();
+
+function resolveSmbhReadoutInfo() {
+  const parseLogMass = (raw) => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return n > 25 ? Math.log10(n) : (n >= 4 && n <= 16 ? n : null);
+  };
+
+  // 1. Exact PartType5 mass when supplied by local HDF5 manifest or URL params
+  const mGal = viewer?.manifest?.galaxy || {};
+  const pt5Raw =
+    qs.get("bh_mass") ??
+    mGal.bh_mass_msun ??
+    mGal.log_mbh ??
+    viewer?.manifest?.parttype5?.mass_msun ??
+    viewer?.manifest?.parttypes?.parttype5_mass_msun;
+  const pt5Log = parseLogMass(pt5Raw);
+  if (pt5Log !== null) {
+    return { logMbh: clampNum(pt5Log, 4.5, 11.2), source: "PartType5" };
+  }
+
+  // 2. Halo M_BH - M_* scaling (Kormendy & Ho 2013 / TNG)
+  const msLog = parseLogMass(qs.get("mstar") ?? mGal.mstar_msun ?? mGal.log_mstar);
+  if (msLog !== null) {
+    const logMbh = clampNum(8.38 + 1.16 * (msLog - 11.0), 5.0, 10.6);
+    return { logMbh, source: "scaling" };
+  }
+
+  // 3. Abundance-matched M_200c -> M_* -> M_BH fallback
+  const mhLog = parseLogMass(qs.get("m200c") ?? mGal.m200c_msun ?? mGal.log_m200c);
+  if (mhLog !== null) {
+    const estMs = clampNum(10.5 + 0.62 * (mhLog - 12.0), 7.5, 12.4);
+    const logMbh = clampNum(8.38 + 1.16 * (estMs - 11.0), 5.0, 10.6);
+    return { logMbh, source: "scaling" };
+  }
+
+  // 4. Scale-aware astrophysical defaults
+  const scaleDefault = scale === "ICM" ? 9.55 : scale === "IGM" ? 8.65 : scale === "ISM" ? 6.60 : 7.92;
+  return { logMbh: scaleDefault, source: "scaling" };
+}
+
+function getActiveR200cKpc() {
+  const fromFrame = Number(viewer?.frame?.R200c);
+  if (Number.isFinite(fromFrame) && fromFrame > 0) return fromFrame;
+  const fromGal = Number(app?.config?.galaxy?.R200c_kpc);
+  if (Number.isFinite(fromGal) && fromGal > 0) return fromGal;
+  return Number.isFinite(app?.halfKpc) && app.halfKpc > 0 ? app.halfKpc : 200;
+}
+
+function syncPartTypeTheme3D() {
+  if (!viewer?.THREE || !partTypeGroup) return;
+  const T = viewer.THREE;
+  const isLight = document.documentElement.dataset.theme === "light";
+  const dmHex = isLight ? 0x4f46e5 : 0x818cf8;
+  const smbhHex = isLight ? 0xb88420 : 0xf0c45e;
+
+  if (dmHaloGroup) {
+    dmHaloGroup.traverse((obj) => {
+      if (obj.material?.uniforms?.uCol) {
+        obj.material.uniforms.uCol.value.setHex(dmHex);
+      } else if (obj.material?.color) {
+        obj.material.color.setHex(dmHex);
+      }
+    });
+  }
+  if (smbhMarkerGroup) {
+    smbhMarkerGroup.traverse((obj) => {
+      if (obj.material?.uniforms?.uCol) {
+        obj.material.uniforms.uCol.value.setHex(smbhHex);
+      } else if (obj.material?.color) {
+        obj.material.color.setHex(smbhHex);
+      }
+    });
+  }
+}
+
+function attachPartType3DLayer(v) {
+  if (!v || !v.THREE || !v.scene || !v.renderer) return;
+  const T = v.THREE;
+  const r200 = getActiveR200cKpc();
+  const isLight = document.documentElement.dataset.theme === "light";
+  const dmHex = isLight ? 0x4f46e5 : 0x818cf8;
+  const smbhHex = isLight ? 0xb88420 : 0xf0c45e;
+
+  partTypeGroup = new T.Group();
+  partTypeGroup.name = "cgs-parttype-overlays";
+
+  // 1. Translucent NFW Dark Matter Iso-Density Halo Shells (0.25, 0.5, 1.0 R200c)
+  dmHaloGroup = new T.Group();
+  dmHaloGroup.name = "cgs-dm-halo";
+  dmHaloGroup.visible = partTypeState.dm;
+
+  const dmShellSpecs = [
+    { frac: 0.25, shellAlpha: 0.14, lineAlpha: 0.44 },
+    { frac: 0.50, shellAlpha: 0.09, lineAlpha: 0.30 },
+    { frac: 1.00, shellAlpha: 0.055, lineAlpha: 0.22 },
+  ];
+
+  const buildGreatCirclePts = (radius, plane) => {
+    const pts = [];
+    const segs = 96;
+    for (let i = 0; i <= segs; i++) {
+      const a = (i / segs) * Math.PI * 2;
+      const ca = Math.cos(a) * radius;
+      const sa = Math.sin(a) * radius;
+      if (plane === "xy") pts.push(new T.Vector3(ca, sa, 0));
+      else if (plane === "xz") pts.push(new T.Vector3(ca, 0, sa));
+      else pts.push(new T.Vector3(0, ca, sa));
+    }
+    return pts;
+  };
+
+  for (const spec of dmShellSpecs) {
+    const rad = r200 * spec.frac;
+    const sphereGeo = new T.SphereGeometry(rad, 36, 24);
+    const sphereMat = new T.ShaderMaterial({
+      uniforms: {
+        uCol: { value: new T.Color(dmHex) },
+        uAlpha: { value: spec.shellAlpha },
+      },
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      side: T.FrontSide,
+      vertexShader: `out vec3 vNormalV; out vec3 vViewDir;
+        void main() {
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          vNormalV = normalize(normalMatrix * normal);
+          vViewDir = normalize(-mv.xyz);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `uniform vec3 uCol; uniform float uAlpha; in vec3 vNormalV; in vec3 vViewDir; out vec4 o;
+        void main() {
+          float ndv = abs(dot(normalize(vNormalV), normalize(vViewDir)));
+          float limb = pow(clamp(1.0 - ndv, 0.0, 1.0), 2.1);
+          float a = uAlpha * (0.22 + 0.95 * limb);
+          o = vec4(uCol, clamp(a, 0.0, 0.38));
+        }`,
+      glslVersion: T.GLSL3,
+    });
+    const shellMesh = new T.Mesh(sphereGeo, sphereMat);
+    shellMesh.renderOrder = 2;
+    shellMesh.frustumCulled = false;
+    dmHaloGroup.add(shellMesh);
+
+    for (const plane of ["xy", "xz", "yz"]) {
+      const lineGeo = new T.BufferGeometry().setFromPoints(buildGreatCirclePts(rad, plane));
+      const lineMat = new T.LineBasicMaterial({
+        color: dmHex,
+        transparent: true,
+        opacity: spec.lineAlpha * (plane === "xy" ? 1.0 : 0.58),
+        depthTest: false,
+        depthWrite: false,
+      });
+      const ring = new T.Line(lineGeo, lineMat);
+      ring.renderOrder = 3;
+      ring.frustumCulled = false;
+      dmHaloGroup.add(ring);
+    }
+  }
+
+  // 2. Central SMBH (PartType5) Marker at Galaxy Center (0, 0, 0)
+  smbhMarkerGroup = new T.Group();
+  smbhMarkerGroup.name = "cgs-smbh-marker";
+  smbhMarkerGroup.visible = partTypeState.smbh;
+
+  const smbhGeo = new T.BufferGeometry();
+  smbhGeo.setAttribute("position", new T.BufferAttribute(new Float32Array([0, 0, 0]), 3));
+  const pr = v.renderer.getPixelRatio ? v.renderer.getPixelRatio() : 1;
+  const smbhMat = new T.ShaderMaterial({
+    uniforms: {
+      uSize: { value: 26 * pr },
+      uCol: { value: new T.Color(smbhHex) },
+    },
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: `uniform float uSize;
+      void main() { gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); gl_PointSize = uSize; }`,
+    fragmentShader: `uniform vec3 uCol; out vec4 o;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float core = smoothstep(0.32, 0.16, r);
+        float photonRing = exp(-pow((r - 0.44) * 7.8, 2.0));
+        float outerGlow = exp(-pow((r - 0.48) * 3.4, 2.0)) * 0.42;
+        vec3 col = mix(uCol, vec3(0.03, 0.03, 0.05), core);
+        float alpha = clamp(core * 0.96 + photonRing * 0.95 + outerGlow, 0.0, 1.0);
+        o = vec4(col, alpha);
+      }`,
+    glslVersion: T.GLSL3,
+  });
+  const smbhPoint = new T.Points(smbhGeo, smbhMat);
+  smbhPoint.renderOrder = 7;
+  smbhPoint.frustumCulled = false;
+  smbhMarkerGroup.add(smbhPoint);
+
+  const { Xv, Yv } = computeDiskBasis(v);
+  const accRad = Math.max(r200 * 0.028, 1.2);
+  const accPts = [];
+  for (let i = 0; i <= 64; i++) {
+    const a = (i / 64) * Math.PI * 2;
+    accPts.push(
+      Xv.clone().multiplyScalar(Math.cos(a) * accRad).addScaledVector(Yv, Math.sin(a) * accRad)
+    );
+  }
+  const accRing = new T.Line(
+    new T.BufferGeometry().setFromPoints(accPts),
+    new T.LineBasicMaterial({
+      color: smbhHex,
+      transparent: true,
+      opacity: 0.72,
+      depthTest: false,
+      depthWrite: false,
+    }),
+  );
+  accRing.renderOrder = 7;
+  accRing.frustumCulled = false;
+  smbhMarkerGroup.add(accRing);
+
+  partTypeGroup.add(dmHaloGroup, smbhMarkerGroup);
+  v.scene.add(partTypeGroup);
+
+  if (v.controls?.addEventListener) {
+    partTypeControlsHandler = () => {
+      if (partTypeState.dm || partTypeState.smbh) {
+        renderPartTypeOverlay2D();
+      }
+    };
+    v.controls.addEventListener("change", partTypeControlsHandler);
+  }
+
+  attachPartTypeControls();
+
+  // Apply any layers queued before mount finished
+  if (pendingPartTypeLayers.size > 0) {
+    for (const [layerKey, enabled] of pendingPartTypeLayers.entries()) {
+      setPartTypeLayer(layerKey, enabled, { silent: true });
+    }
+    pendingPartTypeLayers.clear();
+  } else if (partTypeState.dm || partTypeState.smbh) {
+    renderPartTypeOverlay2D();
+  }
+}
+
+function attachPartTypeControls() {
+  const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
+  if (!layersCard) return;
+  if (layersCard.querySelector('[data-v3d-layer="dm"]')) return;
+
+  const dustRow = document.getElementById("v3-dust")?.closest(".v3c-row");
+  const starsRow = document.getElementById("v3-stars")?.closest(".v3c-row");
+  const anchor = dustRow || starsRow || layersCard.querySelector("h2");
+  if (!anchor) return;
+
+  const makeRow = (id, layerKey, labelText, tipText, swatchClass, checked) => {
+    const row = document.createElement("div");
+    row.className = "v3c-row v3c-parttype-row";
+    const lab = document.createElement("label");
+    lab.className = "lab";
+    lab.htmlFor = id;
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.id = id;
+    cb.checked = Boolean(checked);
+    cb.setAttribute("data-v3d-layer", layerKey);
+    cb.setAttribute("data-tip", tipText);
+    cb.addEventListener("change", () => {
+      setPartTypeLayer(layerKey, cb.checked);
+    });
+    lab.appendChild(cb);
+    lab.appendChild(document.createTextNode(labelText));
+    const sw = document.createElement("span");
+    sw.className = `v3c-parttype-swatch ${swatchClass}`;
+    sw.setAttribute("aria-hidden", "true");
+    row.appendChild(lab);
+    row.appendChild(sw);
+    return row;
+  };
+
+  const dmRow = makeRow(
+    "v3-dm-halo",
+    "dm",
+    "Dark Matter halo (PartType1)",
+    "Projected NFW dark matter iso-density halo shells (0.25, 0.5, 1.0 R200c)",
+    "is-dm",
+    partTypeState.dm,
+  );
+  const smbhRow = makeRow(
+    "v3-smbh",
+    "smbh",
+    "SMBH (PartType5)",
+    "Central supermassive black hole marker with physical log M_BH readout",
+    "is-smbh",
+    partTypeState.smbh,
+  );
+
+  anchor.insertAdjacentElement("afterend", dmRow);
+  dmRow.insertAdjacentElement("afterend", smbhRow);
+}
+
+function renderPartTypeOverlay2D() {
+  if (!partTypeCanvasEl || !stageEl) return;
+  const stageW = stageEl.clientWidth || 0;
+  const stageH = stageEl.clientHeight || 0;
+  if (stageW < 10 || stageH < 10) return;
+
+  const dpr = Math.max(1, Math.min(window.devicePixelRatio || 1, 2));
+  const targetW = Math.round(stageW * dpr);
+  const targetH = Math.round(stageH * dpr);
+  if (partTypeCanvasEl.width !== targetW || partTypeCanvasEl.height !== targetH) {
+    partTypeCanvasEl.width = targetW;
+    partTypeCanvasEl.height = targetH;
+  }
+
+  const ctx = partTypeCanvasEl.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, stageW, stageH);
+
+  partTypeCanvasEl.dataset.dmActive = String(Boolean(partTypeState.dm));
+  partTypeCanvasEl.dataset.smbhActive = String(Boolean(partTypeState.smbh));
+
+  if (!partTypeState.dm && !partTypeState.smbh) {
+    delete partTypeCanvasEl.dataset.dmLabel;
+    delete partTypeCanvasEl.dataset.smbhLabel;
+    return;
+  }
+
+  let cx = stageW * 0.5;
+  let cy = stageH * 0.5;
+  let projectRadiusPx = (worldR) => (worldR / Math.max(1e-3, getActiveR200cKpc())) * Math.min(stageW, stageH) * 0.34;
+
+  if (viewer?.camera && viewer?.THREE) {
+    const T = viewer.THREE;
+    const cam = viewer.camera;
+    cam.updateMatrixWorld?.();
+
+    const origin = new T.Vector3(0, 0, 0);
+    const projOrigin = origin.clone().project(cam);
+    if (!Number.isFinite(projOrigin.x) || !Number.isFinite(projOrigin.y) || projOrigin.z < -1.2 || projOrigin.z > 1.2) {
+      return;
+    }
+    cx = (projOrigin.x * 0.5 + 0.5) * stageW;
+    cy = (-projOrigin.y * 0.5 + 0.5) * stageH;
+
+    // Compute exact projected pixel radius for any world radius r (works for both persp & ortho)
+    const camRight = new T.Vector3(1, 0, 0).applyQuaternion(cam.quaternion).normalize();
+    const camUp = new T.Vector3(0, 1, 0).applyQuaternion(cam.quaternion).normalize();
+    projectRadiusPx = (worldR) => {
+      const pR = camRight.clone().multiplyScalar(worldR).project(cam);
+      const pU = camUp.clone().multiplyScalar(worldR).project(cam);
+      const rx = Math.hypot((pR.x * 0.5 + 0.5) * stageW - cx, (-pR.y * 0.5 + 0.5) * stageH - cy);
+      const ry = Math.hypot((pU.x * 0.5 + 0.5) * stageW - cx, (-pU.y * 0.5 + 0.5) * stageH - cy);
+      return 0.5 * (rx + ry);
+    };
+  }
+
+  const isLight = document.documentElement.dataset.theme === "light";
+  const fontSans = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+  const r200 = getActiveR200cKpc();
+
+  // Compute exact safe UI bounds avoiding open left drawer, left rail, top scale/buttons, and bottom-right legend
+  const stageRect = stageEl.getBoundingClientRect();
+  let leftSafe = 72;
+  if (drawerOpen && drawer) {
+    const dr = drawer.getBoundingClientRect();
+    if (dr.width > 10) {
+      leftSafe = Math.max(leftSafe, Math.ceil(dr.right - stageRect.left) + 12);
+    } else {
+      leftSafe = 396;
+    }
+  }
+  const rightSafe = stageW - 12;
+  const topSafe = 54;
+  const bottomSafe = stageH - 132;
+  const placedRects = [];
+
+  const rectsOverlap = (a, b, pad = 6) =>
+    a.x - pad < b.x + b.w &&
+    a.x + a.w + pad > b.x &&
+    a.y - pad < b.y + b.h &&
+    a.y + a.h + pad > b.y;
+
+  const drawPillBadge = (text, prefX, prefY, accentColor, textColor, bgFill, borderStroke) => {
+    ctx.save();
+    const availW = Math.max(120, rightSafe - leftSafe);
+    const compact = availW < 210;
+    ctx.font = `600 ${compact ? 10.5 : 11.5}px ${fontSans}`;
+    const textW = ctx.measureText(text).width;
+    const padX = compact ? 7 : 9;
+    const dotSpace = compact ? 9 : 11;
+    const bw = Math.ceil(textW + padX * 2 + dotSpace);
+    const bh = compact ? 20 : 22;
+
+    const minX = Math.min(leftSafe, Math.max(8, rightSafe - bw));
+    const maxX = Math.max(minX, rightSafe - bw);
+    const minY = topSafe;
+    const maxY = Math.max(minY, bottomSafe - bh);
+
+    let bx = clampNum(prefX - bw * 0.5, minX, maxX);
+    let by = clampNum(prefY - bh * 0.5, minY, maxY);
+
+    let rect = { x: bx, y: by, w: bw, h: bh };
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const hit = placedRects.find((r) => rectsOverlap(rect, r, 6));
+      if (!hit) break;
+      const belowY = hit.y + hit.h + 8;
+      const aboveY = hit.y - bh - 8;
+      if (belowY <= maxY) {
+        rect.y = belowY;
+      } else if (aboveY >= minY) {
+        rect.y = aboveY;
+      } else {
+        rect.x = clampNum(hit.x + hit.w + 8, minX, maxX);
+      }
+    }
+    placedRects.push(rect);
+
+    ctx.fillStyle = bgFill;
+    ctx.strokeStyle = borderStroke;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 11);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.arc(rect.x + padX + 2.5, rect.y + bh * 0.5, 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = textColor;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, rect.x + padX + dotSpace, rect.y + bh * 0.5 + 0.5);
+    ctx.restore();
+    return rect;
+  };
+
+  // 1. Dark Matter NFW Halo Projected Iso-Density Contours
+  if (partTypeState.dm) {
+    const shells = [
+      { frac: 1.00, label: "1.0 R200c", dash: [8, 5], alpha: isLight ? 0.52 : 0.44, lw: 1.15 },
+      { frac: 0.50, label: "0.5 R200c", dash: [5, 4], alpha: isLight ? 0.66 : 0.58, lw: 1.25 },
+      { frac: 0.25, label: "0.25 R200c", dash: [], alpha: isLight ? 0.80 : 0.72, lw: 1.4 },
+    ];
+    const rOuterPx = projectRadiusPx(r200);
+    const dmStrokeRgb = isLight ? "79, 70, 229" : "129, 140, 248";
+
+    if (Number.isFinite(rOuterPx) && rOuterPx > 6 && rOuterPx < stageW * 4) {
+      // Soft radial NFW mass-weighted halo wash
+      ctx.save();
+      const grad = ctx.createRadialGradient(cx, cy, Math.max(2, rOuterPx * 0.06), cx, cy, rOuterPx);
+      grad.addColorStop(0, `rgba(${dmStrokeRgb}, ${isLight ? 0.14 : 0.17})`);
+      grad.addColorStop(0.25, `rgba(${dmStrokeRgb}, ${isLight ? 0.10 : 0.12})`);
+      grad.addColorStop(0.55, `rgba(${dmStrokeRgb}, ${isLight ? 0.05 : 0.065})`);
+      grad.addColorStop(1.0, `rgba(${dmStrokeRgb}, 0.0)`);
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, rOuterPx, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    let badgeAnchorR = Math.min(stageH * 0.34, Math.max(56, rOuterPx));
+    let lastTickDist = -999;
+
+    for (const sh of shells) {
+      const rPx = projectRadiusPx(r200 * sh.frac);
+      if (!Number.isFinite(rPx) || rPx < 5 || rPx > stageW * 4) continue;
+      if (sh.frac === 0.5 && rOuterPx > stageH * 0.46) {
+        badgeAnchorR = rPx;
+      }
+
+      ctx.save();
+      ctx.strokeStyle = `rgba(${dmStrokeRgb}, ${sh.alpha})`;
+      ctx.lineWidth = sh.lw;
+      ctx.setLineDash(sh.dash);
+      ctx.beginPath();
+      ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Small contour radius tick along upper-right 38° radial (skip if crowded or clipped)
+      const angle = -Math.PI * 0.22;
+      const lx = cx + Math.cos(angle) * rPx;
+      const ly = cy + Math.sin(angle) * rPx;
+      if (
+        Math.abs(rPx - lastTickDist) >= 24 &&
+        lx >= leftSafe + 18 &&
+        lx <= rightSafe - 54 &&
+        ly >= topSafe + 10 &&
+        ly <= bottomSafe - 10
+      ) {
+        lastTickDist = rPx;
+        ctx.font = `600 10.5px ${fontSans}`;
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = isLight ? "rgba(236, 236, 232, 0.90)" : "rgba(5, 7, 11, 0.85)";
+        ctx.fillStyle = isLight ? "#3730a3" : "#c7d2fe";
+        ctx.strokeText(sh.label, lx + 5, ly);
+        ctx.fillText(sh.label, lx + 5, ly);
+      }
+      ctx.restore();
+    }
+
+    const dmLabel = "NFW DM Halo";
+    partTypeCanvasEl.dataset.dmLabel = dmLabel;
+    drawPillBadge(
+      dmLabel,
+      cx,
+      cy - Math.min(badgeAnchorR + 14, stageH * 0.38),
+      isLight ? "#4f46e5" : "#818cf8",
+      isLight ? "#312e81" : "#e0e7ff",
+      isLight ? "rgba(250, 250, 248, 0.92)" : "rgba(14, 15, 22, 0.86)",
+      isLight ? "rgba(79, 70, 229, 0.42)" : "rgba(129, 140, 248, 0.48)",
+    );
+  } else {
+    delete partTypeCanvasEl.dataset.dmLabel;
+  }
+
+  // 2. Central SMBH (PartType5) Marker & Physical Readout
+  if (partTypeState.smbh) {
+    const info = resolveSmbhReadoutInfo();
+    const smbhLabel = `SMBH log M_BH ${info.logMbh.toFixed(2)} M☉`;
+    partTypeCanvasEl.dataset.smbhLabel = smbhLabel;
+
+    const goldStroke = isLight ? "#b88420" : "#f0c45e";
+    const goldSoft = isLight ? "rgba(184, 132, 32, 0.22)" : "rgba(240, 196, 94, 0.26)";
+
+    if (cx >= 6 && cx <= stageW - 6 && cy >= 6 && cy <= stageH - 6) {
+      ctx.save();
+      // Subtle gravitational-lens glow halo
+      const glow = ctx.createRadialGradient(cx, cy, 3, cx, cy, 16);
+      glow.addColorStop(0, goldSoft);
+      glow.addColorStop(1, "rgba(240, 196, 94, 0)");
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Photon ring & dark event-horizon core
+      ctx.strokeStyle = goldStroke;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, 6.2, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.fillStyle = "#06070b";
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3.6, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp 4-point reticle ticks
+      ctx.strokeStyle = isLight ? "rgba(184, 132, 32, 0.85)" : "rgba(240, 196, 94, 0.85)";
+      ctx.lineWidth = 1.1;
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        ctx.beginPath();
+        ctx.moveTo(cx + dx * 8.5, cy + dy * 8.5);
+        ctx.lineTo(cx + dx * 12.5, cy + dy * 12.5);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    const prefX = cx + 82 <= rightSafe - 20 ? cx + 82 : cx - 82;
+    const prefY = cy + 32 <= bottomSafe - 12 ? cy + 32 : cy - 32;
+    const pillRect = drawPillBadge(
+      smbhLabel,
+      prefX,
+      prefY,
+      goldStroke,
+      isLight ? "#78530d" : "#f5d88b",
+      isLight ? "rgba(250, 250, 248, 0.92)" : "rgba(16, 15, 13, 0.88)",
+      isLight ? "rgba(184, 132, 32, 0.45)" : "rgba(217, 164, 65, 0.48)",
+    );
+
+    // Subtle hairline leader from SMBH center to readout pill
+    if (cx >= 6 && cx <= stageW - 6 && cy >= 6 && cy <= stageH - 6) {
+      const anchorX = clampNum(cx, pillRect.x + 12, pillRect.x + pillRect.w - 12);
+      const anchorY = cy <= pillRect.y ? pillRect.y : pillRect.y + pillRect.h;
+      const dist = Math.hypot(anchorX - cx, anchorY - cy);
+      if (dist > 14 && dist < 240) {
+        ctx.save();
+        ctx.strokeStyle = isLight ? "rgba(184, 132, 32, 0.55)" : "rgba(240, 196, 94, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx + ((anchorX - cx) / dist) * 10, cy + ((anchorY - cy) / dist) * 10);
+        ctx.lineTo(anchorX, anchorY);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+  } else {
+    delete partTypeCanvasEl.dataset.smbhLabel;
+  }
+}
+
+function setPartTypeLayer(layer, enabled, { silent = false } = {}) {
+  const key = layer === "smbh" ? "smbh" : "dm";
+  const next = Boolean(enabled);
+  if (!viewer) {
+    pendingPartTypeLayers.set(key, next);
+  }
+  partTypeState[key] = next;
+
+  const cb = document.querySelector(`[data-v3d-layer="${key}"]`);
+  if (cb && cb.checked !== next) {
+    cb.checked = next;
+  }
+  if (key === "dm" && dmHaloGroup) {
+    dmHaloGroup.visible = next;
+  }
+  if (key === "smbh" && smbhMarkerGroup) {
+    smbhMarkerGroup.visible = next;
+  }
+  viewer?.render?.();
+  renderPartTypeOverlay2D();
+  syncOrbitTrackingLoop();
+  postToParent({ type: "cgs:parttype-layer-changed", layer: key, enabled: next });
+  if (!silent) {
+    sfx(next ? "toggle-on" : "toggle-off");
+  }
+}
+
+function disposePartType3DLayer() {
+  if (viewer?.controls?.removeEventListener && partTypeControlsHandler) {
+    viewer.controls.removeEventListener("change", partTypeControlsHandler);
+  }
+  partTypeControlsHandler = null;
+  if (partTypeGroup && viewer?.scene) {
+    viewer.scene.remove(partTypeGroup);
+  }
+  partTypeGroup?.traverse?.((obj) => {
+    obj.geometry?.dispose?.();
+    obj.material?.dispose?.();
+  });
+  partTypeGroup = null;
+  dmHaloGroup = null;
+  smbhMarkerGroup = null;
+  pendingPartTypeLayers.clear();
+  if (partTypeCanvasEl) {
+    const ctx = partTypeCanvasEl.getContext("2d");
+    ctx?.clearRect(0, 0, partTypeCanvasEl.width, partTypeCanvasEl.height);
+    partTypeCanvasEl.dataset.dmActive = "false";
+    partTypeCanvasEl.dataset.smbhActive = "false";
   }
 }
 
@@ -3451,6 +4164,9 @@ function setDrawerOpen(open, { silent = false } = {}) {
   }
   if (parcelState.active) {
     updateParcelOverlayDOM();
+  }
+  if (partTypeState.dm || partTypeState.smbh) {
+    renderPartTypeOverlay2D();
   }
   postToParent({ type: "cgs-drawer-state", open: drawerOpen });
   if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
@@ -3676,6 +4392,9 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     viewer.render?.();
     if (parcelState.active || parcelState.emphasis > 0.005) {
       updateParcelOverlayDOM();
+    }
+    if (partTypeState.dm || partTypeState.smbh) {
+      renderPartTypeOverlay2D();
     }
     if (done) {
       // Trigger an exact settle draw so progressive accumulation starts crisply
@@ -4396,6 +5115,16 @@ window.addEventListener("keydown", (e) => {
 let headObserver = null;
 let orbitObserver = null;
 let tfVisObserver = null;
+let layersControlsObserver = null;
+
+if (controls && typeof MutationObserver !== "undefined") {
+  layersControlsObserver = new MutationObserver(() => {
+    if (document.querySelector('#v3d-controls section[data-group="layers"]')) {
+      attachPartTypeControls();
+    }
+  });
+  layersControlsObserver.observe(controls, { childList: true, subtree: true });
+}
 
 /* ===== Wave 6: 3D Frame Capture & On-Demand GPU/FPS Telemetry Bridge ===== */
 let telemetryEnabled = false;
@@ -4681,7 +5410,9 @@ function disposeStage() {
   headObserver?.disconnect();
   orbitObserver?.disconnect();
   tfVisObserver?.disconnect();
+  layersControlsObserver?.disconnect();
   disposeParcel3DLayer();
+  disposePartType3DLayer();
   try {
     viewer?.dispose?.();
   } catch {
@@ -4716,6 +5447,7 @@ app.loadHostedCatalog().finally(() => {
     attachRayPicker();
     bindViewerObservers();
     attachParcel3DLayer(v);
+    attachPartType3DLayer(v);
     attachCanvasAimPicker(v);
     attachSuperresCameraHooks(v);
     if (currentRenderMode !== "clipmap") {
@@ -4784,7 +5516,16 @@ window.addEventListener("message", (ev) => {
         syncParcelWebGL(true);
         updateParcelOverlayDOM();
       }
+      if (partTypeState.dm || partTypeState.smbh) {
+        syncPartTypeTheme3D();
+        viewer?.render?.();
+        renderPartTypeOverlay2D();
+      }
     });
+  } else if (msg.type === "cgs:set-parttype-layer") {
+    if (msg.layer === "dm" || msg.layer === "smbh") {
+      setPartTypeLayer(msg.layer, Boolean(msg.enabled), { silent: Boolean(msg.silent) });
+    }
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
@@ -4843,6 +5584,8 @@ window.addEventListener("message", (ev) => {
       }
     } else if (msg.layer === "sightline" && typeof msg.value === "boolean") {
       viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
+    } else if ((msg.layer === "dm" || msg.layer === "smbh") && typeof msg.value === "boolean") {
+      setPartTypeLayer(msg.layer, msg.value, { silent: true });
     }
   } else if (msg.type === "cgs-set-orbit" && typeof msg.value === "boolean") {
     const orbBtn = document.getElementById("v3-orbit");
@@ -4916,6 +5659,9 @@ window.addEventListener("resize", () => {
   if (parcelState.active || parcelState.emphasis > 0.005) {
     syncParcelWebGL(false);
     updateParcelOverlayDOM();
+  }
+  if (partTypeState.dm || partTypeState.smbh) {
+    renderPartTypeOverlay2D();
   }
 });
 </script>

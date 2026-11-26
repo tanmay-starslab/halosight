@@ -94,6 +94,9 @@ export interface CommandPaletteActions {
   onHistoryBack?: () => void;
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
+  onToggleDarkMatterHalo?: () => void;
+  onToggleSmbhMarker?: () => void;
+  onSwitchCloudyModel?: (model: 'c17-fg11' | 'c23-fg20') => void;
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
@@ -338,6 +341,42 @@ export class CommandPalette {
       'projection ortho orthographic perspective camera fov thor parallel',
       26,
       () => this.extraActions.onToggleProjection?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Dark Matter Halo Overlay',
+      '3D PartType1 NFW iso-density shells & projected contours',
+      'dark matter dm halo parttype1 nfw 3d overlay contours layer',
+      27,
+      () => this.extraActions.onToggleDarkMatterHalo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle SMBH Marker',
+      '3D PartType5 central supermassive black hole & photon ring',
+      'smbh black hole bh parttype5 marker photon ring 3d overlay layer',
+      27,
+      () => this.extraActions.onToggleSmbhMarker?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch Ionization Grid: CLOUDY c23.01 / FG20',
+      'Select CLOUDY c23.01 + FG20 UV background in Analysis & Spectra',
+      'cloudy c23 c23.01 fg20 ionization grid switch model phase ratio uvb',
+      27,
+      () => this.extraActions.onSwitchCloudyModel?.('c23-fg20'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch Ionization Grid: CLOUDY c17.03 / FG11',
+      'Restore default CLOUDY c17.03 + FG11 ionization grid',
+      'cloudy c17 c17.03 fg11 ionization grid switch model default phase ratio',
+      25,
+      () => this.extraActions.onSwitchCloudyModel?.('c17-fg11'),
     );
     this.pushItem(
       items,
