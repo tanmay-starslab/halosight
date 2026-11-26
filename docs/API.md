@@ -1,0 +1,110 @@
+# Cosmic Gas Studio — HTTP, WebSocket & CLI Reference
+
+`cgs-server` exposes a JSON + binary HTTP REST API and two WebSocket channels (`/ws/telemetry` and `/ws/live`), while `cgs-cli` (`cgs`) provides headless scripting and benchmarking directly against `cgs-core`.
+
+Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--host` / `--port`).
+
+---
+
+## 1. Health, Telemetry & Cache Management
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/health` | `GET` | Engine health status and version (`cgs-core-rust`). |
+| `/api/check-update` | `GET` | Checks GitHub Releases for newer desktop/server versions. |
+| `/api/telemetry` | `GET` | 10 s TTL-cached diagnostics (`rss_mb`, `ram_used_mb`, `cache_files`, `cache_mb`, `uptime_sec`, `core_version`, CPU cores, active snapshot &amp; perf counters; `0.19 ms` p50 cached). |
+| `/api/stats` | `GET` | Live SSD cache diagnostics (`cache_files`, `cache_mb`, per-scale breakdown `scales`, `core_version`, `process_rss_mb`). |
+| `/api/cache/clear` | `POST` | Purges cached files strictly inside the configured `cache_dir` and invalidates telemetry TTL (`{ cleared_files, freed_mb }`). |
+| `/ws/telemetry` | `WS` | 1 Hz server-pushed telemetry stream consumed by the opt-in GPU/FPS Perf HUD. |
+
+---
+
+## 2. Physics, CLOUDY c17.03 & Kinematics Endpoints
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/ions` | `GET` | Atomic constants ($\lambda_0$, $f_{\mathrm{osc}}$, $\Gamma$, mass, solar abundance) for all 16 UV/EUV/X-ray ions. |
+| `/api/emission-lines` | `GET` | CLOUDY c17.03 metadata and default SB ranges for all 12 emission lines (`Ha_6563` .. `FeXXV_1.85`). |
+| `/api/cloudy/ion-locus` | `GET` | Exact CLOUDY c17.03 2D `(log T, log nH)` ionization fraction slice (`?ion=OVI&z=0.0`) returning `log_nh_axis`, `log_t_axis`, `grid`, `f_max`, `cie_peak_log_t`, and `pie_peak_log_nh`. |
+| `/api/cloudy/ion-ratio` | `GET` | Exact CLOUDY c17.03 CIE &amp; PIE ion-to-ion ratio bands (`?ion_num=OVI&ion_den=HI&z=0.0&log_z=-0.5`) with Asplund (2009) solar abundances, returning `[min, max, peak]` bands and peak loci. |
+| `/api/kinematics/cog` | `GET` | Exact adaptive-quadrature Voigt Curve of Growth (`?ion=OVI&b=10,25,50`) across $\log_{10} N \in [11.5, 21.5]$ (`61` points) returning `{ ion, lambda0_a, f_osc, gamma_s, log_n_grid, curves }`. |
+| `/api/ray/cast` | `POST` | Exact SALSA Voronoi 3D sightline ray-cast + 16-ion FP64 Weideman Voigt synthesis + kinematics (`ew_ma`, `dv90_kms`, `log_n_aod`) + 1D `los_profile` (`<= 256` extrema-preserving `LosSample` points). |
+| `/api/spectrum` | `GET` / `POST` | Synthesize or query 16-ion absorption spectra and `los_profile` for the active local snapshot. |
+| `/api/roi/histogram` | `POST` | Pure-Rust 3D ROI gas-cell histograms (`log_nh`, `log_t`, `log_z`), quantiles (`p16`/`p50`/`p84`/IQR), and iterative `3σ` sigma-clipped statistics (`cgs-core::roi`). |
+| `/api/ray/bundle` | `POST` | `rayon`-parallel `n×n` (`3×3`, `5×5`, `8×8`) ROI sightline bundle across all 16 ions returning median + IQR flux/optical depth $\tau(v)$, covering fraction $f_c$, and per-ray $\log_{10} N$. |
+
+---
+
+## 3. Simulation Discovery, Volume Voxelization & Local 3D Streaming
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/fs/list` | `GET` | Server-side directory browser backing the Open Simulation modal. |
+| `/api/simulation/inspect` | `POST` | Sub-150 ms metadata inspector for single HDF5 files, multi-file `snapdir_*` directories, shard-0 auto-stitching, FITS 2D/3D/4D cubes, and NPZ volumes (`code`, `shard_count`, size, `redshift`, box/cube shape, PartType counts, fields). |
+| `/api/simulation/open` | `POST` | Generalized loader for HDF5 (single/multi-file), FITS 3D cubes, NPZ, and `.cgs-snap` into the unified 3D + Spectra engine. Alias: `/api/hdf5/open`. |
+| `/api/snapshot/open` | `POST` | Load a built-in synthetic benchmark preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local snapshot path. |
+| `/api/volume` | `GET` / `POST` | Return active volume cube metadata or raw binary payload. |
+| `/api/volume/voxelize` | `POST` | On-demand $N^3$ (`128^3` / `256^3`) binary `f32`/`u8` cube for base fields, TEMET thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), 7 ion densities, or 12 CLOUDY `SB_<line_id>` fields. |
+| `/api/volume/multilevel` | `GET` / `POST` | Multi-level nested volume generator (`L0–L4`). |
+| `/api/local-viz/manifest_v2.json` | `GET` | Live `tng50-viz/2` manifest exposing local snapshots to `/portals/unified3d/`. |
+| `/api/local-viz/gas/{level}/{file}` | `GET` | Gzipped `L0–L4` gas scalar cubes (`n^3` `u8`, x-fastest). |
+| `/api/local-viz/stars/{level}/{file}` | `GET` | Gzipped `S0–S4` RGBA8 star+dust cubes (`R=q_i, G=q_r, B=q_g, A=q_dust`). |
+| `/api/local-viz/luts/luts.json` | `GET` | Local transfer-function LUT metadata. |
+| `/api/local-viz/cloudy_emissivity_z0.bin` | `GET` | Embedded CLOUDY c17.03 12-line binary LUT stream (with `/api/local-viz/cloudy_emissivity_meta.json`). |
+| `/api/local-viz/superres` | `POST` | Pure-Rust native Voronoi super-resolution projection or focal-plane slice (`voronoi_render.rs`), returning base64 `f32` plane + display headers with monotonic `superres_seq` (`409` on supersede). |
+| `/api/local-viz/clipmap` | `POST` | Camera-locked adaptive clipmap cascade brick (`clipmap.rs`, `L2..L4`) keeping GPU VRAM constant at deep zoom. |
+
+---
+
+## 4. Hosted 901-Object Catalog & SSD Cache Proxy
+
+| Endpoint | Method | Description |
+| :--- | :---: | :--- |
+| `/api/catalogs` | `GET` | 4-scale Atlas registry (`ISM`, `CGM`, `ICM`, `IGM`) and synthetic preset metadata. |
+| `/api/hf-cache?url=...` | `GET` | Path-traversal-safe write-through local SSD cache proxy (`X-CGS-Cache: HIT`, `< 1 ms` repeat hits) restricted to `https://huggingface.co/datasets/tanmay-starslab/`. |
+| `/api/hf/{*path}` | `GET` | Disk-cached Hugging Face streaming proxy for `ism/`, `cgm/`, `icm/`, and `igm/` assets. |
+| `/api/hosted/catalog` | `GET` | Cached hosted sightline catalog (`catalog.json`) resolver for any of the 901 objects. |
+| `/api/hosted/spectrum` | `GET` | Real hosted `TNGS` v1/v2 sightline binary (`s/<sid>.bin`) decoder and Voigt component limit annotator (`SAT`, `BOUND`, `MAXCOMP`, `POORFIT`, `EDGE`, `NOERR`, `DAMPED`, `BUDGET`). |
+| `/portals/{*path}` | `GET` | Serves synced web-portal assets and `/portals/unified3d/index.html`. |
+
+---
+
+## 5. Live JSON-RPC 2.0 WebSocket Bridge (`/ws/live`)
+
+Drive an open Cosmic Gas Studio session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`CosmicGasLiveClient`).
+
+- **Authentication:** Loopback open by default; set `CGS_LIVE_TOKEN=<secret>` to require `Authorization: Bearer <secret>` or `?token=<secret>`.
+- **Concurrency:** Up to 16 simultaneous clients with `tokio::sync::broadcast` state fan-out.
+- **Methods:**
+  - `get_state` — returns active camera, depth-slab bounds, capabilities, and engine version.
+  - `set_projection_bounds` — updates `[start_dist, dist_max]` slab bounds (`[0.0, 1.0]`).
+  - `set_camera` — updates projection (`perspective` / `ortho`), `fov`, `azimuth`, `elevation`, `distance`, or preset.
+  - `get_frame` — returns base64 little-endian `float32` `(value, weight)` 2D projection planes.
+- **Monotonic Ordering:** Passing `sequence` rejects stale out-of-order updates with JSON-RPC error `-32001` (`Superseded`).
+
+```python
+from scripts.cgs_live_client import CosmicGasLiveClient
+
+with CosmicGasLiveClient("ws://127.0.0.1:8790/ws/live") as client:
+    state = client.get_state()
+    client.set_projection_bounds(0.25, 0.75, sequence=1)
+    frame = client.get_frame(width=128, height=128, sequence=2)
+```
+
+---
+
+## 6. Headless CLI (`cgs`)
+
+```bash
+# Start workstation server
+./target/release/cgs serve --host 127.0.0.1 --port 8790 --snapshot demo-cgm
+
+# Cast a 3D sightline and output publication-ready LaTeX or JSON
+./target/release/cgs raycast \
+  --snapshot demo-cgm \
+  --origin 25,0,-200 --direction 0,0,1 --length 400 \
+  --resolving-power 20000 --snr 30 --latex
+
+# Benchmark KD-tree build, SALSA raycast + 16-ion Voigt, and N^3 TEMET voxelizer
+./target/release/cgs bench --cells 200000 --resolution 128
+```

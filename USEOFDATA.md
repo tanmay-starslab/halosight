@@ -1,0 +1,77 @@
+# Use of Data, Scientific Provenance & Attribution
+
+Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **Cosmic Gas Studio** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
+
+---
+
+## 1. Hosted 901-Object Multi-Scale Simulation Suites
+
+All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json`), and `TNGS` v1/v2 sightline binaries (`s/<sid>.bin`) are distributed via `https://huggingface.co/datasets/tanmay-starslab/{multiphase-ism,cgm-atlas,icm-atlas,igm-atlas}` and cached locally on first access under `~/.cache/cosmic-gas-studio/hf/`. Bulk raw simulation snapshots remain hosted by their respective collaborations.
+
+| Scale | Suite | Objects | Physical Scale | Primary Citation &amp; DOI |
+| :--- | :--- | ---: | :--- | :--- |
+| **CGM / IGM** | **IllustrisTNG (TNG50-1, TNG100-1, TNG300-1)** | 248 (CGM) + 3 (IGM) | 12 pc – 303 Mpc | Nelson et al. (2019), *ComAC*, 6, 2 — DOI [`10.1186/s40668-019-0028-x`](https://doi.org/10.1186/s40668-019-0028-x); Pillepich et al. (2019), *MNRAS*, 490, 3196 — DOI [`10.1093/mnras/stz2338`](https://doi.org/10.1093/mnras/stz2338) |
+| **ICM** | **TNG-Cluster** | 352 (ICM) | 15 kpc – 4 Mpc | Nelson et al. (2024), *A&amp;A*, 686, A157 — DOI [`10.1051/0004-6361/202348608`](https://doi.org/10.1051/0004-6361/202348608) |
+| **CGM / IGM** | **Illustris-1** | 20 (CGM) + 1 (IGM) | 50 pc – 106 Mpc | Vogelsberger et al. (2014), *MNRAS*, 444, 1518 — DOI [`10.1093/mnras/stu1536`](https://doi.org/10.1093/mnras/stu1536); Nelson et al. (2015), *A&amp;C*, 13, 12 — DOI [`10.1016/j.ascom.2015.09.003`](https://doi.org/10.1016/j.ascom.2015.09.003) |
+| **CGM** | **FIRE-2** | 23 (CGM) | 12 pc – 300 kpc | Hopkins et al. (2018), *MNRAS*, 480, 800 — DOI [`10.1093/mnras/sty1690`](https://doi.org/10.1093/mnras/sty1690); Wetzel et al. (2023), *ApJS*, 265, 44 — DOI [`10.3847/1538-4365/acb99a`](https://doi.org/10.3847/1538-4365/acb99a) |
+| **CGM / ICM / IGM** | **SIMBA (SIMBA-25, SIMBA-100)** | 100 (CGM) + 10 (ICM) + 1 (IGM) | 100 pc – 147 Mpc | Davé et al. (2019), *MNRAS*, 486, 2827 — DOI [`10.1093/mnras/stz937`](https://doi.org/10.1093/mnras/stz937) |
+| **CGM** | **Auriga** | 67 (CGM) | 30 pc – 300 kpc | Grand et al. (2017), *MNRAS*, 467, 179 — DOI [`10.1093/mnras/stx071`](https://doi.org/10.1093/mnras/stx071); Grand et al. (2024), *MNRAS*, 532, 1814 — DOI [`10.1093/mnras/stae1598`](https://doi.org/10.1093/mnras/stae1598) |
+| **CGM / IGM** | **CAMELS (CAMELS-TNG / SIMBA)** | 48 (CGM) + 1 (IGM) | 50 pc – 37 Mpc | Villaescusa-Navarro et al. (2021), *ApJ*, 915, 71 — DOI [`10.3847/1538-4357/abf7ba`](https://doi.org/10.3847/1538-4357/abf7ba) |
+| **CGM** | **AGORA (AGORA-AREPO)** | 1 (CGM) | 20 pc – 200 kpc | Kim et al. (2014), *ApJS*, 210, 14 — DOI [`10.1088/0067-0049/210/1/14`](https://doi.org/10.1088/0067-0049/210/1/14); Kim et al. (2016), *ApJ*, 833, 202 — DOI [`10.3847/1538-4357/833/2/202`](https://doi.org/10.3847/1538-4357/833/2/202) |
+| **ISM** | **TIGRESS-ISM** | Included in 6 ISM regimes | 2 pc – 1 kpc | Kim &amp; Ostriker (2017), *ApJ*, 846, 133 — DOI [`10.3847/1538-4357/aa8599`](https://doi.org/10.3847/1538-4357/aa8599) |
+| **ISM** | **STARFORGE / SILCC** | Included in 6 ISM regimes | 31 AU – 500 pc | Grudić et al. (2021), *MNRAS*, 506, 2199 — DOI [`10.1093/mnras/stab1347`](https://doi.org/10.1093/mnras/stab1347); Walch et al. (2015), *MNRAS*, 454, 238 — DOI [`10.1093/mnras/stv1975`](https://doi.org/10.1093/mnras/stv1975) |
+| **ISM** | **Cloud Crushing / Mist / RTML-Athena++** | Included in 6 ISM regimes | 0.01 pc – 50 pc | Gronke &amp; Oh (2018), *MNRAS*, 480, L111 — DOI [`10.1093/mnrasl/sly131`](https://doi.org/10.1093/mnrasl/sly131); McCourt et al. (2018), *MNRAS*, 473, 5407 — DOI [`10.1093/mnras/stx2687`](https://doi.org/10.1093/mnras/stx2687) |
+| **Local Open Sim** | **EAGLE / Swift-EAGLE** | Supported locally | Native HDF5 | Schaye et al. (2015), *MNRAS*, 446, 521 — DOI [`10.1093/mnras/stu2058`](https://doi.org/10.1093/mnras/stu2058); Crain et al. (2015), *MNRAS*, 450, 1937 — DOI [`10.1093/mnras/stv725`](https://doi.org/10.1093/mnras/stv725) |
+| **Local Open Sim** | **Enzo / FOGGIE** | Supported locally | Native HDF5 / FITS | Peeples et al. (2019), *ApJ*, 873, 129 — DOI [`10.3847/1538-4357/ab0654`](https://doi.org/10.3847/1538-4357/ab0654); Bryan et al. (2014), *ApJS*, 211, 19 — DOI [`10.1088/0067-0049/211/2/19`](https://doi.org/10.1088/0067-0049/211/2/19) |
+| **Local Open Sim** | **Athena++ / RAMSES / Gadget-4** | Supported locally | Native HDF5 / NPZ / FITS | Stone et al. (2020), *ApJS*, 249, 4 — DOI [`10.3847/1538-4365/ab929b`](https://doi.org/10.3847/1538-4365/ab929b); Teyssier (2002), *A&amp;A*, 385, 337 — DOI [`10.1051/0004-6361:20011817`](https://doi.org/10.1051/0004-6361:20011817) |
+
+---
+
+## 2. Photoionization, Atomic Data & Algorithmic References
+
+| Component | Source &amp; Specification | Reference &amp; DOI |
+| :--- | :--- | :--- |
+| **Photoionization &amp; Emission Tables** | **CLOUDY c17.03** (`cloudy_ions_16.bin`, `cloudy_emissivity_z0.bin`) | Ferland et al. (2017), *RMxAA*, 53, 385 — arXiv:[1705.10877](https://arxiv.org/abs/1705.10877) |
+| **UV Background (UVB)** | **FG11** metagalactic UV/X-ray background (with `temet` `hydrogen.uvbPhotoionAtten` self-shielding) | Faucher-Giguère et al. (2009), *ApJ*, 703, 1416 (2011 update) — DOI [`10.1088/0004-637X/703/2/1416`](https://doi.org/10.1088/0004-637X/703/2/1416); Rahmati et al. (2013), *MNRAS*, 430, 2427 — DOI [`10.1093/mnras/stt066`](https://doi.org/10.1093/mnras/stt066) |
+| **Solar Abundances** | **GASS10** (Grevesse et al. 2010 in CLOUDY grids) and **Asplund et al. (2009)** $(X/\mathrm{H})_\odot$ scaling for ion densities and ion-ratio bands | Grevesse et al. (2010), *Ap&amp;SS*, 328, 179 — DOI [`10.1007/s10509-010-0288-z`](https://doi.org/10.1007/s10509-010-0288-z); Asplund et al. (2009), *ARA&amp;A*, 47, 481 — DOI [`10.1146/annurev.astro.46.060407.145222`](https://doi.org/10.1146/annurev.astro.46.060407.145222) |
+| **Atomic Transition Data** | Rest wavelengths $\lambda_0$, oscillator strengths $f_{\mathrm{osc}}$, and damping constants $\Gamma$ for all 16 UV/EUV/X-ray resonance transitions (`HI`–`FeXVII`) | Morton (2003), *ApJS*, 149, 205 — DOI [`10.1086/377639`](https://doi.org/10.1086/377639); Verner, Verner &amp; Ferland (1996), *ADNDT*, 64, 1 — DOI [`10.1006/adnd.1996.0018`](https://doi.org/10.1006/adnd.1996.0018) |
+| **Voronoi Ray-Tracing &amp; 3D Phases** | Exact SALSA Voronoi bisector ray-stepping (Appendix A) and THOR multiphase transfer function | Nelson et al. (2025), arXiv:[2510.19904](https://arxiv.org/abs/2510.19904); Byrohl &amp; Nelson (2025), THOR Live Display |
+| **Faddeeva / Voigt Quadrature &amp; AOD** | 40-term FP64 rational Faddeeva function $w(z)$ and Apparent Optical Depth method | Weideman (1994), *SIAM J. Numer. Anal.*, 31, 1497 — DOI [`10.1137/0731077`](https://doi.org/10.1137/0731077); Savage &amp; Sembach (1991), *ApJ*, 379, 245 — DOI [`10.1086/170498`](https://doi.org/10.1086/170498) |
+| **Sub-Grid Cold Phase (eEOS)** | Springel &amp; Hernquist (2003) effective equation of state reconstruction | Springel &amp; Hernquist (2003), *MNRAS*, 339, 289 — DOI [`10.1046/j.1365-8711.2003.06206.x`](https://doi.org/10.1046/j.1365-8711.2003.06206.x) |
+
+---
+
+## 3. Data Transformations, Quantization & Derived Products
+
+To keep desktop downloads compact and real-time GPU raymarching smooth without sacrificing quantitative accuracy, Cosmic Gas Studio applies the following documented transformations:
+
+1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin`):**
+   - Grid axes: $z \in \{0.0, 0.5, 1.0, 2.0, 3.0\}$, $\log_{10}(n_{\mathrm{H}}/\mathrm{cm}^{-3}) \in [-7, +4]$ (56 points), $\log_{10}(Z/Z_\odot) \in [-3, +1]$ (6 points), $\log_{10}(T/\mathrm{K}) \in [3, 9]$ (61 points).
+   - Quantized to `u8` over $\log_{10} f_{\mathrm{ion}} \in [-12.0, 0.0]$ (`0.047 dex` step), evaluated with quadrilinear interpolation. Validated at **`< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$** against full-precision FP32 `grid_ions.hdf5` across all 16 ions. Queries outside the grid domain clamp strictly to boundary axes.
+2. **CLOUDY Emission LUT Quantization (`cloudy_emissivity_z0.bin`):**
+   - 12 lines at $z = 0$ over `(56 nH × 6 Z × 61 T)` quantized to `u8` over $\log_{10} \epsilon \in [-48.0, -12.0]$ (`q == 0` maps to `-60.0` negligible). Surface brightness applies exact solid-angle conversion and cosmological dimming $(1+z)^{-4}$:
+     $$\mathrm{SB} = \frac{1}{4\pi (1+z)^4 \cdot 4.254517\times 10^{10}} \int \epsilon\,ds_{\mathrm{cm}} \quad [\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}]$$
+3. **Springel &amp; Hernquist (2003) eEOS Cold-Phase Override:**
+   - For cosmological simulations employing an effective ISM equation of state (e.g., IllustrisTNG, Illustris-1, EAGLE), star-forming gas cells with $n_{\mathrm{H}} \ge 0.10\,\mathrm{cm}^{-3}$ or neutral fraction $x_{\mathrm{HI}} \ge 10^{-2}$ have effective pressures higher than their true cold kinetic temperature. `cgs-core::snapshot` reconstructs these cells to $T_{\mathrm{cold}} = 10^3\,\mathrm{K}$ prior to thermal Doppler broadening and CLOUDY evaluation.
+4. **5-Level Nested Voxelization (`L0–L4`) for 3D Display:**
+   - For local snapshots, `cgs-core::volume` splats unstructured cells into concentric nested `u8` cubes (`128^3` default, `256^3` optional) using fixed per-field display bounds matching `tng50-viz/2`. **Important:** All absorption spectra, column densities, equivalent widths, and 1D `los_profile` measurements are computed directly on the un-voxelized 3D Voronoi/SPH gas cells (`cgs-core::raycast`), never from display-quantized `u8` cubes.
+5. **1D `los_profile` Extrema-Preserving Decimation:**
+   - Ray traversals exceeding `256` cells are downsampled to `<= 256` `LosSample` points for UI plotting while explicitly preserving per-bucket density and temperature extrema. Full cell-by-cell arrays are used internally for Voigt optical depth integration.
+
+---
+
+## 4. Synthetic Demo Presets vs. Cosmological Simulations
+
+Cosmic Gas Studio ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
+
+---
+
+## 5. Explicit Physical Limitations
+
+Researchers citing quantitative measurements from Cosmic Gas Studio should note the following physical scope boundaries:
+
+- **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
+- **Optically Thin Line Emission:** The 12-line CLOUDY surface brightness engine integrates volume emissivity $\epsilon$ in the optically thin limit. Resonance scattering and radiative transfer effects — particularly for **Ly$\alpha$ 1216 Å** (and to a lesser extent Mg II / C IV in dense disks) — are not modeled; Ly$\alpha$ SB maps represent intrinsic unscattered emission only.
+- **Emission Table Redshift Baseline:** `cloudy_emissivity_z0.bin` stores emissivities tabulated at $z = 0$ UVB while scaling surface brightness by cosmological $(1+z)^{-4}$; high-redshift ($z > 1$) photoionized emission lines should therefore be interpreted with caution when the UVB intensity differs significantly from $z = 0$.
+- **Single-Element Solar Abundance Ratios:** Ion densities scale linearly with total metallicity $Z/Z_\odot$ assuming solar relative abundance patterns (Asplund et al. 2009 / GASS10) rather than individual tracked nucleosynthetic yields (`[alpha/Fe]`, `[C/O]`) unless provided directly per cell.
+- **Line-of-Sight Kinematics:** Voigt synthesis incorporates bulk cell peculiar velocity $v_{\mathrm{LOS}}$ and thermal broadening $b_{\mathrm{th}} = \sqrt{2 k_B T / m_{\mathrm{ion}}}$; unresolved sub-grid microturbulence is not added artificially unless configured by the user.

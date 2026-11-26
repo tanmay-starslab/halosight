@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="CLOUDY Ionization">
+  <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="5.5" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
+  <path d="M 5.5 17.5 H 18.5 M 5.5 6.5 V 17.5" stroke="#f5efe6" stroke-width="1.5" stroke-linecap="round"/>
+  <ellipse cx="12.5" cy="11.5" rx="4.2" ry="2.6" transform="rotate(-20 12.5 11.5)" stroke="#d9a441" stroke-width="1.5"/>
+  <circle cx="12.5" cy="11.5" r="1.2" fill="#f5efe6"/>
+</svg>

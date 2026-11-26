@@ -1,0 +1,37 @@
+flowchart LR
+    subgraph Clients["Clients and Native Shell"]
+        UI["Studio UI (ui/)<br/>Vite 6 + TypeScript + WebGL2"]
+        Tauri["Tauri 2.0 Desktop (src-tauri/)<br/>macOS / Windows / Linux"]
+        CLI["Native CLI (cgs-cli)<br/>serve | raycast | bench"]
+        RPC["Python / Jupyter / MCP<br/>scripts/cgs_live_client.py"]
+    end
+
+    subgraph Server["cgs-server (Axum 0.8 + Tokio)"]
+        REST["REST API<br/>/api/ray/cast | /api/volume/*<br/>/api/cloudy/* | /api/kinematics/cog<br/>/api/simulation/* | /api/local-viz/*"]
+        WS["WebSocket Plane<br/>/ws/telemetry (1 Hz)<br/>/ws/live (JSON-RPC 2.0)"]
+        Proxy["Local SSD HF Proxy<br/>/api/hf-cache | /api/hosted/*<br/>X-CGS-Cache: HIT (&lt; 2 ms)"]
+    end
+
+    subgraph Core["cgs-core (Pure Rust, No libhdf5-dev)"]
+        SALSA["SALSA Voronoi Raycaster<br/>kiddo KD-tree + rayon"]
+        Voigt["FP64 Weideman Voigt<br/>16-Ion LSF + Kinematics + CoG"]
+        CLOUDY["Embedded CLOUDY c17.03<br/>cloudy_ions_16.bin<br/>cloudy_emissivity_z0.bin"]
+        Voxel["N^3 TEMET/SB Voxelizer<br/>ROI 3D Histograms + Bundles"]
+        IO["Multi-Format IO<br/>FITS 3D | NPZ | CGS1 | .cgs-idx"]
+    end
+
+    subgraph Storage["Data Sources and Local SSD Cache"]
+        Local["Local Snapshots<br/>HDF5 (hdf5_mmap_bridge.py)<br/>Multi-file Snapdirs | FITS | NPZ"]
+        HF["Hugging Face Atlases<br/>901 Real Objects (ISM/CGM/ICM/IGM)<br/>~/.cache/cosmic-gas-studio/hf/"]
+    end
+
+    Tauri --> UI
+    UI --> REST
+    UI --> WS
+    UI --> Proxy
+    RPC --> WS
+    CLI --> Core
+    REST --> Core
+    WS --> Core
+    IO --> Local
+    Proxy --> HF

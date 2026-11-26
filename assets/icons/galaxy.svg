@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" role="img" aria-label="Galactic Halo">
+  <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="5.5" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
+  <g transform="translate(12,12) rotate(-26)">
+    <ellipse cx="0" cy="0" rx="7.2" ry="3.2" stroke="#f5efe6" stroke-width="1.5"/>
+    <ellipse cx="0" cy="0" rx="3.4" ry="1.6" stroke="#d9a441" stroke-width="1.2"/>
+  </g>
+  <circle cx="12" cy="12" r="1.4" fill="#d9a441"/>
+</svg>
