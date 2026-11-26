@@ -17,6 +17,10 @@ use axum::{
 use cgs_core::{
     atlas::{AtlasEntry, AtlasRegistry, DiskCache, DiskCacheEntryStatus},
     clipmap::AdaptiveClipmapBrick,
+    compare::{
+        compare_cubes, estimate_subpixel_shift_2d, CompareMode, SubpixelShift2D,
+    },
+    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
     emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
     io::{
         fits_loader::{load_fits_cube, FitsCube3D},
@@ -36,8 +40,12 @@ use cgs_core::{
         RoiBox, RoiHistogramResult,
     },
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
+    stretch::{compute_stretch_limits, StretchMode},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
-    volume::{voxelize_cube, voxelize_multilevel, MultilevelVolumeRequest, VolumeField, VolumeRequest},
+    volume::{
+        voxelize_cube, voxelize_multilevel_with_stretch, MultilevelVolumeRequest, VolumeField,
+        VolumeRequest,
+    },
     voronoi_render::{
         render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField,
     },
@@ -529,6 +537,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/volume/compare", post(volume_compare_handler))
         .route(
             "/api/volume/multilevel",
             get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
@@ -2487,6 +2496,10 @@ pub struct RayCastApiResponse {
     pub samples: Vec<cgs_core::RayCellSample>,
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
 }
 
 async fn resolve_snapshot_for_request(
@@ -2558,7 +2571,18 @@ async fn ray_cast_handler(
         let rc: RayCastResult = loaded.index.cast_ray(&loaded.snapshot, &req.ray);
         let t_voigt = std::time::Instant::now();
         let snr = req.synthesis.snr.unwrap_or(30.0);
-        let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &req.synthesis), snr);
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
+        let spectra = attach_kinematics(raw_spectra, snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            req.ray.redshift,
+        );
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -2582,6 +2606,8 @@ async fn ray_cast_handler(
             },
             los_profile: rc.los_profile,
             spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
         }
     })
     .await;
@@ -2914,6 +2940,10 @@ pub struct SpectrumApiResponse {
     pub samples: Vec<cgs_core::RayCellSample>,
     pub los_profile: Vec<LosSample>,
     pub spectra: Vec<IonSpectrumWithKinematics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ProvenanceCapsule>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomalies: Vec<AnomalyFlag>,
 }
 
 fn default_impact_b() -> f64 {
@@ -3114,6 +3144,16 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
         let t_voigt = std::time::Instant::now();
         let snr = synthesis.snr.unwrap_or(30.0);
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), snr);
+        let spec_refs: Vec<IonSpectrum> = spectra.iter().map(|s| s.spectrum.clone()).collect();
+        let kin_refs: Vec<SpectrumKinematics> =
+            spectra.iter().map(|s| s.kinematics.clone()).collect();
+        let diag = flag_sightline_anomalies(
+            &loaded.snapshot,
+            &rc.samples,
+            &spec_refs,
+            Some(&kin_refs),
+            ray.redshift,
+        );
         let voigt_ms = t_voigt.elapsed().as_secs_f64() * 1000.0;
         let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -3142,6 +3182,8 @@ async fn execute_spectrum_request(state: AppState, req: SpectrumPostRequest) -> 
             },
             los_profile: rc.los_profile,
             spectra,
+            provenance: Some(diag.provenance),
+            anomalies: diag.anomalies,
         }
     })
     .await;
@@ -3233,6 +3275,9 @@ pub struct VolumeApiRequest {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    /// Auto-stretch mode: `manifest` | `minmax` | `zscale` | `asinh` | `percentile`.
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3263,6 +3308,8 @@ pub struct VolumeQueryRequest {
     pub encoding: String,
     #[serde(default)]
     pub remote_hf: Option<bool>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 fn default_resolution() -> usize {
@@ -3340,6 +3387,11 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         redshift: req.redshift,
     };
     let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
@@ -3363,8 +3415,21 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         }
     };
 
+    let (z1, z2) = compute_stretch_limits(
+        &cube.data,
+        stretch_mode,
+        Some((cube.min_val, cube.max_val)),
+    );
+
     if encoding == "json" {
-        return (StatusCode::OK, Json(cube)).into_response();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+        let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(cube)).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -3372,6 +3437,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
     let _ = HeaderValue::from_str(&cube.resolution.to_string())
         .map(|v| headers.insert("x-cgs-resolution", v));
     let _ = HeaderValue::from_str(&cube.min_val.to_string())
@@ -3402,7 +3473,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 
     let body = if encoding == "u8" {
         headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
-        cube.to_u8_quantized()
+        if stretch_mode == StretchMode::Manifest {
+            cube.to_u8_quantized()
+        } else {
+            let (qbytes, _, _) = cube.to_u8_stretched(stretch_mode, Some((z1, z2)));
+            qbytes
+        }
     } else {
         headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
         cube.to_f32_le_bytes()
@@ -3445,8 +3521,320 @@ async fn volume_get_handler(
         suite: q.suite,
         box_size: q.box_size,
         remote_hf: q.remote_hf,
+        stretch: q.stretch,
     };
     execute_volume_request(state, req).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VolumeCompareRequest {
+    #[serde(default = "default_field")]
+    pub field_a: String,
+    #[serde(default)]
+    pub field_b: Option<String>,
+    #[serde(default)]
+    pub object_id_a: Option<String>,
+    #[serde(default)]
+    pub scale_a: Option<String>,
+    #[serde(default)]
+    pub suite_a: Option<String>,
+    #[serde(default)]
+    pub box_size_a: Option<f64>,
+    #[serde(default)]
+    pub object_id_b: Option<String>,
+    #[serde(default)]
+    pub scale_b: Option<String>,
+    #[serde(default)]
+    pub suite_b: Option<String>,
+    #[serde(default)]
+    pub box_size_b: Option<f64>,
+    #[serde(default)]
+    pub center_kpc: [f64; 3],
+    #[serde(default)]
+    pub half_width_kpc: Option<f64>,
+    #[serde(default = "default_compare_resolution")]
+    pub resolution: usize,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub stretch: Option<String>,
+    #[serde(default = "default_compare_encoding")]
+    pub encoding: String,
+    #[serde(default)]
+    pub include_quantized: bool,
+    #[serde(default)]
+    pub compute_shift_2d: bool,
+}
+
+fn default_compare_resolution() -> usize {
+    32
+}
+
+fn default_compare_encoding() -> String {
+    "json".into()
+}
+
+#[derive(Debug, Serialize)]
+pub struct VolumeCompareResponse {
+    pub mode: String,
+    pub stretch: String,
+    pub field_a: String,
+    pub field_b: String,
+    pub resolution: usize,
+    pub lo_shared: f32,
+    pub hi_shared: f32,
+    pub delta_min: f32,
+    pub delta_max: f32,
+    pub delta_abs_max: f32,
+    pub delta_median: f32,
+    pub delta_mad: f32,
+    pub sigma_mad: f32,
+    pub overlap_voxels: usize,
+    pub non_overlap_voxels: usize,
+    pub empty_both_voxels: usize,
+    pub elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift_2d: Option<SubpixelShift2D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_a_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_b_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quantized_delta_b64: Option<String>,
+}
+
+fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
+    let mut out = vec![f32::NAN; n * n];
+    for iy in 0..n {
+        for ix in 0..n {
+            let mut sum = 0.0_f64;
+            let mut cnt = 0usize;
+            for iz in 0..n {
+                let v = cube[ix + n * (iy + n * iz)];
+                if v.is_finite() {
+                    sum += v as f64;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                out[iy * n + ix] = (sum / (cnt as f64)) as f32;
+            }
+        }
+    }
+    out
+}
+
+async fn volume_compare_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VolumeCompareRequest>,
+) -> Response {
+    let t0 = Instant::now();
+    let Some(field_a) = VolumeField::from_name(&req.field_a) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_a '{}'", req.field_a) })),
+        )
+            .into_response();
+    };
+    let field_b_raw = req.field_b.as_deref().unwrap_or(&req.field_a);
+    let Some(field_b) = VolumeField::from_name(field_b_raw) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": format!("Unknown field_b '{field_b_raw}'") })),
+        )
+            .into_response();
+    };
+    let mode = req
+        .mode
+        .as_deref()
+        .and_then(CompareMode::from_name)
+        .unwrap_or(CompareMode::Diff);
+    let stretch = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::ZScale);
+
+    let (loaded_a, _) = match resolve_snapshot_or_default(
+        &state,
+        req.object_id_a,
+        req.scale_a,
+        req.suite_a,
+        req.box_size_a,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+
+    let loaded_b = if req
+        .object_id_b
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        match resolve_snapshot_for_request(
+            &state,
+            req.object_id_b,
+            req.scale_b,
+            req.suite_b,
+            req.box_size_b,
+        )
+        .await
+        {
+            Ok((snap, _)) => snap,
+            Err(resp) => return *resp,
+        }
+    } else {
+        Arc::clone(&loaded_a)
+    };
+
+    let resolution = req.resolution.clamp(8, 128);
+    let half_width_kpc = req
+        .half_width_kpc
+        .filter(|h| h.is_finite() && *h > 0.0)
+        .unwrap_or_else(|| (loaded_a.snapshot.meta.box_size_kpc * 0.5).max(1e-3));
+    let center_kpc = req.center_kpc;
+    let redshift = req.redshift;
+    let encoding = req.encoding.to_ascii_lowercase();
+    let include_quantized = req.include_quantized;
+    let compute_shift_2d = req.compute_shift_2d;
+
+    let res = tokio::task::spawn_blocking(move || {
+        let req_a = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_a,
+            redshift,
+        };
+        let req_b = VolumeRequest {
+            center_kpc,
+            half_width_kpc,
+            resolution,
+            field: field_b,
+            redshift,
+        };
+        let cube_a = voxelize_cube(&loaded_a.snapshot, &loaded_a.index, &req_a);
+        let cube_b = voxelize_cube(&loaded_b.snapshot, &loaded_b.index, &req_b);
+        let inputs_are_log10 =
+            !matches!(field_a, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach)
+            && !matches!(field_b, VolumeField::SbLine(_) | VolumeField::Vx | VolumeField::Vy | VolumeField::Vz | VolumeField::Mach);
+        let cmp = compare_cubes(
+            &cube_a.data,
+            &cube_b.data,
+            resolution,
+            mode,
+            stretch,
+            inputs_are_log10,
+        )?;
+        let shift_2d = if compute_shift_2d {
+            let proj_a = project_z_mean_2d(&cube_a.data, resolution);
+            let proj_b = project_z_mean_2d(&cube_b.data, resolution);
+            estimate_subpixel_shift_2d(&proj_a, &proj_b, resolution, resolution).ok()
+        } else {
+            None
+        };
+        Ok::<_, String>((cmp, shift_2d))
+    })
+    .await;
+
+    let (cmp, shift_2d) = match res {
+        Ok(Ok(v)) => v,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Compare worker failed: {e}") })),
+            )
+                .into_response()
+        }
+    };
+
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-cgs-compare-mode",
+        HeaderValue::from_static(cmp.mode.as_str()),
+    );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(cmp.stretch.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.lo_shared))
+        .map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.hi_shared))
+        .map(|v| headers.insert("x-cgs-z2", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_min))
+        .map(|v| headers.insert("x-cgs-delta-min", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_max))
+        .map(|v| headers.insert("x-cgs-delta-max", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.sigma_mad))
+        .map(|v| headers.insert("x-cgs-sigma-mad", v));
+
+    if encoding == "u8" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("u8"));
+        return (StatusCode::OK, headers, cmp.quantized_delta).into_response();
+    }
+    if encoding == "f32" {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+        headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+        return (StatusCode::OK, headers, cmp.to_f32_le_bytes()).into_response();
+    }
+
+    let payload = VolumeCompareResponse {
+        mode: cmp.mode.as_str().to_string(),
+        stretch: cmp.stretch.as_str().to_string(),
+        field_a: field_a.canonical_name(),
+        field_b: field_b.canonical_name(),
+        resolution: cmp.resolution,
+        lo_shared: cmp.lo_shared,
+        hi_shared: cmp.hi_shared,
+        delta_min: cmp.delta_min,
+        delta_max: cmp.delta_max,
+        delta_abs_max: cmp.delta_abs_max,
+        delta_median: cmp.delta_median,
+        delta_mad: cmp.delta_mad,
+        sigma_mad: cmp.sigma_mad,
+        overlap_voxels: cmp.overlap_voxels,
+        non_overlap_voxels: cmp.non_overlap_voxels,
+        empty_both_voxels: cmp.empty_both_voxels,
+        elapsed_ms,
+        shift_2d,
+        quantized_a_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_a))
+        } else {
+            None
+        },
+        quantized_b_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_b))
+        } else {
+            None
+        },
+        quantized_delta_b64: if include_quantized {
+            Some(encode_base64(&cmp.quantized_delta))
+        } else {
+            None
+        },
+    };
+    (StatusCode::OK, headers, Json(payload)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -3473,6 +3861,8 @@ pub struct MultilevelVolumeApiRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3501,6 +3891,8 @@ pub struct MultilevelVolumeQueryRequest {
     pub redshift: Option<f64>,
     #[serde(default = "default_multilevel_encoding")]
     pub encoding: String,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 fn default_multilevel_encoding() -> String {
@@ -3551,10 +3943,22 @@ async fn execute_multilevel_volume_request(
         redshift: req.redshift,
     };
     let encoding = req.encoding.to_ascii_lowercase();
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let res = tokio::task::spawn_blocking(move || {
-        let mv = voxelize_multilevel(&loaded.snapshot, &loaded.index, &ml_req);
+        let mv = voxelize_multilevel_with_stretch(
+            &loaded.snapshot,
+            &loaded.index,
+            &ml_req,
+            None,
+            None,
+            stretch_mode,
+        );
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(mv.elapsed_ms);
             c.total_voxelizations += 1;
@@ -3575,7 +3979,16 @@ async fn execute_multilevel_volume_request(
     };
 
     if encoding == "json" {
-        return (StatusCode::OK, Json(mv)).into_response();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-cgs-stretch",
+            HeaderValue::from_static(stretch_mode.as_str()),
+        );
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+        let _ =
+            HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
+        return (StatusCode::OK, headers, Json(mv)).into_response();
     }
 
     let mut headers = HeaderMap::new();
@@ -3583,6 +3996,12 @@ async fn execute_multilevel_volume_request(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
     );
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
     let (format_tag, dtype_tag) = if mv.channels == 4 {
         ("raymarch-multilevel-rgba8", "rgba8")
     } else {
@@ -3690,6 +4109,7 @@ async fn volume_multilevel_get_handler(
         scale: q.scale,
         suite: q.suite,
         box_size: q.box_size,
+        stretch: q.stretch,
     };
     execute_multilevel_volume_request(state, req).await
 }
@@ -9792,5 +10212,219 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_stretch_headers_on_volume_multilevel_and_local_viz() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-stretch",
+        ));
+
+        for stretch in ["manifest", "minmax", "zscale", "asinh", "percentile"] {
+            let uri = format!(
+                "/api/volume?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&field=nH&resolution=12&encoding=u8&stretch={stretch}"
+            );
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "stretch={stretch} failed");
+            assert_eq!(
+                resp.headers()
+                    .get("x-cgs-stretch")
+                    .and_then(|v| v.to_str().ok()),
+                Some(stretch)
+            );
+            let z1: f64 = resp
+                .headers()
+                .get("x-cgs-z1")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z1 header must be finite float");
+            let z2: f64 = resp
+                .headers()
+                .get("x-cgs-z2")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse().ok())
+                .expect("x-cgs-z2 header must be finite float");
+            assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+        }
+
+        // Multilevel volume with zscale stretch
+        let resp_ml = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=OVI&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("zscale")
+        );
+        assert!(resp_ml.headers().get("x-cgs-z1").is_some());
+        assert!(resp_ml.headers().get("x-cgs-z2").is_some());
+
+        // Local-viz manifest + gas cube with asinh stretch
+        let resp_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_m.status(), StatusCode::OK);
+        assert_eq!(
+            resp_m
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_m.headers().get("x-cgs-z1").is_some());
+        assert!(resp_m.headers().get("x-cgs-z2").is_some());
+
+        let resp_g = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_g.status(), StatusCode::OK);
+        assert_eq!(
+            resp_g
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("asinh")
+        );
+        assert!(resp_g.headers().get("x-cgs-z1").is_some());
+        assert!(resp_g.headers().get("x-cgs-z2").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_volume_compare_endpoint() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-compare",
+        ));
+        let req_body = serde_json::json!({
+            "field_a": "HI",
+            "field_b": "OVII",
+            "object_id_a": "cgm-488530",
+            "scale_a": "CGM",
+            "suite_a": "TNG50-1",
+            "box_size_a": 492.8,
+            "resolution": 16,
+            "mode": "robust_significance",
+            "stretch": "zscale",
+            "include_quantized": true,
+            "compute_shift_2d": true
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/compare")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("x-cgs-z1").is_some());
+        assert!(resp.headers().get("x-cgs-z2").is_some());
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["mode"], "robust_significance");
+        assert_eq!(parsed["stretch"], "zscale");
+        assert_eq!(parsed["resolution"], 16);
+        assert!(parsed["hi_shared"].as_f64().unwrap() > parsed["lo_shared"].as_f64().unwrap());
+        assert!(parsed["overlap_voxels"].as_u64().unwrap() > 0);
+        assert!(parsed["quantized_a_b64"].as_str().is_some());
+        assert!(parsed["quantized_b_b64"].as_str().is_some());
+        assert!(parsed["quantized_delta_b64"].as_str().is_some());
+        assert!(parsed["shift_2d"].is_object());
+    }
+
+    #[tokio::test]
+    async fn test_wave20b_provenance_and_anomalies_on_ray_and_spectrum() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-w20b-prov",
+        ));
+
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/spectrum?object_id=cgm-488530&scale=CGM&suite=TNG50-1&box_size=492.8&include_samples=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let prov = parsed
+            .get("provenance")
+            .expect("/api/spectrum must include provenance capsule");
+        assert!(prov["cloudy_table"]
+            .as_str()
+            .unwrap_or("")
+            .contains("CLOUDY"));
+        let stars_src = prov["stars_source"].as_str().unwrap_or("");
+        assert!(stars_src == "parttype4" || stars_src == "gas-proxy");
+        assert!(prov["eeos_applied"].is_boolean());
+        assert!(prov["lut_clamped_fraction"].is_number());
+
+        let ray_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 128
+            }
+        });
+        let resp_ray = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ray.status(), StatusCode::OK);
+        let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
+        let rparsed: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert!(
+            rparsed.get("provenance").is_some(),
+            "/api/ray/cast must include provenance capsule"
+        );
     }
 }

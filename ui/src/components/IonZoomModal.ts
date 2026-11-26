@@ -24,8 +24,16 @@ import {
   subscribeObservatory,
 } from '../lib/observatories';
 import { store } from '../state/store';
-import type { IonSpectrum, SpectralBand, StudioState, VoigtComponent } from '../types';
+import type {
+  IonSpectrum,
+  SightlineAnomalyFlag,
+  SightlineProvenanceCapsule,
+  SpectralBand,
+  StudioState,
+  VoigtComponent,
+} from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 const C_KMS = 299792.458;
 const UI_SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
@@ -514,6 +522,9 @@ export interface IonZoomContext {
   ionList?: ReadonlyArray<IonSpectrum>;
   /** Optional callback triggered when stepping to the previous (-1) or next (+1) ion. */
   onStepIon?: (delta: -1 | 1) => void;
+  /** Optional Wave 20B provenance capsule & automated anomaly flags. */
+  provenanceCapsule?: SightlineProvenanceCapsule | null;
+  anomalies?: SightlineAnomalyFlag[];
 }
 
 interface CanvasLayout {
@@ -1140,7 +1151,13 @@ function readZoomPalette(isLight: boolean): ZoomPalette {
     obsStepStroke: isLight ? 'rgba(24, 28, 38, 0.84)' : 'rgba(226, 232, 240, 0.78)',
     obsFillTint: isLight ? 'rgba(24, 28, 38, 0.045)' : 'rgba(226, 232, 240, 0.04)',
     intrinsicStroke: isLight ? 'rgba(82, 88, 102, 0.50)' : 'rgba(148, 163, 184, 0.44)',
-    modelStroke: isLight ? '#b45309' : '#f0b94b',
+    modelStroke: store.get().colorblindSafe
+      ? isLight
+        ? '#0072B2'
+        : '#E69F00'
+      : isLight
+        ? '#b45309'
+        : '#f0b94b',
     band1Fill: isLight ? 'rgba(21, 128, 61, 0.11)' : 'rgba(74, 222, 128, 0.10)',
     band1Stroke: isLight ? 'rgba(21, 128, 61, 0.48)' : 'rgba(74, 222, 128, 0.44)',
     band3Fill: isLight ? 'rgba(180, 83, 9, 0.055)' : 'rgba(245, 158, 11, 0.055)',
@@ -1773,7 +1790,7 @@ export class IonZoomModal {
 
     this.unsubscribeStore = store.subscribe((state, changed) => {
       if (!this.openState) return;
-      if (changed.has('theme') && this.context) {
+      if ((changed.has('theme') || changed.has('colorblindSafe')) && this.context) {
         this.context = { ...this.context, state };
         this.recomputeActiveKinematics();
         this.recomputeCaliperKinematics();
@@ -1954,10 +1971,7 @@ export class IonZoomModal {
               title="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
               style="height:30px;padding:0 12px;font-size:12.5px;"
             >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/>
-                <path d="M13.5 2.5v2.9h-2.9"/>
-              </svg>
+              ${iconSvg('refresh', 12)}
               <span>Refit Voigt</span>
             </button>
             <button
@@ -1987,7 +2001,7 @@ export class IonZoomModal {
               data-action="close"
               title="Close (Esc)"
               aria-label="Close ion zoom modal"
-            >×</button>
+            >${iconSvg('close', 14)}</button>
           </div>
         </div>
 
@@ -2039,7 +2053,13 @@ export class IonZoomModal {
         </div>
 
         <div class="ion-zoom-canvas-wrap" data-slot="canvas-wrap">
-          <canvas class="ion-zoom-canvas" data-slot="canvas"></canvas>
+          <canvas
+            class="ion-zoom-canvas"
+            data-slot="canvas"
+            tabindex="0"
+            role="application"
+            aria-label="Single-ion velocity profile canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to highlight in 3D."
+          ></canvas>
           <button type="button" class="ion-zoom-reset-btn mono" data-action="reset-zoom" hidden>↺ Reset Zoom</button>
           <div class="ion-zoom-hud mono" data-slot="hud"></div>
         </div>
@@ -2275,7 +2295,7 @@ export class IonZoomModal {
           const curVel = pixelToVel(l, this.dragCurX);
           const v0 = Math.min(this.dragAnchorVel, curVel);
           const v1 = Math.max(this.dragAnchorVel, curVel);
-          if (Math.abs(this.dragCurX - this.dragStartX) >= 4 && v1 - v0 >= 1) {
+          if (Math.abs(this.dragCurX - this.dragStartX) >= 5 && v1 - v0 >= 1) {
             this.caliperWindow = [v0, v1];
             this.recomputeCaliperKinematics();
             this.syncCaliperReadout();
@@ -2447,14 +2467,51 @@ export class IonZoomModal {
       !e.metaKey &&
       !e.ctrlKey &&
       !e.altKey &&
-      (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+      (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Enter')
     ) {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) {
         return;
       }
-      if (this.canStepIon()) {
+      // Keyboard velocity-cursor probing when canvas itself holds focus
+      if (target === this.canvas && this.viewMode === 'voigt' && this.lastLayout && this.context) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          const step = e.shiftKey ? 3 : 15;
+          const delta = e.key === 'ArrowLeft' ? -step : step;
+          const cur = this.hoverVel ?? 0;
+          const nextVel = Math.max(
+            this.lastLayout.vMin,
+            Math.min(this.lastLayout.vMax, cur + delta),
+          );
+          this.hoverVel = nextVel;
+          this.updateHoverHud(nextVel);
+          this.draw();
+          return;
+        }
+        if (e.key === 'Enter' && this.hoverVel !== null) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          window.dispatchEvent(
+            new CustomEvent('cgs:highlight-velocity', {
+              detail: {
+                v_kms: this.hoverVel,
+                ion: this.context.spec.label,
+                logN: this.context.spec.logNTotal,
+                ew_mA: this.context.spec.ewMilliA,
+                band: this.context.spec.band,
+                velWindow: this.context.state.spectraControls.velWindow,
+                active: true,
+                pinned: true,
+              },
+            }),
+          );
+          return;
+        }
+      }
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && this.canStepIon()) {
         e.preventDefault();
         e.stopImmediatePropagation();
         this.stepIon(e.key === 'ArrowLeft' ? -1 : 1);
@@ -3186,6 +3243,22 @@ export class IonZoomModal {
 
     const chiCol =
       this.globalChi2Red <= 1.6 ? pal.emerald : this.globalChi2Red <= 3.0 ? pal.gold : pal.outlierDot;
+    const cap = this.context.provenanceCapsule;
+    const anomalies = this.context.anomalies ?? [];
+    const matchingAnomalies = anomalies.filter(
+      (a) =>
+        !a.ion ||
+        a.ion === 'Low/High' ||
+        spec.label.toLowerCase().includes(a.ion.toLowerCase()) ||
+        spec.ionId.toLowerCase().includes(a.ion.toLowerCase()),
+    );
+    const provTag = cap
+      ? `<span title="CLOUDY table: ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'on' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%">Src <strong>${cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy'}</strong></span>`
+      : '';
+    const anomalyTag =
+      matchingAnomalies.length > 0
+        ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" title="${matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n')}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
+        : '';
     this.metricsEl.innerHTML = `
       <span>R <strong>${this.activeR.toLocaleString()}</strong></span>
       <span>S/N <strong>${state.spectraControls.snr}</strong></span>
@@ -3193,6 +3266,8 @@ export class IonZoomModal {
       <span>EW <strong>${ewStr}</strong> mÅ</span>
       <span>χ²<sub>red</sub> <strong style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</strong></span>
       <span>Comps <strong>${this.decomposed.length}</strong></span>
+      ${provTag}
+      ${anomalyTag}
     `;
 
     const kin = this.activeKinematics;

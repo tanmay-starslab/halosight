@@ -3,6 +3,7 @@ import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catal
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 interface FsEntry {
   name: string;
@@ -993,7 +994,7 @@ export class Hdf5Modal {
               Snapshots, multi-file snapdirs, cutouts, FITS 3D cubes &amp; NPZ (TNG, FIRE-2, SIMBA, EAGLE, SWIFT)
             </div>
           </div>
-          <button type="button" class="icon-btn" data-action="close" aria-label="Close">✕</button>
+          <button type="button" class="icon-btn" data-action="close" aria-label="Close">${iconSvg('close', 14)}</button>
         </div>
 
         <div class="hdf5-dropzone" style="padding:11px 14px;" data-slot="dropzone">
@@ -1037,7 +1038,7 @@ export class Hdf5Modal {
                 data-action="fs-refresh"
                 title="Refresh directory listing"
                 aria-label="Refresh directory listing"
-              >↻</button>
+              >${iconSvg('refresh', 13)}</button>
             </div>
           </div>
           <div class="hdf5-fs-pathbar">
@@ -1281,11 +1282,11 @@ export class Hdf5Modal {
       icon.style.flexShrink = '0';
       icon.style.color = info.isLoadable ? 'var(--gold)' : 'var(--text-secondary)';
       if (info.kind === 'dir') {
-        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/></svg>`;
+        icon.innerHTML = iconSvg('folder', 13);
       } else if (info.kind === 'snapdir') {
-        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.8 3.5h4.2l1.4 1.6h6.8v7.4H1.8z"/><path d="M4.8 8.6h6.4M4.8 10.6h4.2"/></svg>`;
+        icon.innerHTML = iconSvg('folder-layers', 13);
       } else {
-        icon.innerHTML = `<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 1.8h6l3 3v9.4h-9z"/><path d="M9.5 1.8v3h3"/><path d="M5.5 8.5h5M5.5 11h3.5"/></svg>`;
+        icon.innerHTML = iconSvg('file', 13);
       }
 
       const nameEl = document.createElement('span');

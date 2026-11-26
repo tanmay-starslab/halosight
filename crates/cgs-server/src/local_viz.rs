@@ -16,8 +16,9 @@ use axum::{
 };
 use cgs_core::{
     snapshot::GasSnapshot,
+    stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        voxelize_single_level_with_bounds, MultilevelVolumeRequest, VolumeField,
+        voxelize_single_level_with_stretch, MultilevelVolumeRequest, VolumeField,
         MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
@@ -33,10 +34,18 @@ pub const LOCAL_VIZ_CACHE_MAX_ENTRIES: usize = 120;
 pub const LOCAL_VIZ_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
 pub const LOCAL_VIZ_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
+#[derive(Debug, Clone)]
+pub struct CachedLocalVizLevel {
+    pub gz: Vec<u8>,
+    pub z1: f32,
+    pub z2: f32,
+    pub stretch: StretchMode,
+}
+
 /// Per-level local-viz cache key: `(snapshot_or_object_version, canonical_field_key, n, level_idx)`.
 pub type LocalVizCacheKey = (u64, String, usize, usize);
-/// Bounded LRU + TTL cache storing individual gzipped level cubes (`L0..L4` or `S0..S4`).
-pub type LocalVizCache = LruTtlCache<LocalVizCacheKey, Arc<Vec<u8>>>;
+/// Bounded LRU + TTL cache storing individual gzipped level cubes (`L0..L4` or `S0..S4`) with stretch metadata.
+pub type LocalVizCache = LruTtlCache<LocalVizCacheKey, Arc<CachedLocalVizLevel>>;
 /// Deduplication key for background `L1..L4` / `S1..S4` prewarming tasks.
 pub type LocalVizPrewarmKey = (u64, String, usize);
 
@@ -60,6 +69,8 @@ pub struct LocalVizQuery {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 struct FieldSpec {
@@ -439,14 +450,22 @@ pub async fn manifest_v2_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let meta = &loaded.snapshot.meta;
     let half_l0 = (meta.box_size_kpc * 0.5).max(1.0);
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
-    let mut qparts: Vec<String> = Vec::with_capacity(6);
+    let mut qparts: Vec<String> = Vec::with_capacity(7);
     if n != DEFAULT_LOCAL_VIZ_N {
         qparts.push(format!("n={n}"));
+    }
+    if stretch_mode != StretchMode::Manifest {
+        qparts.push(format!("stretch={}", stretch_mode.as_str()));
     }
     qparts.push(format!("v={ver}"));
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -661,8 +680,38 @@ pub async fn manifest_v2_handler(
         }
     });
 
+    // Compute representative log10(nH) stretch limits for manifest x-cgs-z1/z2 headers
+    let nh_spec = &GAS_FIELD_SPECS[0];
+    let (z1, z2) = if stretch_mode == StretchMode::Manifest {
+        (nh_spec.vmin as f32, nh_spec.vmax as f32)
+    } else {
+        let log_nh: Vec<f32> = loaded
+            .snapshot
+            .nh_cm3
+            .iter()
+            .filter_map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    Some(v.log10())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        compute_stretch_limits(
+            &log_nh,
+            stretch_mode,
+            Some((nh_spec.vmin as f32, nh_spec.vmax as f32)),
+        )
+    };
+
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
     (StatusCode::OK, headers, Json(manifest)).into_response()
 }
 
@@ -678,7 +727,8 @@ fn compute_single_level_gz(
     canonical_key: &str,
     n: usize,
     level_idx: usize,
-) -> Result<(Vec<u8>, f64), String> {
+    stretch: StretchMode,
+) -> Result<(CachedLocalVizLevel, f64), String> {
     let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
     let is_vel = field.is_linear_velocity();
@@ -702,17 +752,26 @@ fn compute_single_level_gz(
         field,
         redshift: None,
     };
-    let (lvl, elapsed_ms) = voxelize_single_level_with_bounds(
+    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch(
         &loaded.snapshot,
         &loaded.index,
         &ml_req,
         level_idx,
         fixed_gas_bounds,
         fixed_star_bounds,
+        stretch,
     )
     .ok_or_else(|| format!("Invalid voxel level index {level_idx}"))?;
     let gz = gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?;
-    Ok((gz, elapsed_ms))
+    Ok((
+        CachedLocalVizLevel {
+            gz,
+            z1: lvl.lo,
+            z2: lvl.hi,
+            stretch,
+        },
+        elapsed_ms,
+    ))
 }
 
 struct PrewarmGuard {
@@ -737,15 +796,21 @@ fn maybe_spawn_prewarm_levels(
     field: VolumeField,
     canonical_key: String,
     n: usize,
+    stretch: StretchMode,
 ) {
+    let cache_field_key = if stretch == StretchMode::Manifest {
+        canonical_key.clone()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
     let all_warm = state.local_viz_cache.read().ok().is_some_and(|cache| {
-        (1..5).all(|li| cache.contains_fresh(&(ver, canonical_key.clone(), n, li)))
+        (1..5).all(|li| cache.contains_fresh(&(ver, cache_field_key.clone(), n, li)))
     });
     if all_warm {
         return;
     }
 
-    let prewarm_key: LocalVizPrewarmKey = (ver, canonical_key.clone(), n);
+    let prewarm_key: LocalVizPrewarmKey = (ver, cache_field_key.clone(), n);
     {
         let Ok(mut inflight) = state.local_viz_prewarming.lock() else {
             return;
@@ -767,7 +832,7 @@ fn maybe_spawn_prewarm_levels(
                 if is_local_snapshot && state_bg.current_snapshot_version() != ver {
                     break;
                 }
-                let level_key = (ver, canonical_key.clone(), n, li);
+                let level_key = (ver, cache_field_key.clone(), n, li);
                 let already_cached = state_bg
                     .local_viz_cache
                     .read()
@@ -776,8 +841,8 @@ fn maybe_spawn_prewarm_levels(
                 if already_cached {
                     continue;
                 }
-                if let Ok((gz, elapsed_ms)) =
-                    compute_single_level_gz(&loaded, field, &canonical_key, n, li)
+                if let Ok((entry, elapsed_ms)) =
+                    compute_single_level_gz(&loaded, field, &canonical_key, n, li, stretch)
                 {
                     if is_local_snapshot && state_bg.current_snapshot_version() != ver {
                         break;
@@ -786,10 +851,10 @@ fn maybe_spawn_prewarm_levels(
                         c.last_voxelize_ms = Some(elapsed_ms);
                         c.total_voxelizations += 1;
                     }
-                    let byte_size = gz.len();
-                    let gz_arc = Arc::new(gz);
+                    let byte_size = entry.gz.len();
+                    let entry_arc = Arc::new(entry);
                     if let Ok(mut cache) = state_bg.local_viz_cache.write() {
-                        let evicted = cache.insert(level_key, gz_arc, byte_size);
+                        let evicted = cache.insert(level_key, entry_arc, byte_size);
                         if evicted > 0 {
                             state_bg.add_local_viz_evictions(evicted as u64);
                         }
@@ -801,6 +866,7 @@ fn maybe_spawn_prewarm_levels(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_or_compute_cached_level(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
@@ -809,20 +875,26 @@ async fn get_or_compute_cached_level(
     canonical_key: String,
     n: usize,
     level_idx: usize,
-) -> Result<(Arc<Vec<u8>>, &'static str), Box<Response>> {
-    let cache_key: LocalVizCacheKey = (ver, canonical_key.clone(), n, level_idx);
+    stretch: StretchMode,
+) -> Result<(Arc<CachedLocalVizLevel>, &'static str), Box<Response>> {
+    let cache_field_key = if stretch == StretchMode::Manifest {
+        canonical_key.clone()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
+    let cache_key: LocalVizCacheKey = (ver, cache_field_key, n, level_idx);
     if let Ok(mut guard) = state.local_viz_cache.write() {
         let (hit, expired_evicted) = guard.get_tracked(&cache_key);
         if expired_evicted > 0 {
             state.add_local_viz_evictions(expired_evicted as u64);
         }
-        if let Some(bytes) = hit {
+        if let Some(entry) = hit {
             drop(guard);
             state.inc_local_viz_hit();
             if level_idx == 0 {
-                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n);
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
             }
-            return Ok((bytes, "HIT"));
+            return Ok((entry, "HIT"));
         }
     }
 
@@ -831,24 +903,25 @@ async fn get_or_compute_cached_level(
     let counters = state.counters.clone();
     let key_for_worker = canonical_key.clone();
 
-    let computed = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
-        let (gz, elapsed_ms) = compute_single_level_gz(
+    let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
+        let (entry, elapsed_ms) = compute_single_level_gz(
             &loaded_for_worker,
             field,
             &key_for_worker,
             n,
             level_idx,
+            stretch,
         )?;
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(elapsed_ms);
             c.total_voxelizations += 1;
         }
-        Ok(gz)
+        Ok(entry)
     })
     .await;
 
     let entry = match computed {
-        Ok(Ok(gz)) => Arc::new(gz),
+        Ok(Ok(e)) => Arc::new(e),
         Ok(Err(msg)) => {
             return Err(Box::new(
                 (
@@ -869,7 +942,7 @@ async fn get_or_compute_cached_level(
         }
     };
 
-    let byte_size = entry.len();
+    let byte_size = entry.gz.len();
     if let Ok(mut guard) = state.local_viz_cache.write() {
         let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
         if evicted > 0 {
@@ -878,7 +951,7 @@ async fn get_or_compute_cached_level(
     }
 
     if level_idx == 0 {
-        maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n);
+        maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
     }
 
     Ok((entry, "MISS"))
@@ -925,16 +998,30 @@ pub async fn gas_cube_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let canonical = field_spec_by_key(field_name)
         .map(|s| s.key.to_string())
         .unwrap_or_else(|| field.canonical_name());
 
-    let (level_gz, cache_status) =
-        match get_or_compute_cached_level(&state, loaded, ver, field, canonical, n, level_idx).await
-        {
-            Ok(l) => l,
-            Err(resp) => return *resp,
-        };
+    let (level_entry, cache_status) = match get_or_compute_cached_level(
+        &state,
+        loaded,
+        ver,
+        field,
+        canonical,
+        n,
+        level_idx,
+        stretch_mode,
+    )
+    .await
+    {
+        Ok(l) => l,
+        Err(resp) => return *resp,
+    };
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -943,7 +1030,15 @@ pub async fn gas_cube_handler(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
-    (StatusCode::OK, headers, level_gz.as_ref().clone()).into_response()
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(level_entry.stretch.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z1))
+        .map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z2))
+        .map(|v| headers.insert("x-cgs-z2", v));
+    (StatusCode::OK, headers, level_entry.gz.clone()).into_response()
 }
 
 /// `GET /api/local-viz/stars/{level}/{file}` (e.g. `stars/S0/gri.rgba.gz` .. `stars/S4/gri.rgba.gz`)
@@ -981,7 +1076,7 @@ pub async fn stars_cube_handler(
     };
 
     let n = clamp_n(q.n);
-    let (level_gz, cache_status) = match get_or_compute_cached_level(
+    let (level_entry, cache_status) = match get_or_compute_cached_level(
         &state,
         loaded,
         ver,
@@ -989,6 +1084,7 @@ pub async fn stars_cube_handler(
         "stars_gri".to_string(),
         n,
         level_idx,
+        StretchMode::Manifest,
     )
     .await
     {
@@ -1003,7 +1099,7 @@ pub async fn stars_cube_handler(
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
-    (StatusCode::OK, headers, level_gz.as_ref().clone()).into_response()
+    (StatusCode::OK, headers, level_entry.gz.clone()).into_response()
 }
 
 /// Serve `/api/local-viz/luts/luts.json`, `cloudy_emissivity_z0.bin`, and `cloudy_emissivity_meta.json`

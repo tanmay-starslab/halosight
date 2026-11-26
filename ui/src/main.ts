@@ -16,6 +16,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
+import { mountIconSprite } from './components/IconSprite';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -44,8 +45,11 @@ import {
 } from './lib/observatories';
 import {
   clearPinnedRef,
+  cycleCompareMode,
+  getCompareMode,
   getPinnedRef,
   setPinnedRef,
+  toggleBlinkSide,
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
@@ -869,6 +873,7 @@ function bootstrap(): void {
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
+  mountIconSprite();
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
@@ -2214,9 +2219,35 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
       e.preventDefault();
       toggleAskDrawer();
+    } else if (noModifiers && e.shiftKey && lowerKey === 'b') {
+      if (getPinnedRef()) {
+        e.preventDefault();
+        const mode = cycleCompareMode();
+        const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+        uisfx.play('select');
+        showToast(`Comparison: ${lbl}`, 'Press Shift+B or B (in Spectra) to cycle');
+      }
     } else if (noModifiers && !e.shiftKey && lowerKey === 'b') {
       e.preventDefault();
-      toggleRoiProbe();
+      // When a comparison reference is pinned and user is in Spectra Focus (or right pane focused),
+      // B cycles Overlay -> Δ Diff -> Blink (or toggles blink frame); otherwise B toggles 3D ROI Probe.
+      const inRightPane =
+        st.layoutMode === 'spectra' ||
+        Boolean(!e.fromIframe && target?.closest('.spectra-root, .analysis-root'));
+      if (getPinnedRef() && inRightPane) {
+        if (getCompareMode() === 'blink') {
+          const side = toggleBlinkSide();
+          uisfx.play('click');
+          showToast(`Blink Frame: ${side === 'active' ? 'Active' : 'Reference'}`, 'Shift+B cycles mode');
+        } else {
+          const mode = cycleCompareMode();
+          const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+          uisfx.play('select');
+          showToast(`Comparison: ${lbl}`, 'Press B to cycle');
+        }
+      } else {
+        toggleRoiProbe();
+      }
     }
   };
 

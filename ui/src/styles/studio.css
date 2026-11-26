@@ -6677,6 +6677,41 @@ input[type='range'].studio-range:focus-visible {
   }
 }
 
+/* Wave 20B: Unified 16x16 SVG Sprite & Colorblind-Safe Mode */
+.cgs-icon {
+  display: inline-block;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+.obj-local-icon {
+  color: var(--gold);
+  margin-right: 3px;
+  vertical-align: -1px;
+}
+.rail-saved-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+.palette-search-icon {
+  color: var(--text-muted);
+}
+[data-cvd='true'] {
+  --gold: #e69f00;
+  --accent-text: #f0b94b;
+  --accent-border: rgba(230, 159, 0, 0.54);
+  --accent-soft: rgba(230, 159, 0, 0.14);
+  --emerald: #009e73;
+}
+[data-theme='light'][data-cvd='true'] {
+  --gold: #0072b2;
+  --accent-text: #005688;
+  --accent-border: rgba(0, 114, 178, 0.50);
+  --accent-soft: rgba(0, 114, 178, 0.12);
+  --emerald: #009e73;
+}
+
 /* ===== Wave 17: CLOUDY f_ion 3-Way Phase Color Switcher & Single-Line Row 2 Layout ===== */
 .analysis-root .analysis-toolbar-row.is-secondary {
   flex-wrap: nowrap;
