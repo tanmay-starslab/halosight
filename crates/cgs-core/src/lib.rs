@@ -34,6 +34,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
+pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
 pub mod raycast;
@@ -112,6 +113,11 @@ pub use merger_tree::{
     planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
+};
+pub use obs_benchmarks::{
+    builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
+    filter_survey_points, parse_obs_table, parse_obs_table_with_meta, two_sample_ks,
+    CrossmatchResult, ObsDomain, ObsEnvelopeBand, ObsLimitFlag, ObsPoint, ObsSurvey, ObsTableMeta,
 };
 pub use profiles::{
     classify_cool_core, compute_radial_profiles, compute_virial_reference_profile,

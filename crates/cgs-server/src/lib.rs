@@ -7,6 +7,7 @@ pub mod galaxy_props_api;
 pub mod history_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod obs_api;
 pub mod tng_api;
 pub mod xray_maps_api;
 
@@ -233,6 +234,7 @@ pub struct AppState {
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
+    pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -270,6 +272,7 @@ impl AppState {
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
+            custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -604,6 +607,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/history/load", post(history_api::history_load_handler))
         .route("/api/history/active", get(history_api::history_active_handler))
+        .route("/api/obs/surveys", get(obs_api::obs_surveys_handler))
+        .route("/api/obs/upload", post(obs_api::obs_upload_handler))
+        .route("/api/obs/crossmatch", post(obs_api::obs_crossmatch_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))

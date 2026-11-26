@@ -4082,3 +4082,202 @@ function buildOfflineVirialRadialProfile(req: RadialProfilesRequest): RadialProf
     redshift,
   };
 }
+
+// ============================================================================
+// Wave 36A: Observational Survey Cross-Match & Real-Data Overlay Engine
+// ============================================================================
+
+export type ObsDomain = 'cgm_radial' | 'cgm_covering' | 'icm_profile' | 'sz_scaling';
+export type ObsLimitFlag = 'detection' | 'upper_limit' | 'lower_limit';
+
+export interface ObsPoint {
+  x: number;
+  x_alt?: number | null;
+  y: number;
+  y_err_lo: number;
+  y_err_hi: number;
+  limit_flag: ObsLimitFlag;
+  ion?: string | null;
+  sub_sample?: string | null;
+  label?: string | null;
+}
+
+export interface ObsEnvelopeBand {
+  sub_sample: string;
+  quantity: string;
+  x_unit: string;
+  y_unit: string;
+  band_x: number[];
+  band_lo: number[];
+  band_med: number[];
+  band_hi: number[];
+}
+
+export interface ObsSurvey {
+  id: string;
+  name: string;
+  short_label: string;
+  citation: string;
+  bibcode: string;
+  doi?: string | null;
+  bibtex: string;
+  redshift_range: string;
+  domain: ObsDomain;
+  x_label: string;
+  y_label: string;
+  x_unit: string;
+  y_unit: string;
+  ions: string[];
+  sub_samples: string[];
+  is_custom: boolean;
+  points: ObsPoint[];
+  bands: ObsEnvelopeBand[];
+}
+
+export interface ObsUploadRequest {
+  name: string;
+  csv_text: string;
+  domain?: ObsDomain;
+  x_label?: string;
+  y_label?: string;
+  x_unit?: string;
+  y_unit?: string;
+  ion?: string;
+  citation?: string;
+  redshift_range?: string;
+}
+
+export interface ObsCrossmatchRequest {
+  survey_id: string;
+  ion?: string | null;
+  sub_sample?: string | null;
+  use_x_alt?: boolean;
+  use_log_y?: boolean;
+  sim_x: number[];
+  sim_y: number[];
+}
+
+export interface ObsCrossmatchResult {
+  survey_id: string;
+  survey_name: string;
+  survey_citation: string;
+  bibcode: string;
+  bibtex: string;
+  ion?: string | null;
+  sub_sample?: string | null;
+  ks_d: number;
+  ks_p: number;
+  chi2_red: number;
+  chi2_total: number;
+  dof: number;
+  median_offset: number;
+  mad_scatter: number;
+  n_sim: number;
+  n_det: number;
+  n_limits: number;
+  limit_satisfaction_frac: number;
+  latex_row: string;
+}
+
+let obsSurveysCache: ObsSurvey[] | null = null;
+let obsSurveysInFlight: Promise<ObsSurvey[]> | null = null;
+const obsSurveySubscribers = new Set<(surveys: ObsSurvey[]) => void>();
+
+function notifyObsSurveySubscribers(surveys: ObsSurvey[]): void {
+  obsSurveysCache = surveys;
+  for (const fn of obsSurveySubscribers) {
+    try {
+      fn(surveys);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export function getCachedObsSurveys(): ObsSurvey[] {
+  return obsSurveysCache ? [...obsSurveysCache] : [];
+}
+
+export function subscribeObsSurveys(fn: (surveys: ObsSurvey[]) => void): () => void {
+  obsSurveySubscribers.add(fn);
+  if (obsSurveysCache) {
+    fn([...obsSurveysCache]);
+  }
+  return () => {
+    obsSurveySubscribers.delete(fn);
+  };
+}
+
+export async function fetchObsSurveys(force = false): Promise<ObsSurvey[]> {
+  if (!force && obsSurveysCache) {
+    return [...obsSurveysCache];
+  }
+  if (!force && obsSurveysInFlight) {
+    return obsSurveysInFlight;
+  }
+  const req = (async () => {
+    try {
+      const res = await fetch(`${API_BASE}/api/obs/surveys`);
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const json = (await res.json()) as { surveys?: ObsSurvey[] };
+      const list = Array.isArray(json.surveys) ? json.surveys : [];
+      notifyObsSurveySubscribers(list);
+      return [...list];
+    } finally {
+      obsSurveysInFlight = null;
+    }
+  })();
+  obsSurveysInFlight = req;
+  return req;
+}
+
+export async function uploadObsSurvey(req: ObsUploadRequest): Promise<ObsSurvey> {
+  const res = await fetch(`${API_BASE}/api/obs/upload`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) msg = errJson.error;
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new Error(msg);
+  }
+  const json = (await res.json()) as { survey: ObsSurvey };
+  const uploaded = json.survey;
+  const prev = obsSurveysCache ? [...obsSurveysCache] : [];
+  const idx = prev.findIndex((s) => s.id === uploaded.id);
+  if (idx >= 0) prev[idx] = uploaded;
+  else prev.push(uploaded);
+  notifyObsSurveySubscribers(prev);
+  return uploaded;
+}
+
+export async function runObsCrossmatch(
+  req: ObsCrossmatchRequest,
+  signal?: AbortSignal,
+): Promise<ObsCrossmatchResult> {
+  const res = await fetch(`${API_BASE}/api/obs/crossmatch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+    signal,
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) msg = errJson.error;
+    } catch {
+      // ignore JSON parse error
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as ObsCrossmatchResult;
+}
