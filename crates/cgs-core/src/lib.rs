@@ -28,6 +28,8 @@ pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
 pub mod emissivity;
+pub mod galaxy_props;
+pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
@@ -68,6 +70,19 @@ pub use emissivity::{
     log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
     EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
+};
+pub use galaxy_props::{
+    compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
+    nfw_enclosed_mass, orthonormal_disk_basis, symmetric_3x3_eigenvalues,
+    synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
+    GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
+    G_KPC_KMS2_PER_MSUN,
+};
+pub use hih2::{
+    cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
+    cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
+    f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
+    KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,

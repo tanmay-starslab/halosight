@@ -3,6 +3,7 @@
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod galaxy_props_api;
 pub mod history_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -581,6 +582,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/kinematics/thermal-decomp",
             post(kinematics_thermal_decomp_handler),
         )
+        .route(
+            "/api/analysis/galaxy-kinematics",
+            post(galaxy_props_api::galaxy_kinematics_handler),
+        )
+        .route("/api/analysis/hih2", post(galaxy_props_api::hih2_handler))
         .route(
             "/api/analysis/radial-profiles",
             post(analysis_radial_profiles_handler),
@@ -5426,7 +5432,7 @@ async fn local_viz_superres_handler(
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz",
+                    "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz, H2, SFR",
                     req.field
                 )
             })),

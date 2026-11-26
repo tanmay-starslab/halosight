@@ -49,6 +49,8 @@ pub enum CompareUnitFamily {
     LogComptonY,
     /// Signed linear kinetic SZ momentum density (`Ksz`) in `cm^-3 km/s`.
     SignedKsz,
+    /// Log10 star formation rate volume density (`SFR`) in `log10(Msun yr^-1 kpc^-3)`.
+    LogSfrDensity,
     /// Linear positive emission volume emissivity / surface brightness (`SB_*`).
     SurfaceBrightness,
     /// Generic / unspecified unit family.
@@ -58,7 +60,7 @@ pub enum CompareUnitFamily {
 impl CompareUnitFamily {
     pub fn from_volume_field(field: VolumeField) -> Self {
         match field {
-            VolumeField::NH | VolumeField::Ion(_) => Self::LogDensity,
+            VolumeField::NH | VolumeField::H2 | VolumeField::Ion(_) => Self::LogDensity,
             VolumeField::T => Self::LogTemperature,
             VolumeField::Z => Self::LogMetallicity,
             VolumeField::Vx | VolumeField::Vy | VolumeField::Vz => Self::Velocity,
@@ -70,6 +72,7 @@ impl CompareUnitFamily {
             VolumeField::Bmag => Self::LogBfield,
             VolumeField::ComptonY => Self::LogComptonY,
             VolumeField::Ksz => Self::SignedKsz,
+            VolumeField::Sfr => Self::LogSfrDensity,
             VolumeField::SbLine(_) => Self::SurfaceBrightness,
             VolumeField::StarsGri => Self::Other,
         }
@@ -88,6 +91,7 @@ impl CompareUnitFamily {
                 | Self::LogCoolingTime
                 | Self::LogBfield
                 | Self::LogComptonY
+                | Self::LogSfrDensity
         )
     }
 

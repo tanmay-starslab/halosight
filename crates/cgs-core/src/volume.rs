@@ -93,6 +93,10 @@ pub enum VolumeField {
     ComptonY,
     /// Multi-messenger kinetic SZ signed electron momentum density: n_e v_los [cm^-3 km/s]
     Ksz,
+    /// Molecular hydrogen number density via BR06 cell-level partitioning: log10(n_H2 / cm^-3)
+    H2,
+    /// Star formation rate volume density: log10(SFR / V) [Msun yr^-1 kpc^-3]
+    Sfr,
     /// Exact CLOUDY c17.03 ion number density log10(n_ion / cm^-3) (`HI`..`FeXVII`).
     Ion(IonId),
     /// Exact CLOUDY c17.03 line volume emissivity $\epsilon$ [erg s^-1 cm^-3] for line index `0..12`.
@@ -125,6 +129,8 @@ impl VolumeField {
             "plasmabeta" | "plasma_beta" | "beta" => Some(Self::PlasmaBeta),
             "comptony" | "compton_y" | "y" | "tsz" => Some(Self::ComptonY),
             "ksz" | "k_sz" | "ne_vlos" => Some(Self::Ksz),
+            "h2" | "nh2" | "n_h2" | "molecular_h2" | "log_nh2" => Some(Self::H2),
+            "sfr" | "sfrd" | "sfr_density" | "star_formation_rate" => Some(Self::Sfr),
             "stars_gri" | "stars" | "gri" => Some(Self::StarsGri),
             _ => {
                 if let Some(line_str) = trimmed
@@ -172,6 +178,8 @@ impl VolumeField {
             Self::PlasmaBeta => "log10(Pth/PB)",
             Self::ComptonY => "log10(kpc^-1)",
             Self::Ksz => "cm^-3 km/s",
+            Self::H2 => "log10(cm^-3)",
+            Self::Sfr => "log10(Msun yr^-1 kpc^-3)",
             Self::Ion(_) => "log10(cm^-3)",
             Self::SbLine(_) => "erg s^-1 cm^-3",
             Self::StarsGri => "L_AB0 kpc^-3 (RGBA8: i,r,g,dust)",
@@ -195,6 +203,8 @@ impl VolumeField {
             Self::PlasmaBeta => "PlasmaBeta".to_string(),
             Self::ComptonY => "ComptonY".to_string(),
             Self::Ksz => "Ksz".to_string(),
+            Self::H2 => "H2".to_string(),
+            Self::Sfr => "SFR".to_string(),
             Self::Ion(ion) => ion.spec().name.to_string(),
             Self::SbLine(idx) => EMISSION_LINES
                 .get(*idx)
@@ -214,7 +224,10 @@ impl VolumeField {
     /// True if this field is a linear volume density / emissivity deposited conservatively as `sum(val * V_cell * W) / V_vox`.
     #[inline]
     pub fn is_extensive_density(&self) -> bool {
-        matches!(self, Self::NH | Self::ComptonY | Self::Ion(_) | Self::SbLine(_))
+        matches!(
+            self,
+            Self::NH | Self::ComptonY | Self::H2 | Self::Sfr | Self::Ion(_) | Self::SbLine(_)
+        )
     }
 
     /// True if this field is a signed linear velocity or momentum-density component (`vx, vy, vz, Ksz`).
@@ -371,6 +384,21 @@ pub fn evaluate_cell_field(
             dy_dkpc.max(1e-30).log10()
         }
         VolumeField::Ksz => nh * 1.16 * vz_kms,
+        VolumeField::H2 => {
+            let n_h2 = crate::hih2::cell_n_h2_cm3_br06(nh, t, 0.0, z, redshift);
+            n_h2.max(1e-30).log10()
+        }
+        VolumeField::Sfr => {
+            if nh >= 0.10 && t <= 2.5e4 {
+                let rho_msun_kpc3 = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
+                    * (KPC_CM * KPC_CM * KPC_CM)
+                    / MSUN_G;
+                let t_sfr_yr = 2.1e9 * (nh / 0.10).powf(-0.5);
+                (rho_msun_kpc3 / t_sfr_yr).max(1e-30).log10()
+            } else {
+                -30.0
+            }
+        }
         VolumeField::Ion(ion) => {
             let n_ion = ion_number_density(ion, nh, t, z, redshift);
             n_ion.max(1e-30).log10()
@@ -420,6 +448,8 @@ pub fn evaluate_cell_linear_snapshot(
             (ne * K_B_ERG * t * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM).max(1e-30)
         }
         VolumeField::Ksz => snapshot.electron_density(cid) * vz_kms,
+        VolumeField::H2 => crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0),
+        VolumeField::Sfr => crate::hih2::cell_sfr_density_msun_yr_kpc3(snapshot, cid).max(0.0),
         _ => evaluate_cell_linear(field, nh, t, z, vx_kms, vy_kms, vz_kms, x_hi, redshift),
     }
 }
@@ -479,6 +509,18 @@ fn evaluate_cell_linear(
         VolumeField::Ksz => {
             let ne = nh * (1.0 - x_hi.clamp(0.0, 1.0)).max(1e-4) * 1.16;
             ne * vz_kms
+        }
+        VolumeField::H2 => crate::hih2::cell_n_h2_cm3_br06(nh, t, x_hi, z, redshift).max(0.0),
+        VolumeField::Sfr => {
+            if nh >= 0.10 && t <= 2.5e4 {
+                let rho_msun_kpc3 = ((nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC)
+                    * (KPC_CM * KPC_CM * KPC_CM)
+                    / MSUN_G;
+                let t_sfr_yr = 2.1e9 * (nh / 0.10).powf(-0.5);
+                (rho_msun_kpc3 / t_sfr_yr).max(0.0)
+            } else {
+                0.0
+            }
         }
         VolumeField::Ion(IonId::HI) => {
             if x_hi > 0.0 && x_hi.is_finite() {
@@ -2284,6 +2326,41 @@ mod tests {
                     cube.max_val
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_voxelize_h2_and_sfr_fields() {
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(15_000)).unwrap();
+        let idx = SpatialIndex::build(&snap);
+        for (name, expected_field) in [("H2", VolumeField::H2), ("SFR", VolumeField::Sfr)] {
+            let parsed = VolumeField::from_name(name)
+                .unwrap_or_else(|| panic!("VolumeField::from_name({name}) failed"));
+            assert_eq!(parsed, expected_field);
+            assert!(parsed.is_extensive_density());
+            let cube = voxelize_cube_raw(
+                &snap,
+                &idx,
+                &VolumeRequest {
+                    center_kpc: [0.0, 0.0, 0.0],
+                    half_width_kpc: 25.0,
+                    resolution: 16,
+                    field: parsed,
+                    redshift: None,
+                },
+            );
+            let finite_vals: Vec<f32> = cube.data.iter().copied().filter(|v| v.is_finite()).collect();
+            assert!(
+                finite_vals.len() > 20,
+                "{name}: expected >20 finite disk voxels, got {}",
+                finite_vals.len()
+            );
+            assert!(
+                cube.max_val > cube.min_val + 1e-6,
+                "{name}: expected non-degenerate range, got [{}, {}]",
+                cube.min_val,
+                cube.max_val
+            );
         }
     }
 }

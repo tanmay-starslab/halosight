@@ -2334,6 +2334,8 @@ const CMP_FALLBACK_LABELS = {
   PlasmaBeta: "Plasma β",
   ComptonY: "Compton-y",
   Ksz: "kSZ",
+  H2: "H₂",
+  SFR: "SFR",
   vlos: "v_los",
   vr: "v_r",
   vphi: "v_phi",
@@ -2372,7 +2374,7 @@ function collectAvailableCompareFields(v = viewer) {
   }
   const mFields = v?.manifest?.gas?.fields || {};
   const out = [];
-  const gasOrder = ["nH", "T", "Z", "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII", "Bmag", "PlasmaBeta", "ComptonY", "Ksz"];
+  const gasOrder = ["nH", "T", "Z", "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII", "Bmag", "PlasmaBeta", "ComptonY", "Ksz", "H2", "SFR"];
   for (const k of gasOrder) {
     if (mFields[k]?.cubes) {
       out.push({

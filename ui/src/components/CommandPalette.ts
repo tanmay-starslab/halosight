@@ -102,6 +102,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -238,6 +239,15 @@ export class CommandPalette {
       'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
       29,
       () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Disk Kinematics & HI/H2 Lab',
+      'On-the-fly stellar circularities (ε, κ_rot, b/a, c/a), BR06/K13/GK11 HI/H2 & Resolved KS',
+      'disk ism lab kinematics circularity kappa rot axis ratio triaxiality hih2 h2 br06 k13 gk11 kennicutt schmidt sfr rotation curve',
+      29,
+      () => this.extraActions.onOpenDiskIsm?.(),
     );
     this.pushItem(
       items,
