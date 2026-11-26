@@ -59,6 +59,7 @@ export interface TopHeaderActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenChemEvo?: () => void;
@@ -361,6 +362,9 @@ export class TopHeader {
                 <div class="menu-labs-col">
                   <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
                     <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dm-halo-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Dark Matter Halo &amp; SPARC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
                     </button>
@@ -1073,6 +1077,9 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-dm-halo-lab':
+        this.actions.onOpenDmHaloLab?.();
         break;
       case 'open-igm-eor':
         this.actions.onOpenIgmEor?.();

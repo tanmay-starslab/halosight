@@ -36,6 +36,7 @@ import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
@@ -910,6 +911,7 @@ function bootstrap(): void {
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openChemEvo = (): void => {};
@@ -965,6 +967,7 @@ function bootstrap(): void {
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenChemEvo: () => openChemEvo(),
@@ -1024,6 +1027,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const dmHaloLabModal = new DmHaloLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const igmEorModal = new IgmEorModal({
@@ -2149,6 +2155,12 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'dmHaloLab',
+    el: dmHaloLabModal.el,
+    isOpen: () => dmHaloLabModal.isOpen(),
+    close: (opts) => dmHaloLabModal.close(opts),
+  });
+  modalManager.register({
     id: 'igmEor',
     el: igmEorModal.el,
     isOpen: () => igmEorModal.isOpen(),
@@ -2235,6 +2247,10 @@ function bootstrap(): void {
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openDmHaloLab = () => {
+    modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
   };
 
   openIgmEor = () => {
@@ -2874,6 +2890,7 @@ function bootstrap(): void {
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenChemEvo: () => openChemEvo(),
@@ -3171,6 +3188,7 @@ function bootstrap(): void {
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
     chemEvoModal.el,

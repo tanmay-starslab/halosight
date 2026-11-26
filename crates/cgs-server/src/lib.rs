@@ -6,6 +6,7 @@ pub mod catalog_api;
 pub mod chat;
 pub mod chem_evo_api;
 pub mod compare_api;
+pub mod dm_halos_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod igm_eor_api;
@@ -844,6 +845,20 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(chem_evo_api::chem_benchmarks_handler),
         )
         .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
+        .route(
+            "/api/dm-halos/analyze",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route("/api/dm/decompose", post(dm_halos_api::dm_decompose_handler))
+        .route(
+            "/api/dm/fit-profiles",
+            post(dm_halos_api::dm_halos_analyze_handler),
+        )
+        .route("/api/dm/rar", post(dm_halos_api::dm_rar_handler))
+        .route(
+            "/api/dm/sparc-benchmarks",
+            get(dm_halos_api::dm_sparc_benchmarks_handler),
+        )
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
