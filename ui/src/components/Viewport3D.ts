@@ -1,4 +1,4 @@
-import { API_BASE } from '../api/client';
+import { API_BASE, type HostedSightlineEntry } from '../api/client';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 
@@ -276,6 +276,7 @@ export class Viewport3D {
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
+  private pendingLocalSurvey: { entries: HostedSightlineEntry[]; activeId: string | null } | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -407,6 +408,7 @@ export class Viewport3D {
       if (changed.has('activeObject') || changed.has('nativeSnapshots')) {
         const nextKey = this.objectReloadKey(state.activeObject);
         if (nextKey !== this.mountedKey) {
+          this.pendingLocalSurvey = null;
           this.mountedKey = nextKey;
           this.scheduleReload();
         }
@@ -416,11 +418,20 @@ export class Viewport3D {
         if (this.ignoreNextRaySync) {
           this.ignoreNextRaySync = false;
         } else {
+          const activeSid = store.getSelectedSightlineId();
+          const surveyMatch =
+            activeSid && this.pendingLocalSurvey
+              ? this.pendingLocalSurvey.entries.find((e) => e.id === activeSid) ?? null
+              : null;
           this.post({
             type: 'cgs-sync-ray',
+            sid: activeSid ?? undefined,
             impactB: state.ray.impactB,
             azimuthDeg: state.ray.azimuthDeg,
             inclinationDeg: state.ray.inclinationDeg,
+            ...(surveyMatch?.p0 && surveyMatch?.p1
+              ? { p0: surveyMatch.p0, p1: surveyMatch.p1, bKpc: surveyMatch.b_kpc }
+              : {}),
           });
         }
       }
@@ -747,9 +758,26 @@ export class Viewport3D {
       }
       this.pendingPartTypeLayers.clear();
     }
+    if (this.pendingLocalSurvey) {
+      this.post({
+        type: 'cgs-local-survey',
+        entries: this.pendingLocalSurvey.entries,
+        activeId: this.pendingLocalSurvey.activeId,
+      });
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
+  }
+
+  /** Forward Rayon-parallel local survey sightline endpoints to the 3D viewport. */
+  setLocalSurvey(entries: HostedSightlineEntry[], activeId: string | null = null): void {
+    this.pendingLocalSurvey = { entries, activeId };
+    this.post({
+      type: 'cgs-local-survey',
+      entries,
+      activeId,
+    });
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
