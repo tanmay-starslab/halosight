@@ -1,6 +1,6 @@
 cff-version: 1.2.0
-title: "Cosmic Gas Studio: Real-Time Multiphase Astrophysics Engine and Native Workstation"
-message: "If you use Cosmic Gas Studio in your research, please cite this software alongside the underlying simulation suites and CLOUDY c17.03 documented in USEOFDATA.md."
+title: "Cosmic Gas Studio: An Interactive Multi-Scale 3D Observatory and Synthetic Spectroscopy Workbench for Cosmological Hydrodynamic Simulations"
+message: "If you use Cosmic Gas Studio in your research, please cite this software and the accompanying JOSS/ApJS publication alongside the underlying simulation suites and CLOUDY photoionization tables documented in USEOFDATA.md."
 type: software
 version: "0.6.0"
 date-released: "2026-04-01"
@@ -11,21 +11,43 @@ authors:
   - family-names: "Singh"
     given-names: "Tanmay"
     email: "tsingh65@asu.edu"
-    affiliation: "Arizona State University (StarsLab)"
+    affiliation: "School of Earth and Space Exploration, Arizona State University"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"
 keywords:
   - astrophysics
   - circumgalactic-medium
   - interstellar-medium
   - intracluster-medium
   - intergalactic-medium
+  - cosmological-simulations
   - absorption-line-spectroscopy
   - voigt-profiles
   - cloudy
+  - photoionization
+  - bayesian-inference
   - voronoi-raytracing
+  - fast-radio-bursts
+  - lyman-alpha-radiative-transfer
+  - mhd-turbulence
+  - cosmic-rays
+  - chemical-evolution
+  - virtual-observatory
   - webgl2
   - rust
 abstract: >-
   Cosmic Gas Studio is a pure-Rust astrophysical compute engine (cgs-core),
-  Tokio/Axum workstation server (cgs-server), CLI (cgs-cli), and WebGL2 + Tauri 2.0
-  desktop application for interactive 3D volumetric exploration and exact 16-ion FP64
-  Voigt absorption-line spectroscopy across ISM, CGM, ICM, and IGM cosmic scales.
+  Tokio/Axum HTTP and WebSocket workstation server (cgs-server), headless CLI
+  (cgs-cli), and zero-framework TypeScript/WebGL2/WebGPU plus Tauri 2.0 desktop
+  observatory for interactive multi-scale 3D volumetric exploration and synthetic
+  multi-messenger spectroscopy across interstellar (ISM), circumgalactic (CGM),
+  intracluster (ICM), and intergalactic (IGM) regimes. Without compile-time
+  Python or C-extension dependencies, cgs-core unifies exact SALSA Voronoi
+  sightline ray-stepping, embedded CLOUDY c17.03/FG11 and c23.01/FG20 4D
+  ionization tables, FP64 Weideman Voigt synthesis and Levenberg-Marquardt
+  fitting, Bayesian MCMC and Skilling nested-sampling absorber inference, IGM
+  Lyman-alpha forest and 21 cm EoR power spectra, FRB Macquart tomography,
+  Lyman-alpha resonant Monte Carlo radiative transfer, 3D MHD Fast-LIC and
+  Faraday RM synthesis, multiphase outflow and dark-matter halo laboratories,
+  galactic chemical evolution, cosmic-ray transport, and IVOA VOTable/SAMP
+  interoperability across 11 hosted simulation suites (901 objects) and local
+  cosmological snapshots.

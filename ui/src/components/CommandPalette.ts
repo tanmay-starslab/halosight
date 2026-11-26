@@ -115,6 +115,8 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -122,6 +124,7 @@ export interface CommandPaletteActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
@@ -131,10 +134,17 @@ export interface CommandPaletteActions {
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenAgnSmbh?: () => void;
+  onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onToggleMacroRecording?: () => void;
+  onOpenAdaptiveLod?: () => void;
   onOpenLyaMcrt?: () => void;
+  onOpenPerfProfiler?: () => void;
+  onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -346,6 +356,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio',
+      'PhenomA h_c(f) vs LISA / NANOGrav 15-yr PTA / LVK O4, Peters (1964) inspiral, Final-Parsec hardening & NR recoil kick',
+      'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
+      31,
+      () => this.extraActions.onOpenGwSmbh?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Shocks, Jellyfish & X-Ray Cavities',
       '3D Rankine-Hugoniot Mach shocks (Kang+07), Gunn & Gott RPS lab & beta-model AGN cavities (4PV)',
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
@@ -499,6 +527,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'STARFORGE Sub-pc GMC & Star Formation Lab',
+      'Individual PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, N-PDF, alpha_vir, SFE(t) & starforge-tools',
+      'starforge gmc giant molecular cloud sub-pc au protostar parttype5 sink jets bipolar imf chabrier kroupa npdf column density virial alpha_vir sfe feedback hii begrudic grudic guszejnov gizmo',
+      32,
+      () => this.extraActions.onOpenStarforgeGmc?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Cosmic Ray Transport & Non-Thermal Feedback Studio',
       'Radial P_CR/P_th support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t_cool/t_ff & O VI / Mg II boost',
       'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
@@ -526,6 +563,33 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Adaptive Spatial LOD Studio (SVO & Brick Atlas)',
+      'Simulation-driven Sparse Voxel Octree, 18^3 ghost-apron bricks, empty-space skipping & 3D brick wireframe',
+      'adaptive spatial lod svo sparse voxel octree brick atlas ghost apron frustum streaming empty space skipping beer lambert vram hotspots wireframe',
+      32,
+      () => this.extraActions.onOpenAdaptiveLod?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Blind Absorption-Line Finder & BIC Voigt Fitter',
+      'VPFIT / linetools pipeline: sigma-clipped continuum, matched filter, doublet ranker & BIC auto-Voigt deblender',
+      'blind absorption line finder vpfit linetools continuum matched filter doublet redshift ranker bic voigt deblender mgii civ siiv ovi nv feii',
+      31,
+      () => this.extraActions.onOpenBlindFinder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Live Python & Jupyter Console Drawer',
+      '⇧⌘J / Ctrl+` — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
+      31,
+      () => this.extraActions.onToggleNotebookConsole?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
       'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
       'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
@@ -535,11 +599,56 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Performance & Memory Profiler Studio',
+      'Live RSS & Rayon telemetry, p50/p95 latency waterfall, Morton BVH benchmarks & streaming HDF5 planner',
+      'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
+      31,
+      () => this.extraActions.onOpenPerfProfiler?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IVOA TAP Observational Archive Collector & Galaxy–QSO Cross-Match',
+      'Query SIMBAD, VizieR, MAST (HST/COS, JWST), Gaia DR3 & NED via ADQL and cross-match rho [kpc] pairs',
+      'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
+      31,
+      () => this.extraActions.onOpenArchiveCollector?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'FRB Tomography, Macquart Relation & Missing Baryons',
       'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
       'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
+      'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
+      32,
+      () => this.extraActions.onOpenMacroRecorder?.('ipynb'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Macro Pipeline as Python (.py) Script',
+      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'python script export py cgs_client macro pipeline reproducible',
+      30,
+      () => this.extraActions.onOpenMacroRecorder?.('python'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Macro Recording (Start / Stop)',
+      'Start or stop background tracing of studio actions into the Python & Jupyter pipeline',
+      'macro record rec start stop toggle trace pipeline',
+      30,
+      () => this.extraActions.onToggleMacroRecording?.(),
     );
     this.pushItem(
       items,

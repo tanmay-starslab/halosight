@@ -22,9 +22,11 @@
 //! - [`io`]: Pure-Rust multi-format, multi-file shard discovery, FITS 2D/3D/4D cube parser,
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
+pub mod adaptive_svo;
 pub mod agn_smbh;
 pub mod atlas;
 pub mod bayesian_absorber;
+pub mod blind_finder;
 pub mod catalog;
 pub mod chem_evo;
 pub mod clipmap;
@@ -37,6 +39,7 @@ pub mod emissivity;
 pub mod environment;
 pub mod frb_tomography;
 pub mod galaxy_props;
+pub mod gw_smbh;
 pub mod hih2;
 pub mod igm_eor;
 pub mod io;
@@ -44,6 +47,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
 pub mod lya_mcrt;
+pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod morphology;
@@ -51,6 +55,7 @@ pub mod multisim_compare;
 pub mod nebular_sed;
 pub mod obs_benchmarks;
 pub mod outflows;
+pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
@@ -61,9 +66,11 @@ pub mod roi;
 pub mod selection;
 pub mod shocks;
 pub mod snapshot;
+pub mod starforge_gmc;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
+pub mod tap_archive;
 pub mod timeseries;
 pub mod vo_interop;
 pub mod voigt;
@@ -71,7 +78,14 @@ pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
+pub mod xrism_sz;
 
+pub use adaptive_svo::{
+    build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
+    GhostApronBrick, RefinementHotspot, RefinementMode, SelectedBrickEntry, SightlineRay,
+    SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode, SvoRaymarchResult, WireframeBrick3D,
+    BRICK_VRAM_BYTES_PER_VOXEL,
+};
 pub use agn_smbh::{
     bentz13_r_blr_days, bondi_hoyle_accretion, builtin_rm_anchors, compute_agn_scaling_and_feedback,
     compute_agn_sed, compute_blr_reverberation, compute_iccf, dust_sublimation_radius_pc,
@@ -97,6 +111,17 @@ pub use bayesian_absorber::{
     AbsorberPreset, BayesianInferRequest, BayesianInferResult, CornerPair2D, GenericNestedOutput,
     IonConstraint, IonPredictiveCheck, McmcDiagnostics, ModelCompareRequest, ModelComparisonResult,
     NestedEvidenceResult, ObsCensorFlag, ParameterPosterior, ParameterTrace, PriorBounds,
+};
+pub use blind_finder::{
+    auto_deblend_voigt, build_benchmark_spectrum, builtin_finder_presets, detect_absorption_lines,
+    estimate_continuum, format_blind_finder_apj_latex, format_blind_finder_csv,
+    identify_doublet_systems, inject_line_components, parse_blind_spectrum_text, run_blind_finder,
+    synthesize_active_sightline_spectrum, synthesize_flat_noise_spectrum, AutoDeblendRequest,
+    AutoDeblendResult, BenchmarkSpectrum, BicModelPoint, BlindFindRequest, BlindFindResult,
+    CandidateAbsorberSystem, ContinuumConfig, ContinuumEstimate, DeblendedComponent, DetectedLine,
+    DoubletRatioCheck, FinderExportPayload, FinderPresetInfo, MatchedFilterResult,
+    MatchedSystemLine, DEFAULT_CONTINUUM_POLY_ORDER, DEFAULT_DELTA_BIC_THRESHOLD,
+    DEFAULT_FILTER_SCALES_KMS, DEFAULT_MAX_BIC_COMPONENTS, DEFAULT_SIGMA_THRESH,
 };
 pub use catalog::{
     build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
@@ -184,6 +209,20 @@ pub use galaxy_props::{
     GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
     G_KPC_KMS2_PER_MSUN,
 };
+pub use gw_smbh::{
+    analyze_gw_smbh_binary, chirp_mass_msun, circular_gw_freq_hz, compute_hardening_evolution,
+    compute_recoil_and_counterpart, format_gw_smbh_apj_latex, format_gw_smbh_bibtex,
+    format_gw_smbh_csv, get_gw_smbh_benchmarks, gw_smbh_bibtex_refs, kormendy_ho_sigma_kms,
+    lisa_hn, lisa_sn_hz_inv, lvk_hn, lvk_sn_hz_inv, matched_filter_snr,
+    peters_coalescence_time_circular_s, peters_coalescence_time_s, phenoma_characteristic_strain,
+    phenoma_frequencies_hz, planck18_comoving_distance_mpc, planck18_e_z,
+    planck18_lookback_time_gyr, planck18_luminosity_distance_mpc, pta_hn, sgwb_hc,
+    symmetric_mass_ratio, EmLightcurvePoint, GwBenchmarksBundle, GwBibtexRef,
+    GwSmbhAnalysisRequest, GwSmbhAnalysisResult, GwSmbhPreset, GwSmbhPresetSpec,
+    HardeningSummary, HardeningTrackPoint, HorizonMapGrid, InspiralFreqPoint,
+    NanogravFreeSpectrumBin, PtaSgwbBenchmarkPoint, RecoilCounterpartSummary, StrainSpectrumPoint,
+    NANOGRAV15_A_YR,
+};
 pub use hih2::{
     cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
     cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
@@ -266,6 +305,15 @@ pub use lya_mcrt::{
     LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
     RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
 };
+pub use macro_recorder::{
+    build_demo_cgm_pipeline, compile_batch_plan, compile_ipynb, compile_python,
+    compute_pipeline_fingerprint, is_valid_py_ident, lift_parameters, py_float_literal,
+    py_string_literal, py_value_literal, safe_py_ident, stamp_pipeline, validate_pipeline,
+    BatchPlanResult, BatchSweepRequest, CompileOptions, CompiledNotebook, CompiledPython,
+    MacroParam, MacroParamKind, MacroPipeline, MacroStep, MacroStepKind, MacroValidationReport,
+    NotebookCellPreview, MACRO_SCHEMA_VERSION, MAX_BATCH_TARGETS, MAX_MACRO_STEPS,
+    NBFORMAT_MAJOR, NBFORMAT_MINOR,
+};
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
     detect_quenching_epoch, eddington_mdot_msun_yr, parse_sublink_json,
@@ -299,6 +347,14 @@ pub use outflows::{
     ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
     OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
     ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
+};
+pub use perf_accel::{
+    brute_force_column_projection, brute_force_ray_query, clamp_benchmark_cells,
+    fft1d_radix2_inplace, inspect_hdf5_streaming_plan, morton3d_decode, morton3d_encode,
+    morton3d_from_pos, ray_aabb_hit, rayon_thread_count, run_engine_benchmark, ApiFamily,
+    BenchmarkReport, BenchmarkStage, BvhNode, EndpointFamilyLatency, EndpointLatencyTracker,
+    FieldRamPlan, Hdf5StreamingPlan, MortonBvhIndex, StreamingPlanRequest, DEFAULT_BVH_LEAF_SIZE,
+    MAX_BENCHMARK_CELLS, MIN_BENCHMARK_CELLS, MORTON3D_MAX_COORD,
 };
 pub use phase_space::{
     analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,
@@ -343,6 +399,19 @@ pub use shocks::{
     ShockAnalysisResult, ShockSpectrumBin, SyntheticCavitySpec, XrayCavityRequest,
     XrayCavityResult,
 };
+pub use starforge_gmc::{
+    analyze_starforge_gmc, au_to_pc, builtin_starforge_presets, chabrier2005_pdf,
+    chabrier2005_unnorm, compute_npdf_analysis, crossing_time_myr,
+    default_starforge_schema_inspection, find_starforge_preset, format_gmc_length,
+    format_starforge_apj_latex, format_starforge_bibtex, format_starforge_csv, freefall_time_myr,
+    inspect_starforge_schema, jeans_mass_msun, kroupa2001_pdf, kroupa2001_unnorm,
+    ks_test_against_imf, molecular_sound_speed_kms, pc_to_au, sigma_1d_from_virial,
+    starforge_data_guide, starforge_scale_ladder, virial_parameter, FeedbackBudget,
+    FeedbackChannel, GmcColumnMap, ImfAnalysis, ImfBin, NpdfAnalysis, NpdfBin, ProtostarStage,
+    ScaleLadderTier, SfeTimePoint, StarforgeAnalyzeRequest, StarforgeAnalyzeResult,
+    StarforgeCloudPreset, StarforgeDataGuide, StarforgePresetId, StarforgeSchemaInspection,
+    StarforgeSinkParticle, VirialStateSummary, G_PC_KMS2_PER_MSUN, PC_TO_AU,
+};
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
     load_multifile_subvolume, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
@@ -363,6 +432,18 @@ pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
     XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
     XraySynthesisConfig,
+};
+pub use xrism_sz::{
+    analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,
+    compute_xrism_sz_hydrostatic, format_xrism_sz_apj_latex, format_xrism_sz_csv,
+    get_xrism_sz_benchmarks, icm_sound_speed_kms, integrate_compton_y_los, ln_gamma,
+    non_thermal_pressure_fraction, polytropic_hydrostatic_profile, synthesize_xrism_fe_k_spectrum,
+    ClusterScalingPoint, HydrostaticBiasBenchmark, ScalingRelationBandPoint,
+    XrismBenchmarksBundle, XrismBibtexRef, XrismClusterPreset, XrismClusterPresetSpec,
+    XrismFeLineInfo, XrismRadialProfileBin, XrismSpectrumRequest, XrismSpectrumResult,
+    XrismSzHydrostaticRequest, XrismSzHydrostaticResult, XrismTurbulenceBenchmark,
+    FE25_W_KEV, FE25_X_KEV, FE25_Y_KEV, FE25_Z_KEV, FE26_LYA1_KEV, FE26_LYA2_KEV,
+    XRISM_RESOLVE_FWHM_EV,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
