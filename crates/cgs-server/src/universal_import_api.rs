@@ -1,0 +1,353 @@
+//! Axum HTTP handlers for Wave 50B (Issue #201 — Universal Multi-Code Simulation
+//! Auto-Importer & Live Schema Mapper):
+//! - `GET /api/import/formats`: Supported simulation codes, extensions, unit presets & 1-click demos.
+//! - `POST /api/import/inspect`: Auto-detect format, discover columns, infer units & return live
+//!   pre-load `log10 n_H` / `log10 T` histograms + suggested `SchemaMapping`.
+//! - `POST /api/import/load`: Apply user-confirmed `SchemaMapping` + `UnitConversionSpec`,
+//!   build validated `GasSnapshot`, and install it live into the active 3D Studio session.
+
+use crate::AppState;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::snapshot::SnapshotMeta;
+use cgs_core::universal_import::{
+    convert_to_gas_snapshot, import_formats_catalog, inspect_parsed_dataset,
+    load_demo_raw_dataset, parse_dataset_bytes, parse_dataset_path, suggest_schema_mapping,
+    ImportDiagnostics, ParsedRawDataset, SchemaMapping, UnitConversionSpec, UniversalImportError,
+};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Request payload for `POST /api/import/inspect`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ImportInspectRequest {
+    #[serde(default)]
+    pub demo_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_text: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub mapping_override: Option<SchemaMapping>,
+    #[serde(default)]
+    pub units_override: Option<UnitConversionSpec>,
+}
+
+/// Request payload for `POST /api/import/load`.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ImportLoadRequest {
+    #[serde(default)]
+    pub demo_id: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub content_text: Option<String>,
+    #[serde(default)]
+    pub content_base64: Option<String>,
+    #[serde(default)]
+    pub mapping: Option<SchemaMapping>,
+    #[serde(default)]
+    pub units: Option<UnitConversionSpec>,
+    #[serde(default)]
+    pub dataset_name: Option<String>,
+}
+
+/// Response payload returned by `POST /api/import/load`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportLoadResponse {
+    pub status: String,
+    pub source: String,
+    pub snapshot_version: u64,
+    pub kdtree_build_ms: f64,
+    pub inferred_scale: String,
+    pub meta: SnapshotMeta,
+    pub diagnostics: ImportDiagnostics,
+}
+
+fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, UniversalImportError> {
+    let trimmed = raw.trim();
+    let b64 = match trimmed.split_once(";base64,") {
+        Some((_, rest)) => rest,
+        None => trimmed,
+    };
+    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in b64.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val: u32 = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Invalid base64 byte: 0x{b:02x}"
+                )));
+            }
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_raw_dataset(
+    demo_id: Option<&str>,
+    path: Option<&str>,
+    filename: Option<&str>,
+    content_text: Option<&str>,
+    content_base64: Option<&str>,
+) -> Result<(ParsedRawDataset, String), UniversalImportError> {
+    if let Some(demo) = demo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let raw = load_demo_raw_dataset(demo)?;
+        return Ok((raw, format!("universal-demo://{demo}")));
+    }
+    if let Some(b64) = content_base64.map(str::trim).filter(|s| !s.is_empty()) {
+        let bytes = decode_base64_payload(b64)?;
+        let fname = filename.map(str::trim).filter(|s| !s.is_empty());
+        let raw = parse_dataset_bytes(&bytes, fname)?;
+        return Ok((
+            raw,
+            format!("universal-upload://{}", fname.unwrap_or("binary-upload")),
+        ));
+    }
+    if let Some(text) = content_text.filter(|s| !s.trim().is_empty()) {
+        let fname = filename.map(str::trim).filter(|s| !s.is_empty());
+        let raw = parse_dataset_bytes(text.as_bytes(), fname)?;
+        return Ok((
+            raw,
+            format!("universal-upload://{}", fname.unwrap_or("text-upload")),
+        ));
+    }
+    if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(p);
+        let raw = parse_dataset_path(&pb)?;
+        return Ok((raw, p.to_string()));
+    }
+    Err(UniversalImportError::InvalidFormat(
+        "Provide one of demo_id, path, content_text, or content_base64".into(),
+    ))
+}
+
+/// `GET /api/import/formats`
+pub async fn import_formats_handler() -> Response {
+    Json(import_formats_catalog()).into_response()
+}
+
+/// `POST /api/import/inspect`
+pub async fn import_inspect_handler(Json(req): Json<ImportInspectRequest>) -> Response {
+    let res = tokio::task::spawn_blocking(move || {
+        let (raw, _src) = resolve_raw_dataset(
+            req.demo_id.as_deref(),
+            req.path.as_deref(),
+            req.filename.as_deref(),
+            req.content_text.as_deref(),
+            req.content_base64.as_deref(),
+        )?;
+        inspect_parsed_dataset(&raw, req.mapping_override.as_ref(), req.units_override.as_ref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Import inspect task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/import/load`
+pub async fn import_load_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ImportLoadRequest>,
+) -> Response {
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<ImportLoadResponse, UniversalImportError> {
+        let (raw, source) = resolve_raw_dataset(
+            req.demo_id.as_deref(),
+            req.path.as_deref(),
+            req.filename.as_deref(),
+            req.content_text.as_deref(),
+            req.content_base64.as_deref(),
+        )?;
+        let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+        let mapping = req
+            .mapping
+            .unwrap_or_else(|| suggest_schema_mapping(&col_names));
+        let units = req.units.unwrap_or_else(|| raw.inferred_units.clone());
+
+        let (mut snapshot, diagnostics) =
+            convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
+        snapshot.apply_eeos_cold_phase();
+
+        let open_resp = state_clone.load_snapshot_blocking(snapshot, source.clone());
+        let snapshot_version = state_clone.current_snapshot_version();
+
+        Ok(ImportLoadResponse {
+            status: "ok".into(),
+            source,
+            snapshot_version,
+            kdtree_build_ms: open_resp.kdtree_build_ms,
+            inferred_scale: diagnostics.inferred_scale.clone(),
+            meta: open_resp.meta,
+            diagnostics,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Import load task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn assert_json_all_finite(val: &serde_json::Value, path: &str) {
+        match val {
+            serde_json::Value::Number(n) => {
+                if let Some(f) = n.as_f64() {
+                    assert!(f.is_finite(), "Non-finite number at {path}: {f}");
+                }
+            }
+            serde_json::Value::String(s) => {
+                assert!(
+                    s != "NaN" && s != "Infinity" && s != "-Infinity",
+                    "Non-finite string at {path}: {s}"
+                );
+            }
+            serde_json::Value::Array(arr) => {
+                for (i, item) in arr.iter().enumerate() {
+                    assert_json_all_finite(item, &format!("{path}[{i}]"));
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (k, v) in map {
+                    assert_json_all_finite(v, &format!("{path}.{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn test_universal_import_endpoints_and_live_session_load() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            std::env::temp_dir().join("cgs-w50b-universal-import-test"),
+        );
+        let app = build_router(state.clone());
+
+        // 1. GET /api/import/formats
+        let req_fmt = Request::builder()
+            .method("GET")
+            .uri("/api/import/formats")
+            .body(Body::empty())
+            .unwrap();
+        let resp_fmt = app.clone().oneshot(req_fmt).await.unwrap();
+        assert_eq!(resp_fmt.status(), StatusCode::OK);
+        let body_fmt = resp_fmt.into_body().collect().await.unwrap().to_bytes();
+        let json_fmt: serde_json::Value = serde_json::from_slice(&body_fmt).unwrap();
+        assert_json_all_finite(&json_fmt, "formats");
+        assert!(json_fmt["supported_formats"].as_array().unwrap().len() >= 7);
+        assert_eq!(json_fmt["demo_fixtures"].as_array().unwrap().len(), 6);
+
+        // 2. POST /api/import/inspect across SWIFT, RAMSES, and Tipsy demos
+        for demo_id in ["swift_eagle", "ramses_disk", "tipsy_changa", "enzo_filament", "gadget4_arepo", "astropy_ecsv"] {
+            let req_insp = Request::builder()
+                .method("POST")
+                .uri("/api/import/inspect")
+                .header("content-type", "application/json")
+                .body(Body::from(format!(r#"{{"demo_id":"{demo_id}"}}"#)))
+                .unwrap();
+            let resp_insp = app.clone().oneshot(req_insp).await.unwrap();
+            assert_eq!(resp_insp.status(), StatusCode::OK, "inspect failed for {demo_id}");
+            let body_insp = resp_insp.into_body().collect().await.unwrap().to_bytes();
+            let json_insp: serde_json::Value = serde_json::from_slice(&body_insp).unwrap();
+            assert_json_all_finite(&json_insp, &format!("inspect.{demo_id}"));
+            assert!(json_insp["row_count"].as_u64().unwrap() >= 1_000);
+            assert!(!json_insp["discovered_columns"].as_array().unwrap().is_empty());
+            assert!(!json_insp["diagnostics"]["log_nh_hist"]["counts"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+        }
+
+        // 3. POST /api/import/load installs snapshot live into AppState + supports immediate raycast!
+        let v_before = state.current_snapshot_version();
+        let req_load = Request::builder()
+            .method("POST")
+            .uri("/api/import/load")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"demo_id":"swift_eagle"}"#))
+            .unwrap();
+        let resp_load = app.clone().oneshot(req_load).await.unwrap();
+        assert_eq!(resp_load.status(), StatusCode::OK);
+        let body_load = resp_load.into_body().collect().await.unwrap().to_bytes();
+        let json_load: serde_json::Value = serde_json::from_slice(&body_load).unwrap();
+        assert_json_all_finite(&json_load, "load.swift_eagle");
+        assert_eq!(json_load["status"].as_str(), Some("ok"));
+        assert!(json_load["snapshot_version"].as_u64().unwrap() > v_before);
+        assert!(state.loaded.read().unwrap().is_some());
+
+        // 4. Verify uploaded CSV text works end-to-end through /api/import/inspect and /api/import/load
+        let csv_payload = serde_json::json!({
+            "filename": "custom_clouds.csv",
+            "content_text": "x,y,z,vx,vy,vz,n_H,T_K,mass,Z\n-15,10,-5,40,-20,10,0.02,15000,1e5,0.6\n20,-12,8,-35,25,-5,0.004,450000,5e5,0.2\n"
+        });
+        let req_csv = Request::builder()
+            .method("POST")
+            .uri("/api/import/load")
+            .header("content-type", "application/json")
+            .body(Body::from(csv_payload.to_string()))
+            .unwrap();
+        let resp_csv = app.oneshot(req_csv).await.unwrap();
+        assert_eq!(resp_csv.status(), StatusCode::OK);
+        let body_csv = resp_csv.into_body().collect().await.unwrap().to_bytes();
+        let json_csv: serde_json::Value = serde_json::from_slice(&body_csv).unwrap();
+        assert_json_all_finite(&json_csv, "load.custom_csv");
+        assert_eq!(json_csv["diagnostics"]["num_gas_cells"].as_u64(), Some(2));
+    }
+}

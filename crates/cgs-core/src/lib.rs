@@ -57,6 +57,7 @@ pub mod snapshot;
 pub mod stretch;
 pub mod survey;
 pub mod timeseries;
+pub mod universal_import;
 pub mod vo_interop;
 pub mod voigt;
 pub mod voigt_fit;
@@ -298,6 +299,20 @@ pub use timeseries::{
     TimeSeriesFrameResponse, TimeSeriesManifestResponse, TimeSeriesMetricTrack,
     TimeSeriesOpenRequest, TimeSeriesPreset, TimeSeriesSequence, TimeSeriesSession, TimeSeriesView,
     DEFAULT_GRID_SIZE, DEFAULT_MAX_CACHED_FRAMES, MAX_CACHED_FRAMES, MIN_CACHED_FRAMES,
+};
+pub use universal_import::{
+    apply_inferred_units_from_strings, convert_to_gas_snapshot, detect_dataset_format,
+    generate_demo_fixture_bytes, import_formats_catalog, infer_cosmic_scale,
+    inspect_parsed_dataset, internal_energy_to_temp_k, load_demo_raw_dataset, parse_astropy_ecsv,
+    parse_dataset_bytes, parse_dataset_path, parse_delimited_table, parse_enzo_dataset,
+    parse_gadget_swift_json, parse_ramses_dataset, parse_ramses_info, parse_tipsy_binary,
+    rho_cgs_to_nh_cm3, sniff_tipsy_header, suggest_schema_mapping, temp_k_to_internal_energy_cgs,
+    write_tipsy_binary, BFieldUnit, DatasetFormat, DemoFixtureInfo, DensityUnit, DiscoveredColumn,
+    FormatDetectionResult, Histogram1D, ImportDiagnostics, ImportFormatsCatalog,
+    ImportInspectionReport, LengthUnit, MassUnit, MetallicityUnit, ParsedRawDataset,
+    RamsesInfoHeader, SchemaMapping, SupportedFormatInfo, ThermalUnit, TipsyDarkParticle,
+    TipsyGasParticle, TipsyHeader, TipsyStarParticle, UnitConversionSpec, UnitPreset,
+    UnitPresetInfo, UniversalImportError, VelocityUnit,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,

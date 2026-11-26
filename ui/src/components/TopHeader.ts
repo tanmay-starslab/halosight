@@ -61,6 +61,7 @@ export interface TopHeaderActions {
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenUniversalImporter?: () => void;
   onOpenIonZoom?: () => void;
 }
 
@@ -156,6 +157,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
                 <span class="menu-kbd">⌘O</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-universal-importer">
+                <span>Universal Multi-Code Importer…</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster…</span>
@@ -369,6 +373,9 @@ export class TopHeader {
 
                   <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Universal Multi-Code Simulation Importer</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
                     </button>
@@ -1071,6 +1078,9 @@ export class TopHeader {
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-universal-importer':
+        this.actions.onOpenUniversalImporter?.();
         break;
       case 'help-docs':
       case 'help-about':

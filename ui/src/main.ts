@@ -38,6 +38,7 @@ import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { UniversalImporterModal } from './components/UniversalImporterModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -910,6 +911,7 @@ function bootstrap(): void {
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
+  let openUniversalImporter = (_demoId?: string): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -963,6 +965,7 @@ function bootstrap(): void {
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenUniversalImporter: () => openUniversalImporter(),
   });
 
   const showToast = createToastController(root);
@@ -1034,6 +1037,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const universalImporterModal = new UniversalImporterModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -1588,6 +1594,9 @@ function bootstrap(): void {
         case 'remote_compute':
           openRemoteCompute();
           return { ok: true, lab, opened: 'Remote SSH & HPC Cluster Compute' };
+        case 'universal_importer':
+          openUniversalImporter();
+          return { ok: true, lab, opened: 'Universal Multi-Code Simulation Importer' };
         case 'vo_interop': {
           const validVoTabs: ReadonlySet<VoInteropTabId> = new Set([
             'votable',
@@ -2149,6 +2158,12 @@ function bootstrap(): void {
     close: (opts) => remoteComputeModal.close(opts),
   });
   modalManager.register({
+    id: 'universalImporter',
+    el: universalImporterModal.el,
+    isOpen: () => universalImporterModal.isOpen(),
+    close: (opts) => universalImporterModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2237,6 +2252,10 @@ function bootstrap(): void {
 
   openRemoteCompute = () => {
     modalManager.open('remoteCompute', () => remoteComputeModal.open());
+  };
+
+  openUniversalImporter = (demoId?: string) => {
+    modalManager.open('universalImporter', () => universalImporterModal.open(demoId));
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2844,6 +2863,7 @@ function bootstrap(): void {
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onOpenUniversalImporter: () => openUniversalImporter(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3139,6 +3159,7 @@ function bootstrap(): void {
     igmEorModal.el,
     outflowsLabModal.el,
     remoteComputeModal.el,
+    universalImporterModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
