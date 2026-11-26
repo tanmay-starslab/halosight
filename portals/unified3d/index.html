@@ -1802,6 +1802,34 @@
     border-color: rgba(24, 24, 27, 0.16);
     background: rgba(24, 24, 27, 0.04);
   }
+  .v3d-quality-status {
+    margin-top: 6px;
+    padding: 5px 8px;
+    border-radius: 7px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    color: var(--cgs-ink);
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    font-variant-numeric: tabular-nums;
+  }
+  .v3d-quality-status[data-stars-mode="real"] {
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+  }
+  [data-theme="light"] .v3d-quality-status {
+    background: rgba(24, 24, 27, 0.045);
+    border-color: rgba(24, 24, 27, 0.12);
+    color: #27272a;
+  }
+  [data-theme="light"] .v3d-quality-status[data-stars-mode="real"] {
+    background: var(--cgs-gold-bg);
+    border-color: var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+  }
   .v3d-cvd-pill {
     display: inline-flex;
     align-items: center;
@@ -1986,6 +2014,17 @@
       <span class="drawer-title"><span class="drawer-title-dot"></span>3D Controls <span id="v3d-cvd-pill" class="v3d-cvd-pill" hidden>Cividis CVD</span></span>
       <button type="button" class="drawer-close-btn" id="pill-close-drawer" title="Close Controls (Esc)" aria-label="Close 3D controls">×</button>
     </div>
+    <section id="v3d-quality-card" class="v3d-superres-card" aria-label="Volume Resolution and Stellar Source">
+      <div class="v3d-superres-head">
+        <span class="v3d-superres-title">Volume Quality &amp; Stars</span>
+        <span class="v3d-superres-hint" id="v3d-quality-res-hint">256^3 x 5 LOD</span>
+      </div>
+      <div class="v3d-render-seg" id="v3d-res-toggle" role="group" aria-label="Local voxel grid resolution" hidden>
+        <button type="button" class="v3d-render-btn" data-v3d-local-res="256" aria-pressed="false" title="Web-parity 256^3 voxels per LOD level (L0-L4, S0-S4)">256³ High-Res</button>
+        <button type="button" class="v3d-render-btn" data-v3d-local-res="128" aria-pressed="false" title="Fast 128^3 voxels per LOD level for lower-memory hosts">128³ Fast</button>
+      </div>
+      <div class="v3d-quality-status" id="v3d-stars-source-badge" data-stars-mode="loading" role="status" aria-live="polite">Loading volume metadata...</div>
+    </section>
     <section id="v3d-superres-card" class="v3d-superres-card" aria-label="Exact Voronoi Inspector" hidden>
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Exact Voronoi Inspector</span>
@@ -2572,6 +2611,83 @@ const superresOpacityRowEl = document.getElementById("v3d-superres-opacity-row")
 const superresOpacityInput = document.getElementById("v3d-superres-opacity");
 const superresOpacityValEl = document.getElementById("v3d-superres-opacity-val");
 const renderModeButtons = Array.from(document.querySelectorAll("[data-v3d-render-mode]"));
+const qualityResHintEl = document.getElementById("v3d-quality-res-hint");
+const resToggleRowEl = document.getElementById("v3d-res-toggle");
+const resToggleButtons = Array.from(document.querySelectorAll("[data-v3d-local-res]"));
+const starsSourceBadgeEl = document.getElementById("v3d-stars-source-badge");
+
+function formatStarCountCompact(n) {
+  const num = Number(n) || 0;
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 1_000) return `${Math.round(num / 1_000)}k`;
+  return String(num);
+}
+
+let activeLocalGridN = Number(qs.get("n") || 0) || null;
+
+function syncVolumeQualityCard(manifest) {
+  const gal = manifest?.galaxy || {};
+  const gridN = Number(gal.grid_n || manifest?.levels?.L0?.n || activeLocalGridN || 256);
+  const lodLevels = Number(gal.lod_levels || (Array.isArray(manifest?.gas?.levels) ? manifest.gas.levels.length : 5));
+  const numStars = Number(gal.num_stars || 0);
+  const hasRealStars = Boolean(gal.has_real_stars) && numStars > 0;
+  activeLocalGridN = gridN;
+
+  if (qualityResHintEl) {
+    qualityResHintEl.textContent = `${gridN}^3 x ${lodLevels} LOD`;
+  }
+  if (resToggleRowEl) {
+    resToggleRowEl.hidden = mode !== "local";
+  }
+  for (const btn of resToggleButtons) {
+    const val = Number(btn.dataset.v3dLocalRes);
+    const active = val === gridN;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  }
+  if (starsSourceBadgeEl) {
+    if (mode === "local") {
+      if (hasRealStars) {
+        starsSourceBadgeEl.dataset.starsMode = "real";
+        starsSourceBadgeEl.textContent = `Real PartType4 (${formatStarCountCompact(numStars)} stars) | ${gridN}^3 x ${lodLevels} LOD`;
+      } else {
+        starsSourceBadgeEl.dataset.starsMode = "proxy";
+        starsSourceBadgeEl.textContent = `Gas Proxy (no PartType4 in cutout) | ${gridN}^3 x ${lodLevels} LOD`;
+      }
+    } else {
+      starsSourceBadgeEl.dataset.starsMode = "real";
+      starsSourceBadgeEl.textContent = `Hosted Stars | ${gridN}^3 x ${lodLevels} LOD`;
+    }
+  }
+  return { gridN, lodLevels, numStars, hasRealStars };
+}
+
+function switchLocalResolution(nextN) {
+  if (mode !== "local") return;
+  const targetN = nextN === 128 ? 128 : 256;
+  if (targetN === activeLocalGridN) return;
+  postToParent({ type: "cgs:local-res-changed", n: targetN });
+  const nextUrl = new URL(location.href);
+  nextUrl.searchParams.set("n", String(targetN));
+  nextUrl.searchParams.set("drawer", drawerOpen ? "1" : "0");
+  nextUrl.searchParams.set("theme", document.documentElement.dataset.theme || "dark");
+  if (viewer?.species) nextUrl.searchParams.set("species", String(viewer.species));
+  nextUrl.searchParams.set("impactB", String(app.customRay.impactB));
+  nextUrl.searchParams.set("azimuthDeg", String(app.customRay.azimuthDeg));
+  nextUrl.searchParams.set("inclinationDeg", String(app.customRay.inclinationDeg));
+  nextUrl.searchParams.set("_v", String(Date.now()));
+  disposeStage();
+  location.replace(nextUrl.toString());
+}
+
+for (const btn of resToggleButtons) {
+  btn.addEventListener("click", () => {
+    const targetN = Number(btn.dataset.v3dLocalRes);
+    if (targetN === 128 || targetN === 256) {
+      switchLocalResolution(targetN);
+    }
+  });
+}
 
 /* ===== Wave 18 / 21B: Exact Local Voronoi Inspector (1:1 Aligned with WebGL2 Clipmap) ===== */
 const SUPERRES_SETTLE_MS = 150;
@@ -7387,12 +7503,16 @@ app.loadHostedCatalog().finally(() => {
     attachDopplerRay3DLayer(v);
     attachCanvasAimPicker(v);
     const galMeta = v.manifest?.galaxy;
+    const qualityMeta = syncVolumeQualityCard(v.manifest);
     const hasRawParticles =
       mode === "local" &&
       Boolean(galMeta?.has_raw_particles) &&
       Number(galMeta?.num_cells || 0) > 0 &&
       !galMeta?.is_fits_grid;
     syncVoronoiCardAvailability(hasRawParticles);
+    if (qs.get("drawer") === "1") {
+      setDrawerOpen(true, { silent: true });
+    }
     populateCompareFieldOptions(v);
     attachSuperresCameraHooks(v);
     if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
@@ -7459,6 +7579,10 @@ app.loadHostedCatalog().finally(() => {
       voronoiCapable: voronoiInspectorAvailable,
       snapshot: v.manifest?.galaxy?.subhalo_id ?? (qs.get("object_id") || "local-hdf5"),
       halfKpc: h0 ?? app.halfKpc,
+      gridN: qualityMeta.gridN,
+      lodLevels: qualityMeta.lodLevels,
+      hasRealStars: qualityMeta.hasRealStars,
+      numStars: qualityMeta.numStars,
     });
   }).catch((err) => {
     if (!cancelled) {
@@ -7693,6 +7817,11 @@ window.addEventListener("message", (ev) => {
       if (dopplerRayState.enabled) {
         rebuildDopplerRayGeometry({ triggerRender: true });
       }
+    }
+  } else if (msg.type === "cgs:set-local-resolution") {
+    const nVal = Number(msg.n);
+    if (nVal === 128 || nVal === 256) {
+      switchLocalResolution(nVal);
     }
   } else if (msg.type === "cgs-reload-manifest") {
     const nextUrl = new URL(location.href);

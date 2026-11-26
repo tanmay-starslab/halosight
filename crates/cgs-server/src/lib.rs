@@ -3,9 +3,11 @@
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod compare_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod interop_api;
+pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
@@ -672,6 +674,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
+        .route(
+            "/api/tng/search-fields",
+            get(tng_api::tng_search_fields_handler),
+        )
         .route("/api/tng/verify-key", post(tng_api::tng_verify_key_handler))
         .route("/api/tng/search", post(tng_api::tng_search_handler))
         .route(
@@ -733,12 +739,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
         .route("/api/vo/citations", post(vo_api::vo_citations_handler))
         .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
+        .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
+        .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
+        .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
         .route("/api/volume/compare", post(volume_compare_handler))
+        .route("/api/compare/multisim", post(compare_api::multisim_compare_handler))
+        .route("/api/compare/multi-sim", post(compare_api::multisim_compare_handler))
+        .route("/api/compare/dual-volume", post(compare_api::dual_volume_compare_handler))
         .route(
             "/api/volume/multilevel",
             get(volume_multilevel_get_handler).post(volume_multilevel_post_handler),
