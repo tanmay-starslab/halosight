@@ -1,4 +1,21 @@
 import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
+import {
+  cleanTngApiKey,
+  getTngSessionApiKey,
+  isTngRememberSessionEnabled,
+  setTngRememberSessionEnabled,
+  setTngSessionApiKey,
+  subscribeTngSessionApiKey,
+} from '../state/tngKey';
+
+export {
+  cleanTngApiKey,
+  getTngSessionApiKey,
+  isTngRememberSessionEnabled,
+  setTngRememberSessionEnabled,
+  setTngSessionApiKey,
+  subscribeTngSessionApiKey,
+};
 import type {
   CosmicObject,
   EmissionLineId,
@@ -3413,17 +3430,48 @@ export interface TngFetchTreeResponse {
   elapsed_ms: number;
 }
 
+export interface TngVerifyKeyResponse {
+  valid: boolean;
+  key_source: 'session' | 'server' | 'none' | string;
+  simulation_count: number;
+  sample_simulations: string[];
+  status_code: number;
+  detail: string;
+  elapsed_ms: number;
+}
+
 function buildTngHeaders(apiKey?: string): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  const trimmed = apiKey?.trim();
-  if (trimmed) {
-    headers['X-TNG-API-Key'] = trimmed;
+  const raw = apiKey !== undefined ? apiKey : (getTngSessionApiKey() ?? '');
+  const cleaned = cleanTngApiKey(raw);
+  if (cleaned) {
+    headers['X-TNG-API-Key'] = cleaned;
+  } else if (raw.trim()) {
+    // Pass raw trimmed value when non-empty ASCII so server can report format error explicitly
+    const asciiSafe = raw.trim().replace(/[^\x20-\x7e]/g, '');
+    if (asciiSafe) {
+      headers['X-TNG-API-Key'] = asciiSafe;
+    }
   }
   return headers;
 }
 
 async function parseTngError(res: Response): Promise<string> {
   return readApiError(res);
+}
+
+/**
+ * Live-verify the provided (or server-configured) IllustrisTNG API key via `POST /api/tng/verify-key`.
+ */
+export async function verifyTngApiKey(apiKey?: string): Promise<TngVerifyKeyResponse> {
+  const res = await fetch(`${API_BASE}/api/tng/verify-key`, {
+    method: 'POST',
+    headers: buildTngHeaders(apiKey),
+  });
+  if (!res.ok) {
+    throw new Error(await parseTngError(res));
+  }
+  return (await res.json()) as TngVerifyKeyResponse;
 }
 
 /**
