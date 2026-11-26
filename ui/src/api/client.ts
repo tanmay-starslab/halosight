@@ -2608,3 +2608,283 @@ export async function exportSpectrumFile(
   const blob = await res.blob();
   return { blob, filename };
 }
+
+export interface AzimuthalBin {
+  phi_lo: number;
+  phi_hi: number;
+  n_rays: number;
+  n_detected: number;
+  median_log_n: number | null;
+  p25_log_n: number | null;
+  p75_log_n: number | null;
+  fc: number;
+  fc_lo68: number;
+  fc_hi68: number;
+}
+
+export interface AzimuthalProfileResult {
+  threshold: number;
+  total_rays: number;
+  bins: AzimuthalBin[];
+  major_n_rays: number;
+  minor_n_rays: number;
+  major_median: number | null;
+  minor_median: number | null;
+  delta_log_n: number | null;
+  major_fc: number;
+  major_fc_lo68: number;
+  major_fc_hi68: number;
+  minor_fc: number;
+  minor_fc_lo68: number;
+  minor_fc_hi68: number;
+  mann_whitney_u: number;
+  mann_whitney_z: number;
+  p_value: number;
+}
+
+/**
+ * Fold any sky-plane azimuthal angle (deg) into [0, 90] where
+ * 0 deg = major axis (disk plane) and 90 deg = minor axis (bipolar outflow).
+ */
+export function foldAzimuthDeg(azDeg: number): number {
+  if (!Number.isFinite(azDeg)) return 0;
+  let a = ((azDeg % 180) + 180) % 180;
+  if (a > 90) a = 180 - a;
+  return Math.max(0, Math.min(90, a));
+}
+
+function erfcNonnegLocal(x: number): number {
+  if (!Number.isFinite(x) || x <= 0) return 1;
+  if (x > 27) return 0;
+  const t = 1 / (1 + 0.3275911 * x);
+  const poly =
+    t *
+    (0.254829592 +
+      t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+  return Math.max(0, Math.min(1, poly * Math.exp(-x * x)));
+}
+
+function wilsonCi68Local(k: number, n: number): [number, number] {
+  if (!(n > 0)) return [0, 0];
+  const p = Math.max(0, Math.min(n, k)) / n;
+  const denom = 1 + 1 / n;
+  const center = (p + 1 / (2 * n)) / denom;
+  const rad = Math.sqrt(Math.max(0, (p * (1 - p)) / n + 1 / (4 * n * n)));
+  const half = rad / denom;
+  return [Math.max(0, Math.min(1, center - half)), Math.max(0, Math.min(1, center + half))];
+}
+
+function linearSortedQuantileLocal(sorted: number[], q: number): number {
+  if (sorted.length === 0) return 0;
+  if (sorted.length === 1) return sorted[0];
+  const pos = Math.max(0, Math.min(1, q)) * (sorted.length - 1);
+  const lo = Math.floor(pos);
+  const hi = Math.min(sorted.length - 1, lo + 1);
+  return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+}
+
+function mannWhitneyMinorVsMajorLocal(
+  minor: number[],
+  major: number[],
+): { u: number; z: number; p: number } {
+  const n1 = minor.length;
+  const n2 = major.length;
+  if (n1 === 0 || n2 === 0) return { u: 0, z: 0, p: 1 };
+  const nTotal = n1 + n2;
+  const combined: Array<{ v: number; isMinor: boolean }> = [];
+  for (const v of minor) combined.push({ v, isMinor: true });
+  for (const v of major) combined.push({ v, isMinor: false });
+  combined.sort((a, b) => a.v - b.v);
+
+  let rankSumMinor = 0;
+  let tieTerm = 0;
+  let i = 0;
+  while (i < nTotal) {
+    let j = i + 1;
+    while (j < nTotal && Math.abs(combined[j].v - combined[i].v) <= 1e-12) j++;
+    const avgRank = 0.5 * (i + 1 + j);
+    const runLen = j - i;
+    if (runLen > 1) tieTerm += runLen * runLen * runLen - runLen;
+    for (let k = i; k < j; k++) {
+      if (combined[k].isMinor) rankSumMinor += avgRank;
+    }
+    i = j;
+  }
+
+  const u1 = Math.max(0, Math.min(n1 * n2, rankSumMinor - 0.5 * n1 * (n1 + 1)));
+  const mu = 0.5 * n1 * n2;
+  if (nTotal <= 1) return { u: u1, z: 0, p: 1 };
+  const varU = ((n1 * n2) / 12) * (nTotal + 1 - tieTerm / (nTotal * (nTotal - 1)));
+  if (!Number.isFinite(varU) || varU <= 1e-15) return { u: u1, z: 0, p: 1 };
+  const diff = u1 - mu;
+  const z = Math.abs(diff) <= 0.5 ? 0 : Math.sign(diff) * ((Math.abs(diff) - 0.5) / Math.sqrt(varU));
+  const p = erfcNonnegLocal(Math.abs(z) / Math.SQRT2);
+  return { u: u1, z, p };
+}
+
+/**
+ * Exact client-side mirror of `cgs_core::compute_azimuthal_profile` for zero-flicker
+ * synchronous canvas rendering and offline fallback.
+ */
+export function computeAzimuthalProfileLocal(
+  azDeg: ArrayLike<number>,
+  logN: ArrayLike<number>,
+  threshold: number,
+  nBins = 6,
+): AzimuthalProfileResult {
+  const binsCount = Math.max(1, Math.min(90, Math.round(nBins || 6)));
+  const effThresh = Number.isFinite(threshold) ? threshold : 0;
+  const nPairs = Math.min(azDeg.length, logN.length);
+  const folded: Array<[number, number]> = [];
+  for (let i = 0; i < nPairs; i++) {
+    const az = azDeg[i];
+    const ln = logN[i];
+    if (Number.isFinite(az) && Number.isFinite(ln)) {
+      folded.push([foldAzimuthDeg(az), ln]);
+    }
+  }
+
+  const step = 90 / binsCount;
+  const bins: AzimuthalBin[] = [];
+  for (let b = 0; b < binsCount; b++) {
+    const phiLo = b * step;
+    const phiHi = (b + 1) * step;
+    const isLast = b + 1 === binsCount;
+    const vals: number[] = [];
+    let nDet = 0;
+    for (const [phi, ln] of folded) {
+      const inBin = isLast
+        ? phi >= phiLo - 1e-9 && phi <= phiHi + 1e-9
+        : phi >= phiLo - 1e-9 && phi < phiHi - 1e-9;
+      if (!inBin) continue;
+      vals.push(ln);
+      if (ln >= effThresh) nDet++;
+    }
+    const nRays = vals.length;
+    if (nRays > 0) {
+      vals.sort((a, bVal) => a - bVal);
+      const [lo, hi] = wilsonCi68Local(nDet, nRays);
+      bins.push({
+        phi_lo: phiLo,
+        phi_hi: phiHi,
+        n_rays: nRays,
+        n_detected: nDet,
+        median_log_n: linearSortedQuantileLocal(vals, 0.5),
+        p25_log_n: linearSortedQuantileLocal(vals, 0.25),
+        p75_log_n: linearSortedQuantileLocal(vals, 0.75),
+        fc: nDet / nRays,
+        fc_lo68: lo,
+        fc_hi68: hi,
+      });
+    } else {
+      bins.push({
+        phi_lo: phiLo,
+        phi_hi: phiHi,
+        n_rays: 0,
+        n_detected: 0,
+        median_log_n: null,
+        p25_log_n: null,
+        p75_log_n: null,
+        fc: 0,
+        fc_lo68: 0,
+        fc_hi68: 0,
+      });
+    }
+  }
+
+  const majorVals: number[] = [];
+  let majorDet = 0;
+  const minorVals: number[] = [];
+  let minorDet = 0;
+  for (const [phi, ln] of folded) {
+    if (phi <= 30 + 1e-9) {
+      majorVals.push(ln);
+      if (ln >= effThresh) majorDet++;
+    } else if (phi >= 60 - 1e-9) {
+      minorVals.push(ln);
+      if (ln >= effThresh) minorDet++;
+    }
+  }
+
+  let majorMedian: number | null = null;
+  let majorFc = 0;
+  let majorLo = 0;
+  let majorHi = 0;
+  if (majorVals.length > 0) {
+    const s = [...majorVals].sort((a, b) => a - b);
+    majorMedian = linearSortedQuantileLocal(s, 0.5);
+    majorFc = majorDet / majorVals.length;
+    [majorLo, majorHi] = wilsonCi68Local(majorDet, majorVals.length);
+  }
+
+  let minorMedian: number | null = null;
+  let minorFc = 0;
+  let minorLo = 0;
+  let minorHi = 0;
+  if (minorVals.length > 0) {
+    const s = [...minorVals].sort((a, b) => a - b);
+    minorMedian = linearSortedQuantileLocal(s, 0.5);
+    minorFc = minorDet / minorVals.length;
+    [minorLo, minorHi] = wilsonCi68Local(minorDet, minorVals.length);
+  }
+
+  const deltaLogN =
+    minorMedian !== null && majorMedian !== null ? minorMedian - majorMedian : null;
+  const mw = mannWhitneyMinorVsMajorLocal(minorVals, majorVals);
+
+  return {
+    threshold: effThresh,
+    total_rays: folded.length,
+    bins,
+    major_n_rays: majorVals.length,
+    minor_n_rays: minorVals.length,
+    major_median: majorMedian,
+    minor_median: minorMedian,
+    delta_log_n: deltaLogN,
+    major_fc: majorFc,
+    major_fc_lo68: majorLo,
+    major_fc_hi68: majorHi,
+    minor_fc: minorFc,
+    minor_fc_lo68: minorLo,
+    minor_fc_hi68: minorHi,
+    mann_whitney_u: mw.u,
+    mann_whitney_z: mw.z,
+    p_value: mw.p,
+  };
+}
+
+/**
+ * Compute azimuthal CGM bimodality profile via Rust cgs-server (`POST /api/kinematics/azimuthal`),
+ * falling back cleanly to the identical local algorithm if offline.
+ */
+export async function fetchAzimuthalProfile(params: {
+  az_deg: ArrayLike<number>;
+  log_n: ArrayLike<number>;
+  threshold: number;
+  n_bins?: number;
+  signal?: AbortSignal;
+}): Promise<AzimuthalProfileResult> {
+  const nBins = params.n_bins ?? 6;
+  try {
+    const res = await fetch(`${API_BASE}/api/kinematics/azimuthal`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        az_deg: Array.from(params.az_deg),
+        log_n: Array.from(params.log_n),
+        threshold: params.threshold,
+        n_bins: nBins,
+      }),
+      signal: params.signal,
+    });
+    if (res.ok) {
+      const json = (await res.json()) as AzimuthalProfileResult;
+      if (Array.isArray(json.bins) && typeof json.p_value === 'number') {
+        return json;
+      }
+    }
+  } catch (err) {
+    if (params.signal?.aborted) throw err;
+  }
+  return computeAzimuthalProfileLocal(params.az_deg, params.log_n, params.threshold, nBins);
+}

@@ -69,11 +69,13 @@ pub use ionization::{
     ALL_IONS, CLOUDY_C23_FG20_PROVENANCE, CLOUDY_ION_PROVENANCE,
 };
 pub use kinematics::{
-    compute_cog_curves, compute_kinematics, compute_radial_ensemble_stats, compute_velocity_xcorr,
-    compute_windowed_kinematics, curve_of_growth_ew_ma, format_radial_ensemble_csv,
-    format_radial_ensemble_latex, wilson_ci68, CogCurve, CogResponse, EnsembleSightlineSample,
-    RadialEnsembleBin, RadialEnsembleStats, SpectrumKinematics, VelocityXcorrResult, AOD_CONST,
-    COG_GRID_POINTS, COG_LOG_N_MAX, COG_LOG_N_MIN, C_KMS, DEFAULT_COG_B_KMS,
+    compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
+    compute_radial_ensemble_stats, compute_velocity_xcorr, compute_windowed_kinematics,
+    curve_of_growth_ew_ma, fold_azimuth_deg, format_radial_ensemble_csv,
+    format_radial_ensemble_latex, wilson_ci68, AzimuthalBin, AzimuthalProfileResult, CogCurve,
+    CogResponse, EnsembleSightlineSample, RadialEnsembleBin, RadialEnsembleStats,
+    SpectrumKinematics, VelocityXcorrResult, AOD_CONST, COG_GRID_POINTS, COG_LOG_N_MAX,
+    COG_LOG_N_MIN, C_KMS, DEFAULT_AZIMUTHAL_BINS, DEFAULT_COG_B_KMS,
 };
 pub use raycast::{LosSample, RayCastResult, RayCellSample, RaySpec, SpatialIndex, MAX_LOS_SAMPLES};
 pub use roi::{

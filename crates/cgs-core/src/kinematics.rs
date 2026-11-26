@@ -1349,6 +1349,329 @@ pub fn format_radial_ensemble_csv(stats: &RadialEnsembleStats) -> String {
     format!("{}\n", lines.join("\n"))
 }
 
+/// Default number of equal-width folded azimuthal bins spanning $[0^\circ, 90^\circ]$ (`15°` each).
+pub const DEFAULT_AZIMUTHAL_BINS: usize = 6;
+
+/// Aggregated statistics for a single folded azimuthal angle bin $\Phi \in [\phi_{\mathrm{lo}}, \phi_{\mathrm{hi}}]$.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AzimuthalBin {
+    /// Lower folded azimuthal angle edge [deg] (inclusive).
+    pub phi_lo: f64,
+    /// Upper folded azimuthal angle edge [deg] (exclusive, except final bin inclusive).
+    pub phi_hi: f64,
+    /// Number of valid sightlines in this azimuthal bin.
+    pub n_rays: usize,
+    /// Number of sightlines in this bin with $\log_{10} N \ge \mathrm{threshold}$.
+    pub n_detected: usize,
+    /// Median $\log_{10} N$ in this bin (`None` if `n_rays == 0`).
+    pub median_log_n: Option<f64>,
+    /// 25th percentile $\log_{10} N$ in this bin (`None` if `n_rays == 0`).
+    pub p25_log_n: Option<f64>,
+    /// 75th percentile $\log_{10} N$ in this bin (`None` if `n_rays == 0`).
+    pub p75_log_n: Option<f64>,
+    /// Covering fraction $f_c = N_{\mathrm{det}} / N_{\mathrm{rays}}$ (`0.0` if `n_rays == 0`).
+    pub fc: f64,
+    /// Lower bound of the 68% ($1\sigma$) Wilson score confidence interval on $f_c$.
+    pub fc_lo68: f64,
+    /// Upper bound of the 68% ($1\sigma$) Wilson score confidence interval on $f_c$.
+    pub fc_hi68: f64,
+}
+
+/// Azimuthal CGM bimodality diagnostic comparing Major-Axis disk sightlines ($\Phi \in [0^\circ, 30^\circ]$)
+/// against Minor-Axis bipolar outflow sightlines ($\Phi \in [60^\circ, 90^\circ]$).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AzimuthalProfileResult {
+    /// Column-density detection threshold $\log_{10}(N_{\mathrm{thresh}} / \mathrm{cm}^{-2})$.
+    pub threshold: f64,
+    /// Total valid sightlines included in the profile.
+    pub total_rays: usize,
+    /// Per-bin azimuthal statistics spanning $[0^\circ, 90^\circ]$.
+    pub bins: Vec<AzimuthalBin>,
+    /// Number of sightlines in the major-axis disk zone ($\Phi \in [0^\circ, 30^\circ]$).
+    pub major_n_rays: usize,
+    /// Number of sightlines in the minor-axis bipolar outflow zone ($\Phi \in [60^\circ, 90^\circ]$).
+    pub minor_n_rays: usize,
+    /// Median $\log_{10} N$ in the major-axis zone (`None` if empty).
+    pub major_median: Option<f64>,
+    /// Median $\log_{10} N$ in the minor-axis zone (`None` if empty).
+    pub minor_median: Option<f64>,
+    /// Minor-minus-major median column density excess (`minor_median - major_median`) [dex].
+    pub delta_log_n: Option<f64>,
+    /// Covering fraction $f_c$ in the major-axis disk zone (`0°–30°`).
+    pub major_fc: f64,
+    /// Lower 68% Wilson CI bound on `major_fc`.
+    pub major_fc_lo68: f64,
+    /// Upper 68% Wilson CI bound on `major_fc`.
+    pub major_fc_hi68: f64,
+    /// Covering fraction $f_c$ in the minor-axis outflow zone (`60°–90°`).
+    pub minor_fc: f64,
+    /// Lower 68% Wilson CI bound on `minor_fc`.
+    pub minor_fc_lo68: f64,
+    /// Upper 68% Wilson CI bound on `minor_fc`.
+    pub minor_fc_hi68: f64,
+    /// Two-sample Mann-Whitney U statistic for minor-axis vs. major-axis sightlines.
+    pub mann_whitney_u: f64,
+    /// Signed asymptotic Mann-Whitney U z-score with tie and continuity correction
+    /// (positive when minor-axis column densities exceed major-axis column densities).
+    pub mann_whitney_z: f64,
+    /// Two-sided normal-approximation p-value corresponding to `|mann_whitney_z|`.
+    pub p_value: f64,
+}
+
+/// Fold any sky-plane azimuthal angle (in degrees, arbitrary sign or wrap) cleanly into
+/// $[0^\circ, 90^\circ]$ where `0°` lies along the galaxy major axis / disk plane
+/// (`0°`, `180°`) and `90°` lies along the minor axis / bipolar outflow cone (`90°`, `270°`).
+#[inline]
+pub fn fold_azimuth_deg(az_deg: f64) -> f64 {
+    if !az_deg.is_finite() {
+        return 0.0;
+    }
+    let mut folded = az_deg.rem_euclid(180.0);
+    if folded > 90.0 {
+        folded = 180.0 - folded;
+    }
+    folded.clamp(0.0, 90.0)
+}
+
+/// Complementary error function $\mathrm{erfc}(x)$ for $x \ge 0$ via Abramowitz & Stegun 7.1.26
+/// (maximum absolute error $< 1.5 \times 10^{-7}$ across all $x \ge 0$).
+#[inline]
+fn erfc_nonneg(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        return 1.0;
+    }
+    if x > 27.0 {
+        return 0.0;
+    }
+    let t = 1.0 / (1.0 + 0.327_591_1 * x);
+    let poly = t
+        * (0.254_829_592
+            + t * (-0.284_496_736
+                + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
+    (poly * (-x * x).exp()).clamp(0.0, 1.0)
+}
+
+/// Compute two-sample Mann-Whitney U test comparing `minor` ($n_1$) vs. `major` ($n_2$)
+/// with exact midrank tie correction and continuity correction.
+///
+/// Returns `(u_minor, z_score, two_sided_p_value)` where positive `z_score` indicates
+/// `minor` stochastically exceeds `major`.
+fn mann_whitney_minor_vs_major(minor: &[f64], major: &[f64]) -> (f64, f64, f64) {
+    let n1 = minor.len();
+    let n2 = major.len();
+    if n1 == 0 || n2 == 0 {
+        return (0.0, 0.0, 1.0);
+    }
+
+    let n_total = n1 + n2;
+    let mut combined: Vec<(f64, bool)> = Vec::with_capacity(n_total);
+    for &v in minor {
+        combined.push((v, true));
+    }
+    for &v in major {
+        combined.push((v, false));
+    }
+    combined.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    // Assign 1-based average midranks across tied runs and accumulate tie correction sum(t^3 - t).
+    let mut rank_sum_minor = 0.0_f64;
+    let mut tie_term = 0.0_f64;
+    let mut i = 0usize;
+    while i < n_total {
+        let mut j = i + 1;
+        while j < n_total && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
+            j += 1;
+        }
+        let avg_rank = 0.5 * (((i + 1) + j) as f64);
+        let run_len = j - i;
+        if run_len > 1 {
+            let t = run_len as f64;
+            tie_term += t * t * t - t;
+        }
+        for item in &combined[i..j] {
+            if item.1 {
+                rank_sum_minor += avg_rank;
+            }
+        }
+        i = j;
+    }
+
+    let n1f = n1 as f64;
+    let n2f = n2 as f64;
+    let nf = n_total as f64;
+    let u1 = (rank_sum_minor - 0.5 * n1f * (n1f + 1.0)).clamp(0.0, n1f * n2f);
+    let mu = 0.5 * n1f * n2f;
+
+    if n_total <= 1 {
+        return (u1, 0.0, 1.0);
+    }
+    let var_u = (n1f * n2f / 12.0) * ((nf + 1.0) - tie_term / (nf * (nf - 1.0)));
+    if !var_u.is_finite() || var_u <= 1e-15 {
+        return (u1, 0.0, 1.0);
+    }
+
+    let diff = u1 - mu;
+    let z = if diff.abs() <= 0.5 {
+        0.0
+    } else {
+        diff.signum() * ((diff.abs() - 0.5) / var_u.sqrt())
+    };
+    let p_value = erfc_nonneg(z.abs() / std::f64::consts::SQRT_2).clamp(0.0, 1.0);
+    (u1, z, p_value)
+}
+
+/// Compute azimuthal CGM bimodality profile across folded $\Phi \in [0^\circ, 90^\circ]$,
+/// returning per-bin median, IQR `[p25, p75]`, covering fraction $f_c$ with 68% Wilson CI,
+/// and Major-Axis (`0°–30°`) vs. Minor-Axis (`60°–90°`) bimodality significance via exact
+/// two-sample Mann-Whitney U test.
+pub fn compute_azimuthal_profile(
+    az_deg: &[f64],
+    log_n: &[f64],
+    threshold: f64,
+    n_bins: usize,
+) -> AzimuthalProfileResult {
+    let bins_count = if n_bins == 0 {
+        DEFAULT_AZIMUTHAL_BINS
+    } else {
+        n_bins.min(90)
+    };
+    let eff_thresh = if threshold.is_finite() { threshold } else { 0.0 };
+
+    let n_pairs = az_deg.len().min(log_n.len());
+    let mut folded_samples: Vec<(f64, f64)> = Vec::with_capacity(n_pairs);
+    for i in 0..n_pairs {
+        let az = az_deg[i];
+        let ln = log_n[i];
+        if az.is_finite() && ln.is_finite() {
+            folded_samples.push((fold_azimuth_deg(az), ln));
+        }
+    }
+
+    let step = 90.0 / (bins_count as f64);
+    let mut bins = Vec::with_capacity(bins_count);
+    for b_idx in 0..bins_count {
+        let phi_lo = (b_idx as f64) * step;
+        let phi_hi = ((b_idx + 1) as f64) * step;
+        let is_last = b_idx + 1 == bins_count;
+
+        let mut vals: Vec<f64> = Vec::new();
+        let mut n_det = 0usize;
+        for &(phi, ln) in &folded_samples {
+            let in_bin = if is_last {
+                phi >= phi_lo - 1e-9 && phi <= phi_hi + 1e-9
+            } else {
+                phi >= phi_lo - 1e-9 && phi < phi_hi - 1e-9
+            };
+            if !in_bin {
+                continue;
+            }
+            vals.push(ln);
+            if ln >= eff_thresh {
+                n_det += 1;
+            }
+        }
+
+        let n_rays = vals.len();
+        let (median_log_n, p25_log_n, p75_log_n, fc, fc_lo68, fc_hi68) = if n_rays > 0 {
+            vals.sort_by(|a, b| a.total_cmp(b));
+            let p25 = linear_sorted_quantile(&vals, 0.25);
+            let med = linear_sorted_quantile(&vals, 0.50);
+            let p75 = linear_sorted_quantile(&vals, 0.75);
+            let fc_val = (n_det as f64) / (n_rays as f64);
+            let (lo, hi) = wilson_ci68(n_det, n_rays);
+            (Some(med), Some(p25), Some(p75), fc_val, lo, hi)
+        } else {
+            (None, None, None, 0.0, 0.0, 0.0)
+        };
+
+        bins.push(AzimuthalBin {
+            phi_lo,
+            phi_hi,
+            n_rays,
+            n_detected: n_det,
+            median_log_n,
+            p25_log_n,
+            p75_log_n,
+            fc,
+            fc_lo68,
+            fc_hi68,
+        });
+    }
+
+    // Major-Axis Disk (0°–30°) vs. Minor-Axis Bipolar Outflow (60°–90°) bimodality summary
+    let mut major_vals: Vec<f64> = Vec::new();
+    let mut major_det = 0usize;
+    let mut minor_vals: Vec<f64> = Vec::new();
+    let mut minor_det = 0usize;
+
+    for &(phi, ln) in &folded_samples {
+        if phi <= 30.0 + 1e-9 {
+            major_vals.push(ln);
+            if ln >= eff_thresh {
+                major_det += 1;
+            }
+        } else if phi >= 60.0 - 1e-9 {
+            minor_vals.push(ln);
+            if ln >= eff_thresh {
+                minor_det += 1;
+            }
+        }
+    }
+
+    let major_n_rays = major_vals.len();
+    let minor_n_rays = minor_vals.len();
+
+    let (major_median, major_fc, major_fc_lo68, major_fc_hi68) = if major_n_rays > 0 {
+        let mut s = major_vals.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = linear_sorted_quantile(&s, 0.50);
+        let fc_val = (major_det as f64) / (major_n_rays as f64);
+        let (lo, hi) = wilson_ci68(major_det, major_n_rays);
+        (Some(med), fc_val, lo, hi)
+    } else {
+        (None, 0.0, 0.0, 0.0)
+    };
+
+    let (minor_median, minor_fc, minor_fc_lo68, minor_fc_hi68) = if minor_n_rays > 0 {
+        let mut s = minor_vals.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = linear_sorted_quantile(&s, 0.50);
+        let fc_val = (minor_det as f64) / (minor_n_rays as f64);
+        let (lo, hi) = wilson_ci68(minor_det, minor_n_rays);
+        (Some(med), fc_val, lo, hi)
+    } else {
+        (None, 0.0, 0.0, 0.0)
+    };
+
+    let delta_log_n = match (minor_median, major_median) {
+        (Some(mi), Some(ma)) => Some(mi - ma),
+        _ => None,
+    };
+
+    let (mann_whitney_u, mann_whitney_z, p_value) =
+        mann_whitney_minor_vs_major(&minor_vals, &major_vals);
+
+    AzimuthalProfileResult {
+        threshold: eff_thresh,
+        total_rays: folded_samples.len(),
+        bins,
+        major_n_rays,
+        minor_n_rays,
+        major_median,
+        minor_median,
+        delta_log_n,
+        major_fc,
+        major_fc_lo68,
+        major_fc_hi68,
+        minor_fc,
+        minor_fc_lo68,
+        minor_fc_hi68,
+        mann_whitney_u,
+        mann_whitney_z,
+        p_value,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2332,5 +2655,192 @@ mod tests {
         assert!(csv_lines[0].starts_with("halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays"));
         assert!(csv_lines[1].starts_with("TNG50_sub488530,OVI,13.5000,0.000,50.000,3,3,14.3000"));
         assert!(csv_lines[2].starts_with("TNG50_sub488530,OVI,13.5000,50.000,100.000,0,0,,,,"));
+    }
+
+    #[test]
+    fn test_fold_azimuth_deg_all_quadrants_and_edges() {
+        let cases = [
+            (0.0, 0.0),
+            (30.0, 30.0),
+            (90.0, 90.0),
+            (150.0, 30.0),
+            (180.0, 0.0),
+            (210.0, 30.0),
+            (270.0, 90.0),
+            (330.0, 30.0),
+            (360.0, 0.0),
+            (-30.0, 30.0),
+            (-90.0, 90.0),
+            (450.0, 90.0),
+            (45.5, 45.5),
+            (134.5, 45.5),
+            (225.5, 45.5),
+            (314.5, 45.5),
+        ];
+        for (input, expected) in cases {
+            let got = fold_azimuth_deg(input);
+            assert!(
+                (got - expected).abs() < 1e-12,
+                "fold_azimuth_deg({input}) = {got}, expected {expected}"
+            );
+        }
+        assert_eq!(fold_azimuth_deg(f64::NAN), 0.0);
+        assert_eq!(fold_azimuth_deg(f64::INFINITY), 0.0);
+    }
+
+    #[test]
+    fn test_azimuthal_profile_bipolar_outflow_excess() {
+        // Synthetic bipolar outflow: minor axis (60°-120° and 240°-300°, folded 60°-90°)
+        // elevated by ~0.85 dex relative to major-axis disk plane (folded 0°-30°).
+        let mut az_deg = Vec::new();
+        let mut log_n = Vec::new();
+        for i in 0..72 {
+            let az = (i as f64) * 5.0 + 2.5;
+            let phi = fold_azimuth_deg(az);
+            let jitter = (((i * 17) % 11) as f64 - 5.0) * 0.03;
+            let ln = if phi >= 60.0 {
+                14.55 + jitter
+            } else if phi <= 30.0 {
+                13.65 + jitter
+            } else {
+                14.05 + jitter
+            };
+            az_deg.push(az);
+            log_n.push(ln);
+        }
+
+        let res = compute_azimuthal_profile(&az_deg, &log_n, 14.0, 6);
+        assert_eq!(res.total_rays, 72);
+        assert_eq!(res.bins.len(), 6);
+        assert_eq!(res.major_n_rays, 24);
+        assert_eq!(res.minor_n_rays, 24);
+
+        // Verify bin widths (15 deg each) and Wilson CI ordering
+        for (idx, bin) in res.bins.iter().enumerate() {
+            assert!((bin.phi_lo - (idx as f64) * 15.0).abs() < 1e-9);
+            assert!((bin.phi_hi - ((idx + 1) as f64) * 15.0).abs() < 1e-9);
+            assert_eq!(bin.n_rays, 12);
+            assert!(bin.p25_log_n.unwrap() <= bin.median_log_n.unwrap());
+            assert!(bin.median_log_n.unwrap() <= bin.p75_log_n.unwrap());
+            assert!(bin.fc_lo68 <= bin.fc + 1e-12 && bin.fc <= bin.fc_hi68 + 1e-12);
+        }
+
+        let delta = res.delta_log_n.expect("delta_log_n present");
+        assert!(
+            delta > 0.5 && (delta - 0.90).abs() < 0.12,
+            "Expected minor-major excess ~0.90 dex (>0.5), got {delta:.4}"
+        );
+        assert!(
+            res.minor_median.unwrap() > res.major_median.unwrap() + 0.5,
+            "Expected minor median > major median + 0.5"
+        );
+        assert!(
+            res.minor_fc > 0.95 && res.major_fc < 0.05,
+            "Expected minor_fc≈1 and major_fc≈0, got minor_fc={}, major_fc={}",
+            res.minor_fc,
+            res.major_fc
+        );
+        assert!(
+            res.mann_whitney_z > 5.0,
+            "Expected strong positive Mann-Whitney z > 5, got {}",
+            res.mann_whitney_z
+        );
+        assert!(
+            res.p_value < 0.01 && res.p_value >= 0.0,
+            "Expected highly significant p < 0.01, got {}",
+            res.p_value
+        );
+    }
+
+    #[test]
+    fn test_azimuthal_profile_uniform_halo() {
+        // Azimuthally symmetric halo: identical column-density distribution in every 15-deg bin.
+        let pattern = [13.80, 13.95, 14.05, 14.15, 14.25, 14.40];
+        let mut az_deg = Vec::new();
+        let mut log_n = Vec::new();
+        for b in 0..6 {
+            let base_phi = (b as f64) * 15.0 + 2.0;
+            for (k, &val) in pattern.iter().enumerate() {
+                // Place across all four quadrants to exercise angle folding
+                let quad_offset = (k % 4) as f64 * 90.0;
+                let az = if (k % 2) == 0 {
+                    quad_offset + base_phi
+                } else {
+                    quad_offset + (90.0 - base_phi)
+                };
+                // Map directly via deterministic quadrant offsets preserving folded phi = base_phi
+                let _ = az;
+                let exact_az = match k % 4 {
+                    0 => base_phi,
+                    1 => 180.0 - base_phi,
+                    2 => 180.0 + base_phi,
+                    _ => 360.0 - base_phi,
+                };
+                az_deg.push(exact_az);
+                log_n.push(val);
+            }
+        }
+
+        let res = compute_azimuthal_profile(&az_deg, &log_n, 14.1, 6);
+        assert_eq!(res.total_rays, 36);
+        assert_eq!(res.major_n_rays, 12);
+        assert_eq!(res.minor_n_rays, 12);
+
+        let delta = res.delta_log_n.expect("delta_log_n present");
+        assert!(
+            delta.abs() < 1e-9,
+            "Uniform halo should have delta_log_n ≈ 0, got {delta}"
+        );
+        assert!(
+            (res.minor_fc - res.major_fc).abs() < 1e-12,
+            "Uniform halo should have identical major/minor fc"
+        );
+        assert!(
+            res.mann_whitney_z.abs() < 1e-9,
+            "Uniform halo should have z ≈ 0, got {}",
+            res.mann_whitney_z
+        );
+        assert!(
+            (res.p_value - 1.0).abs() < 1e-6,
+            "Uniform halo should have p_value ≈ 1.0, got {}",
+            res.p_value
+        );
+    }
+
+    #[test]
+    fn test_azimuthal_profile_empty_and_edge_inputs() {
+        // Empty input with n_bins = 0 defaults cleanly to 6 bins
+        let empty = compute_azimuthal_profile(&[], &[], 14.0, 0);
+        assert_eq!(empty.total_rays, 0);
+        assert_eq!(empty.bins.len(), DEFAULT_AZIMUTHAL_BINS);
+        assert!(empty.major_median.is_none());
+        assert!(empty.minor_median.is_none());
+        assert!(empty.delta_log_n.is_none());
+        assert_eq!(empty.mann_whitney_z, 0.0);
+        assert_eq!(empty.p_value, 1.0);
+        assert!(empty.bins.iter().all(|b| b.n_rays == 0 && b.median_log_n.is_none()));
+
+        // Only major-axis points + NaN entries -> minor is None, delta is None, p = 1.0
+        let az = [0.0, 10.0, 180.0, f64::NAN, 355.0];
+        let ln = [14.0, 14.5, 13.8, 15.0, f64::INFINITY];
+        let major_only = compute_azimuthal_profile(&az, &ln, 14.0, 6);
+        assert_eq!(major_only.total_rays, 3);
+        assert_eq!(major_only.major_n_rays, 3);
+        assert_eq!(major_only.minor_n_rays, 0);
+        assert!(major_only.major_median.is_some());
+        assert!(major_only.minor_median.is_none());
+        assert!(major_only.delta_log_n.is_none());
+        assert_eq!(major_only.p_value, 1.0);
+
+        // Exact boundary angles 0°, 30°, 60°, 90° captured cleanly
+        let b_az = [0.0, 30.0, 60.0, 90.0];
+        let b_ln = [13.0, 13.2, 14.8, 15.0];
+        let b_res = compute_azimuthal_profile(&b_az, &b_ln, 14.0, 6);
+        assert_eq!(b_res.total_rays, 4);
+        assert_eq!(b_res.major_n_rays, 2);
+        assert_eq!(b_res.minor_n_rays, 2);
+        assert!((b_res.delta_log_n.unwrap() - 1.8).abs() < 1e-9);
+        assert_eq!(b_res.bins[0].n_rays, 1); // 0°
+        assert_eq!(b_res.bins[5].n_rays, 1); // 90° inclusive upper edge
     }
 }
