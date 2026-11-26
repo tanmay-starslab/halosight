@@ -3,6 +3,7 @@ import { APP_VERSION } from '../data/catalog';
 import { store } from '../state/store';
 import type { HelpTabId, UpdateCheckResult } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 import { COSMIC_LOGO_SVG } from './TopHeader';
 
 const BIBTEX_ALL = `@article{Nelson2019TNG,
@@ -417,7 +418,7 @@ export class HelpModal {
           </div>
           <div class="help-header-actions">
             <button type="button" class="mini-pill-btn" data-action="copy-share-link" title="Copy shareable workspace deep-link URL (L)">Copy Link</button>
-            <button type="button" class="icon-btn" data-action="close-help" aria-label="Close documentation">✕</button>
+            <button type="button" class="icon-btn" data-action="close-help" aria-label="Close documentation">${iconSvg('close', 14)}</button>
           </div>
         </div>
         <div class="help-body">
@@ -923,7 +924,7 @@ export class HelpModal {
               <div class="mono" style="font-size:11px;color:var(--text-muted);">Cosmic Gas Studio v${APP_VERSION}</div>
             </div>
           </div>
-          <button type="button" class="icon-btn" data-action="close-update" aria-label="Close update dialog">✕</button>
+          <button type="button" class="icon-btn" data-action="close-update" aria-label="Close update dialog">${iconSvg('close', 14)}</button>
         </div>
         <div data-slot="update-body" class="update-body">
           <div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking GitHub Releases via GET /api/check-update…</div>

@@ -6,6 +6,7 @@
 //! `R=q_i, G=q_r, B=q_g, A=q_dust` in `0..=254`) so the exact `viewer3d.js` +
 //! `raymarch.js` WebGL2 engine renders local HDF5 snapshots with web-portal parity.
 
+use crate::cache::LruTtlCache;
 use crate::AppState;
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -15,8 +16,9 @@ use axum::{
 };
 use cgs_core::{
     snapshot::GasSnapshot,
+    stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        voxelize_multilevel_with_bounds, MultilevelVolumeRequest, VolumeField,
+        voxelize_single_level_with_stretch, MultilevelVolumeRequest, VolumeField,
         MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
@@ -24,18 +26,36 @@ use flate2::{write::GzEncoder, Compression};
 use serde::Deserialize;
 use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const DEFAULT_LOCAL_VIZ_N: usize = 128;
 pub const VELOCITY_VMAX_KMS: f64 = 600.0;
-const LOCAL_VIZ_CACHE_LIMIT: usize = 24;
+pub const LOCAL_VIZ_CACHE_MAX_ENTRIES: usize = 120;
+pub const LOCAL_VIZ_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+pub const LOCAL_VIZ_CACHE_TTL: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
-pub struct CachedLocalVizLevels {
-    pub levels_gz: [Vec<u8>; 5],
+pub struct CachedLocalVizLevel {
+    pub gz: Vec<u8>,
+    pub z1: f32,
+    pub z2: f32,
+    pub stretch: StretchMode,
 }
 
-pub type LocalVizCacheMap =
-    std::collections::HashMap<(u64, String, usize), Arc<CachedLocalVizLevels>>;
+/// Per-level local-viz cache key: `(snapshot_or_object_version, canonical_field_key, n, level_idx)`.
+pub type LocalVizCacheKey = (u64, String, usize, usize);
+/// Bounded LRU + TTL cache storing individual gzipped level cubes (`L0..L4` or `S0..S4`) with stretch metadata.
+pub type LocalVizCache = LruTtlCache<LocalVizCacheKey, Arc<CachedLocalVizLevel>>;
+/// Deduplication key for background `L1..L4` / `S1..S4` prewarming tasks.
+pub type LocalVizPrewarmKey = (u64, String, usize);
+
+pub fn new_local_viz_cache() -> LocalVizCache {
+    LruTtlCache::new(
+        LOCAL_VIZ_CACHE_MAX_ENTRIES,
+        LOCAL_VIZ_CACHE_MAX_BYTES,
+        LOCAL_VIZ_CACHE_TTL,
+    )
+}
 
 #[derive(Debug, Deserialize)]
 pub struct LocalVizQuery {
@@ -49,6 +69,8 @@ pub struct LocalVizQuery {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 struct FieldSpec {
@@ -428,14 +450,22 @@ pub async fn manifest_v2_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let meta = &loaded.snapshot.meta;
     let half_l0 = (meta.box_size_kpc * 0.5).max(1.0);
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
-    let mut qparts: Vec<String> = Vec::with_capacity(6);
+    let mut qparts: Vec<String> = Vec::with_capacity(7);
     if n != DEFAULT_LOCAL_VIZ_N {
         qparts.push(format!("n={n}"));
+    }
+    if stretch_mode != StretchMode::Manifest {
+        qparts.push(format!("stretch={}", stretch_mode.as_str()));
     }
     qparts.push(format!("v={ver}"));
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -650,8 +680,38 @@ pub async fn manifest_v2_handler(
         }
     });
 
+    // Compute representative log10(nH) stretch limits for manifest x-cgs-z1/z2 headers
+    let nh_spec = &GAS_FIELD_SPECS[0];
+    let (z1, z2) = if stretch_mode == StretchMode::Manifest {
+        (nh_spec.vmin as f32, nh_spec.vmax as f32)
+    } else {
+        let log_nh: Vec<f32> = loaded
+            .snapshot
+            .nh_cm3
+            .iter()
+            .filter_map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    Some(v.log10())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        compute_stretch_limits(
+            &log_nh,
+            stretch_mode,
+            Some((nh_spec.vmin as f32, nh_spec.vmax as f32)),
+        )
+    };
+
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
     (StatusCode::OK, headers, Json(manifest)).into_response()
 }
 
@@ -661,82 +721,207 @@ fn gzip_fast(raw: &[u8]) -> Result<Vec<u8>, std::io::Error> {
     enc.finish()
 }
 
-async fn get_or_compute_cached_levels(
+fn compute_single_level_gz(
+    loaded: &crate::LoadedSnapshot,
+    field: VolumeField,
+    canonical_key: &str,
+    n: usize,
+    level_idx: usize,
+    stretch: StretchMode,
+) -> Result<(CachedLocalVizLevel, f64), String> {
+    let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
+    let is_stars = field == VolumeField::StarsGri;
+    let is_vel = field.is_linear_velocity();
+    let fixed_gas_bounds = if is_stars {
+        None
+    } else if is_vel {
+        Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32))
+    } else {
+        field_spec_by_key(canonical_key).map(|spec| (spec.vmin as f32, spec.vmax as f32))
+    };
+    let fixed_star_bounds = if is_stars {
+        Some(&STARS_LEVEL_BOUNDS)
+    } else {
+        None
+    };
+
+    let ml_req = MultilevelVolumeRequest {
+        center_kpc: [0.0, 0.0, 0.0],
+        half_width_kpc,
+        resolution: n,
+        field,
+        redshift: None,
+    };
+    let (lvl, elapsed_ms) = voxelize_single_level_with_stretch(
+        &loaded.snapshot,
+        &loaded.index,
+        &ml_req,
+        level_idx,
+        fixed_gas_bounds,
+        fixed_star_bounds,
+        stretch,
+    )
+    .ok_or_else(|| format!("Invalid voxel level index {level_idx}"))?;
+    let gz = gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?;
+    Ok((
+        CachedLocalVizLevel {
+            gz,
+            z1: lvl.lo,
+            z2: lvl.hi,
+            stretch,
+        },
+        elapsed_ms,
+    ))
+}
+
+struct PrewarmGuard {
+    state: AppState,
+    key: LocalVizPrewarmKey,
+}
+
+impl Drop for PrewarmGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.state.local_viz_prewarming.lock() {
+            set.remove(&self.key);
+        }
+    }
+}
+
+/// Spawn a deduplicated background prewarm task for levels `L1..L4` (or `S1..S4`) so `L0`
+/// streams to the WebGL2 renderer immediately without blocking on finer zoom levels.
+fn maybe_spawn_prewarm_levels(
     state: &AppState,
     loaded: Arc<crate::LoadedSnapshot>,
     ver: u64,
     field: VolumeField,
     canonical_key: String,
     n: usize,
-) -> Result<Arc<CachedLocalVizLevels>, Box<Response>> {
-    let cache_key = (ver, canonical_key.clone(), n);
-    if let Ok(guard) = state.local_viz_cache.read() {
-        if let Some(hit) = guard.get(&cache_key) {
-            return Ok(Arc::clone(hit));
+    stretch: StretchMode,
+) {
+    let cache_field_key = if stretch == StretchMode::Manifest {
+        canonical_key.clone()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
+    let all_warm = state.local_viz_cache.read().ok().is_some_and(|cache| {
+        (1..5).all(|li| cache.contains_fresh(&(ver, cache_field_key.clone(), n, li)))
+    });
+    if all_warm {
+        return;
+    }
+
+    let prewarm_key: LocalVizPrewarmKey = (ver, cache_field_key.clone(), n);
+    {
+        let Ok(mut inflight) = state.local_viz_prewarming.lock() else {
+            return;
+        };
+        if !inflight.insert(prewarm_key.clone()) {
+            return;
         }
     }
 
-    let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
+    let state_bg = state.clone();
+    tokio::spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = PrewarmGuard {
+                state: state_bg.clone(),
+                key: prewarm_key,
+            };
+            let is_local_snapshot = (ver & (1u64 << 63)) == 0;
+            for li in 1..5usize {
+                if is_local_snapshot && state_bg.current_snapshot_version() != ver {
+                    break;
+                }
+                let level_key = (ver, cache_field_key.clone(), n, li);
+                let already_cached = state_bg
+                    .local_viz_cache
+                    .read()
+                    .ok()
+                    .is_some_and(|c| c.contains_fresh(&level_key));
+                if already_cached {
+                    continue;
+                }
+                if let Ok((entry, elapsed_ms)) =
+                    compute_single_level_gz(&loaded, field, &canonical_key, n, li, stretch)
+                {
+                    if is_local_snapshot && state_bg.current_snapshot_version() != ver {
+                        break;
+                    }
+                    if let Ok(mut c) = state_bg.counters.write() {
+                        c.last_voxelize_ms = Some(elapsed_ms);
+                        c.total_voxelizations += 1;
+                    }
+                    let byte_size = entry.gz.len();
+                    let entry_arc = Arc::new(entry);
+                    if let Ok(mut cache) = state_bg.local_viz_cache.write() {
+                        let evicted = cache.insert(level_key, entry_arc, byte_size);
+                        if evicted > 0 {
+                            state_bg.add_local_viz_evictions(evicted as u64);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn get_or_compute_cached_level(
+    state: &AppState,
+    loaded: Arc<crate::LoadedSnapshot>,
+    ver: u64,
+    field: VolumeField,
+    canonical_key: String,
+    n: usize,
+    level_idx: usize,
+    stretch: StretchMode,
+) -> Result<(Arc<CachedLocalVizLevel>, &'static str), Box<Response>> {
+    let cache_field_key = if stretch == StretchMode::Manifest {
+        canonical_key.clone()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
+    let cache_key: LocalVizCacheKey = (ver, cache_field_key, n, level_idx);
+    if let Ok(mut guard) = state.local_viz_cache.write() {
+        let (hit, expired_evicted) = guard.get_tracked(&cache_key);
+        if expired_evicted > 0 {
+            state.add_local_viz_evictions(expired_evicted as u64);
+        }
+        if let Some(entry) = hit {
+            drop(guard);
+            state.inc_local_viz_hit();
+            if level_idx == 0 {
+                maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+            }
+            return Ok((entry, "HIT"));
+        }
+    }
+
+    state.inc_local_viz_miss();
+    let loaded_for_worker = Arc::clone(&loaded);
     let counters = state.counters.clone();
     let key_for_worker = canonical_key.clone();
 
-    let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevels, String> {
-        let is_stars = field == VolumeField::StarsGri;
-        let is_vel = field.is_linear_velocity();
-        let fixed_gas_bounds = if is_stars {
-            None
-        } else if is_vel {
-            Some((-VELOCITY_VMAX_KMS as f32, VELOCITY_VMAX_KMS as f32))
-        } else {
-            field_spec_by_key(&key_for_worker).map(|spec| (spec.vmin as f32, spec.vmax as f32))
-        };
-        let fixed_star_bounds = if is_stars {
-            Some(&STARS_LEVEL_BOUNDS)
-        } else {
-            None
-        };
-
-        let ml_req = MultilevelVolumeRequest {
-            center_kpc: [0.0, 0.0, 0.0],
-            half_width_kpc,
-            resolution: n,
+    let computed = tokio::task::spawn_blocking(move || -> Result<CachedLocalVizLevel, String> {
+        let (entry, elapsed_ms) = compute_single_level_gz(
+            &loaded_for_worker,
             field,
-            redshift: None,
-        };
-        let mv = voxelize_multilevel_with_bounds(
-            &loaded.snapshot,
-            &loaded.index,
-            &ml_req,
-            fixed_gas_bounds,
-            fixed_star_bounds,
-        );
+            &key_for_worker,
+            n,
+            level_idx,
+            stretch,
+        )?;
         if let Ok(mut c) = counters.write() {
-            c.last_voxelize_ms = Some(mv.elapsed_ms);
+            c.last_voxelize_ms = Some(elapsed_ms);
             c.total_voxelizations += 1;
         }
-        if mv.levels.len() < 5 {
-            return Err("Multilevel voxelizer returned fewer than 5 levels".to_string());
-        }
-
-        // Data is already x-fastest, single-quantized to exact manifest bounds,
-        // and stars_gri is already (R=i, G=r, B=g, A=dust 0..=254).
-        let mut gz_levels: Vec<Vec<u8>> = Vec::with_capacity(5);
-        for lvl in &mv.levels[..5] {
-            let gz = gzip_fast(&lvl.data).map_err(|e| format!("gzip error: {e}"))?;
-            gz_levels.push(gz);
-        }
-
-        let [g0, g1, g2, g3, g4]: [Vec<u8>; 5] = gz_levels
-            .try_into()
-            .map_err(|_| "expected 5 gzipped levels".to_string())?;
-        Ok(CachedLocalVizLevels {
-            levels_gz: [g0, g1, g2, g3, g4],
-        })
+        Ok(entry)
     })
     .await;
 
     let entry = match computed {
-        Ok(Ok(levels)) => Arc::new(levels),
+        Ok(Ok(e)) => Arc::new(e),
         Ok(Err(msg)) => {
             return Err(Box::new(
                 (
@@ -757,16 +942,19 @@ async fn get_or_compute_cached_levels(
         }
     };
 
+    let byte_size = entry.gz.len();
     if let Ok(mut guard) = state.local_viz_cache.write() {
-        if guard.len() >= LOCAL_VIZ_CACHE_LIMIT {
-            if let Some(evict) = guard.keys().next().cloned() {
-                guard.remove(&evict);
-            }
+        let evicted = guard.insert(cache_key, Arc::clone(&entry), byte_size);
+        if evicted > 0 {
+            state.add_local_viz_evictions(evicted as u64);
         }
-        guard.insert(cache_key, Arc::clone(&entry));
     }
 
-    Ok(entry)
+    if level_idx == 0 {
+        maybe_spawn_prewarm_levels(state, loaded, ver, field, canonical_key, n, stretch);
+    }
+
+    Ok((entry, "MISS"))
 }
 
 /// `GET /api/local-viz/gas/{level}/{file}` (e.g. `gas/L0/nH.u8.gz` .. `gas/L4/nH.u8.gz`)
@@ -810,11 +998,27 @@ pub async fn gas_cube_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let canonical = field_spec_by_key(field_name)
         .map(|s| s.key.to_string())
         .unwrap_or_else(|| field.canonical_name());
 
-    let levels = match get_or_compute_cached_levels(&state, loaded, ver, field, canonical, n).await {
+    let (level_entry, cache_status) = match get_or_compute_cached_level(
+        &state,
+        loaded,
+        ver,
+        field,
+        canonical,
+        n,
+        level_idx,
+        stretch_mode,
+    )
+    .await
+    {
         Ok(l) => l,
         Err(resp) => return *resp,
     };
@@ -825,7 +1029,16 @@ pub async fn gas_cube_handler(
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, headers, levels.levels_gz[level_idx].clone()).into_response()
+    headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(level_entry.stretch.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z1))
+        .map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{:.6}", level_entry.z2))
+        .map(|v| headers.insert("x-cgs-z2", v));
+    (StatusCode::OK, headers, level_entry.gz.clone()).into_response()
 }
 
 /// `GET /api/local-viz/stars/{level}/{file}` (e.g. `stars/S0/gri.rgba.gz` .. `stars/S4/gri.rgba.gz`)
@@ -863,13 +1076,15 @@ pub async fn stars_cube_handler(
     };
 
     let n = clamp_n(q.n);
-    let levels = match get_or_compute_cached_levels(
+    let (level_entry, cache_status) = match get_or_compute_cached_level(
         &state,
         loaded,
         ver,
         VolumeField::StarsGri,
         "stars_gri".to_string(),
         n,
+        level_idx,
+        StretchMode::Manifest,
     )
     .await
     {
@@ -883,7 +1098,8 @@ pub async fn stars_cube_handler(
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    (StatusCode::OK, headers, levels.levels_gz[level_idx].clone()).into_response()
+    headers.insert("x-cgs-cache", HeaderValue::from_static(cache_status));
+    (StatusCode::OK, headers, level_entry.gz.clone()).into_response()
 }
 
 /// Serve `/api/local-viz/luts/luts.json`, `cloudy_emissivity_z0.bin`, and `cloudy_emissivity_meta.json`

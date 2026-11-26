@@ -1,0 +1,2316 @@
+import { uisfx } from '../utils/uisfx';
+
+export interface AskTopIon {
+  name: string;
+  logN: number;
+}
+
+export interface AskStudioContext {
+  scale: string;
+  galaxyName: string;
+  suite: string;
+  redshift: number;
+  bKpc: number;
+  activeTab: string;
+  topIons: Array<{ name: string; logN: number }>;
+}
+
+export interface AskNavigateAction {
+  scale?: string;
+  tab?: string;
+  openExplainer?: boolean;
+}
+
+export interface AskChatDrawerOptions {
+  getContext: () => AskStudioContext;
+  onNavigate?: (action: AskNavigateAction) => void;
+  onClose?: () => void;
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+}
+
+interface AskReplyAction {
+  label: string;
+  action: AskNavigateAction;
+  attr?: string;
+}
+
+interface AskReplyBlock {
+  heading?: string;
+  paragraphs: string[];
+  points?: Array<{ label: string; detail: string }>;
+  citations?: string[];
+  actions?: AskReplyAction[];
+  note?: string;
+}
+
+interface IonKnowledgeEntry {
+  key: string;
+  display: string;
+  wavelength: string;
+  band: 'UV' | 'EUV' | 'X-ray';
+  logTpeak: number;
+  ipRangeEv: string;
+  regime: string;
+  detectLimitLogN: number;
+  observatory: string;
+  physics: string;
+  aliases: RegExp;
+}
+
+interface HistoryEntry {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+const STYLE_ELEMENT_ID = 'cgs-ask-chat-drawer-styles';
+const MAX_QUESTION_CHARS = 2000;
+const REMOTE_TIMEOUT_MS = 12000;
+
+export const ASK_STARTER_PROMPTS = [
+  'Explain this sightline',
+  'Why is O VI detected here?',
+  'How are synthetic spectra made?',
+  'Compare CIE vs PIE ionization',
+] as const;
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+const ION_CORPUS: readonly IonKnowledgeEntry[] = [
+  {
+    key: 'HI',
+    display: 'H I',
+    wavelength: '1215.67 Å (Lyα)',
+    band: 'UV',
+    logTpeak: 4.1,
+    ipRangeEv: '0 to 13.6 eV',
+    regime: 'Cool neutral and photoionized gas',
+    detectLimitLogN: 12.6,
+    observatory: 'HST/COS (low z) and Keck/HIRES or VLT/UVES (high z)',
+    physics:
+      'H I Lyα is the most sensitive baryon tracer across the ISM, CGM, and IGM. Columns log N < 16 trace the optically thin Lyα forest, 17.2 to 19.0 trace Lyman-Limit Systems (LLS), 19.0 to 20.3 trace sub-DLAs, and log N >= 20.3 produce Lorentzian damping wings (DLAs).',
+    aliases: /\b(h\s*i|hi|h1|ly-?a|lyα|lyman|1216)\b/i,
+  },
+  {
+    key: 'MgII',
+    display: 'Mg II',
+    wavelength: '2796.35 / 2803.53 Å',
+    band: 'UV',
+    logTpeak: 4.2,
+    ipRangeEv: '7.6 to 15.0 eV',
+    regime: 'Cool photoionized clouds (T ~ 10^4 K)',
+    detectLimitLogN: 11.8,
+    observatory: 'Keck/HIRES, VLT/UVES, Magellan/MIKE',
+    physics:
+      'Mg II traces cool, dense, metal-enriched clouds in galactic winds, recycled fountains, and accreting streams at T ~ 10^4 K. Its strong 2796/2803 Å doublet ratio (2:1 when optically thin, approaching 1:1 when saturated) tightly constrains covering fractions and small-scale cloud clumpiness.',
+    aliases: /\b(mg\s*ii|mgii|mg2|2796|2803)\b/i,
+  },
+  {
+    key: 'SiII',
+    display: 'Si II',
+    wavelength: '1260.42 / 1193.29 Å',
+    band: 'UV',
+    logTpeak: 4.25,
+    ipRangeEv: '8.2 to 16.3 eV',
+    regime: 'Cool photoionized gas (T ~ 10^4 K)',
+    detectLimitLogN: 12.1,
+    observatory: 'HST/COS, Keck/HIRES',
+    physics:
+      'Si II co-exists closely with H I and Mg II in cool photoionized clouds. Multiple transitions spanning more than a dex in oscillator strength make Si II valuable for breaking saturation degeneracy and measuring metallicity alongside dust depletion.',
+    aliases: /\b(si\s*ii|siii|si2|1260)\b/i,
+  },
+  {
+    key: 'CII',
+    display: 'C II',
+    wavelength: '1334.53 Å',
+    band: 'UV',
+    logTpeak: 4.35,
+    ipRangeEv: '11.3 to 24.4 eV',
+    regime: 'Cool photoionized gas (T ~ 10^4 to 10^4.4 K)',
+    detectLimitLogN: 13.0,
+    observatory: 'HST/COS, Keck/HIRES',
+    physics:
+      'C II bridges neutral ISM/CGM clouds and warm ionized envelopes. Because carbon is less depleted onto dust grains than silicon or iron, C II/Si II and C II/C IV ratios diagnose dust content and ionization parameter U.',
+    aliases: /\b(c\s*ii|cii|c2|1335|1334)\b/i,
+  },
+  {
+    key: 'SiIII',
+    display: 'Si III',
+    wavelength: '1206.50 Å',
+    band: 'UV',
+    logTpeak: 4.55,
+    ipRangeEv: '16.3 to 33.5 eV',
+    regime: 'Cool-to-warm photoionized CGM (T ~ 10^4.2 to 10^4.7 K)',
+    detectLimitLogN: 12.0,
+    observatory: 'HST/COS',
+    physics:
+      'Si III 1206 Å has a very high oscillator strength (f = 1.63), making it one of the most frequently detected metal transitions in low-redshift HST/COS CGM surveys. Comparing Si III against Si II and Si IV anchors the photoionization parameter U.',
+    aliases: /\b(si\s*iii|siiii|si3|1206)\b/i,
+  },
+  {
+    key: 'CIII',
+    display: 'C III',
+    wavelength: '977.02 Å',
+    band: 'UV',
+    logTpeak: 4.85,
+    ipRangeEv: '24.4 to 47.9 eV',
+    regime: 'Warm photoionized CGM (T ~ 10^4.5 to 10^5.0 K)',
+    detectLimitLogN: 12.5,
+    observatory: 'HST/COS, FUSE',
+    physics:
+      'C III 977 Å is a strong FUV transition that often saturates in dense CGM clouds. Paired with C II and C IV, it tightly constrains cloud density nH and thermal versus photoionization balance.',
+    aliases: /\b(c\s*iii|ciii|c3|977)\b/i,
+  },
+  {
+    key: 'SiIV',
+    display: 'Si IV',
+    wavelength: '1393.76 / 1402.77 Å',
+    band: 'UV',
+    logTpeak: 4.9,
+    ipRangeEv: '33.5 to 45.1 eV',
+    regime: 'Intermediate-ionization CGM & mixing layers',
+    detectLimitLogN: 12.5,
+    observatory: 'HST/COS, Keck/HIRES',
+    physics:
+      'Si IV probes the interface between cool photoionized clouds and warmer halo gas. Narrow components (b < 15 km/s) point to photoionization at T ~ 10^4.2 K, whereas broader profiles track turbulent mixing layers.',
+    aliases: /\b(si\s*iv|siiv|si4|1394|1403)\b/i,
+  },
+  {
+    key: 'CIV',
+    display: 'C IV',
+    wavelength: '1548.20 / 1550.77 Å',
+    band: 'UV',
+    logTpeak: 5.05,
+    ipRangeEv: '47.9 to 64.5 eV',
+    regime: 'Warm-intermediate CGM (T ~ 10^4.8 to 10^5.2 K or low-nH PIE)',
+    detectLimitLogN: 13.0,
+    observatory: 'HST/COS, Keck/HIRES, VLT/UVES',
+    physics:
+      'C IV is a cornerstone tracer of chemically enriched circumgalactic gas across cosmic time. It peaks near T ~ 10^5.05 K in CIE, and is also efficiently photoionized in diffuse outer-halo gas at nH ~ 10^-4 cm^-3.',
+    aliases: /\b(c\s*iv|civ|c4|1548|1551)\b/i,
+  },
+  {
+    key: 'NV',
+    display: 'N V',
+    wavelength: '1238.82 / 1242.80 Å',
+    band: 'UV',
+    logTpeak: 5.25,
+    ipRangeEv: '77.5 to 97.9 eV',
+    regime: 'Warm-hot transition gas (T ~ 10^5.25 K)',
+    detectLimitLogN: 13.2,
+    observatory: 'HST/COS',
+    physics:
+      'N V bridges C IV and O VI in ionization potential (77.5 eV). Because nitrogen is less abundant than carbon and oxygen, N V is weaker than O VI but provides a critical diagnostic of non-equilibrium cooling and shocks.',
+    aliases: /\b(n\s*v|nv|n5|1239|1243)\b/i,
+  },
+  {
+    key: 'OVI',
+    display: 'O VI',
+    wavelength: '1031.93 / 1037.62 Å',
+    band: 'UV',
+    logTpeak: 5.45,
+    ipRangeEv: '113.9 to 138.1 eV',
+    regime: 'Warm-hot CGM corona & mixing layers (T ~ 10^5.45 K or diffuse PIE)',
+    detectLimitLogN: 13.3,
+    observatory: 'HST/COS (G130M/G160M), FUSE',
+    physics:
+      'O VI (1031.93 / 1037.62 Å) is the primary FUV tracer of warm-hot circumgalactic baryons. In CIE it peaks sharply near T ~ 2.8 × 10^5 K (log T ~ 5.45), right around the virial temperature of Milky Way-mass halos and radiative turbulent mixing layers; in very diffuse outer-halo gas (nH ~ 10^-5 to 10^-4 cm^-3), hard extragalactic UVB photons can also sustain photoionized O VI.',
+    aliases: /\b(o\s*vi|ovi|o6|1032|1038)\b/i,
+  },
+  {
+    key: 'NeVIII',
+    display: 'Ne VIII',
+    wavelength: '770.41 / 780.32 Å',
+    band: 'EUV',
+    logTpeak: 5.8,
+    ipRangeEv: '207.3 to 239.1 eV',
+    regime: 'Hot CGM / WHIM transition (T ~ 6 × 10^5 K)',
+    detectLimitLogN: 13.5,
+    observatory: 'HST/COS at z >= 0.45 (rest-frame EUV)',
+    physics:
+      'Ne VIII 770 Å lies in the rest-frame EUV below the Lyman limit (912 Å), so it is observed at z >= 0.45 as a redshifted analogue in HST/COS surveys (CASBaH, CUBS). Its 207 eV ionization threshold makes it far less susceptible to UV photoionization than O VI, cleanly probing T ~ 10^5.7 to 10^6.1 K virialized halo gas.',
+    aliases: /\b(ne\s*viii|neviii|ne8|770|780)\b/i,
+  },
+  {
+    key: 'MgX',
+    display: 'Mg X',
+    wavelength: '609.79 / 624.94 Å',
+    band: 'EUV',
+    logTpeak: 6.05,
+    ipRangeEv: '328.0 to 367.5 eV',
+    regime: 'Hot virialized CGM / group gas (T ~ 10^6.05 K)',
+    detectLimitLogN: 13.7,
+    observatory: 'HST/COS at z >= 0.9 or future FUV/EUV missions (HWO)',
+    physics:
+      'Mg X probes million-degree hot halo gas at the boundary between EUV and soft X-ray regimes, complementing Ne VIII and O VII in massive L* galaxies and galaxy groups.',
+    aliases: /\b(mg\s*x|mgx|mg10|610|625)\b/i,
+  },
+  {
+    key: 'OVII',
+    display: 'O VII',
+    wavelength: '21.602 Å (He-α)',
+    band: 'X-ray',
+    logTpeak: 6.3,
+    ipRangeEv: '138.1 to 739.3 eV',
+    regime: 'Hot virialized CGM, WHIM, and ICM (T ~ 10^6 to 10^6.6 K)',
+    detectLimitLogN: 15.3,
+    observatory: 'Chandra/LETG, XMM-Newton/RGS, Athena X-IFU, LEM, Arcus',
+    physics:
+      'Helium-like O VII spans a wide temperature plateau (log T ~ 5.8 to 6.6) because its closed 1s^2 shell requires 739 eV to ionize further. It holds the dominant reservoir of hot oxygen in Milky Way-mass coronae and the WHIM.',
+    aliases: /\b(o\s*vii|ovii|o7|21\.6)\b/i,
+  },
+  {
+    key: 'OVIII',
+    display: 'O VIII',
+    wavelength: '18.969 Å (Lyα)',
+    band: 'X-ray',
+    logTpeak: 6.5,
+    ipRangeEv: '739.3 to 871.4 eV',
+    regime: 'Hot massive CGM and galaxy groups/clusters (T ~ 10^6.3 to 10^7.0 K)',
+    detectLimitLogN: 15.5,
+    observatory: 'Athena X-IFU, LEM, XRISM/Resolve',
+    physics:
+      'Hydrogen-like O VIII traces multi-million-degree hot halo coronae and cluster outskirts. The O VIII / O VII column density ratio serves as a direct CIE thermometer across T ~ 2 to 6 × 10^6 K.',
+    aliases: /\b(o\s*viii|oviii|o8|18\.97|19\.0)\b/i,
+  },
+  {
+    key: 'NeIX',
+    display: 'Ne IX',
+    wavelength: '13.447 Å',
+    band: 'X-ray',
+    logTpeak: 6.6,
+    ipRangeEv: '239.1 to 1195.8 eV',
+    regime: 'Hot halo / group / cluster plasma (T ~ 10^6.4 to 10^6.9 K)',
+    detectLimitLogN: 15.6,
+    observatory: 'Athena X-IFU, LEM',
+    physics:
+      'Helium-like Ne IX tracks hot virialized gas in massive galaxies and galaxy groups alongside O VIII, offering an independent check on alpha-element abundance and temperature structure.',
+    aliases: /\b(ne\s*ix|neix|ne9|13\.45)\b/i,
+  },
+  {
+    key: 'FeXVII',
+    display: 'Fe XVII',
+    wavelength: '15.014 Å',
+    band: 'X-ray',
+    logTpeak: 6.75,
+    ipRangeEv: '489.3 to 1266 eV',
+    regime: 'Hot group and cluster ICM (T ~ 10^6.5 to 10^7.1 K)',
+    detectLimitLogN: 15.0,
+    observatory: 'Athena X-IFU, LEM, XRISM',
+    physics:
+      'Neon-like Fe XVII has a very large oscillator strength (f = 2.49 at 15.014 Å), making it a premier soft X-ray diagnostic of iron enrichment, AGN-driven heating, and cool-core cluster thermodynamics.',
+    aliases: /\b(fe\s*xvii|fexvii|fe17|15\.01)\b/i,
+  },
+];
+
+const SVG_ICONS = {
+  spark:
+    '<path d="M8 1.75 9.65 5.9 14 7.5 9.65 9.1 8 13.25 6.35 9.1 2 7.5 6.35 5.9z"/><path d="M12.6 2.1v2.2M11.5 3.2h2.2"/>',
+  close: '<path d="M4 4l8 8M12 4l-8 8"/>',
+  clear: '<path d="M3 8a5 5 0 1 0 1.55-3.65"/><path d="M3 2.5v3h3"/>',
+  send: '<path d="M8 12.75V3.5M3.8 7.6 8 3.4l4.2 4.2"/>',
+  busy: '<path d="M8 2.5a5.5 5.5 0 1 1-5.5 5.5"/>',
+} as const;
+
+function createSvgIcon(name: keyof typeof SVG_ICONS, size = 14): SVGSVGElement {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 16 16');
+  s.setAttribute('width', String(size));
+  s.setAttribute('height', String(size));
+  s.setAttribute('fill', 'none');
+  s.setAttribute('stroke', 'currentColor');
+  s.setAttribute('stroke-width', '1.65');
+  s.setAttribute('stroke-linecap', 'round');
+  s.setAttribute('stroke-linejoin', 'round');
+  s.setAttribute('aria-hidden', 'true');
+  s.innerHTML = SVG_ICONS[name];
+  return s;
+}
+
+function normIonKey(raw: string): string {
+  return raw.replace(/[\s_-]+/g, '').toUpperCase();
+}
+
+function formatImpactDistance(ctx: AskStudioContext): string {
+  const b = ctx.bKpc;
+  if (!Number.isFinite(b)) return 'b = —';
+  const scale = (ctx.scale || 'CGM').toUpperCase();
+  if (scale === 'ISM') {
+    const pc = b * 1000;
+    if (pc < 1) return `b = ${(pc * 206265).toFixed(0)} AU`;
+    return `b = ${pc >= 100 ? pc.toFixed(0) : pc.toFixed(1)} pc`;
+  }
+  if (scale === 'ICM' || scale === 'IGM') {
+    if (b >= 1000) return `b = ${(b / 1000).toFixed(2)} Mpc`;
+    return `b = ${b >= 100 ? b.toFixed(0) : b.toFixed(1)} kpc`;
+  }
+  return `b = ${b >= 100 ? b.toFixed(0) : b >= 10 ? b.toFixed(1) : b.toFixed(2)} kpc`;
+}
+
+function formatLogN(val: number): string {
+  if (!Number.isFinite(val)) return '—';
+  return val.toFixed(2);
+}
+
+function formatRedshift(z: number): string {
+  if (!Number.isFinite(z)) return '0.0';
+  return z === 0 ? '0.0' : z.toFixed(2);
+}
+
+function findContextIon(ctx: AskStudioContext, ionKey: string): AskTopIon | undefined {
+  const target = normIonKey(ionKey);
+  return (ctx.topIons || []).find((entry) => normIonKey(entry.name) === target);
+}
+
+function sortedTopIons(ctx: AskStudioContext): AskTopIon[] {
+  return [...(ctx.topIons || [])]
+    .filter((i) => i && typeof i.name === 'string' && Number.isFinite(i.logN))
+    .sort((a, b) => b.logN - a.logN);
+}
+
+function classifyHiSystem(logNHI: number): string {
+  if (logNHI >= 20.3) return 'Damped Lyα system (DLA, Lorentzian damping wings)';
+  if (logNHI >= 19.0) return 'Sub-DLA (strong neutral self-shielded cloud)';
+  if (logNHI >= 17.2) return 'Lyman-Limit System (LLS, optically thick to ionizing photons)';
+  if (logNHI >= 16.0) return 'Partial Lyman-Limit System (pLLS)';
+  if (logNHI >= 14.0) return 'Saturated Lyα absorber';
+  return 'Optically thin Lyα forest absorber';
+}
+
+function describeImpactRegime(scale: string, bKpc: number): string {
+  const s = scale.toUpperCase();
+  if (s === 'ISM') {
+    const pc = bKpc * 1000;
+    if (pc < 10) return 'dense cloud core / star-forming pocket';
+    if (pc < 100) return 'inner interstellar slab and turbulent filament network';
+    return 'extended disk-halo ISM environment';
+  }
+  if (s === 'ICM') {
+    const mpc = bKpc / 1000;
+    if (mpc < 0.15) return 'cool-core cluster center (high density, short t_cool, AGN cavities)';
+    if (mpc < 0.8) return 'bulk virialized ICM body';
+    return 'outer cluster outskirts and accretion-shock region';
+  }
+  if (s === 'IGM') {
+    return 'intergalactic filament, sheet, and cosmic void sightline';
+  }
+  if (bKpc < 35) return 'inner CGM / disk-halo interface (high density, strong outflows and recycling)';
+  if (bKpc < 120) return 'mid-halo CGM (multiphase cool clouds embedded in warm-hot corona)';
+  if (bKpc < 240) return 'outer CGM approaching R_200c (diffuse photoionized gas plus virialized corona)';
+  return 'beyond R_200c in the CGM-to-IGM transition zone';
+}
+
+function resolveConfiguredApiBase(explicit?: string): string | null {
+  if (explicit && explicit.trim()) {
+    return explicit.trim().replace(/\/+$/, '');
+  }
+  if (typeof window === 'undefined') return null;
+  const win = window as unknown as Record<string, unknown>;
+  if (typeof win.__CGS_CHAT_API__ === 'string' && win.__CGS_CHAT_API__.trim()) {
+    return win.__CGS_CHAT_API__.trim().replace(/\/+$/, '');
+  }
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const qp = params.get('chatApi') || params.get('api');
+    if (qp && /^https?:\/\//i.test(qp.trim())) {
+      return qp.trim().replace(/\/+$/, '');
+    }
+    const stored = window.localStorage.getItem('cgs.chatApi');
+    if (stored && /^https?:\/\//i.test(stored.trim())) {
+      return stored.trim().replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore storage or URL parsing restrictions
+  }
+  return null;
+}
+
+function buildContextSnapshotPrefix(ctx: AskStudioContext): string {
+  const ionsSummary = sortedTopIons(ctx)
+    .slice(0, 6)
+    .map((i) => `${i.name}=${formatLogN(i.logN)}`)
+    .join(',');
+  return `[page scale=${ctx.scale} g=${ctx.galaxyName} suite=${ctx.suite} z=${formatRedshift(ctx.redshift)} b=${Number.isFinite(ctx.bKpc) ? ctx.bKpc.toFixed(1) : '0'}kpc tab=${ctx.activeTab}${ionsSummary ? ` topIons=${ionsSummary}` : ''}]`;
+}
+
+function ensureAskDrawerStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ELEMENT_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ELEMENT_ID;
+  style.textContent = `
+    .ask-drawer {
+      position: fixed;
+      top: 52px;
+      right: 10px;
+      bottom: 38px;
+      width: min(424px, calc(100vw - 20px));
+      z-index: 80;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-glass-strong);
+      backdrop-filter: var(--glass-blur);
+      -webkit-backdrop-filter: var(--glass-blur);
+      border: 1px solid var(--border-strong);
+      border-radius: 16px;
+      box-shadow: var(--shadow-modal), var(--glass-specular);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      overflow: hidden;
+      outline: none;
+      user-select: text;
+    }
+
+    .ask-drawer.open {
+      animation: ask-drawer-in 210ms var(--ease-flow) both;
+    }
+
+    @keyframes ask-drawer-in {
+      from {
+        opacity: 0;
+        transform: translateX(18px) scale(0.985);
+      }
+      to {
+        opacity: 1;
+        transform: translateX(0) scale(1);
+      }
+    }
+
+    .ask-drawer-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 12px 10px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    .ask-drawer-badge-icon {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      box-shadow: var(--glass-specular);
+    }
+
+    .ask-drawer-title-group {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .ask-drawer-title {
+      margin: 0;
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+      line-height: 1.25;
+    }
+
+    .ask-drawer-subtitle {
+      margin: 1px 0 0;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.25;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .ask-mode-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--emerald);
+      flex-shrink: 0;
+    }
+
+    .ask-mode-dot.is-remote {
+      background: var(--gold);
+    }
+
+    .ask-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .ask-hdr-btn {
+      height: 28px;
+      min-width: 28px;
+      padding: 0 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 64%, transparent);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      cursor: pointer;
+      box-shadow: var(--glass-specular);
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .ask-hdr-btn.is-icon-only {
+      padding: 0;
+      width: 28px;
+    }
+
+    .ask-hdr-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .ask-hdr-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .ask-hdr-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .ask-context-banner {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      padding: 7px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 58%, transparent);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+      user-select: none;
+    }
+
+    [data-theme='light'] .ask-context-banner {
+      background: color-mix(in srgb, var(--bg-canvas) 68%, #ffffff);
+    }
+
+    .ask-ctx-kicker {
+      font-weight: 600;
+      color: var(--text-muted);
+      letter-spacing: 0.01em;
+    }
+
+    .ask-ctx-scale {
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-weight: 600;
+      font-size: 11px;
+      letter-spacing: 0.02em;
+    }
+
+    .ask-ctx-item {
+      color: var(--text-primary);
+      font-weight: 500;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 170px;
+    }
+
+    .ask-ctx-metric {
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .ask-ctx-sep {
+      width: 1px;
+      height: 11px;
+      background: var(--border-strong);
+      flex-shrink: 0;
+    }
+
+    .ask-log {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      scroll-behavior: smooth;
+    }
+
+    .ask-empty {
+      margin: auto 0;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 6px 2px;
+    }
+
+    .ask-empty-lead {
+      margin: 0;
+      font-size: 13px;
+      color: var(--text-secondary);
+      line-height: 1.5;
+    }
+
+    .ask-empty-heading {
+      margin: 4px 0 0;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+    }
+
+    .ask-chips {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .ask-chip {
+      width: 100%;
+      text-align: left;
+      padding: 9px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 64%, transparent);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.35;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+      box-shadow: var(--glass-specular);
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms var(--ease-flow);
+    }
+
+    [data-theme='light'] .ask-chip {
+      background: color-mix(in srgb, var(--bg-canvas) 45%, #ffffff);
+    }
+
+    .ask-chip:hover:not(:disabled) {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      transform: translateY(-1px);
+    }
+
+    .ask-chip:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .ask-chip-arrow {
+      color: var(--text-muted);
+      font-size: 12px;
+      flex-shrink: 0;
+    }
+
+    .ask-chip:hover .ask-chip-arrow {
+      color: var(--accent-text);
+    }
+
+    .ask-msg {
+      max-width: 94%;
+      padding: 10px 12px;
+      border-radius: 13px;
+      font-size: 13px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+
+    .ask-msg-user {
+      align-self: flex-end;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--text-primary);
+      border-bottom-right-radius: 4px;
+      box-shadow: var(--glass-specular);
+      font-weight: 500;
+      white-space: pre-wrap;
+    }
+
+    .ask-msg-bot {
+      align-self: flex-start;
+      width: 100%;
+      max-width: 100%;
+      background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+      border: 1px solid var(--border-hairline);
+      border-bottom-left-radius: 4px;
+      box-shadow: var(--glass-specular);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    [data-theme='light'] .ask-msg-bot {
+      background: color-mix(in srgb, var(--bg-canvas) 35%, #ffffff);
+    }
+
+    .ask-msg-heading {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--accent-text);
+      letter-spacing: -0.01em;
+    }
+
+    .ask-msg-p {
+      margin: 0;
+      color: var(--text-primary);
+    }
+
+    .ask-msg-points {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 7px 9px;
+      border-radius: 9px;
+      background: color-mix(in srgb, var(--bg-canvas) 54%, transparent);
+      border: 1px solid var(--border-hairline);
+    }
+
+    [data-theme='light'] .ask-msg-points {
+      background: color-mix(in srgb, var(--bg-canvas) 75%, #ffffff);
+    }
+
+    .ask-msg-point {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      padding-left: 8px;
+      border-left: 2px solid var(--accent-border);
+    }
+
+    .ask-msg-point-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-primary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-point-detail {
+      font-size: 12px;
+      color: var(--text-secondary);
+      line-height: 1.42;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-citations {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding-top: 2px;
+    }
+
+    .ask-cite-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 60%, transparent);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ask-msg-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      padding-top: 2px;
+    }
+
+    .ask-action-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      box-shadow: var(--glass-specular);
+      transition: background-color 140ms ease, border-color 140ms ease, transform 140ms var(--ease-flow);
+    }
+
+    .ask-action-btn:hover {
+      background: color-mix(in srgb, var(--accent-soft) 140%, transparent);
+      border-color: var(--gold);
+      transform: translateY(-1px);
+    }
+
+    .ask-action-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .ask-msg-note {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .ask-typing {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 10px 13px;
+      border-radius: 12px;
+      border: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 68%, transparent);
+    }
+
+    .ask-typing i {
+      width: 5px;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--text-muted);
+      animation: ask-typing-pulse 1.1s infinite ease-in-out;
+    }
+
+    .ask-typing i:nth-child(2) {
+      animation-delay: 0.14s;
+    }
+
+    .ask-typing i:nth-child(3) {
+      animation-delay: 0.28s;
+    }
+
+    @keyframes ask-typing-pulse {
+      0%, 80%, 100% {
+        opacity: 0.3;
+        transform: translateY(0);
+      }
+      40% {
+        opacity: 1;
+        transform: translateY(-2px);
+      }
+    }
+
+    .ask-composer-wrap {
+      padding: 10px 12px 11px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 62%, transparent);
+      flex-shrink: 0;
+    }
+
+    [data-theme='light'] .ask-composer-wrap {
+      background: color-mix(in srgb, var(--bg-canvas) 66%, #ffffff);
+    }
+
+    .ask-form {
+      display: flex;
+      align-items: flex-end;
+      gap: 8px;
+      padding: 6px 6px 6px 11px;
+      border-radius: 12px;
+      border: 1px solid var(--border-strong);
+      background: color-mix(in srgb, var(--bg-canvas) 76%, transparent);
+      transition: border-color 140ms ease, box-shadow 140ms ease;
+    }
+
+    [data-theme='light'] .ask-form {
+      background: #ffffff;
+    }
+
+    .ask-form:focus-within {
+      border-color: var(--gold);
+      box-shadow: 0 0 0 3px var(--focus-ring-soft);
+    }
+
+    .ask-input {
+      flex: 1;
+      min-width: 0;
+      min-height: 22px;
+      max-height: 124px;
+      padding: 4px 0;
+      border: 0;
+      outline: none;
+      resize: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .ask-input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .ask-send-btn {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      cursor: pointer;
+      box-shadow: var(--glass-specular);
+      transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+    }
+
+    .ask-send-btn:hover:not(:disabled) {
+      border-color: var(--gold);
+      background: color-mix(in srgb, var(--accent-soft) 145%, transparent);
+    }
+
+    .ask-send-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .ask-send-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .ask-send-btn[aria-busy='true'] svg {
+      animation: ask-spin 0.9s linear infinite;
+    }
+
+    @keyframes ask-spin {
+      to {
+        transform: rotate(360deg);
+      }
+    }
+
+    .ask-footer-hint {
+      margin: 6px 2px 0;
+      font-size: 11px;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      user-select: none;
+    }
+
+    .ask-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
+    @media (max-width: 720px) {
+      .ask-drawer {
+        top: auto;
+        left: 8px;
+        right: 8px;
+        bottom: 8px;
+        width: auto;
+        height: min(78vh, 660px);
+        border-radius: 16px;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .ask-drawer.open,
+      .ask-typing i,
+      .ask-send-btn[aria-busy='true'] svg {
+        animation: none;
+      }
+      .ask-chip,
+      .ask-action-btn,
+      .ask-hdr-btn {
+        transition: none;
+      }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      .ask-drawer {
+        background: var(--bg-surface-solid);
+        backdrop-filter: none;
+        -webkit-backdrop-filter: none;
+      }
+    }
+
+    @media (prefers-contrast: more) {
+      .ask-drawer {
+        background: var(--bg-surface-solid);
+        border-color: var(--text-muted);
+      }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+/**
+ * Local astrophysics knowledge engine grounded in Cosmic Gas Studio's 4 portals
+ * (ISM, CGM, ICM, IGM), CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra,
+ * Voigt profiles, detectability, and live sightline context.
+ */
+function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
+  const q = question.trim();
+  const ql = q.toLowerCase();
+  const scale = (ctx.scale || 'CGM').toUpperCase();
+  const topIons = sortedTopIons(ctx);
+  const bStr = formatImpactDistance(ctx);
+  const zStr = formatRedshift(ctx.redshift);
+
+  const matchedIons = ION_CORPUS.filter((ion) => ion.aliases.test(q));
+
+  // 1. How synthetic spectra are made / SALSA / THOR / Trident ray-tracing pipeline
+  if (
+    /\b(how (are|is).*(spectr|sightline|mock)|synthetic spectr|make.*spectr|made|salsa|voronoi|ray-?trac|thor\b|trident\b|pipeline|explainer|forward model)\b/i.test(
+      q,
+    )
+  ) {
+    const ionListText =
+      topIons.length > 0
+        ? `On your active ${scale} sightline through ${ctx.galaxyName} (${bStr}), the strongest columns are ${topIons
+            .slice(0, 4)
+            .map((i) => `${i.name} (log N = ${formatLogN(i.logN)})`)
+            .join(', ')}.`
+        : `Your active ${scale} target is ${ctx.galaxyName} (${ctx.suite}) at ${bStr}.`;
+
+    return {
+      heading: 'How Synthetic Absorption Spectra Are Made',
+      paragraphs: [
+        'Cosmic Gas Studio forward-models mock quasar absorption spectra directly from 3D cosmological hydrodynamical simulations in four physical stages. ' +
+          ionListText,
+      ],
+      points: [
+        {
+          label: '1. 3D Voronoi / Particle Ray-Tracing (SALSA, THOR, Trident)',
+          detail:
+            'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via THOR or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
+        },
+        {
+          label: '2. CLOUDY c17.03 Ionization Balance',
+          detail:
+            'Each gas cell is mapped to ion number densities n_ion = nH * (Z/Z_sun) * A_elem * f_ion(nH, T, z) using CLOUDY c17.03 tables combining collisional ionization and UV background photoionization (FG11 / HM12).',
+        },
+        {
+          label: '3. Velocity-Space Voigt Optical Depth',
+          detail:
+            'Each cell deposits a thermally and turbulently broadened Voigt profile H(a, u) centered at its line-of-sight velocity v_los. Summing cells gives tau(v) and intrinsic transmission F(v) = exp(-tau(v)).',
+        },
+        {
+          label: '4. Spectrograph LSF Convolution & Noise',
+          detail:
+            'The intrinsic spectrum is convolved with a Gaussian Line Spread Function at resolving power R = lambda / delta_lambda (e.g., HST/COS, Keck/HIRES, Athena X-IFU), corrupted by S/N noise per resolution element, and decomposed with multi-component Voigt fitting.',
+        },
+      ],
+      citations: [
+        'Byrohl & Nelson (2025) THOR',
+        'Hummels et al. (2017) Trident',
+        'Ferland et al. (2017) CLOUDY c17.03',
+      ],
+      actions: [
+        {
+          label: 'Open Interactive Explainer →',
+          action: { openExplainer: true },
+          attr: 'open-explainer',
+        },
+      ],
+    };
+  }
+
+  // 2. CIE vs PIE ionization comparison
+  if (
+    /\b(cie\b|pie\b|collisional|photoion|ioniz|ionis|uvb\b|uv background|haardt|faucher)\b/i.test(
+      q,
+    )
+  ) {
+    const oviCtx = findContextIon(ctx, 'OVI');
+    const hiCtx = findContextIon(ctx, 'HI');
+    const contextHint =
+      oviCtx || hiCtx
+        ? `For ${ctx.galaxyName} at ${bStr} (z = ${zStr}), ${[
+            hiCtx ? `log N(H I) = ${formatLogN(hiCtx.logN)}` : null,
+            oviCtx ? `log N(O VI) = ${formatLogN(oviCtx.logN)}` : null,
+          ]
+            .filter(Boolean)
+            .join(' and ')}; inspecting the T–nH phase diagram shows whether high-ion parcels sit along the T ~ 10^5.4 K CIE ridge or the low-nH photoionized tail.`
+        : `Switch to the Analysis tab to inspect where gas parcels along ${ctx.galaxyName} (${bStr}) sit in the T–nH phase plane.`;
+
+    return {
+      heading: 'Collisional (CIE) vs Photoionization (PIE) Equilibrium',
+      paragraphs: [
+        'In Cosmic Gas Studio, ion fractions are evaluated from CLOUDY c17.03 equilibrium grids where collisional and radiative ionization act simultaneously across density nH, temperature T, and redshift z.',
+        contextHint,
+      ],
+      points: [
+        {
+          label: 'CIE (Collisional Ionization Equilibrium)',
+          detail:
+            'Thermal electron impacts balance radiative and dielectronic recombination. Ion fractions depend only on temperature T (independent of nH). Dominates hot virialized halos, ICM plasma, shocks, and turbulent cooling layers (O VI peaks at log T ~ 5.45, Ne VIII at 5.8, O VII at 6.3).',
+        },
+        {
+          label: 'PIE (Photoionization Equilibrium)',
+          detail:
+            'High-energy UV/X-ray photons from the extragalactic UVB (HM12 or FG11) or local stars/AGN ionize cool T ~ 10^4 to 10^4.5 K gas. Controlled by the ionization parameter U = n_gamma / nH: lower density shifts gas to higher ions (C IV, and at nH < 10^-4.5 cm^-3 even O VI) without heating.',
+        },
+        {
+          label: 'Breaking the Degeneracy Observationally',
+          detail:
+            'Voigt Doppler widths b separate cool narrow photoionized clouds (b_th ~ 3 to 10 km/s) from broad hot CIE layers (b_th ~ 20 to 40 km/s for O VI), while multi-ion ratios (C IV/O VI, Si III/Si IV, O VIII/O VII) pin down T and U.',
+        },
+      ],
+      citations: [
+        'Ferland et al. (2017) CLOUDY c17.03',
+        'Haardt & Madau (2012)',
+        'Faucher-Giguère et al. (2011)',
+      ],
+      actions: [
+        {
+          label: 'Inspect T–nH Phase Diagram →',
+          action: { tab: 'analysis' },
+          attr: 'open-analysis',
+        },
+      ],
+    };
+  }
+
+  // 3. Explain this sightline / current halo / active context
+  if (
+    /\b(explain this sightline|this sightline|current sightline|active sightline|what am i looking at|summarize|summary|this halo|this galaxy|what is detected)\b/i.test(
+      q,
+    )
+  ) {
+    const regimeDesc = describeImpactRegime(scale, ctx.bKpc);
+    const hiIon = findContextIon(ctx, 'HI');
+    const oviIon = findContextIon(ctx, 'OVI');
+    const mgiiIon = findContextIon(ctx, 'MgII');
+    const oviiIon = findContextIon(ctx, 'OVII');
+
+    const ionPoints: Array<{ label: string; detail: string }> = [
+      {
+        label: 'Geometry & Environment',
+        detail: `${scale} target ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) pierced at ${bStr}, probing the ${regimeDesc}.`,
+      },
+    ];
+
+    if (topIons.length > 0) {
+      ionPoints.push({
+        label: 'Strongest Measured Columns (log N in cm^-2)',
+        detail: topIons
+          .slice(0, 6)
+          .map((i) => `${i.name}: ${formatLogN(i.logN)}`)
+          .join(', '),
+      });
+    }
+
+    const phaseNotes: string[] = [];
+    if (hiIon) {
+      phaseNotes.push(`H I at log N = ${formatLogN(hiIon.logN)} (${classifyHiSystem(hiIon.logN)}).`);
+    }
+    if (mgiiIon) {
+      phaseNotes.push(
+        mgiiIon.logN >= 12.0
+          ? `Cool enriched clouds are present with log N(Mg II) = ${formatLogN(mgiiIon.logN)} (detectable at Keck/HIRES).`
+          : `Weak cool-cloud column log N(Mg II) = ${formatLogN(mgiiIon.logN)}, indicating sparse T ~ 10^4 K clumps along this ray.`,
+      );
+    }
+    if (oviIon) {
+      phaseNotes.push(
+        oviIon.logN >= 13.3
+          ? `Warm-hot transition gas is prominent with log N(O VI) = ${formatLogN(oviIon.logN)} (above typical HST/COS limits ~ 13.3).`
+          : `Modest warm-hot column log N(O VI) = ${formatLogN(oviIon.logN)}, near or below nominal HST/COS sensitivity.`,
+      );
+    }
+    if (oviiIon) {
+      phaseNotes.push(
+        oviiIon.logN >= 15.3
+          ? `Hot virialized corona detected in X-rays with log N(O VII) = ${formatLogN(oviiIon.logN)} (within reach of Athena X-IFU / LEM).`
+          : `Hot corona column log N(O VII) = ${formatLogN(oviiIon.logN)} (requires deep X-ray microcalorimeter stacking or brighter continuum).`,
+      );
+    }
+    if (phaseNotes.length > 0) {
+      ionPoints.push({
+        label: 'Multiphase Physical Diagnosis',
+        detail: phaseNotes.join(' '),
+      });
+    }
+
+    return {
+      heading: `Sightline Diagnosis (${ctx.galaxyName} at ${bStr})`,
+      paragraphs: [
+        `You are viewing the ${scale} sightline through ${ctx.galaxyName} from the ${ctx.suite} suite (z = ${zStr}, active view: ${ctx.activeTab}).`,
+      ],
+      points: ionPoints,
+      actions: [
+        {
+          label: 'Open Phase & Radial Analysis →',
+          action: { tab: 'analysis' },
+          attr: 'open-analysis',
+        },
+        {
+          label: 'Check Instrument Detectability →',
+          action: { tab: 'detectability' },
+          attr: 'open-detectability',
+        },
+      ],
+    };
+  }
+
+  // 4. Specific ion question (e.g., "Why is O VI detected here?", "Tell me about Mg II", etc.)
+  if (matchedIons.length > 0 && !/\b(voigt|curve of growth|cog\b|covering fraction|roi|bundle|dust|lupton)\b/i.test(q)) {
+    const primary = matchedIons[0];
+    const liveIon = findContextIon(ctx, primary.key);
+    const regimeDesc = describeImpactRegime(scale, ctx.bKpc);
+    const statusLine = liveIon
+      ? liveIon.logN >= primary.detectLimitLogN
+        ? `On your active ${scale} sightline through ${ctx.galaxyName} (${bStr}), ${primary.display} has log N = ${formatLogN(liveIon.logN)} cm^-2, which exceeds the nominal detection threshold (~ ${primary.detectLimitLogN.toFixed(1)}) for ${primary.observatory}.`
+        : `On your active ${scale} sightline through ${ctx.galaxyName} (${bStr}), ${primary.display} has log N = ${formatLogN(liveIon.logN)} cm^-2, which sits below the nominal single-sightline threshold (~ ${primary.detectLimitLogN.toFixed(1)}) for ${primary.observatory}.`
+      : `On your active ${scale} sightline through ${ctx.galaxyName} (${bStr}), ${primary.display} is not among the top listed columns, so it is either weaker than the leading transitions or outside the dominant temperature phase at this impact parameter.`;
+
+    const points: Array<{ label: string; detail: string }> = [
+      {
+        label: `${primary.display} Transition & Phase`,
+        detail: `${primary.wavelength} (${primary.band} band), ionization potential ${primary.ipRangeEv}, peak CIE temperature log T ~ ${primary.logTpeak.toFixed(2)} (${primary.regime}).`,
+      },
+      {
+        label: `Physical Origin at ${bStr}`,
+        detail:
+          primary.key === 'OVI'
+            ? `This ray pierces the ${regimeDesc}. In TNG50 and FIRE-2 halos, O VI arises from both collisionally ionized T ~ 2–3 × 10^5 K cooling/mixing layers and, at larger b where nH drops below ~ 10^-4 cm^-3, UVB-photoionized outer-halo gas.`
+            : `${primary.physics} Here the ray probes the ${regimeDesc}.`,
+      },
+      {
+        label: 'Observability',
+        detail: `Nominal single-sightline threshold log N >= ${primary.detectLimitLogN.toFixed(1)} with ${primary.observatory}.`,
+      },
+    ];
+
+    if (matchedIons.length > 1) {
+      const otherText = matchedIons
+        .slice(1, 3)
+        .map((m) => {
+          const live = findContextIon(ctx, m.key);
+          return `${m.display} (${m.wavelength}, log T_peak ~ ${m.logTpeak.toFixed(2)}${live ? `, live log N = ${formatLogN(live.logN)}` : ''})`;
+        })
+        .join('; ');
+      points.push({
+        label: 'Companion Ion Context',
+        detail: otherText,
+      });
+    }
+
+    return {
+      heading: `Why ${primary.display} Appears on This Sightline`,
+      paragraphs: [statusLine, primary.key === 'OVI' ? primary.physics : ''],
+      points,
+      citations: ['Ferland et al. (2017) CLOUDY c17.03', 'Nelson et al. (2018, 2019)', 'Tumlinson et al. (2011, 2017)'],
+      actions: [
+        {
+          label: 'Inspect Detectability Matrix →',
+          action: { tab: 'detectability' },
+          attr: 'open-detectability',
+        },
+        {
+          label: 'Open T–nH Phase Diagram →',
+          action: { tab: 'analysis' },
+          attr: 'open-analysis',
+        },
+      ],
+    };
+  }
+
+  // 5. Voigt profiles & Curve of Growth
+  if (/\b(voigt|curve of growth|cog\b|damping wing|doppler|saturation|saturated|lower limit|aod)\b/i.test(q)) {
+    return {
+      heading: 'Voigt Profiles & the Curve of Growth',
+      paragraphs: [
+        'Absorption lines in Cosmic Gas Studio are modeled with Voigt profiles H(a, u), which convolve a Gaussian Doppler core (thermal motion plus non-thermal turbulence, b = sqrt(2 k_B T / m + b_turb^2)) with Lorentzian natural damping wings.',
+      ],
+      points: [
+        {
+          label: 'Linear Regime (Optically Thin, tau_0 << 1)',
+          detail:
+            'Equivalent width scales linearly with column density (W_lambda ~ N * f * lambda^2). Column density N is recovered cleanly and independently of Doppler width b.',
+        },
+        {
+          label: 'Flat / Saturated Regime (tau_0 ~ 1 to 10^3)',
+          detail:
+            'Line cores reach zero flux so W_lambda grows slowly (~ b * sqrt(ln tau_0)). Saturated or degenerate components are flagged as lower limits (log N > log N_lower) via Apparent Optical Depth (AOD) rather than quoted as exact measurements.',
+        },
+        {
+          label: 'Square-Root / Damped Regime (tau_0 >> 10^3)',
+          detail:
+            'Lorentzian wings dominate (e.g., H I DLAs at log N >= 20.3), giving W_lambda ~ sqrt(N * gamma) so column density is again tightly constrained independent of b.',
+        },
+      ],
+      citations: ['Savage & Sembach (1991) AOD', 'Draine (2011) Physics of the ISM and IGM'],
+      actions: [
+        {
+          label: 'Open Interactive Explainer →',
+          action: { openExplainer: true },
+          attr: 'open-explainer',
+        },
+      ],
+    };
+  }
+
+  // 6. Covering fraction
+  if (/\b(covering fraction|f_?c\b|radial profile|azimuth)\b/i.test(q)) {
+    return {
+      heading: 'Covering Fraction (f_c) & Radial Profiles',
+      paragraphs: [
+        `The covering fraction f_c(b, > N_thresh) is the fraction of sightlines at impact parameter b (or normalized radius b / R_200c) whose column density exceeds a detection threshold N_thresh. For ${ctx.galaxyName} (${scale}), your current ray is at ${bStr}.`,
+      ],
+      points: [
+        {
+          label: 'Radial Falloff & Phase Contrast',
+          detail:
+            'Cool low ions (H I, Mg II) are clumpy with high f_c in the inner halo that drops steeply beyond ~ 0.5 R_200c, whereas volume-filling warm-hot ions (O VI, Ne VIII, O VII) maintain higher covering fractions out to and beyond R_200c.',
+        },
+        {
+          label: 'Measuring f_c in Cosmic Gas Studio',
+          detail:
+            'Use the Analysis tab (f_c & Ion Profiles) to inspect radial and azimuthal covering statistics across the full sightline catalog, or drag a 3D ROI box (B or Alt+Drag) to compute local f_c over an n × n ray bundle.',
+        },
+      ],
+      actions: [
+        {
+          label: 'Open f_c & Ion Profiles →',
+          action: { tab: 'analysis' },
+          attr: 'open-analysis',
+        },
+      ],
+    };
+  }
+
+  // 7. Detectability & Observatories (HST COS, Keck HIRES, Athena X-IFU, LEM)
+  if (
+    /\b(detectab|hst|cos\b|keck|hires|uves|athena|x-?ifu|lem\b|xrism|hwo|luvoir|resolving power|s\/n|snr|spectrograph|telescope|instrument)\b/i.test(
+      q,
+    )
+  ) {
+    return {
+      heading: 'Detectability, Resolving Power R & Observatories',
+      paragraphs: [
+        'Line detectability depends on column density N, oscillator strength f, Doppler width b, resolving power R = lambda / delta_lambda (velocity resolution delta_v = c / R), and S/N per resolution element.',
+      ],
+      points: [
+        {
+          label: 'HST/COS (FUV, R ~ 18,000, delta_v ~ 17 km/s)',
+          detail:
+            'Primary facility for low-z H I, Si II/III/IV, C II/IV, N V, and O VI (threshold log N(O VI) ~ 13.3 at S/N ~ 15). Resolves warm-hot components (b >= 20 km/s) while narrow cool clouds remain partially unresolved.',
+        },
+        {
+          label: 'Keck/HIRES & VLT/UVES (Optical/NUV, R ~ 45,000 to 60,000)',
+          detail:
+            'Velocity resolution ~ 5 to 7 km/s resolves multi-cloud cool Mg II and high-z C IV / Si IV kinematics down to log N(Mg II) ~ 11.8.',
+        },
+        {
+          label: 'Athena X-IFU & LEM (Soft X-ray Microcalorimeters)',
+          detail:
+            'High spectral resolution (delta_E ~ 1 to 2.5 eV, R ~ 250 to 600) targeting hot virialized CGM, WHIM, and ICM absorption/emission in O VII 21.6 Å, O VIII 18.97 Å, Ne IX 13.45 Å, and Fe XVII 15.01 Å.',
+        },
+      ],
+      actions: [
+        {
+          label: 'Open Detectability Matrix →',
+          action: { tab: 'detectability' },
+          attr: 'open-detectability',
+        },
+      ],
+    };
+  }
+
+  // 8. ROI n x n Bundles
+  if (/\b(roi\b|bundle|n\s*[x×]\s*n|grid of rays|box probe|alt\+drag)\b/i.test(q)) {
+    return {
+      heading: '3D ROI Probe & n × n Sightline Bundles',
+      paragraphs: [
+        'The 3D ROI Probe (shortcut B or Alt+Drag in the 3D viewport) links volumetric gas structure directly to synthetic spectroscopy across a chosen physical sub-box.',
+      ],
+      points: [
+        {
+          label: '2D Pixel & 3D Cell Distributions',
+          detail:
+            'Inspects projected 2D scalar distributions alongside 3D cell histograms of log nH, log T, and log Z with median, 16th/84th percentile, IQR, and sigma-clipped statistics.',
+        },
+        {
+          label: 'n × n Parallel Ray Bundles (3×3, 5×5, 8×8)',
+          detail:
+            'Casts an evenly spaced grid of parallel sightlines across the ROI face to measure local covering fraction f_c, median plus 16th–84th percentile flux/optical-depth envelopes, and small-scale cloud coherence.',
+        },
+      ],
+    };
+  }
+
+  // 9. T-nH Phase Diagram & TEMET Thermodynamics
+  if (/\b(phase diagram|t[-–]nh|temperature[- ]density|temet|entropy|pressure|cooling time|tcool|mach|emission measure)\b/i.test(q)) {
+    return {
+      heading: 'T–nH Phase Diagram & TEMET Thermodynamics',
+      paragraphs: [
+        'The Analysis tab plots gas parcels along your active sightline in log T versus log nH space, color-coded by metallicity log Z or thermodynamic gas phase.',
+      ],
+      points: [
+        {
+          label: 'Multiphase Loci',
+          detail:
+            'Cold/cool photoionized clouds cluster near T ~ 10^4 K at higher nH; thermally unstable warm-hot transition gas bridges 10^4.8 to 10^6 K; virialized halo and ICM plasma occupies the hot, diffuse upper-left locus (T > 10^6 K).',
+        },
+        {
+          label: 'TEMET Derived 3D Fields',
+          detail:
+            'Explore thermal pressure P_th, entropy K = k_B T n_e^(-2/3), X-ray emission measure EM, radiative cooling time t_cool, and shock Mach number M directly in the 3D volume viewport.',
+        },
+      ],
+      actions: [
+        {
+          label: 'Open Phase Diagram →',
+          action: { tab: 'analysis' },
+          attr: 'open-analysis',
+        },
+      ],
+    };
+  }
+
+  // 10. Dust Laws & Lupton Stars / 3D Rendering
+  if (/\b(dust|lupton|star|skirt|themis|calzetti|cardelli|ccm89|pei|raymarch|transfer function|nelson16|emission line|cloudy emission)\b/i.test(q)) {
+    return {
+      heading: '3D Dust Attenuation, Lupton Stars & CLOUDY Emission',
+      paragraphs: [
+        'The 3D viewport raymarches up to 5 nested 256^3 cubes (spanning from full halo/box scales down to 12 pc inner voxels in CGM) compositing gas, Lupton asinh RGB stars, and 3D dust lanes.',
+      ],
+      points: [
+        {
+          label: 'Lupton et al. (2004) Asinh Starlight',
+          detail:
+            'Blends stellar g/r/i mock light using an asinh surface-brightness stretch controlled by Star Mix and mu_0 (17 to 26 mag/arcsec^2), preserving bright bulge cores while revealing faint outer tidal streams.',
+        },
+        {
+          label: 'Five Dust Radiative-Transfer Laws',
+          detail:
+            'Supports SKIRT (THEMIS + Henyey-Greenstein forward scattering), Temet MW (Cardelli+89), Calzetti+00 starburst, Milky Way (CCM89), and FIRE Studio (Pei+92) extinction vectors.',
+        },
+        {
+          label: 'CLOUDY c17.03 3D Surface Brightness Emission',
+          detail:
+            'In Emission mode, integrates physical emissivities across 12 lines from Optical (Hα 6563, [O II], [O III], [N II]) and UV (Lyα, Mg II, C III, C IV, O VI) to X-ray (O VII, O VIII, Fe XXV).',
+        },
+      ],
+      citations: ['Lupton et al. (2004)', 'Cardelli et al. (1989)', 'Calzetti et al. (2000)', 'Ferland et al. (2017)'],
+    };
+  }
+
+  // 11. Cosmic scales (ISM, CGM, ICM, IGM)
+  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|901|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
+    const scaleTarget = /\b(ism|interstellar|tigress|starforge)\b/i.test(ql)
+      ? 'ISM'
+      : /\b(icm|intracluster|tng-?cluster|cluster)\b/i.test(ql)
+        ? 'ICM'
+        : /\b(igm|intergalactic|cosmic web|whim)\b/i.test(ql)
+          ? 'IGM'
+          : /\b(cgm|circumgalactic|tng50|fire-?2|auriga)\b/i.test(ql)
+            ? 'CGM'
+            : undefined;
+
+    const scaleActions: AskReplyAction[] = scaleTarget
+      ? [
+          {
+            label: `Switch Scale to ${scaleTarget} →`,
+            action: { scale: scaleTarget },
+            attr: `switch-scale-${scaleTarget.toLowerCase()}`,
+          },
+        ]
+      : [];
+
+    return {
+      heading: 'Four Cosmic Gas Scales (901 Objects Across 12+ Simulation Suites)',
+      paragraphs: [
+        `Cosmic Gas Studio unifies four astrophysical portals spanning 10 orders of magnitude in physical length. You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
+      ],
+      points: [
+        {
+          label: 'ISM (31 AU to 1 kpc, 6 regimes, 720 rays)',
+          detail:
+            'TIGRESS three-phase MHD galactic patches and STARFORGE giant molecular clouds resolving supernova superbubbles, H II regions, and cold neutral/molecular filaments.',
+        },
+        {
+          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 9 suites)',
+          detail:
+            'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, and AGORA multiphase halos.',
+        },
+        {
+          label: 'ICM (15 kpc to 4 Mpc, 382 clusters)',
+          detail:
+            'TNG-Cluster, TNG300, and SIMBA-C galaxy clusters probing hot 10^7 to 10^8 K X-ray plasma, cool-core entropy floors, shocks, and AGN feedback bubbles.',
+        },
+        {
+          label: 'IGM (25 kpc to 303 Mpc, 6 whole-box volumes)',
+          detail:
+            'Large-scale cosmic web volumes (TNG300, TNG100, TNG50, SIMBA, CAMELS) tracing the Lyα forest, cosmic filaments, voids, and the Warm-Hot Intergalactic Medium (WHIM).',
+        },
+      ],
+      citations: [
+        'Nelson et al. (2019, 2024)',
+        'Wetzel et al. (2023) FIRE-2',
+        'Kim & Ostriker (2017) TIGRESS',
+        'Grudić et al. (2021) STARFORGE',
+      ],
+      actions: scaleActions.length > 0 ? scaleActions : undefined,
+    };
+  }
+
+  // 12. Grounded general fallback referencing active context
+  const topSummary =
+    topIons.length > 0
+      ? `Leading ions here: ${topIons
+          .slice(0, 4)
+          .map((i) => `${i.name} (log N = ${formatLogN(i.logN)})`)
+          .join(', ')}.`
+      : 'Cast or select a sightline to inspect live ion column densities.';
+
+  return {
+    heading: `Cosmic Gas Studio Assistant (${scale} Context)`,
+    paragraphs: [
+      `Currently viewing ${ctx.galaxyName} (${ctx.suite}, z = ${zStr}) at ${bStr} on the ${ctx.activeTab} tab. ${topSummary}`,
+      'I can explain your active sightline, any of the 16 UV/EUV/X-ray ions (H I through Fe XVII), CIE vs PIE ionization in CLOUDY c17.03, SALSA/THOR/Trident synthetic spectra, Voigt profiles and the Curve of Growth, covering fractions, HST/COS or Athena X-IFU detectability, ROI n × n bundles, T–nH phase diagrams, and 3D dust laws.',
+    ],
+    actions: [
+      {
+        label: 'Open Interactive Explainer →',
+        action: { openExplainer: true },
+        attr: 'open-explainer',
+      },
+      {
+        label: 'Open Analysis Tab →',
+        action: { tab: 'analysis' },
+        attr: 'open-analysis',
+      },
+    ],
+  };
+}
+
+export class AskChatDrawer {
+  readonly el: HTMLElement;
+
+  private readonly getContext: () => AskStudioContext;
+  private readonly onNavigate?: (action: AskNavigateAction) => void;
+  private readonly onClose?: () => void;
+  private readonly fetchImpl: typeof fetch;
+  private readonly apiBase: string | null;
+
+  private contextBannerEl!: HTMLElement;
+  private modeDotEl!: HTMLElement;
+  private modeLabelEl!: HTMLElement;
+  private logEl!: HTMLElement;
+  private emptyEl!: HTMLElement;
+  private inputEl!: HTMLTextAreaElement;
+  private sendBtnEl!: HTMLButtonElement;
+  private clearBtnEl!: HTMLButtonElement;
+  private closeBtnEl!: HTMLButtonElement;
+  private formEl!: HTMLFormElement;
+  private typingEl!: HTMLElement;
+  private chipButtons: HTMLButtonElement[] = [];
+
+  private opened = false;
+  private busy = false;
+  private remoteAvailable = false;
+  private remoteChecked = false;
+  private openerEl: HTMLElement | null = null;
+  private history: HistoryEntry[] = [];
+
+  constructor(options: AskChatDrawerOptions);
+  constructor(
+    getContext: () => AskStudioContext,
+    onNavigate?: (action: AskNavigateAction) => void,
+  );
+  constructor(
+    optionsOrGetContext: AskChatDrawerOptions | (() => AskStudioContext),
+    onNavigate?: (action: AskNavigateAction) => void,
+  ) {
+    ensureAskDrawerStyles();
+
+    if (typeof optionsOrGetContext === 'function') {
+      this.getContext = optionsOrGetContext;
+      this.onNavigate = onNavigate;
+      this.apiBase = resolveConfiguredApiBase();
+      this.fetchImpl = (...args) => fetch(...args);
+    } else {
+      this.getContext = optionsOrGetContext.getContext;
+      this.onNavigate = optionsOrGetContext.onNavigate;
+      this.onClose = optionsOrGetContext.onClose;
+      this.apiBase = resolveConfiguredApiBase(optionsOrGetContext.apiBase);
+      this.fetchImpl = optionsOrGetContext.fetchImpl ?? ((...args) => fetch(...args));
+    }
+
+    this.el = document.createElement('aside');
+    this.el.id = 'ask-chat-drawer';
+    this.el.className = 'ask-drawer';
+    this.el.setAttribute('data-ask-drawer', '');
+    this.el.setAttribute('role', 'dialog');
+    this.el.setAttribute('aria-label', 'Ask Cosmic Gas Studio');
+    this.el.setAttribute('aria-modal', 'false');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.tabIndex = -1;
+    this.el.hidden = true;
+
+    this.buildDom();
+    this.refreshContextBanner();
+    this.syncModeIndicator();
+  }
+
+  private safeGetContext(): AskStudioContext {
+    try {
+      const ctx = this.getContext();
+      if (ctx && typeof ctx === 'object') {
+        return {
+          scale: ctx.scale || 'CGM',
+          galaxyName: ctx.galaxyName || 'Active Target',
+          suite: ctx.suite || 'TNG50-1',
+          redshift: Number.isFinite(ctx.redshift) ? ctx.redshift : 0,
+          bKpc: Number.isFinite(ctx.bKpc) ? ctx.bKpc : 0,
+          activeTab: ctx.activeTab || 'spectra',
+          topIons: Array.isArray(ctx.topIons) ? ctx.topIons : [],
+        };
+      }
+    } catch {
+      // fall through to safe defaults
+    }
+    return {
+      scale: 'CGM',
+      galaxyName: 'Subhalo 488530',
+      suite: 'TNG50-1',
+      redshift: 0,
+      bKpc: 100,
+      activeTab: 'spectra',
+      topIons: [],
+    };
+  }
+
+  private buildDom(): void {
+    // Header
+    const header = document.createElement('div');
+    header.className = 'ask-drawer-header';
+
+    const badge = document.createElement('div');
+    badge.className = 'ask-drawer-badge-icon';
+    badge.appendChild(createSvgIcon('spark', 15));
+
+    const titleGroup = document.createElement('div');
+    titleGroup.className = 'ask-drawer-title-group';
+
+    const title = document.createElement('h2');
+    title.className = 'ask-drawer-title';
+    title.textContent = 'Ask Cosmic Gas Studio';
+
+    const subtitle = document.createElement('p');
+    subtitle.className = 'ask-drawer-subtitle';
+    this.modeDotEl = document.createElement('span');
+    this.modeDotEl.className = 'ask-mode-dot';
+    this.modeDotEl.setAttribute('aria-hidden', 'true');
+    this.modeLabelEl = document.createElement('span');
+    this.modeLabelEl.textContent = 'Local Astrophysics Engine';
+    subtitle.append(this.modeDotEl, this.modeLabelEl);
+
+    titleGroup.append(title, subtitle);
+
+    const actions = document.createElement('div');
+    actions.className = 'ask-header-actions';
+
+    this.clearBtnEl = document.createElement('button');
+    this.clearBtnEl.type = 'button';
+    this.clearBtnEl.className = 'ask-hdr-btn';
+    this.clearBtnEl.setAttribute('data-ask-clear', '');
+    this.clearBtnEl.setAttribute('aria-label', 'Clear conversation');
+    this.clearBtnEl.title = 'Clear conversation history';
+    const clearLabel = document.createElement('span');
+    clearLabel.textContent = 'Clear';
+    this.clearBtnEl.append(createSvgIcon('clear', 13), clearLabel);
+
+    this.closeBtnEl = document.createElement('button');
+    this.closeBtnEl.type = 'button';
+    this.closeBtnEl.className = 'ask-hdr-btn is-icon-only';
+    this.closeBtnEl.setAttribute('data-ask-close', '');
+    this.closeBtnEl.setAttribute('aria-label', 'Close Ask drawer');
+    this.closeBtnEl.title = 'Close (Esc)';
+    this.closeBtnEl.appendChild(createSvgIcon('close', 14));
+
+    actions.append(this.clearBtnEl, this.closeBtnEl);
+    header.append(badge, titleGroup, actions);
+
+    // Live context banner
+    this.contextBannerEl = document.createElement('div');
+    this.contextBannerEl.className = 'ask-context-banner';
+    this.contextBannerEl.setAttribute('data-ask-context', '');
+    this.contextBannerEl.setAttribute('aria-live', 'polite');
+
+    // Conversation log & starter chips
+    this.logEl = document.createElement('div');
+    this.logEl.className = 'ask-log';
+    this.logEl.setAttribute('data-ask-log', '');
+    this.logEl.setAttribute('role', 'log');
+    this.logEl.setAttribute('aria-live', 'polite');
+    this.logEl.setAttribute('aria-relevant', 'additions');
+
+    this.emptyEl = document.createElement('div');
+    this.emptyEl.className = 'ask-empty';
+
+    const lead = document.createElement('p');
+    lead.className = 'ask-empty-lead';
+    lead.textContent =
+      'Ask about your active sightline, ionization physics, CLOUDY c17.03, Voigt profiles, or observatory detectability across ISM, CGM, ICM, and IGM scales.';
+
+    const chipHeading = document.createElement('h3');
+    chipHeading.className = 'ask-empty-heading';
+    chipHeading.textContent = 'Starter Questions';
+
+    const chipList = document.createElement('div');
+    chipList.className = 'ask-chips';
+
+    this.chipButtons = ASK_STARTER_PROMPTS.map((promptText) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ask-chip';
+      btn.setAttribute('data-ask-chip', '');
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = promptText;
+      const arrowSpan = document.createElement('span');
+      arrowSpan.className = 'ask-chip-arrow';
+      arrowSpan.setAttribute('aria-hidden', 'true');
+      arrowSpan.textContent = '→';
+      btn.append(labelSpan, arrowSpan);
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        void this.askQuestion(promptText);
+      });
+      chipList.appendChild(btn);
+      return btn;
+    });
+
+    this.emptyEl.append(lead, chipHeading, chipList);
+    this.logEl.appendChild(this.emptyEl);
+
+    // Typing indicator
+    this.typingEl = document.createElement('div');
+    this.typingEl.className = 'ask-typing';
+    this.typingEl.setAttribute('aria-label', 'Analyzing sightline');
+    this.typingEl.append(
+      document.createElement('i'),
+      document.createElement('i'),
+      document.createElement('i'),
+    );
+
+    // Composer form
+    const composerWrap = document.createElement('div');
+    composerWrap.className = 'ask-composer-wrap';
+
+    this.formEl = document.createElement('form');
+    this.formEl.className = 'ask-form';
+
+    const inputLabel = document.createElement('label');
+    inputLabel.className = 'ask-sr-only';
+    inputLabel.htmlFor = 'ask-chat-input';
+    inputLabel.textContent = 'Ask an astrophysics question';
+
+    this.inputEl = document.createElement('textarea');
+    this.inputEl.id = 'ask-chat-input';
+    this.inputEl.className = 'ask-input';
+    this.inputEl.rows = 1;
+    this.inputEl.setAttribute('data-ask-input', '');
+    this.inputEl.placeholder = 'Ask about this sightline, ions, Voigt fits, or CIE vs PIE…';
+
+    this.sendBtnEl = document.createElement('button');
+    this.sendBtnEl.type = 'submit';
+    this.sendBtnEl.className = 'ask-send-btn';
+    this.sendBtnEl.setAttribute('data-ask-send', '');
+    this.sendBtnEl.setAttribute('aria-label', 'Send question');
+    this.sendBtnEl.title = 'Send question (Enter)';
+    this.sendBtnEl.appendChild(createSvgIcon('send', 14));
+
+    this.formEl.append(inputLabel, this.inputEl, this.sendBtnEl);
+
+    const footerHint = document.createElement('div');
+    footerHint.className = 'ask-footer-hint';
+    const leftHint = document.createElement('span');
+    leftHint.textContent = 'Grounded in live halo context and portal physics corpus';
+    const rightHint = document.createElement('span');
+    rightHint.textContent = 'Esc to close';
+    footerHint.append(leftHint, rightHint);
+
+    composerWrap.append(this.formEl, footerHint);
+
+    this.el.append(header, this.contextBannerEl, this.logEl, composerWrap);
+    this.bindEvents();
+  }
+
+  private bindEvents(): void {
+    const autoGrow = () => {
+      this.inputEl.style.height = 'auto';
+      this.inputEl.style.height = `${Math.min(this.inputEl.scrollHeight, 124)}px`;
+    };
+
+    this.inputEl.addEventListener('input', autoGrow);
+    this.inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        this.formEl.requestSubmit();
+      }
+    });
+
+    this.formEl.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = this.inputEl.value.trim();
+      if (!text || this.busy) return;
+      this.inputEl.value = '';
+      autoGrow();
+      void this.askQuestion(text);
+    });
+
+    this.clearBtnEl.addEventListener('click', () => {
+      if (this.busy) return;
+      uisfx.play('click');
+      this.clearConversation();
+    });
+
+    this.closeBtnEl.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.el.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.close();
+        return;
+      }
+      if (e.key === 'Tab') {
+        const focusables = Array.from(this.el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (node) => !node.hasAttribute('disabled') && node.offsetParent !== null,
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    });
+  }
+
+  private refreshContextBanner(): AskStudioContext {
+    const ctx = this.safeGetContext();
+    this.contextBannerEl.replaceChildren();
+
+    const kicker = document.createElement('span');
+    kicker.className = 'ask-ctx-kicker';
+    kicker.textContent = 'Context:';
+
+    const scaleBadge = document.createElement('span');
+    scaleBadge.className = 'ask-ctx-scale';
+    scaleBadge.textContent = ctx.scale.toUpperCase();
+
+    const sep1 = document.createElement('span');
+    sep1.className = 'ask-ctx-sep';
+    sep1.setAttribute('aria-hidden', 'true');
+
+    const galaxySpan = document.createElement('span');
+    galaxySpan.className = 'ask-ctx-item';
+    galaxySpan.textContent = ctx.galaxyName;
+    galaxySpan.title = `${ctx.galaxyName} (${ctx.suite}, z = ${formatRedshift(ctx.redshift)})`;
+
+    const sep2 = document.createElement('span');
+    sep2.className = 'ask-ctx-sep';
+    sep2.setAttribute('aria-hidden', 'true');
+
+    const bSpan = document.createElement('span');
+    bSpan.className = 'ask-ctx-metric mono';
+    bSpan.textContent = formatImpactDistance(ctx);
+
+    this.contextBannerEl.append(
+      kicker,
+      document.createTextNode(' '),
+      scaleBadge,
+      document.createTextNode('  '),
+      sep1,
+      document.createTextNode('  '),
+      galaxySpan,
+      document.createTextNode('  '),
+      sep2,
+      document.createTextNode('  '),
+      bSpan,
+    );
+
+    if (ctx.redshift > 0) {
+      const sep3 = document.createElement('span');
+      sep3.className = 'ask-ctx-sep';
+      sep3.setAttribute('aria-hidden', 'true');
+      const zSpan = document.createElement('span');
+      zSpan.className = 'ask-ctx-metric mono';
+      zSpan.textContent = `z = ${formatRedshift(ctx.redshift)}`;
+      this.contextBannerEl.append(
+        document.createTextNode('  '),
+        sep3,
+        document.createTextNode('  '),
+        zSpan,
+      );
+    }
+
+    return ctx;
+  }
+
+  private syncModeIndicator(): void {
+    if (this.remoteAvailable && this.apiBase) {
+      this.modeDotEl.classList.add('is-remote');
+      this.modeLabelEl.textContent = 'Live Portal Chat + Local Fallback';
+    } else {
+      this.modeDotEl.classList.remove('is-remote');
+      this.modeLabelEl.textContent = 'Local Astrophysics Engine';
+    }
+  }
+
+  private setBusy(next: boolean): void {
+    this.busy = next;
+    this.inputEl.disabled = next;
+    this.sendBtnEl.disabled = next;
+    this.clearBtnEl.disabled = next;
+    for (const chip of this.chipButtons) {
+      chip.disabled = next;
+    }
+    this.sendBtnEl.setAttribute('aria-busy', String(next));
+    this.sendBtnEl.replaceChildren(createSvgIcon(next ? 'busy' : 'send', 14));
+    if (next) {
+      if (!this.typingEl.isConnected) {
+        this.logEl.appendChild(this.typingEl);
+      }
+      this.logEl.scrollTop = this.logEl.scrollHeight;
+    } else {
+      this.typingEl.remove();
+    }
+  }
+
+  private appendUserMessage(text: string): void {
+    this.emptyEl.remove();
+    const bubble = document.createElement('div');
+    bubble.className = 'ask-msg ask-msg-user';
+    bubble.setAttribute('data-ask-msg', 'user');
+    bubble.textContent = text;
+    this.logEl.insertBefore(bubble, this.typingEl.isConnected ? this.typingEl : null);
+    this.logEl.scrollTop = this.logEl.scrollHeight;
+  }
+
+  private appendBotMessage(reply: AskReplyBlock): void {
+    this.emptyEl.remove();
+    const bubble = document.createElement('div');
+    bubble.className = 'ask-msg ask-msg-bot';
+    bubble.setAttribute('data-ask-msg', 'assistant');
+
+    if (reply.heading) {
+      const h = document.createElement('h3');
+      h.className = 'ask-msg-heading';
+      h.textContent = reply.heading;
+      bubble.appendChild(h);
+    }
+
+    for (const para of reply.paragraphs) {
+      if (!para.trim()) continue;
+      const p = document.createElement('p');
+      p.className = 'ask-msg-p';
+      p.textContent = para;
+      bubble.appendChild(p);
+    }
+
+    if (reply.points && reply.points.length > 0) {
+      const list = document.createElement('div');
+      list.className = 'ask-msg-points';
+      for (const item of reply.points) {
+        const row = document.createElement('div');
+        row.className = 'ask-msg-point';
+        const lbl = document.createElement('span');
+        lbl.className = 'ask-msg-point-label';
+        lbl.textContent = item.label;
+        const det = document.createElement('span');
+        det.className = 'ask-msg-point-detail';
+        det.textContent = item.detail;
+        row.append(lbl, det);
+        list.appendChild(row);
+      }
+      bubble.appendChild(list);
+    }
+
+    if (reply.citations && reply.citations.length > 0) {
+      const cites = document.createElement('div');
+      cites.className = 'ask-msg-citations';
+      for (const cite of reply.citations) {
+        const pill = document.createElement('span');
+        pill.className = 'ask-cite-pill';
+        pill.textContent = cite;
+        cites.appendChild(pill);
+      }
+      bubble.appendChild(cites);
+    }
+
+    if (reply.actions && reply.actions.length > 0) {
+      const row = document.createElement('div');
+      row.className = 'ask-msg-actions';
+      for (const act of reply.actions) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ask-action-btn';
+        if (act.attr) {
+          btn.setAttribute('data-ask-action', act.attr);
+        }
+        btn.textContent = act.label;
+        btn.addEventListener('click', () => {
+          uisfx.play('select');
+          this.onNavigate?.(act.action);
+        });
+        row.appendChild(btn);
+      }
+      bubble.appendChild(row);
+    }
+
+    if (reply.note) {
+      const noteEl = document.createElement('p');
+      noteEl.className = 'ask-msg-note';
+      noteEl.textContent = reply.note;
+      bubble.appendChild(noteEl);
+    }
+
+    this.logEl.insertBefore(bubble, this.typingEl.isConnected ? this.typingEl : null);
+    this.logEl.scrollTop = this.logEl.scrollHeight;
+  }
+
+  private clearConversation(): void {
+    this.history = [];
+    this.logEl.replaceChildren(this.emptyEl);
+    this.refreshContextBanner();
+    this.inputEl.focus();
+  }
+
+  private async probeRemoteEndpoint(): Promise<boolean> {
+    if (!this.apiBase) {
+      this.remoteAvailable = false;
+      this.remoteChecked = true;
+      return false;
+    }
+    if (this.remoteChecked) return this.remoteAvailable;
+    this.remoteChecked = true;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await this.fetchImpl(`${this.apiBase}/api/health`, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { chat?: { claude?: boolean } };
+        this.remoteAvailable = Boolean(data?.chat?.claude);
+      } else {
+        this.remoteAvailable = false;
+      }
+    } catch {
+      this.remoteAvailable = false;
+    } finally {
+      window.clearTimeout(timer);
+      this.syncModeIndicator();
+    }
+    return this.remoteAvailable;
+  }
+
+  private async queryRemoteEndpoint(
+    question: string,
+    ctx: AskStudioContext,
+  ): Promise<AskReplyBlock | null> {
+    if (!this.apiBase || !this.remoteAvailable) return null;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), REMOTE_TIMEOUT_MS);
+    try {
+      const prefix = buildContextSnapshotPrefix(ctx);
+      const messages = [
+        ...this.history.slice(-8),
+        { role: 'user' as const, content: `${prefix}\n${question}` },
+      ];
+      const res = await this.fetchImpl(`${this.apiBase}/api/chat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages }),
+        signal: controller.signal,
+      });
+      if (!res.ok) return null;
+      const payload = (await res.json().catch(() => null)) as {
+        content?: Array<{ type?: string; text?: string }>;
+        answer?: string;
+      } | null;
+      if (!payload) return null;
+
+      let text = '';
+      if (Array.isArray(payload.content)) {
+        text = payload.content
+          .filter((b) => b && b.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text as string)
+          .join('\n')
+          .trim();
+      } else if (typeof payload.answer === 'string') {
+        text = payload.answer.trim();
+      }
+      if (!text) return null;
+
+      const wantsExplainerAction =
+        /\b(how (are|is).*(spectr|sightline|mock)|synthetic spectr|make.*spectr|salsa|voronoi|ray-?trac|voigt|explainer)\b/i.test(
+          question,
+        );
+      return {
+        paragraphs: text.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean),
+        actions: wantsExplainerAction
+          ? [
+              {
+                label: 'Open Interactive Explainer →',
+                action: { openExplainer: true },
+                attr: 'open-explainer',
+              },
+            ]
+          : undefined,
+      };
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  open(): void {
+    if (this.opened) {
+      this.refreshContextBanner();
+      this.inputEl.focus();
+      return;
+    }
+    this.openerEl =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.opened = true;
+    this.refreshContextBanner();
+    this.el.hidden = false;
+    this.el.setAttribute('aria-hidden', 'false');
+    this.el.classList.add('open');
+    uisfx.play('popover-open');
+    if (this.apiBase && !this.remoteChecked) {
+      void this.probeRemoteEndpoint();
+    }
+    requestAnimationFrame(() => {
+      if (this.opened) {
+        this.inputEl.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  close(): void {
+    if (!this.opened) return;
+    this.opened = false;
+    this.el.classList.remove('open');
+    this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    uisfx.play('popover-close');
+    this.onClose?.();
+    if (this.openerEl && this.openerEl.isConnected) {
+      this.openerEl.focus({ preventScroll: true });
+    }
+    this.openerEl = null;
+  }
+
+  toggle(): void {
+    if (this.opened) {
+      this.close();
+    } else {
+      this.open();
+    }
+  }
+
+  isOpen(): boolean {
+    return this.opened;
+  }
+
+  async askQuestion(q: string): Promise<void> {
+    const clean = String(q ?? '').trim();
+    if (!clean || this.busy) return;
+    if (!this.opened) {
+      this.open();
+    }
+
+    const ctx = this.refreshContextBanner();
+
+    if (clean.length > MAX_QUESTION_CHARS) {
+      this.appendUserMessage(`${clean.slice(0, 120)}…`);
+      this.appendBotMessage({
+        heading: 'Question Too Long',
+        paragraphs: [
+          `Please keep questions under ${MAX_QUESTION_CHARS} characters so the context stays crisp.`,
+        ],
+      });
+      return;
+    }
+
+    this.appendUserMessage(clean);
+    this.setBusy(true);
+
+    let reply: AskReplyBlock | null = null;
+    try {
+      if (this.apiBase) {
+        await this.probeRemoteEndpoint();
+        if (this.remoteAvailable) {
+          reply = await this.queryRemoteEndpoint(clean, ctx);
+        }
+      }
+      if (!reply) {
+        reply = answerLocally(clean, ctx);
+      }
+    } finally {
+      this.setBusy(false);
+    }
+
+    this.history.push(
+      { role: 'user', content: clean },
+      {
+        role: 'assistant',
+        content: [reply.heading, ...reply.paragraphs].filter(Boolean).join('\n'),
+      },
+    );
+    if (this.history.length > 24) {
+      this.history.splice(0, this.history.length - 24);
+    }
+
+    this.appendBotMessage(reply);
+    uisfx.play('select');
+    if (this.opened) {
+      this.inputEl.focus({ preventScroll: true });
+    }
+  }
+}

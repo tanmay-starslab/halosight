@@ -13,9 +13,16 @@ import {
   clearPinnedRef,
   cloneIonSpectra,
   formatShortCompareLabel,
+  getBlinkSide,
+  getCompareMode,
   getPinnedRef,
+  setCompareMode,
   setPinnedRef,
+  subscribeCompareMode,
   subscribePinnedRef,
+  toggleBlinkSide,
+  type BlinkFrameSide,
+  type ComparisonViewMode,
   type PinnedComparisonRef,
 } from '../state/comparison';
 import {
@@ -44,12 +51,15 @@ import type {
   IonSpectrum,
   LosProfileSample,
   RadialSightlinePoint,
+  SightlineAnomalyFlag,
+  SightlineProvenanceCapsule,
   SpectralBand,
   SpectraViewMode,
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { AnalysisView } from './AnalysisView';
+import { iconSvg } from './IconSprite';
 import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
 
 const C_KMS = 299792.458;
@@ -149,6 +159,7 @@ export type SpectraLayoutMode = 'grid' | 'stack';
 
 export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
+  onOpenExplainer?: () => void;
 }
 
 interface GridLayout {
@@ -672,6 +683,7 @@ function computeIonMetrics(spec: IonSpectrum, state: StudioState): IonMetrics {
 function readThemePalette(isLight: boolean): ThemePalette {
   const cs = getComputedStyle(document.documentElement);
   const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const cvd = store.get().colorblindSafe;
 
   return {
     isLight,
@@ -685,31 +697,45 @@ function readThemePalette(isLight: boolean): ThemePalette {
     textPrimary: css('--text-primary', isLight ? '#111318' : '#f2f2f3'),
     textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#a1a1aa'),
     textMuted: css('--text-muted', isLight ? '#3f4450' : '#8e8e98'),
-    gold: css('--gold', isLight ? '#9a6508' : '#d9a441'),
-    accentText: css('--accent-text', isLight ? '#5c3b00' : '#e8c373'),
-    accentBorder: css('--accent-border', isLight ? 'rgba(154,101,8,0.52)' : 'rgba(217,164,65,0.48)'),
-    accentSoft: css('--accent-soft', isLight ? 'rgba(154,101,8,0.12)' : 'rgba(217,164,65,0.12)'),
-    emerald: css('--emerald', isLight ? '#15803d' : '#4ade80'),
+    gold: cvd ? (isLight ? '#0072B2' : '#E69F00') : css('--gold', isLight ? '#9a6508' : '#d9a441'),
+    accentText: cvd ? (isLight ? '#005688' : '#F0B94B') : css('--accent-text', isLight ? '#5c3b00' : '#e8c373'),
+    accentBorder: cvd
+      ? isLight
+        ? 'rgba(0,114,178,0.52)'
+        : 'rgba(230,159,0,0.52)'
+      : css('--accent-border', isLight ? 'rgba(154,101,8,0.52)' : 'rgba(217,164,65,0.48)'),
+    accentSoft: cvd
+      ? isLight
+        ? 'rgba(0,114,178,0.12)'
+        : 'rgba(230,159,0,0.14)'
+      : css('--accent-soft', isLight ? 'rgba(154,101,8,0.12)' : 'rgba(217,164,65,0.12)'),
+    emerald: cvd ? '#009E73' : css('--emerald', isLight ? '#15803d' : '#4ade80'),
     noiseStroke: isLight ? 'rgba(55, 59, 68, 0.54)' : 'rgba(161, 161, 170, 0.38)',
     intrinsicStroke: isLight ? 'rgba(17, 19, 24, 0.80)' : 'rgba(228, 228, 231, 0.72)',
-    voigtStroke: css('--gold', isLight ? '#b88420' : '#d9a441'),
-    bandUV: isLight ? '#0369a1' : '#38bdf8',
-    bandEUV: isLight ? '#6d28d9' : '#c084fc',
-    bandXray: isLight ? '#b88420' : '#f59e0b',
-    detect5: isLight ? '#0369a1' : '#38bdf8',
-    detect3: isLight ? '#b45309' : '#d9a441',
+    voigtStroke: cvd ? (isLight ? '#0072B2' : '#E69F00') : css('--gold', isLight ? '#b88420' : '#d9a441'),
+    bandUV: cvd ? '#0072B2' : isLight ? '#0369a1' : '#38bdf8',
+    bandEUV: cvd ? '#CC79A7' : isLight ? '#6d28d9' : '#c084fc',
+    bandXray: cvd ? '#E69F00' : isLight ? '#b88420' : '#f59e0b',
+    detect5: cvd ? '#0072B2' : isLight ? '#0369a1' : '#38bdf8',
+    detect3: cvd ? '#E69F00' : isLight ? '#b45309' : '#d9a441',
     detectWeak: isLight ? 'rgba(82, 82, 91, 0.34)' : 'rgba(161, 161, 170, 0.32)',
-    curvePalette: isLight
+    curvePalette: cvd
       ? {
-          UV: ['#0369a1', '#1d4ed8', '#0f766e', '#2563eb', '#0e7490'],
-          EUV: ['#6d28d9', '#9333ea'],
-          'X-ray': ['#b45309', '#c2410c', '#b91c1c', '#a16207'],
+          UV: ['#0072B2', '#56B4E9', '#009E73', '#0072B2', '#56B4E9'],
+          EUV: ['#CC79A7', '#009E73'],
+          'X-ray': ['#E69F00', '#D55E00', '#F0E442', '#CC79A7'],
         }
-      : {
-          UV: ['#38bdf8', '#60a5fa', '#2dd4bf', '#93c5fd', '#22d3ee'],
-          EUV: ['#c084fc', '#e879f9'],
-          'X-ray': ['#f59e0b', '#fb923c', '#f87171', '#facc15'],
-        },
+      : isLight
+        ? {
+            UV: ['#0369a1', '#1d4ed8', '#0f766e', '#2563eb', '#0e7490'],
+            EUV: ['#6d28d9', '#9333ea'],
+            'X-ray': ['#b45309', '#c2410c', '#b91c1c', '#a16207'],
+          }
+        : {
+            UV: ['#38bdf8', '#60a5fa', '#2dd4bf', '#93c5fd', '#22d3ee'],
+            EUV: ['#c084fc', '#e879f9'],
+            'X-ray': ['#f59e0b', '#fb923c', '#f87171', '#facc15'],
+          },
   };
 }
 
@@ -817,14 +843,23 @@ function ensureObservatoryStyles(): void {
     .spectra-root .sightline-b-solo[hidden] {
       display: none !important;
     }
+    .spectra-toolbar {
+      padding: 6px 10px;
+      gap: 5px;
+    }
     .spectra-row-context {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 6px 10px;
-      padding-top: 6px;
+      flex-wrap: nowrap;
+      gap: 4px 6px;
+      padding-top: 5px;
       border-top: 1px solid var(--border-hairline);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .spectra-row-context::-webkit-scrollbar {
+      display: none;
     }
     .spectra-row-context[hidden] {
       display: none !important;
@@ -833,9 +868,26 @@ function ensureObservatoryStyles(): void {
     .spectra-context-right {
       display: inline-flex;
       align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
+      flex-wrap: nowrap;
+      gap: 4px;
       min-width: 0;
+      flex-shrink: 0;
+    }
+    .spectra-row-context .mini-pill-btn {
+      height: 22px;
+      padding: 0 6px;
+      font-size: 11px;
+      gap: 3px;
+    }
+    .spectra-row-context .segmented-btn {
+      height: 20px;
+      padding: 0 6px;
+      font-size: 11px;
+    }
+    .spectra-row-context .spectra-telemetry-pill {
+      height: 22px;
+      padding: 0 6px;
+      font-size: 11px;
     }
     .spectra-telemetry-content {
       display: inline-flex;
@@ -1397,18 +1449,113 @@ function ensureObservatoryStyles(): void {
     .spectra-hover-readout.caliper-offset {
       top: 36px;
     }
+    .spectra-canvas-wrap.is-stale-loading > canvas {
+      opacity: 0.55;
+      transition: opacity 150ms ease;
+    }
+    .spectra-canvas:focus-visible {
+      outline: 2px solid var(--gold);
+      outline-offset: -2px;
+    }
+    .spectra-compare-modes {
+      display: inline-flex;
+      align-items: center;
+      height: 22px;
+      padding: 1px;
+      border-radius: 6px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      flex-shrink: 0;
+    }
+    .spectra-compare-modes[hidden] {
+      display: none !important;
+    }
+    .spectra-compare-mode-btn {
+      height: 18px;
+      padding: 0 6px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .spectra-compare-mode-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .spectra-compare-mode-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .spectra-anomaly-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 7px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 600;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      color: var(--text-secondary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .spectra-anomaly-chip.is-warn {
+      border-color: rgba(217, 164, 65, 0.48);
+      background: rgba(217, 164, 65, 0.13);
+      color: var(--accent-text);
+    }
+    [data-theme='light'] .spectra-anomaly-chip.is-warn {
+      border-color: rgba(154, 101, 8, 0.42);
+      background: rgba(154, 101, 8, 0.10);
+      color: #78350f;
+    }
+    .spectra-anomaly-chip[hidden] {
+      display: none !important;
+    }
+    .spectra-retry-bar {
+      position: absolute;
+      left: 12px;
+      bottom: 12px;
+      z-index: 12;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    }
+    .spectra-retry-bar[hidden] {
+      display: none !important;
+    }
     @media (max-width: 1180px) {
       .spectra-toolbar {
-        padding: 4px 8px;
-        gap: 4px;
+        padding: 3px 8px !important;
+        gap: 3px !important;
       }
       .spectra-row-primary {
         gap: 4px 6px;
-        min-height: 24px;
+        min-height: 22px;
+      }
+      .spectra-view-tabs {
+        padding: 1px;
       }
       .spectra-view-tabs .segmented-btn {
-        font-size: 11.5px;
-        height: 22px;
+        font-size: 11px;
+        height: 20px;
         padding: 0 6px;
       }
       .spectra-root .sightline-scrubber {
@@ -1429,9 +1576,23 @@ function ensureObservatoryStyles(): void {
         padding: 0 2px;
       }
       .spectra-row-context {
-        padding-top: 4px;
+        padding-top: 3px !important;
         gap: 3px 4px;
         justify-content: flex-start;
+      }
+      .spectra-row-context .segmented {
+        padding: 1px;
+      }
+      .spectra-row-context .segmented-btn {
+        height: 18px;
+        padding: 0 5px;
+        font-size: 10.5px;
+      }
+      .spectra-row-context .mini-pill-btn,
+      .spectra-row-context .spectra-telemetry-pill {
+        height: 20px;
+        padding: 0 5px;
+        font-size: 10.5px;
       }
       .spectra-context-left,
       .spectra-context-right {
@@ -1461,6 +1622,7 @@ function ensureObservatoryStyles(): void {
 export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
+  onOpenExplainer?: () => void;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
@@ -1500,8 +1662,18 @@ export class SpectraPane {
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
+  private compareModesEl!: HTMLElement;
+  private compareModesSepEl!: HTMLElement;
   private compareDotEl!: HTMLElement;
   private comparePillTextEl!: HTMLElement;
+  private anomalyChipEl!: HTMLElement;
+  private retryBarEl!: HTMLElement;
+  private retryMsgEl!: HTMLElement;
+  private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
+  private lastAnomalies: SightlineAnomalyFlag[] = [];
+  private compareMode: ComparisonViewMode = getCompareMode();
+  private blinkSide: BlinkFrameSide = getBlinkSide();
+  private unsubCompareMode!: () => void;
   private allBandBtn!: HTMLButtonElement;
   private telemetryPillEl!: HTMLElement;
   private impactLabelEl!: HTMLElement;
@@ -1560,6 +1732,7 @@ export class SpectraPane {
   constructor(opts?: SpectraPaneOptions) {
     ensureObservatoryStyles();
     this.onIonFocusChange = opts?.onIonFocusChange;
+    this.onOpenExplainer = opts?.onOpenExplainer;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.zoomModal = new IonZoomModal();
@@ -1594,6 +1767,12 @@ export class SpectraPane {
     this.lastCastKey = this.buildCastKey(store.get());
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
+      this.syncComparisonUi();
+      this.draw();
+    });
+    this.unsubCompareMode = subscribeCompareMode((mode, side) => {
+      this.compareMode = mode;
+      this.blinkSide = side;
       this.syncComparisonUi();
       this.draw();
     });
@@ -1636,6 +1815,11 @@ export class SpectraPane {
         this.activeHosted = null;
         this.syncProvenance(state);
         this.syncComparisonUi();
+      }
+
+      if (changed.has('colorblindSafe')) {
+        this.syncInspector();
+        this.draw();
       }
 
       if (needsCast) {
@@ -1817,7 +2001,7 @@ export class SpectraPane {
       : 'Pin current galaxy & sightline as comparison reference';
 
     if (ref && isSpectra) {
-      const shortLbl = formatShortCompareLabel(ref.label, undefined, 13);
+      const shortLbl = formatShortCompareLabel(ref.label, undefined, 11);
       this.comparePillTextEl.textContent = `Ref: ${shortLbl}`;
       this.compareClearBtn.hidden = false;
       this.compareClearBtn.style.display = 'inline-flex';
@@ -1831,9 +2015,27 @@ export class SpectraPane {
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
       const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
       this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+
+      if (this.compareModesEl) {
+        this.compareModesEl.hidden = false;
+        this.compareModesSepEl.hidden = false;
+        this.compareModesEl.querySelectorAll<HTMLButtonElement>('[data-compare-mode]').forEach((btn) => {
+          const m = btn.dataset.compareMode as ComparisonViewMode;
+          const isAct = m === this.compareMode;
+          btn.classList.toggle('active', isAct);
+          btn.setAttribute('aria-pressed', String(isAct));
+          if (m === 'blink') {
+            btn.textContent = isAct ? `Blink (${this.blinkSide === 'active' ? 'A' : 'R'})` : 'Blink';
+          }
+        });
+      }
     } else {
       this.compareClearBtn.hidden = true;
       this.compareClearBtn.style.display = 'none';
+      if (this.compareModesEl) {
+        this.compareModesEl.hidden = true;
+        this.compareModesSepEl.hidden = true;
+      }
     }
   }
 
@@ -2090,6 +2292,8 @@ export class SpectraPane {
       detailComponents: this.activeHosted?.componentsByIonId[spec.ionId] ?? null,
       state: st,
       sourceLabel: this.lastProvenance,
+      provenanceCapsule: this.lastProvenanceCapsule,
+      anomalies: this.lastAnomalies,
       onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
     });
   }
@@ -2241,12 +2445,7 @@ export class SpectraPane {
                 aria-expanded="false"
                 title="Instrument, Display Layers &amp; Sightline Ray Controls"
               >
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-                  <path d="M2 4h12M2 8h12M2 12h12"/>
-                  <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
-                  <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
-                  <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
-                </svg>
+                ${iconSvg('sliders', 12)}
                 <span class="mono spectra-telemetry-content" data-slot="telemetry-pill"><span>R 18k</span><span class="v-sep" aria-hidden="true"></span><span>S/N 25</span></span>
                 <span class="spectra-pill-caret" aria-hidden="true">▾</span>
               </button>
@@ -2361,9 +2560,7 @@ export class SpectraPane {
               data-spectra-compare-pin
               title="Pin current galaxy &amp; sightline as comparison reference"
             >
-              <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
-              </svg>
+              ${iconSvg('pin', 11)}
               <span>Pin Ref</span>
             </button>
             <button
@@ -2372,19 +2569,33 @@ export class SpectraPane {
               data-spectra-compare-clear
               hidden
               title="Clear pinned comparison reference"
-              style="display:none;max-width:154px;"
+              style="display:none;max-width:138px;"
             >
               <span data-slot="spectra-compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
               <span data-slot="spectra-compare-pill-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Ref: —</span>
               <span aria-hidden="true" style="opacity:0.85;font-weight:700;">×</span>
             </button>
+            <span class="v-sep" data-spectra-compare-sep aria-hidden="true" hidden></span>
+            <div
+              class="spectra-compare-modes"
+              data-spectra-compare-modes
+              role="group"
+              aria-label="Comparison display mode"
+              hidden
+            >
+              <button type="button" class="spectra-compare-mode-btn active" data-compare-mode="overlay" aria-pressed="true" title="Overlay active and reference spectra">Overlay</button>
+              <span class="v-sep" aria-hidden="true"></span>
+              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="diff" aria-pressed="false" title="Differential spectrum (F_active - F_ref) with ±3σ noise band">Δ Diff</button>
+              <span class="v-sep" aria-hidden="true"></span>
+              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="blink" aria-pressed="false" title="Blink between Active and Reference (B / click again to toggle frame)">Blink</button>
+            </div>
             <button
               type="button"
               class="mini-pill-btn"
               data-spectra-copy-latex
               title="Copy 12-ion LaTeX kinematics table"
             >LaTeX</button>
-            <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">↻ Cast</button>
+            <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">${iconSvg('refresh', 11)}<span>Cast</span></button>
           </div>
         </div>
 
@@ -2419,7 +2630,17 @@ export class SpectraPane {
       </div>
 
       <div class="spectra-canvas-wrap" data-slot="canvas-wrap">
-        <canvas class="spectra-canvas" data-slot="canvas"></canvas>
+        <canvas
+          class="spectra-canvas"
+          data-slot="canvas"
+          tabindex="0"
+          role="application"
+          aria-label="Absorption spectra velocity canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to inspect ion."
+        ></canvas>
+        <div class="spectra-retry-bar" data-spectra-retry-bar role="alert" hidden>
+          <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
+          <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
+        </div>
         <aside
           class="detect-ion-rail"
           data-obs-ion-rail
@@ -2476,7 +2697,17 @@ export class SpectraPane {
           <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
           <span class="v-sep" aria-hidden="true"></span>
           <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading hosted sightline…</span>
+          <span class="spectra-anomaly-chip mono" data-spectra-anomaly-chip hidden></span>
         </div>
+        <button
+          type="button"
+          class="spectra-explainer-link"
+          data-action="open-explainer"
+          title="How Was This Spectrum Made? (Interactive 5-Case Explainer)"
+          aria-label="How Was This Spectrum Made?"
+        >
+          <span>How it's made</span>
+        </button>
       </div>
     `;
 
@@ -2501,8 +2732,82 @@ export class SpectraPane {
     this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
     this.comparePinBtn = this.el.querySelector('[data-spectra-compare-pin]')!;
     this.compareClearBtn = this.el.querySelector('[data-spectra-compare-clear]')!;
+    this.compareModesEl = this.el.querySelector('[data-spectra-compare-modes]')!;
+    this.compareModesSepEl = this.el.querySelector('[data-spectra-compare-sep]')!;
     this.compareDotEl = this.el.querySelector('[data-slot="spectra-compare-dot"]')!;
     this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
+    this.anomalyChipEl = this.el.querySelector('[data-spectra-anomaly-chip]')!;
+    this.retryBarEl = this.el.querySelector('[data-spectra-retry-bar]')!;
+    this.retryMsgEl = this.el.querySelector('[data-slot="spectra-retry-msg"]')!;
+
+    this.compareModesEl.querySelectorAll<HTMLButtonElement>('[data-compare-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.dataset.compareMode as ComparisonViewMode;
+        if (mode === 'blink' && this.compareMode === 'blink') {
+          toggleBlinkSide();
+          uisfx.play('click');
+        } else {
+          setCompareMode(mode);
+          uisfx.play('select');
+        }
+      });
+    });
+
+    this.el.querySelector<HTMLButtonElement>('[data-spectra-retry]')?.addEventListener('click', () => {
+      this.retryBarEl.hidden = true;
+      uisfx.play('ray');
+      void this.castRay();
+    });
+
+    // Keyboard velocity-cursor probing when spectra canvas is focused (ArrowLeft/Right, Shift+Arrows, Enter)
+    this.canvas.addEventListener('keydown', (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (this.viewMode !== 'spectra') return;
+      const vWin = store.get().spectraControls.velWindow;
+      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault();
+        e.stopPropagation();
+        const step = e.shiftKey ? 5 : 20;
+        const delta = e.key === 'ArrowLeft' ? -step : step;
+        const nextVel = Math.max(-vWin, Math.min(vWin, (this.hoverVel ?? 0) + delta));
+        this.hoverVel = nextVel;
+        const visible = this.getVisibleSpectra();
+        const activeIdx = this.selectedIonId
+          ? Math.max(0, visible.findIndex((s) => s.ionId === this.selectedIonId))
+          : 0;
+        const activeSpec = visible[activeIdx] ?? null;
+        this.hoverIonIdx = activeSpec ? activeIdx : null;
+        if (activeSpec) {
+          this.hoverReadout.innerHTML = `<span>${activeSpec.label}</span><span class="v-sep" aria-hidden="true"></span><span>v = ${nextVel >= 0 ? '+' : ''}${nextVel.toFixed(0)} km/s</span>`;
+          this.hoverReadout.classList.add('visible');
+          window.dispatchEvent(
+            new CustomEvent('cgs:highlight-velocity', {
+              detail: {
+                v_kms: nextVel,
+                ion: activeSpec.label,
+                logN: activeSpec.logNTotal,
+                ew_mA: activeSpec.ewMilliA,
+                band: activeSpec.band,
+                velWindow: vWin,
+                active: true,
+              },
+            }),
+          );
+        }
+        this.draw();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const visible = this.getVisibleSpectra();
+        const targetSpec =
+          (this.selectedIonId ? visible.find((s) => s.ionId === this.selectedIonId) : null) ??
+          visible[this.hoverIonIdx ?? 0] ??
+          visible[0];
+        if (targetSpec) {
+          this.openIonZoom(targetSpec);
+        }
+      }
+    });
     this.allBandBtn = this.el.querySelector('[data-slot="all-band-btn"]')!;
     this.bandFilterGroupEl = this.el.querySelector('[data-slot="band-filter-group"]')!;
     this.spectraLayoutGroupEl = this.el.querySelector('[data-slot="spectra-layout-group"]')!;
@@ -3203,6 +3508,10 @@ export class SpectraPane {
       setObservedRedshift(Number(this.spectraObsRedshiftInput.value));
     });
 
+    this.el.querySelector<HTMLButtonElement>('[data-action="open-explainer"]')?.addEventListener('click', () => {
+      this.onOpenExplainer?.();
+    });
+
     this.rUvInput.addEventListener('input', () => {
       store.updateSpectraControls({ rUV: logSliderToR(Number(this.rUvInput.value)) });
     });
@@ -3594,7 +3903,7 @@ export class SpectraPane {
           const dx = Math.abs(x - this.caliperDrag.startX);
           const dist = Math.hypot(x - this.caliperDrag.startX, y - this.caliperDrag.startY);
           this.caliperDrag.movedPx = Math.max(this.caliperDrag.movedPx, dist);
-          if (dx >= 6 || this.caliperDrag.movedPx >= 6) {
+          if (dx >= 5 || this.caliperDrag.movedPx >= 5) {
             this.caliperDrag.dragging = true;
           }
           if (this.caliperDrag.dragging) {
@@ -3765,6 +4074,8 @@ export class SpectraPane {
         ? this.formatHostedImpact(this.activeHosted.bKpc, state, false)
         : formatPhysicalLength(physB, bounds.unit, false);
 
+    this.syncAnomalyChip();
+
     if (this.sightlineNavEl && this.sightlineIndexEl) {
       if (isHostedActive && this.activeHosted && this.activeHosted.catalogSize > 1) {
         this.sightlineNavEl.hidden = false;
@@ -3883,12 +4194,130 @@ export class SpectraPane {
     });
   }
 
+  private deriveClientAnomalies(spectra: IonSpectrum[]): SightlineAnomalyFlag[] {
+    const flags: SightlineAnomalyFlag[] = [];
+    let worstSatIon: string | null = null;
+    let worstSatDepth = 0;
+    let hvcIon: string | null = null;
+    let hvcVel = 0;
+    let lowSum = 0;
+    let lowW = 0;
+    let highSum = 0;
+    let highW = 0;
+
+    for (const sp of spectra) {
+      const flux = sp.intrinsic.length > 0 ? sp.intrinsic : sp.voigtFit;
+      let minF = 1.0;
+      for (let i = 0; i < flux.length; i++) {
+        if (flux[i] < minF) minF = flux[i];
+      }
+      if (minF <= 0.08 && 1 - minF > worstSatDepth) {
+        worstSatDepth = 1 - minF;
+        worstSatIon = sp.label;
+      }
+      const m = computeIonMetrics(sp, store.get());
+      const detected = sp.ewMilliA >= 15 || sp.logNTotal >= 12.6;
+      if (detected && Number.isFinite(m.vCen)) {
+        if (Math.abs(m.vCen) >= 100 && Math.abs(m.vCen) > Math.abs(hvcVel)) {
+          hvcVel = m.vCen;
+          hvcIon = sp.label;
+        }
+        const key = (sp.ionId || sp.label).toUpperCase();
+        const w = Math.max(1, sp.ewMilliA);
+        if (/^(HI|OI|MGII|FEII|SIII|CII)/.test(key)) {
+          lowSum += m.vCen * w;
+          lowW += w;
+        } else if (/^(CIV|NV|OVI|NEVIII|OVII|OVIII)/.test(key)) {
+          highSum += m.vCen * w;
+          highW += w;
+        }
+      }
+    }
+
+    if (worstSatIon) {
+      flags.push({
+        kind: 'HiddenSaturation',
+        severity: 'warning',
+        ion: worstSatIon,
+        summary: `Hidden saturation in ${worstSatIon} (AOD column density is a lower limit)`,
+      });
+    }
+    if (lowW > 0 && highW > 0) {
+      const offset = Math.abs(highSum / highW - lowSum / lowW);
+      if (offset >= 40) {
+        flags.push({
+          kind: 'MultiphaseKinematicOffset',
+          severity: 'info',
+          ion: 'Low/High',
+          metric_value: offset,
+          summary: `Multiphase velocity offset of ${offset.toFixed(0)} km/s between low and high ions`,
+        });
+      }
+    }
+    if (hvcIon) {
+      flags.push({
+        kind: 'HighVelocityCloud',
+        severity: 'info',
+        ion: hvcIon,
+        metric_value: hvcVel,
+        summary: `High-velocity component in ${hvcIon} at v = ${hvcVel >= 0 ? '+' : ''}${hvcVel.toFixed(0)} km/s`,
+      });
+    }
+    return flags;
+  }
+
+  private syncAnomalyChip(): void {
+    if (!this.anomalyChipEl) return;
+    const cap = this.lastProvenanceCapsule;
+    const anomalies = this.lastAnomalies;
+    const parts: string[] = [];
+    if (cap) {
+      const starsTag = cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy';
+      parts.push(starsTag);
+      if (cap.eeos_applied) parts.push('eEOS');
+      if (cap.lut_clamped_fraction > 0.05) {
+        parts.push(`LUT ${(cap.lut_clamped_fraction * 100).toFixed(0)}%`);
+      }
+    }
+    if (anomalies.length === 0 && parts.length === 0) {
+      this.anomalyChipEl.hidden = true;
+      return;
+    }
+
+    const hasWarn = anomalies.some((a) => a.severity === 'warning' || a.severity === 'critical');
+    this.anomalyChipEl.hidden = false;
+    this.anomalyChipEl.classList.toggle('is-warn', hasWarn);
+    const label =
+      anomalies.length > 0
+        ? `${anomalies.length} ${anomalies.length === 1 ? 'Flag' : 'Flags'}`
+        : parts[0] || 'Provenance';
+    this.anomalyChipEl.innerHTML = `${iconSvg(hasWarn ? 'alert' : 'shield-check', 11)}<span>${label}</span>`;
+    const tipLines: string[] = [];
+    if (cap) {
+      tipLines.push(
+        `Provenance: ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%`,
+      );
+    }
+    for (const a of anomalies) {
+      tipLines.push(`[${a.kind}] ${a.summary}`);
+    }
+    this.anomalyChipEl.title = tipLines.join('\n');
+  }
+
   async castRay(): Promise<void> {
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
 
     const st = store.get();
+    // Stale-while-loading zero-flash continuity: dim prior plot instead of clearing canvas
+    if (this.spectra.length > 0 && this.canvasWrap) {
+      this.canvasWrap.classList.add('is-stale-loading');
+      this.canvasWrap.setAttribute('aria-busy', 'true');
+    }
+    if (this.retryBarEl) {
+      this.retryBarEl.hidden = true;
+    }
     try {
       const res = await castSightlineRay({
         engineMode: st.engineMode,
@@ -3904,6 +4333,11 @@ export class SpectraPane {
       this.spectra = res.spectra;
       this.lastSource = res.source;
       this.lastProvenance = sanitizeDots(res.provenance);
+      this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
+      this.lastAnomalies =
+        Array.isArray(res.anomalies) && res.anomalies.length > 0
+          ? res.anomalies
+          : this.deriveClientAnomalies(res.spectra);
       this.activeHosted = res.hosted ?? null;
       this.lastLosProfile =
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
@@ -3933,15 +4367,26 @@ export class SpectraPane {
               detailComponents: this.activeHosted?.componentsByIonId[refreshed.ionId] ?? null,
               state: latestState,
               sourceLabel: this.lastProvenance,
+              provenanceCapsule: this.lastProvenanceCapsule,
+              anomalies: this.lastAnomalies,
               onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
             },
             { preserveView: true },
           );
         }
       }
+      this.canvasWrap?.classList.remove('is-stale-loading');
+      this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();
-    } catch {
-      // aborted
+    } catch (err) {
+      if (ctrl.signal.aborted) return;
+      this.canvasWrap?.classList.remove('is-stale-loading');
+      this.canvasWrap?.removeAttribute('aria-busy');
+      if (this.retryBarEl && this.retryMsgEl) {
+        const msg = err instanceof Error ? err.message : 'Sightline synthesis failed';
+        this.retryMsgEl.textContent = msg.slice(0, 90);
+        this.retryBarEl.hidden = false;
+      }
     }
   }
 
@@ -4234,78 +4679,201 @@ export class SpectraPane {
       ctx.lineTo(xZero, plotY + plotH);
       ctx.stroke();
 
-      // 0) Pinned reference sightline normalized flux overlay (subtle dashed teal underneath active traces)
+      // 0) Pinned reference comparison: Overlay | Δ Diff (F_active - F_ref + ±3σ envelope) | Blink
       const refSpec = this.findMatchingRefSpectrum(spec);
-      if (refSpec && refSpec.velocity.length > 1) {
+      const cmpMode = refSpec ? this.compareMode : 'overlay';
+
+      if (cmpMode === 'diff' && refSpec && refSpec.velocity.length > 1) {
+        const actFlux =
+          spec.voigtFit.length === spec.velocity.length
+            ? spec.voigtFit
+            : spec.intrinsic.length === spec.velocity.length
+              ? spec.intrinsic
+              : spec.noisy;
         const refFlux =
-          refSpec.intrinsic.length === refSpec.velocity.length
-            ? refSpec.intrinsic
-            : refSpec.voigtFit.length === refSpec.velocity.length
-              ? refSpec.voigtFit
-              : null;
-        if (refFlux) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.rect(plotX, plotY, plotW, plotH);
-          ctx.clip();
-          ctx.strokeStyle = pal.isLight
-            ? 'rgba(3, 105, 161, 0.68)'
-            : 'rgba(56, 189, 248, 0.72)';
-          ctx.lineWidth = 1.2;
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          for (let i = 0; i < refSpec.velocity.length; i++) {
-            const px = mapX(refSpec.velocity[i]);
-            const py = mapY(refFlux[i]);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
-          }
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.restore();
-        }
-      }
+          refSpec.voigtFit.length === refSpec.velocity.length
+            ? refSpec.voigtFit
+            : refSpec.intrinsic.length === refSpec.velocity.length
+              ? refSpec.intrinsic
+              : refSpec.noisy;
+        const diffLim = 0.85;
+        const mapDiffY = (df: number) =>
+          plotY + (1 - (Math.max(-diffLim, Math.min(diffLim, df)) + diffLim) / (2 * diffLim)) * plotH;
+        const yZeroDiff = mapDiffY(0);
+        const sigma3 = Math.min(0.45, (3.0 * Math.SQRT2) / Math.max(2, c.snr));
 
-      // 1) Noisy spectrum
-      if (c.showNoise && spec.noisy.length > 1) {
-        ctx.strokeStyle = pal.noiseStroke;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plotX, plotY, plotW, plotH);
+        ctx.clip();
+
+        // ±3σ differential noise envelope
+        ctx.fillStyle = pal.isLight ? 'rgba(154, 101, 8, 0.11)' : 'rgba(217, 164, 65, 0.12)';
+        ctx.fillRect(
+          plotX,
+          mapDiffY(sigma3),
+          plotW,
+          Math.max(1, mapDiffY(-sigma3) - mapDiffY(sigma3)),
+        );
+
+        // Zero-difference reference baseline
+        ctx.strokeStyle = pal.borderStrong;
         ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
         ctx.beginPath();
-        for (let i = 0; i < spec.velocity.length; i++) {
-          const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.noisy[i]);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
+        ctx.moveTo(plotX, yZeroDiff);
+        ctx.lineTo(plotX + plotW, yZeroDiff);
         ctx.stroke();
-      }
+        ctx.setLineDash([]);
 
-      // 2) Intrinsic unconvolved profile
-      if (c.showIntrinsic && spec.intrinsic.length > 1) {
-        ctx.strokeStyle = pal.intrinsicStroke;
-        ctx.lineWidth = 1.1;
-        ctx.beginPath();
-        for (let i = 0; i < spec.velocity.length; i++) {
-          const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.intrinsic[i]);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
+        // Interpolate refFlux onto spec.velocity grid and plot ΔF = F_active - F_ref
+        const sampleRef = (v: number): number => {
+          const rv = refSpec.velocity;
+          if (v <= rv[0]) return refFlux[0];
+          const last = rv.length - 1;
+          if (v >= rv[last]) return refFlux[last];
+          let lo = 0;
+          let hi = last;
+          while (hi - lo > 1) {
+            const mid = (lo + hi) >> 1;
+            if (rv[mid] <= v) lo = mid;
+            else hi = mid;
+          }
+          const span = Math.max(1e-9, rv[hi] - rv[lo]);
+          const t = (v - rv[lo]) / span;
+          return refFlux[lo] + t * (refFlux[hi] - refFlux[lo]);
+        };
 
-      // 3) Voigt Fit (LSF-convolved)
-      if (c.showVoigtFit && spec.voigtFit.length > 1) {
         ctx.strokeStyle = pal.voigtStroke;
         ctx.lineWidth = isSelected ? 1.85 : 1.5;
         ctx.beginPath();
         for (let i = 0; i < spec.velocity.length; i++) {
+          const df = actFlux[i] - sampleRef(spec.velocity[i]);
           const px = mapX(spec.velocity[i]);
-          const py = mapY(spec.voigtFit[i]);
+          const py = mapDiffY(df);
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
         ctx.stroke();
+
+        // Live ΔEW readout in bottom-left corner of diff subplot
+        if (Number.isFinite(spec.ewMilliA) && Number.isFinite(refSpec.ewMilliA)) {
+          const dEw = spec.ewMilliA - refSpec.ewMilliA;
+          ctx.font = `600 10px ${UI_MONO}`;
+          ctx.fillStyle = pal.accentText;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(`ΔEW ${dEw >= 0 ? '+' : ''}${dEw.toFixed(0)} mÅ`, plotX + 4, plotY + plotH - 2);
+        }
+        ctx.restore();
+      } else if (cmpMode === 'blink' && refSpec && this.blinkSide === 'ref') {
+        const refFlux =
+          refSpec.voigtFit.length === refSpec.velocity.length
+            ? refSpec.voigtFit
+            : refSpec.intrinsic.length === refSpec.velocity.length
+              ? refSpec.intrinsic
+              : refSpec.noisy;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(plotX, plotY, plotW, plotH);
+        ctx.clip();
+        ctx.strokeStyle = pal.isLight ? '#0072B2' : '#56B4E9';
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        for (let i = 0; i < refSpec.velocity.length; i++) {
+          const px = mapX(refSpec.velocity[i]);
+          const py = mapY(refFlux[i]);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+        ctx.font = `600 9.5px ${UI_MONO}`;
+        ctx.fillStyle = pal.isLight ? '#0072B2' : '#56B4E9';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText('REF', plotX + 4, plotY + plotH - 2);
+        ctx.restore();
+      } else {
+        if (cmpMode === 'overlay' && refSpec && refSpec.velocity.length > 1) {
+          const refFlux =
+            refSpec.intrinsic.length === refSpec.velocity.length
+              ? refSpec.intrinsic
+              : refSpec.voigtFit.length === refSpec.velocity.length
+                ? refSpec.voigtFit
+                : null;
+          if (refFlux) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(plotX, plotY, plotW, plotH);
+            ctx.clip();
+            ctx.strokeStyle = st.colorblindSafe
+              ? '#009E73'
+              : pal.isLight
+                ? 'rgba(3, 105, 161, 0.68)'
+                : 'rgba(56, 189, 248, 0.72)';
+            ctx.lineWidth = 1.2;
+            ctx.setLineDash([4, 3]);
+            ctx.beginPath();
+            for (let i = 0; i < refSpec.velocity.length; i++) {
+              const px = mapX(refSpec.velocity[i]);
+              const py = mapY(refFlux[i]);
+              if (i === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.restore();
+          }
+        }
+
+        // 1) Noisy spectrum
+        if (c.showNoise && spec.noisy.length > 1) {
+          ctx.strokeStyle = pal.noiseStroke;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          for (let i = 0; i < spec.velocity.length; i++) {
+            const px = mapX(spec.velocity[i]);
+            const py = mapY(spec.noisy[i]);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        }
+
+        // 2) Intrinsic unconvolved profile
+        if (c.showIntrinsic && spec.intrinsic.length > 1) {
+          ctx.strokeStyle = pal.intrinsicStroke;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          for (let i = 0; i < spec.velocity.length; i++) {
+            const px = mapX(spec.velocity[i]);
+            const py = mapY(spec.intrinsic[i]);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        }
+
+        // 3) Voigt Fit (LSF-convolved)
+        if (c.showVoigtFit && spec.voigtFit.length > 1) {
+          ctx.strokeStyle = pal.voigtStroke;
+          ctx.lineWidth = isSelected ? 1.85 : 1.5;
+          ctx.beginPath();
+          for (let i = 0; i < spec.velocity.length; i++) {
+            const px = mapX(spec.velocity[i]);
+            const py = mapY(spec.voigtFit[i]);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        }
+        if (cmpMode === 'blink') {
+          ctx.font = `600 9.5px ${UI_MONO}`;
+          ctx.fillStyle = pal.accentText;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText('ACTIVE', plotX + 4, plotY + plotH - 2);
+        }
       }
 
       // Voigt component velocity ticks (subtle on all real-component panels, bold on inspected subplot)
@@ -4346,11 +4914,31 @@ export class SpectraPane {
         ctx.setLineDash([]);
       }
 
-      // Ion label + band dot + non-overlapping log N readout (enlarged humanist sans-serif)
-      ctx.fillStyle = bandColor(spec.band);
+      // Ion label + band dot (hollow circle in Colorblind-Safe mode when saturated or out-of-band)
+      const obsState = getObservatoryState();
+      const lamObs = observedWavelengthA(spec.wavelengthA, obsState.zObs);
+      const outOfBand = !isInObservatoryBand(lamObs, obsState.preset);
+      let isSaturated = false;
+      const checkFlux = spec.intrinsic.length > 0 ? spec.intrinsic : spec.voigtFit;
+      for (let fi = 0; fi < checkFlux.length; fi++) {
+        if (checkFlux[fi] <= 0.08) {
+          isSaturated = true;
+          break;
+        }
+      }
+      const bDotColor = bandColor(spec.band);
       ctx.beginPath();
-      ctx.arc(x0 + 10, y0 + 13, 3, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.arc(x0 + 10, y0 + 13, 3.2, 0, Math.PI * 2);
+      if (st.colorblindSafe && (isSaturated || outOfBand)) {
+        ctx.fillStyle = isSelected ? pal.cardBgSelected : pal.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = bDotColor;
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = bDotColor;
+        ctx.fill();
+      }
 
       const rightFontSize = pw >= 165 ? 12 : 11.5;
       ctx.font = `500 ${rightFontSize}px ${UI_FONT}`;
@@ -5421,6 +6009,7 @@ export class SpectraPane {
 
   destroy(): void {
     this.unsubComparison();
+    this.unsubCompareMode();
     this.unsubObservatory();
     this.abortCtrl?.abort();
     this.cancelHoverHighlight();

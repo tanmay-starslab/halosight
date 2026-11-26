@@ -7,15 +7,25 @@ import {
   openNativeSnapshot,
 } from './api/client';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
+import {
+  AskChatDrawer,
+  type AskNavigateAction,
+  type AskStudioContext,
+} from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
+import { mountIconSprite } from './components/IconSprite';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
+import {
+  SpectrumExplainerModal,
+  type ExplainerCaseId,
+} from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { TopHeader } from './components/TopHeader';
@@ -35,8 +45,11 @@ import {
 } from './lib/observatories';
 import {
   clearPinnedRef,
+  cycleCompareMode,
+  getCompareMode,
   getPinnedRef,
   setPinnedRef,
+  toggleBlinkSide,
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
@@ -827,10 +840,14 @@ function bootstrap(): void {
 
   const rail = new ScaleRail();
   const viewport = new Viewport3D();
+  let toggleAskDrawer = (): void => {};
+  let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
+
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.getAnalysisView().setSelectedIon(ionId);
     },
+    onOpenExplainer: () => openSpectrumExplainer(),
   });
 
   const header = new TopHeader({
@@ -838,6 +855,8 @@ function bootstrap(): void {
     onExportCsv: () => spectra.exportCsv(),
     onSavePng: () => viewport.exportSnapshotPng(),
     onToggleHandsFree: () => viewport.toggleHandsFree(),
+    onToggleAsk: () => toggleAskDrawer(),
+    onOpenExplainer: () => openSpectrumExplainer(),
   });
 
   const showToast = createToastController(root);
@@ -863,6 +882,7 @@ function bootstrap(): void {
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal();
   const helpModal = new HelpModal();
+  mountIconSprite();
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
@@ -1080,7 +1100,106 @@ function bootstrap(): void {
     onImportSession: handleImportSession,
   });
 
+  const getAskContext = (): AskStudioContext => {
+    const st = store.get();
+    const obj = st.activeObject;
+    const toKpc = unitToKpcFactor(obj.unit);
+    const halfBoxPhys = obj.boxSize * 0.5;
+    const bKpc = Math.max(0, st.ray.impactB * halfBoxPhys * toKpc);
+    const activeTab = getActiveRightTab(spectra.el);
+    const topIons = spectra
+      .getActiveSpectra()
+      .filter((s) => Number.isFinite(s.logNTotal) && s.logNTotal > 0)
+      .sort((a, b) => b.logNTotal - a.logNTotal)
+      .slice(0, 8)
+      .map((s) => ({
+        name:
+          (s.label || s.ionId)
+            .replace(/\s+\d+(?:\.\d+)?(?:\s*Å)?$/u, '')
+            .replace(/_.*$/, '')
+            .trim() || s.ionId,
+        logN: s.logNTotal,
+      }));
+
+    return {
+      scale: st.activeScale,
+      galaxyName: obj.name,
+      suite: obj.suite,
+      redshift: obj.redshift,
+      bKpc,
+      activeTab,
+      topIons,
+    };
+  };
+
+  const explainerModal = new SpectrumExplainerModal({
+    onExploreScale: (scale) => {
+      jumpToScale(scale);
+    },
+  });
+
+  const handleAskNavigate = (action: AskNavigateAction): void => {
+    if (action.scale) {
+      const upper = action.scale.trim().toUpperCase();
+      if (upper === 'ISM' || upper === 'CGM' || upper === 'ICM' || upper === 'IGM') {
+        jumpToScale(upper);
+      }
+    }
+    if (action.tab) {
+      const lower = action.tab.trim().toLowerCase();
+      if (lower === 'spectra' || lower === 'analysis' || lower === 'detectability') {
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        setActiveRightTab(spectra.el, lower);
+      }
+    }
+    if (action.openExplainer) {
+      openSpectrumExplainer();
+    }
+  };
+
+  const askDrawer = new AskChatDrawer({
+    getContext: getAskContext,
+    onNavigate: handleAskNavigate,
+    onClose: () => {
+      header.setAskOpen(false);
+    },
+  });
+
+  openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    explainerModal.open(initialCase);
+  };
+
+  toggleAskDrawer = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+      return;
+    }
+    if (explainerModal.isOpen()) {
+      explainerModal.close({ silent: true });
+    }
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    askDrawer.open();
+    header.setAskOpen(true);
+  };
+
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
     shortcutsModal.close({ silent: true });
     store.closeAllModals();
     exportModal.open(mode);
@@ -1090,6 +1209,11 @@ function bootstrap(): void {
     if (shortcutsModal.isOpen()) {
       shortcutsModal.close();
       return;
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
     }
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1192,6 +1316,17 @@ function bootstrap(): void {
   const togglePerfHud = () => {
     const next = perfHud.toggle();
     uisfx.play(next ? 'toggle-on' : 'toggle-off');
+  };
+
+  const toggleVoronoiSuperres = () => {
+    const cur = viewport.getRenderMode();
+    const next = cur === 'clipmap' ? 'voronoi' : 'clipmap';
+    viewport.setRenderMode(next);
+    uisfx.play(next === 'voronoi' ? 'toggle-on' : 'toggle-off');
+    showToast(
+      next === 'voronoi' ? 'Native Voronoi Super-Res' : '60 FPS Adaptive Clipmap',
+      next === 'voronoi' ? 'Rust SALSA Voronoi projection' : 'WebGL2 multi-level volume',
+    );
   };
 
   const applyCameraPreset = (preset: CameraPreset) => {
@@ -1480,6 +1615,9 @@ function bootstrap(): void {
       onToggleDarkMatterHalo: toggleDarkMatterHaloOverlay,
       onToggleSmbhMarker: toggleSmbhMarker,
       onSwitchCloudyModel: switchCloudyIonizationModel,
+      onToggleVoronoiSuperres: toggleVoronoiSuperres,
+      onToggleAsk: () => toggleAskDrawer(),
+      onOpenExplainer: () => openSpectrumExplainer(),
     },
   );
 
@@ -1692,6 +1830,8 @@ function bootstrap(): void {
     helpModal.updateEl,
     exportModal.el,
     shortcutsModal.el,
+    explainerModal.el,
+    askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
@@ -1796,6 +1936,11 @@ function bootstrap(): void {
     ) {
       if (exportModal.isOpen()) exportModal.close({ silent: true });
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
     }
   });
 
@@ -1905,6 +2050,11 @@ function bootstrap(): void {
       const next = !store.get().paletteOpen;
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
       store.closeAllModals();
       store.patch({ paletteOpen: next });
       return;
@@ -1935,12 +2085,26 @@ function bootstrap(): void {
       e.preventDefault();
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
       store.closeAllModals();
       store.patch({ hdf5ModalOpen: true });
       return;
     }
 
     if (e.key === 'Escape') {
+      if (explainerModal.isOpen()) {
+        explainerModal.close();
+        return;
+      }
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+        return;
+      }
       if (shortcutsModal.isOpen()) {
         shortcutsModal.close();
         return;
@@ -1981,6 +2145,8 @@ function bootstrap(): void {
         st.helpModalOpen ||
         st.updateModalOpen ||
         exportModal.isOpen() ||
+        explainerModal.isOpen() ||
+        askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
         e.preventDefault();
@@ -1998,6 +2164,8 @@ function bootstrap(): void {
       st.updateModalOpen ||
       exportModal.isOpen() ||
       shortcutsModal.isOpen() ||
+      explainerModal.isOpen() ||
+      askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
@@ -2120,9 +2288,38 @@ function bootstrap(): void {
     } else if (noModifiers && !e.shiftKey && lowerKey === 'l') {
       e.preventDefault();
       void copyShareableLink();
+    } else if (noModifiers && !e.shiftKey && lowerKey === 'a') {
+      e.preventDefault();
+      toggleAskDrawer();
+    } else if (noModifiers && e.shiftKey && lowerKey === 'b') {
+      if (getPinnedRef()) {
+        e.preventDefault();
+        const mode = cycleCompareMode();
+        const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+        uisfx.play('select');
+        showToast(`Comparison: ${lbl}`, 'Press Shift+B or B (in Spectra) to cycle');
+      }
     } else if (noModifiers && !e.shiftKey && lowerKey === 'b') {
       e.preventDefault();
-      toggleRoiProbe();
+      // When a comparison reference is pinned and user is in Spectra Focus (or right pane focused),
+      // B cycles Overlay -> Δ Diff -> Blink (or toggles blink frame); otherwise B toggles 3D ROI Probe.
+      const inRightPane =
+        st.layoutMode === 'spectra' ||
+        Boolean(!e.fromIframe && target?.closest('.spectra-root, .analysis-root'));
+      if (getPinnedRef() && inRightPane) {
+        if (getCompareMode() === 'blink') {
+          const side = toggleBlinkSide();
+          uisfx.play('click');
+          showToast(`Blink Frame: ${side === 'active' ? 'Active' : 'Reference'}`, 'Shift+B cycles mode');
+        } else {
+          const mode = cycleCompareMode();
+          const lbl = mode === 'overlay' ? 'Overlay' : mode === 'diff' ? 'Δ Diff' : 'Blink';
+          uisfx.play('select');
+          showToast(`Comparison: ${lbl}`, 'Press B to cycle');
+        }
+      } else {
+        toggleRoiProbe();
+      }
     }
   };
 

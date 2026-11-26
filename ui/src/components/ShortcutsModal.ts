@@ -1,4 +1,5 @@
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export interface ShortcutItem {
   keys: readonly string[];
@@ -57,12 +58,13 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
     id: 'studio',
     title: 'Studio & Export',
     items: [
+      { keys: ['A'], description: 'Ask Cosmic Gas Studio (Chat)' },
       { keys: ['E'], description: 'Export Studio & Session' },
       { keys: ['T'], description: 'Dark / Light Theme' },
       { keys: ['L'], description: 'Copy Shareable Link' },
       { keys: ['⌘O'], description: 'Open Local HDF5 Snapshot' },
       { keys: ['?'], description: 'Keyboard Shortcuts' },
-      { keys: ['Esc'], description: 'Close Active Modal' },
+      { keys: ['Esc'], description: 'Close Active Modal / Drawer' },
     ],
   },
 ] as const;
@@ -337,7 +339,7 @@ export class ShortcutsModal {
             data-shortcuts-close
             aria-label="Close keyboard shortcuts"
             title="Close (Esc)"
-          >✕</button>
+          >${iconSvg('close', 14)}</button>
         </div>
 
         <div class="shortcuts-body">

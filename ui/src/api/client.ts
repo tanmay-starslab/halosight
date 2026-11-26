@@ -11,6 +11,8 @@ import type {
   RayGeometry,
   RenderMode,
   ScaleId,
+  SightlineAnomalyFlag,
+  SightlineProvenanceCapsule,
   SpectraControls,
   UpdateCheckResult,
   VoigtComponent,
@@ -962,6 +964,8 @@ export interface CastSightlineResult {
   provenance: string;
   hosted?: HostedSightlineMeta;
   losProfile?: LosProfileSample[] | null;
+  provenanceCapsule?: SightlineProvenanceCapsule | null;
+  anomalies?: SightlineAnomalyFlag[];
 }
 
 interface AtomicLineData {
@@ -2132,12 +2136,21 @@ export async function castSightlineRay(params: {
             }
           }
         }
+        const parsedCapsule =
+          json.provenance && typeof json.provenance === 'object'
+            ? (json.provenance as SightlineProvenanceCapsule)
+            : null;
+        const parsedAnomalies = Array.isArray(json.anomalies)
+          ? (json.anomalies as SightlineAnomalyFlag[])
+          : [];
         return {
           spectra,
           latencyMs,
           source: 'rust-local',
           provenance: 'Live Rust SALSA + CLOUDY',
           losProfile: parsedLos.length > 0 ? parsedLos : null,
+          provenanceCapsule: parsedCapsule,
+          anomalies: parsedAnomalies,
         };
       }
     }

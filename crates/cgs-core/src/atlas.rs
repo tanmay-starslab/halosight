@@ -10,6 +10,22 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Default disk cache byte quota (`4096` MB = 4 GiB), overridable via `CGS_CACHE_MAX_MB`.
+pub const DEFAULT_DISK_CACHE_MAX_MB: u64 = 4096;
+/// Default TTL for mutable catalog/metadata JSON files on disk (24 hours).
+pub const DEFAULT_DISK_CACHE_JSON_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Default TTL for immutable binary cube/spectrum payloads on disk (30 days).
+pub const DEFAULT_DISK_CACHE_BINARY_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// Minimum interval between automatic throttled disk-quota prune sweeps (10 minutes).
+pub const DEFAULT_DISK_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+static DISK_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -160,19 +176,116 @@ impl AtlasRegistry {
     }
 }
 
-/// Local disk cache for Hugging Face atlas artifacts with path-traversal protection.
+/// Freshness status for a local disk cache entry relative to its file-type TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskCacheEntryStatus {
+    Fresh,
+    Stale,
+}
+
+/// Payload + freshness classification returned by checked disk cache reads.
+#[derive(Debug, Clone)]
+pub struct DiskCacheRead {
+    pub bytes: Vec<u8>,
+    pub status: DiskCacheEntryStatus,
+}
+
+/// Summary metrics emitted by a disk cache prune sweep.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskPruneReport {
+    pub expired_removed: u64,
+    pub lru_removed: u64,
+    pub bytes_freed: u64,
+    pub remaining_bytes: u64,
+}
+
+fn default_max_bytes_from_env() -> u64 {
+    std::env::var("CGS_CACHE_MAX_MB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0)
+        .unwrap_or(DEFAULT_DISK_CACHE_MAX_MB)
+        .saturating_mul(1024 * 1024)
+}
+
+fn is_temp_cache_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.ends_with(".tmp") || name.ends_with(".cgs-tmp"))
+}
+
+/// Local disk cache for Hugging Face atlas artifacts with path-traversal protection,
+/// atomic `tmp + rename` writes, separate mutable-JSON vs. binary TTLs, and a throttled
+/// LRU byte-quota pruner (`CGS_CACHE_MAX_MB`, default 4096 MB).
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     root: PathBuf,
+    max_bytes: u64,
+    json_ttl: Duration,
+    binary_ttl: Duration,
+    prune_interval: Duration,
+    last_prune: Arc<Mutex<Option<Instant>>>,
 }
 
 impl DiskCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            max_bytes: default_max_bytes_from_env(),
+            json_ttl: DEFAULT_DISK_CACHE_JSON_TTL,
+            binary_ttl: DEFAULT_DISK_CACHE_BINARY_TTL,
+            prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
+            last_prune: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_ttls(mut self, json_ttl: Duration, binary_ttl: Duration) -> Self {
+        self.json_ttl = json_ttl;
+        self.binary_ttl = binary_ttl;
+        self
+    }
+
+    pub fn with_prune_interval(mut self, interval: Duration) -> Self {
+        self.prune_interval = interval;
+        self
     }
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    pub fn json_ttl(&self) -> Duration {
+        self.json_ttl
+    }
+
+    pub fn binary_ttl(&self) -> Duration {
+        self.binary_ttl
+    }
+
+    /// Returns `true` for mutable catalog/metadata JSON files that carry a shorter TTL
+    /// than immutable binary cubes or spectra.
+    pub fn is_mutable_json_path(path: &Path) -> bool {
+        path.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    }
+
+    /// Effective TTL for `path`: mutable `.json` uses `json_ttl`, immutable binaries use `binary_ttl`.
+    pub fn ttl_for_path(&self, path: &Path) -> Duration {
+        if Self::is_mutable_json_path(path) {
+            self.json_ttl
+        } else {
+            self.binary_ttl
+        }
     }
 
     /// Compute a safe cache file path under `self.root` for `(scale, rel_path)`.
@@ -188,26 +301,206 @@ impl DiskCache {
         Some(out)
     }
 
+    /// Read any cached file under `path` along with its `Fresh` / `Stale` TTL classification.
+    pub fn read_path_checked(&self, path: &Path) -> Option<DiskCacheRead> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let ttl = self.ttl_for_path(path);
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .unwrap_or(Duration::ZERO);
+        let status = if age <= ttl {
+            DiskCacheEntryStatus::Fresh
+        } else {
+            DiskCacheEntryStatus::Stale
+        };
+        Some(DiskCacheRead { bytes, status })
+    }
+
+    /// Read a scaled atlas cache entry along with its `Fresh` / `Stale` TTL classification.
+    pub fn read_cached_checked(&self, scale: AtlasScale, rel_path: &str) -> Option<DiskCacheRead> {
+        let path = self.safe_path(scale, rel_path)?;
+        self.read_path_checked(&path)
+    }
+
     pub fn read_cached(&self, scale: AtlasScale, rel_path: &str) -> Option<Vec<u8>> {
         let path = self.safe_path(scale, rel_path)?;
         fs::read(path).ok()
+    }
+
+    /// Atomically write `bytes` to `path` via a unique sibling temp file (`<name>.<pid>.<counter>.tmp`)
+    /// + `fs::rename`, then trigger a throttled LRU byte-quota prune sweep.
+    pub fn write_path_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let seq = DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("cache");
+        let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+        let tmp_path = path.with_file_name(tmp_name);
+
+        if let Err(err) = fs::write(&tmp_path, bytes) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+
+        let _ = self.prune_if_due();
+        Ok(())
     }
 
     pub fn write_cached(&self, scale: AtlasScale, rel_path: &str, bytes: &[u8]) -> io::Result<PathBuf> {
         let path = self
             .safe_path(scale, rel_path)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Unsafe cache path"))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, bytes)?;
+        self.write_path_atomic(&path, bytes)?;
         Ok(path)
+    }
+
+    /// Run a quota + TTL prune sweep if at least `prune_interval` (default 10 min) has elapsed
+    /// since the last sweep.
+    pub fn prune_if_due(&self) -> Option<DiskPruneReport> {
+        let now = Instant::now();
+        {
+            let mut guard = self.last_prune.lock().ok()?;
+            if let Some(prev) = *guard {
+                if now.saturating_duration_since(prev) < self.prune_interval {
+                    return None;
+                }
+            }
+            *guard = Some(now);
+        }
+        Some(self.prune_now())
+    }
+
+    /// Immediately prune expired entries (honoring mutable `.json` vs immutable binary TTLs)
+    /// and evict oldest files (LRU by access/modification time) until total cache size is
+    /// within `self.max_bytes`.
+    pub fn prune_now(&self) -> DiskPruneReport {
+        self.prune_at(SystemTime::now())
+    }
+
+    /// Clock-injectable prune sweep for deterministic TTL & byte-quota tests.
+    pub fn prune_at(&self, now: SystemTime) -> DiskPruneReport {
+        let mut report = DiskPruneReport::default();
+        if !self.root.is_dir() {
+            return report;
+        }
+
+        struct Candidate {
+            path: PathBuf,
+            size: u64,
+            mtime: SystemTime,
+            lru_time: SystemTime,
+        }
+
+        let mut stack = vec![self.root.clone()];
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        let mut live: Vec<Candidate> = Vec::new();
+
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    dirs.push(path.clone());
+                    stack.push(path);
+                    continue;
+                }
+                if !meta.is_file() {
+                    continue;
+                }
+                let size = meta.len();
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+
+                // Never delete active concurrent temp files; only clean orphaned ones > 1 hour old.
+                if is_temp_cache_file(&path) {
+                    let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                    if age > Duration::from_secs(3600) && fs::remove_file(&path).is_ok() {
+                        report.bytes_freed = report.bytes_freed.saturating_add(size);
+                    }
+                    continue;
+                }
+
+                let ttl = self.ttl_for_path(&path);
+                let age = now.duration_since(mtime).unwrap_or(Duration::ZERO);
+                if age > ttl {
+                    if fs::remove_file(&path).is_ok() {
+                        report.expired_removed += 1;
+                        report.bytes_freed = report.bytes_freed.saturating_add(size);
+                    }
+                    continue;
+                }
+
+                let atime = meta.accessed().unwrap_or(mtime);
+                let lru_time = if atime > mtime { atime } else { mtime };
+                live.push(Candidate {
+                    path,
+                    size,
+                    mtime,
+                    lru_time,
+                });
+            }
+        }
+
+        let mut total_bytes: u64 = live.iter().map(|c| c.size).sum();
+
+        if total_bytes > self.max_bytes {
+            live.sort_by(|a, b| {
+                a.lru_time
+                    .cmp(&b.lru_time)
+                    .then_with(|| a.mtime.cmp(&b.mtime))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+            for cand in live {
+                if total_bytes <= self.max_bytes {
+                    break;
+                }
+                if fs::remove_file(&cand.path).is_ok() {
+                    total_bytes = total_bytes.saturating_sub(cand.size);
+                    report.lru_removed += 1;
+                    report.bytes_freed = report.bytes_freed.saturating_add(cand.size);
+                }
+            }
+        }
+
+        // Remove empty child subdirectories deepest-first (never removing self.root).
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if dir != self.root {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+
+        report.remaining_bytes = total_bytes;
+        report
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::thread;
 
     #[test]
     fn test_atlas_registry_4_scales() {
@@ -224,5 +517,121 @@ mod tests {
         let cache = DiskCache::new("/tmp/cgs-test-cache");
         assert!(cache.safe_path(AtlasScale::Cgm, "../../etc/passwd").is_none());
         assert!(cache.safe_path(AtlasScale::Icm, "clusters/halo_0.bin").is_some());
+    }
+
+    #[test]
+    fn test_disk_cache_atomic_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-atomic-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(DiskCache::new(&dir));
+
+        let payload_a = vec![b'A'; 65_536];
+        let payload_b = vec![b'B'; 65_536];
+        cache
+            .write_cached(AtlasScale::Cgm, "concurrent/cube.bin", &payload_a)
+            .unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..8 {
+            let c = Arc::clone(&cache);
+            let p = if t % 2 == 0 {
+                payload_a.clone()
+            } else {
+                payload_b.clone()
+            };
+            handles.push(thread::spawn(move || {
+                for _ in 0..25 {
+                    c.write_cached(AtlasScale::Cgm, "concurrent/cube.bin", &p)
+                        .unwrap();
+                    if let Some(got) = c.read_cached(AtlasScale::Cgm, "concurrent/cube.bin") {
+                        assert_eq!(got.len(), 65_536);
+                        let first = got[0];
+                        assert!(first == b'A' || first == b'B');
+                        assert!(
+                            got.iter().all(|&b| b == first),
+                            "observed torn/corrupted concurrent DiskCache read"
+                        );
+                    }
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // Verify zero leftover temp files in directory
+        let parent = cache
+            .safe_path(AtlasScale::Cgm, "concurrent/cube.bin")
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftovers: Vec<_> = fs::read_dir(&parent)
+            .unwrap()
+            .flatten()
+            .filter(|e| is_temp_cache_file(&e.path()))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_byte_quota_lru_pruner_and_separate_ttls() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-quota-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let cache = DiskCache::new(&dir)
+            .with_max_bytes(2500)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(3600))
+            .with_prune_interval(Duration::from_secs(600));
+
+        // Write 3 binary cubes (1000 bytes each) with separated timestamps + 1 mutable catalog JSON
+        cache
+            .write_cached(AtlasScale::Cgm, "old.bin", &[1u8; 1000])
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        cache
+            .write_cached(AtlasScale::Cgm, "mid.bin", &[2u8; 1000])
+            .unwrap();
+        thread::sleep(Duration::from_millis(25));
+        cache
+            .write_cached(AtlasScale::Cgm, "new.bin", &[3u8; 1000])
+            .unwrap();
+        cache
+            .write_cached(AtlasScale::Cgm, "catalog.json", &[b'{'; 200])
+            .unwrap();
+
+        // 1. Quota prune at current time: 3200 bytes > 2500 -> evicts oldest (old.bin) to reach 2200 <= 2500
+        let rep = cache.prune_now();
+        assert_eq!(rep.expired_removed, 0);
+        assert_eq!(rep.lru_removed, 1);
+        assert!(rep.remaining_bytes <= 2500);
+        assert!(cache.read_cached(AtlasScale::Cgm, "old.bin").is_none());
+        assert!(cache.read_cached(AtlasScale::Cgm, "mid.bin").is_some());
+        assert!(cache.read_cached(AtlasScale::Cgm, "new.bin").is_some());
+        assert!(cache.read_cached(AtlasScale::Cgm, "catalog.json").is_some());
+
+        // 2. Separate TTLs: at now + 120s, mutable catalog.json (>60s) expires while immutable .bin (<3600s) survives
+        let future = SystemTime::now() + Duration::from_secs(120);
+        let rep_ttl = cache.prune_at(future);
+        assert_eq!(rep_ttl.expired_removed, 1);
+        assert!(cache.read_cached(AtlasScale::Cgm, "catalog.json").is_none());
+        assert!(cache.read_cached(AtlasScale::Cgm, "mid.bin").is_some());
+        assert!(cache.read_cached(AtlasScale::Cgm, "new.bin").is_some());
+
+        // 3. Throttle check: prune_if_due was already triggered by write_cached, so immediate call returns None
+        assert!(cache.prune_if_due().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

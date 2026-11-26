@@ -1,4 +1,5 @@
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export type ExportTheme = 'dark' | 'light';
 export type ExportResolution = 2 | 3;
@@ -618,7 +619,7 @@ export class ExportModal {
               data-export-close
               aria-label="Close Export Studio"
               title="Close (Esc)"
-            >✕</button>
+            >${iconSvg('close', 14)}</button>
           </div>
         </div>
 
@@ -673,7 +674,7 @@ export class ExportModal {
                 class="mini-pill-btn"
                 data-export-refresh
                 title="Re-capture active 3D stage and spectral plots"
-              >↻ Refresh Capture</button>
+              >${iconSvg('refresh', 12)}<span>Refresh Capture</span></button>
             </div>
 
             <div class="export-preview-frame">

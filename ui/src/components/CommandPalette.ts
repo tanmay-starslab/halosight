@@ -9,6 +9,7 @@ import {
 } from '../data/catalog';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 interface PaletteItem {
   group: string;
@@ -96,6 +97,9 @@ export interface CommandPaletteActions {
   onToggleDarkMatterHalo?: () => void;
   onToggleSmbhMarker?: () => void;
   onSwitchCloudyModel?: (model: 'c17-fg11' | 'c23-fg20') => void;
+  onToggleVoronoiSuperres?: () => void;
+  onToggleAsk?: () => void;
+  onOpenExplainer?: () => void;
 }
 
 export class CommandPalette {
@@ -137,10 +141,7 @@ export class CommandPalette {
     this.el.innerHTML = `
       <div class="palette-card" role="dialog" aria-modal="true" aria-label="Command Palette">
         <div class="palette-input-wrap">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--text-muted)" stroke-width="2" aria-hidden="true">
-            <circle cx="11" cy="11" r="7"/>
-            <path d="M20 20l-3.5-3.5" stroke-linecap="round"/>
-          </svg>
+          ${iconSvg('search', 15, 'palette-search-icon')}
           <input
             type="text"
             class="palette-input"
@@ -224,6 +225,24 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Ask Cosmic Gas Studio (Chat)',
+      'A — Context-aware astrophysics assistant (ISM/CGM/ICM/IGM & CLOUDY)',
+      'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
+      29,
+      () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'How Was This Spectrum Made? (5-Case Explainer)',
+      'Interactive ISM, CGM, ICM, IGM & SALSA Voronoi radiative-transfer lab',
+      'how spectrum made explainer synthetic spectra voigt salsa voronoi cloudy tutorial walkthrough',
+      29,
+      () => this.extraActions.onOpenExplainer?.(),
+    );
     this.pushItem(
       items,
       'Actions',
@@ -452,11 +471,33 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Toggle Native Voronoi Super-Res',
+      'Switch 3D stage between Native Voronoi raytracer and 60 FPS Clipmap',
+      'voronoi superres super resolution raytrace clipmap slice salsa rust 3d render mode',
+      27,
+      () => this.extraActions.onToggleVoronoiSuperres?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Toggle GPU/FPS Perf HUD',
       'Opt-in WebGL2 FPS, frame time, GPU renderer & Rust RSS pill',
       'perf hud fps gpu telemetry renderer performance monitor',
       23,
       () => this.extraActions.onTogglePerfHud?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Colorblind-Safe Palette (Cividis / Okabe-Ito)',
+      'Locks 3D colormaps to Cividis and 2D series to Okabe-Ito + hollow saturated markers',
+      'colorblind cvd accessibility cividis okabe ito deuteranopia protanopia palette safe',
+      26,
+      () => {
+        const next = !store.get().colorblindSafe;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        store.patch({ colorblindSafe: next });
+      },
     );
     this.pushItem(
       items,
