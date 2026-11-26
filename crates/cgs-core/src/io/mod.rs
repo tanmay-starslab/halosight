@@ -11,8 +11,10 @@
 pub mod brick_index;
 pub mod fits_loader;
 pub mod fits_writer;
+pub mod ifu;
 pub mod multifile;
 pub mod schema;
+pub mod trident;
 
 pub use brick_index::{
     morton3_decode, morton3_encode, morton3_from_pos, BrickDirectory, SpatialBrick, CGS_IDX_MAGIC,
@@ -26,6 +28,7 @@ pub use fits_writer::{
     format_spectrum_ascii, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
     SpectrumExportMeta,
 };
+pub use ifu::{IfuCube, IfuMetadata, MomentMaps, SpaxelSpectrum, SpectralAxis};
 pub use multifile::{
     filter_snapshot_subvolume, find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,
     periodic_delta, periodic_displacement, periodic_dist_sq, plan_brick_index_culling,
@@ -35,6 +38,10 @@ pub use multifile::{
 pub use schema::{
     CanonicalField, DiscoveredField, FieldAliasTable, PartTypeCounts, ResolvedFieldMap,
     SimCodeKind,
+};
+pub use trident::{
+    map_trident_ion_field, parse_trident_lightray_json, trident_lightray_to_raycast,
+    TridentLightRayPayload,
 };
 
 use serde::{Deserialize, Serialize};

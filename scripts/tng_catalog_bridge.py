@@ -1022,6 +1022,280 @@ def extract_merger_tree(
     }
 
 
+_TRIDENT_ION_PATTERN = re.compile(
+    r"^(?:[A-Z][a-z]?_p\d+_number_density|HI|OI|MgII|FeII|SiII|CII|SiIII|CIII|SiIV|CIV|NV|OVI|NeVIII|OVII|OVIII|FeXVII)$"
+)
+_KPC_TO_CM = 3.085677581491367e21
+_MPC_TO_KPC = 1000.0
+_MP_G = 1.67262192369e-24
+_X_H_COSMIC = 0.76
+_Z_SUN_MASS_FRAC = 0.0127
+
+
+def _read_units_attr(ds: Any) -> str:
+    for key in ("units", "Units", "unit", "cgs_unit", "Unit"):
+        if key in ds.attrs:
+            raw = ds.attrs[key]
+            if isinstance(raw, bytes):
+                return raw.decode("utf-8", errors="ignore").strip()
+            return str(raw).strip()
+    return ""
+
+
+def _normalize_length_kpc(arr: np.ndarray, unit_str: str, code_len_cm: float | None) -> np.ndarray:
+    u = unit_str.lower().replace(" ", "")
+    vals = np.asarray(arr, dtype=np.float64).ravel()
+    if "mpc" in u:
+        return vals * _MPC_TO_KPC
+    if "kpc" in u:
+        return vals
+    if "pc" in u and "kpc" not in u and "mpc" not in u:
+        return vals * 1e-3
+    if u in ("cm", "centimeter", "centimeters"):
+        return vals / _KPC_TO_CM
+    if "code_length" in u and code_len_cm and code_len_cm > 0:
+        return vals * (code_len_cm / _KPC_TO_CM)
+    # Heuristic fallback when units attr is missing: cm values are >> 1e12, kpc are ~1e-3..1e4
+    med = float(np.nanmedian(np.abs(vals))) if vals.size > 0 else 0.0
+    if med > 1e12:
+        return vals / _KPC_TO_CM
+    return vals
+
+
+def _normalize_velocity_kms(arr: np.ndarray, unit_str: str) -> np.ndarray:
+    u = unit_str.lower().replace(" ", "")
+    vals = np.asarray(arr, dtype=np.float64).ravel()
+    if "cm/s" in u or "cm*s**-1" in u or "cms**-1" in u or "cm/sec" in u:
+        return vals * 1e-5
+    if "m/s" in u and "km/s" not in u:
+        return vals * 1e-3
+    if "km/s" in u or "km*s**-1" in u:
+        return vals
+    # Heuristic fallback: cm/s velocities are typically > 1e5
+    p90 = float(np.nanpercentile(np.abs(vals), 90)) if vals.size > 0 else 0.0
+    if p90 > 2.0e4:
+        return vals * 1e-5
+    return vals
+
+
+def _normalize_nh_cm3(arr: np.ndarray, unit_str: str, is_mass_density: bool) -> np.ndarray:
+    u = unit_str.lower().replace(" ", "")
+    vals = np.asarray(arr, dtype=np.float64).ravel()
+    if "cm**-3" in u or "cm^-3" in u or "1/cm**3" in u or "/cm**3" in u:
+        if "g" not in u:
+            return np.maximum(vals, 0.0)
+    if "g/cm" in u or "g*cm**-3" in u or is_mass_density:
+        # Check whether values already look like g/cm^3 (<< 1e-18) vs number density cm^-3
+        med = float(np.nanmedian(vals[vals > 0])) if np.any(vals > 0) else 0.0
+        if "g" in u or med < 1e-14:
+            return np.maximum(vals * (_X_H_COSMIC / _MP_G), 0.0)
+    return np.maximum(vals, 0.0)
+
+
+def _normalize_metallicity_zsun(arr: np.ndarray, unit_str: str) -> np.ndarray:
+    u = unit_str.lower().replace(" ", "")
+    vals = np.asarray(arr, dtype=np.float64).ravel()
+    if "zsun" in u or "z_sun" in u or "solar" in u:
+        return np.maximum(vals, 0.0)
+    # Mass fraction Z in yt/Trident is typically 1e-5 .. 0.06; Z_sun = 0.0127
+    p90 = float(np.nanpercentile(vals[np.isfinite(vals)], 90)) if np.any(np.isfinite(vals)) else 0.0
+    if p90 > 0.0 and p90 < 0.08:
+        return np.maximum(vals / _Z_SUN_MASS_FRAC, 0.0)
+    return np.maximum(vals, 0.0)
+
+
+def extract_trident_lightray(path_str: str) -> dict[str, Any]:
+    """Auto-detect yt/Trident LightRay HDF5 layout and emit normalized CGS LightRay JSON."""
+    path = Path(path_str).expanduser().resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"LightRay file not found: {path}")
+
+    with h5py.File(path, "r") as f:
+        # Detect layout group: /grid, /all_data, /PartType0, /ray, or root
+        layout = "root"
+        grp: Any = f
+        for candidate, label in (
+            ("grid", "trident_grid"),
+            ("all_data", "yt_all_data"),
+            ("data", "yt_data"),
+            ("PartType0", "parttype_ray"),
+            ("ray", "ray_group"),
+        ):
+            if candidate in f and isinstance(f[candidate], h5py.Group):
+                grp = f[candidate]
+                layout = label
+                break
+
+        # Extract optional global redshift and code_length conversion
+        redshift = 0.0
+        for z_key in ("current_redshift", "redshift", "Redshift", "z"):
+            val = _scalar_attr(f.attrs, z_key)
+            if val is None and hasattr(grp, "attrs"):
+                val = _scalar_attr(grp.attrs, z_key)
+            if val is not None and math.isfinite(val) and val >= 0.0:
+                redshift = val
+                break
+
+        code_len_cm = _scalar_attr(f.attrs, "length_unit") or _scalar_attr(f.attrs, "UnitLength_in_cm")
+
+        # Map lowercase dataset names inside grp (and one level nested, e.g. /grid/gas/...)
+        datasets: dict[str, Any] = {}
+        for k in grp.keys():
+            obj = grp[k]
+            if isinstance(obj, h5py.Dataset):
+                datasets[k] = obj
+            elif isinstance(obj, h5py.Group):
+                for sub_k in obj.keys():
+                    sub_obj = obj[sub_k]
+                    if isinstance(sub_obj, h5py.Dataset) and sub_k not in datasets:
+                        datasets[sub_k] = sub_obj
+
+        lower_map = {k.lower(): k for k in datasets}
+
+        def find_ds(*names: str) -> tuple[str, Any] | None:
+            for nm in names:
+                if nm in datasets:
+                    return nm, datasets[nm]
+                hit = lower_map.get(nm.lower())
+                if hit is not None:
+                    return hit, datasets[hit]
+            return None
+
+        dl_hit = find_ds("dl", "dls", "dl_kpc", "path_length", "cell_dl")
+        l_hit = find_ds("l", "s_kpc", "distance", "path_distance")
+        if dl_hit is None and l_hit is None:
+            raise ValueError(
+                f"No LightRay path-length dataset ('dl' or 'l') found in {path.name} (layout={layout}, keys={sorted(datasets.keys())[:12]})"
+            )
+
+        if dl_hit is not None:
+            dl_name, dl_ds = dl_hit
+            dl_kpc = _normalize_length_kpc(dl_ds[...], _read_units_attr(dl_ds), code_len_cm)
+        else:
+            assert l_hit is not None
+            _, l_ds = l_hit
+            l_tmp = _normalize_length_kpc(l_ds[...], _read_units_attr(l_ds), code_len_cm)
+            if l_tmp.size > 1:
+                diffs = np.diff(l_tmp)
+                dl_kpc = np.concatenate([diffs, [diffs[-1]]])
+            else:
+                dl_kpc = np.ones_like(l_tmp)
+
+        n = int(dl_kpc.size)
+        if n == 0:
+            raise ValueError(f"LightRay '{path.name}' contains 0 parcels")
+
+        s_kpc: list[float] | None = None
+        if l_hit is not None:
+            _, l_ds = l_hit
+            l_arr = _normalize_length_kpc(l_ds[...], _read_units_attr(l_ds), code_len_cm)
+            if l_arr.size == n:
+                s_kpc = [float(v) if math.isfinite(float(v)) else 0.0 for v in l_arr]
+
+        # Hydrogen number density (prefer explicit H_nuclei_density / nH, fallback mass density)
+        nh_hit = find_ds("H_nuclei_density", "H_number_density", "nh_cm3", "nH", "NumberDensity")
+        dens_hit = find_ds("density", "Density", "gas_density")
+        if nh_hit is not None:
+            _, nh_ds = nh_hit
+            nh_cm3 = _normalize_nh_cm3(nh_ds[...], _read_units_attr(nh_ds), is_mass_density=False)
+        elif dens_hit is not None:
+            _, dens_ds = dens_hit
+            nh_cm3 = _normalize_nh_cm3(dens_ds[...], _read_units_attr(dens_ds), is_mass_density=True)
+        else:
+            raise ValueError(f"No density dataset ('density' or 'H_nuclei_density') found in {path.name}")
+
+        t_hit = find_ds("temperature", "Temperature", "temp_k", "T")
+        if t_hit is not None:
+            _, t_ds = t_hit
+            temp_k = np.maximum(np.asarray(t_ds[...], dtype=np.float64).ravel(), 10.0)
+        else:
+            temp_k = np.full(n, 1.0e5, dtype=np.float64)
+
+        z_hit = find_ds("metallicity", "Metallicity", "z_zsun", "GFM_Metallicity")
+        if z_hit is not None:
+            _, z_ds = z_hit
+            z_zsun = _normalize_metallicity_zsun(z_ds[...], _read_units_attr(z_ds))
+        else:
+            z_zsun = np.full(n, 0.3, dtype=np.float64)
+
+        v_hit = find_ds("velocity_los", "los_velocity", "v_los_kms", "v_los", "radial_velocity")
+        if v_hit is not None:
+            _, v_ds = v_hit
+            v_los_kms = _normalize_velocity_kms(v_ds[...], _read_units_attr(v_ds))
+        else:
+            v_los_kms = np.zeros(n, dtype=np.float64)
+
+        # Optional per-parcel redshift -> take median if header had no redshift
+        if redshift == 0.0:
+            z_arr_hit = find_ds("redshift", "redshift_eff")
+            if z_arr_hit is not None:
+                z_vals = np.asarray(z_arr_hit[1][...], dtype=np.float64).ravel()
+                finite_z = z_vals[np.isfinite(z_vals) & (z_vals >= 0.0)]
+                if finite_z.size > 0:
+                    redshift = float(np.median(finite_z))
+
+        # Optional x_HI, n_e, B_los
+        x_hi_out: list[float] | None = None
+        xhi_hit = find_ds("x_hi", "NeutralHydrogenAbundance", "H_p0_fraction")
+        if xhi_hit is not None:
+            arr = np.asarray(xhi_hit[1][...], dtype=np.float64).ravel()
+            if arr.size == n:
+                x_hi_out = [float(np.clip(v, 0.0, 1.0)) if math.isfinite(float(v)) else 0.0 for v in arr]
+
+        ne_out: list[float] | None = None
+        ne_hit = find_ds("El_number_density", "ne_cm3", "electron_number_density")
+        if ne_hit is not None:
+            arr = np.asarray(ne_hit[1][...], dtype=np.float64).ravel()
+            if arr.size == n:
+                ne_out = [float(max(v, 0.0)) if math.isfinite(float(v)) else 0.0 for v in arr]
+
+        b_los_out: list[float] | None = None
+        b_hit = find_ds("magnetic_field_los", "B_los", "b_los_ug")
+        if b_hit is not None:
+            _, b_ds = b_hit
+            arr = np.asarray(b_ds[...], dtype=np.float64).ravel()
+            u_b = _read_units_attr(b_ds).lower()
+            scale_ug = 1.0e6 if ("gauss" in u_b or u_b == "g") and "ug" not in u_b and "micro" not in u_b else 1.0
+            if arr.size == n:
+                b_los_out = [float(v * scale_ug) if math.isfinite(float(v)) else 0.0 for v in arr]
+
+        # Collect any pre-computed Trident ion number density datasets
+        precomputed_ions: dict[str, list[float]] = {}
+        for ds_name, ds_obj in datasets.items():
+            if _TRIDENT_ION_PATTERN.match(ds_name):
+                arr = np.asarray(ds_obj[...], dtype=np.float64).ravel()
+                if arr.size == n:
+                    precomputed_ions[ds_name] = [
+                        float(max(v, 0.0)) if math.isfinite(float(v)) else 0.0 for v in arr
+                    ]
+
+        def clean_vec(arr: np.ndarray) -> list[float]:
+            return [float(v) if math.isfinite(float(v)) else 0.0 for v in arr[:n]]
+
+        dl_list = [max(0.0, v) for v in clean_vec(dl_kpc)]
+        payload: dict[str, Any] = {
+            "source_path": str(path),
+            "layout": layout,
+            "redshift": float(redshift),
+            "total_length_kpc": float(sum(dl_list)),
+            "dl_kpc": dl_list,
+            "nh_cm3": clean_vec(nh_cm3),
+            "temp_k": clean_vec(temp_k),
+            "z_zsun": clean_vec(z_zsun),
+            "v_los_kms": clean_vec(v_los_kms),
+            "precomputed_ions": precomputed_ions,
+        }
+        if s_kpc is not None:
+            payload["s_kpc"] = s_kpc
+        if x_hi_out is not None:
+            payload["x_hi"] = x_hi_out
+        if ne_out is not None:
+            payload["ne_cm3"] = ne_out
+        if b_los_out is not None:
+            payload["b_los_ug"] = b_los_out
+        return payload
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Cosmic Gas Studio HDF5 Catalog Bridge")
     parser.add_argument("--inspect", metavar="PATH", help="Inspect an HDF5 catalog file or directory")
@@ -1030,6 +1304,11 @@ def main() -> int:
         "--extract-tree",
         metavar="PATH",
         help="Extract SubLink / LHaloTree / CAESAR merger tree HDF5 into physical JSON",
+    )
+    parser.add_argument(
+        "--extract-lightray",
+        metavar="PATH",
+        help="Extract yt / Trident LightRay .h5 sightline into normalized CGS JSON",
     )
     parser.add_argument("--bh-mergers", metavar="PATH", default=None, help="Optional blackhole_mergers.hdf5 path")
     parser.add_argument("--bh-details", metavar="PATH", default=None, help="Optional blackhole_details.hdf5 path")
@@ -1061,6 +1340,8 @@ def main() -> int:
                 bh_details_path=args.bh_details,
                 subhalo_id=args.subhalo_id,
             )
+        elif args.extract_lightray:
+            payload = extract_trident_lightray(args.extract_lightray)
         elif args.generate_demo_tng_bundle:
             payload = generate_demo_tng_bundle(args.generate_demo_tng_bundle)
         else:

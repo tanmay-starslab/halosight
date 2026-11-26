@@ -43,6 +43,7 @@ export interface TopHeaderActions {
   onSaveWorkspacePreset?: () => void;
   onUndo?: () => void;
   onRedo?: () => void;
+  onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
 }
@@ -224,6 +225,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-ifu-viewer">
+                <span>3D FITS IFU Moment-Map Viewer</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
                 <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
@@ -780,6 +784,9 @@ export class TopHeader {
         break;
       case 'redo-nav':
         this.actions.onRedo?.();
+        break;
+      case 'open-ifu-viewer':
+        this.actions.onOpenIfuViewer?.();
         break;
       case 'open-morph-env':
         this.actions.onOpenMorphEnv?.();

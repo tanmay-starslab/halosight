@@ -1,0 +1,1014 @@
+//! Pure-Rust 3D FITS IFU Datacube Scrubber & Moment-0/1/2 Map Engine (Wave 33).
+//!
+//! Supports arbitrary local 3D/4D(Stokes=1) FITS datacubes (MUSE, KCWI, MaNGA, TNG `iMaNGA`/`MaNGIA`,
+//! ALMA, VLA) plus a built-in physically realistic synthetic rotating **MUSE / iMaNGA H-alpha + [N II]**
+//! spiral disk datacube (`64x64x64`) for instant offline exploration.
+//!
+//! Computes rayon-parallel spectral-slab Moment Maps:
+//! - **Moment 0 (Integrated Flux):** `M_0(x, y) = sum_k I_k(x, y) * |dv|`
+//! - **Moment 1 (Intensity-Weighted Velocity):** `M_1(x, y) = sum_k (I_k * v_k) / sum_k I_k`
+//! - **Moment 2 (Velocity Dispersion):** `M_2(x, y) = sqrt(max(0, sum_k I_k * (v_k - M_1)^2 / sum_k I_k))`
+//!
+//! And extracts aperture-averaged 1D spaxel spectra (`1x1`, `3x3`, `5x5`) with live peak velocity,
+//! dispersion, FWHM, and integrated flux readouts.
+
+use crate::io::fits_loader::{load_fits_cube, FitsCube3D};
+use crate::io::IoError;
+use crate::snapshot::SplitMix64;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use std::time::Instant;
+
+const C_KMS: f64 = 299_792.458;
+const HA_REST_A: f64 = 6562.801;
+const NII_REST_A: f64 = 6583.45;
+const FWHM_OVER_SIGMA: f64 = 2.354_820_045_030_949_3;
+
+/// Derived spectral axis for a 3D IFU / radio datacube.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpectralAxis {
+    /// Velocity coordinate per channel [km/s].
+    pub velocity_kms: Vec<f64>,
+    /// Optional wavelength coordinate per channel [Angstrom] (present for optical/UV/IR cubes).
+    pub wavelength_a: Option<Vec<f64>>,
+    /// Channel width `|dv|` [km/s].
+    pub dv_kms: f64,
+    /// Native FITS `CTYPE3` header keyword.
+    pub ctype3: String,
+    /// Native FITS `CUNIT3` header keyword.
+    pub cunit3: String,
+    /// Optional rest frequency [Hz] from `RESTFRQ`.
+    pub rest_freq_hz: Option<f64>,
+    /// Optional rest wavelength [Angstrom] from `RESTWAV` or line default.
+    pub rest_wav_a: Option<f64>,
+}
+
+/// Compact summary metadata for a loaded 3D IFU datacube.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IfuMetadata {
+    pub name: String,
+    pub source: String,
+    pub telescope: String,
+    pub nx: usize,
+    pub ny: usize,
+    pub nspec: usize,
+    pub flux_unit: String,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub rms_noise: f64,
+    pub default_ch_min: usize,
+    pub default_ch_max: usize,
+    pub ctype: [String; 3],
+    pub cunit: [String; 3],
+    pub crval: [f64; 3],
+    pub cdelt: [f64; 3],
+    pub crpix: [f64; 3],
+    pub spectral_axis: SpectralAxis,
+}
+
+/// Rayon-computed 2D Moment-0/1/2 maps and optional channel slice over `[ch_min, ch_max]`.
+///
+/// Masked pixels (where Moment-0 falls below threshold or data is non-finite) are represented as
+/// `None` in JSON (`null`) for strict RFC 8259 validity while `compute_moments_raw` exposes `f64::NAN`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MomentMaps {
+    pub nx: usize,
+    pub ny: usize,
+    pub ch_min: usize,
+    pub ch_max: usize,
+    pub channel: usize,
+    pub channel_v_kms: f64,
+    pub sigma_clip: f64,
+    pub rms_noise: f64,
+    pub threshold: f64,
+    pub dv_kms: f64,
+    pub m0: Vec<Option<f32>>,
+    pub m1: Vec<Option<f32>>,
+    pub m2: Vec<Option<f32>>,
+    pub channel_slice: Vec<Option<f32>>,
+    pub m0_min: f32,
+    pub m0_max: f32,
+    pub m1_min: f32,
+    pub m1_max: f32,
+    pub m2_min: f32,
+    pub m2_max: f32,
+    pub slice_min: f32,
+    pub slice_max: f32,
+    pub valid_spaxels: usize,
+    pub elapsed_ms: f64,
+}
+
+/// Extracted 1D spaxel spectrum averaged over a `(2*box_radius + 1)^2` spatial aperture.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpaxelSpectrum {
+    pub x: usize,
+    pub y: usize,
+    pub box_radius: usize,
+    pub npix_averaged: usize,
+    pub velocity_kms: Vec<f64>,
+    pub wavelength_a: Option<Vec<f64>>,
+    pub flux: Vec<f64>,
+    pub peak_flux: f64,
+    pub peak_v_kms: f64,
+    pub v_centroid_kms: f64,
+    pub sigma_v_kms: f64,
+    pub fwhm_kms: f64,
+    pub integrated_flux: f64,
+    pub flux_unit: String,
+}
+
+/// Loaded 3D IFU / radio datacube with precomputed spectral axis and noise estimate.
+#[derive(Debug, Clone)]
+pub struct IfuCube {
+    pub cube: FitsCube3D,
+    pub name: String,
+    pub source: String,
+    pub spectral_axis: SpectralAxis,
+    pub rms_noise: f64,
+    pub default_ch_min: usize,
+    pub default_ch_max: usize,
+}
+
+impl IfuCube {
+    /// Load any local 2D/3D/4D(Stokes=1) FITS datacube using CGS's pure-Rust FITS parser.
+    pub fn from_fits_path(path: &Path) -> Result<Self, IoError> {
+        let cube = load_fits_cube(path)?;
+        let fallback_name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("fits-cube")
+            .to_string();
+        let name = if !cube.object.trim().is_empty() {
+            cube.object.trim().to_string()
+        } else {
+            fallback_name
+        };
+        Ok(Self::from_fits_cube(cube, name, path.display().to_string()))
+    }
+
+    /// Wrap an already-parsed [`FitsCube3D`] into an [`IfuCube`].
+    pub fn from_fits_cube(cube: FitsCube3D, name: String, source: String) -> Self {
+        let spectral_axis = derive_spectral_axis(&cube);
+        let rms_noise = estimate_cube_rms(&cube);
+        let nspec = cube.nz.max(1);
+        let (default_ch_min, default_ch_max) = (0usize, nspec.saturating_sub(1));
+        Self {
+            cube,
+            name,
+            source,
+            spectral_axis,
+            rms_noise,
+            default_ch_min,
+            default_ch_max,
+        }
+    }
+
+    /// Build a physically realistic synthetic rotating **MUSE / iMaNGA Spiral Disk IFU Datacube**
+    /// (`64x64x64`):
+    /// - Exponential spiral disk with 2-arm logarithmic spiral enhancement + central bulge
+    /// - Inclined arctangent rotation curve reaching `v_los = +/- 180 km/s`
+    /// - Turbulent + beam-smeared velocity dispersion `sigma_v = 35 km/s` in the disk
+    ///   (rising to `~62 km/s` in the central bulge)
+    /// - Optical H-alpha (`6562.801 A`) emission plus fainter `[N II] 6583.45 A` companion wing
+    ///   with deterministic seeded read/sky noise.
+    pub fn demo_muse_halpha() -> Self {
+        let nx = 64usize;
+        let ny = 64usize;
+        let nspec = 64usize;
+        let v_min = -420.0_f64;
+        let dv_kms = 24.0_f64; // covers -420 .. +1092 km/s so both H-alpha (0 km/s) and [N II] (+943 km/s) appear cleanly!
+        let rest_wav_a = HA_REST_A;
+        // Convert velocity step to wavelength step around H-alpha: dlambda = lambda * dv / c
+        let dlam_a = rest_wav_a * dv_kms / C_KMS;
+        let lam_0_a = rest_wav_a * (1.0 + v_min / C_KMS);
+        let nii_dv_kms = C_KMS * (NII_REST_A - HA_REST_A) / HA_REST_A; // ~943.4 km/s
+
+        let cx = (nx as f64 - 1.0) * 0.5;
+        let cy = (ny as f64 - 1.0) * 0.5;
+        let inc = 52.0_f64.to_radians();
+        let pa = 28.0_f64.to_radians();
+        let cos_pa = pa.cos();
+        let sin_pa = pa.sin();
+        let cos_inc = inc.cos();
+        let sin_inc = inc.sin();
+        let v_max_intrinsic = 180.0 / sin_inc; // so projected v_los reaches +/- 180 km/s
+
+        let mut data = vec![0.0_f32; nx * ny * nspec];
+        let mut rng = SplitMix64::new(0x00C6_51F0_6563);
+        let noise_sigma = 0.14_f64;
+
+        for y in 0..ny {
+            let dy = (y as f64) - cy;
+            for x in 0..nx {
+                let dx = (x as f64) - cx;
+                // Rotate into galaxy major/minor axes
+                let x_maj = dx * cos_pa + dy * sin_pa;
+                let y_min = -dx * sin_pa + dy * cos_pa;
+                let y_disk = y_min / cos_inc;
+                let r_disk = (x_maj * x_maj + y_disk * y_disk).sqrt();
+                let phi = y_disk.atan2(x_maj);
+
+                // Smooth disk + 2-arm logarithmic spiral + nuclear bulge brightness
+                let disk = 14.0 * (-r_disk / 13.5).exp();
+                let bulge = 9.5 * (-(r_disk * r_disk) / (2.0 * 4.2 * 4.2)).exp();
+                let spiral_phase = 2.0 * phi - 0.38 * r_disk;
+                let spiral_boost = 1.0 + 0.38 * spiral_phase.cos() * (-((r_disk - 11.0) / 10.0).powi(2)).exp();
+                let cutoff = 1.0 / (1.0 + ((r_disk - 25.0) / 2.8).exp());
+                let amp_ha = (disk * spiral_boost + bulge) * cutoff;
+                let nii_ratio = 0.28 + 0.22 * (-(r_disk / 6.0).powi(2)).exp(); // higher [N II]/Ha in nucleus
+                let amp_nii = amp_ha * nii_ratio;
+
+                // Rotating velocity field: +/- 180 km/s along major axis
+                let v_rot = v_max_intrinsic * (r_disk / 5.5).atan() * (2.0 / std::f64::consts::PI);
+                let cos_phi = if r_disk > 1e-6 { x_maj / r_disk } else { 0.0 };
+                let v_los = v_rot * sin_inc * cos_phi;
+
+                // Velocity dispersion: 35 km/s turbulent disk + central bulge dispersion
+                let sigma_v = 35.0 + 28.0 * (-(r_disk / 5.0).powi(2)).exp();
+                let inv_2sig2 = 1.0 / (2.0 * sigma_v * sigma_v);
+
+                for z in 0..nspec {
+                    let v_ch = v_min + (z as f64) * dv_kms;
+                    let g_ha = amp_ha * (-(v_ch - v_los).powi(2) * inv_2sig2).exp();
+                    let g_nii = amp_nii * (-(v_ch - (v_los + nii_dv_kms)).powi(2) * inv_2sig2).exp();
+                    let noise = rng.next_gaussian() * noise_sigma;
+                    data[x + nx * (y + ny * z)] = (g_ha + g_nii + noise) as f32;
+                }
+            }
+        }
+
+        let mut vmin = f32::INFINITY;
+        let mut vmax = f32::NEG_INFINITY;
+        for &v in &data {
+            if v < vmin {
+                vmin = v;
+            }
+            if v > vmax {
+                vmax = v;
+            }
+        }
+
+        let cube = FitsCube3D {
+            nx,
+            ny,
+            nz: nspec,
+            data,
+            vmin,
+            vmax,
+            finite_count: nx * ny * nspec,
+            ctype: [
+                "RA---TAN".to_string(),
+                "DEC--TAN".to_string(),
+                "AWAV".to_string(),
+            ],
+            cunit: ["deg".to_string(), "deg".to_string(), "Angstrom".to_string()],
+            crval: [185.47875, 4.47364, lam_0_a],
+            cdelt: [-0.2 / 3600.0, 0.2 / 3600.0, dlam_a],
+            crpix: [cx + 1.0, cy + 1.0, 1.0],
+            unit: "1e-17 erg/s/cm2/A".to_string(),
+            object: "MUSE / iMaNGA Spiral Disk (H-alpha + [N II])".to_string(),
+            telescope: "VLT-MUSE (Synthetic)".to_string(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(HA_REST_A * 1e-10),
+        };
+
+        let spectral_axis = derive_spectral_axis(&cube);
+        let rms_noise = estimate_cube_rms(&cube);
+        // Default slab focuses cleanly on the H-alpha line (-420 .. +420 km/s => channels 0..=35)
+        let default_ch_min = 0usize;
+        let default_ch_max = 35usize.min(nspec - 1);
+
+        Self {
+            cube,
+            name: "MUSE / iMaNGA Spiral Disk (H-alpha)".to_string(),
+            source: "demo:muse_halpha".to_string(),
+            spectral_axis,
+            rms_noise,
+            default_ch_min,
+            default_ch_max,
+        }
+    }
+
+    /// Return serializable metadata for API & UI headers.
+    pub fn metadata(&self) -> IfuMetadata {
+        IfuMetadata {
+            name: self.name.clone(),
+            source: self.source.clone(),
+            telescope: if self.cube.telescope.trim().is_empty() {
+                "FITS-IFU".to_string()
+            } else {
+                self.cube.telescope.clone()
+            },
+            nx: self.cube.nx,
+            ny: self.cube.ny,
+            nspec: self.cube.nz,
+            flux_unit: if self.cube.unit.trim().is_empty() {
+                "flux".to_string()
+            } else {
+                self.cube.unit.clone()
+            },
+            vmin: self.cube.vmin,
+            vmax: self.cube.vmax,
+            rms_noise: self.rms_noise,
+            default_ch_min: self.default_ch_min,
+            default_ch_max: self.default_ch_max,
+            ctype: self.cube.ctype.clone(),
+            cunit: self.cube.cunit.clone(),
+            crval: self.cube.crval,
+            cdelt: self.cube.cdelt,
+            crpix: self.cube.crpix,
+            spectral_axis: self.spectral_axis.clone(),
+        }
+    }
+
+    /// Compute rayon-parallel Moment-0, Moment-1, Moment-2 maps (with `f64::NAN` for masked pixels)
+    /// over `[ch_min, ch_max]` and optional channel slice.
+    pub fn compute_moments_raw(
+        &self,
+        ch_min: usize,
+        ch_max: usize,
+        sigma_clip: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let nx = self.cube.nx;
+        let ny = self.cube.ny;
+        let nspec = self.cube.nz;
+        let c0 = ch_min.min(nspec.saturating_sub(1));
+        let c1 = ch_max.min(nspec.saturating_sub(1)).max(c0);
+        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+        let clip_sigma = if sigma_clip.is_finite() && sigma_clip > 0.0 {
+            sigma_clip
+        } else {
+            0.0
+        };
+        let pix_thresh = clip_sigma * self.rms_noise;
+        let stride_z = nx * ny;
+        let v_axis = &self.spectral_axis.velocity_kms;
+        let data = &self.cube.data;
+
+        let rows: Vec<(f64, f64, f64)> = (0..(nx * ny))
+            .into_par_iter()
+            .map(|xy| {
+                let mut sum_all = 0.0_f64;
+                let mut sum_w = 0.0_f64;
+                let mut sum_wv = 0.0_f64;
+                let mut peak = f64::NEG_INFINITY;
+                let mut finite_any = false;
+
+                for ch in c0..=c1 {
+                    let val = data[xy + ch * stride_z] as f64;
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    finite_any = true;
+                    if val > peak {
+                        peak = val;
+                    }
+                    if clip_sigma <= 0.0 {
+                        sum_all += val;
+                        if val > 0.0 {
+                            sum_w += val;
+                            sum_wv += val * v_axis[ch];
+                        }
+                    } else if val >= pix_thresh {
+                        sum_all += val;
+                        sum_w += val;
+                        sum_wv += val * v_axis[ch];
+                    }
+                }
+
+                if !finite_any {
+                    return (f64::NAN, f64::NAN, f64::NAN);
+                }
+
+                let m0 = sum_all * dv;
+                let min_m0 = if clip_sigma > 0.0 {
+                    pix_thresh * dv * 1.25
+                } else {
+                    0.0
+                };
+                if sum_w <= 0.0 || (clip_sigma > 0.0 && (peak < pix_thresh || m0 < min_m0)) {
+                    return (m0, f64::NAN, f64::NAN);
+                }
+
+                let m1 = sum_wv / sum_w;
+                let mut sum_w_dv2 = 0.0_f64;
+                for ch in c0..=c1 {
+                    let val = data[xy + ch * stride_z] as f64;
+                    if !val.is_finite() {
+                        continue;
+                    }
+                    let include = if clip_sigma <= 0.0 {
+                        val > 0.0
+                    } else {
+                        val >= pix_thresh
+                    };
+                    if include {
+                        let diff = v_axis[ch] - m1;
+                        sum_w_dv2 += val * diff * diff;
+                    }
+                }
+                let m2 = (sum_w_dv2 / sum_w).max(0.0).sqrt();
+                (m0, m1, m2)
+            })
+            .collect();
+
+        let mut m0_vec = Vec::with_capacity(nx * ny);
+        let mut m1_vec = Vec::with_capacity(nx * ny);
+        let mut m2_vec = Vec::with_capacity(nx * ny);
+        for (a, b, c) in rows {
+            m0_vec.push(a);
+            m1_vec.push(b);
+            m2_vec.push(c);
+        }
+        (m0_vec, m1_vec, m2_vec)
+    }
+
+    /// Compute JSON-serializable [`MomentMaps`] (plus selected channel slice) in parallel.
+    pub fn compute_moments(
+        &self,
+        ch_min: usize,
+        ch_max: usize,
+        sigma_clip: f64,
+        channel: Option<usize>,
+    ) -> MomentMaps {
+        let t0 = Instant::now();
+        let nx = self.cube.nx;
+        let ny = self.cube.ny;
+        let nspec = self.cube.nz;
+        let c0 = ch_min.min(nspec.saturating_sub(1));
+        let c1 = ch_max.min(nspec.saturating_sub(1)).max(c0);
+        let ch = channel.unwrap_or((c0 + c1) / 2).min(nspec.saturating_sub(1));
+        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+        let clip = if sigma_clip.is_finite() && sigma_clip > 0.0 {
+            sigma_clip
+        } else {
+            0.0
+        };
+
+        let (m0_raw, m1_raw, m2_raw) = self.compute_moments_raw(c0, c1, clip);
+
+        let to_opt = |v: f64| -> Option<f32> {
+            if v.is_finite() {
+                Some(v as f32)
+            } else {
+                None
+            }
+        };
+
+        let m0: Vec<Option<f32>> = m0_raw.iter().map(|&v| to_opt(v)).collect();
+        let m1: Vec<Option<f32>> = m1_raw.iter().map(|&v| to_opt(v)).collect();
+        let m2: Vec<Option<f32>> = m2_raw.iter().map(|&v| to_opt(v)).collect();
+        let valid_spaxels = m1.iter().filter(|v| v.is_some()).count();
+
+        let stride_z = nx * ny;
+        let slice_offset = ch * stride_z;
+        let channel_slice: Vec<Option<f32>> = (0..stride_z)
+            .map(|xy| {
+                let v = self.cube.data[slice_offset + xy];
+                if v.is_finite() {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let (m0_min, m0_max) = finite_minmax_opt(&m0);
+        let (m1_min, m1_max) = finite_minmax_opt(&m1);
+        let (m2_min, m2_max) = finite_minmax_opt(&m2);
+        let (slice_min, slice_max) = finite_minmax_opt(&channel_slice);
+
+        MomentMaps {
+            nx,
+            ny,
+            ch_min: c0,
+            ch_max: c1,
+            channel: ch,
+            channel_v_kms: self
+                .spectral_axis
+                .velocity_kms
+                .get(ch)
+                .copied()
+                .unwrap_or(0.0),
+            sigma_clip: clip,
+            rms_noise: self.rms_noise,
+            threshold: clip * self.rms_noise,
+            dv_kms: dv,
+            m0,
+            m1,
+            m2,
+            channel_slice,
+            m0_min,
+            m0_max,
+            m1_min,
+            m1_max,
+            m2_min,
+            m2_max,
+            slice_min,
+            slice_max,
+            valid_spaxels,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
+    /// Extract a 1D spectrum at pixel `(x, y)` averaged over a `(2*box_radius + 1)^2` spatial box.
+    pub fn extract_spaxel(
+        &self,
+        x: usize,
+        y: usize,
+        box_radius: usize,
+        ch_min: Option<usize>,
+        ch_max: Option<usize>,
+    ) -> Result<SpaxelSpectrum, String> {
+        let nx = self.cube.nx;
+        let ny = self.cube.ny;
+        let nspec = self.cube.nz;
+        if x >= nx || y >= ny {
+            return Err(format!(
+                "Spaxel ({x}, {y}) out of bounds for cube dimensions ({nx}, {ny}, {nspec})"
+            ));
+        }
+
+        let r = box_radius.min(8);
+        let x0 = x.saturating_sub(r);
+        let x1 = (x + r).min(nx - 1);
+        let y0 = y.saturating_sub(r);
+        let y1 = (y + r).min(ny - 1);
+        let stride_z = nx * ny;
+
+        let mut flux = vec![0.0_f64; nspec];
+        let mut npix_box = 0usize;
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                npix_box += 1;
+                let xy = px + nx * py;
+                for (z, f_slot) in flux.iter_mut().enumerate() {
+                    let v = self.cube.data[xy + z * stride_z] as f64;
+                    if v.is_finite() {
+                        *f_slot += v;
+                    }
+                }
+            }
+        }
+        let inv_n = 1.0 / (npix_box.max(1) as f64);
+        for f in &mut flux {
+            *f *= inv_n;
+        }
+
+        let c0 = ch_min.unwrap_or(self.default_ch_min).min(nspec.saturating_sub(1));
+        let c1 = ch_max
+            .unwrap_or(self.default_ch_max)
+            .min(nspec.saturating_sub(1))
+            .max(c0);
+        let dv = self.spectral_axis.dv_kms.abs().max(1e-6);
+
+        let mut peak_flux = f64::NEG_INFINITY;
+        let mut peak_idx = c0;
+        let mut integrated_flux = 0.0_f64;
+        for (ch, &f) in flux.iter().enumerate().take(c1 + 1).skip(c0) {
+            integrated_flux += f * dv;
+            if f > peak_flux {
+                peak_flux = f;
+                peak_idx = ch;
+            }
+        }
+        if !peak_flux.is_finite() {
+            peak_flux = 0.0;
+        }
+        let peak_v_kms = self.spectral_axis.velocity_kms[peak_idx];
+
+        // Compute intensity-weighted centroid and dispersion over positive flux above 20% of peak (or 2*rms)
+        let weight_floor = (0.15 * peak_flux).max(1.5 * self.rms_noise * inv_n.sqrt());
+        let mut sum_w = 0.0_f64;
+        let mut sum_wv = 0.0_f64;
+        for ch in c0..=c1 {
+            let f = flux[ch];
+            if f > weight_floor {
+                sum_w += f;
+                sum_wv += f * self.spectral_axis.velocity_kms[ch];
+            }
+        }
+        let v_centroid_kms = if sum_w > 0.0 {
+            sum_wv / sum_w
+        } else {
+            peak_v_kms
+        };
+
+        let mut sum_w_dv2 = 0.0_f64;
+        if sum_w > 0.0 {
+            for ch in c0..=c1 {
+                let f = flux[ch];
+                if f > weight_floor {
+                    let d = self.spectral_axis.velocity_kms[ch] - v_centroid_kms;
+                    sum_w_dv2 += f * d * d;
+                }
+            }
+        }
+        let sigma_v_kms = if sum_w > 0.0 {
+            (sum_w_dv2 / sum_w).max(0.0).sqrt()
+        } else {
+            0.0
+        };
+        let fwhm_kms = sigma_v_kms * FWHM_OVER_SIGMA;
+
+        Ok(SpaxelSpectrum {
+            x,
+            y,
+            box_radius: r,
+            npix_averaged: npix_box,
+            velocity_kms: self.spectral_axis.velocity_kms.clone(),
+            wavelength_a: self.spectral_axis.wavelength_a.clone(),
+            flux,
+            peak_flux,
+            peak_v_kms,
+            v_centroid_kms,
+            sigma_v_kms,
+            fwhm_kms,
+            integrated_flux,
+            flux_unit: if self.cube.unit.trim().is_empty() {
+                "flux".to_string()
+            } else {
+                self.cube.unit.clone()
+            },
+        })
+    }
+}
+
+/// Derive velocity (`km/s`) and optional optical wavelength (`Angstrom`) coordinates from FITS WCS axis 3.
+fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
+    let nspec = cube.nz.max(1);
+    let ctype3 = cube.ctype[2].trim().to_string();
+    let cunit3 = cube.cunit[2].trim().to_string();
+    let ctype_u = ctype3.to_ascii_uppercase();
+    let cunit_l = cunit3.to_ascii_lowercase();
+    let crval3 = cube.crval[2];
+    let cdelt3 = cube.cdelt[2];
+    let crpix3 = cube.crpix[2];
+
+    let raw_coord = |ch: usize| -> f64 { crval3 + ((ch as f64) + 1.0 - crpix3) * cdelt3 };
+
+    let mut rest_wav_a = cube.rest_wav_m.map(|m| {
+        if m < 1e-2 {
+            m * 1e10 // meters -> Angstrom
+        } else {
+            m // already Angstrom in some non-standard FITS headers
+        }
+    });
+
+    if ctype_u.starts_with("VOPT")
+        || ctype_u.starts_with("VRAD")
+        || ctype_u.starts_with("VELO")
+        || ctype_u.starts_with("FELO")
+    {
+        let scale_to_kms = if cunit_l == "km/s" || cunit_l == "km s-1" || cunit_l == "kms-1" {
+            1.0
+        } else if cunit_l == "m/s" || cunit_l == "m s-1" || cunit_l.is_empty() {
+            // Standard FITS WCS uses m/s for velocity unless km/s is explicit
+            if cdelt3.abs() > 100.0 || crval3.abs() > 1e4 {
+                1e-3
+            } else {
+                1.0
+            }
+        } else {
+            1e-3
+        };
+        let velocity_kms: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * scale_to_kms).collect();
+        let dv_kms = if nspec > 1 {
+            (velocity_kms[1] - velocity_kms[0]).abs()
+        } else {
+            (cdelt3 * scale_to_kms).abs().max(1.0)
+        };
+        return SpectralAxis {
+            velocity_kms,
+            wavelength_a: None,
+            dv_kms,
+            ctype3,
+            cunit3,
+            rest_freq_hz: cube.rest_freq_hz,
+            rest_wav_a,
+        };
+    }
+
+    if ctype_u.starts_with("WAVE") || ctype_u.starts_with("AWAV") {
+        let to_angstrom = match cunit_l.as_str() {
+            "m" | "meter" | "meters" => 1e10,
+            "cm" => 1e8,
+            "mm" => 1e7,
+            "um" | "micron" | "microns" => 1e4,
+            "nm" => 10.0,
+            "a" | "angstrom" | "angstroms" | "aa" => 1.0,
+            _ => {
+                // Heuristic: wavelength in meters is ~1e-7..1e-5, in Angstrom is ~1000..10000
+                if crval3.abs() > 0.0 && crval3.abs() < 1e-2 {
+                    1e10
+                } else {
+                    1.0
+                }
+            }
+        };
+        let wavelength_a: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect();
+        let lam_ref = rest_wav_a.unwrap_or_else(|| {
+            let mid = wavelength_a[nspec / 2];
+            if mid.is_finite() && mid > 0.0 {
+                mid
+            } else {
+                HA_REST_A
+            }
+        });
+        rest_wav_a = Some(lam_ref);
+        let velocity_kms: Vec<f64> = wavelength_a
+            .iter()
+            .map(|&lam| C_KMS * (lam - lam_ref) / lam_ref)
+            .collect();
+        let dv_kms = if nspec > 1 {
+            (velocity_kms[1] - velocity_kms[0]).abs()
+        } else {
+            1.0
+        };
+        return SpectralAxis {
+            velocity_kms,
+            wavelength_a: Some(wavelength_a),
+            dv_kms,
+            ctype3,
+            cunit3,
+            rest_freq_hz: cube.rest_freq_hz,
+            rest_wav_a,
+        };
+    }
+
+    if ctype_u.starts_with("FREQ") {
+        let to_hz = match cunit_l.as_str() {
+            "ghz" => 1e9,
+            "mhz" => 1e6,
+            "khz" => 1e3,
+            _ => 1.0,
+        };
+        let freqs_hz: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * to_hz).collect();
+        let f_rest = cube.rest_freq_hz.unwrap_or_else(|| {
+            let mid = freqs_hz[nspec / 2];
+            if mid.is_finite() && mid > 0.0 {
+                mid
+            } else {
+                1.420_405_752e9
+            }
+        });
+        // Radio velocity definition: v = c * (f_rest - f) / f_rest
+        let velocity_kms: Vec<f64> = freqs_hz
+            .iter()
+            .map(|&f| C_KMS * (f_rest - f) / f_rest)
+            .collect();
+        let dv_kms = if nspec > 1 {
+            (velocity_kms[1] - velocity_kms[0]).abs()
+        } else {
+            1.0
+        };
+        return SpectralAxis {
+            velocity_kms,
+            wavelength_a: None,
+            dv_kms,
+            ctype3,
+            cunit3,
+            rest_freq_hz: Some(f_rest),
+            rest_wav_a,
+        };
+    }
+
+    // Fallback: channel velocity axis centered at 0
+    let center = 0.5 * ((nspec.saturating_sub(1)) as f64);
+    let step = if cdelt3.is_finite() && cdelt3 != 0.0 {
+        cdelt3.abs()
+    } else {
+        10.0
+    };
+    let velocity_kms: Vec<f64> = (0..nspec).map(|k| ((k as f64) - center) * step).collect();
+    SpectralAxis {
+        velocity_kms,
+        wavelength_a: None,
+        dv_kms: step,
+        ctype3,
+        cunit3,
+        rest_freq_hz: cube.rest_freq_hz,
+        rest_wav_a,
+    }
+}
+
+/// Robust MAD-based noise estimate (`1.4826 * MAD`) sampled from edge channels or full cube.
+fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
+    let nx = cube.nx;
+    let ny = cube.ny;
+    let nz = cube.nz;
+    let stride_z = nx * ny;
+    if stride_z == 0 || nz == 0 {
+        return 0.0;
+    }
+
+    let mut sample: Vec<f64> = Vec::with_capacity(4096);
+    // Prefer first & last 2 channels (line-free wings) when nz >= 6
+    let edge_channels: Vec<usize> = if nz >= 6 {
+        vec![0, 1, nz - 2, nz - 1]
+    } else {
+        (0..nz).collect()
+    };
+    let step = ((stride_z * edge_channels.len()) / 4096).max(1);
+    let mut counter = 0usize;
+    for &ch in &edge_channels {
+        let off = ch * stride_z;
+        for xy in 0..stride_z {
+            if counter.is_multiple_of(step) {
+                let v = cube.data[off + xy] as f64;
+                if v.is_finite() {
+                    sample.push(v);
+                }
+            }
+            counter += 1;
+        }
+    }
+
+    if sample.len() < 4 {
+        return 0.0;
+    }
+    sample.sort_by(|a, b| a.total_cmp(b));
+    let med = sample[sample.len() / 2];
+    let mut abs_dev: Vec<f64> = sample.iter().map(|&v| (v - med).abs()).collect();
+    abs_dev.sort_by(|a, b| a.total_cmp(b));
+    let mad = abs_dev[abs_dev.len() / 2];
+    let sigma = 1.4826 * mad;
+    if sigma > 0.0 {
+        sigma
+    } else {
+        // Fallback std dev if MAD is 0 (e.g. noiseless synthetic cube)
+        let mean = sample.iter().sum::<f64>() / (sample.len() as f64);
+        let var = sample.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (sample.len() as f64);
+        var.sqrt()
+    }
+}
+
+fn finite_minmax_opt(arr: &[Option<f32>]) -> (f32, f32) {
+    let mut mn = f32::INFINITY;
+    let mut mx = f32::NEG_INFINITY;
+    let mut any = false;
+    for &opt in arr {
+        if let Some(v) = opt {
+            if v.is_finite() {
+                if v < mn {
+                    mn = v;
+                }
+                if v > mx {
+                    mx = v;
+                }
+                any = true;
+            }
+        }
+    }
+    if any {
+        (mn, mx)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a noiseless exact Gaussian rotating disk FITS cube and verify:
+    /// 1. Moment-0 exact flux conservation (< 0.1% error)
+    /// 2. Moment-1 velocity gradient recovery (< 0.1 km/s error)
+    /// 3. Moment-2 velocity dispersion accuracy (< 1% error)
+    #[test]
+    fn test_synthetic_rotating_cube_moment012_accuracy() {
+        let nx = 16usize;
+        let ny = 16usize;
+        let nspec = 121usize;
+        let dv = 5.0_f64;
+        let v_min = -300.0_f64;
+        let sigma_true = 35.0_f64;
+        let sqrt_2pi = (2.0 * std::f64::consts::PI).sqrt();
+
+        let mut data = vec![0.0_f32; nx * ny * nspec];
+        let mut expected_m0 = vec![0.0_f64; nx * ny];
+        let mut expected_m1 = vec![0.0_f64; nx * ny];
+
+        for y in 0..ny {
+            for x in 0..nx {
+                // Linear velocity gradient along x from -120 to +120 km/s
+                let v_true = -120.0 + 240.0 * (x as f64) / ((nx - 1) as f64);
+                let amp = 2.0 + 0.5 * (y as f64);
+                let flux_total = amp * sigma_true * sqrt_2pi;
+                expected_m0[x + nx * y] = flux_total;
+                expected_m1[x + nx * y] = v_true;
+
+                for z in 0..nspec {
+                    let v = v_min + (z as f64) * dv;
+                    let val = amp * (-0.5 * ((v - v_true) / sigma_true).powi(2)).exp();
+                    data[x + nx * (y + ny * z)] = val as f32;
+                }
+            }
+        }
+
+        let cube = FitsCube3D {
+            nx,
+            ny,
+            nz: nspec,
+            data,
+            vmin: 0.0,
+            vmax: 10.0,
+            finite_count: nx * ny * nspec,
+            ctype: [
+                "RA---TAN".to_string(),
+                "DEC--TAN".to_string(),
+                "VOPT".to_string(),
+            ],
+            cunit: ["deg".to_string(), "deg".to_string(), "km/s".to_string()],
+            crval: [0.0, 0.0, v_min],
+            cdelt: [-0.001, 0.001, dv],
+            crpix: [8.0, 8.0, 1.0],
+            unit: "Jy/beam".to_string(),
+            object: "Synthetic-Gaussian-Disk".to_string(),
+            telescope: "UNIT-TEST".to_string(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+        };
+
+        let ifu = IfuCube::from_fits_cube(cube, "Synthetic-Gaussian-Disk".into(), "test".into());
+        let (m0, m1, m2) = ifu.compute_moments_raw(0, nspec - 1, 0.0);
+
+        for y in 0..ny {
+            for x in 0..nx {
+                let idx = x + nx * y;
+                let rel_m0 = ((m0[idx] - expected_m0[idx]) / expected_m0[idx]).abs();
+                assert!(
+                    rel_m0 < 1e-3,
+                    "Moment-0 flux conservation failed at ({x},{y}): got {}, expected {}",
+                    m0[idx],
+                    expected_m0[idx]
+                );
+
+                let err_m1 = (m1[idx] - expected_m1[idx]).abs();
+                assert!(
+                    err_m1 < 0.05,
+                    "Moment-1 velocity recovery failed at ({x},{y}): got {}, expected {}",
+                    m1[idx],
+                    expected_m1[idx]
+                );
+
+                let rel_m2 = ((m2[idx] - sigma_true) / sigma_true).abs();
+                assert!(
+                    rel_m2 < 0.01,
+                    "Moment-2 linewidth accuracy > 1% at ({x},{y}): got {}, expected {}",
+                    m2[idx],
+                    sigma_true
+                );
+            }
+        }
+
+        // Verify spaxel extraction with 1x1 and 3x3 box aperture
+        let sp1 = ifu.extract_spaxel(8, 8, 0, None, None).unwrap();
+        assert_eq!(sp1.npix_averaged, 1);
+        assert!((sp1.v_centroid_kms - expected_m1[8 + nx * 8]).abs() < 1.0);
+
+        let sp3 = ifu.extract_spaxel(8, 8, 1, None, None).unwrap();
+        assert_eq!(sp3.npix_averaged, 9);
+    }
+
+    #[test]
+    fn test_demo_muse_halpha_disk_moments_and_spaxel() {
+        let ifu = IfuCube::demo_muse_halpha();
+        assert_eq!((ifu.cube.nx, ifu.cube.ny, ifu.cube.nz), (64, 64, 64));
+        assert!(ifu.spectral_axis.wavelength_a.is_some());
+        let moments = ifu.compute_moments(ifu.default_ch_min, ifu.default_ch_max, 2.5, Some(17));
+        assert!(moments.valid_spaxels > 500, "Expected >500 valid disk spaxels, got {}", moments.valid_spaxels);
+        // Velocity gradient should span at least [-120, +120] km/s
+        assert!(moments.m1_min < -100.0 && moments.m1_max > 100.0, "m1 range: [{}, {}]", moments.m1_min, moments.m1_max);
+        let sp = ifu.extract_spaxel(32, 32, 1, None, None).unwrap();
+        assert_eq!(sp.flux.len(), 64);
+        assert!(sp.peak_flux > 10.0);
+    }
+
+    #[test]
+    fn test_real_m61_fits_cube_when_available() {
+        let path = Path::new("/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits");
+        if !path.is_file() {
+            return;
+        }
+        let ifu = IfuCube::from_fits_path(path).expect("M61 FITS cube should load cleanly");
+        assert_eq!((ifu.cube.nx, ifu.cube.ny, ifu.cube.nz), (71, 71, 26));
+        assert_eq!(ifu.cube.telescope, "VLA");
+        assert_eq!(ifu.cube.unit, "Jy/beam");
+        // Verify VOPT m/s -> km/s conversion (NGC 4301 / ID35 around ~1220..1350 km/s)
+        let v0 = ifu.spectral_axis.velocity_kms[0];
+        let v_last = *ifu.spectral_axis.velocity_kms.last().unwrap();
+        assert!(
+            v0 > 1300.0 && v0 < 1400.0 && v_last > 1180.0 && v_last < 1260.0,
+            "Unexpected M61/N4301 velocity range: {v0:.1} .. {v_last:.1} km/s"
+        );
+        let moments = ifu.compute_moments(0, ifu.cube.nz - 1, 2.5, Some(13));
+        assert_eq!(moments.nx, 71);
+        assert_eq!(moments.ny, 71);
+        assert!(moments.valid_spaxels > 50, "Expected HI emission detection in M61/N4301 cube");
+        assert!(moments.m0_max > 0.0);
+        let sp = ifu.extract_spaxel(35, 35, 1, None, None).unwrap();
+        assert_eq!(sp.flux.len(), 26);
+    }
+}

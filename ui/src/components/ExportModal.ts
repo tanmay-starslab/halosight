@@ -11,10 +11,11 @@ import { iconSvg } from './IconSprite';
 
 export type ExportTheme = 'dark' | 'light';
 export type ExportResolution = 2 | 3;
-export type ExportModalMode = 'figure' | 'ensemble' | 'session';
+export type ExportModalMode = 'figure' | 'ensemble' | 'session' | 'script';
 
 export interface ExportContext {
   scale: string;
+  objectId?: string;
   galaxyLabel: string;
   suite: string;
   bKpc: number;
@@ -22,6 +23,10 @@ export interface ExportContext {
   redshift: number;
   activeTab: string;
   theme: 'dark' | 'light';
+  rUV?: number;
+  snr?: number;
+  azimuthDeg?: number;
+  inclinationDeg?: number;
   capture3dDataUrl: () => Promise<string | null>;
   captureRightCanvases: () => HTMLCanvasElement[];
   serializeSession: () => Record<string, unknown>;
@@ -705,6 +710,11 @@ export class ExportModal {
   private figurePanelEl!: HTMLElement;
   private ensemblePanelEl!: HTMLElement;
   private sessionPanelEl!: HTMLElement;
+  private scriptPanelEl!: HTMLElement;
+  private scriptPyPreEl!: HTMLElement;
+  private scriptCliPreEl!: HTMLElement;
+  private scriptStatusEl!: HTMLElement;
+  private copyPythonBtn!: HTMLButtonElement;
   private previewCanvas!: HTMLCanvasElement;
   private previewOverlayEl!: HTMLElement;
   private figureMetaEl!: HTMLElement;
@@ -797,6 +807,13 @@ export class ExportModal {
                 aria-selected="false"
                 data-export-mode="session"
               >Research Session</button>
+              <button
+                type="button"
+                class="export-mode-btn"
+                role="tab"
+                aria-selected="false"
+                data-export-mode="script"
+              >Python / CLI</button>
             </div>
             <button
               type="button"
@@ -1029,6 +1046,61 @@ export class ExportModal {
               </div>
             </div>
           </section>
+
+          <section
+            class="export-panel"
+            role="tabpanel"
+            aria-label="Reproducible Python SDK and CLI Script"
+            data-export-panel="script"
+            hidden
+          >
+            <div class="export-session-note">
+              Self-contained <span class="mono">cgs_client</span> Python SDK script and matching <span class="mono">curl</span> CLI call reproducing your exact active galaxy/subhalo, scale, impact parameter <span class="mono">b</span>, resolving power <span class="mono">R</span>, S/N, and analysis view.
+            </div>
+
+            <div class="export-ensemble-latex-wrap">
+              <div class="export-ensemble-latex-cap">
+                <span>Reproducible Python SDK Script (cgs_client)</span>
+                <span class="mono">Zero-Dependency Stdlib + Optional NumPy</span>
+              </div>
+              <pre class="export-ensemble-latex" style="max-height:260px;" data-export-python-preview></pre>
+            </div>
+
+            <div class="export-ensemble-latex-wrap">
+              <div class="export-ensemble-latex-cap">
+                <span>Equivalent REST CLI (curl)</span>
+                <span class="mono">POST /api/ray/cast</span>
+              </div>
+              <pre class="export-ensemble-latex" style="max-height:110px;" data-export-cli-preview></pre>
+            </div>
+
+            <div class="export-ensemble-actions">
+              <div class="export-ensemble-btn-row">
+                <button
+                  type="button"
+                  class="primary-btn"
+                  style="height:30px;padding:0 13px;font-size:12px;"
+                  data-export-copy-python
+                  title="Copy self-contained cgs_client Python script to clipboard"
+                >Copy Reproducible Python Script</button>
+                <button
+                  type="button"
+                  class="mini-pill-btn"
+                  style="height:30px;padding:0 11px;font-size:12px;"
+                  data-export-copy-cli
+                  title="Copy equivalent curl CLI command to clipboard"
+                >Copy CLI curl</button>
+                <button
+                  type="button"
+                  class="mini-pill-btn"
+                  style="height:30px;padding:0 11px;font-size:12px;"
+                  data-export-download-py
+                  title="Download reproducible Python script (.py)"
+                >Download .py</button>
+              </div>
+              <span class="export-status mono" data-export-script-status role="status" aria-live="polite"></span>
+            </div>
+          </section>
         </div>
 
         <div class="export-footer-bar">
@@ -1080,6 +1152,11 @@ export class ExportModal {
     this.figurePanelEl = this.el.querySelector('[data-export-panel="figure"]')!;
     this.ensemblePanelEl = this.el.querySelector('[data-export-panel="ensemble"]')!;
     this.sessionPanelEl = this.el.querySelector('[data-export-panel="session"]')!;
+    this.scriptPanelEl = this.el.querySelector('[data-export-panel="script"]')!;
+    this.scriptPyPreEl = this.el.querySelector('[data-export-python-preview]')!;
+    this.scriptCliPreEl = this.el.querySelector('[data-export-cli-preview]')!;
+    this.scriptStatusEl = this.el.querySelector('[data-export-script-status]')!;
+    this.copyPythonBtn = this.el.querySelector('[data-export-copy-python]')!;
     this.previewCanvas = this.el.querySelector('[data-export-preview]')!;
     this.previewOverlayEl = this.el.querySelector('[data-slot="preview-overlay"]')!;
     this.figureMetaEl = this.el.querySelector('[data-slot="figure-meta"]')!;
@@ -1123,12 +1200,33 @@ export class ExportModal {
       btn.addEventListener('click', () => {
         const raw = btn.dataset.exportMode;
         const mode: ExportModalMode =
-          raw === 'session' ? 'session' : raw === 'ensemble' ? 'ensemble' : 'figure';
+          raw === 'script'
+            ? 'script'
+            : raw === 'session'
+              ? 'session'
+              : raw === 'ensemble'
+                ? 'ensemble'
+                : 'figure';
         if (mode !== this.activeMode) {
           uisfx.play('select');
           this.setMode(mode);
         }
       });
+    });
+
+    this.copyPythonBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.copyPythonScript();
+    });
+
+    this.el.querySelector('[data-export-copy-cli]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.copyCliScript();
+    });
+
+    this.el.querySelector('[data-export-download-py]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.downloadPythonScript();
     });
 
     this.ensembleIonSelectEl.addEventListener('change', () => {
@@ -1267,10 +1365,12 @@ export class ExportModal {
     this.updateFigureMetaLine();
     this.renderSessionSummary(ctx);
     this.renderEnsemblePanel(ctx);
+    this.renderScriptPanel(ctx);
     this.setFigureStatus('');
     this.setSessionStatus('');
     this.setCatalogStatus('');
     this.setEnsembleStatus('');
+    this.scriptStatusEl.textContent = '';
 
     this.openState = true;
     this.el.classList.add('open');
@@ -1328,6 +1428,8 @@ export class ExportModal {
       }
     } else if (mode === 'ensemble') {
       this.renderEnsemblePanel(ctx);
+    } else if (mode === 'script') {
+      this.renderScriptPanel(ctx);
     } else {
       this.renderSessionSummary(ctx);
     }
@@ -1391,9 +1493,11 @@ export class ExportModal {
     const isFigure = this.activeMode === 'figure';
     const isEnsemble = this.activeMode === 'ensemble';
     const isSession = this.activeMode === 'session';
+    const isScript = this.activeMode === 'script';
     this.figurePanelEl.hidden = !isFigure;
     this.ensemblePanelEl.hidden = !isEnsemble;
     this.sessionPanelEl.hidden = !isSession;
+    this.scriptPanelEl.hidden = !isScript;
     this.figureStatusEl.hidden = !isFigure;
     this.sessionStatusEl.hidden = !isSession;
     const saveBtn = this.el.querySelector<HTMLButtonElement>('[data-session-save]');
@@ -2297,6 +2401,113 @@ export class ExportModal {
     }
     this.sessionSummaryEl.appendChild(frag);
     this.updateCatalogMeta(ctx);
+  }
+
+  private buildReproducibleScripts(ctx: ExportContext): { python: string; cli: string } {
+    const baseUrl =
+      typeof window !== 'undefined' && window.location.origin.startsWith('http')
+        ? window.location.origin
+        : 'http://127.0.0.1:8795';
+    const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
+    const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
+    const halfLen = Math.max(100, Math.round((ctx.rVirKpc || 200) * 1.25));
+    const totalLen = halfLen * 2;
+    const azRad = ((ctx.azimuthDeg ?? 0) * Math.PI) / 180;
+    const ox = Number((-halfLen).toFixed(2));
+    const oy = Number((bKpc * Math.cos(azRad)).toFixed(2));
+    const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
+    const rPower = Math.round(ctx.rUV ?? 20000);
+    const snr = Math.round(ctx.snr ?? 30);
+    const zVal = Number((ctx.redshift ?? 0).toFixed(3));
+    const tabTitle = formatActiveTabTitle(ctx.activeTab);
+
+    const python = [
+      '#!/usr/bin/env python3',
+      `"""Reproducible Cosmic Gas Studio script — ${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})."""`,
+      'from cgs_client import CgsClient',
+      '',
+      `with CgsClient("${baseUrl}") as cgs:`,
+      '    # 1. Synthesize 16-ion exact Voigt sightline matching active workstation view',
+      '    ray = cgs.cast_ray(',
+      `        object_id="${objectId}",`,
+      `        scale="${ctx.scale}",`,
+      `        suite="${ctx.suite}",`,
+      `        origin_kpc=[${ox}, ${oy}, ${oz}],  # impact parameter b = ${bKpc} kpc`,
+      '        direction=[1.0, 0.0, 0.0],',
+      `        length_kpc=${totalLen}.0,`,
+      `        redshift=${zVal},`,
+      `        resolving_power=${rPower}.0,`,
+      `        snr=${snr}.0,`,
+      '    )',
+      '    for spec in ray["spectra"]:',
+      '        if spec["log10_n_cm2"] >= 12.5:',
+      '            print(f"{spec[\'label\']:12s}  logN={spec[\'log10_n_cm2\']:.2f}  EW={spec[\'ew_angstrom\']:.3f} A")',
+      '',
+      `    # 2. Active analysis view (${tabTitle}) radial profiles`,
+      `    profiles = cgs.radial_profiles(object_id="${objectId}", scale="${ctx.scale}", suite="${ctx.suite}", n_bins=24)`,
+      '    print(f"Radial profile bins: {len(profiles.get(\'shells\', []))}")',
+    ].join('\n');
+
+    const payloadJson = JSON.stringify({
+      object_id: objectId,
+      scale: ctx.scale,
+      suite: ctx.suite,
+      ray: {
+        origin_kpc: [ox, oy, oz],
+        direction: [1.0, 0.0, 0.0],
+        length_kpc: totalLen,
+        redshift: zVal,
+      },
+      synthesis: {
+        resolving_power: rPower,
+        snr,
+      },
+    });
+    const cli = `curl -sS -X POST "${baseUrl}/api/ray/cast" -H "Content-Type: application/json" -d '${payloadJson}' | python3 -m json.tool | head -n 40`;
+    return { python, cli };
+  }
+
+  private renderScriptPanel(ctx: ExportContext): void {
+    const scripts = this.buildReproducibleScripts(ctx);
+    this.scriptPyPreEl.textContent = scripts.python;
+    this.scriptCliPreEl.textContent = scripts.cli;
+  }
+
+  private async copyPythonScript(): Promise<void> {
+    const scripts = this.buildReproducibleScripts(this.opts.getContext());
+    const ok = await copyTextToClipboard(scripts.python);
+    this.scriptStatusEl.classList.remove('ok', 'error');
+    if (ok) {
+      this.scriptStatusEl.classList.add('ok');
+      this.scriptStatusEl.textContent = 'Copied Python SDK script to clipboard ✓';
+    } else {
+      this.scriptStatusEl.classList.add('error');
+      this.scriptStatusEl.textContent = 'Clipboard unavailable — use Download .py';
+    }
+  }
+
+  private async copyCliScript(): Promise<void> {
+    const scripts = this.buildReproducibleScripts(this.opts.getContext());
+    const ok = await copyTextToClipboard(scripts.cli);
+    this.scriptStatusEl.classList.remove('ok', 'error');
+    if (ok) {
+      this.scriptStatusEl.classList.add('ok');
+      this.scriptStatusEl.textContent = 'Copied curl CLI snippet to clipboard ✓';
+    } else {
+      this.scriptStatusEl.classList.add('error');
+      this.scriptStatusEl.textContent = 'Clipboard unavailable';
+    }
+  }
+
+  private downloadPythonScript(): void {
+    const ctx = this.opts.getContext();
+    const scripts = this.buildReproducibleScripts(ctx);
+    const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
+    const filename = `cgs-reproduce-${slug}.py`;
+    triggerBlobDownload(new Blob([`${scripts.python}\n`], { type: 'text/x-python;charset=utf-8' }), filename);
+    this.scriptStatusEl.classList.remove('error');
+    this.scriptStatusEl.classList.add('ok');
+    this.scriptStatusEl.textContent = `Saved ${filename} ✓`;
   }
 
   private saveSessionJson(): void {
