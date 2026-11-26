@@ -2505,6 +2505,27 @@ const CITATION_DB: &[StaticCitation] = &[
         bibcode: "2021MNRAS.506.2199G",
         bibtex: "@ARTICLE{Grudic2021,\n  author = {{Grudi{\\'c}}, Michael Y. and {Guszejnov}, D{\\'a}vid and {Hopkins}, Philip F. and {Offner}, Stella S.~R. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e}},\n  title = \"{STARFORGE: Toward a comprehensive numerical model of star cluster formation and feedback}\",\n  journal = {\\mnras},\n  year = 2021,\n  month = sep,\n  volume = {506},\n  number = {2},\n  pages = {2199-2231},\n  doi = {10.1093/mnras/stab1347},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2021MNRAS.506.2199G}\n}",
     },
+    StaticCitation {
+        key: "Grudic2022",
+        category: "Simulation",
+        short_label: "Grudić et al. (2022)",
+        bibcode: "2022MNRAS.512..216G",
+        bibtex: "@ARTICLE{Grudic2022,\n  author = {{Grudi{\\'c}}, Michael Y. and {Guszejnov}, D{\\'a}vid and {Offner}, Stella S.~R. and {Rosen}, Anna L. and {Raju}, Arpit N. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e} and {Hopkins}, Philip F.},\n  title = \"{The dynamics and outcome of star formation with jets, radiation, winds, and supernovae in concert}\",\n  journal = {\\mnras},\n  year = 2022,\n  month = may,\n  volume = {512},\n  number = {1},\n  pages = {216-232},\n  doi = {10.1093/mnras/stac526},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2022MNRAS.512..216G}\n}",
+    },
+    StaticCitation {
+        key: "Guszejnov2021",
+        category: "Simulation",
+        short_label: "Guszejnov et al. (2021)",
+        bibcode: "2021MNRAS.502.3646G",
+        bibtex: "@ARTICLE{Guszejnov2021,\n  author = {{Guszejnov}, D{\\'a}vid and {Grudi{\\'c}}, Michael Y. and {Hopkins}, Philip F. and {Offner}, Stella S.~R. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e}},\n  title = \"{STARFORGE: the effects of protostellar outflows on the IMF}\",\n  journal = {\\mnras},\n  year = 2021,\n  month = apr,\n  volume = {502},\n  number = {3},\n  pages = {3646-3663},\n  doi = {10.1093/mnras/stab278},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2021MNRAS.502.3646G}\n}",
+    },
+    StaticCitation {
+        key: "Guszejnov2022",
+        category: "Simulation",
+        short_label: "Guszejnov et al. (2022)",
+        bibcode: "2022MNRAS.515.4929G",
+        bibtex: "@ARTICLE{Guszejnov2022,\n  author = {{Guszejnov}, D{\\'a}vid and {Grudi{\\'c}}, Michael Y. and {Offner}, Stella S.~R. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e} and {Hopkins}, Philip F. and {Rosen}, Anna L.},\n  title = \"{Effects of the environment and initial conditions on the star formation in turbulent, magnetized molecular clouds}\",\n  journal = {\\mnras},\n  year = 2022,\n  month = oct,\n  volume = {515},\n  number = {4},\n  pages = {4929-4952},\n  doi = {10.1093/mnras/stac2060},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2022MNRAS.515.4929G}\n}",
+    },
     // --- Radiative Transfer, Ionization & Synthetic Spectroscopy ---
     StaticCitation {
         key: "Ferland2017",
@@ -2750,8 +2771,11 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
         add("Kim2017", "Active TIGRESS ISM disk patch simulation");
         sim_phrase.push("TIGRESS \\citep{Kim2017}");
     } else if sim_haystack.contains("starforge") {
-        add("Grudic2021", "Active STARFORGE star-forming molecular cloud simulation");
-        sim_phrase.push("STARFORGE \\citep{Grudic2021}");
+        add("Grudic2021", "Active STARFORGE star-forming GMC numerical framework");
+        add("Grudic2022", "Active STARFORGE fiducial full-physics M2e4 GMC suite");
+        add("Guszejnov2021", "STARFORGE protostellar jet & IMF regulation study");
+        add("Guszejnov2022", "STARFORGE cloud mass, metallicity & environment sweep");
+        sim_phrase.push("STARFORGE \\citep{Grudic2021,Grudic2022,Guszejnov2021,Guszejnov2022} (CC-BY 4.0 attribution: D\\'avid Guszejnov, Mike Grudi\\'c, and the STARFORGE Project)");
     }
 
     // 2. Radiative transfer, CLOUDY ionization tables & synthetic spectroscopy
@@ -2858,6 +2882,13 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
         if low.contains("splashback") || low.contains("halo") {
             add("Diemer2018", "Active halo concentration and virial scaling relations");
             mod_phrases.push("halo concentration scaling relations \\citep{Diemer2018}");
+        }
+        if low.contains("starforge") || low.contains("gmc") {
+            add("Grudic2021", "Active STARFORGE Sub-pc GMC & individual star-formation lab");
+            add("Grudic2022", "STARFORGE fiducial full-physics GMC run (jets, radiation, winds, SNe)");
+            add("Guszejnov2021", "STARFORGE protostellar outflow & IMF study");
+            add("Guszejnov2022", "STARFORGE GMC environment & metallicity sweep");
+            mod_phrases.push("STARFORGE sub-pc Giant Molecular Cloud IMF, $N$-PDF, and feedback diagnostics \\citep{Grudic2021,Grudic2022,Guszejnov2021,Guszejnov2022} (CC-BY 4.0 attribution: D\\'avid Guszejnov, Mike Grudi\\'c, and the STARFORGE Project)");
         }
     }
 
@@ -3179,6 +3210,26 @@ mod tests {
         assert!(auriga_keys.contains("Chen2020"));
         assert!(auriga_keys.contains("Byrohl2025"));
         assert!(!auriga_keys.contains("Pillepich2019"));
+
+        // Case 4: STARFORGE Sub-pc GMC auto-BibTeX + CC-BY 4.0 attribution
+        let sf_ctx = CitationContext {
+            suite: "STARFORGE".into(),
+            scale: "ISM".into(),
+            galaxy_label: "M2e4 Fiducial GMC".into(),
+            redshift: 0.0,
+            cloudy_model: "c17-fg11".into(),
+            render_mode: "volume".into(),
+            active_overlays: vec![],
+            active_modules: vec!["starforge_gmc".into()],
+            include_vo_interop: false,
+        };
+        let sf_bib = generate_citations(&sf_ctx);
+        let sf_keys: BTreeSet<&str> = sf_bib.entries.iter().map(|e| e.key.as_str()).collect();
+        assert!(sf_keys.contains("Grudic2021"));
+        assert!(sf_keys.contains("Grudic2022"));
+        assert!(sf_keys.contains("Guszejnov2021"));
+        assert!(sf_keys.contains("Guszejnov2022"));
+        assert!(sf_bib.methods_latex.contains("STARFORGE Project"));
     }
 
     #[test]

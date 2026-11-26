@@ -51,6 +51,7 @@ pub mod multisim_compare;
 pub mod nebular_sed;
 pub mod obs_benchmarks;
 pub mod outflows;
+pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
@@ -61,6 +62,7 @@ pub mod roi;
 pub mod selection;
 pub mod shocks;
 pub mod snapshot;
+pub mod starforge_gmc;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
@@ -298,6 +300,14 @@ pub use outflows::{
     OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
     ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
 };
+pub use perf_accel::{
+    brute_force_column_projection, brute_force_ray_query, clamp_benchmark_cells,
+    fft1d_radix2_inplace, inspect_hdf5_streaming_plan, morton3d_decode, morton3d_encode,
+    morton3d_from_pos, ray_aabb_hit, rayon_thread_count, run_engine_benchmark, ApiFamily,
+    BenchmarkReport, BenchmarkStage, BvhNode, EndpointFamilyLatency, EndpointLatencyTracker,
+    FieldRamPlan, Hdf5StreamingPlan, MortonBvhIndex, StreamingPlanRequest, DEFAULT_BVH_LEAF_SIZE,
+    MAX_BENCHMARK_CELLS, MIN_BENCHMARK_CELLS, MORTON3D_MAX_COORD,
+};
 pub use phase_space::{
     analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,
     format_phase_space_apj_latex, format_phase_space_csv, nfw_escape_velocity_kms, CausticPoint,
@@ -340,6 +350,19 @@ pub use shocks::{
     DetectedXrayCavity, RpsAnalysisRequest, RpsAnalysisResult, RpsRadialBin, ShockAnalysisRequest,
     ShockAnalysisResult, ShockSpectrumBin, SyntheticCavitySpec, XrayCavityRequest,
     XrayCavityResult,
+};
+pub use starforge_gmc::{
+    analyze_starforge_gmc, au_to_pc, builtin_starforge_presets, chabrier2005_pdf,
+    chabrier2005_unnorm, compute_npdf_analysis, crossing_time_myr,
+    default_starforge_schema_inspection, find_starforge_preset, format_gmc_length,
+    format_starforge_apj_latex, format_starforge_bibtex, format_starforge_csv, freefall_time_myr,
+    inspect_starforge_schema, jeans_mass_msun, kroupa2001_pdf, kroupa2001_unnorm,
+    ks_test_against_imf, molecular_sound_speed_kms, pc_to_au, sigma_1d_from_virial,
+    starforge_data_guide, starforge_scale_ladder, virial_parameter, FeedbackBudget,
+    FeedbackChannel, GmcColumnMap, ImfAnalysis, ImfBin, NpdfAnalysis, NpdfBin, ProtostarStage,
+    ScaleLadderTier, SfeTimePoint, StarforgeAnalyzeRequest, StarforgeAnalyzeResult,
+    StarforgeCloudPreset, StarforgeDataGuide, StarforgePresetId, StarforgeSchemaInspection,
+    StarforgeSinkParticle, VirialStateSummary, G_PC_KMS2_PER_MSUN, PC_TO_AU,
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,

@@ -38,6 +38,7 @@ import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { XrismSzModal } from './components/XrismSzModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
+import { PerfProfilerModal } from './components/PerfProfilerModal';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { FrbTomographyModal } from './components/FrbTomographyModal';
@@ -49,6 +50,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
@@ -930,12 +932,14 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openStarforgeGmc = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
   let toggleNotebookConsole = (_snippetId?: string): void => {};
   let openLyaMcrt = (): void => {};
+  let openPerfProfiler = (): void => {};
   let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
@@ -999,11 +1003,13 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
     onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenPerfProfiler: () => openPerfProfiler(),
     onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onSetUiMode: (mode) => setUiMode(mode),
@@ -1130,6 +1136,9 @@ function bootstrap(): void {
   const outflowsLabModal = new OutflowsLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const starforgeGmcModal = new StarforgeGmcModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const cosmicRaysModal = new CosmicRaysModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1165,6 +1174,10 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const perfHud = new PerfHud();
+  const perfProfilerModal = new PerfProfilerModal({
+    onToggleCompactHud: () => togglePerfHud(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const roiBundlePanel = new RoiBundlePanel({
     getActiveObject: () => store.get().activeObject,
     getEngineMode: () => store.get().engineMode,
@@ -1814,6 +1827,10 @@ function bootstrap(): void {
         case 'jupyter':
           toggleNotebookConsole(tabHint);
           return { ok: true, lab, opened: 'Live Python & Jupyter Console' };
+        case 'starforge':
+        case 'starforge_gmc':
+          openStarforgeGmc();
+          return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }
@@ -2396,6 +2413,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'starforgeGmc',
+    el: starforgeGmcModal.el,
+    isOpen: () => starforgeGmcModal.isOpen(),
+    close: (opts) => starforgeGmcModal.close(opts),
+  });
+  modalManager.register({
     id: 'cosmicRays',
     el: cosmicRaysModal.el,
     isOpen: () => cosmicRaysModal.isOpen(),
@@ -2418,6 +2441,12 @@ function bootstrap(): void {
     el: lyaMcrtModal.el,
     isOpen: () => lyaMcrtModal.isOpen(),
     close: (opts) => lyaMcrtModal.close(opts),
+  });
+  modalManager.register({
+    id: 'perfProfiler',
+    el: perfProfilerModal.el,
+    isOpen: () => perfProfilerModal.isOpen(),
+    close: (opts) => perfProfilerModal.close(opts),
   });
   modalManager.register({
     id: 'archiveCollector',
@@ -2525,6 +2554,10 @@ function bootstrap(): void {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
   };
 
+  openStarforgeGmc = () => {
+    modalManager.open('starforgeGmc', () => starforgeGmcModal.open());
+  };
+
   openCosmicRays = () => {
     modalManager.open('cosmicRays', () => cosmicRaysModal.open());
   };
@@ -2561,6 +2594,10 @@ function bootstrap(): void {
 
   openLyaMcrt = () => {
     modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+  };
+
+  openPerfProfiler = () => {
+    modalManager.open('perfProfiler', () => perfProfilerModal.open());
   };
 
   openArchiveCollector = () => {
@@ -3261,11 +3298,13 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleNotebookConsole: () => toggleNotebookConsole(),
       onOpenLyaMcrt: () => openLyaMcrt(),
+      onOpenPerfProfiler: () => openPerfProfiler(),
       onOpenArchiveCollector: () => openArchiveCollector(),
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
       onToggleMacroRecording: () => toggleMacroRecording(),
@@ -3446,11 +3485,18 @@ function bootstrap(): void {
     perfToggleBtn.type = 'button';
     perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
     perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
+    perfToggleBtn.setAttribute('data-open-perf-profiler', '');
     perfToggleBtn.setAttribute('aria-pressed', 'false');
-    perfToggleBtn.title = 'Toggle GPU / FPS Performance Telemetry HUD';
+    perfToggleBtn.dataset.tipTitle = 'Performance & Memory Profiler Studio';
+    perfToggleBtn.dataset.tip =
+      'Click to open Performance & Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD).';
     perfToggleBtn.textContent = 'Perf';
-    perfToggleBtn.addEventListener('click', () => {
-      togglePerfHud();
+    perfToggleBtn.addEventListener('click', (e) => {
+      if (e.shiftKey) {
+        togglePerfHud();
+      } else {
+        openPerfProfiler();
+      }
     });
 
     const engineLabel = statusRightGroup.querySelector('[data-slot="engine-label"]');
@@ -3570,9 +3616,11 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    starforgeGmcModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
+    perfProfilerModal.el,
     archiveCollectorModal.el,
     macroRecorderModal.el,
     askDrawer.el,

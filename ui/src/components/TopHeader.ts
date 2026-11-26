@@ -67,10 +67,12 @@ export interface TopHeaderActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleNotebookConsole?: () => void;
+  onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onOpenIonZoom?: () => void;
@@ -398,6 +400,9 @@ export class TopHeader {
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
                     <div class="menu-cat-head">ISM, Disks &amp; Multi-Messenger</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-starforge-gmc">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('star', 13)}</span><span>STARFORGE Sub-pc GMC &amp; Star Formation</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-disk-ism">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Disk / ISM &amp; HI–H<sub>2</sub> Lab</span></span>
                     </button>
@@ -478,6 +483,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="toggle-notebook-console">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('terminal', 13)}</span><span>Live Python &amp; Jupyter Console</span></span>
                       <span class="menu-kbd">⇧⌘J</span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-perf-profiler">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Performance &amp; Memory Profiler Studio</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
@@ -1281,6 +1289,9 @@ export class TopHeader {
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
         break;
+      case 'open-starforge-gmc':
+        this.actions.onOpenStarforgeGmc?.();
+        break;
       case 'open-cosmic-rays':
         this.actions.onOpenCosmicRays?.();
         break;
@@ -1298,6 +1309,9 @@ export class TopHeader {
         break;
       case 'open-lya-mcrt':
         this.actions.onOpenLyaMcrt?.();
+        break;
+      case 'open-perf-profiler':
+        this.actions.onOpenPerfProfiler?.();
         break;
       case 'open-archive-collector':
         this.actions.onOpenArchiveCollector?.();
