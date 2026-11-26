@@ -41,6 +41,8 @@ pub struct FitsHeader {
     pub object: String,
     pub telescope: String,
     pub rest_freq_hz: Option<f64>,
+    #[serde(default)]
+    pub rest_wav_m: Option<f64>,
 }
 
 impl FitsHeader {
@@ -79,6 +81,12 @@ pub struct FitsCube3D {
     pub crpix: [f64; 3],
     pub unit: String,
     pub object: String,
+    #[serde(default)]
+    pub telescope: String,
+    #[serde(default)]
+    pub rest_freq_hz: Option<f64>,
+    #[serde(default)]
+    pub rest_wav_m: Option<f64>,
 }
 
 impl FitsCube3D {
@@ -179,12 +187,15 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
     let mut cunit = [String::new(), String::new(), String::new()];
     let mut crval = [0.0f64; 3];
     let mut cdelt = [1.0f64; 3];
+    let mut cdelt_seen = [false; 3];
+    let mut cd_diag = [None::<f64>; 3];
     let mut crpix = [1.0f64; 3];
 
     let mut unit = String::new();
     let mut object = String::new();
     let mut telescope = String::new();
     let mut rest_freq_hz: Option<f64> = None;
+    let mut rest_wav_m: Option<f64> = None;
 
     let mut block = [0u8; FITS_BLOCK_BYTES];
     let mut blocks_read = 0usize;
@@ -257,6 +268,18 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                 "RESTFRQ" | "RESTFREQ" => {
                     rest_freq_hz = parse_fits_f64(val_slice);
                 }
+                "RESTWAV" | "RESTWAVE" => {
+                    rest_wav_m = parse_fits_f64(val_slice);
+                }
+                "CD1_1" => {
+                    cd_diag[0] = parse_fits_f64(val_slice);
+                }
+                "CD2_2" => {
+                    cd_diag[1] = parse_fits_f64(val_slice);
+                }
+                "CD3_3" => {
+                    cd_diag[2] = parse_fits_f64(val_slice);
+                }
                 _ => {
                     if let Some(rest) = key.strip_prefix("NAXIS") {
                         if let Ok(idx) = rest.parse::<usize>() {
@@ -293,6 +316,7 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
                             if (1..=3).contains(&idx) {
                                 if let Some(v) = parse_fits_f64(val_slice) {
                                     cdelt[idx - 1] = v;
+                                    cdelt_seen[idx - 1] = true;
                                 }
                             }
                         }
@@ -368,6 +392,14 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         .checked_mul(bpp as u64)
         .ok_or_else(|| IoError::InvalidFits("FITS data byte size overflow".into()))?;
 
+    for i in 0..3 {
+        if !cdelt_seen[i] {
+            if let Some(v) = cd_diag[i] {
+                cdelt[i] = v;
+            }
+        }
+    }
+
     Ok(FitsHeader {
         naxis,
         axes,
@@ -386,6 +418,7 @@ pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHead
         object,
         telescope,
         rest_freq_hz,
+        rest_wav_m,
     })
 }
 
@@ -508,6 +541,9 @@ fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoE
         crpix: hdr.crpix,
         unit: hdr.unit,
         object: hdr.object,
+        telescope: hdr.telescope,
+        rest_freq_hz: hdr.rest_freq_hz,
+        rest_wav_m: hdr.rest_wav_m,
     })
 }
 
