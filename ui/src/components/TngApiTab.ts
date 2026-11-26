@@ -20,7 +20,7 @@ import {
   type TngSimulationInfo,
   type TngSubhaloMeta,
 } from '../api/client';
-import { formatMathHtml } from '../utils/mathFormat';
+import { formatInlineLatexHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -237,6 +237,40 @@ export interface TngOpenCutoutPayload {
   cached: boolean;
   bytes: number;
   elapsedMs: number;
+}
+
+function formatSubfindLabelHtml(raw: string): string {
+  const latexMap: Record<string, string> = {
+    'log M*': '$\\log M_{\\star}$',
+    'log M_tot': '$\\log M_{\\rm tot}$',
+    'log M_gas': '$\\log M_{\\rm gas}$',
+    'log M_DM': '$\\log M_{\\rm DM}$',
+    'log M_BH': '$\\log M_{\\rm BH}$',
+    'log M_SMBH': '$\\log M_{\\rm BH}$',
+    'Z_gas': '$Z_{\\rm gas}$',
+    'Z_gas,half': '$Z_{{\\rm gas},1/2}$',
+    'Z_gas,SF': '$Z_{\\rm gas,SF}$',
+    'Z*': '$Z_{\\star}$',
+    'Z*,half': '$Z_{\\star,1/2}$',
+    'R_1/2': '$R_{1/2}$',
+    'R_1/2,*': '$R_{1/2,\\star}$',
+    'R_1/2,gas': '$R_{1/2,{\\rm gas}}$',
+    'R_1/2,DM': '$R_{1/2,{\\rm DM}}$',
+    'V_max': '$V_{\\rm max}$',
+    'R_max': '$R_{\\rm max}$',
+    'sigma_v': '$\\sigma_v$',
+    'N_gas / N_*': '$N_{\\rm gas} / N_{\\star}$',
+    'N_gas': '$N_{\\rm gas}$',
+    'N_*': '$N_{\\star}$',
+    'N_tot': '$N_{\\rm tot}$',
+    'N_DM': '$N_{\\rm DM}$',
+    'N_BH': '$N_{\\rm BH}$',
+  };
+  const mapped = latexMap[raw];
+  if (mapped) {
+    return `<span class="cgs-math">${formatInlineLatexHtml(mapped)}</span>`;
+  }
+  return formatMathHtml(raw);
 }
 
 function escapeHtml(value: string): string {
@@ -1067,7 +1101,7 @@ export class TngApiTab {
 
   private formatFilterChipHtml(filter: TngSearchFilter): string {
     const spec = this.getFieldSpec(filter.field);
-    const labelHtml = formatMathHtml(spec?.short_label ?? filter.field);
+    const labelHtml = formatSubfindLabelHtml(spec?.short_label ?? filter.field);
     if (spec?.value_kind === 'bool') {
       const valLabel = filter.eq === '0' ? 'No (0)' : 'Yes (1)';
       return `${labelHtml} = ${escapeHtml(valLabel)}`;
@@ -1172,7 +1206,7 @@ export class TngApiTab {
         btn.classList.add('is-on');
       }
       btn.dataset.colId = col.id;
-      btn.innerHTML = formatMathHtml(col.label);
+      btn.innerHTML = formatSubfindLabelHtml(col.label);
       btn.addEventListener('click', () => {
         uisfx.play('click');
         if (this.visibleOptionalCols.has(col.id)) {
@@ -1215,17 +1249,20 @@ export class TngApiTab {
   private getActiveColumns(): Array<{ id: string; html: string }> {
     const cols: Array<{ id: string; html: string }> = [
       { id: 'id', html: 'SubhaloID' },
-      { id: 'log_mstar', html: formatMathHtml('log M*') },
+      { id: 'log_mstar', html: formatSubfindLabelHtml('log M*') },
       { id: 'sfr', html: 'SFR' },
     ];
     for (const opt of OPTIONAL_COLUMNS) {
       if (this.visibleOptionalCols.has(opt.id)) {
-        cols.push({ id: opt.id, html: formatMathHtml(opt.label) });
+        cols.push({ id: opt.id, html: formatSubfindLabelHtml(opt.label) });
       }
     }
     for (const extraKey of this.getExtraDisplayFieldKeys()) {
       const spec = this.getFieldSpec(extraKey);
-      cols.push({ id: `extra:${extraKey}`, html: formatMathHtml(spec?.short_label ?? extraKey) });
+      cols.push({
+        id: `extra:${extraKey}`,
+        html: formatSubfindLabelHtml(spec?.short_label ?? extraKey),
+      });
     }
     cols.push({ id: 'cache', html: 'Cache' });
     cols.push({ id: 'action', html: 'Action' });

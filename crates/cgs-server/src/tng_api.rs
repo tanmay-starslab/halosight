@@ -2126,12 +2126,13 @@ async fn tng_get_with_retry(
         match tng_get_following_redirects(client, initial_url, base_url, api_key).await {
             Ok(resp) => return Ok(resp),
             Err(fail) => {
-                let can_retry =
-                    attempt + 1 < total_attempts && fail.is_transient_retryable(retry_hop_gt_zero_403);
-                if !can_retry {
+                let next_delay_ms = retry_delays_ms.get(attempt).copied();
+                let Some(base_delay_ms) =
+                    next_delay_ms.filter(|_| fail.is_transient_retryable(retry_hop_gt_zero_403))
+                else {
                     return Err(fail.with_exhausted_retry_context(attempt + 1, is_cutout));
-                }
-                let delay = backoff_duration_with_jitter(retry_delays_ms[attempt]);
+                };
+                let delay = backoff_duration_with_jitter(base_delay_ms);
                 tracing::warn!(
                     attempt = attempt + 1,
                     total_attempts,

@@ -2752,6 +2752,11 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   color: var(--text-primary);
 }
 
+.tng-select {
+  padding-right: 24px;
+  text-overflow: ellipsis;
+}
+
 .tng-snap-combo {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 68px;
@@ -3319,6 +3324,11 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
   color: var(--text-muted);
   background: var(--bg-hover);
   border-bottom: 1px solid var(--border-hairline);
+}
+
+.tng-results-table th .cgs-math {
+  text-transform: none;
+  letter-spacing: 0;
 }
 
 .tng-results-table td {
