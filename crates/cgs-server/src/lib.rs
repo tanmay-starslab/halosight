@@ -709,6 +709,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(tng_api::tng_fetch_cutout_handler),
         )
         .route("/api/tng/fetch-tree", post(tng_api::tng_fetch_tree_handler))
+        .route("/api/tng/cache", get(tng_api::tng_cache_list_handler))
+        .route(
+            "/api/tng/cache/{sim}/{snap}/{subhalo_id}",
+            delete(tng_api::tng_cache_delete_handler),
+        )
+        .route(
+            "/api/tng/batch-fetch",
+            post(tng_api::tng_batch_fetch_handler),
+        )
         .route(
             "/api/simulation/cast-survey",
             post(simulation_cast_survey_handler),
