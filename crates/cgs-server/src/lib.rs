@@ -45,8 +45,8 @@ use cgs_core::{
     },
     kinematics::{
         compute_azimuthal_profile, compute_cog_curves, compute_kinematics, compute_velocity_xcorr,
-        AzimuthalProfileResult, CogResponse, SpectrumKinematics, VelocityXcorrResult,
-        DEFAULT_AZIMUTHAL_BINS,
+        decompose_thermal_turbulent, ion_atomic_mass_amu, AzimuthalProfileResult, CogResponse,
+        SpectrumKinematics, ThermalDecompResult, VelocityXcorrResult, DEFAULT_AZIMUTHAL_BINS,
     },
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     roi::{
@@ -545,6 +545,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(kinematics_xcorr_handler))
         .route("/api/kinematics/azimuthal", post(kinematics_azimuthal_handler))
+        .route(
+            "/api/kinematics/thermal-decomp",
+            post(kinematics_thermal_decomp_handler),
+        )
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -1733,6 +1737,175 @@ async fn kinematics_azimuthal_handler(Json(req): Json<KinematicsAzimuthalRequest
 
     let res = compute_azimuthal_profile(&req.az_deg, &req.log_n, req.threshold, req.n_bins);
     (StatusCode::OK, Json::<AzimuthalProfileResult>(res)).into_response()
+}
+
+const MAX_THERMAL_DECOMP_PAIRS: usize = 512;
+
+#[derive(Debug, Deserialize)]
+struct ThermalPairInput {
+    #[serde(default)]
+    ion_light: Option<String>,
+    #[serde(default)]
+    ion_heavy: Option<String>,
+    #[serde(default)]
+    mass_light_amu: Option<f64>,
+    #[serde(default)]
+    mass_heavy_amu: Option<f64>,
+    b_light_kms: f64,
+    #[serde(default, alias = "err_b_light")]
+    err_b_light_kms: f64,
+    b_heavy_kms: f64,
+    #[serde(default, alias = "err_b_heavy")]
+    err_b_heavy_kms: f64,
+    #[serde(default)]
+    v_cen_kms: Option<f64>,
+    #[serde(default)]
+    dv_kms: Option<f64>,
+    #[serde(default)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ThermalDecompRequest {
+    Batch { pairs: Vec<ThermalPairInput> },
+    Single(ThermalPairInput),
+}
+
+#[derive(Debug, Serialize)]
+struct ThermalPairResponse {
+    #[serde(flatten)]
+    decomp: ThermalDecompResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ion_light: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ion_heavy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    v_cen_kms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dv_kms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ThermalDecompBatchResponse {
+    results: Vec<ThermalPairResponse>,
+}
+
+fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse, String> {
+    let m_light = match (pair.mass_light_amu, pair.ion_light.as_deref()) {
+        (Some(m), _) if m.is_finite() && m > 0.0 => m,
+        (Some(m), _) => return Err(format!("mass_light_amu must be positive finite, got {m}")),
+        (None, Some(name)) => ion_atomic_mass_amu(name)
+            .ok_or_else(|| format!("Unknown light ion '{name}'"))?,
+        (None, None) => {
+            return Err("Provide either 'ion_light' or positive 'mass_light_amu'".to_string())
+        }
+    };
+    let m_heavy = match (pair.mass_heavy_amu, pair.ion_heavy.as_deref()) {
+        (Some(m), _) if m.is_finite() && m > 0.0 => m,
+        (Some(m), _) => return Err(format!("mass_heavy_amu must be positive finite, got {m}")),
+        (None, Some(name)) => ion_atomic_mass_amu(name)
+            .ok_or_else(|| format!("Unknown heavy ion '{name}'"))?,
+        (None, None) => {
+            return Err("Provide either 'ion_heavy' or positive 'mass_heavy_amu'".to_string())
+        }
+    };
+    if (m_light - m_heavy).abs() <= 1e-6 {
+        return Err(
+            "Light and heavy species must have distinct atomic masses for thermal/non-thermal decomposition"
+                .to_string(),
+        );
+    }
+    if !pair.b_light_kms.is_finite() || pair.b_light_kms <= 0.0 {
+        return Err(format!(
+            "b_light_kms must be positive finite, got {}",
+            pair.b_light_kms
+        ));
+    }
+    if !pair.b_heavy_kms.is_finite() || pair.b_heavy_kms <= 0.0 {
+        return Err(format!(
+            "b_heavy_kms must be positive finite, got {}",
+            pair.b_heavy_kms
+        ));
+    }
+    if !pair.err_b_light_kms.is_finite() || pair.err_b_light_kms < 0.0 {
+        return Err(format!(
+            "err_b_light_kms must be non-negative finite, got {}",
+            pair.err_b_light_kms
+        ));
+    }
+    if !pair.err_b_heavy_kms.is_finite() || pair.err_b_heavy_kms < 0.0 {
+        return Err(format!(
+            "err_b_heavy_kms must be non-negative finite, got {}",
+            pair.err_b_heavy_kms
+        ));
+    }
+
+    let decomp = decompose_thermal_turbulent(
+        pair.b_light_kms,
+        pair.err_b_light_kms,
+        m_light,
+        pair.b_heavy_kms,
+        pair.err_b_heavy_kms,
+        m_heavy,
+    );
+    Ok(ThermalPairResponse {
+        decomp,
+        ion_light: pair.ion_light.clone(),
+        ion_heavy: pair.ion_heavy.clone(),
+        v_cen_kms: pair.v_cen_kms,
+        dv_kms: pair.dv_kms,
+        label: pair.label.clone(),
+    })
+}
+
+async fn kinematics_thermal_decomp_handler(Json(req): Json<ThermalDecompRequest>) -> Response {
+    match req {
+        ThermalDecompRequest::Single(pair) => match evaluate_thermal_pair(&pair) {
+            Ok(res) => (StatusCode::OK, Json(res)).into_response(),
+            Err(msg) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response(),
+        },
+        ThermalDecompRequest::Batch { pairs } => {
+            if pairs.is_empty() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "pairs must contain at least one component pair" })),
+                )
+                    .into_response();
+            }
+            if pairs.len() > MAX_THERMAL_DECOMP_PAIRS {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("pairs exceeds maximum batch size of {MAX_THERMAL_DECOMP_PAIRS}")
+                    })),
+                )
+                    .into_response();
+            }
+            let mut results = Vec::with_capacity(pairs.len());
+            for (idx, pair) in pairs.iter().enumerate() {
+                match evaluate_thermal_pair(pair) {
+                    Ok(r) => results.push(r),
+                    Err(msg) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "error": format!("pairs[{idx}]: {msg}")
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
+            }
+            (StatusCode::OK, Json(ThermalDecompBatchResponse { results })).into_response()
+        }
+    }
 }
 
 fn default_export_format() -> String {
@@ -11932,6 +12105,135 @@ mod tests {
                             "az_deg": [0.0, 90.0],
                             "log_n": [14.0],
                             "threshold": 14.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_kinematics_thermal_decomp_single_batch_and_validation() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let m_hi = 1.00794_f64;
+        let m_civ = 12.011_f64;
+        let c_t = 0.01650378_f64;
+        let b_hi = (c_t * 1.0e4 / m_hi + 64.0).sqrt();
+        let b_civ = (c_t * 1.0e4 / m_civ + 64.0).sqrt();
+
+        // 1. Single pair (ion names)
+        let resp_single = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ion_light": "HI 1216",
+                            "ion_heavy": "CIV 1548",
+                            "b_light_kms": b_hi,
+                            "err_b_light_kms": 0.9,
+                            "b_heavy_kms": b_civ,
+                            "err_b_heavy_kms": 0.6
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_single.status(), StatusCode::OK);
+        let j_single: serde_json::Value = serde_json::from_slice(
+            &resp_single.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!((j_single["log_t_k"].as_f64().unwrap() - 4.0).abs() < 0.001);
+        assert!((j_single["b_nt_kms"].as_f64().unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(j_single["regime"], "thermally_dominated");
+        assert_eq!(j_single["is_upper_limit_t"], false);
+
+        // 2. Batch of velocity-matched pairs
+        let resp_batch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pairs": [
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "CIV",
+                                    "v_cen_kms": -32.4,
+                                    "dv_kms": 2.1,
+                                    "b_light_kms": b_hi,
+                                    "err_b_light_kms": 0.8,
+                                    "b_heavy_kms": b_civ,
+                                    "err_b_heavy_kms": 0.5
+                                },
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "MgII",
+                                    "v_cen_kms": 15.0,
+                                    "dv_kms": -4.0,
+                                    "b_light_kms": 22.0,
+                                    "err_b_light_kms": 1.0,
+                                    "b_heavy_kms": 3.0,
+                                    "err_b_heavy_kms": 0.4
+                                },
+                                {
+                                    "ion_light": "HI",
+                                    "ion_heavy": "OVI",
+                                    "v_cen_kms": 64.5,
+                                    "dv_kms": 6.2,
+                                    "b_light_kms": 16.0,
+                                    "err_b_light_kms": 1.0,
+                                    "b_heavy_kms": 21.0,
+                                    "err_b_heavy_kms": 1.2
+                                }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_batch.status(), StatusCode::OK);
+        let j_batch: serde_json::Value = serde_json::from_slice(
+            &resp_batch.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let results = j_batch["results"].as_array().unwrap();
+        assert_eq!(results.len(), 3);
+        assert_eq!(results[0]["regime"], "thermally_dominated");
+        assert_eq!(results[1]["regime"], "upper_limit_thermal");
+        assert_eq!(results[1]["is_upper_limit_t"], true);
+        assert_eq!(results[2]["regime"], "multiphase_unresolved");
+        assert!(results[2]["temperature_k"].is_null());
+
+        // 3. Reject same-element degenerate pair
+        let resp_bad = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/thermal-decomp")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ion_light": "CII",
+                            "ion_heavy": "CIV",
+                            "b_light_kms": 18.0,
+                            "b_heavy_kms": 12.0
                         })
                         .to_string(),
                     ))

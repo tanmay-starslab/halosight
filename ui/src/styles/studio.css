@@ -6024,7 +6024,8 @@ input[type='range'].studio-range:focus-visible {
 }
 
 .segmented[hidden],
-.ion-zoom-card [data-voigt-only][hidden] {
+.ion-zoom-card [data-voigt-only][hidden],
+.ion-zoom-card [data-thermal-only][hidden] {
   display: none !important;
 }
 
