@@ -9,6 +9,7 @@ pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
 pub mod tng_api;
+pub mod xray_maps_api;
 
 use axum::{
     extract::{
@@ -639,6 +640,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(spectrum_get_handler).post(spectrum_post_handler),
         )
         .route("/api/spectrum/export", post(spectrum_export_handler))
+        .route("/api/projections/map", post(xray_maps_api::projections_map_handler))
+        .route("/api/projections/fits", post(xray_maps_api::projections_fits_handler))
+        .route(
+            "/api/xray/microcalorimeter",
+            post(xray_maps_api::xray_microcalorimeter_handler),
+        )
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

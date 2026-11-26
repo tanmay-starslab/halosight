@@ -20,6 +20,7 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
+import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -857,11 +858,13 @@ function bootstrap(): void {
   let openDiskIsmLab = (): void => {};
   let openMergerHistory = (): void => {};
   let openMorphEnv = (): void => {};
+  let openMultiMessenger = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
+    onOpenMultiMessenger: () => openMultiMessenger(),
   });
   const viewport = new Viewport3D();
 
@@ -883,6 +886,7 @@ function bootstrap(): void {
     onOpenDiskIsm: () => openDiskIsmLab(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
+    onOpenMultiMessenger: () => openMultiMessenger(),
   });
 
   const showToast = createToastController(root);
@@ -912,6 +916,9 @@ function bootstrap(): void {
   });
   const helpModal = new HelpModal();
   mountIconSprite();
+  const multiMessengerModal = new MultiMessengerModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const shortcutsModal = new ShortcutsModal();
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
@@ -1626,6 +1633,7 @@ function bootstrap(): void {
     if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1640,6 +1648,7 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1654,10 +1663,26 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     morphEnvModal.open();
+  };
+
+  openMultiMessenger = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    multiMessengerModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1668,6 +1693,7 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1692,6 +1718,9 @@ function bootstrap(): void {
     if (morphEnvModal.isOpen()) {
       morphEnvModal.close({ silent: true });
     }
+    if (multiMessengerModal.isOpen()) {
+      multiMessengerModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1704,6 +1733,7 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1722,6 +1752,7 @@ function bootstrap(): void {
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2156,6 +2187,7 @@ function bootstrap(): void {
       onOpenDiskIsm: () => openDiskIsmLab(),
       onOpenMergerHistory: () => openMergerHistory(),
       onOpenMorphEnv: () => openMorphEnv(),
+      onOpenMultiMessenger: () => openMultiMessenger(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2422,6 +2454,7 @@ function bootstrap(): void {
     diskIsmModal.el,
     mergerHistoryModal.el,
     morphEnvModal.el,
+    multiMessengerModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,

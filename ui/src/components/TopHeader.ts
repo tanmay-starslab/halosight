@@ -39,6 +39,7 @@ export interface TopHeaderActions {
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenMorphEnv?: () => void;
+  onOpenMultiMessenger?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -218,6 +219,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
                 <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-multimessenger">
+                <span>Multi-Messenger &amp; X-Ray Studio</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -715,6 +719,9 @@ export class TopHeader {
         break;
       case 'open-morph-env':
         this.actions.onOpenMorphEnv?.();
+        break;
+      case 'open-multimessenger':
+        this.actions.onOpenMultiMessenger?.();
         break;
       case 'help-docs':
       case 'help-about':

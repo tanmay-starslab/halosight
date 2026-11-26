@@ -37,6 +37,7 @@ pub mod kinematics;
 pub mod merger_tree;
 pub mod morphology;
 pub mod profiles;
+pub mod projections;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -45,6 +46,7 @@ pub mod survey;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
+pub mod xray;
 
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
@@ -142,8 +144,17 @@ pub use roi::{
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
-    load_multifile_subvolume, write_spectrum_fits_1d, SpectrumExportMeta, StreamingLoadStats,
-    SubvolumeFilter,
+    load_multifile_subvolume, write_image_fits_2d, write_spectrum_fits_1d, ImageFitsMeta,
+    SpectrumExportMeta, StreamingLoadStats, SubvolumeFilter,
+};
+pub use projections::{
+    export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
+    ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use xray::{
+    extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
+    XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
+    XraySynthesisConfig,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,
