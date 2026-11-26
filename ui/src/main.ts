@@ -20,6 +20,7 @@ import { mountIconSprite } from './components/IconSprite';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
+import { ScalingExplorerModal } from './components/ScalingExplorerModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
 import {
@@ -838,10 +839,14 @@ function bootstrap(): void {
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
 
-  const rail = new ScaleRail();
-  const viewport = new Viewport3D();
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
+  let openScalingExplorer = (): void => {};
+
+  const rail = new ScaleRail({
+    onOpenScalingExplorer: () => openScalingExplorer(),
+  });
+  const viewport = new Viewport3D();
 
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
@@ -857,6 +862,7 @@ function bootstrap(): void {
     onToggleHandsFree: () => viewport.toggleHandsFree(),
     onToggleAsk: () => toggleAskDrawer(),
     onOpenExplainer: () => openSpectrumExplainer(),
+    onOpenScalingExplorer: () => openScalingExplorer(),
   });
 
   const showToast = createToastController(root);
@@ -1138,6 +1144,47 @@ function bootstrap(): void {
     },
   });
 
+  const pinObjectAsComparisonReference = (refObj: CosmicObject): void => {
+    const cur = store.get();
+    if (refObj.id === cur.activeObject.id) {
+      pinComparisonReference();
+      return;
+    }
+    const toKpc = unitToKpcFactor(refObj.unit);
+    const halfBoxPhys = refObj.boxSize * 0.5;
+    const defaultBKpc = Math.max(
+      0.01,
+      Math.min(halfBoxPhys * toKpc, (refObj.r200c && refObj.r200c > 0 ? refObj.r200c * 0.25 : halfBoxPhys * toKpc * 0.28)),
+    );
+    const ref: PinnedComparisonRef = {
+      id: refObj.id,
+      label: refObj.name,
+      suite: refObj.suite,
+      scale: refObj.scale,
+      bKpc: defaultBKpc,
+      catalog: [],
+      spectrum: null,
+      pinnedAt: Date.now(),
+      unit: refObj.unit,
+      object: { ...refObj },
+    };
+    setPinnedRef(ref);
+    spectra.getAnalysisView().hydrateCatalogForRef(ref, refObj);
+    showToast('Pinned comparison reference', `${refObj.name} (${refObj.suite})`);
+  };
+
+  const scalingExplorerModal = new ScalingExplorerModal({
+    onSelectObject: (obj) => {
+      store.selectObject(obj);
+    },
+    onPinRef: (obj) => {
+      pinObjectAsComparisonReference(obj);
+    },
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
   const handleAskNavigate = (action: AskNavigateAction): void => {
     if (action.scale) {
       const upper = action.scale.trim().toUpperCase();
@@ -1167,11 +1214,24 @@ function bootstrap(): void {
     },
   });
 
+  openScalingExplorer = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    scalingExplorerModal.open();
+  };
+
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
     }
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1187,6 +1247,9 @@ function bootstrap(): void {
     if (explainerModal.isOpen()) {
       explainerModal.close({ silent: true });
     }
+    if (scalingExplorerModal.isOpen()) {
+      scalingExplorerModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1196,6 +1259,7 @@ function bootstrap(): void {
 
   const openExportStudio = (mode: 'figure' | 'session' = 'figure') => {
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1211,6 +1275,7 @@ function bootstrap(): void {
       return;
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1626,6 +1691,7 @@ function bootstrap(): void {
       onToggleVoronoiSuperres: toggleVoronoiSuperres,
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
+      onOpenScalingExplorer: () => openScalingExplorer(),
     },
   );
 
@@ -1839,6 +1905,7 @@ function bootstrap(): void {
     exportModal.el,
     shortcutsModal.el,
     explainerModal.el,
+    scalingExplorerModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -1945,6 +2012,7 @@ function bootstrap(): void {
       if (exportModal.isOpen()) exportModal.close({ silent: true });
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2059,6 +2127,7 @@ function bootstrap(): void {
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2094,6 +2163,7 @@ function bootstrap(): void {
       exportModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2104,6 +2174,10 @@ function bootstrap(): void {
     }
 
     if (e.key === 'Escape') {
+      if (scalingExplorerModal.isOpen()) {
+        scalingExplorerModal.close();
+        return;
+      }
       if (explainerModal.isOpen()) {
         explainerModal.close();
         return;
@@ -2154,6 +2228,7 @@ function bootstrap(): void {
         st.updateModalOpen ||
         exportModal.isOpen() ||
         explainerModal.isOpen() ||
+        scalingExplorerModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {
@@ -2173,6 +2248,7 @@ function bootstrap(): void {
       exportModal.isOpen() ||
       shortcutsModal.isOpen() ||
       explainerModal.isOpen() ||
+      scalingExplorerModal.isOpen() ||
       askDrawer.isOpen() ||
       hasOpenOverlay ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))

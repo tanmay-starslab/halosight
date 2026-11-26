@@ -11,6 +11,11 @@ const FAVORITES_DATA_SUITE = '__favorites__';
 const STAR_OUTLINE_SVG = iconSvg('star', 13);
 const STAR_FILLED_SVG = iconSvg('star-filled', 13);
 const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
+const SCATTER_EXPLORER_SVG = iconSvg('scatter', 13);
+
+export interface ScaleRailActions {
+  onOpenScalingExplorer?: () => void;
+}
 
 function escapeHtml(value: string): string {
   return value
@@ -78,8 +83,10 @@ export class ScaleRail {
   private lastSuitesKey = '';
   private lastScale: ScaleId | null = null;
   private pendingFocusObjectId: string | null = null;
+  private readonly actions: ScaleRailActions;
 
-  constructor() {
+  constructor(actions: ScaleRailActions = {}) {
+    this.actions = actions;
     this.favorites = readSavedFavorites();
     this.el = document.createElement('aside');
     this.el.className = 'scale-rail';
@@ -114,6 +121,13 @@ export class ScaleRail {
         <div class="rail-title-group rail-hide-collapsed" data-slot="atlas-title">
           <span class="rail-title">Atlas</span>
           <span class="rail-count" data-slot="atlas-count">901 objects</span>
+          <button
+            type="button"
+            class="rail-explorer-btn"
+            data-open-scaling-explorer
+            title="Catalog Scaling Explorer (901 objects)"
+            aria-label="Open Catalog Scaling Explorer (901 objects)"
+          >${SCATTER_EXPLORER_SVG}</button>
         </div>
         <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
           ${iconSvg('chevron-left', 14)}
@@ -223,6 +237,10 @@ export class ScaleRail {
     this.el.querySelector('[data-action="open-hdf5"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.patch({ hdf5ModalOpen: true });
+    });
+
+    this.el.querySelector('[data-open-scaling-explorer]')?.addEventListener('click', () => {
+      this.actions.onOpenScalingExplorer?.();
     });
   }
 

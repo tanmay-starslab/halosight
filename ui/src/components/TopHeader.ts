@@ -35,6 +35,7 @@ export interface TopHeaderActions {
   onToggleHandsFree: () => void;
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
+  onOpenScalingExplorer?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -202,6 +203,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation…</span>
                 <span class="menu-kbd">⌘O</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer">
+                <span>Catalog Scaling Explorer</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -679,6 +683,9 @@ export class TopHeader {
         break;
       case 'open-explainer':
         this.actions.onOpenExplainer?.();
+        break;
+      case 'open-scaling-explorer':
+        this.actions.onOpenScalingExplorer?.();
         break;
       case 'help-docs':
       case 'help-about':
