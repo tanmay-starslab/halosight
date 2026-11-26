@@ -38,7 +38,9 @@ export type IconName =
   | 'morph-web'
   | 'shockwave'
   | 'fullscreen'
-  | 'exit-fullscreen';
+  | 'exit-fullscreen'
+  | 'eye'
+  | 'eye-off';
 
 const SPRITE_ID = 'cgs-icon-sprite';
 
@@ -183,6 +185,16 @@ const SPRITE_MARKUP = `
     </symbol>
     <symbol id="cgs-exit-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/>
+    </symbol>
+    <symbol id="cgs-eye" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M1.6 8s2.4-4 6.4-4 6.4 4 6.4 4-2.4 4-6.4 4-6.4-4-6.4-4z"/>
+      <circle cx="8" cy="8" r="2"/>
+    </symbol>
+    <symbol id="cgs-eye-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.2 2.2l11.6 11.6"/>
+      <path d="M6.5 6.6a2 2 0 0 0 2.9 2.9"/>
+      <path d="M4.2 4.3C2.6 5.4 1.6 8 1.6 8s2.4 4 6.4 4c1.3 0 2.4-.3 3.4-.9"/>
+      <path d="M6.6 4.2A7 7 0 0 1 8 4c4 0 6.4 4 6.4 4s-.7 1.2-1.9 2.3"/>
     </symbol>
   </defs>
 </svg>

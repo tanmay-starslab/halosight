@@ -2693,7 +2693,79 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 }
 
 .tng-key-field {
-  flex: 1 1 280px;
+  flex: 1 1 320px;
+}
+
+.tng-key-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tng-key-input {
+  flex: 1 1 auto;
+}
+
+.tng-eye-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 30px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.tng-eye-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.tng-test-key-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tng-key-status {
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.tng-key-status[hidden] {
+  display: none !important;
+}
+
+.tng-key-status.is-success {
+  border-color: rgba(16, 185, 129, 0.42);
+  background: rgba(16, 185, 129, 0.1);
+  color: #34d399;
+}
+
+.tng-key-status.is-error {
+  border-color: rgba(248, 113, 113, 0.45);
+  background: rgba(248, 113, 113, 0.09);
+  color: #f87171;
 }
 
 .tng-check-label {
@@ -3008,12 +3080,31 @@ input[type='range'].studio-range::-webkit-slider-thumb:hover {
 [data-theme='light'] .tng-input,
 [data-theme='light'] .tng-num-input,
 [data-theme='light'] .tng-snap-num,
+[data-theme='light'] .tng-eye-btn,
 [data-theme='light'] .tng-table-wrap,
 [data-theme='light'] .tng-cached-chip,
-[data-theme='light'] .tng-status-box {
+[data-theme='light'] .tng-status-box,
+[data-theme='light'] .tng-key-status {
   background: rgba(246, 246, 242, 0.98);
   border-color: rgba(17, 19, 24, 0.16);
   color: #111318;
+}
+
+[data-theme='light'] .tng-eye-btn:hover {
+  background: rgba(235, 234, 226, 0.98);
+  border-color: rgba(17, 19, 24, 0.28);
+}
+
+[data-theme='light'] .tng-key-status.is-success {
+  background: rgba(5, 150, 105, 0.1);
+  border-color: rgba(5, 150, 105, 0.42);
+  color: #047857;
+}
+
+[data-theme='light'] .tng-key-status.is-error {
+  background: rgba(220, 38, 38, 0.08);
+  border-color: rgba(220, 38, 38, 0.38);
+  color: #b91c1c;
 }
 
 [data-theme='light'] .tng-row-open-btn {

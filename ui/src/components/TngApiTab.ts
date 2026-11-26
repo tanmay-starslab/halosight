@@ -1,8 +1,15 @@
 import {
+  cleanTngApiKey,
   fetchTngCutout,
   fetchTngSimulations,
   fetchTngTree,
+  getTngSessionApiKey,
+  isTngRememberSessionEnabled,
   searchTngSubhalos,
+  setTngRememberSessionEnabled,
+  setTngSessionApiKey,
+  subscribeTngSessionApiKey,
+  verifyTngApiKey,
   type CachedTngCutout,
   type TngFetchCutoutResponse,
   type TngRedshiftPreset,
@@ -12,8 +19,6 @@ import {
 } from '../api/client';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
-
-const SESSION_KEY_STORAGE = 'cgs_tng_session_api_key';
 
 const FALLBACK_SIMULATIONS: TngSimulationInfo[] = [
   {
@@ -127,8 +132,12 @@ export class TngApiTab {
   private snapPresetSelect!: HTMLSelectElement;
   private snapNumInput!: HTMLInputElement;
   private apiKeyInput!: HTMLInputElement;
+  private toggleKeyVisBtn!: HTMLButtonElement;
+  private verifyKeyBtn!: HTMLButtonElement;
   private rememberSessionCheckbox!: HTMLInputElement;
   private serverKeyBadgeEl!: HTMLElement;
+  private keyStatusEl!: HTMLElement;
+  private keyVisible = false;
 
   private subhaloIdInput!: HTMLInputElement;
   private fieldsPresetSelect!: HTMLSelectElement;
@@ -240,23 +249,44 @@ export class TngApiTab {
         </div>
 
         <div class="tng-key-row">
-          <label class="tng-field tng-key-field">
-            <span class="tng-label">Session API Key <span class="tng-label-sub">(memory only, never saved to disk)</span></span>
-            <input
-              type="password"
-              class="studio-input mono tng-input"
-              data-slot="tng-api-key"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="Paste TNG API key (optional if server key active or cutout cached)"
-              aria-label="IllustrisTNG session API key"
-            />
-          </label>
-          <label class="tng-check-label" title="Keep key in browser sessionStorage until tab closes">
-            <input type="checkbox" data-slot="tng-remember-session" />
+          <div class="tng-field tng-key-field">
+            <span class="tng-label">Session API Key <span class="tng-label-sub">(tab session only, never saved to disk)</span></span>
+            <div class="tng-key-input-wrap">
+              <input
+                type="password"
+                class="studio-input mono tng-input tng-key-input"
+                data-slot="tng-api-key"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="Paste TNG API key (optional if server key active or cutout cached)"
+                aria-label="IllustrisTNG session API key"
+              />
+              <button
+                type="button"
+                class="tng-eye-btn"
+                data-action="tng-toggle-key-vis"
+                aria-label="Show API key"
+                aria-pressed="false"
+                title="Show / Hide API key"
+              >${iconSvg('eye', 14)}</button>
+              <button
+                type="button"
+                class="mini-pill-btn tng-test-key-btn"
+                data-action="tng-verify-key"
+                title="Verify API key live against IllustrisTNG Web API"
+              >
+                ${iconSvg('shield-check', 13)}
+                <span>Test Key</span>
+              </button>
+            </div>
+          </div>
+          <label class="tng-check-label" title="Keep key in browser sessionStorage until tab closes (never saved to disk)">
+            <input type="checkbox" data-slot="tng-remember-session" checked />
             <span>Keep in tab session</span>
           </label>
         </div>
+
+        <div class="tng-key-status mono" data-slot="tng-key-status" hidden></div>
       </div>
 
       <div class="tng-section-card" data-slot="tng-direct-fetch">
@@ -374,8 +404,11 @@ export class TngApiTab {
     this.snapPresetSelect = this.el.querySelector('[data-slot="tng-snap-preset"]')!;
     this.snapNumInput = this.el.querySelector('[data-slot="tng-snap-num"]')!;
     this.apiKeyInput = this.el.querySelector('[data-slot="tng-api-key"]')!;
+    this.toggleKeyVisBtn = this.el.querySelector('[data-action="tng-toggle-key-vis"]')!;
+    this.verifyKeyBtn = this.el.querySelector('[data-action="tng-verify-key"]')!;
     this.rememberSessionCheckbox = this.el.querySelector('[data-slot="tng-remember-session"]')!;
     this.serverKeyBadgeEl = this.el.querySelector('[data-slot="tng-server-key-badge"]')!;
+    this.keyStatusEl = this.el.querySelector('[data-slot="tng-key-status"]')!;
 
     this.subhaloIdInput = this.el.querySelector('[data-slot="tng-subhalo-id"]')!;
     this.fieldsPresetSelect = this.el.querySelector('[data-slot="tng-fields-preset"]')!;
@@ -412,22 +445,53 @@ export class TngApiTab {
       this.snapPresetSelect.value = match ? String(match.snap) : 'custom';
     });
 
-    const syncSessionStorage = () => {
-      try {
-        if (this.rememberSessionCheckbox.checked) {
-          const val = this.apiKeyInput.value.trim();
-          if (val) sessionStorage.setItem(SESSION_KEY_STORAGE, val);
-          else sessionStorage.removeItem(SESSION_KEY_STORAGE);
-        } else {
-          sessionStorage.removeItem(SESSION_KEY_STORAGE);
-        }
-      } catch {
-        // sessionStorage may be unavailable in restricted contexts
+    const syncApiKey = (normalizeInput: boolean) => {
+      const raw = this.apiKeyInput.value;
+      const cleaned = this.cleanApiKeyInput(raw);
+      if (normalizeInput && raw !== cleaned && (cleaned.length > 0 || raw.trim().length === 0)) {
+        this.apiKeyInput.value = cleaned;
       }
+      setTngSessionApiKey(cleaned || raw, this.rememberSessionCheckbox.checked);
     };
 
-    this.apiKeyInput.addEventListener('input', syncSessionStorage);
-    this.rememberSessionCheckbox.addEventListener('change', syncSessionStorage);
+    this.apiKeyInput.addEventListener('input', () => syncApiKey(false));
+    this.apiKeyInput.addEventListener('change', () => syncApiKey(true));
+    this.apiKeyInput.addEventListener('paste', () => {
+      window.setTimeout(() => syncApiKey(true), 0);
+    });
+    this.apiKeyInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        syncApiKey(true);
+        void this.verifyCurrentApiKey();
+      }
+    });
+
+    this.rememberSessionCheckbox.addEventListener('change', () => {
+      setTngRememberSessionEnabled(this.rememberSessionCheckbox.checked);
+      syncApiKey(false);
+    });
+
+    this.toggleKeyVisBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.keyVisible = !this.keyVisible;
+      this.apiKeyInput.type = this.keyVisible ? 'text' : 'password';
+      this.toggleKeyVisBtn.innerHTML = iconSvg(this.keyVisible ? 'eye-off' : 'eye', 14);
+      this.toggleKeyVisBtn.setAttribute('aria-label', this.keyVisible ? 'Hide API key' : 'Show API key');
+      this.toggleKeyVisBtn.setAttribute('aria-pressed', String(this.keyVisible));
+    });
+
+    this.verifyKeyBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      syncApiKey(true);
+      void this.verifyCurrentApiKey();
+    });
+
+    subscribeTngSessionApiKey((nextKey) => {
+      if (this.apiKeyInput.value !== nextKey) {
+        this.apiKeyInput.value = nextKey;
+      }
+    });
 
     this.fetchOpenBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -478,15 +542,15 @@ export class TngApiTab {
     });
   }
 
+  private cleanApiKeyInput(raw: string): string {
+    return cleanTngApiKey(raw);
+  }
+
   private restoreSessionKey(): void {
-    try {
-      const saved = sessionStorage.getItem(SESSION_KEY_STORAGE);
-      if (saved) {
-        this.apiKeyInput.value = saved;
-        this.rememberSessionCheckbox.checked = true;
-      }
-    } catch {
-      // ignore
+    this.rememberSessionCheckbox.checked = isTngRememberSessionEnabled();
+    const saved = getTngSessionApiKey();
+    if (saved) {
+      this.apiKeyInput.value = saved;
     }
   }
 
@@ -536,8 +600,11 @@ export class TngApiTab {
   }
 
   private getSessionApiKey(): string | undefined {
-    const val = this.apiKeyInput.value.trim();
-    return val.length > 0 ? val : undefined;
+    const raw = this.apiKeyInput.value;
+    const cleaned = this.cleanApiKeyInput(raw);
+    if (cleaned) return cleaned;
+    if (raw.trim().length > 0) return raw.trim();
+    return getTngSessionApiKey();
   }
 
   private setBusy(busy: boolean): void {
@@ -545,6 +612,62 @@ export class TngApiTab {
     this.fetchOpenBtn.disabled = busy;
     this.fetchTreeBtn.disabled = busy;
     this.searchBtn.disabled = busy;
+    this.verifyKeyBtn.disabled = busy;
+  }
+
+  private setKeyStatus(
+    message: string,
+    kind: 'info' | 'loading' | 'success' | 'error' = 'info',
+  ): void {
+    this.keyStatusEl.hidden = false;
+    this.keyStatusEl.dataset.statusKind = kind;
+    this.keyStatusEl.classList.toggle('is-success', kind === 'success');
+    this.keyStatusEl.classList.toggle('is-error', kind === 'error');
+    this.keyStatusEl.classList.toggle('is-loading', kind === 'loading');
+    this.keyStatusEl.textContent = message;
+  }
+
+  private async verifyCurrentApiKey(): Promise<void> {
+    if (this.busy) return;
+    const raw = this.apiKeyInput.value;
+    const cleaned = this.cleanApiKeyInput(raw);
+    if (raw.trim().length > 0 && !cleaned) {
+      this.setKeyStatus(
+        'API key contains invalid characters. Paste the raw key from tng-project.org/users/profile/.',
+        'error',
+      );
+      return;
+    }
+    if (cleaned && raw !== cleaned) {
+      this.apiKeyInput.value = cleaned;
+      setTngSessionApiKey(cleaned, this.rememberSessionCheckbox.checked);
+    }
+
+    this.setBusy(true);
+    this.setKeyStatus('Testing API key against IllustrisTNG Web API...', 'loading');
+
+    try {
+      const res = await verifyTngApiKey(this.getSessionApiKey());
+      if (res.valid) {
+        const prefix = res.key_source === 'server' ? 'Server key valid' : 'Key valid';
+        const simWord = res.simulation_count === 1 ? 'simulation' : 'simulations';
+        const samples =
+          Array.isArray(res.sample_simulations) && res.sample_simulations.length > 0
+            ? `: ${res.sample_simulations.slice(0, 5).join(', ')}${res.simulation_count > 5 ? ', ...' : ''}`
+            : '';
+        this.setKeyStatus(
+          `${prefix} (${res.simulation_count} TNG ${simWord} accessible${samples} | ${formatLatency(res.elapsed_ms)})`,
+          'success',
+        );
+      } else {
+        this.setKeyStatus(res.detail || `API key rejected (HTTP ${res.status_code}).`, 'error');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setKeyStatus(msg, 'error');
+    } finally {
+      this.setBusy(false);
+    }
   }
 
   private setStatus(
