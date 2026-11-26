@@ -12,10 +12,18 @@ import {
   computeKinematics,
   copyTextToClipboard,
   formatLatexTable,
+  formatThermalDecompLatex,
+  formatThermalRegimeLabel,
   getIonAtomicLine,
+  getIonAtomicMassAmu,
+  matchAndDecomposeComponents,
   restWavelengthToVelocity,
+  TWO_KB_OVER_MP_KMS2_PER_K,
   velocityToRestWavelength,
   type KinematicsResult,
+  type ThermalComponentInput,
+  type ThermalMatchedComponent,
+  type ThermalRegime,
 } from '../lib/kinematics';
 import {
   formatObservedWavelengthA,
@@ -177,7 +185,44 @@ interface ZoomPalette {
   cogTooltipBg: string;
 }
 
-export type IonZoomViewMode = 'voigt' | 'cog';
+export type IonZoomViewMode = 'voigt' | 'cog' | 'thermal';
+
+interface ThermalPlotPoint {
+  match: ThermalMatchedComponent;
+  sx: number;
+  sy: number;
+  color: string;
+}
+
+interface ThermalCanvasLayout {
+  w: number;
+  h: number;
+  plotX: number;
+  plotY: number;
+  plotW: number;
+  plotH: number;
+  xMax: number;
+  yMax: number;
+  pts: ThermalPlotPoint[];
+}
+
+const PREFERRED_METAL_PARTNERS: ReadonlyArray<string> = [
+  'CIV_1548',
+  'OVI_1032',
+  'MgII_2796',
+  'SiIV_1394',
+  'SiIII_1206',
+  'CIII_977',
+  'CII_1335',
+  'SiII_1260',
+  'NV_1239',
+  'NeVIII_770',
+  'OVII_21.6',
+  'OVIII_18.97',
+  'FeXVII_15.01',
+];
+
+const THERMAL_ISO_LOG_T: ReadonlyArray<number> = [4.0, 4.5, 5.0, 5.5];
 
 interface LsfComparePreset {
   id: string;
@@ -1301,6 +1346,91 @@ function ensureZoomStyles(): void {
       opacity: 0.7;
       flex-shrink: 0;
     }
+    .ion-zoom-table-head-right {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .ion-zoom-thermal-latex-btn {
+      height: 22px;
+      padding: 0 8px;
+      font-size: 10.5px;
+      font-weight: 600;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .ion-zoom-thermal-latex-btn.active {
+      background: rgba(74, 222, 128, 0.16);
+      border-color: rgba(74, 222, 128, 0.52);
+      color: var(--emerald);
+    }
+    [data-theme='light'] .ion-zoom-thermal-latex-btn.active {
+      background: rgba(21, 128, 61, 0.14);
+      border-color: rgba(21, 128, 61, 0.48);
+      color: #14532d;
+    }
+    .ion-thermal-regime-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 650;
+      letter-spacing: 0.01em;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .ion-thermal-regime-pill.is-thermal {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.45);
+      color: #7dd3fc;
+    }
+    .ion-thermal-regime-pill.is-mixed {
+      background: rgba(240, 185, 75, 0.16);
+      border-color: rgba(240, 185, 75, 0.45);
+      color: #f0cb78;
+    }
+    .ion-thermal-regime-pill.is-turbulent {
+      background: rgba(192, 132, 252, 0.16);
+      border-color: rgba(192, 132, 252, 0.45);
+      color: #d8b4fe;
+    }
+    .ion-thermal-regime-pill.is-upper {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.46);
+      color: #fde68a;
+    }
+    .ion-thermal-regime-pill.is-multiphase {
+      background: rgba(251, 113, 133, 0.15);
+      border-color: rgba(251, 113, 133, 0.45);
+      color: #fda4af;
+    }
+    [data-theme='light'] .ion-thermal-regime-pill.is-thermal {
+      background: rgba(2, 132, 199, 0.11);
+      border-color: rgba(2, 132, 199, 0.36);
+      color: #0369a1;
+    }
+    [data-theme='light'] .ion-thermal-regime-pill.is-mixed {
+      background: rgba(180, 83, 9, 0.11);
+      border-color: rgba(180, 83, 9, 0.36);
+      color: #92400e;
+    }
+    [data-theme='light'] .ion-thermal-regime-pill.is-turbulent {
+      background: rgba(109, 40, 217, 0.10);
+      border-color: rgba(109, 40, 217, 0.34);
+      color: #5b21b6;
+    }
+    [data-theme='light'] .ion-thermal-regime-pill.is-upper {
+      background: rgba(180, 83, 9, 0.12);
+      border-color: rgba(180, 83, 9, 0.40);
+      color: #78350f;
+    }
+    [data-theme='light'] .ion-thermal-regime-pill.is-multiphase {
+      background: rgba(220, 38, 38, 0.10);
+      border-color: rgba(220, 38, 38, 0.36);
+      color: #991b1b;
+    }
   `;
   document.head.appendChild(style);
 }
@@ -1937,9 +2067,14 @@ export class IonZoomModal {
   private ctx!: CanvasRenderingContext2D;
   private hudEl!: HTMLElement;
   private resetZoomBtn!: HTMLButtonElement;
+  private tableTitleEl!: HTMLElement;
   private tableMetaEl!: HTMLElement;
+  private tableHeadEl!: HTMLElement;
   private tableBodyEl!: HTMLElement;
   private tableFootEl!: HTMLElement;
+  private thermalPartnerPickerEl!: HTMLElement;
+  private thermalPartnerSelectEl!: HTMLSelectElement;
+  private copyThermalLatexBtn!: HTMLButtonElement;
 
   private openState = false;
   private context: IonZoomContext | null = null;
@@ -1963,6 +2098,7 @@ export class IonZoomModal {
   private viewMode: IonZoomViewMode = 'voigt';
   private copyResetTimer: number | null = null;
   private caliperCopyResetTimer: number | null = null;
+  private thermalCopyResetTimer: number | null = null;
 
   private showObs = true;
   private showIntrinsic = true;
@@ -1987,6 +2123,17 @@ export class IonZoomModal {
   private lastCogLayout: CogCanvasLayout | null = null;
   private cogHover: CogHoverState | null = null;
 
+  private thermalPartnerIonId: string | null = null;
+  private thermalMatches: ThermalMatchedComponent[] = [];
+  private thermalLightLabel = '';
+  private thermalHeavyLabel = '';
+  private thermalLightMass = 1.00794;
+  private thermalHeavyMass = 12.011;
+  private thermalHoverIdx: number | null = null;
+  private lastThermalLayout: ThermalCanvasLayout | null = null;
+  private thermalFetchToken = 0;
+  private partnerFitCache = new Map<string, ThermalComponentInput[]>();
+
   private ro: ResizeObserver | null = null;
   private unsubscribeStore: () => void;
   private unsubscribeObservatory: () => void;
@@ -2007,6 +2154,9 @@ export class IonZoomModal {
         this.context = { ...this.context, state };
         this.recomputeActiveKinematics();
         this.recomputeCaliperKinematics();
+        if (this.viewMode === 'thermal') {
+          this.recomputeThermalDecomposition();
+        }
         this.syncHeaderAndTable();
         this.draw();
       }
@@ -2108,6 +2258,8 @@ export class IonZoomModal {
         detailComponents: nextDetails,
       };
       this.hoveredCompIdx = null;
+      this.thermalHoverIdx = null;
+      this.thermalPartnerIonId = null;
       this.cogHover = null;
       this.cogDataset = null;
       this.fitSourceBadge =
@@ -2118,10 +2270,13 @@ export class IonZoomModal {
             : 'LSF Profile';
 
       this.rebuildDecompositionFromContext();
+      if (this.viewMode === 'thermal') {
+        this.recomputeThermalDecomposition();
+      }
       this.syncHeaderAndTable();
       if (this.viewMode === 'cog') {
         this.ensureCogDataForActiveIon();
-      } else if (this.hoverVel !== null) {
+      } else if (this.viewMode === 'voigt' && this.hoverVel !== null) {
         this.updateHoverHud(this.hoverVel);
       }
       this.draw();
@@ -2249,7 +2404,21 @@ export class IonZoomModal {
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
               <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
               <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
+              <button type="button" class="segmented-btn" data-zoom-view="thermal" aria-pressed="false"><span>T / b<sub>nt</sub></span></button>
             </div>
+            <label
+              class="ion-zoom-lsf-picker ion-zoom-partner-picker"
+              data-thermal-only
+              hidden
+              title="Select partner ion for multi-element T / b_nt thermal vs non-thermal decomposition (|Δv| <= 20 km/s)"
+            >
+              <span class="ion-zoom-lsf-label">Partner:</span>
+              <select
+                class="ion-zoom-lsf-select mono"
+                data-zoom-thermal-partner
+                aria-label="Partner ion for thermal vs non-thermal decomposition"
+              ></select>
+            </label>
             <div class="segmented" role="group" aria-label="X-axis coordinate" data-voigt-only>
               <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">v [km/s]</button>
               <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">λ<sub>rest</sub> [Å]</button>
@@ -2322,12 +2491,22 @@ export class IonZoomModal {
 
         <div class="ion-zoom-table-section">
           <div class="ion-zoom-table-head">
-            <span>Voigt Component Decomposition</span>
-            <span class="mono" data-slot="table-meta">Drag horizontally to zoom — scroll to zoom — double-click to reset</span>
+            <span data-slot="table-title">Voigt Component Decomposition</span>
+            <div class="ion-zoom-table-head-right">
+              <span class="mono" data-slot="table-meta">Drag horizontally to zoom — scroll to zoom — double-click to reset</span>
+              <button
+                type="button"
+                class="mini-pill-btn ion-zoom-thermal-latex-btn"
+                data-zoom-copy-thermal-latex
+                data-thermal-only
+                hidden
+                title="Copy publication-ready LaTeX table for matched T / b_nt cloud thermometer"
+              >Copy LaTeX</button>
+            </div>
           </div>
           <div class="ion-zoom-table-scroll">
             <table class="ion-zoom-table mono">
-              <thead>
+              <thead data-slot="table-head">
                 <tr>
                   <th>#</th>
                   <th>v<sub>cen</sub> [km/s]</th>
@@ -2377,9 +2556,14 @@ export class IonZoomModal {
     this.ctx = this.canvas.getContext('2d')!;
     this.hudEl = this.el.querySelector('[data-slot="hud"]')!;
     this.resetZoomBtn = this.el.querySelector('[data-action="reset-zoom"]')!;
+    this.tableTitleEl = this.el.querySelector('[data-slot="table-title"]')!;
     this.tableMetaEl = this.el.querySelector('[data-slot="table-meta"]')!;
+    this.tableHeadEl = this.el.querySelector('[data-slot="table-head"]')!;
     this.tableBodyEl = this.el.querySelector('[data-slot="table-body"]')!;
     this.tableFootEl = this.el.querySelector('[data-slot="table-foot"]')!;
+    this.thermalPartnerPickerEl = this.el.querySelector('.ion-zoom-partner-picker')!;
+    this.thermalPartnerSelectEl = this.el.querySelector('[data-zoom-thermal-partner]')!;
+    this.copyThermalLatexBtn = this.el.querySelector('[data-zoom-copy-thermal-latex]')!;
 
     this.bindEvents();
   }
@@ -2438,11 +2622,26 @@ export class IonZoomModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode: IonZoomViewMode = btn.dataset.zoomView === 'cog' ? 'cog' : 'voigt';
+        const raw = btn.dataset.zoomView;
+        const mode: IonZoomViewMode =
+          raw === 'cog' ? 'cog' : raw === 'thermal' ? 'thermal' : 'voigt';
         if (this.viewMode === mode) return;
         uisfx.play('select');
         this.setViewMode(mode);
       });
+    });
+
+    this.thermalPartnerSelectEl.addEventListener('change', () => {
+      this.thermalPartnerIonId = this.thermalPartnerSelectEl.value || null;
+      this.thermalHoverIdx = null;
+      uisfx.play('select');
+      this.recomputeThermalDecomposition();
+      this.syncHeaderAndTable();
+      this.draw();
+    });
+
+    this.copyThermalLatexBtn.addEventListener('click', () => {
+      void this.copyThermalLatex();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-xaxis]').forEach((btn) => {
@@ -2521,9 +2720,9 @@ export class IonZoomModal {
     const velToPixel = (l: CanvasLayout, vel: number): number =>
       l.plotX + ((vel - l.vMin) / Math.max(1e-6, l.vMax - l.vMin)) * l.plotW;
 
-    // Interactive velocity crosshair, drag-zoom, Shift+Drag / Measure caliper (Voigt mode), and CoG inspection
+    // Interactive velocity crosshair, drag-zoom, Shift+Drag / Measure caliper (Voigt mode), CoG & T/b_nt inspection
     this.canvas.addEventListener('pointerdown', (e) => {
-      if (this.viewMode === 'cog') return;
+      if (this.viewMode !== 'voigt') return;
       if (e.button !== 0 || !this.lastLayout) return;
       const rect = this.canvas.getBoundingClientRect();
       const x = e.clientX - rect.left;
@@ -2566,6 +2765,10 @@ export class IonZoomModal {
 
       if (this.viewMode === 'cog') {
         this.handleCogPointerMove(x, y);
+        return;
+      }
+      if (this.viewMode === 'thermal') {
+        this.handleThermalPointerMove(x, y);
         return;
       }
 
@@ -2674,6 +2877,14 @@ export class IonZoomModal {
         if (hadHover) this.draw();
         return;
       }
+      if (this.viewMode === 'thermal') {
+        const hadHover = this.thermalHoverIdx !== null;
+        this.thermalHoverIdx = null;
+        this.syncTableRowHighlight();
+        this.hudEl.classList.remove('visible');
+        if (hadHover) this.draw();
+        return;
+      }
       if (this.dragStartX !== null) return;
       this.hoverVel = null;
       this.hudEl.classList.remove('visible');
@@ -2682,7 +2893,7 @@ export class IonZoomModal {
     });
 
     this.canvas.addEventListener('dblclick', () => {
-      if (this.viewMode === 'cog') return;
+      if (this.viewMode !== 'voigt') return;
       if (this.zoomRange !== null) {
         this.zoomRange = null;
         this.resetZoomBtn.hidden = true;
@@ -2694,7 +2905,7 @@ export class IonZoomModal {
     this.canvas.addEventListener(
       'wheel',
       (e) => {
-        if (this.viewMode === 'cog') return;
+        if (this.viewMode !== 'voigt') return;
         if (!this.lastLayout || !this.context) return;
         e.preventDefault();
         const rect = this.canvas.getBoundingClientRect();
@@ -2826,7 +3037,11 @@ export class IonZoomModal {
     this.cogHover = null;
     this.lastCogLayout = null;
     this.cogDataset = null;
-    this.resetZoomBtn.hidden = this.viewMode === 'cog' || this.zoomRange === null;
+    this.thermalHoverIdx = null;
+    this.lastThermalLayout = null;
+    this.thermalPartnerIonId = null;
+    this.partnerFitCache.clear();
+    this.resetZoomBtn.hidden = this.viewMode !== 'voigt' || this.zoomRange === null;
     this.hoverVel = null;
     this.hoveredCompIdx = null;
     this.hudEl.classList.remove('visible');
@@ -2839,6 +3054,9 @@ export class IonZoomModal {
 
     this.syncViewModeChrome();
     this.rebuildDecompositionFromContext();
+    if (this.viewMode === 'thermal') {
+      this.recomputeThermalDecomposition();
+    }
     this.syncHeaderAndTable();
     if (this.viewMode === 'cog') {
       this.ensureCogDataForActiveIon();
@@ -2879,8 +3097,11 @@ export class IonZoomModal {
     if (!sameIon) {
       this.cogHover = null;
       this.cogDataset = null;
+      this.thermalHoverIdx = null;
+      this.thermalPartnerIonId = null;
     }
-    this.resetZoomBtn.hidden = this.viewMode === 'cog' || this.zoomRange === null;
+    this.partnerFitCache.clear();
+    this.resetZoomBtn.hidden = this.viewMode !== 'voigt' || this.zoomRange === null;
     this.fitSourceBadge =
       ctx.detailComponents && ctx.detailComponents.length > 0
         ? 'Catalog Voigt Fit'
@@ -2888,6 +3109,9 @@ export class IonZoomModal {
           ? 'Voigt Model'
           : 'LSF Profile';
     this.rebuildDecompositionFromContext();
+    if (this.viewMode === 'thermal') {
+      this.recomputeThermalDecomposition();
+    }
     this.syncHeaderAndTable();
     if (this.viewMode === 'cog') {
       this.ensureCogDataForActiveIon();
@@ -2902,6 +3126,7 @@ export class IonZoomModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.hoverVel = null;
     this.hoveredCompIdx = null;
+    this.thermalHoverIdx = null;
     this.cogHover = null;
     this.dragStartX = null;
     this.dragCurX = null;
@@ -2918,31 +3143,38 @@ export class IonZoomModal {
     this.hoverVel = null;
     this.cogHover = null;
     this.hoveredCompIdx = null;
+    this.thermalHoverIdx = null;
     this.hudEl.classList.remove('visible');
     this.syncTableRowHighlight();
     this.syncViewModeChrome();
     if (mode === 'cog') {
       this.ensureCogDataForActiveIon();
+    } else if (mode === 'thermal') {
+      this.recomputeThermalDecomposition();
     }
     this.syncHeaderAndTable();
     this.draw();
   }
 
   private syncViewModeChrome(): void {
-    const isCog = this.viewMode === 'cog';
+    const isVoigt = this.viewMode === 'voigt';
+    const isThermal = this.viewMode === 'thermal';
     this.el.querySelectorAll<HTMLButtonElement>('[data-zoom-view]').forEach((b) => {
       const active = b.dataset.zoomView === this.viewMode;
       b.classList.toggle('active', active);
       b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLElement>('[data-voigt-only]').forEach((el) => {
-      el.hidden = isCog;
+      el.hidden = !isVoigt;
     });
-    this.canvas.classList.toggle('is-measuring', !isCog && this.measureMode);
-    if (isCog) {
+    this.el.querySelectorAll<HTMLElement>('[data-thermal-only]').forEach((el) => {
+      el.hidden = !isThermal;
+    });
+    this.canvas.classList.toggle('is-measuring', isVoigt && this.measureMode);
+    if (!isVoigt) {
       this.canvas.classList.remove('is-handle-hover');
     }
-    this.resetZoomBtn.hidden = isCog || this.zoomRange === null;
+    this.resetZoomBtn.hidden = !isVoigt || this.zoomRange === null;
     this.syncCaliperReadout();
     this.syncCompareLsfReadout();
   }
@@ -2976,6 +3208,13 @@ export class IonZoomModal {
   }
 
   private syncTableRowHighlight(): void {
+    if (this.viewMode === 'thermal') {
+      this.tableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-thermal-idx]').forEach((tr) => {
+        const idx = Number(tr.dataset.thermalIdx);
+        tr.classList.toggle('is-hovered', this.thermalHoverIdx === idx);
+      });
+      return;
+    }
     this.tableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-comp-idx]').forEach((tr) => {
       const idx = Number(tr.dataset.compIdx);
       tr.classList.toggle('is-hovered', this.hoveredCompIdx === idx);
@@ -3110,6 +3349,10 @@ export class IonZoomModal {
     if (this.caliperCopyResetTimer !== null) {
       window.clearTimeout(this.caliperCopyResetTimer);
       this.caliperCopyResetTimer = null;
+    }
+    if (this.thermalCopyResetTimer !== null) {
+      window.clearTimeout(this.thermalCopyResetTimer);
+      this.thermalCopyResetTimer = null;
     }
     this.ro?.disconnect();
     this.ro = null;
@@ -3306,7 +3549,7 @@ export class IonZoomModal {
   }
 
   private syncCaliperReadout(): void {
-    if (!this.context || !this.caliperWindow || this.viewMode === 'cog') {
+    if (!this.context || !this.caliperWindow || this.viewMode !== 'voigt') {
       this.caliperBarEl.hidden = true;
       if (!this.caliperWindow) {
         this.caliperMetricsEl.textContent = '';
@@ -3402,6 +3645,10 @@ export class IonZoomModal {
 
   private async copyLatexRow(): Promise<void> {
     if (!this.context) return;
+    if (this.viewMode === 'thermal') {
+      await this.copyThermalLatex(this.copyLatexBtn);
+      return;
+    }
     const { spec, state, hostedMeta } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
@@ -3570,6 +3817,9 @@ export class IonZoomModal {
 
         this.recomputeActiveKinematics();
         this.recomputeCaliperKinematics();
+        if (this.viewMode === 'thermal') {
+          this.recomputeThermalDecomposition();
+        }
         this.syncHeaderAndTable();
         this.draw();
       } finally {
@@ -3685,6 +3935,23 @@ export class IonZoomModal {
 
     this.syncCaliperReadout();
     this.syncCompareLsfReadout();
+
+    if (this.viewMode === 'thermal') {
+      this.renderThermalTable(pal);
+      return;
+    }
+
+    this.tableTitleEl.textContent = 'Voigt Component Decomposition';
+    this.tableHeadEl.innerHTML = `
+      <tr>
+        <th>#</th>
+        <th>v<sub>cen</sub> [km/s]</th>
+        <th>b [km/s]</th>
+        <th>log<sub>10</sub> N [cm<sup>−2</sup>]</th>
+        <th>EW [mÅ]</th>
+        <th>χ²<sub>red</sub></th>
+      </tr>
+    `;
 
     this.tableMetaEl.textContent =
       this.viewMode === 'cog'
@@ -3861,7 +4128,990 @@ export class IonZoomModal {
       this.lastCogLayout = this.renderCogFigure(this.ctx, w, h, { forExport: false });
       return;
     }
+    if (this.viewMode === 'thermal') {
+      this.lastThermalLayout = this.renderThermalFigure(this.ctx, w, h, { forExport: false });
+      return;
+    }
     this.lastLayout = this.renderFigure(this.ctx, w, h, { forExport: false });
+  }
+
+  private extractComponentsForSpec(spec: IonSpectrum): ThermalComponentInput[] {
+    if (!this.context) return [];
+    const snr = Math.max(5, this.context.state.spectraControls.snr || 25);
+    const estErr = (b: number): number => Math.max(0.6, (b / snr) * 1.6);
+
+    const hosted = this.context.hostedMeta?.componentsByIonId[spec.ionId];
+    if (hosted && hosted.length > 0) {
+      return hosted.map((d, idx) => ({
+        index: idx + 1,
+        vCenter: d.v,
+        bDoppler: d.b,
+        db: d.db !== null && Number.isFinite(d.db) && d.db > 0 ? d.db : estErr(d.b),
+      }));
+    }
+
+    if (spec.ionId === this.context.spec.ionId && this.decomposed.length > 0) {
+      return this.decomposed.map((c) => ({
+        index: c.index,
+        vCenter: c.vCenter,
+        bDoppler: c.bDoppler,
+        db: c.db !== null && Number.isFinite(c.db) && c.db > 0 ? c.db : estErr(c.bDoppler),
+      }));
+    }
+
+    if (spec.components.length > 0) {
+      return spec.components.map((c, idx) => ({
+        index: idx + 1,
+        vCenter: c.vCenter,
+        bDoppler: c.bDoppler,
+        db: estErr(c.bDoppler),
+      }));
+    }
+
+    if (spec.ewMilliA > 5 && spec.velocity.length >= 16) {
+      const cacheKey = `${spec.ionId}:${spec.logNTotal.toFixed(3)}:${spec.ewMilliA.toFixed(2)}:${snr}`;
+      const cached = this.partnerFitCache.get(cacheKey);
+      if (cached) return cached;
+      // Fast O(N) absorption-trough width estimator (<0.2 ms) so partner scanning never blocks the UI thread
+      const v = spec.velocity;
+      const flux = spec.voigtFit.length === v.length
+        ? spec.voigtFit
+        : spec.intrinsic.length === v.length
+          ? spec.intrinsic
+          : spec.noisy;
+      const n = Math.min(v.length, flux.length);
+      const c = this.context.state.spectraControls;
+      const rBand = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
+      const sigLsf = (C_KMS / Math.max(300, rBand)) * FWHM_TO_SIGMA;
+      const minDepth = Math.max(0.08, 3.0 / snr);
+
+      const peaks: Array<{ idx: number; depth: number }> = [];
+      for (let i = 2; i < n - 2; i++) {
+        const d = 1 - flux[i];
+        if (d < minDepth) continue;
+        if (d >= 1 - flux[i - 1] && d >= 1 - flux[i + 1] && d >= 1 - flux[i - 2] && d >= 1 - flux[i + 2]) {
+          peaks.push({ idx: i, depth: d });
+        }
+      }
+      peaks.sort((a, b) => b.depth - a.depth);
+      const chosen: Array<{ idx: number; depth: number }> = [];
+      for (const pk of peaks) {
+        if (chosen.some((q) => Math.abs(v[q.idx] - v[pk.idx]) < 18)) continue;
+        chosen.push(pk);
+        if (chosen.length >= 6) break;
+      }
+      chosen.sort((a, b) => v[a.idx] - v[b.idx]);
+
+      const out: ThermalComponentInput[] = chosen.map((pk, idx) => {
+        const halfDepth = 0.5 * pk.depth;
+        let li = pk.idx;
+        while (li > 0 && 1 - flux[li] > halfDepth) li--;
+        let ri = pk.idx;
+        while (ri < n - 1 && 1 - flux[ri] > halfDepth) ri++;
+        const fwhm = Math.max(6, Math.abs(v[ri] - v[li]));
+        const bObs = fwhm / 1.6651092223;
+        const bDeconv = Math.sqrt(Math.max(4 * 4, bObs * bObs - 2 * sigLsf * sigLsf));
+        const bClamped = Math.min(180, Math.max(4, bDeconv));
+        return {
+          index: idx + 1,
+          vCenter: v[pk.idx],
+          bDoppler: bClamped,
+          db: estErr(bClamped),
+        };
+      });
+      this.partnerFitCache.set(cacheKey, out);
+      return out;
+    }
+
+    return [];
+  }
+
+  private recomputeThermalDecomposition(): void {
+    if (!this.context) {
+      this.thermalMatches = [];
+      return;
+    }
+    const activeSpec = this.context.spec;
+    const activeMass =
+      getIonAtomicMassAmu(activeSpec.ionId) ?? getIonAtomicMassAmu(activeSpec.label);
+    const activeComps = this.extractComponentsForSpec(activeSpec);
+
+    const candidates: Array<{
+      spec: IonSpectrum;
+      mass: number;
+      comps: ThermalComponentInput[];
+      matches: ThermalMatchedComponent[];
+    }> = [];
+
+    if (activeMass !== null) {
+      for (const candidate of this.ionList) {
+        if (candidate.ionId === activeSpec.ionId) continue;
+        const cMass = getIonAtomicMassAmu(candidate.ionId) ?? getIonAtomicMassAmu(candidate.label);
+        if (cMass === null || Math.abs(cMass - activeMass) <= 1e-6) continue;
+        const comps = this.extractComponentsForSpec(candidate);
+        const matches = matchAndDecomposeComponents(activeComps, activeMass, comps, cMass, 20);
+        candidates.push({ spec: candidate, mass: cMass, comps, matches });
+      }
+    }
+
+    // Choose default partner when unset or no longer valid
+    let chosen = candidates.find((c) => c.spec.ionId === this.thermalPartnerIonId) ?? null;
+    if (!chosen && candidates.length > 0 && activeMass !== null) {
+      if (activeMass > 2.0) {
+        // Metal active ion -> default to HI 1216 when available (or best-matched partner if HI has 0 matches)
+        const hiCand = candidates.find((c) => c.mass < 2.0) ?? null;
+        const bestAny = candidates.slice().sort((a, b) => {
+          if (b.matches.length !== a.matches.length) return b.matches.length - a.matches.length;
+          const ratioA = Math.max(activeMass / a.mass, a.mass / activeMass);
+          const ratioB = Math.max(activeMass / b.mass, b.mass / activeMass);
+          return ratioB - ratioA;
+        })[0];
+        chosen = hiCand && (hiCand.matches.length > 0 || (bestAny?.matches.length ?? 0) === 0)
+          ? hiCand
+          : bestAny;
+      } else {
+        // HI active ion -> pick metal with most matched components, breaking ties by CIV / OVI / MgII / SiIV preference
+        const prefRank = (ionId: string): number => {
+          const idx = PREFERRED_METAL_PARTNERS.indexOf(ionId);
+          return idx >= 0 ? idx : 999;
+        };
+        chosen = candidates.slice().sort((a, b) => {
+          if (b.matches.length !== a.matches.length) return b.matches.length - a.matches.length;
+          return prefRank(a.spec.ionId) - prefRank(b.spec.ionId);
+        })[0];
+      }
+      this.thermalPartnerIonId = chosen?.spec.ionId ?? null;
+    }
+
+    // Populate partner selector dropdown
+    if (candidates.length === 0) {
+      this.thermalPartnerSelectEl.innerHTML = '<option value="">No partner ions</option>';
+      this.thermalPartnerSelectEl.disabled = true;
+      this.thermalPartnerPickerEl.classList.remove('is-active');
+    } else {
+      this.thermalPartnerSelectEl.disabled = false;
+      this.thermalPartnerSelectEl.innerHTML = candidates
+        .map((c) => {
+          const cnt = c.matches.length;
+          const sel = chosen && c.spec.ionId === chosen.spec.ionId ? ' selected' : '';
+          return `<option value="${c.spec.ionId}"${sel}>${c.spec.label} (${cnt})</option>`;
+        })
+        .join('');
+      if (chosen) {
+        this.thermalPartnerSelectEl.value = chosen.spec.ionId;
+      }
+      this.thermalPartnerPickerEl.classList.toggle('is-active', Boolean(chosen));
+    }
+
+    if (!chosen || activeMass === null) {
+      this.thermalMatches = [];
+      this.thermalLightLabel = activeSpec.label;
+      this.thermalHeavyLabel = 'Partner';
+      this.thermalLightMass = activeMass ?? 1.00794;
+      this.thermalHeavyMass = 12.011;
+      return;
+    }
+
+    const activeIsLight = activeMass < chosen.mass;
+    this.thermalLightLabel = activeIsLight ? activeSpec.label : chosen.spec.label;
+    this.thermalHeavyLabel = activeIsLight ? chosen.spec.label : activeSpec.label;
+    this.thermalLightMass = activeIsLight ? activeMass : chosen.mass;
+    this.thermalHeavyMass = activeIsLight ? chosen.mass : activeMass;
+    this.thermalMatches = chosen.matches;
+
+    // Non-blocking sync with authoritative Rust POST /api/kinematics/thermal-decomp endpoint
+    if (chosen.matches.length > 0) {
+      this.syncThermalDecompWithRust(chosen.matches);
+    }
+  }
+
+  private syncThermalDecompWithRust(matches: ReadonlyArray<ThermalMatchedComponent>): void {
+    const token = ++this.thermalFetchToken;
+    const payload = {
+      pairs: matches.map((m) => ({
+        ion_light: this.thermalLightLabel,
+        ion_heavy: this.thermalHeavyLabel,
+        mass_light_amu: this.thermalLightMass,
+        mass_heavy_amu: this.thermalHeavyMass,
+        b_light_kms: m.bLightKms,
+        err_b_light_kms: m.errBLightKms,
+        b_heavy_kms: m.bHeavyKms,
+        err_b_heavy_kms: m.errBHeavyKms,
+        v_cen_kms: m.vCenKms,
+        dv_kms: m.dvKms,
+      })),
+    };
+
+    void fetch(`${API_BASE}/api/kinematics/thermal-decomp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (
+          token !== this.thermalFetchToken ||
+          !this.openState ||
+          this.viewMode !== 'thermal' ||
+          !data ||
+          !Array.isArray(data.results) ||
+          data.results.length !== this.thermalMatches.length
+        ) {
+          return;
+        }
+        let changed = false;
+        for (let i = 0; i < data.results.length; i++) {
+          const r = data.results[i];
+          if (!r || typeof r.regime !== 'string') continue;
+          const prev = this.thermalMatches[i].decomp;
+          const next = {
+            temperatureK: typeof r.temperature_k === 'number' ? r.temperature_k : null,
+            logTK: typeof r.log_t_k === 'number' ? r.log_t_k : null,
+            errLogT: typeof r.err_log_t === 'number' ? r.err_log_t : null,
+            bThLightKms: typeof r.b_th_light_kms === 'number' ? r.b_th_light_kms : 0,
+            bThHeavyKms: typeof r.b_th_heavy_kms === 'number' ? r.b_th_heavy_kms : 0,
+            bNtKms: typeof r.b_nt_kms === 'number' ? r.b_nt_kms : null,
+            errBNtKms: typeof r.err_b_nt_kms === 'number' ? r.err_b_nt_kms : null,
+            fThermal: typeof r.f_thermal === 'number' ? r.f_thermal : 0,
+            regime: r.regime as ThermalRegime,
+            isUpperLimitT: Boolean(r.is_upper_limit_t),
+            massLightAmu: typeof r.mass_light_amu === 'number' ? r.mass_light_amu : prev.massLightAmu,
+            massHeavyAmu: typeof r.mass_heavy_amu === 'number' ? r.mass_heavy_amu : prev.massHeavyAmu,
+          };
+          if (
+            prev.regime !== next.regime ||
+            Math.abs((prev.logTK ?? 0) - (next.logTK ?? 0)) > 1e-6 ||
+            Math.abs((prev.bNtKms ?? 0) - (next.bNtKms ?? 0)) > 1e-6
+          ) {
+            this.thermalMatches[i] = { ...this.thermalMatches[i], decomp: next };
+            changed = true;
+          }
+        }
+        if (changed) {
+          this.syncHeaderAndTable();
+          this.draw();
+        }
+      })
+      .catch(() => {
+        // Offline / client-only fallback is already exact
+      });
+  }
+
+  private renderThermalTable(pal: ZoomPalette): void {
+    const lightShort = this.thermalLightLabel.split(/\s+/)[0] || 'light';
+    const heavyShort = this.thermalHeavyLabel.split(/\s+/)[0] || 'heavy';
+    this.tableTitleEl.textContent = `Cloud Thermometer (${this.thermalLightLabel} + ${this.thermalHeavyLabel})`;
+
+    const nMatch = this.thermalMatches.length;
+    this.tableMetaEl.textContent =
+      nMatch > 0
+        ? `${nMatch} velocity-matched ${nMatch === 1 ? 'pair' : 'pairs'} (|Δv| <= 20 km/s) — hover row or point to inspect`
+        : `No velocity-matched pairs within |Δv| <= 20 km/s — pick another partner ion`;
+
+    this.tableHeadEl.innerHTML = `
+      <tr>
+        <th>#</th>
+        <th>v<sub>cen</sub> [km/s]</th>
+        <th>Δv</th>
+        <th>b<sub>${lightShort}</sub> [km/s]</th>
+        <th>b<sub>${heavyShort}</sub> [km/s]</th>
+        <th>log<sub>10</sub> T [K]</th>
+        <th>b<sub>nt</sub> [km/s]</th>
+        <th>Regime</th>
+      </tr>
+    `;
+
+    this.copyThermalLatexBtn.disabled = nMatch === 0;
+
+    if (nMatch === 0) {
+      this.tableBodyEl.innerHTML = `
+        <tr>
+          <td colspan="8" style="text-align:center;color:var(--text-muted);padding:12px 8px;">
+            No velocity-matched Voigt components within |Δv| &le; 20 km/s between <strong>${this.thermalLightLabel}</strong> and <strong>${this.thermalHeavyLabel}</strong>. Try selecting another partner ion in the toolbar above.
+          </td>
+        </tr>
+      `;
+      this.tableFootEl.innerHTML = `
+        <tr>
+          <td>Matched (0)</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+          <td>—</td>
+        </tr>
+      `;
+      return;
+    }
+
+    const regimeClass = (r: ThermalRegime): string => {
+      switch (r) {
+        case 'thermally_dominated':
+          return 'is-thermal';
+        case 'mixed':
+          return 'is-mixed';
+        case 'turbulence_dominated':
+          return 'is-turbulent';
+        case 'upper_limit_thermal':
+          return 'is-upper';
+        case 'multiphase_unresolved':
+          return 'is-multiphase';
+      }
+    };
+
+    this.tableBodyEl.innerHTML = this.thermalMatches
+      .map((m, idx) => {
+        const col = pal.compColors[idx % pal.compColors.length];
+        const vStr = `${m.vCenKms >= 0 ? '+' : ''}${m.vCenKms.toFixed(1)}`;
+        const dvStr = `${m.dvKms >= 0 ? '+' : ''}${m.dvKms.toFixed(1)}`;
+        const blStr = m.hasErrLight
+          ? `${m.bLightKms.toFixed(1)} ± ${m.errBLightKms.toFixed(1)}`
+          : m.bLightKms.toFixed(1);
+        const bhStr = m.hasErrHeavy
+          ? `${m.bHeavyKms.toFixed(1)} ± ${m.errBHeavyKms.toFixed(1)}`
+          : m.bHeavyKms.toFixed(1);
+        const d = m.decomp;
+        let logTStr = '—';
+        if (d.logTK !== null && Number.isFinite(d.logTK)) {
+          if (d.isUpperLimitT) {
+            logTStr = `&lt; ${d.logTK.toFixed(2)}`;
+          } else if (d.errLogT !== null && d.errLogT > 0) {
+            logTStr = `${d.logTK.toFixed(2)} ± ${d.errLogT.toFixed(2)}`;
+          } else {
+            logTStr = d.logTK.toFixed(2);
+          }
+        }
+        let bNtStr = '—';
+        if (d.bNtKms !== null && Number.isFinite(d.bNtKms)) {
+          if (d.isUpperLimitT) {
+            bNtStr = '0.0';
+          } else if (d.errBNtKms !== null && d.errBNtKms > 0) {
+            bNtStr = `${d.bNtKms.toFixed(1)} ± ${d.errBNtKms.toFixed(1)}`;
+          } else {
+            bNtStr = d.bNtKms.toFixed(1);
+          }
+        }
+        const regLabel = formatThermalRegimeLabel(d.regime);
+        const regCls = regimeClass(d.regime);
+        return `
+          <tr data-thermal-idx="${idx}">
+            <td><span class="ion-comp-swatch" style="color:${col};"></span>#${m.index}</td>
+            <td>${vStr}</td>
+            <td>${dvStr}</td>
+            <td>${blStr}</td>
+            <td>${bhStr}</td>
+            <td>${logTStr}</td>
+            <td>${bNtStr}</td>
+            <td><span class="ion-thermal-regime-pill ${regCls}">${regLabel}</span></td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    // Median summary across physically resolved components (excluding multiphase_unresolved)
+    const validLogT = this.thermalMatches
+      .filter((m) => !m.decomp.isUpperLimitT && m.decomp.logTK !== null)
+      .map((m) => m.decomp.logTK as number)
+      .sort((a, b) => a - b);
+    const validBNt = this.thermalMatches
+      .filter((m) => !m.decomp.isUpperLimitT && m.decomp.bNtKms !== null)
+      .map((m) => m.decomp.bNtKms as number)
+      .sort((a, b) => a - b);
+    const medianOf = (arr: number[]): number | null => {
+      if (arr.length === 0) return null;
+      const mid = Math.floor(arr.length / 2);
+      return arr.length % 2 === 1 ? arr[mid] : 0.5 * (arr[mid - 1] + arr[mid]);
+    };
+    const medLogT = medianOf(validLogT);
+    const medBNt = medianOf(validBNt);
+    const resolvedCount = validLogT.length;
+    const meanLight =
+      this.thermalMatches.reduce((acc, m) => acc + m.bLightKms, 0) / Math.max(1, nMatch);
+    const meanHeavy =
+      this.thermalMatches.reduce((acc, m) => acc + m.bHeavyKms, 0) / Math.max(1, nMatch);
+
+    this.tableFootEl.innerHTML = `
+      <tr>
+        <td>Median (${resolvedCount}/${nMatch})</td>
+        <td>—</td>
+        <td>—</td>
+        <td>${meanLight.toFixed(1)}</td>
+        <td>${meanHeavy.toFixed(1)}</td>
+        <td>${medLogT !== null ? medLogT.toFixed(2) : '—'}</td>
+        <td>${medBNt !== null ? medBNt.toFixed(1) : '—'}</td>
+        <td>${resolvedCount > 0 ? `${resolvedCount} resolved` : 'Unresolved'}</td>
+      </tr>
+    `;
+
+    this.tableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-thermal-idx]').forEach((tr) => {
+      const idx = Number(tr.dataset.thermalIdx);
+      tr.addEventListener('pointerenter', () => {
+        this.thermalHoverIdx = idx;
+        tr.classList.add('is-hovered');
+        this.draw();
+      });
+      tr.addEventListener('pointerleave', () => {
+        if (this.thermalHoverIdx === idx) this.thermalHoverIdx = null;
+        tr.classList.remove('is-hovered');
+        this.draw();
+      });
+    });
+  }
+
+  private async copyThermalLatex(targetBtn?: HTMLButtonElement): Promise<void> {
+    if (!this.context || this.thermalMatches.length === 0) return;
+    const { state, hostedMeta } = this.context;
+    const bounds = getPhysicalRayBounds(state.activeObject);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const bKpc =
+      hostedMeta && Number.isFinite(hostedMeta.bKpc) ? hostedMeta.bKpc : physB * bounds.toKpc;
+
+    const latex = formatThermalDecompLatex(
+      {
+        haloLabel: state.activeObject.name,
+        suite: state.activeObject.suite,
+        bKpc,
+      },
+      this.thermalLightLabel,
+      this.thermalHeavyLabel,
+      this.thermalMatches,
+    );
+
+    uisfx.play('click');
+    await copyTextToClipboard(latex);
+
+    const btn = targetBtn ?? this.copyThermalLatexBtn;
+    const idleText = btn === this.copyLatexBtn ? 'LaTeX' : 'Copy LaTeX';
+    btn.textContent = 'Copied ✓';
+    btn.classList.add('active');
+    if (this.thermalCopyResetTimer !== null) window.clearTimeout(this.thermalCopyResetTimer);
+    this.thermalCopyResetTimer = window.setTimeout(() => {
+      this.thermalCopyResetTimer = null;
+      btn.textContent = idleText;
+      btn.classList.remove('active');
+    }, 1800);
+  }
+
+  private handleThermalPointerMove(x: number, y: number): void {
+    const layout = this.lastThermalLayout;
+    if (!layout) return;
+    const inPlot =
+      x >= layout.plotX &&
+      x <= layout.plotX + layout.plotW &&
+      y >= layout.plotY &&
+      y <= layout.plotY + layout.plotH;
+    if (!inPlot) {
+      if (this.thermalHoverIdx !== null) {
+        this.thermalHoverIdx = null;
+        this.syncTableRowHighlight();
+        this.draw();
+      }
+      return;
+    }
+
+    let bestIdx: number | null = null;
+    let bestD2 = 18 * 18;
+    for (let i = 0; i < layout.pts.length; i++) {
+      const dx = layout.pts[i].sx - x;
+      const dy = layout.pts[i].sy - y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD2) {
+        bestD2 = d2;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx !== this.thermalHoverIdx) {
+      this.thermalHoverIdx = bestIdx;
+      this.syncTableRowHighlight();
+      this.draw();
+    }
+  }
+
+  private renderThermalFigure(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    opts: { forExport: boolean },
+  ): ThermalCanvasLayout {
+    const context = this.context!;
+    const { state } = context;
+    const pal = readZoomPalette(store.get().theme === 'light');
+    const m1 = Math.max(0.5, this.thermalLightMass);
+    const m2 = Math.max(m1 + 0.1, this.thermalHeavyMass);
+    const thermalSlope = Math.sqrt(m1 / m2);
+
+    // Determine clean axis range [0, bMax] covering all points + error bars + iso-T curves up to 10^5.5 K
+    let maxDataB = 0;
+    for (const m of this.thermalMatches) {
+      maxDataB = Math.max(
+        maxDataB,
+        m.bLightKms + (m.hasErrLight ? m.errBLightKms : 0),
+        m.bHeavyKms + (m.hasErrHeavy ? m.errBHeavyKms : 0),
+      );
+    }
+    const bLightAt55 = Math.sqrt((TWO_KB_OVER_MP_KMS2_PER_K * Math.pow(10, 5.5)) / m1);
+    const minSpan = Math.min(90, Math.max(45, Math.ceil((bLightAt55 * 1.15) / 10) * 10));
+    const bMax = Math.max(minSpan, Math.ceil((maxDataB * 1.25) / 10) * 10);
+    const xMax = bMax;
+    const yMax = bMax;
+
+    const topHeaderH = opts.forExport ? 42 : 0;
+    const footerH = opts.forExport ? 26 : 0;
+    const pad = { top: 14 + topHeaderH, right: 26, bottom: 46 + footerH, left: 64 };
+    const plotX = pad.left;
+    const plotY = pad.top;
+    const plotW = Math.max(140, w - pad.left - pad.right);
+    const plotH = Math.max(140, h - pad.top - pad.bottom);
+
+    const mapX = (bx: number) => plotX + (bx / Math.max(1e-6, xMax)) * plotW;
+    const mapY = (by: number) => plotY + (1 - by / Math.max(1e-6, yMax)) * plotH;
+
+    // Clear canvas
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = pal.canvasBg;
+    ctx.fillRect(0, 0, w, h);
+
+    if (opts.forExport) {
+      const cleanSource = (context.sourceLabel || '').replace(/\s*[\u00b7\u2022]\s*/g, ' / ');
+      ctx.font = `600 14px ${UI_SANS}`;
+      ctx.fillStyle = pal.textPrimary;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        `Thermal vs. Non-Thermal Cloud Thermometer (${this.thermalLightLabel} + ${this.thermalHeavyLabel})`,
+        plotX,
+        22,
+      );
+      ctx.font = `500 12px ${UI_MONO}`;
+      ctx.fillStyle = pal.textSecondary;
+      ctx.textAlign = 'right';
+      ctx.fillText(`${state.activeObject.name}   ${this.formatImpactForContext()}`, plotX + plotW, 22);
+
+      ctx.font = `500 11.5px ${UI_MONO}`;
+      ctx.fillStyle = pal.textMuted;
+      ctx.textAlign = 'left';
+      ctx.fillText(
+        `Matched = ${this.thermalMatches.length}   m_light = ${m1.toFixed(3)} amu   m_heavy = ${m2.toFixed(3)} amu`,
+        plotX,
+        h - 11,
+      );
+      ctx.textAlign = 'right';
+      ctx.fillText(`Cosmic Gas Studio — ${cleanSource}`, plotX + plotW, h - 11);
+    }
+
+    // Plot card frame
+    ctx.fillStyle = pal.panelBg;
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(plotX, plotY, plotW, plotH, 8);
+    ctx.fill();
+    ctx.stroke();
+
+    // Clipped plot interior
+    ctx.save();
+    ctx.beginPath();
+    ctx.roundRect(plotX + 1, plotY + 1, plotW - 2, plotH - 2, 7);
+    ctx.clip();
+
+    // 1. Shaded physical boundary regions
+    // Above pure-turbulent diagonal (b_heavy > b_light): Multiphase / Unresolved Blend
+    ctx.fillStyle = pal.isLight ? 'rgba(220, 38, 38, 0.055)' : 'rgba(251, 113, 133, 0.068)';
+    ctx.beginPath();
+    ctx.moveTo(mapX(0), mapY(0));
+    ctx.lineTo(mapX(0), mapY(yMax));
+    ctx.lineTo(mapX(xMax), mapY(yMax));
+    ctx.closePath();
+    ctx.fill();
+
+    // Below pure-thermal line (b_nt^2 < 0): Thermal Upper Limit zone
+    const yThermEdge = Math.min(yMax, xMax * thermalSlope);
+    ctx.fillStyle = pal.isLight ? 'rgba(180, 83, 9, 0.055)' : 'rgba(245, 158, 11, 0.068)';
+    ctx.beginPath();
+    ctx.moveTo(mapX(0), mapY(0));
+    ctx.lineTo(mapX(xMax), mapY(0));
+    ctx.lineTo(mapX(xMax), mapY(yThermEdge));
+    ctx.closePath();
+    ctx.fill();
+
+    // 2. Coordinate gridlines
+    const tickStep = bMax <= 60 ? 10 : bMax <= 140 ? 20 : 40;
+    const ticks: number[] = [];
+    for (let t = 0; t <= bMax + 1e-6; t += tickStep) {
+      ticks.push(Math.round(t));
+    }
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const tk of ticks) {
+      if (tk <= 0) continue;
+      const gx = Math.round(mapX(tk)) + 0.5;
+      ctx.moveTo(gx, plotY);
+      ctx.lineTo(gx, plotY + plotH);
+      const gy = Math.round(mapY(tk)) + 0.5;
+      ctx.moveTo(plotX, gy);
+      ctx.lineTo(plotX + plotW, gy);
+    }
+    ctx.stroke();
+
+    // 3. Dashed iso-temperature hyperbolae (T = 10^4, 10^4.5, 10^5, 10^5.5 K)
+    const invMDiff = 1 / m1 - 1 / m2;
+    const isoColors = pal.isLight
+      ? ['#0284c7', '#0d9488', '#b45309', '#c2410c']
+      : ['#38bdf8', '#2dd4bf', '#f0b94b', '#fb923c'];
+
+    const drawSupLabel = (
+      textPrefix: string,
+      sup: string,
+      suffix: string,
+      cx: number,
+      cy: number,
+      color: string,
+    ) => {
+      ctx.save();
+      ctx.font = `600 10px ${UI_MONO}`;
+      const wPre = ctx.measureText(textPrefix).width;
+      const wSuf = ctx.measureText(suffix).width;
+      ctx.font = `600 8px ${UI_MONO}`;
+      const wSup = ctx.measureText(sup).width;
+      const totalW = wPre + wSup + wSuf;
+      const pillW = Math.ceil(totalW) + 10;
+      const pillH = 16;
+      const px = Math.max(plotX + 6, Math.min(plotX + plotW - pillW - 6, cx - pillW * 0.5));
+      const py = Math.max(plotY + 6, Math.min(plotY + plotH - pillH - 6, cy - pillH * 0.5));
+
+      ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.92)' : 'rgba(13,15,22,0.88)';
+      ctx.strokeStyle = pal.borderHairline;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(px, py, pillW, pillH, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = color;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const baseX = px + 5;
+      const midY = py + pillH * 0.5 + 1;
+      ctx.font = `600 10px ${UI_MONO}`;
+      ctx.fillText(textPrefix, baseX, midY);
+      ctx.font = `600 8px ${UI_MONO}`;
+      ctx.fillText(sup, baseX + wPre, midY - 3.5);
+      ctx.font = `600 10px ${UI_MONO}`;
+      ctx.fillText(suffix, baseX + wPre + wSup, midY);
+      ctx.restore();
+    };
+
+    for (let ti = 0; ti < THERMAL_ISO_LOG_T.length; ti++) {
+      const logT = THERMAL_ISO_LOG_T[ti];
+      const tempK = Math.pow(10, logT);
+      const b1Start = Math.sqrt((TWO_KB_OVER_MP_KMS2_PER_K * tempK) / m1);
+      if (b1Start >= xMax * 0.99) continue;
+
+      const deltaBSq = TWO_KB_OVER_MP_KMS2_PER_K * tempK * invMDiff;
+      const col = isoColors[ti % isoColors.length];
+
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = pal.isLight ? 0.78 : 0.76;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      const nSteps = 96;
+      let labelX = 0;
+      let labelY = 0;
+      let hasLabelAnchor = false;
+      for (let s = 0; s <= nSteps; s++) {
+        // Quadratic parameter spacing puts fine resolution right at the pure-thermal root
+        const u = s / nSteps;
+        const bl = b1Start + (xMax - b1Start) * u * u;
+        const bh = Math.sqrt(Math.max(0, bl * bl - deltaBSq));
+        const sx = mapX(bl);
+        const sy = mapY(bh);
+        if (s === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+        if (!hasLabelAnchor && u >= 0.42 && sx <= plotX + plotW - 34 && sy >= plotY + 26) {
+          labelX = sx;
+          labelY = sy;
+          hasLabelAnchor = true;
+        }
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      if (hasLabelAnchor) {
+        const supText = Number.isInteger(logT) ? String(logT) : logT.toFixed(1);
+        drawSupLabel('10', supText, ' K', labelX, labelY, col);
+      }
+    }
+
+    // 4. Pure-turbulent diagonal (b_light = b_heavy)
+    ctx.save();
+    ctx.strokeStyle = pal.isLight ? 'rgba(71, 85, 105, 0.78)' : 'rgba(148, 163, 184, 0.74)';
+    ctx.lineWidth = 1.65;
+    ctx.beginPath();
+    ctx.moveTo(mapX(0), mapY(0));
+    ctx.lineTo(mapX(xMax), mapY(yMax));
+    ctx.stroke();
+
+    // Pure-thermal line (b_nt = 0, b_heavy = b_light * sqrt(m_light / m_heavy))
+    ctx.strokeStyle = pal.gold;
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    ctx.moveTo(mapX(0), mapY(0));
+    ctx.lineTo(mapX(xMax), mapY(yThermEdge));
+    ctx.stroke();
+    ctx.restore();
+
+    // Clean corner region annotations
+    ctx.save();
+    ctx.font = `600 10.5px ${UI_SANS}`;
+    ctx.textBaseline = 'middle';
+
+    // Top-left: Multiphase / Unresolved Blend badge
+    const mpLabel = 'Multiphase / Blend (b_heavy > b_light)';
+    const mpW = Math.ceil(ctx.measureText(mpLabel).width) + 14;
+    ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.88)' : 'rgba(13,15,22,0.82)';
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(plotX + 10, plotY + 9, mpW, 20, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = pal.outlierDot;
+    ctx.textAlign = 'left';
+    ctx.fillText(mpLabel, plotX + 17, plotY + 19.5);
+
+    // Bottom-right: Pure Thermal line badge
+    const ptLabel = 'Pure Thermal (b_nt = 0)';
+    const ptW = Math.ceil(ctx.measureText(ptLabel).width) + 14;
+    const ptX = plotX + plotW - ptW - 10;
+    const ptY = plotY + plotH - 29;
+    ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.90)' : 'rgba(13,15,22,0.84)';
+    ctx.strokeStyle = pal.accentBorder;
+    ctx.beginPath();
+    ctx.roundRect(ptX, ptY, ptW, 20, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = pal.accentText;
+    ctx.textAlign = 'left';
+    ctx.fillText(ptLabel, ptX + 7, ptY + 10.5);
+
+    // Diagonal Pure Turbulent pill near upper-mid
+    const turbLabel = 'Pure Turbulent (b_light = b_heavy)';
+    const turbW = Math.ceil(ctx.measureText(turbLabel).width) + 14;
+    const turbX = Math.max(
+      plotX + mpW + 18,
+      Math.min(plotX + plotW - turbW - 10, mapX(xMax * 0.56) - turbW * 0.5),
+    );
+    const turbY = Math.max(plotY + 9, Math.min(plotY + plotH - 60, mapY(yMax * 0.78)));
+    ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.88)' : 'rgba(13,15,22,0.82)';
+    ctx.strokeStyle = pal.borderHairline;
+    ctx.beginPath();
+    ctx.roundRect(turbX, turbY, turbW, 20, 5);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = pal.textSecondary;
+    ctx.fillText(turbLabel, turbX + 7, turbY + 10.5);
+    ctx.restore();
+
+    // 5. Plot velocity-matched components with error crosses
+    const pts: ThermalPlotPoint[] = [];
+    for (let i = 0; i < this.thermalMatches.length; i++) {
+      const m = this.thermalMatches[i];
+      const sx = mapX(m.bLightKms);
+      const sy = mapY(m.bHeavyKms);
+      const color = pal.compColors[i % pal.compColors.length];
+      pts.push({ match: m, sx, sy, color });
+    }
+
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      const m = pt.match;
+      const isHi = this.thermalHoverIdx === i;
+      const isDim = this.thermalHoverIdx !== null && !isHi;
+      const radius = isHi ? 9.5 : 7.5;
+
+      ctx.save();
+      ctx.globalAlpha = isDim ? 0.34 : 1.0;
+
+      // Error cross (± err_b_light, ± err_b_heavy)
+      ctx.strokeStyle = pt.color;
+      ctx.lineWidth = isHi ? 1.9 : 1.45;
+      ctx.beginPath();
+      if (m.hasErrLight && m.errBLightKms > 0) {
+        const ex0 = mapX(Math.max(0, m.bLightKms - m.errBLightKms));
+        const ex1 = mapX(Math.min(xMax, m.bLightKms + m.errBLightKms));
+        ctx.moveTo(ex0, pt.sy);
+        ctx.lineTo(ex1, pt.sy);
+        ctx.moveTo(ex0, pt.sy - 3.5);
+        ctx.lineTo(ex0, pt.sy + 3.5);
+        ctx.moveTo(ex1, pt.sy - 3.5);
+        ctx.lineTo(ex1, pt.sy + 3.5);
+      }
+      if (m.hasErrHeavy && m.errBHeavyKms > 0) {
+        const ey0 = mapY(Math.min(yMax, m.bHeavyKms + m.errBHeavyKms));
+        const ey1 = mapY(Math.max(0, m.bHeavyKms - m.errBHeavyKms));
+        ctx.moveTo(pt.sx, ey0);
+        ctx.lineTo(pt.sx, ey1);
+        ctx.moveTo(pt.sx - 3.5, ey0);
+        ctx.lineTo(pt.sx + 3.5, ey0);
+        ctx.moveTo(pt.sx - 3.5, ey1);
+        ctx.lineTo(pt.sx + 3.5, ey1);
+      }
+      ctx.stroke();
+
+      if (isHi) {
+        ctx.strokeStyle = pt.color;
+        ctx.lineWidth = 2;
+        ctx.globalAlpha = 0.42;
+        ctx.beginPath();
+        ctx.arc(pt.sx, pt.sy, radius + 4.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1.0;
+      }
+
+      ctx.fillStyle = pt.color;
+      ctx.strokeStyle = pal.panelBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(pt.sx, pt.sy, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.font = `700 ${isHi ? 10.5 : 9.5}px ${UI_MONO}`;
+      ctx.fillStyle = pal.isLight ? '#ffffff' : '#090a0d';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(m.index), pt.sx, pt.sy + 0.5);
+      ctx.restore();
+    }
+
+    // Empty-state notice inside plot if 0 matched components
+    if (pts.length === 0) {
+      const msg = `No matched components within |Δv| <= 20 km/s for ${this.thermalLightLabel} + ${this.thermalHeavyLabel}`;
+      ctx.save();
+      ctx.font = `500 12px ${UI_SANS}`;
+      const tw = Math.ceil(ctx.measureText(msg).width) + 24;
+      const bh = 32;
+      const bx = plotX + (plotW - tw) * 0.5;
+      const by = plotY + (plotH - bh) * 0.5;
+      ctx.fillStyle = pal.cogTooltipBg;
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, tw, bh, 7);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = pal.textSecondary;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(msg, plotX + plotW * 0.5, by + bh * 0.5 + 0.5);
+      ctx.restore();
+    }
+
+    // 6. Floating hover tooltip for active component
+    if (!opts.forExport && this.thermalHoverIdx !== null && pts[this.thermalHoverIdx]) {
+      const pt = pts[this.thermalHoverIdx];
+      const m = pt.match;
+      const d = m.decomp;
+      const logTStr =
+        d.logTK !== null
+          ? d.isUpperLimitT
+            ? `< ${d.logTK.toFixed(2)} K`
+            : `${d.logTK.toFixed(2)}${d.errLogT ? ` ± ${d.errLogT.toFixed(2)}` : ''} K`
+          : 'Unresolved';
+      const bNtStr =
+        d.bNtKms !== null
+          ? d.isUpperLimitT
+            ? '0.0 km/s'
+            : `${d.bNtKms.toFixed(1)}${d.errBNtKms ? ` ± ${d.errBNtKms.toFixed(1)}` : ''} km/s`
+          : 'Unresolved';
+      const tipLines = [
+        `#${m.index}   v_cen = ${m.vCenKms >= 0 ? '+' : ''}${m.vCenKms.toFixed(1)} km/s   Δv = ${m.dvKms >= 0 ? '+' : ''}${m.dvKms.toFixed(1)} km/s`,
+        `b_light = ${m.bLightKms.toFixed(1)} km/s   b_heavy = ${m.bHeavyKms.toFixed(1)} km/s`,
+        `log10 T = ${logTStr}   b_nt = ${bNtStr}`,
+        `Regime: ${formatThermalRegimeLabel(d.regime)}   f_th = ${(d.fThermal * 100).toFixed(0)}%`,
+      ];
+
+      ctx.save();
+      ctx.font = `500 11px ${UI_MONO}`;
+      let maxW = 0;
+      for (const line of tipLines) {
+        maxW = Math.max(maxW, ctx.measureText(line).width);
+      }
+      const boxW = Math.ceil(maxW) + 20;
+      const lineH = 16;
+      const boxH = tipLines.length * lineH + 14;
+      let tx = pt.sx + 16;
+      if (tx + boxW > plotX + plotW - 8) tx = pt.sx - boxW - 16;
+      tx = Math.max(plotX + 8, Math.min(plotX + plotW - boxW - 8, tx));
+      let ty = pt.sy - boxH * 0.5;
+      ty = Math.max(plotY + 34, Math.min(plotY + plotH - boxH - 8, ty));
+
+      ctx.fillStyle = pal.cogTooltipBg;
+      ctx.strokeStyle = pt.color;
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.roundRect(tx, ty, boxW, boxH, 7);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      for (let li = 0; li < tipLines.length; li++) {
+        ctx.fillStyle = li === 0 ? pal.textPrimary : pal.textSecondary;
+        ctx.font = li === 0 ? `600 11px ${UI_MONO}` : `500 11px ${UI_MONO}`;
+        ctx.fillText(tipLines[li], tx + 10, ty + 14 + li * lineH);
+      }
+      ctx.restore();
+    }
+
+    ctx.restore(); // end plot clip
+
+    // 7. Axes, ticks & titles
+    ctx.font = `500 11.5px ${UI_MONO}`;
+    ctx.fillStyle = pal.textMuted;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (const tk of ticks) {
+      ctx.fillText(String(tk), plotX - 8, mapY(tk));
+    }
+
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (const tk of ticks) {
+      ctx.fillText(String(tk), mapX(tk), plotY + plotH + 7);
+    }
+
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(
+      `Light Ion Doppler Width b(${this.thermalLightLabel}) [km/s]`,
+      plotX + plotW * 0.5,
+      plotY + plotH + 24,
+    );
+
+    ctx.save();
+    ctx.translate(16, plotY + plotH * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `500 12px ${UI_SANS}`;
+    ctx.fillStyle = pal.textSecondary;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`Heavy Ion b(${this.thermalHeavyLabel}) [km/s]`, 0, 0);
+    ctx.restore();
+
+    ctx.restore();
+
+    return { w, h, plotX, plotY, plotW, plotH, xMax, yMax, pts };
   }
 
   private computeEffectiveB(): number {
@@ -5650,13 +6900,20 @@ export class IonZoomModal {
     offCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     if (this.viewMode === 'cog') {
       this.renderCogFigure(offCtx, logicalW, logicalH, { forExport: true });
+    } else if (this.viewMode === 'thermal') {
+      this.renderThermalFigure(offCtx, logicalW, logicalH, { forExport: true });
     } else {
       this.renderFigure(offCtx, logicalW, logicalH, { forExport: true });
     }
 
     const safeObj = this.context.state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeIon = this.context.spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const suffix = this.viewMode === 'cog' ? 'cog' : 'voigt';
+    const suffix =
+      this.viewMode === 'cog'
+        ? 'cog'
+        : this.viewMode === 'thermal'
+          ? 'thermal_decomp'
+          : 'voigt';
     const url = offscreen.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = url;

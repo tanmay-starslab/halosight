@@ -687,3 +687,423 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   }
 }
+
+// ============================================================================
+// Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition (T & b_nt)
+// ============================================================================
+
+/** Exact physical constant 2 k_B / m_p in km^2 s^-2 K^-1 (matching cgs-core). */
+export const TWO_KB_OVER_MP_KMS2_PER_K = 0.01650378;
+
+/** Exact atomic masses [amu] for all 16 studio ions and standard UV/EUV/X-ray species. */
+export const ION_ATOMIC_MASS_AMU: Readonly<Record<string, number>> = {
+  hi: 1.00794,
+  h: 1.00794,
+  cii: 12.011,
+  ciii: 12.011,
+  civ: 12.011,
+  nv: 14.007,
+  oi: 15.999,
+  ovi: 15.999,
+  ovii: 15.999,
+  oviii: 15.999,
+  neviii: 20.180,
+  neix: 20.180,
+  mgii: 24.305,
+  mgx: 24.305,
+  siii: 28.085,
+  siiii: 28.085,
+  siiv: 28.085,
+  feii: 55.845,
+  fexvii: 55.845,
+  fexxv: 55.845,
+};
+
+/** Look up atomic mass [amu] from an ion ID, display label, or species name (e.g. `"HI 1216"`, `"CIV_1548"`). */
+export function getIonAtomicMassAmu(ionIdOrLabel: string): number | null {
+  const trimmed = ionIdOrLabel.trim();
+  if (!trimmed) return null;
+  let key = '';
+  for (const token of trimmed.split(/[\s_-]+/)) {
+    if (!token) continue;
+    if (/^[A-Za-z]+$/.test(token)) {
+      key += token.toLowerCase();
+    } else {
+      break;
+    }
+  }
+  const mass = ION_ATOMIC_MASS_AMU[key];
+  return typeof mass === 'number' ? mass : null;
+}
+
+export type ThermalRegime =
+  | 'thermally_dominated'
+  | 'turbulence_dominated'
+  | 'mixed'
+  | 'upper_limit_thermal'
+  | 'multiphase_unresolved';
+
+export interface ThermalDecompResult {
+  temperatureK: number | null;
+  logTK: number | null;
+  errLogT: number | null;
+  bThLightKms: number;
+  bThHeavyKms: number;
+  bNtKms: number | null;
+  errBNtKms: number | null;
+  fThermal: number;
+  regime: ThermalRegime;
+  isUpperLimitT: boolean;
+  massLightAmu: number;
+  massHeavyAmu: number;
+}
+
+/**
+ * Exact thermal vs. non-thermal line-width decomposition matching
+ * `cgs_core::kinematics::decompose_thermal_turbulent`.
+ */
+export function decomposeThermalTurbulent(
+  bLightKms: number,
+  errBLight: number,
+  massLightAmu: number,
+  bHeavyKms: number,
+  errBHeavy: number,
+  massHeavyAmu: number,
+): ThermalDecompResult {
+  const invalid =
+    !Number.isFinite(bLightKms) ||
+    !Number.isFinite(bHeavyKms) ||
+    !Number.isFinite(massLightAmu) ||
+    !Number.isFinite(massHeavyAmu) ||
+    bLightKms <= 0 ||
+    bHeavyKms <= 0 ||
+    massLightAmu <= 0 ||
+    massHeavyAmu <= 0 ||
+    Math.abs(massLightAmu - massHeavyAmu) <= 1e-9;
+
+  if (invalid) {
+    return {
+      temperatureK: null,
+      logTK: null,
+      errLogT: null,
+      bThLightKms: 0,
+      bThHeavyKms: 0,
+      bNtKms: null,
+      errBNtKms: null,
+      fThermal: 0,
+      regime: 'multiphase_unresolved',
+      isUpperLimitT: false,
+      massLightAmu: Number.isFinite(massLightAmu) ? massLightAmu : 0,
+      massHeavyAmu: Number.isFinite(massHeavyAmu) ? massHeavyAmu : 0,
+    };
+  }
+
+  const eLightRaw = Number.isFinite(errBLight) && errBLight >= 0 ? errBLight : 0;
+  const eHeavyRaw = Number.isFinite(errBHeavy) && errBHeavy >= 0 ? errBHeavy : 0;
+
+  let b1 = bLightKms;
+  let e1 = eLightRaw;
+  let m1 = massLightAmu;
+  let b2 = bHeavyKms;
+  let e2 = eHeavyRaw;
+  let m2 = massHeavyAmu;
+  if (massLightAmu > massHeavyAmu) {
+    b1 = bHeavyKms;
+    e1 = eHeavyRaw;
+    m1 = massHeavyAmu;
+    b2 = bLightKms;
+    e2 = eLightRaw;
+    m2 = massLightAmu;
+  }
+
+  if (b2 >= b1) {
+    return {
+      temperatureK: null,
+      logTK: null,
+      errLogT: null,
+      bThLightKms: 0,
+      bThHeavyKms: 0,
+      bNtKms: null,
+      errBNtKms: null,
+      fThermal: 0,
+      regime: 'multiphase_unresolved',
+      isUpperLimitT: false,
+      massLightAmu: m1,
+      massHeavyAmu: m2,
+    };
+  }
+
+  const b1Sq = b1 * b1;
+  const b2Sq = b2 * b2;
+  const ln10 = Math.LN10;
+  const bNtSqRaw = (m2 * b2Sq - m1 * b1Sq) / (m2 - m1);
+  const fpEps = 1e-12 * b1Sq;
+
+  if (bNtSqRaw < -fpEps) {
+    const tMax = (m1 * b1Sq) / TWO_KB_OVER_MP_KMS2_PER_K;
+    const logTMax = Math.log10(tMax);
+    const errLogT = (2 / ln10) * (e1 / b1);
+    const bThHeavy = Math.sqrt((TWO_KB_OVER_MP_KMS2_PER_K * tMax) / m2);
+    return {
+      temperatureK: tMax,
+      logTK: logTMax,
+      errLogT,
+      bThLightKms: b1,
+      bThHeavyKms: bThHeavy,
+      bNtKms: 0,
+      errBNtKms: 0,
+      fThermal: 1,
+      regime: 'upper_limit_thermal',
+      isUpperLimitT: true,
+      massLightAmu: m1,
+      massHeavyAmu: m2,
+    };
+  }
+
+  const invMDiff = 1 / m1 - 1 / m2;
+  const tempK = (b1Sq - b2Sq) / (TWO_KB_OVER_MP_KMS2_PER_K * invMDiff);
+  const logTK = Math.log10(tempK);
+
+  const bNtSq = bNtSqRaw <= fpEps ? 0 : bNtSqRaw;
+  const bNt = Math.sqrt(bNtSq);
+
+  const bThLightSq = Math.max(0, (TWO_KB_OVER_MP_KMS2_PER_K * tempK) / m1);
+  const bThHeavySq = Math.max(0, (TWO_KB_OVER_MP_KMS2_PER_K * tempK) / m2);
+  const bThLight = Math.sqrt(bThLightSq);
+  const bThHeavy = Math.sqrt(bThHeavySq);
+  const fThermal = Math.max(0, Math.min(1, bThLightSq / b1Sq));
+
+  const errBDiffSq = Math.hypot(2 * b1 * e1, 2 * b2 * e2);
+  const errLogT = errBDiffSq / ((b1Sq - b2Sq) * ln10);
+
+  const errBNtSq = (2 / (m2 - m1)) * Math.hypot(m2 * b2 * e2, m1 * b1 * e1);
+  const errBNt =
+    errBNtSq === 0
+      ? 0
+      : bNt > 1e-6
+        ? errBNtSq / (2 * bNt)
+        : Math.sqrt(errBNtSq);
+
+  const regime: ThermalRegime =
+    fThermal >= 0.65
+      ? 'thermally_dominated'
+      : fThermal <= 0.35
+        ? 'turbulence_dominated'
+        : 'mixed';
+
+  return {
+    temperatureK: tempK,
+    logTK,
+    errLogT,
+    bThLightKms: bThLight,
+    bThHeavyKms: bThHeavy,
+    bNtKms: bNt,
+    errBNtKms: errBNt,
+    fThermal,
+    regime,
+    isUpperLimitT: false,
+    massLightAmu: m1,
+    massHeavyAmu: m2,
+  };
+}
+
+export interface ThermalComponentInput {
+  index: number;
+  vCenter: number;
+  bDoppler: number;
+  db: number | null;
+}
+
+export interface ThermalMatchedComponent {
+  index: number;
+  activeCompIndex: number;
+  partnerCompIndex: number;
+  vCenKms: number;
+  dvKms: number;
+  bLightKms: number;
+  errBLightKms: number;
+  bHeavyKms: number;
+  errBHeavyKms: number;
+  hasErrLight: boolean;
+  hasErrHeavy: boolean;
+  decomp: ThermalDecompResult;
+}
+
+/**
+ * Greedy 1-to-1 nearest velocity matching (`|dv| <= maxDvKms`) between the active ion
+ * and a partner ion, automatically assigning the lighter species to `light` and heavier
+ * species to `heavy`.
+ */
+export function matchAndDecomposeComponents(
+  activeComps: ReadonlyArray<ThermalComponentInput>,
+  activeMassAmu: number,
+  partnerComps: ReadonlyArray<ThermalComponentInput>,
+  partnerMassAmu: number,
+  maxDvKms = 20,
+): ThermalMatchedComponent[] {
+  if (
+    activeComps.length === 0 ||
+    partnerComps.length === 0 ||
+    !(activeMassAmu > 0) ||
+    !(partnerMassAmu > 0) ||
+    Math.abs(activeMassAmu - partnerMassAmu) <= 1e-6
+  ) {
+    return [];
+  }
+
+  const candidates: Array<{ ai: number; pi: number; absDv: number }> = [];
+  for (let ai = 0; ai < activeComps.length; ai++) {
+    for (let pi = 0; pi < partnerComps.length; pi++) {
+      const absDv = Math.abs(activeComps[ai].vCenter - partnerComps[pi].vCenter);
+      if (absDv <= maxDvKms) {
+        candidates.push({ ai, pi, absDv });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.absDv - b.absDv);
+
+  const usedActive = new Set<number>();
+  const usedPartner = new Set<number>();
+  const matched: Array<{ ai: number; pi: number }> = [];
+  for (const c of candidates) {
+    if (usedActive.has(c.ai) || usedPartner.has(c.pi)) continue;
+    usedActive.add(c.ai);
+    usedPartner.add(c.pi);
+    matched.push({ ai: c.ai, pi: c.pi });
+  }
+
+  matched.sort((a, b) => activeComps[a.ai].vCenter - activeComps[b.ai].vCenter);
+
+  const activeIsLight = activeMassAmu < partnerMassAmu;
+  const mLight = activeIsLight ? activeMassAmu : partnerMassAmu;
+  const mHeavy = activeIsLight ? partnerMassAmu : activeMassAmu;
+
+  return matched.map((m, idx) => {
+    const a = activeComps[m.ai];
+    const p = partnerComps[m.pi];
+    const lightComp = activeIsLight ? a : p;
+    const heavyComp = activeIsLight ? p : a;
+
+    // Use catalog error when present, otherwise a conservative 8% floor only for display? No: preserve exact 0 when unknown for analytic accuracy, and track hasErr flags.
+    const hasErrLight = lightComp.db !== null && Number.isFinite(lightComp.db) && lightComp.db > 0;
+    const hasErrHeavy = heavyComp.db !== null && Number.isFinite(heavyComp.db) && heavyComp.db > 0;
+    const errLight = hasErrLight ? (lightComp.db as number) : 0;
+    const errHeavy = hasErrHeavy ? (heavyComp.db as number) : 0;
+
+    const decomp = decomposeThermalTurbulent(
+      lightComp.bDoppler,
+      errLight,
+      mLight,
+      heavyComp.bDoppler,
+      errHeavy,
+      mHeavy,
+    );
+
+    return {
+      index: idx + 1,
+      activeCompIndex: m.ai,
+      partnerCompIndex: m.pi,
+      vCenKms: 0.5 * (a.vCenter + p.vCenter),
+      dvKms: lightComp.vCenter - heavyComp.vCenter,
+      bLightKms: lightComp.bDoppler,
+      errBLightKms: errLight,
+      bHeavyKms: heavyComp.bDoppler,
+      errBHeavyKms: errHeavy,
+      hasErrLight,
+      hasErrHeavy,
+      decomp,
+    };
+  });
+}
+
+export function formatThermalRegimeLabel(regime: ThermalRegime): string {
+  switch (regime) {
+    case 'thermally_dominated':
+      return 'Thermal';
+    case 'turbulence_dominated':
+      return 'Turbulent';
+    case 'mixed':
+      return 'Mixed';
+    case 'upper_limit_thermal':
+      return 'T Upper Lim';
+    case 'multiphase_unresolved':
+      return 'Multiphase';
+  }
+}
+
+/**
+ * Format a publication-ready LaTeX table for matched thermal vs. non-thermal
+ * Doppler line-width decomposition components.
+ */
+export function formatThermalDecompLatex(
+  meta: LatexTableMeta,
+  lightLabel: string,
+  heavyLabel: string,
+  rows: ReadonlyArray<ThermalMatchedComponent>,
+): string {
+  const haloEsc = escapeLatex(meta.haloLabel || 'Sightline');
+  const suiteEsc = escapeLatex(meta.suite || 'Simulation');
+  const lightEsc = escapeLatex(lightLabel);
+  const heavyEsc = escapeLatex(heavyLabel);
+  const bStr = Number.isFinite(meta.bKpc)
+    ? meta.bKpc < 1
+      ? meta.bKpc.toFixed(2)
+      : meta.bKpc < 100
+        ? meta.bKpc.toFixed(1)
+        : Math.round(meta.bKpc).toString()
+    : '0.0';
+
+  const bodyLines = rows.map((row) => {
+    const vStr = `$${row.vCenKms >= 0 ? '+' : ''}${row.vCenKms.toFixed(1)}$`;
+    const dvStr = `$${row.dvKms >= 0 ? '+' : ''}${row.dvKms.toFixed(1)}$`;
+    const blStr = row.hasErrLight
+      ? `$${row.bLightKms.toFixed(1)} \\pm ${row.errBLightKms.toFixed(1)}$`
+      : `$${row.bLightKms.toFixed(1)}$`;
+    const bhStr = row.hasErrHeavy
+      ? `$${row.bHeavyKms.toFixed(1)} \\pm ${row.errBHeavyKms.toFixed(1)}$`
+      : `$${row.bHeavyKms.toFixed(1)}$`;
+
+    const d = row.decomp;
+    let logTStr = '---';
+    if (d.logTK !== null && Number.isFinite(d.logTK)) {
+      if (d.isUpperLimitT) {
+        logTStr = `$< ${d.logTK.toFixed(2)}$`;
+      } else if (d.errLogT !== null && d.errLogT > 0) {
+        logTStr = `$${d.logTK.toFixed(2)} \\pm ${d.errLogT.toFixed(2)}$`;
+      } else {
+        logTStr = `$${d.logTK.toFixed(2)}$`;
+      }
+    }
+
+    let bNtStr = '---';
+    if (d.bNtKms !== null && Number.isFinite(d.bNtKms)) {
+      if (d.isUpperLimitT) {
+        bNtStr = '$0.0$';
+      } else if (d.errBNtKms !== null && d.errBNtKms > 0) {
+        bNtStr = `$${d.bNtKms.toFixed(1)} \\pm ${d.errBNtKms.toFixed(1)}$`;
+      } else {
+        bNtStr = `$${d.bNtKms.toFixed(1)}$`;
+      }
+    }
+
+    const regEsc = escapeLatex(formatThermalRegimeLabel(d.regime));
+    return `    ${row.index} & ${vStr} & ${dvStr} & ${blStr} & ${bhStr} & ${logTStr} & ${bNtStr} & ${regEsc} \\\\`;
+  });
+
+  const lines = [
+    '% Generated by Cosmic Gas Studio — Thermal vs. Non-Thermal Cloud Thermometer',
+    '\\begin{table}[htbp]',
+    '  \\centering',
+    `  \\caption{Multi-element thermal vs. non-thermal line-width decomposition (${lightEsc} + ${heavyEsc}) for ${haloEsc} (${suiteEsc}) at impact parameter $b = ${bStr}\\,\\mathrm{kpc}$.}`,
+    '  \\begin{tabular}{crrrrrrl}',
+    '    \\hline\\hline',
+    `    \\# & $v_{\\mathrm{cen}}$ [km\\,s$^{-1}$] & $\\Delta v$ [km\\,s$^{-1}$] & $b_{\\mathrm{light}}$ [km\\,s$^{-1}$] & $b_{\\mathrm{heavy}}$ [km\\,s$^{-1}$] & $\\log_{10}(T/\\mathrm{K})$ & $b_{\\mathrm{nt}}$ [km\\,s$^{-1}$] & Regime \\\\`,
+    '    \\hline',
+    ...bodyLines,
+    '    \\hline',
+    '  \\end{tabular}',
+    '\\end{table}',
+  ];
+
+  return lines.join('\n');
+}

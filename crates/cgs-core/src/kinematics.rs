@@ -1672,6 +1672,286 @@ pub fn compute_azimuthal_profile(
     }
 }
 
+// ============================================================================
+// Multi-Element Thermal vs. Non-Thermal Line-Width Decomposition
+// ============================================================================
+
+/// Physical thermal broadening constant $2 k_B / m_p$ in $\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+///
+/// For an ion of atomic mass $m$ [amu], the pure thermal Doppler parameter is
+/// $b_{\mathrm{th}} = \sqrt{(2 k_B / m_p) \, T / m}$.
+pub const TWO_KB_OVER_MP_KMS2_PER_K: f64 = 0.01650378;
+
+/// Look up standard atomic mass [amu] for all 16 studio ions (and common UV/EUV/X-ray
+/// transitions), accepting canonical names, labels, or IDs (e.g. `"HI"`, `"HI 1216"`,
+/// `"CIV_1548"`, `"C IV"`, `"MgII 2796"`, `"FeXVII_15.01"`).
+pub fn ion_atomic_mass_amu(ion: &str) -> Option<f64> {
+    let trimmed = ion.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Keep only ASCII alphabetic tokens before any wavelength digits (e.g. "C IV 1548" -> "civ",
+    // "HI_1216" -> "hi", "OVII_21.6" -> "ovii").
+    let mut key = String::with_capacity(trimmed.len());
+    for token in trimmed.split(|c: char| c.is_whitespace() || c == '_' || c == '-') {
+        if token.is_empty() {
+            continue;
+        }
+        if token.chars().all(|c| c.is_ascii_alphabetic()) {
+            for c in token.chars() {
+                key.push(c.to_ascii_lowercase());
+            }
+        } else {
+            break;
+        }
+    }
+    match key.as_str() {
+        "hi" | "h" | "lya" | "lyalpha" => Some(1.00794),
+        "cii" | "ciii" | "civ" => Some(12.011),
+        "nv" => Some(14.007),
+        "oi" | "ovi" | "ovii" | "oviii" => Some(15.999),
+        "neviii" | "neix" => Some(20.180),
+        "mgii" | "mgx" => Some(24.305),
+        "siii" | "siiii" | "siiv" => Some(28.085),
+        "feii" | "fexvii" | "fexxv" => Some(55.845),
+        _ => None,
+    }
+}
+
+/// Physical broadening regime inferred from a velocity-matched light/heavy ion pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThermalRegime {
+    /// Thermal broadening accounts for at least 65% of the light-ion variance ($f_{\mathrm{th}} \ge 0.65$).
+    ThermallyDominated,
+    /// Non-thermal / turbulent broadening dominates ($f_{\mathrm{th}} \le 0.35$, with valid $T > 0$).
+    TurbulenceDominated,
+    /// Comparable thermal and non-thermal contributions ($0.35 < f_{\mathrm{th}} < 0.65$).
+    Mixed,
+    /// $b_{\mathrm{nt}}^2 < 0$ ($b_{\mathrm{light}}/b_{\mathrm{heavy}} > \sqrt{m_{\mathrm{heavy}}/m_{\mathrm{light}}}$):
+    /// pure thermal upper limit $T_{\max} = m_{\mathrm{light}} b_{\mathrm{light}}^2 / (2 k_B / m_p)$ with $b_{\mathrm{nt}} = 0$.
+    UpperLimitThermal,
+    /// Heavy ion is at least as broad as the light ion ($b_{\mathrm{heavy}} \ge b_{\mathrm{light}}$),
+    /// signaling distinct multiphase gas or unresolved kinematic blends (or degenerate masses).
+    MultiphaseUnresolved,
+}
+
+/// Exact thermal vs. non-thermal line-width decomposition for a velocity-matched ion pair.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThermalDecompResult {
+    /// Derived gas kinetic temperature $T$ [K] (or upper limit $T_{\max}$ when `is_upper_limit_t` is true).
+    pub temperature_k: Option<f64>,
+    /// $\log_{10}(T / \mathrm{K})$ (or $\log_{10}(T_{\max} / \mathrm{K})$ when `is_upper_limit_t` is true).
+    pub log_t_k: Option<f64>,
+    /// Propagated $1\sigma$ Gaussian uncertainty on $\log_{10}(T / \mathrm{K})$ [dex].
+    pub err_log_t: Option<f64>,
+    /// Thermal Doppler parameter of the light ion $b_{\mathrm{th,light}}$ [km/s].
+    pub b_th_light_kms: f64,
+    /// Thermal Doppler parameter of the heavy ion $b_{\mathrm{th,heavy}}$ [km/s].
+    pub b_th_heavy_kms: f64,
+    /// Derived non-thermal (turbulent) Doppler parameter $b_{\mathrm{nt}}$ [km/s].
+    pub b_nt_kms: Option<f64>,
+    /// Propagated $1\sigma$ Gaussian uncertainty on $b_{\mathrm{nt}}$ [km/s].
+    pub err_b_nt_kms: Option<f64>,
+    /// Thermal variance fraction of the light ion $f_{\mathrm{th}} = b_{\mathrm{th,light}}^2 / b_{\mathrm{light}}^2 \in [0, 1]$.
+    pub f_thermal: f64,
+    /// Physical broadening regime classification.
+    pub regime: ThermalRegime,
+    /// `true` when $b_{\mathrm{nt}}^2 < 0$ and `temperature_k` / `log_t_k` represent a pure thermal upper limit.
+    pub is_upper_limit_t: bool,
+    /// Atomic mass [amu] of the lighter species used in the decomposition.
+    pub mass_light_amu: f64,
+    /// Atomic mass [amu] of the heavier species used in the decomposition.
+    pub mass_heavy_amu: f64,
+}
+
+/// Decompose the Doppler parameters of a velocity-matched light/heavy ion pair into
+/// gas kinetic temperature $T$ [K] and non-thermal (turbulent) broadening $b_{\mathrm{nt}}$ [km/s]
+/// by solving:
+///
+/// $$b_1^2 = \frac{c_T T}{m_1} + b_{\mathrm{nt}}^2, \qquad b_2^2 = \frac{c_T T}{m_2} + b_{\mathrm{nt}}^2$$
+///
+/// with $c_T = 2 k_B / m_p = 0.01650378\,\mathrm{km^2\,s^{-2}\,K^{-1}}$.
+///
+/// If `mass_light_amu > mass_heavy_amu`, the two species are automatically ordered so that
+/// $m_1 < m_2$. Degenerate masses, non-positive inputs, or $b_{\mathrm{heavy}} \ge b_{\mathrm{light}}$
+/// return [`ThermalRegime::MultiphaseUnresolved`].
+pub fn decompose_thermal_turbulent(
+    b_light_kms: f64,
+    err_b_light: f64,
+    mass_light_amu: f64,
+    b_heavy_kms: f64,
+    err_b_heavy: f64,
+    mass_heavy_amu: f64,
+) -> ThermalDecompResult {
+    let invalid = !b_light_kms.is_finite()
+        || !b_heavy_kms.is_finite()
+        || !mass_light_amu.is_finite()
+        || !mass_heavy_amu.is_finite()
+        || b_light_kms <= 0.0
+        || b_heavy_kms <= 0.0
+        || mass_light_amu <= 0.0
+        || mass_heavy_amu <= 0.0
+        || (mass_light_amu - mass_heavy_amu).abs() <= 1e-9;
+
+    if invalid {
+        return ThermalDecompResult {
+            temperature_k: None,
+            log_t_k: None,
+            err_log_t: None,
+            b_th_light_kms: 0.0,
+            b_th_heavy_kms: 0.0,
+            b_nt_kms: None,
+            err_b_nt_kms: None,
+            f_thermal: 0.0,
+            regime: ThermalRegime::MultiphaseUnresolved,
+            is_upper_limit_t: false,
+            mass_light_amu: if mass_light_amu.is_finite() {
+                mass_light_amu
+            } else {
+                0.0
+            },
+            mass_heavy_amu: if mass_heavy_amu.is_finite() {
+                mass_heavy_amu
+            } else {
+                0.0
+            },
+        };
+    }
+
+    let e_light_raw = if err_b_light.is_finite() && err_b_light >= 0.0 {
+        err_b_light
+    } else {
+        0.0
+    };
+    let e_heavy_raw = if err_b_heavy.is_finite() && err_b_heavy >= 0.0 {
+        err_b_heavy
+    } else {
+        0.0
+    };
+
+    // Enforce m1 < m2 ordering
+    let (b1, e1, m1, b2, e2, m2) = if mass_light_amu < mass_heavy_amu {
+        (
+            b_light_kms,
+            e_light_raw,
+            mass_light_amu,
+            b_heavy_kms,
+            e_heavy_raw,
+            mass_heavy_amu,
+        )
+    } else {
+        (
+            b_heavy_kms,
+            e_heavy_raw,
+            mass_heavy_amu,
+            b_light_kms,
+            e_light_raw,
+            mass_light_amu,
+        )
+    };
+
+    // Guard: heavy ion at least as broad as light ion -> distinct multiphase gas or unresolved blend
+    if b2 >= b1 {
+        return ThermalDecompResult {
+            temperature_k: None,
+            log_t_k: None,
+            err_log_t: None,
+            b_th_light_kms: 0.0,
+            b_th_heavy_kms: 0.0,
+            b_nt_kms: None,
+            err_b_nt_kms: None,
+            f_thermal: 0.0,
+            regime: ThermalRegime::MultiphaseUnresolved,
+            is_upper_limit_t: false,
+            mass_light_amu: m1,
+            mass_heavy_amu: m2,
+        };
+    }
+
+    let b1_sq = b1 * b1;
+    let b2_sq = b2 * b2;
+    let ln10 = std::f64::consts::LN_10;
+    let b_nt_sq_raw = (m2 * b2_sq - m1 * b1_sq) / (m2 - m1);
+    let fp_eps = 1e-12 * b1_sq;
+
+    // Guard: b_nt^2 < 0 (b_light / b_heavy > sqrt(m_heavy / m_light)) -> pure thermal upper limit
+    if b_nt_sq_raw < -fp_eps {
+        let t_max = m1 * b1_sq / TWO_KB_OVER_MP_KMS2_PER_K;
+        let log_t_max = t_max.log10();
+        let err_log_t = (2.0 / ln10) * (e1 / b1);
+        let b_th_heavy = (TWO_KB_OVER_MP_KMS2_PER_K * t_max / m2).sqrt();
+        return ThermalDecompResult {
+            temperature_k: Some(t_max),
+            log_t_k: Some(log_t_max),
+            err_log_t: Some(err_log_t),
+            b_th_light_kms: b1,
+            b_th_heavy_kms: b_th_heavy,
+            b_nt_kms: Some(0.0),
+            err_b_nt_kms: Some(0.0),
+            f_thermal: 1.0,
+            regime: ThermalRegime::UpperLimitThermal,
+            is_upper_limit_t: true,
+            mass_light_amu: m1,
+            mass_heavy_amu: m2,
+        };
+    }
+
+    let inv_m_diff = (1.0 / m1) - (1.0 / m2);
+    let temp_k = (b1_sq - b2_sq) / (TWO_KB_OVER_MP_KMS2_PER_K * inv_m_diff);
+    let log_t_k = temp_k.log10();
+
+    let b_nt_sq = if b_nt_sq_raw <= fp_eps { 0.0 } else { b_nt_sq_raw };
+    let b_nt = b_nt_sq.sqrt();
+
+    let b_th_light_sq = (TWO_KB_OVER_MP_KMS2_PER_K * temp_k / m1).max(0.0);
+    let b_th_heavy_sq = (TWO_KB_OVER_MP_KMS2_PER_K * temp_k / m2).max(0.0);
+    let b_th_light = b_th_light_sq.sqrt();
+    let b_th_heavy = b_th_heavy_sq.sqrt();
+    let f_thermal = (b_th_light_sq / b1_sq).clamp(0.0, 1.0);
+
+    // Analytic Gaussian error propagation:
+    //   T = (b1^2 - b2^2) / (c_T * (1/m1 - 1/m2))
+    //   sigma(log10 T) = (2 / ((b1^2 - b2^2) * ln 10)) * sqrt((b1 * sigma_b1)^2 + (b2 * sigma_b2)^2)
+    let err_b_diff_sq = (2.0 * b1 * e1).hypot(2.0 * b2 * e2);
+    let err_log_t = err_b_diff_sq / ((b1_sq - b2_sq) * ln10);
+
+    //   b_nt^2 = (m2 * b2^2 - m1 * b1^2) / (m2 - m1)
+    //   sigma(b_nt^2) = (2 / (m2 - m1)) * sqrt((m2 * b2 * sigma_b2)^2 + (m1 * b1 * sigma_b1)^2)
+    //   sigma(b_nt) = sigma(b_nt^2) / (2 * b_nt)  (falling back to sqrt(sigma(b_nt^2)) at b_nt == 0)
+    let err_b_nt_sq = (2.0 / (m2 - m1)) * (m2 * b2 * e2).hypot(m1 * b1 * e1);
+    let err_b_nt = if err_b_nt_sq == 0.0 {
+        0.0
+    } else if b_nt > 1e-6 {
+        err_b_nt_sq / (2.0 * b_nt)
+    } else {
+        err_b_nt_sq.sqrt()
+    };
+
+    let regime = if f_thermal >= 0.65 {
+        ThermalRegime::ThermallyDominated
+    } else if f_thermal <= 0.35 {
+        ThermalRegime::TurbulenceDominated
+    } else {
+        ThermalRegime::Mixed
+    };
+
+    ThermalDecompResult {
+        temperature_k: Some(temp_k),
+        log_t_k: Some(log_t_k),
+        err_log_t: Some(err_log_t),
+        b_th_light_kms: b_th_light,
+        b_th_heavy_kms: b_th_heavy,
+        b_nt_kms: Some(b_nt),
+        err_b_nt_kms: Some(err_b_nt),
+        f_thermal,
+        regime,
+        is_upper_limit_t: false,
+        mass_light_amu: m1,
+        mass_heavy_amu: m2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2842,5 +3122,217 @@ mod tests {
         assert!((b_res.delta_log_n.unwrap() - 1.8).abs() < 1e-9);
         assert_eq!(b_res.bins[0].n_rays, 1); // 0°
         assert_eq!(b_res.bins[5].n_rays, 1); // 90° inclusive upper edge
+    }
+
+    #[test]
+    fn test_ion_atomic_mass_lookup_all_16_ions_and_aliases() {
+        let cases = [
+            ("HI", 1.00794),
+            ("HI 1216", 1.00794),
+            ("HI_1216", 1.00794),
+            ("CII", 12.011),
+            ("CIII 977", 12.011),
+            ("CIV", 12.011),
+            ("C IV 1548", 12.011),
+            ("NV 1239", 14.007),
+            ("OI", 15.999),
+            ("OVI", 15.999),
+            ("OVII_21.6", 15.999),
+            ("OVIII 18.97", 15.999),
+            ("NeVIII 770", 20.180),
+            ("MgII 2796", 24.305),
+            ("MgX_610", 24.305),
+            ("SiII 1260", 28.085),
+            ("SiIII_1206", 28.085),
+            ("SiIV 1394", 28.085),
+            ("FeII", 55.845),
+            ("FeXVII 15.01", 55.845),
+        ];
+        for (name, expected) in cases {
+            let got = ion_atomic_mass_amu(name)
+                .unwrap_or_else(|| panic!("expected atomic mass for '{name}'"));
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "mass mismatch for {name}: got {got}, expected {expected}"
+            );
+        }
+        // Verify every canonical IonId in ALL_IONS resolves cleanly
+        for ion in ALL_IONS {
+            let spec = ion.spec();
+            assert!(
+                ion_atomic_mass_amu(spec.name).is_some(),
+                "missing mass for {}",
+                spec.name
+            );
+            assert!(
+                ion_atomic_mass_amu(spec.label).is_some(),
+                "missing mass for {}",
+                spec.label
+            );
+        }
+        assert!(ion_atomic_mass_amu("NotAnIon").is_none());
+        assert!(ion_atomic_mass_amu("").is_none());
+    }
+
+    #[test]
+    fn test_thermal_decomp_exact_hi_civ_10e4_bnt8() {
+        // Known synthetic cloud: T = 10^4 K, b_nt = 8.0 km/s, HI + CIV
+        let t_true = 1.0e4_f64;
+        let b_nt_true = 8.0_f64;
+        let m_hi = ion_atomic_mass_amu("HI").unwrap();
+        let m_civ = ion_atomic_mass_amu("CIV").unwrap();
+
+        let b_hi = (TWO_KB_OVER_MP_KMS2_PER_K * t_true / m_hi + b_nt_true * b_nt_true).sqrt();
+        let b_civ = (TWO_KB_OVER_MP_KMS2_PER_K * t_true / m_civ + b_nt_true * b_nt_true).sqrt();
+
+        let res = decompose_thermal_turbulent(b_hi, 0.8, m_hi, b_civ, 0.5, m_civ);
+        assert_eq!(res.regime, ThermalRegime::ThermallyDominated);
+        assert!(!res.is_upper_limit_t);
+        assert!(
+            (res.log_t_k.unwrap() - 4.0).abs() < 0.001,
+            "Expected log10 T = 4.000 within 0.001 dex, got {:.6}",
+            res.log_t_k.unwrap()
+        );
+        assert!(
+            (res.temperature_k.unwrap() - t_true).abs() < 1e-6,
+            "Expected T = {t_true} K, got {:.6}",
+            res.temperature_k.unwrap()
+        );
+        assert!(
+            (res.b_nt_kms.unwrap() - b_nt_true).abs() < 1e-9,
+            "Expected b_nt = {b_nt_true} km/s, got {:.6}",
+            res.b_nt_kms.unwrap()
+        );
+        assert!(
+            (res.b_th_light_kms.hypot(res.b_nt_kms.unwrap()) - b_hi).abs() < 1e-9,
+            "Quadrature reconstruction of b_light failed"
+        );
+        assert!(
+            (res.b_th_heavy_kms.hypot(res.b_nt_kms.unwrap()) - b_civ).abs() < 1e-9,
+            "Quadrature reconstruction of b_heavy failed"
+        );
+        assert!(res.f_thermal >= 0.65 && res.f_thermal < 1.0);
+
+        // Passing arguments in reversed (heavy, light) order produces identical physics
+        let res_rev = decompose_thermal_turbulent(b_civ, 0.5, m_civ, b_hi, 0.8, m_hi);
+        assert_eq!(res_rev.regime, res.regime);
+        assert!((res_rev.log_t_k.unwrap() - res.log_t_k.unwrap()).abs() < 1e-12);
+        assert!((res_rev.b_nt_kms.unwrap() - res.b_nt_kms.unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_thermal_decomp_pure_thermal_hi_mgii_and_turbulence_dominated() {
+        let m_hi = ion_atomic_mass_amu("HI").unwrap();
+        let m_mgii = ion_atomic_mass_amu("MgII").unwrap();
+        let m_civ = ion_atomic_mass_amu("CIV").unwrap();
+
+        // 1. Exact pure-thermal HI + MgII (b_nt = 0, T = 2.5e4 K)
+        let t_pure = 2.5e4_f64;
+        let b_hi_pure = (TWO_KB_OVER_MP_KMS2_PER_K * t_pure / m_hi).sqrt();
+        let b_mg_pure = (TWO_KB_OVER_MP_KMS2_PER_K * t_pure / m_mgii).sqrt();
+        let pure = decompose_thermal_turbulent(b_hi_pure, 0.0, m_hi, b_mg_pure, 0.0, m_mgii);
+        assert_eq!(pure.regime, ThermalRegime::ThermallyDominated);
+        assert!(!pure.is_upper_limit_t);
+        assert!((pure.temperature_k.unwrap() - t_pure).abs() < 1e-6);
+        assert!((pure.log_t_k.unwrap() - t_pure.log10()).abs() < 1e-9);
+        assert!(pure.b_nt_kms.unwrap().abs() < 1e-9);
+        assert!((pure.f_thermal - 1.0).abs() < 1e-9);
+
+        // 2. Turbulence-dominated HI + CIV cloud (T = 10^4 K, b_nt = 28 km/s -> f_th ~ 0.17 <= 0.35)
+        let t_turb = 1.0e4_f64;
+        let b_nt_turb = 28.0_f64;
+        let b_hi_turb = (TWO_KB_OVER_MP_KMS2_PER_K * t_turb / m_hi + b_nt_turb * b_nt_turb).sqrt();
+        let b_civ_turb =
+            (TWO_KB_OVER_MP_KMS2_PER_K * t_turb / m_civ + b_nt_turb * b_nt_turb).sqrt();
+        let turb = decompose_thermal_turbulent(b_hi_turb, 1.0, m_hi, b_civ_turb, 1.0, m_civ);
+        assert_eq!(turb.regime, ThermalRegime::TurbulenceDominated);
+        assert!(turb.f_thermal <= 0.35);
+        assert!((turb.log_t_k.unwrap() - 4.0).abs() < 1e-6);
+        assert!((turb.b_nt_kms.unwrap() - b_nt_turb).abs() < 1e-6);
+
+        // 3. Mixed regime (T = 10^4 K, b_nt = 13 km/s -> f_th ~ 0.49 in (0.35, 0.65))
+        let b_nt_mix = 13.0_f64;
+        let b_hi_mix = (TWO_KB_OVER_MP_KMS2_PER_K * t_turb / m_hi + b_nt_mix * b_nt_mix).sqrt();
+        let b_civ_mix =
+            (TWO_KB_OVER_MP_KMS2_PER_K * t_turb / m_civ + b_nt_mix * b_nt_mix).sqrt();
+        let mixed = decompose_thermal_turbulent(b_hi_mix, 0.5, m_hi, b_civ_mix, 0.5, m_civ);
+        assert_eq!(mixed.regime, ThermalRegime::Mixed);
+        assert!(mixed.f_thermal > 0.35 && mixed.f_thermal < 0.65);
+    }
+
+    #[test]
+    fn test_thermal_decomp_upper_limit_and_multiphase_guards() {
+        let m_hi = ion_atomic_mass_amu("HI").unwrap();
+        let m_civ = ion_atomic_mass_amu("CIV").unwrap();
+
+        // 1. UpperLimitThermal: b_light / b_heavy > sqrt(m_heavy / m_light) => b_nt^2 < 0
+        let b_hi_ul = 22.0;
+        let b_civ_ul = 4.0;
+        let ul = decompose_thermal_turbulent(b_hi_ul, 1.5, m_hi, b_civ_ul, 0.5, m_civ);
+        assert_eq!(ul.regime, ThermalRegime::UpperLimitThermal);
+        assert!(ul.is_upper_limit_t);
+        let expected_t_max = m_hi * b_hi_ul * b_hi_ul / TWO_KB_OVER_MP_KMS2_PER_K;
+        assert!((ul.temperature_k.unwrap() - expected_t_max).abs() < 1e-6);
+        assert!((ul.log_t_k.unwrap() - expected_t_max.log10()).abs() < 1e-9);
+        assert_eq!(ul.b_nt_kms, Some(0.0));
+        assert!((ul.f_thermal - 1.0).abs() < 1e-12);
+
+        // 2. MultiphaseUnresolved guard: heavy ion broader than light ion (b_heavy > b_light)
+        let mp = decompose_thermal_turbulent(14.0, 1.0, m_hi, 19.5, 1.2, m_civ);
+        assert_eq!(mp.regime, ThermalRegime::MultiphaseUnresolved);
+        assert!(mp.temperature_k.is_none());
+        assert!(mp.log_t_k.is_none());
+        assert!(mp.b_nt_kms.is_none());
+        assert!(!mp.is_upper_limit_t);
+
+        // Equal widths (b_heavy == b_light) also cannot yield T > 0
+        let eq_mp = decompose_thermal_turbulent(15.0, 1.0, m_hi, 15.0, 1.0, m_civ);
+        assert_eq!(eq_mp.regime, ThermalRegime::MultiphaseUnresolved);
+
+        // Degenerate identical masses guard
+        let same_m = decompose_thermal_turbulent(20.0, 1.0, m_civ, 12.0, 1.0, m_civ);
+        assert_eq!(same_m.regime, ThermalRegime::MultiphaseUnresolved);
+    }
+
+    #[test]
+    fn test_thermal_decomp_analytic_error_propagation_vs_finite_differences() {
+        let m_hi = ion_atomic_mass_amu("HI").unwrap();
+        let m_ovi = ion_atomic_mass_amu("OVI").unwrap();
+        let b1 = 26.0_f64;
+        let b2 = 12.0_f64;
+        let e1 = 1.2_f64;
+        let e2 = 0.7_f64;
+
+        let res = decompose_thermal_turbulent(b1, e1, m_hi, b2, e2, m_ovi);
+        assert!(res.err_log_t.unwrap() > 0.0 && res.err_log_t.unwrap().is_finite());
+        assert!(res.err_b_nt_kms.unwrap() > 0.0 && res.err_b_nt_kms.unwrap().is_finite());
+
+        // Verify analytic error propagation against central finite-difference Jacobians
+        let eps = 1e-5_f64;
+        let p1_hi = decompose_thermal_turbulent(b1 + eps, 0.0, m_hi, b2, 0.0, m_ovi);
+        let m1_hi = decompose_thermal_turbulent(b1 - eps, 0.0, m_hi, b2, 0.0, m_ovi);
+        let p2_hi = decompose_thermal_turbulent(b1, 0.0, m_hi, b2 + eps, 0.0, m_ovi);
+        let m2_hi = decompose_thermal_turbulent(b1, 0.0, m_hi, b2 - eps, 0.0, m_ovi);
+
+        let dlogt_db1 = (p1_hi.log_t_k.unwrap() - m1_hi.log_t_k.unwrap()) / (2.0 * eps);
+        let dlogt_db2 = (p2_hi.log_t_k.unwrap() - m2_hi.log_t_k.unwrap()) / (2.0 * eps);
+        let fd_err_log_t = (dlogt_db1 * e1).hypot(dlogt_db2 * e2);
+
+        let dbnt_db1 = (p1_hi.b_nt_kms.unwrap() - m1_hi.b_nt_kms.unwrap()) / (2.0 * eps);
+        let dbnt_db2 = (p2_hi.b_nt_kms.unwrap() - m2_hi.b_nt_kms.unwrap()) / (2.0 * eps);
+        let fd_err_b_nt = (dbnt_db1 * e1).hypot(dbnt_db2 * e2);
+
+        assert!(
+            ((res.err_log_t.unwrap() - fd_err_log_t) / fd_err_log_t).abs() < 1e-6,
+            "err_log_t mismatch: analytic={:.8}, fd={:.8}",
+            res.err_log_t.unwrap(),
+            fd_err_log_t
+        );
+        assert!(
+            ((res.err_b_nt_kms.unwrap() - fd_err_b_nt) / fd_err_b_nt).abs() < 1e-6,
+            "err_b_nt_kms mismatch: analytic={:.8}, fd={:.8}",
+            res.err_b_nt_kms.unwrap(),
+            fd_err_b_nt
+        );
     }
 }
