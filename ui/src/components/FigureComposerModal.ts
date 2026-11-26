@@ -486,6 +486,7 @@ export class FigureComposerModal {
   private cachedSpectraCanvas: HTMLCanvasElement | null = null;
   private cachedAnalysisCanvas: HTMLCanvasElement | null = null;
   private lastCtx: FigureComposerContext | null = null;
+  private captureGen = 0;
 
   constructor(opts: FigureComposerOptions) {
     this.opts = opts;
@@ -697,6 +698,9 @@ export class FigureComposerModal {
     this.titleInputEl.value = this.figureTitle;
     this.captionInputEl.value = this.figureCaption;
     this.statusEl.textContent = '';
+    this.cached3dDataUrl = null;
+    this.cached3dImg = null;
+    this.previewCanvas.dataset.hasLive3d = 'pending';
 
     this.syncControlsUi();
     this.renderSlotsUi();
@@ -776,22 +780,41 @@ export class FigureComposerModal {
   }
 
   private async captureSourcesAndRedraw(): Promise<void> {
+    const gen = ++this.captureGen;
     const ctx = this.opts.getContext();
     this.lastCtx = ctx;
     this.cachedSpectraCanvas = ctx.captureSpectraCanvas();
     this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas();
-    // Wait at most 1200 ms for 3D capture so preview updates promptly even under software WebGL2
-    try {
-      this.cached3dDataUrl = await Promise.race([
-        ctx.capture3dDataUrl(),
-        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
-      ]);
-      this.cached3dImg = await loadImage(this.cached3dDataUrl);
-    } catch {
-      this.cached3dDataUrl = null;
-      this.cached3dImg = null;
+
+    const maxAttempts = 5;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (gen !== this.captureGen || !this.openState) return;
+      try {
+        const dataUrl = await ctx.capture3dDataUrl();
+        if (gen !== this.captureGen || !this.openState) return;
+        const img = await loadImage(dataUrl);
+        if (gen !== this.captureGen || !this.openState) return;
+        if (isImageVisuallyNonEmpty(img) && img && dataUrl) {
+          this.cached3dDataUrl = dataUrl;
+          this.cached3dImg = img;
+          this.cachedSpectraCanvas = this.opts.getContext().captureSpectraCanvas();
+          this.cachedAnalysisCanvas = this.opts.getContext().captureAnalysisCanvas();
+          this.previewCanvas.dataset.hasLive3d = 'true';
+          this.redrawAll();
+          return;
+        }
+      } catch {
+        // retry on transient iframe/WebGL readback race
+      }
+      if (attempt < maxAttempts - 1) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 650));
+      }
     }
-    this.redrawAll();
+
+    if (gen === this.captureGen && this.openState) {
+      this.previewCanvas.dataset.hasLive3d = String(isImageVisuallyNonEmpty(this.cached3dImg));
+      this.redrawAll();
+    }
   }
 
   private getOutputDimensions(dpi: number): { width: number; height: number } {
@@ -1204,7 +1227,7 @@ export class FigureComposerModal {
       const r = rects[i];
 
       let imgDataUrl: string | null = null;
-      if (slot.kind === '3d-stage' && this.cached3dDataUrl) {
+      if (slot.kind === '3d-stage' && this.cached3dDataUrl && isImageVisuallyNonEmpty(this.cached3dImg)) {
         imgDataUrl = this.cached3dDataUrl;
       } else if (slot.kind === 'voigt-spectra' && this.cachedSpectraCanvas) {
         try {

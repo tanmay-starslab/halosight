@@ -1015,7 +1015,7 @@ function bootstrap(): void {
       snr: st.spectraControls.snr,
       azimuthDeg: st.ray.azimuthDeg,
       inclinationDeg: st.ray.inclinationDeg,
-      capture3dDataUrl: () => viewport.captureFrameDataUrl(2500),
+      capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
       captureRightCanvases: () => {
         const curTab = getActiveRightTab(spectra.el);
         if (curTab === 'analysis') {
@@ -1215,7 +1215,7 @@ function bootstrap(): void {
       snr: st.spectraControls.snr,
       theme: st.theme,
       topIons,
-      capture3dDataUrl: () => viewport.captureFrameDataUrl(2500),
+      capture3dDataUrl: () => viewport.captureFrameDataUrl(5000),
       captureSpectraCanvas: () => {
         const c = spectra.el.querySelector<HTMLCanvasElement>('.spectra-canvas');
         return c && c.width > 0 && c.height > 0 ? c : null;

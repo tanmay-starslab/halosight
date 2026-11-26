@@ -6839,7 +6839,7 @@ function capture3dFrameToParent(requestId) {
       return;
     }
     try {
-      // Trigger an exact synchronous WebGL2 draw pass inside this rAF tick before reading back
+      // Trigger an exact synchronous WebGL2 draw pass inside this frame before reading back
       // so preserveDrawingBuffer:false never produces blank/transparent pixels.
       if (viewer?.drawNow) {
         viewer.drawNow();
@@ -6847,6 +6847,9 @@ function capture3dFrameToParent(requestId) {
       const gl = viewer?.renderer?.getContext?.();
       if (gl && typeof gl.flush === "function") {
         gl.flush();
+      }
+      if (gl && typeof gl.finish === "function") {
+        gl.finish();
       }
       let dataUrl = canvas.toDataURL("image/png");
       if (
