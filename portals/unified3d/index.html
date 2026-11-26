@@ -2089,13 +2089,23 @@ class UnifiedStudioApp extends EventTarget {
           ...r,
           ...rayEndpoints(this.halfKpc, r.impactB, r.azimuthDeg, r.inclinationDeg),
         }));
+    const customGeom =
+      Array.isArray(this.customRay.p0) && Array.isArray(this.customRay.p1)
+        ? {
+            p0: this.customRay.p0,
+            p1: this.customRay.p1,
+            b_kpc: Number.isFinite(this.customRay.b_kpc)
+              ? this.customRay.b_kpc
+              : this.customRay.impactB * this.halfKpc,
+          }
+        : rayEndpoints(this.halfKpc, this.customRay.impactB, this.customRay.azimuthDeg, this.customRay.inclinationDeg);
     out.push({
       id: "custom-ray",
       impactB: this.customRay.impactB,
       azimuthDeg: this.customRay.azimuthDeg,
       inclinationDeg: this.customRay.inclinationDeg,
       source: "custom",
-      ...rayEndpoints(this.halfKpc, this.customRay.impactB, this.customRay.azimuthDeg, this.customRay.inclinationDeg),
+      ...customGeom,
     });
     return out;
   }
@@ -6518,12 +6528,84 @@ window.addEventListener("message", (ev) => {
         console.warn("PNG export failed:", e);
       }
     }
+  } else if (msg.type === "cgs-local-survey") {
+    const rawEntries = Array.isArray(msg.entries) ? msg.entries : [];
+    const r200 = app.halfKpc || 246.4;
+    app.hostedEntries = rawEntries.slice(0, 256).map((row, idx) => {
+      const id = String(row.id ?? `local_r${idx + 1}`);
+      const bKpc = Number(row.b_kpc ?? 0);
+      const impactB = Number.isFinite(Number(row.impactB))
+        ? Math.max(0, Math.min(0.95, Number(row.impactB)))
+        : Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
+      const azimuthDeg = Number(row.azimuth_deg ?? row.az_deg ?? 0);
+      const inclinationDeg = Number(row.inclination_deg ?? 90);
+      const p0 = Array.isArray(row.p0) ? row.p0 : Array.isArray(row.p0_kpc) ? row.p0_kpc : null;
+      const p1 = Array.isArray(row.p1) ? row.p1 : Array.isArray(row.p1_kpc) ? row.p1_kpc : null;
+      const geom = p0 && p1
+        ? { p0, p1, b_kpc: bKpc }
+        : rayEndpoints(app.halfKpc, impactB, azimuthDeg, inclinationDeg);
+      return {
+        ...row,
+        id,
+        impactB,
+        azimuthDeg,
+        inclinationDeg,
+        source: "local-survey",
+        ...geom,
+      };
+    });
+    const activeId =
+      typeof msg.activeId === "string" && app.hostedEntries.some((e) => e.id === msg.activeId)
+        ? msg.activeId
+        : app.hostedEntries[0]?.id || "custom-ray";
+    app.selectedId = activeId;
+    const activeEntry = app.entry(activeId);
+    if (activeEntry) {
+      app.customRay = {
+        impactB: activeEntry.impactB,
+        azimuthDeg: activeEntry.azimuthDeg,
+        inclinationDeg: activeEntry.inclinationDeg,
+        p0: activeEntry.p0,
+        p1: activeEntry.p1,
+        b_kpc: activeEntry.b_kpc,
+      };
+      syncPickerInputs(app.customRay);
+    }
+    viewer?.refreshLines?.();
+    viewer?.select?.(activeId);
+    lastRaySig = "";
+    if (parcelState.active || parcelState.emphasis > 0.005) {
+      syncParcelWebGL(true);
+      updateParcelOverlayDOM();
+    }
   } else if (msg.type === "cgs-sync-ray") {
-    if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
+    const targetSid = typeof msg.sid === "string" && msg.sid.trim().length > 0 ? msg.sid.trim() : null;
+    const matchedEntry = targetSid ? app.hostedEntries.find((e) => e.id === targetSid) || null : null;
+    if (matchedEntry) {
+      app.selectedId = matchedEntry.id;
+      app.customRay = {
+        impactB: matchedEntry.impactB,
+        azimuthDeg: matchedEntry.azimuthDeg,
+        inclinationDeg: matchedEntry.inclinationDeg,
+        p0: matchedEntry.p0,
+        p1: matchedEntry.p1,
+        b_kpc: matchedEntry.b_kpc,
+      };
+      syncPickerInputs(app.customRay);
+      viewer?.refreshLines?.();
+      viewer?.select?.(matchedEntry.id);
+      lastRaySig = "";
+      if (parcelState.active || parcelState.emphasis > 0.005) {
+        syncParcelWebGL(true);
+        updateParcelOverlayDOM();
+      }
+    } else if (Number.isFinite(msg.impactB) && Number.isFinite(msg.azimuthDeg) && Number.isFinite(msg.inclinationDeg)) {
       app.customRay = {
         impactB: msg.impactB,
         azimuthDeg: msg.azimuthDeg,
         inclinationDeg: msg.inclinationDeg,
+        ...(Array.isArray(msg.p0) && Array.isArray(msg.p1) ? { p0: msg.p0, p1: msg.p1 } : {}),
+        ...(Number.isFinite(msg.bKpc) ? { b_kpc: msg.bKpc } : {}),
       };
       app.selectedId = "custom-ray";
       syncPickerInputs(app.customRay);

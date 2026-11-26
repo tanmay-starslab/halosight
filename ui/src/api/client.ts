@@ -2044,6 +2044,57 @@ function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>): IonS
   });
 }
 
+export interface CastLocalSurveyParams {
+  n_rays?: number;
+  b_min_kpc?: number;
+  b_max_kpc?: number;
+  seed?: number;
+  model?: 'c17-fg11' | 'c23-fg20';
+  signal?: AbortSignal;
+}
+
+export interface CastLocalSurveyResponse {
+  entries: HostedSightlineEntry[];
+  n_rays: number;
+  elapsed_ms: number;
+  b_min_kpc: number;
+  b_max_kpc: number;
+  model: string;
+  model_label?: string;
+  seed?: number;
+  ions?: string[];
+  disk_frame?: [[number, number, number], [number, number, number], [number, number, number]];
+  center_kpc?: [number, number, number];
+  galaxy?: HostedCatalog['galaxy'];
+}
+
+/**
+ * Cast a Rayon-parallel stratified exact SALSA Voronoi sightline survey across the
+ * currently loaded local simulation snapshot via POST /api/simulation/cast-survey.
+ */
+export async function castLocalSimulationSurvey(
+  params: CastLocalSurveyParams = {},
+): Promise<CastLocalSurveyResponse> {
+  const { signal, ...bodyFields } = params;
+  const res = await fetch(`${API_BASE}/api/simulation/cast-survey`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(bodyFields),
+    signal,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const errJson = (await res.json()) as { error?: string };
+      if (errJson.error) detail = errJson.error;
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+  return (await res.json()) as CastLocalSurveyResponse;
+}
+
 /**
  * Fetch real hosted sightline spectra (`catalog.json` + `s/<sid>.bin` + `components.json`)
  * through `cgs-server`'s local SSD cache for all 901 hosted objects, or cast a live sightline
@@ -2058,10 +2109,22 @@ export async function castSightlineRay(params: {
   sightlineId?: string | null;
   customRay?: boolean;
   matchRayGeometry?: boolean;
+  rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
+  model?: 'c17-fg11' | 'c23-fg20';
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
-  const { engineMode, object, ray, controls, sightlineId, customRay, matchRayGeometry, signal } =
-    params;
+  const {
+    engineMode,
+    object,
+    ray,
+    controls,
+    sightlineId,
+    customRay,
+    matchRayGeometry,
+    rayEndpoints,
+    model,
+    signal,
+  } = params;
   const t0 = performance.now();
   const isLocalSnapshot =
     engineMode === 'rust-local' || Boolean(object.hdf5Path) || object.id.startsWith('native-');
@@ -2109,11 +2172,30 @@ export async function castSightlineRay(params: {
   const halfBoxKpc = bounds.halfBox * bounds.toKpc;
   const bKpc = Math.max(0, Math.min(0.95, ray.impactB)) * halfBoxKpc;
   const halfLenKpc = halfBoxKpc * 1.1;
-  const originKpc = [
+  let originKpc: [number, number, number] = [
     px * bKpc - dx * halfLenKpc,
     py * bKpc - dy * halfLenKpc,
     pz * bKpc - dz * halfLenKpc,
   ];
+  let rayDir: [number, number, number] = [dx, dy, dz];
+  let rayLengthKpc = halfLenKpc * 2;
+  if (
+    rayEndpoints &&
+    Array.isArray(rayEndpoints.p0) &&
+    Array.isArray(rayEndpoints.p1) &&
+    rayEndpoints.p0.length === 3 &&
+    rayEndpoints.p1.length === 3
+  ) {
+    const vx = rayEndpoints.p1[0] - rayEndpoints.p0[0];
+    const vy = rayEndpoints.p1[1] - rayEndpoints.p0[1];
+    const vz = rayEndpoints.p1[2] - rayEndpoints.p0[2];
+    const vlen = Math.hypot(vx, vy, vz);
+    if (Number.isFinite(vlen) && vlen > 1e-6) {
+      originKpc = [rayEndpoints.p0[0], rayEndpoints.p0[1], rayEndpoints.p0[2]];
+      rayDir = [vx / vlen, vy / vlen, vz / vlen];
+      rayLengthKpc = vlen;
+    }
+  }
   const rActive =
     controls.bandFilter === 'EUV'
       ? controls.rEUV
@@ -2128,10 +2210,11 @@ export async function castSightlineRay(params: {
       body: JSON.stringify({
         ray: {
           origin_kpc: originKpc,
-          direction: [dx, dy, dz],
-          length_kpc: halfLenKpc * 2,
+          direction: rayDir,
+          length_kpc: rayLengthKpc,
           num_samples: 256,
         },
+        ...(model ? { model } : {}),
         synthesis: {
           v_min_kms: -controls.velWindow,
           v_max_kms: controls.velWindow,

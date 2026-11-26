@@ -8885,3 +8885,140 @@ input[type='range'].studio-range:focus-visible {
     transition: none;
   }
 }
+
+/* Wave 27A: Compact Local Simulation Sightline Survey Split Control (Local HDF5 only) */
+.local-survey-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.local-survey-wrap[hidden] {
+  display: none !important;
+}
+
+.local-survey-btn {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-radius: 6px 0 0 6px;
+  border-right: 0;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+
+.local-survey-btn:hover:not(:disabled) {
+  background: rgba(217, 164, 65, 0.22);
+  color: var(--text-primary);
+}
+
+.local-survey-btn.is-busy {
+  opacity: 0.8;
+  cursor: progress;
+}
+
+.local-survey-caret {
+  height: 24px;
+  width: 18px;
+  padding: 0;
+  font-size: 10px;
+  border-radius: 0 6px 6px 0;
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Keep primary toolbar unclipped when both Survey pill and Ray scrubber are visible on local sims */
+.spectra-scrubber-group:has(.local-survey-wrap:not([hidden])) {
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.spectra-scrubber-group:has(.local-survey-wrap:not([hidden])) .sightline-scrubber .v-sep,
+.spectra-scrubber-group:has(.local-survey-wrap:not([hidden])) .sightline-scrubber-b {
+  display: none;
+}
+
+.local-survey-caret:hover:not(:disabled) {
+  background: rgba(217, 164, 65, 0.22);
+  color: var(--text-primary);
+}
+
+.local-survey-menu {
+  position: absolute;
+  top: calc(100% + 5px);
+  right: 0;
+  z-index: 90;
+  min-width: 148px;
+  padding: 4px;
+  border-radius: 9px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-float);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.local-survey-menu[hidden] {
+  display: none !important;
+}
+
+.local-survey-opt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.local-survey-opt span {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.local-survey-opt:hover {
+  background: var(--bg-hover);
+}
+
+.local-survey-opt.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+[data-theme='light'] .local-survey-btn,
+[data-theme='light'] .local-survey-caret {
+  background: rgba(154, 101, 8, 0.12);
+  border-color: rgba(154, 101, 8, 0.42);
+  color: #6b4400;
+}
+
+[data-theme='light'] .local-survey-btn:hover:not(:disabled),
+[data-theme='light'] .local-survey-caret:hover:not(:disabled) {
+  background: rgba(154, 101, 8, 0.2);
+  color: #3f2800;
+}
+
+[data-theme='light'] .local-survey-menu {
+  background: rgba(255, 255, 253, 0.96);
+  border-color: rgba(17, 19, 24, 0.2);
+}

@@ -393,7 +393,7 @@ impl SpatialIndex {
 
     /// Exact mesh-free Voronoi bisector face-to-face ray-stepping (SALSA, Nelson et al. 2025,
     /// arXiv:2510.19904, Appendix A).
-    fn trace_voronoi_bisector(
+    pub(crate) fn trace_voronoi_bisector(
         &self,
         snapshot: &GasSnapshot,
         origin: [f64; 3],

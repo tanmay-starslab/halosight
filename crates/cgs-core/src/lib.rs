@@ -34,6 +34,7 @@ pub mod raycast;
 pub mod roi;
 pub mod snapshot;
 pub mod stretch;
+pub mod survey;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
@@ -93,6 +94,10 @@ pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use stretch::{
     asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
     zscale_limits, StretchMode,
+};
+pub use survey::{
+    cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
+    DEFAULT_SURVEY_SEED, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

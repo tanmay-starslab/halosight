@@ -55,6 +55,7 @@ use cgs_core::{
     },
     snapshot::{GasSnapshot, SimFormat, SnapshotMeta},
     stretch::{compute_stretch_limits, StretchMode},
+    survey::{cast_sightline_survey, SurveyConfig, DEFAULT_SURVEY_RAYS, DEFAULT_SURVEY_SEED},
     voigt::{synthesize_all_16_ions, IonSpectrum, SynthesisConfig},
     volume::{
         voxelize_cube, voxelize_cube_raw, voxelize_multilevel_with_stretch,
@@ -555,6 +556,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/fs/list", get(fs_list_handler))
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
+        .route(
+            "/api/simulation/cast-survey",
+            post(simulation_cast_survey_handler),
+        )
         .route("/api/hdf5/open", post(simulation_open_handler))
         .route("/api/snapshot/open", post(snapshot_open_handler))
         .route("/api/ray/cast", post(ray_cast_handler))
@@ -3102,6 +3107,157 @@ async fn simulation_open_handler(
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Simulation open worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CastSurveyRequest {
+    #[serde(default)]
+    pub n_rays: Option<usize>,
+    #[serde(default)]
+    pub b_min_kpc: Option<f64>,
+    #[serde(default)]
+    pub b_max_kpc: Option<f64>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalSurveyEntry {
+    pub id: String,
+    pub orientation: String,
+    pub b_kpc: f64,
+    pub azimuth_deg: f64,
+    pub az_deg: f64,
+    pub inclination_deg: f64,
+    pub v_sys: f64,
+    pub source: String,
+    pub lines: Vec<String>,
+    #[serde(rename = "logN")]
+    pub log_n: BTreeMap<String, f64>,
+    pub p0: [f64; 3],
+    pub p1: [f64; 3],
+    pub p0_kpc: [f64; 3],
+    pub p1_kpc: [f64; 3],
+    pub total_nh_cm2: f64,
+    pub peak_nh_cm3: f64,
+    pub peak_temp_k: f64,
+    pub num_cells: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CastSurveyResponse {
+    pub entries: Vec<LocalSurveyEntry>,
+    pub n_rays: usize,
+    pub elapsed_ms: f64,
+    pub b_min_kpc: f64,
+    pub b_max_kpc: f64,
+    pub model: String,
+    pub model_label: String,
+    pub seed: u64,
+    pub ions: Vec<String>,
+    pub disk_frame: [[f64; 3]; 3],
+    pub center_kpc: [f64; 3],
+    pub galaxy: serde_json::Value,
+}
+
+async fn simulation_cast_survey_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CastSurveyRequest>,
+) -> Response {
+    let model = match resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
+    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let Some(loaded) = loaded_opt else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({
+                "error": "No local simulation snapshot loaded. Call POST /api/simulation/open first."
+            })),
+        )
+            .into_response();
+    };
+
+    let cfg = SurveyConfig {
+        n_rays: req.n_rays.unwrap_or(DEFAULT_SURVEY_RAYS),
+        b_min_kpc: req.b_min_kpc.unwrap_or(0.0),
+        b_max_kpc: req.b_max_kpc.unwrap_or(0.0),
+        seed: req.seed.unwrap_or(DEFAULT_SURVEY_SEED),
+        ionization_model: model,
+    };
+
+    let counters = state.counters.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let survey = cast_sightline_survey(&loaded.snapshot, &loaded.index, &cfg);
+        if let Ok(mut c) = counters.write() {
+            c.total_raycasts = c.total_raycasts.saturating_add(survey.n_rays as u64);
+            if survey.n_rays > 0 {
+                c.last_raycast_ms = Some(survey.elapsed_ms / (survey.n_rays as f64));
+            }
+        }
+        let ions: Vec<String> = ALL_IONS.iter().map(|ion| ion.spec().name.to_string()).collect();
+        let entries: Vec<LocalSurveyEntry> = survey
+            .entries
+            .into_iter()
+            .map(|e| LocalSurveyEntry {
+                id: e.id,
+                orientation: e.orientation,
+                b_kpc: e.b_kpc,
+                azimuth_deg: e.az_deg,
+                az_deg: e.az_deg,
+                inclination_deg: e.inclination_deg,
+                v_sys: 0.0,
+                source: "local-survey".to_string(),
+                lines: ions.clone(),
+                log_n: e.log_n,
+                p0: e.p0_kpc,
+                p1: e.p1_kpc,
+                p0_kpc: e.p0_kpc,
+                p1_kpc: e.p1_kpc,
+                total_nh_cm2: e.total_nh_cm2,
+                peak_nh_cm3: e.peak_nh_cm3,
+                peak_temp_k: e.peak_temp_k,
+                num_cells: e.num_cells,
+            })
+            .collect();
+        let meta = &loaded.snapshot.meta;
+        let galaxy = serde_json::json!({
+            "sim": format!("{:?}", meta.format),
+            "name": meta.name,
+            "redshift": meta.redshift,
+            "R200c_kpc": meta.rvir_kpc,
+            "box_size_kpc": meta.box_size_kpc,
+            "num_cells": meta.num_cells,
+        });
+        CastSurveyResponse {
+            entries,
+            n_rays: survey.n_rays,
+            elapsed_ms: survey.elapsed_ms,
+            b_min_kpc: survey.b_min_kpc,
+            b_max_kpc: survey.b_max_kpc,
+            model: survey.model,
+            model_label: survey.model_label,
+            seed: survey.seed,
+            ions,
+            disk_frame: survey.disk_frame,
+            center_kpc: survey.center_kpc,
+            galaxy,
+        }
+    })
+    .await;
+
+    match res {
+        Ok(payload) => (StatusCode::OK, Json(payload)).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Survey ray-cast worker failed: {e}") })),
         )
             .into_response(),
     }
@@ -12242,5 +12398,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_simulation_cast_survey_endpoint() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Before opening a snapshot -> 412 PRECONDITION_FAILED
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 36}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_empty.status(), StatusCode::PRECONDITION_FAILED);
+
+        // 2. Open built-in CGM preset snapshot
+        let resp_open = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/open")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": "demo-cgm", "max_cells": 20000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_open.status(), StatusCode::OK);
+
+        // 3. Cast 36-ray survey with c17-fg11
+        let resp_survey = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "n_rays": 36,
+                            "b_min_kpc": 10.0,
+                            "b_max_kpc": 180.0,
+                            "model": "c17-fg11"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_survey.status(), StatusCode::OK);
+        let j: serde_json::Value = serde_json::from_slice(
+            &resp_survey.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j["n_rays"].as_u64().unwrap(), 36);
+        assert_eq!(j["model"].as_str().unwrap(), "c17-fg11");
+        assert!(j["elapsed_ms"].as_f64().unwrap() >= 0.0);
+        let entries = j["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 36);
+        let first = &entries[0];
+        assert!(first["id"].as_str().unwrap().starts_with("local_b"));
+        assert!(first["b_kpc"].as_f64().unwrap() >= 10.0);
+        assert!(first["azimuth_deg"].as_f64().unwrap().is_finite());
+        assert_eq!(first["p0"].as_array().unwrap().len(), 3);
+        assert_eq!(first["p1"].as_array().unwrap().len(), 3);
+        let log_n = first["logN"].as_object().unwrap();
+        assert_eq!(log_n.len(), 16);
+        assert!(log_n["HI"].as_f64().unwrap().is_finite());
+        assert!(log_n["OVI"].as_f64().unwrap().is_finite());
+
+        // 4. Cast with c23-fg20
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "n_rays": 16, "model": "c23-fg20" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let j23: serde_json::Value = serde_json::from_slice(
+            &resp_c23.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j23["n_rays"].as_u64().unwrap(), 16);
+        assert_eq!(j23["model"].as_str().unwrap(), "c23-fg20");
+
+        // 5. Unknown model -> 400 BAD_REQUEST
+        let resp_bad_model = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/cast-survey")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"n_rays": 16, "model": "unknown-grid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_model.status(), StatusCode::BAD_REQUEST);
     }
 }

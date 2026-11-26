@@ -624,8 +624,8 @@ export class StudioStore {
     }
     const isLocal =
       Boolean(this.state.activeObject.hdf5Path) || this.state.activeObject.id.startsWith('native-');
-    this.selectedSightlineId = isLocal ? null : cleanSid;
-    this.customRayActive = isLocal;
+    this.selectedSightlineId = cleanSid;
+    this.customRayActive = isLocal && cleanSid === null;
     this.matchNearestSightline = !isLocal && cleanSid === null && Boolean(opts?.matchNearest);
 
     const merged = { ...this.state.ray, ...(ray ?? {}) };

@@ -1698,8 +1698,51 @@ function bootstrap(): void {
         }
         spectra.openSightlineFinder();
       },
+      onCastLocalSurvey: (nRays = 64) => {
+        const st = store.get();
+        const isLocal =
+          st.engineMode === 'rust-local' ||
+          Boolean(st.activeObject.hdf5Path) ||
+          st.activeObject.id.startsWith('native-');
+        if (!isLocal) {
+          showToast(
+            'Local simulation required',
+            'Open a local HDF5 simulation via + Open Simulation first',
+          );
+          return;
+        }
+        if (st.layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        setActiveRightTab(spectra.el, 'analysis');
+        void spectra.castLocalSurvey(nRays);
+      },
     },
   );
+
+  window.addEventListener('cgs:local-survey-ready', (ev) => {
+    const detail = (
+      ev as CustomEvent<{
+        entries?: import('./api/client').HostedSightlineEntry[];
+        nRays?: number;
+        elapsedMs?: number;
+        model?: string;
+      } | null>
+    ).detail;
+    if (!detail || !Array.isArray(detail.entries)) return;
+    viewport.setLocalSurvey(detail.entries, detail.entries[0]?.id ?? null);
+    roiBundlePanel.setHostedSightlines(detail.entries);
+    const nRays = detail.nRays ?? detail.entries.length;
+    const ms = detail.elapsedMs ?? 0;
+    const timeStr = ms < 1000 ? `${Math.round(ms)} ms` : `${(ms / 1000).toFixed(2)}s`;
+    const modelTag = detail.model ?? 'c17-fg11';
+    showToast(`Cast ${nRays} SALSA survey rays`, `${timeStr} (${modelTag})`);
+  });
+
+  window.addEventListener('cgs:local-survey-error', (ev) => {
+    const detail = (ev as CustomEvent<{ message?: string } | null>).detail;
+    showToast('Local survey ray-cast failed', detail?.message ?? 'Check local server connection');
+  });
 
   // Inject Export Studio icon button cleanly into TopHeader right controls (compact-safe at 1024×700)
   const headerRight = header.el.querySelector<HTMLElement>('.header-right');

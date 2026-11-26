@@ -1,5 +1,6 @@
 import {
   API_BASE,
+  castLocalSimulationSurvey,
   castSightlineRay,
   computeVelocityXcorr,
   fetchHostedCatalog,
@@ -10,6 +11,8 @@ import {
   SCALE_PHYSICS,
   toServerAssetUrl,
   unitToKpcFactor,
+  type CastLocalSurveyResponse,
+  type HostedCatalog,
   type HostedComponentDetail,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
@@ -2139,6 +2142,19 @@ export class SpectraPane {
   private finderSort: SightlineFinderSort = 'ray-id';
   private finderMatches: SightlineFinderRow[] = [];
   private finderCursorIndex = 0;
+  private localSurveyWrapEl!: HTMLElement;
+  private localSurveyBtn!: HTMLButtonElement;
+  private localSurveyLabelEl!: HTMLElement;
+  private localSurveyCaretBtn!: HTMLButtonElement;
+  private localSurveyMenuEl!: HTMLElement;
+  private localSurveyObjectId: string | null = null;
+  private localSurveyEntries: HostedSightlineEntry[] = [];
+  private localSurveyElapsedMs: number | null = null;
+  private localSurveyModel = 'c17-fg11';
+  private localSurveyBusy = false;
+  private localSurveyMenuOpen = false;
+  private localSurveySelectedCount: 36 | 64 | 100 = 64;
+  private localSurveyAbort: AbortController | null = null;
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -2300,6 +2316,13 @@ export class SpectraPane {
 
       if (changed.has('activeObject')) {
         this.activeHosted = null;
+        this.localSurveyAbort?.abort();
+        this.localSurveyAbort = null;
+        this.localSurveyBusy = false;
+        this.localSurveyObjectId = null;
+        this.localSurveyEntries = [];
+        this.localSurveyElapsedMs = null;
+        this.setLocalSurveyMenuOpen(false);
         this.finderCatalogEntries = [];
         this.finderCatalogObjectId = state.activeObject.id;
         this.resetSightlineFinderFilter({ silent: true });
@@ -2746,6 +2769,10 @@ export class SpectraPane {
     };
 
     const isHostedObject = resolveHostedBaseUrl(st.activeObject) !== null;
+    const isLocalSurveyEntry =
+      !isHostedObject &&
+      this.localSurveyObjectId === st.activeObject.id &&
+      this.localSurveyEntries.some((e) => e.id === pt.id);
     const isHostedEntry =
       isHostedObject &&
       pt.orientation !== 'custom' &&
@@ -2756,7 +2783,9 @@ export class SpectraPane {
       !pt.id.startsWith('sample_');
 
     uisfx.play('select');
-    if (isHostedEntry) {
+    if (isLocalSurveyEntry) {
+      this.selectHostedSightline({ sid: pt.id }, { dispatchEvent: true });
+    } else if (isHostedEntry) {
       store.selectSightline(pt.id, rayPatch);
       window.dispatchEvent(
         new CustomEvent('cgs:select-sightline', {
@@ -3022,6 +3051,30 @@ export class SpectraPane {
               >b = 69 kpc</span>
             </span>
             <span class="sightline-b-solo mono" data-slot="sightline-b-solo" hidden>b = 69 kpc</span>
+            <div class="local-survey-wrap" data-slot="local-survey-wrap" hidden>
+              <button
+                type="button"
+                class="mini-pill-btn local-survey-btn"
+                data-action="cast-local-survey"
+                data-slot="local-survey-btn"
+                title="Cast Rayon-parallel exact SALSA sightline survey on this local simulation"
+              ><span data-slot="local-survey-label">Survey 64</span></button>
+              <button
+                type="button"
+                class="mini-pill-btn local-survey-caret"
+                data-action="toggle-local-survey-menu"
+                data-slot="local-survey-caret"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-label="Choose local survey ray count"
+                title="Choose survey ray count (36, 64, or 100 rays)"
+              >▾</button>
+              <div class="local-survey-menu" data-slot="local-survey-menu" role="menu" hidden>
+                <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="36">36 rays <span class="mono">Fast</span></button>
+                <button type="button" class="local-survey-opt active" role="menuitem" data-survey-rays="64">64 rays <span class="mono">Standard</span></button>
+                <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="100">100 rays <span class="mono">Dense</span></button>
+              </div>
+            </div>
             <button
               type="button"
               class="mini-pill-btn"
@@ -3572,6 +3625,11 @@ export class SpectraPane {
     this.sfIonColHeadEl = this.el.querySelector<HTMLElement>('[data-slot="sf-ion-col"]')!;
     this.sfListEl = this.el.querySelector<HTMLElement>('[data-slot="sf-list"]')!;
     this.sfResetBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="sf-reset-btn"]')!;
+    this.localSurveyWrapEl = this.el.querySelector<HTMLElement>('[data-slot="local-survey-wrap"]')!;
+    this.localSurveyBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="local-survey-btn"]')!;
+    this.localSurveyLabelEl = this.el.querySelector<HTMLElement>('[data-slot="local-survey-label"]')!;
+    this.localSurveyCaretBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="local-survey-caret"]')!;
+    this.localSurveyMenuEl = this.el.querySelector<HTMLElement>('[data-slot="local-survey-menu"]')!;
     this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
     this.comparePinBtn = this.el.querySelector('[data-spectra-compare-pin]')!;
     this.compareClearBtn = this.el.querySelector('[data-spectra-compare-clear]')!;
@@ -4227,7 +4285,7 @@ export class SpectraPane {
       empty.className = 'sf-empty';
       empty.textContent =
         resolveHostedBaseUrl(store.get().activeObject) === null
-          ? 'Smart Sightline Finder operates on hosted sightline catalogs.'
+          ? 'Click Survey in the toolbar to cast 36–100 local SALSA rays.'
           : 'Loading sightline catalog…';
       this.sfListEl.appendChild(empty);
       return;
@@ -5101,6 +5159,32 @@ export class SpectraPane {
       e.stopPropagation();
       this.toggleSightlineFinder();
     });
+    this.localSurveyBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.setLocalSurveyMenuOpen(false);
+      void this.castLocalSurvey(this.localSurveySelectedCount);
+    });
+    this.localSurveyCaretBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      uisfx.play('click');
+      this.setLocalSurveyMenuOpen(!this.localSurveyMenuOpen);
+    });
+    this.localSurveyMenuEl.addEventListener('click', (e) => e.stopPropagation());
+    this.localSurveyMenuEl.querySelectorAll<HTMLButtonElement>('[data-survey-rays]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const raw = Number(btn.dataset.surveyRays);
+        const count: 36 | 64 | 100 = raw === 36 ? 36 : raw === 100 ? 100 : 64;
+        this.localSurveySelectedCount = count;
+        this.setLocalSurveyMenuOpen(false);
+        this.syncLocalSurveyUi(store.get());
+        void this.castLocalSurvey(count);
+      });
+    });
+    document.addEventListener('click', () => {
+      if (this.localSurveyMenuOpen) {
+        this.setLocalSurveyMenuOpen(false);
+      }
+    });
     this.sightlineFinderPopover.addEventListener('click', (e) => e.stopPropagation());
     this.el.querySelector('[data-action="close-finder"]')?.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -5716,13 +5800,198 @@ export class SpectraPane {
     return formatPhysicalLength(bInUnit, bounds.unit, compact);
   }
 
+  private setLocalSurveyMenuOpen(open: boolean): void {
+    this.localSurveyMenuOpen = open;
+    if (this.localSurveyMenuEl) {
+      this.localSurveyMenuEl.hidden = !open;
+    }
+    if (this.localSurveyCaretBtn) {
+      this.localSurveyCaretBtn.setAttribute('aria-expanded', String(open));
+    }
+  }
+
+  private syncLocalSurveyUi(state: StudioState): void {
+    const isLocal =
+      state.engineMode === 'rust-local' ||
+      Boolean(state.activeObject.hdf5Path) ||
+      state.activeObject.id.startsWith('native-');
+    if (this.localSurveyWrapEl) {
+      this.localSurveyWrapEl.hidden = !isLocal;
+    }
+    if (!isLocal) {
+      this.setLocalSurveyMenuOpen(false);
+      return;
+    }
+    const hasSurvey =
+      this.localSurveyObjectId === state.activeObject.id && this.localSurveyEntries.length > 0;
+    if (this.localSurveyBtn) {
+      this.localSurveyBtn.disabled = this.localSurveyBusy;
+      this.localSurveyBtn.classList.toggle('is-busy', this.localSurveyBusy);
+      if (this.localSurveyBusy) {
+        this.localSurveyBtn.title = `Casting ${this.localSurveySelectedCount} SALSA Voronoi rays in parallel…`;
+      } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
+        const sec = (this.localSurveyElapsedMs / 1000).toFixed(2);
+        this.localSurveyBtn.title = `Re-cast survey (last: ${this.localSurveyEntries.length} rays in ${sec}s, ${this.localSurveyModel})`;
+      } else {
+        this.localSurveyBtn.title = `Cast ${this.localSurveySelectedCount} exact SALSA rays in parallel (/api/simulation/cast-survey)`;
+      }
+    }
+    if (this.localSurveyCaretBtn) {
+      this.localSurveyCaretBtn.disabled = this.localSurveyBusy;
+    }
+    if (this.localSurveyLabelEl) {
+      if (this.localSurveyBusy) {
+        this.localSurveyLabelEl.textContent = 'Casting…';
+      } else if (hasSurvey && this.localSurveyElapsedMs !== null) {
+        const ms = this.localSurveyElapsedMs;
+        const timeStr = ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
+        this.localSurveyLabelEl.textContent = `${this.localSurveyEntries.length} (${timeStr})`;
+      } else {
+        this.localSurveyLabelEl.textContent = `Survey ${this.localSurveySelectedCount}`;
+      }
+    }
+    if (this.localSurveyMenuEl) {
+      this.localSurveyMenuEl.querySelectorAll<HTMLButtonElement>('[data-survey-rays]').forEach((btn) => {
+        const n = Number(btn.dataset.surveyRays);
+        btn.classList.toggle('active', n === this.localSurveySelectedCount);
+      });
+    }
+  }
+
+  private buildLocalSurveyHostedMeta(entry: HostedSightlineEntry, idx: number): HostedSightlineMeta {
+    const entries = this.localSurveyEntries;
+    const elapsedTxt =
+      this.localSurveyElapsedMs !== null
+        ? `${(this.localSurveyElapsedMs / 1000).toFixed(2)}s`
+        : 'live';
+    return {
+      sid: entry.id,
+      bKpc: Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0,
+      azimuthDeg: deriveEntryAzimuthDeg(entry),
+      inclinationDeg: deriveEntryInclinationDeg(entry),
+      orientation: entry.orientation || 'edge-on',
+      vSys: Number(entry.v_sys) || 0,
+      totalComponents: 0,
+      catalogSize: entries.length,
+      sightlineIndex: Math.max(0, idx),
+      entryIds: entries.map((e) => e.id),
+      entries,
+      provenanceLabel: `Local SALSA Survey (${entries.length} rays, ${elapsedTxt})`,
+      cacheStatus: 'LOCAL-SURVEY',
+      componentsByIonId: {},
+    };
+  }
+
+  async castLocalSurvey(nRays?: number): Promise<CastLocalSurveyResponse | null> {
+    const st = store.get();
+    const obj = st.activeObject;
+    const isLocal =
+      st.engineMode === 'rust-local' ||
+      Boolean(obj.hdf5Path) ||
+      obj.id.startsWith('native-');
+    if (!isLocal) return null;
+
+    const targetRays =
+      typeof nRays === 'number' && Number.isFinite(nRays)
+        ? Math.max(8, Math.min(256, Math.round(nRays)))
+        : this.localSurveySelectedCount;
+    if (targetRays === 36 || targetRays === 64 || targetRays === 100) {
+      this.localSurveySelectedCount = targetRays;
+    }
+
+    this.localSurveyAbort?.abort();
+    const ctrl = new AbortController();
+    this.localSurveyAbort = ctrl;
+    this.localSurveyBusy = true;
+    uisfx.play('ray');
+    this.syncLocalSurveyUi(st);
+
+    try {
+      const model = this.analysisView.getSelectedCloudyModel();
+      const res = await castLocalSimulationSurvey({
+        n_rays: targetRays,
+        model,
+        signal: ctrl.signal,
+      });
+      if (ctrl.signal.aborted || store.get().activeObject.id !== obj.id) {
+        return null;
+      }
+
+      this.localSurveyBusy = false;
+      this.localSurveyObjectId = obj.id;
+      this.localSurveyEntries = res.entries;
+      this.localSurveyElapsedMs = res.elapsed_ms;
+      this.localSurveyModel = res.model;
+
+      const localCatalog: HostedCatalog = {
+        version: 2,
+        ions: res.ions,
+        galaxy: res.galaxy,
+        entries: res.entries,
+      };
+      this.analysisView.setLocalSurveyCatalog(obj.id, localCatalog, {
+        nRays: res.n_rays,
+        elapsedMs: res.elapsed_ms,
+        model: res.model,
+      });
+
+      this.finderCatalogObjectId = obj.id;
+      this.finderCatalogEntries = res.entries;
+      this.resetSightlineFinderFilter({ silent: true });
+
+      const firstEntry = res.entries[0] ?? null;
+      if (firstEntry) {
+        this.activeHosted = this.buildLocalSurveyHostedMeta(firstEntry, 0);
+      }
+
+      window.dispatchEvent(
+        new CustomEvent('cgs:local-survey-ready', {
+          detail: {
+            objectId: obj.id,
+            entries: res.entries,
+            nRays: res.n_rays,
+            elapsedMs: res.elapsed_ms,
+            model: res.model,
+            bMinKpc: res.b_min_kpc,
+            bMaxKpc: res.b_max_kpc,
+          },
+        }),
+      );
+
+      this.syncLocalSurveyUi(store.get());
+      this.syncProvenance(store.get());
+      if (firstEntry) {
+        this.selectHostedSightline({ sid: firstEntry.id }, { dispatchEvent: true });
+      }
+      this.syncAnalysisView(store.get());
+      return res;
+    } catch (err) {
+      if (ctrl.signal.aborted) return null;
+      this.localSurveyBusy = false;
+      this.syncLocalSurveyUi(store.get());
+      const msg = err instanceof Error ? err.message : 'Local survey ray-cast failed';
+      window.dispatchEvent(
+        new CustomEvent('cgs:local-survey-error', {
+          detail: { message: msg },
+        }),
+      );
+      return null;
+    }
+  }
+
   private syncProvenance(state: StudioState): void {
+    this.syncLocalSurveyUi(state);
     const isLocal =
       state.engineMode === 'rust-local' ||
       Boolean(state.activeObject.hdf5Path) ||
       state.activeObject.id.startsWith('native-');
     const bounds = getPhysicalRayBounds(state.activeObject);
     const physB = Math.max(0, Math.min(bounds.maxImpact, state.ray.impactB * bounds.halfBox));
+    const hasLocalSurvey =
+      isLocal &&
+      this.localSurveyObjectId === state.activeObject.id &&
+      this.localSurveyEntries.length > 1 &&
+      this.activeHosted !== null;
     const isHostedActive = !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
 
     const cleanProvenance = sanitizeDots(this.lastProvenance || '');
@@ -5744,6 +6013,10 @@ export class SpectraPane {
             : `${this.spectra.length} ions`;
         this.provenanceDetailEl.innerHTML = `<span>${this.activeHosted.sid}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span><span class="v-sep" aria-hidden="true"></span><span>${compTxt}</span>`;
         this.provenanceDetailEl.title = `Sightline ${this.activeHosted.sid} (${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus})`;
+      } else if (hasLocalSurvey && this.activeHosted) {
+        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
+        this.provenanceDetailEl.innerHTML = `<span>${this.activeHosted.sid}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.title = `Local SALSA survey sightline ${this.activeHosted.sid} (b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°)`;
       } else if (isLocal) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
         this.provenanceDetailEl.innerHTML = `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span>`;
@@ -5757,14 +6030,14 @@ export class SpectraPane {
     }
 
     const activeBText =
-      isHostedActive && this.activeHosted
+      (isHostedActive || hasLocalSurvey) && this.activeHosted
         ? this.formatHostedImpact(this.activeHosted.bKpc, state, false)
         : formatPhysicalLength(physB, bounds.unit, false);
 
     this.syncAnomalyChip();
 
     if (this.sightlineNavEl && this.sightlineIndexEl) {
-      if (isHostedActive && this.activeHosted && this.activeHosted.catalogSize > 1) {
+      if ((isHostedActive || hasLocalSurvey) && this.activeHosted && this.activeHosted.catalogSize > 1) {
         this.sightlineNavEl.hidden = false;
         const filtered = this.isSightlineFilterActive();
         this.sightlineNavEl.classList.toggle('is-filtered', filtered);
@@ -6034,14 +6307,34 @@ export class SpectraPane {
       this.retryBarEl.hidden = true;
     }
     try {
+      const selectedSid = store.getSelectedSightlineId();
+      const hasLocalSurvey =
+        this.localSurveyObjectId === st.activeObject.id && this.localSurveyEntries.length > 0;
+      const matchedLocalIdx =
+        hasLocalSurvey && selectedSid
+          ? this.localSurveyEntries.findIndex((e) => e.id === selectedSid)
+          : -1;
+      const matchedLocalEntry =
+        matchedLocalIdx >= 0 ? this.localSurveyEntries[matchedLocalIdx] : null;
+      const rayEndpoints =
+        matchedLocalEntry &&
+        Array.isArray(matchedLocalEntry.p0) &&
+        Array.isArray(matchedLocalEntry.p1) &&
+        matchedLocalEntry.p0.length === 3 &&
+        matchedLocalEntry.p1.length === 3
+          ? { p0: matchedLocalEntry.p0, p1: matchedLocalEntry.p1 }
+          : null;
+
       const res = await castSightlineRay({
         engineMode: st.engineMode,
         object: st.activeObject,
         ray: st.ray,
         controls: st.spectraControls,
-        sightlineId: store.getSelectedSightlineId(),
+        sightlineId: selectedSid,
         customRay: store.isCustomRayActive(),
         matchRayGeometry: store.shouldMatchNearestSightline(),
+        rayEndpoints,
+        model: this.analysisView.getSelectedCloudyModel(),
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
@@ -6053,7 +6346,17 @@ export class SpectraPane {
         Array.isArray(res.anomalies) && res.anomalies.length > 0
           ? res.anomalies
           : this.deriveClientAnomalies(res.spectra);
-      this.activeHosted = res.hosted ?? null;
+      if (res.hosted) {
+        this.activeHosted = res.hosted;
+      } else if (hasLocalSurvey) {
+        const activeIdx = matchedLocalIdx >= 0 ? matchedLocalIdx : 0;
+        const activeEntry = this.localSurveyEntries[activeIdx];
+        this.activeHosted = activeEntry
+          ? this.buildLocalSurveyHostedMeta(activeEntry, activeIdx)
+          : null;
+      } else {
+        this.activeHosted = null;
+      }
       if (res.hosted?.entries && res.hosted.entries.length > 0) {
         const objId = store.get().activeObject.id;
         if (this.finderCatalogObjectId !== objId || this.finderCatalogEntries.length !== res.hosted.entries.length) {
