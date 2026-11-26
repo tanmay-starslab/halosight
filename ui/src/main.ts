@@ -43,6 +43,7 @@ import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
+import { BlindFinderModal } from './components/BlindFinderModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { SubstructureLabModal } from './components/SubstructureLabModal';
@@ -923,6 +924,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
+  let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
@@ -993,6 +995,7 @@ function bootstrap(): void {
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
@@ -1104,6 +1107,10 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const voigtLabModal = new VoigtLabModal({
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const blindFinderModal = new BlindFinderModal({
     getActiveSpectra: () => spectra.getActiveSpectra(),
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -2431,6 +2438,12 @@ function bootstrap(): void {
     close: (opts) => macroRecorderModal.close(opts),
   });
   modalManager.register({
+    id: 'blindFinder',
+    el: blindFinderModal.el,
+    isOpen: () => blindFinderModal.isOpen(),
+    close: (opts) => blindFinderModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2533,6 +2546,10 @@ function bootstrap(): void {
 
   openVoigtLab = () => {
     modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
+  };
+
+  openBlindFinder = () => {
+    modalManager.open('blindFinder', () => blindFinderModal.open());
   };
 
   openBayesianLab = (presetId?: string) => {
@@ -3241,6 +3258,7 @@ function bootstrap(): void {
       onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
+      onOpenBlindFinder: () => openBlindFinder(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
@@ -3556,6 +3574,7 @@ function bootstrap(): void {
     frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
+    blindFinderModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
