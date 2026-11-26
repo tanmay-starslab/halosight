@@ -1057,6 +1057,21 @@ fn render_frame_summary(
             VolumeField::Vz => f64::from(snap.vz_kms[i]),
             VolumeField::Pth => (nh * temp).max(1e-30).log10(),
             VolumeField::EM => (nh * nh * temp.sqrt()).max(1e-30).log10(),
+            VolumeField::Bmag => snap.b_mag_ug(i).max(1e-6).log10(),
+            VolumeField::PlasmaBeta => {
+                let ne = snap.electron_density(i);
+                let p_th = (1.0789 * nh + ne) * 1.380649e-16 * temp;
+                let b_g = snap.b_mag_ug(i).max(1e-6) * 1.0e-6;
+                let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+                (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10).log10()
+            }
+            VolumeField::ComptonY => {
+                let ne = snap.electron_density(i);
+                let dy = ne * 1.380649e-16 * temp * (6.6524587321e-25 / 8.1871057769e-7)
+                    * 3.085677581491367e21;
+                dy.max(1e-30).log10()
+            }
+            VolumeField::Ksz => snap.electron_density(i) * f64::from(snap.vz_kms[i]),
             VolumeField::Ion(ion) => {
                 cgs_core::ionization::ion_number_density(ion, nh, temp, metal, snap.meta.redshift)
                     .max(1e-30)

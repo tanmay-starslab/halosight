@@ -25,6 +25,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
+const SIGMA_T_CM2: f64 = 6.6524587321e-25;
+const K_B_ERG_K: f64 = 1.380649e-16;
+const ME_C2_ERG: f64 = 8.1871057769e-7;
+const C_CMS: f64 = 2.99792458e10;
+const T_CMB_K: f64 = 2.72548;
 const CANCEL_CHECK_PIXELS: usize = 16;
 
 /// Physical scalar field rendered by the native Voronoi super-resolution engine.
@@ -40,6 +45,14 @@ pub enum VoronoiField {
     SliceDensity,
     /// Exact Voronoi focal-plane slice of gas temperature `log10(T / K)`.
     SliceTemp,
+    /// Mass-weighted projected magnetic field strength `log10(<|B|>_M / uG)`.
+    Bmag,
+    /// Mass-weighted projected plasma beta `log10(<P_th / P_B>_M)`.
+    PlasmaBeta,
+    /// Exact Voronoi LOS-integrated thermal SZ Compton-y `log10(y)`.
+    ComptonY,
+    /// Exact Voronoi LOS-integrated kinetic SZ temperature shift `Delta T_kSZ` [uK] (signed).
+    Ksz,
 }
 
 impl VoronoiField {
@@ -58,6 +71,10 @@ impl VoronoiField {
             }
             "slice_nh" | "slice_density" | "voronoi_slice_nh" => Some(Self::SliceDensity),
             "slice_t" | "slice_temp" | "voronoi_slice_t" => Some(Self::SliceTemp),
+            "bmag" | "b" | "bfield" | "b_mag" | "|b|" => Some(Self::Bmag),
+            "plasmabeta" | "plasma_beta" | "beta" => Some(Self::PlasmaBeta),
+            "comptony" | "compton_y" | "y" | "tsz" => Some(Self::ComptonY),
+            "ksz" | "k_sz" | "ne_vlos" => Some(Self::Ksz),
             _ => None,
         }
     }
@@ -70,10 +87,14 @@ impl VoronoiField {
             Self::MassWeightedMetallicity => "mass_weighted_metallicity",
             Self::SliceDensity => "slice_density",
             Self::SliceTemp => "slice_temp",
+            Self::Bmag => "bmag",
+            Self::PlasmaBeta => "plasma_beta",
+            Self::ComptonY => "compton_y",
+            Self::Ksz => "ksz",
         }
     }
 
-    /// Physical display units of the returned `log10` scalar plane.
+    /// Physical display units of the returned scalar plane.
     pub fn units(self) -> &'static str {
         match self {
             Self::ColumnDensityNh => "log10(cm^-2)",
@@ -81,6 +102,10 @@ impl VoronoiField {
             Self::MassWeightedMetallicity => "log10(Zsun)",
             Self::SliceDensity => "log10(cm^-3)",
             Self::SliceTemp => "log10(K)",
+            Self::Bmag => "log10(uG)",
+            Self::PlasmaBeta => "log10(Pth/PB)",
+            Self::ComptonY => "log10(y)",
+            Self::Ksz => "uK",
         }
     }
 
@@ -829,6 +854,7 @@ fn trace_voronoi_bisector_accum(
                     snapshot,
                     index.cell_ids[local_i] as usize,
                     dl,
+                    dir,
                     field,
                     &mut acc_num,
                     &mut acc_den,
@@ -925,6 +951,7 @@ fn trace_voronoi_bisector_accum(
                 snapshot,
                 index.cell_ids[local_i] as usize,
                 dl,
+                dir,
                 field,
                 &mut acc_num,
                 &mut acc_den,
@@ -950,6 +977,7 @@ fn trace_voronoi_bisector_accum(
                         snapshot,
                         index.cell_ids[local_i] as usize,
                         dl_adv,
+                        dir,
                         field,
                         &mut acc_num,
                         &mut acc_den,
@@ -971,16 +999,26 @@ fn trace_voronoi_bisector_accum(
     }
 
     let scalar = match field {
-        VoronoiField::ColumnDensityNh => {
+        VoronoiField::ColumnDensityNh | VoronoiField::ComptonY => {
             if acc_num > 0.0 && acc_num.is_finite() {
                 acc_num.log10() as f32
             } else {
                 f32::NAN
             }
         }
-        VoronoiField::MassWeightedTemp | VoronoiField::MassWeightedMetallicity => {
+        VoronoiField::MassWeightedTemp
+        | VoronoiField::MassWeightedMetallicity
+        | VoronoiField::Bmag
+        | VoronoiField::PlasmaBeta => {
             if acc_den > 0.0 && acc_num > 0.0 && acc_num.is_finite() && acc_den.is_finite() {
                 (acc_num / acc_den).log10() as f32
+            } else {
+                f32::NAN
+            }
+        }
+        VoronoiField::Ksz => {
+            if visited > 0 && acc_num.is_finite() {
+                acc_num as f32
             } else {
                 f32::NAN
             }
@@ -996,6 +1034,7 @@ fn accumulate_segment(
     snapshot: &GasSnapshot,
     cid: usize,
     dl_kpc: f64,
+    dir: [f64; 3],
     field: VoronoiField,
     acc_num: &mut f64,
     acc_den: &mut f64,
@@ -1017,6 +1056,37 @@ fn accumulate_segment(
             let z = (snapshot.metallicity_zsun[cid] as f64).max(0.0);
             *acc_num += z * w;
             *acc_den += w;
+        }
+        VoronoiField::Bmag => {
+            let w = nh * dl_cm;
+            let b_mag = snapshot.b_mag_ug(cid).max(1e-6);
+            *acc_num += b_mag * w;
+            *acc_den += w;
+        }
+        VoronoiField::PlasmaBeta => {
+            let w = nh * dl_cm;
+            let ne = snapshot.electron_density(cid);
+            let n_tot = 1.0789 * nh + ne;
+            let t = (snapshot.temp_k[cid] as f64).max(10.0);
+            let p_th = n_tot * K_B_ERG_K * t;
+            let b_gauss = snapshot.b_mag_ug(cid).max(1e-6) * 1.0e-6;
+            let p_b = (b_gauss * b_gauss) / (8.0 * std::f64::consts::PI);
+            let beta = (p_th / p_b.max(1e-36)).clamp(1e-6, 1e10);
+            *acc_num += beta * w;
+            *acc_den += w;
+        }
+        VoronoiField::ComptonY => {
+            let ne = snapshot.electron_density(cid);
+            let t = (snapshot.temp_k[cid] as f64).max(0.0);
+            *acc_num += (SIGMA_T_CM2 / ME_C2_ERG) * ne * K_B_ERG_K * t * dl_cm;
+        }
+        VoronoiField::Ksz => {
+            let ne = snapshot.electron_density(cid);
+            let v_los = (snapshot.vx_kms[cid] as f64) * dir[0]
+                + (snapshot.vy_kms[cid] as f64) * dir[1]
+                + (snapshot.vz_kms[cid] as f64) * dir[2];
+            let db = -(SIGMA_T_CM2 / C_CMS) * ne * (v_los * 1.0e5) * dl_cm;
+            *acc_num += db * T_CMB_K * 1.0e6;
         }
         VoronoiField::SliceDensity | VoronoiField::SliceTemp => {}
     }

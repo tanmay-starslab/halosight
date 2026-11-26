@@ -44,6 +44,17 @@ UNIT_MASS_G = 1.989e43        # 10^10 Msun in g
 UNIT_LENGTH_CM = 3.085678e21  # 1 kpc in cm
 UNIT_VEL_CMS = 1.0e5          # 1 km/s in cm/s
 MSUN_G = 1.98847e33
+YR_TO_S = 3.15576e7
+AREPO_B_TO_UG = 2.60          # Arepo/Gadget B code unit -> physical uG via (h / a^2) * 2.60
+
+# CGS1 v3 optional block bitmask (matches crates/cgs-core/src/snapshot.rs)
+CGS1_VERSION = 3
+CGS1_FLAG_BFIELD = 1 << 0
+CGS1_FLAG_NE = 1 << 1
+CGS1_FLAG_SFR = 1 << 2
+CGS1_FLAG_DUST = 1 << 3
+CGS1_FLAG_STAR_KINEMATICS = 1 << 4
+CGS1_FLAG_BLACK_HOLES = 1 << 5
 
 SLAB_ROWS = 524_288
 SHARD_RE = re.compile(r"^(?P<prefix>.+)\.(?P<idx>\d+)\.(?P<ext>hdf5|h5)$", re.IGNORECASE)
@@ -803,14 +814,34 @@ def _plan_shard_slices(
     return [(s0, min(n_sh, s0 + chunk_rows), step) for s0 in range(0, n_sh, chunk_rows)]
 
 
+def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: float):
+    """Exact flat-LambdaCDM stellar age t(a_now) - t(a_form) in Gyr."""
+    import numpy as np
+
+    om = max(1e-4, float(omega_m) if omega_m is not None else 0.3089)
+    ol = max(1e-4, float(omega_l) if omega_l is not None else 0.6911)
+    h0_gyr_inv = max(0.1, float(h)) * 0.1022712165  # 100 km/s/Mpc = 0.1022712 Gyr^-1
+    pref = 2.0 / (3.0 * h0_gyr_inv * np.sqrt(ol))
+    ratio = np.sqrt(ol / om)
+    a_cur = max(1e-6, float(a_now))
+    t_now = pref * np.arcsinh(ratio * (a_cur ** 1.5))
+    a_f = np.clip(np.asarray(a_form, dtype=np.float64), 1e-6, a_cur)
+    t_form = pref * np.arcsinh(ratio * np.power(a_f, 1.5))
+    return np.maximum(0.0, t_now - t_form)
+
+
 def _load_stars_multifile(
     shards: list[str],
     a: float,
     h: float,
     coord_scale: float,
     mass_scale_msun: float,
+    vel_scale: float,
     center,
+    v_sys,
     rot_mat,
+    omega_m: Optional[float] = None,
+    omega_lambda: Optional[float] = None,
     max_stars: Optional[int] = None,
     bbox: Optional[tuple[float, float, float, float, float, float]] = None,
     radius_kpc: Optional[float] = None,
@@ -818,7 +849,7 @@ def _load_stars_multifile(
     active_shard_indices: Optional[list[int]] = None,
     chunk_rows: int = SLAB_ROWS,
 ) -> Optional[dict]:
-    """Stream & stitch PartType4 stars across 1..N shards with memory-safe slab reading."""
+    """Stream & stitch PartType4 stars (photometry + CGS1 v3 kinematics/masses/ages/Z) across 1..N shards."""
     import numpy as np
 
     indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
@@ -847,6 +878,11 @@ def _load_stars_multifile(
     lg_chunks = []
     lr_chunks = []
     li_chunks = []
+    vels_chunks = []
+    mass_chunks = []
+    age_chunks = []
+    met_chunks = []
+    has_star_kinematics = False
     retained_stars = 0
 
     for idx, n_sh in zip(indices, shard_counts):
@@ -870,6 +906,10 @@ def _load_stars_multifile(
             hsml_key = _first_present(pt4, ("StellarHsml", "SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             phot_key = "GFM_StellarPhotometrics" if "GFM_StellarPhotometrics" in pt4 else None
             mass_key = _first_present(pt4, ("Masses", "Mass"))
+            vel_key = _first_present(pt4, ("Velocities",))
+            met_key = _first_present(pt4, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
+            if vel_key is not None or mass_key is not None or sft_key is not None or met_key is not None:
+                has_star_kinematics = True
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)
@@ -897,11 +937,12 @@ def _load_stars_multifile(
                     if not np.any(mask):
                         continue
 
+                sft_full = None
                 if sft_key is not None:
-                    sft = np.asarray(pt4[sft_key][s0:s1], dtype=np.float64)
+                    sft_full = np.asarray(pt4[sft_key][s0:s1], dtype=np.float64)
                     if local_stride > 1:
-                        sft = sft[::local_stride]
-                    mask &= sft > 0.0
+                        sft_full = sft_full[::local_stride]
+                    mask &= sft_full > 0.0
                     if not np.any(mask):
                         continue
 
@@ -923,8 +964,30 @@ def _load_stars_multifile(
                     else np.full(ns, 0.35, dtype=np.float64)
                 )
                 phot_sel = read_star_field(phot_key)
-                mass_raw = read_star_field(mass_key) if phot_sel is None else None
-                mass_sel = mass_raw * mass_scale_msun if mass_raw is not None else None
+                mass_raw = read_star_field(mass_key)
+                mass_sel = (
+                    mass_raw * mass_scale_msun
+                    if mass_raw is not None
+                    else np.full(ns, 8.5e4, dtype=np.float64)
+                )
+
+                vel_raw = read_star_field(vel_key)
+                vel_sel = (
+                    vel_raw * vel_scale
+                    if vel_raw is not None
+                    else np.zeros((ns, 3), dtype=np.float64)
+                )
+                if sft_full is not None:
+                    age_sel = _flat_lcdm_age_gyr(sft_full[mask], a, h, omega_m or 0.3089, omega_lambda or 0.6911)
+                else:
+                    age_sel = np.full(ns, 5.0, dtype=np.float64)
+                met_raw = read_star_field(met_key)
+                if met_raw is not None:
+                    if met_raw.ndim == 2:
+                        met_raw = met_raw[:, 0]
+                    met_sel = np.clip(met_raw / Z_SOLAR, 1e-6, 1e2)
+                else:
+                    met_sel = np.full(ns, 1.0, dtype=np.float64)
 
                 hsml_sel = np.clip(hsml_sel, 0.01, 50.0)
                 if phot_sel is not None and phot_sel.ndim == 2 and phot_sel.shape[1] >= 7:
@@ -935,16 +998,19 @@ def _load_stars_multifile(
                     lum_r = np.power(10.0, -0.4 * mr)
                     lum_i = np.power(10.0, -0.4 * mi)
                 else:
-                    masses = mass_sel if mass_sel is not None else np.full(ns, 8.5e4, dtype=np.float64)
-                    lum_g = masses * (10.0 ** (-0.4 * 5.12))
-                    lum_r = masses * (10.0 ** (-0.4 * 4.65))
-                    lum_i = masses * (10.0 ** (-0.4 * 4.53))
+                    lum_g = mass_sel * (10.0 ** (-0.4 * 5.12))
+                    lum_r = mass_sel * (10.0 ** (-0.4 * 4.65))
+                    lum_i = mass_sel * (10.0 ** (-0.4 * 4.53))
 
                 coords_chunks.append(c_sel)
                 hsml_chunks.append(hsml_sel)
                 lg_chunks.append(lum_g)
                 lr_chunks.append(lum_r)
                 li_chunks.append(lum_i)
+                vels_chunks.append(vel_sel)
+                mass_chunks.append(mass_sel)
+                age_chunks.append(age_sel)
+                met_chunks.append(met_sel)
                 retained_stars += ns
 
                 if max_stars is not None and retained_stars >= max_stars * 2:
@@ -953,11 +1019,19 @@ def _load_stars_multifile(
                     lg_all = np.concatenate(lg_chunks, axis=0)[::2]
                     lr_all = np.concatenate(lr_chunks, axis=0)[::2]
                     li_all = np.concatenate(li_chunks, axis=0)[::2]
+                    vels_all = np.concatenate(vels_chunks, axis=0)[::2]
+                    mass_all = np.concatenate(mass_chunks, axis=0)[::2]
+                    age_all = np.concatenate(age_chunks, axis=0)[::2]
+                    met_all = np.concatenate(met_chunks, axis=0)[::2]
                     coords_chunks = [coords_all]
                     hsml_chunks = [hsml_all]
                     lg_chunks = [lg_all]
                     lr_chunks = [lr_all]
                     li_chunks = [li_all]
+                    vels_chunks = [vels_all]
+                    mass_chunks = [mass_all]
+                    age_chunks = [age_all]
+                    met_chunks = [met_all]
                     retained_stars = coords_all.shape[0]
 
     if not coords_chunks:
@@ -968,6 +1042,10 @@ def _load_stars_multifile(
     lg_all = np.concatenate(lg_chunks, axis=0)
     lr_all = np.concatenate(lr_chunks, axis=0)
     li_all = np.concatenate(li_chunks, axis=0)
+    vels_all = np.concatenate(vels_chunks, axis=0)
+    mass_all = np.concatenate(mass_chunks, axis=0)
+    age_all = np.concatenate(age_chunks, axis=0)
+    met_all = np.concatenate(met_chunks, axis=0)
 
     if max_stars is not None and coords_all.shape[0] > max_stars:
         sub = max(1, (coords_all.shape[0] + max_stars - 1) // max_stars)
@@ -976,10 +1054,15 @@ def _load_stars_multifile(
         lg_all = lg_all[::sub]
         lr_all = lr_all[::sub]
         li_all = li_all[::sub]
+        vels_all = vels_all[::sub]
+        mass_all = mass_all[::sub]
+        age_all = age_all[::sub]
+        met_all = met_all[::sub]
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
     coords_rot = coords_rel @ rot_mat.T
-    return {
+    vels_rot = (vels_all - v_sys) @ rot_mat.T
+    out = {
         "x_kpc": np.ascontiguousarray(coords_rot[:, 0], dtype="<f4"),
         "y_kpc": np.ascontiguousarray(coords_rot[:, 1], dtype="<f4"),
         "z_kpc": np.ascontiguousarray(coords_rot[:, 2], dtype="<f4"),
@@ -987,6 +1070,134 @@ def _load_stars_multifile(
         "lum_g": np.ascontiguousarray(lg_all, dtype="<f4"),
         "lum_r": np.ascontiguousarray(lr_all, dtype="<f4"),
         "lum_i": np.ascontiguousarray(li_all, dtype="<f4"),
+        "has_kinematics": bool(has_star_kinematics),
+    }
+    if has_star_kinematics:
+        out.update({
+            "vx_kms": np.ascontiguousarray(vels_rot[:, 0], dtype="<f4"),
+            "vy_kms": np.ascontiguousarray(vels_rot[:, 1], dtype="<f4"),
+            "vz_kms": np.ascontiguousarray(vels_rot[:, 2], dtype="<f4"),
+            "mass_msun": np.ascontiguousarray(mass_all, dtype="<f4"),
+            "age_gyr": np.ascontiguousarray(age_all, dtype="<f4"),
+            "metallicity_zsun": np.ascontiguousarray(met_all, dtype="<f4"),
+        })
+    return out
+
+
+def _load_black_holes_multifile(
+    shards: list[str],
+    coord_scale: float,
+    mass_scale_msun: float,
+    vel_scale: float,
+    mdot_scale_msun_yr: float,
+    egy_scale_erg: float,
+    center,
+    v_sys,
+    rot_mat,
+    bbox: Optional[tuple[float, float, float, float, float, float]] = None,
+    radius_kpc: Optional[float] = None,
+    periodic_box: float = 0.0,
+    active_shard_indices: Optional[list[int]] = None,
+) -> Optional[dict]:
+    """Stream & stitch PartType5 supermassive black holes across 1..N shards."""
+    import numpy as np
+
+    indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
+    radius_sq = (radius_kpc * radius_kpc) if radius_kpc is not None else None
+
+    c_parts, v_parts, m_parts, mdot_parts, eth_parts, ekin_parts, edd_parts = (
+        [], [], [], [], [], [], []
+    )
+    for idx in indices:
+        with _open_h5(shards[idx]) as sf:
+            if "PartType5" not in sf or "Coordinates" not in sf["PartType5"]:
+                continue
+            pt5 = sf["PartType5"]
+            n_bh = int(pt5["Coordinates"].shape[0])
+            if n_bh == 0:
+                continue
+            c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * coord_scale
+            mask = np.ones(n_bh, dtype=bool)
+            if bbox is not None:
+                xmin, ymin, zmin, xmax, ymax, zmax = bbox
+                mask &= (
+                    (c_raw[:, 0] >= xmin) & (c_raw[:, 0] <= xmax)
+                    & (c_raw[:, 1] >= ymin) & (c_raw[:, 1] <= ymax)
+                    & (c_raw[:, 2] >= zmin) & (c_raw[:, 2] <= zmax)
+                )
+            if radius_sq is not None:
+                d_bh = _periodic_diff(c_raw, center, periodic_box)
+                dist2 = d_bh[:, 0] * d_bh[:, 0] + d_bh[:, 1] * d_bh[:, 1] + d_bh[:, 2] * d_bh[:, 2]
+                mask &= dist2 <= radius_sq
+            if not np.any(mask):
+                continue
+
+            c_sel = c_raw[mask]
+            nb = c_sel.shape[0]
+            vel_key = _first_present(pt5, ("Velocities",))
+            v_sel = (
+                np.asarray(pt5[vel_key][:], dtype=np.float64)[mask] * vel_scale
+                if vel_key is not None
+                else np.zeros((nb, 3), dtype=np.float64)
+            )
+            m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
+            m_sel = (
+                np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * mass_scale_msun
+                if m_key is not None
+                else np.full(nb, 1e6, dtype=np.float64)
+            )
+            mdot_key = _first_present(pt5, ("BH_Mdot", "AccretionRates"))
+            mdot_raw = (
+                np.asarray(pt5[mdot_key][:], dtype=np.float64)[mask]
+                if mdot_key is not None
+                else np.zeros(nb, dtype=np.float64)
+            )
+            mdot_sel = np.maximum(mdot_raw * mdot_scale_msun_yr, 0.0)
+
+            eth_key = _first_present(pt5, ("BH_CumEgyInjection_QM", "TotalAccretedEnergyThermal"))
+            eth_sel = (
+                np.maximum(np.asarray(pt5[eth_key][:], dtype=np.float64)[mask] * egy_scale_erg, 0.0)
+                if eth_key is not None
+                else np.zeros(nb, dtype=np.float64)
+            )
+            ekin_key = _first_present(pt5, ("BH_CumEgyInjection_RM", "TotalAccretedEnergyKinetic"))
+            ekin_sel = (
+                np.maximum(np.asarray(pt5[ekin_key][:], dtype=np.float64)[mask] * egy_scale_erg, 0.0)
+                if ekin_key is not None
+                else np.zeros(nb, dtype=np.float64)
+            )
+            edd_key = _first_present(pt5, ("BH_MdotEddington",))
+            if edd_key is not None:
+                mdot_edd = np.asarray(pt5[edd_key][:], dtype=np.float64)[mask]
+                edd_sel = np.where(mdot_edd > 0.0, mdot_raw / np.maximum(mdot_edd, 1e-30), 0.0)
+            else:
+                edd_sel = mdot_sel / np.maximum(2.2e-8 * m_sel, 1e-30)
+
+            c_parts.append(c_sel)
+            v_parts.append(v_sel)
+            m_parts.append(m_sel)
+            mdot_parts.append(mdot_sel)
+            eth_parts.append(eth_sel)
+            ekin_parts.append(ekin_sel)
+            edd_parts.append(np.clip(edd_sel, 0.0, 1e4))
+
+    if not c_parts:
+        return None
+
+    c_all = _periodic_diff(np.concatenate(c_parts, axis=0), center, periodic_box) @ rot_mat.T
+    v_all = (np.concatenate(v_parts, axis=0) - v_sys) @ rot_mat.T
+    return {
+        "x_kpc": np.ascontiguousarray(c_all[:, 0], dtype="<f4"),
+        "y_kpc": np.ascontiguousarray(c_all[:, 1], dtype="<f4"),
+        "z_kpc": np.ascontiguousarray(c_all[:, 2], dtype="<f4"),
+        "vx_kms": np.ascontiguousarray(v_all[:, 0], dtype="<f4"),
+        "vy_kms": np.ascontiguousarray(v_all[:, 1], dtype="<f4"),
+        "vz_kms": np.ascontiguousarray(v_all[:, 2], dtype="<f4"),
+        "mass_msun": np.ascontiguousarray(np.concatenate(m_parts, axis=0), dtype="<f4"),
+        "mdot_msun_yr": np.ascontiguousarray(np.concatenate(mdot_parts, axis=0), dtype="<f4"),
+        "cum_egy_therm": np.ascontiguousarray(np.concatenate(eth_parts, axis=0), dtype="<f4"),
+        "cum_egy_kin": np.ascontiguousarray(np.concatenate(ekin_parts, axis=0), dtype="<f4"),
+        "eddington_ratio": np.ascontiguousarray(np.concatenate(edd_parts, axis=0), dtype="<f4"),
     }
 
 
@@ -1017,7 +1228,7 @@ def load_parttype0_multifile(
     primary = shards[0]
     with _open_h5(primary) as f0:
         sim_code, code_type = detect_sim_code(f0, primary)
-        z, a, h, header_box_kpc, _om, _ol = _extract_cosmology_and_box(f0, sim_code)
+        z, a, h, header_box_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f0, sim_code)
         header0 = f0["Header"].attrs if "Header" in f0 else {}
         unit_len_cm = _attr_float(header0.get("UnitLength_in_cm", UNIT_LENGTH_CM), UNIT_LENGTH_CM)
         unit_mass_g = _attr_float(header0.get("UnitMass_in_g", UNIT_MASS_G), UNIT_MASS_G)
@@ -1035,11 +1246,21 @@ def load_parttype0_multifile(
             mass_scale_msun = unit_mass_g / MSUN_G
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) / (a ** 3)
             vel_scale = 1.0
+            b_scale_ug = 1.0e6  # SWIFT physical Gauss -> uG
+            unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
+            mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
+            egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
         else:
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
             mass_scale_msun = (unit_mass_g / MSUN_G) / h
             rho_to_cgs = (unit_mass_g / (unit_len_cm ** 3)) * (h ** 2) / (a ** 3)
             vel_scale = np.sqrt(a)
+            # Arepo/Gadget MagneticField -> physical uG via h * a^(-2) * 2.60
+            b_scale_ug = (h / max(a * a, 1e-12)) * AREPO_B_TO_UG
+            unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
+            mdot_scale_msun_yr = (unit_mass_g / MSUN_G) / max(unit_time_yr, 1e-30)
+            # Units of 10^53 erg so f32 never overflows
+            egy_scale_erg = ((unit_mass_g * (unit_vel_cms ** 2)) / h) / 1.0e53
 
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
 
@@ -1100,6 +1321,14 @@ def load_parttype0_multifile(
     hsml_parts = []
     mass_parts = []
     xhi_parts = []
+    b_parts = []
+    ne_parts = []
+    sfr_parts = []
+    dust_parts = []
+    has_bfield = False
+    has_ne = False
+    has_sfr = False
+    has_dust = False
 
     shards_read = 0
     raw_cells_scanned = 0
@@ -1139,6 +1368,18 @@ def load_parttype0_multifile(
             z_key = _first_present(pt0, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             hsml_key = _first_present(pt0, ("SmoothingLength", "SmoothingLengths", "AGS-Softening"))
             xhi_key = _first_present(pt0, ("NeutralHydrogenAbundance", "GrackleHI"))
+            bfield_key = _first_present(pt0, ("MagneticField", "MagneticFields", "BField"))
+            sfr_key = _first_present(pt0, ("StarFormationRate", "StarFormationRates", "SFR"))
+            dust_key = _first_present(pt0, ("Dust_Masses", "DustMasses", "DustMass"))
+
+            if bfield_key is not None:
+                has_bfield = True
+            if xe_key is not None:
+                has_ne = True
+            if sfr_key is not None:
+                has_sfr = True
+            if dust_key is not None:
+                has_dust = True
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)
@@ -1238,6 +1479,7 @@ def load_parttype0_multifile(
                 else:
                     m_sel = np.full(ns, m0_default * mass_scale_msun, dtype=np.float64)
 
+                xe_raw = read_field(xe_key)
                 t_raw = read_field(temp_key)
                 if t_raw is not None:
                     t_sel = t_raw
@@ -1245,7 +1487,6 @@ def load_parttype0_multifile(
                     u_raw = read_field(u_key)
                     if u_raw is not None:
                         u_int = u_raw * (unit_vel_cms ** 2)
-                        xe_raw = read_field(xe_key)
                         xe = xe_raw if xe_raw is not None else np.full(ns, 1.16, dtype=np.float64)
                         mu = 4.0 / (1.0 + 3.0 * XH_DEFAULT + 4.0 * XH_DEFAULT * xe)
                         t_sel = GAMMA_MINUS_1 * u_int * mu * PROTON_MASS_G / BOLTZMANN_K_ERG
@@ -1272,6 +1513,32 @@ def load_parttype0_multifile(
 
                 xhi_raw = read_field(xhi_key)
                 xhi_sel = np.clip(xhi_raw, 0.0, 1.0) if xhi_raw is not None else np.zeros(ns, dtype=np.float64)
+
+                if has_bfield:
+                    b_raw = read_field(bfield_key)
+                    if b_raw is not None and b_raw.ndim == 2 and b_raw.shape[1] >= 3:
+                        b_sel = b_raw[:, :3] * b_scale_ug
+                    else:
+                        b_sel = np.zeros((ns, 3), dtype=np.float64)
+                    b_parts.append(b_sel)
+                if has_ne:
+                    if xe_raw is not None:
+                        ne_sel = np.maximum(xe_raw * nh_sel, 0.0)
+                    else:
+                        ne_sel = nh_sel * np.maximum(1.0 - xhi_sel, 1e-4) * 1.16
+                    ne_parts.append(ne_sel)
+                if has_sfr:
+                    sfr_raw = read_field(sfr_key)
+                    sfr_sel = np.maximum(sfr_raw, 0.0) if sfr_raw is not None else np.zeros(ns, dtype=np.float64)
+                    sfr_parts.append(sfr_sel)
+                if has_dust:
+                    dust_raw = read_field(dust_key)
+                    dust_sel = (
+                        np.maximum(dust_raw * mass_scale_msun, 0.0)
+                        if dust_raw is not None
+                        else np.zeros(ns, dtype=np.float64)
+                    )
+                    dust_parts.append(dust_sel)
 
                 coords_parts.append(c_sel)
                 vels_parts.append(v_sel)
@@ -1301,6 +1568,14 @@ def load_parttype0_multifile(
                     hsml_parts = [hsml_c]
                     mass_parts = [mass_c]
                     xhi_parts = [xhi_c]
+                    if b_parts:
+                        b_parts = [np.concatenate(b_parts, axis=0)[::2]]
+                    if ne_parts:
+                        ne_parts = [np.concatenate(ne_parts, axis=0)[::2]]
+                    if sfr_parts:
+                        sfr_parts = [np.concatenate(sfr_parts, axis=0)[::2]]
+                    if dust_parts:
+                        dust_parts = [np.concatenate(dust_parts, axis=0)[::2]]
                     retained_count = int(coords_c.shape[0])
                     dynamic_stride *= 2
                     strided_by_budget = True
@@ -1318,6 +1593,10 @@ def load_parttype0_multifile(
     hsml_kpc = np.concatenate(hsml_parts, axis=0)
     masses_msun = np.concatenate(mass_parts, axis=0)
     x_hi = np.concatenate(xhi_parts, axis=0)
+    bfield_ug = np.concatenate(b_parts, axis=0) if b_parts else None
+    ne_cm3 = np.concatenate(ne_parts, axis=0) if ne_parts else None
+    sfr_msun_yr = np.concatenate(sfr_parts, axis=0) if sfr_parts else None
+    dust_msun = np.concatenate(dust_parts, axis=0) if dust_parts else None
 
     if max_cells is not None and coords.shape[0] > max_cells:
         sub = max(1, (coords.shape[0] + max_cells - 1) // max_cells)
@@ -1329,6 +1608,14 @@ def load_parttype0_multifile(
         hsml_kpc = hsml_kpc[::sub]
         masses_msun = masses_msun[::sub]
         x_hi = x_hi[::sub]
+        if bfield_ug is not None:
+            bfield_ug = bfield_ug[::sub]
+        if ne_cm3 is not None:
+            ne_cm3 = ne_cm3[::sub]
+        if sfr_msun_yr is not None:
+            sfr_msun_yr = sfr_msun_yr[::sub]
+        if dust_msun is not None:
+            dust_msun = dust_msun[::sub]
         if coords.shape[0] > max_cells:
             coords = coords[:max_cells]
             vels = vels[:max_cells]
@@ -1338,6 +1625,14 @@ def load_parttype0_multifile(
             hsml_kpc = hsml_kpc[:max_cells]
             masses_msun = masses_msun[:max_cells]
             x_hi = x_hi[:max_cells]
+            if bfield_ug is not None:
+                bfield_ug = bfield_ug[:max_cells]
+            if ne_cm3 is not None:
+                ne_cm3 = ne_cm3[:max_cells]
+            if sfr_msun_yr is not None:
+                sfr_msun_yr = sfr_msun_yr[:max_cells]
+            if dust_msun is not None:
+                dust_msun = dust_msun[:max_cells]
         strided_by_budget = True
 
     n = coords.shape[0]
@@ -1415,6 +1710,8 @@ def load_parttype0_multifile(
     rot_mat = np.vstack([xhat, yhat, lhat])
     coords = coords @ rot_mat.T
     vels = vels @ rot_mat.T
+    if bfield_ug is not None:
+        bfield_ug = bfield_ug @ rot_mat.T
 
     stars = _load_stars_multifile(
         shards=shards,
@@ -1422,14 +1719,34 @@ def load_parttype0_multifile(
         h=h,
         coord_scale=coord_scale,
         mass_scale_msun=mass_scale_msun,
+        vel_scale=vel_scale,
         center=center,
+        v_sys=v_sys,
         rot_mat=rot_mat,
+        omega_m=omega_m,
+        omega_lambda=omega_lambda,
         max_stars=max_cells,
         bbox=bbox,
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
         active_shard_indices=active_shard_indices,
         chunk_rows=chunk_rows,
+    )
+
+    black_holes = _load_black_holes_multifile(
+        shards=shards,
+        coord_scale=coord_scale,
+        mass_scale_msun=mass_scale_msun,
+        vel_scale=vel_scale,
+        mdot_scale_msun_yr=mdot_scale_msun_yr,
+        egy_scale_erg=egy_scale_erg,
+        center=center,
+        v_sys=v_sys,
+        rot_mat=rot_mat,
+        bbox=bbox,
+        radius_kpc=radius_kpc,
+        periodic_box=periodic_box,
+        active_shard_indices=active_shard_indices,
     )
 
     meta = {
@@ -1457,6 +1774,19 @@ def load_parttype0_multifile(
         "mass_msun": np.ascontiguousarray(masses_msun, dtype="<f4"),
         "x_hi": np.ascontiguousarray(x_hi, dtype="<f4"),
     }
+    if bfield_ug is not None:
+        arrays["bx_ug"] = np.ascontiguousarray(bfield_ug[:, 0], dtype="<f4")
+        arrays["by_ug"] = np.ascontiguousarray(bfield_ug[:, 1], dtype="<f4")
+        arrays["bz_ug"] = np.ascontiguousarray(bfield_ug[:, 2], dtype="<f4")
+    if ne_cm3 is not None:
+        arrays["ne_cm3"] = np.ascontiguousarray(ne_cm3, dtype="<f4")
+    if sfr_msun_yr is not None:
+        arrays["sfr_msun_yr"] = np.ascontiguousarray(sfr_msun_yr, dtype="<f4")
+    if dust_msun is not None:
+        arrays["dust_msun"] = np.ascontiguousarray(dust_msun, dtype="<f4")
+    if black_holes is not None:
+        arrays["_black_holes"] = black_holes
+
     stats = {
         "shards_total": int(shards_total),
         "shards_read": int(shards_read),
@@ -1475,12 +1805,33 @@ def write_cgs1(
     meta: dict,
     arrays: dict,
     stars: Optional[dict] = None,
+    black_holes: Optional[dict] = None,
 ) -> None:
+    if black_holes is None and "_black_holes" in arrays:
+        black_holes = arrays["_black_holes"]
+
+    flags = 0
+    if "bx_ug" in arrays and "by_ug" in arrays and "bz_ug" in arrays:
+        flags |= CGS1_FLAG_BFIELD
+    if "ne_cm3" in arrays:
+        flags |= CGS1_FLAG_NE
+    if "sfr_msun_yr" in arrays:
+        flags |= CGS1_FLAG_SFR
+    if "dust_msun" in arrays:
+        flags |= CGS1_FLAG_DUST
+    num_stars = int(stars["x_kpc"].shape[0]) if stars is not None else 0
+    has_star_kin = bool(stars is not None and num_stars > 0 and stars.get("has_kinematics"))
+    if has_star_kin:
+        flags |= CGS1_FLAG_STAR_KINEMATICS
+    num_bh = int(black_holes["x_kpc"].shape[0]) if black_holes is not None else 0
+    if num_bh > 0:
+        flags |= CGS1_FLAG_BLACK_HOLES
+
     cx, cy, cz = meta["center_kpc"]
     header = struct.pack(
-        "<4sIQddddddI",
+        "<4sIQddddddII",
         b"CGS1",
-        2,
+        CGS1_VERSION,
         meta["num_cells"],
         meta["redshift"],
         meta["box_size_kpc"],
@@ -1489,6 +1840,7 @@ def write_cgs1(
         cz,
         meta["rvir_kpc"],
         meta["code_type"],
+        flags,
     )
     stream.write(header)
     for key in (
@@ -1507,11 +1859,21 @@ def write_cgs1(
     ):
         stream.write(memoryview(arrays[key]).tobytes())
 
-    # CGS1 v2 trailer: disk frame (xhat, yhat, lhat) + optional PartType4 star particles
+    # Optional CGS1 v3 gas multi-physics blocks
+    if flags & CGS1_FLAG_BFIELD:
+        for key in ("bx_ug", "by_ug", "bz_ug"):
+            stream.write(memoryview(arrays[key]).tobytes())
+    if flags & CGS1_FLAG_NE:
+        stream.write(memoryview(arrays["ne_cm3"]).tobytes())
+    if flags & CGS1_FLAG_SFR:
+        stream.write(memoryview(arrays["sfr_msun_yr"]).tobytes())
+    if flags & CGS1_FLAG_DUST:
+        stream.write(memoryview(arrays["dust_msun"]).tobytes())
+
+    # Disk frame (xhat, yhat, lhat) + optional PartType4 star particles
     xh = meta["xhat"]
     yh = meta["yhat"]
     lh = meta["lhat"]
-    num_stars = int(stars["x_kpc"].shape[0]) if stars is not None else 0
     stream.write(
         struct.pack(
             "<9dQ",
@@ -1524,6 +1886,21 @@ def write_cgs1(
     if stars is not None and num_stars > 0:
         for key in ("x_kpc", "y_kpc", "z_kpc", "hsml_kpc", "lum_g", "lum_r", "lum_i"):
             stream.write(memoryview(stars[key]).tobytes())
+        if has_star_kin:
+            for key in ("vx_kms", "vy_kms", "vz_kms", "mass_msun", "age_gyr", "metallicity_zsun"):
+                stream.write(memoryview(stars[key]).tobytes())
+
+    # Optional PartType5 SMBH block (v3)
+    if flags & CGS1_FLAG_BLACK_HOLES:
+        stream.write(struct.pack("<Q", num_bh))
+        if black_holes is not None and num_bh > 0:
+            for key in (
+                "x_kpc", "y_kpc", "z_kpc",
+                "vx_kms", "vy_kms", "vz_kms",
+                "mass_msun", "mdot_msun_yr",
+                "cum_egy_therm", "cum_egy_kin", "eddington_ratio",
+            ):
+                stream.write(memoryview(black_holes[key]).tobytes())
 
 
 def main() -> int:

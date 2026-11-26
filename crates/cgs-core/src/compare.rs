@@ -41,8 +41,14 @@ pub enum CompareUnitFamily {
     LogEmissionMeasure,
     /// Log10 radiative cooling time in `log10(Gyr)`.
     LogCoolingTime,
-    /// Dimensionless quantities (`Mach`).
+    /// Dimensionless quantities (`Mach`, `PlasmaBeta`).
     Dimensionless,
+    /// Log10 magnetic field magnitude (`Bmag`) in `log10(uG)`.
+    LogBfield,
+    /// Log10 Compton-y per unit length (`ComptonY`) in `log10(kpc^-1)`.
+    LogComptonY,
+    /// Signed linear kinetic SZ momentum density (`Ksz`) in `cm^-3 km/s`.
+    SignedKsz,
     /// Linear positive emission volume emissivity / surface brightness (`SB_*`).
     SurfaceBrightness,
     /// Generic / unspecified unit family.
@@ -60,7 +66,10 @@ impl CompareUnitFamily {
             VolumeField::K => Self::LogEntropy,
             VolumeField::EM => Self::LogEmissionMeasure,
             VolumeField::Tcool => Self::LogCoolingTime,
-            VolumeField::Mach => Self::Dimensionless,
+            VolumeField::Mach | VolumeField::PlasmaBeta => Self::Dimensionless,
+            VolumeField::Bmag => Self::LogBfield,
+            VolumeField::ComptonY => Self::LogComptonY,
+            VolumeField::Ksz => Self::SignedKsz,
             VolumeField::SbLine(_) => Self::SurfaceBrightness,
             VolumeField::StarsGri => Self::Other,
         }
@@ -77,6 +86,8 @@ impl CompareUnitFamily {
                 | Self::LogEntropy
                 | Self::LogEmissionMeasure
                 | Self::LogCoolingTime
+                | Self::LogBfield
+                | Self::LogComptonY
         )
     }
 

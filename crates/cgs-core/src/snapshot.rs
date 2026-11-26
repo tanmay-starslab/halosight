@@ -16,6 +16,19 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
+pub const CGS1_VERSION_LATEST: u32 = 3;
+/// CGS1 v3 optional block bitmask: 3D gas magnetic field `(bx_ug, by_ug, bz_ug)` [uG].
+pub const CGS1_FLAG_BFIELD: u32 = 1 << 0;
+/// CGS1 v3 optional block bitmask: gas electron number density `ne_cm3` [cm^-3].
+pub const CGS1_FLAG_NE: u32 = 1 << 1;
+/// CGS1 v3 optional block bitmask: gas star formation rate `sfr_msun_yr` [Msun/yr].
+pub const CGS1_FLAG_SFR: u32 = 1 << 2;
+/// CGS1 v3 optional block bitmask: gas dust mass `dust_msun` [Msun].
+pub const CGS1_FLAG_DUST: u32 = 1 << 3;
+/// CGS1 v3 optional block bitmask: extended `PartType4` stellar kinematics/mass/age/metallicity.
+pub const CGS1_FLAG_STAR_KINEMATICS: u32 = 1 << 4;
+/// CGS1 v3 optional block bitmask: `PartType5` supermassive black hole particles.
+pub const CGS1_FLAG_BLACK_HOLES: u32 = 1 << 5;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 pub const EEOS_XHI_THRESHOLD: f32 = 1.0e-2;
 pub const EEOS_TCOLD_K: f32 = 1.0e3;
@@ -111,8 +124,9 @@ pub struct SnapshotMeta {
     pub lhat: [f64; 3],
 }
 
-/// Optional SoA `PartType4` stellar particle container with exact AB band luminosities [`L_AB0`].
-#[derive(Debug, Clone)]
+/// Optional SoA `PartType4` stellar particle container with exact AB band luminosities [`L_AB0`]
+/// and optional CGS1 v3 kinematics, masses, ages, and metallicities.
+#[derive(Debug, Clone, Default)]
 pub struct StarParticles {
     pub x_kpc: Vec<f32>,
     pub y_kpc: Vec<f32>,
@@ -121,9 +135,62 @@ pub struct StarParticles {
     pub lum_g: Vec<f32>,
     pub lum_r: Vec<f32>,
     pub lum_i: Vec<f32>,
+    /// Optional CGS1 v3 stellar velocities [km/s] (empty in v1/v2).
+    pub vx_kms: Vec<f32>,
+    pub vy_kms: Vec<f32>,
+    pub vz_kms: Vec<f32>,
+    /// Optional CGS1 v3 stellar particle masses [Msun].
+    pub mass_msun: Vec<f32>,
+    /// Optional CGS1 v3 stellar ages [Gyr].
+    pub age_gyr: Vec<f32>,
+    /// Optional CGS1 v3 stellar metallicities [Zsun].
+    pub metallicity_zsun: Vec<f32>,
 }
 
 impl StarParticles {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.x_kpc.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.x_kpc.is_empty()
+    }
+
+    /// True if all 6 CGS1 v3 stellar kinematics/age/metallicity columns are populated.
+    #[inline]
+    pub fn has_kinematics(&self) -> bool {
+        let n = self.len();
+        n > 0
+            && self.vx_kms.len() == n
+            && self.vy_kms.len() == n
+            && self.vz_kms.len() == n
+            && self.mass_msun.len() == n
+            && self.age_gyr.len() == n
+            && self.metallicity_zsun.len() == n
+    }
+}
+
+/// Optional SoA `PartType5` supermassive black hole (SMBH) particle container (CGS1 v3).
+#[derive(Debug, Clone, Default)]
+pub struct BlackHoleParticles {
+    pub x_kpc: Vec<f32>,
+    pub y_kpc: Vec<f32>,
+    pub z_kpc: Vec<f32>,
+    pub vx_kms: Vec<f32>,
+    pub vy_kms: Vec<f32>,
+    pub vz_kms: Vec<f32>,
+    pub mass_msun: Vec<f32>,
+    pub mdot_msun_yr: Vec<f32>,
+    /// Cumulative thermal-mode (quasar) feedback energy injected [10^53 erg].
+    pub cum_egy_therm: Vec<f32>,
+    /// Cumulative kinetic-mode (radio) feedback energy injected [10^53 erg].
+    pub cum_egy_kin: Vec<f32>,
+    pub eddington_ratio: Vec<f32>,
+}
+
+impl BlackHoleParticles {
     #[inline]
     pub fn len(&self) -> usize {
         self.x_kpc.len()
@@ -151,8 +218,20 @@ pub struct GasSnapshot {
     pub hsml_kpc: Vec<f32>,
     pub mass_msun: Vec<f32>,
     pub x_hi: Vec<f32>,
-    /// Optional real `PartType4` star particles loaded from HDF5 / CGS1 v2.
+    /// Optional CGS1 v3 physical magnetic field components [uG] (empty if absent).
+    pub bx_ug: Vec<f32>,
+    pub by_ug: Vec<f32>,
+    pub bz_ug: Vec<f32>,
+    /// Optional CGS1 v3 electron number density [cm^-3] (empty if absent).
+    pub ne_cm3: Vec<f32>,
+    /// Optional CGS1 v3 cell star formation rate [Msun yr^-1] (empty if absent).
+    pub sfr_msun_yr: Vec<f32>,
+    /// Optional CGS1 v3 cell dust mass [Msun] (empty if absent).
+    pub dust_msun: Vec<f32>,
+    /// Optional real `PartType4` star particles loaded from HDF5 / CGS1 v2+.
     pub stars: Option<StarParticles>,
+    /// Optional real `PartType5` supermassive black hole particles loaded from HDF5 / CGS1 v3.
+    pub black_holes: Option<BlackHoleParticles>,
 }
 
 impl GasSnapshot {
@@ -164,6 +243,74 @@ impl GasSnapshot {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.x_kpc.is_empty()
+    }
+
+    /// True if all 3 physical magnetic field components (`bx_ug`, `by_ug`, `bz_ug`) are populated.
+    #[inline]
+    pub fn has_bfield(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.bx_ug.len() == n && self.by_ug.len() == n && self.bz_ug.len() == n
+    }
+
+    /// True if explicit electron density `ne_cm3` is populated.
+    #[inline]
+    pub fn has_ne(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.ne_cm3.len() == n
+    }
+
+    /// True if explicit star formation rate `sfr_msun_yr` is populated.
+    #[inline]
+    pub fn has_sfr(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.sfr_msun_yr.len() == n
+    }
+
+    /// True if explicit dust mass `dust_msun` is populated.
+    #[inline]
+    pub fn has_dust(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.dust_msun.len() == n
+    }
+
+    /// Electron number density `n_e` [cm^-3] for cell `i`.
+    /// Uses explicit `ne_cm3[i]` when available, otherwise falls back gracefully to
+    /// `n_H * max(1 - x_HI, 1e-4) * 1.16` (accounting for ionized H + He).
+    #[inline]
+    pub fn electron_density(&self, i: usize) -> f64 {
+        if self.ne_cm3.len() == self.len() {
+            let ne = self.ne_cm3[i] as f64;
+            if ne.is_finite() && ne >= 0.0 {
+                return ne;
+            }
+        }
+        let nh = (self.nh_cm3[i] as f64).max(0.0);
+        let xhi = (self.x_hi[i] as f64).clamp(0.0, 1.0);
+        nh * (1.0 - xhi).max(1.0e-4) * 1.16
+    }
+
+    /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).
+    #[inline]
+    pub fn b_field_ug(&self, i: usize) -> [f64; 3] {
+        if self.bx_ug.len() == self.len()
+            && self.by_ug.len() == self.len()
+            && self.bz_ug.len() == self.len()
+        {
+            let bx = self.bx_ug[i] as f64;
+            let by = self.by_ug[i] as f64;
+            let bz = self.bz_ug[i] as f64;
+            if bx.is_finite() && by.is_finite() && bz.is_finite() {
+                return [bx, by, bz];
+            }
+        }
+        [0.0, 0.0, 0.0]
+    }
+
+    /// Physical magnetic field magnitude `|B|` [uG] for cell `i` (`0.0` if absent).
+    #[inline]
+    pub fn b_mag_ug(&self, i: usize) -> f64 {
+        let [bx, by, bz] = self.b_field_ug(i);
+        (bx * bx + by * by + bz * bz).sqrt()
     }
 
     /// Apply Springel & Hernquist (2003) effective equation of state (eEOS) cold-phase reconstruction:
@@ -315,6 +462,37 @@ impl GasSnapshot {
             snap.hsml_kpc[i] = (snap.hsml_kpc[i] * s_f32).max(1e-5);
         }
 
+        if snap.has_bfield() {
+            let b_scale = nh_scale.powf(0.5);
+            for i in 0..snap.len() {
+                let bx0 = snap.bx_ug[i];
+                let by0 = snap.by_ug[i];
+                let bz0 = snap.bz_ug[i];
+                let by1 = by0 * ci - bz0 * si;
+                let bz1 = by0 * si + bz0 * ci;
+                snap.bx_ug[i] = (bx0 * cp - by1 * sp) * b_scale;
+                snap.by_ug[i] = (bx0 * sp + by1 * cp) * b_scale;
+                snap.bz_ug[i] = bz1 * b_scale;
+            }
+        }
+        if snap.has_ne() {
+            for ne in &mut snap.ne_cm3 {
+                *ne = (*ne * nh_scale).max(1e-12);
+            }
+        }
+        if let Some(bhs) = &mut snap.black_holes {
+            for i in 0..bhs.len() {
+                let x0 = bhs.x_kpc[i];
+                let y0 = bhs.y_kpc[i];
+                let z0 = bhs.z_kpc[i];
+                let y1 = y0 * ci - z0 * si;
+                let z1 = y0 * si + z0 * ci;
+                bhs.x_kpc[i] = (x0 * cp - y1 * sp) * s_f32;
+                bhs.y_kpc[i] = (x0 * sp + y1 * cp) * s_f32;
+                bhs.z_kpc[i] = z1 * s_f32;
+            }
+        }
+
         if let Some(b) = box_size_kpc.filter(|b| b.is_finite() && *b > 0.0) {
             snap.meta.box_size_kpc = b;
             snap.meta.rvir_kpc *= spatial_scale;
@@ -330,10 +508,48 @@ impl GasSnapshot {
         snap
     }
 
-    /// Write snapshot in compact pure-Rust `CGS1` v2 binary format (includes disk frame + optional stars).
+    /// Compute the CGS1 v3 feature-flag bitmask describing which optional blocks are populated.
+    pub fn cgs1_v3_flags(&self) -> u32 {
+        let mut flags = 0u32;
+        if self.has_bfield() {
+            flags |= CGS1_FLAG_BFIELD;
+        }
+        if self.has_ne() {
+            flags |= CGS1_FLAG_NE;
+        }
+        if self.has_sfr() {
+            flags |= CGS1_FLAG_SFR;
+        }
+        if self.has_dust() {
+            flags |= CGS1_FLAG_DUST;
+        }
+        if self.stars.as_ref().is_some_and(StarParticles::has_kinematics) {
+            flags |= CGS1_FLAG_STAR_KINEMATICS;
+        }
+        if self.black_holes.as_ref().is_some_and(|b| !b.is_empty()) {
+            flags |= CGS1_FLAG_BLACK_HOLES;
+        }
+        flags
+    }
+
+    /// Serialize snapshot to a `CGS1` v3 byte buffer.
+    pub fn to_cgs1_bytes(&self) -> Result<Vec<u8>, SnapshotError> {
+        let mut buf = Vec::new();
+        self.write_cgs1(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Deserialize snapshot from a `CGS1` v1, v2, or v3 byte slice.
+    pub fn from_cgs1_bytes(bytes: &[u8], name: String) -> Result<Self, SnapshotError> {
+        Self::read_cgs1(std::io::Cursor::new(bytes), name)
+    }
+
+    /// Write snapshot in compact pure-Rust `CGS1` v3 binary format (backwards-compatible reader
+    /// supports v1, v2, and v3; optional multi-physics blocks consume zero bytes unless populated).
     pub fn write_cgs1<W: Write>(&self, mut w: W) -> Result<(), SnapshotError> {
+        let flags = self.cgs1_v3_flags();
         w.write_all(CGS1_MAGIC)?;
-        w.write_u32::<LittleEndian>(2)?;
+        w.write_u32::<LittleEndian>(CGS1_VERSION_LATEST)?;
         w.write_u64::<LittleEndian>(self.len() as u64)?;
         w.write_f64::<LittleEndian>(self.meta.redshift)?;
         w.write_f64::<LittleEndian>(self.meta.box_size_kpc)?;
@@ -342,6 +558,7 @@ impl GasSnapshot {
         w.write_f64::<LittleEndian>(self.meta.center_kpc[2])?;
         w.write_f64::<LittleEndian>(self.meta.rvir_kpc)?;
         w.write_u32::<LittleEndian>(self.meta.format.to_code_id())?;
+        w.write_u32::<LittleEndian>(flags)?;
 
         for arr in [
             &self.x_kpc,
@@ -362,7 +579,31 @@ impl GasSnapshot {
             }
         }
 
-        // CGS1 v2 trailer: disk frame + optional PartType4 star particles
+        // Optional CGS1 v3 gas multi-physics blocks (only written when flag bits are set)
+        if flags & CGS1_FLAG_BFIELD != 0 {
+            for arr in [&self.bx_ug, &self.by_ug, &self.bz_ug] {
+                for &val in arr {
+                    w.write_f32::<LittleEndian>(val)?;
+                }
+            }
+        }
+        if flags & CGS1_FLAG_NE != 0 {
+            for &val in &self.ne_cm3 {
+                w.write_f32::<LittleEndian>(val)?;
+            }
+        }
+        if flags & CGS1_FLAG_SFR != 0 {
+            for &val in &self.sfr_msun_yr {
+                w.write_f32::<LittleEndian>(val)?;
+            }
+        }
+        if flags & CGS1_FLAG_DUST != 0 {
+            for &val in &self.dust_msun {
+                w.write_f32::<LittleEndian>(val)?;
+            }
+        }
+
+        // Disk frame + optional PartType4 star particles (v2+ trailer, extended in v3)
         for v in self.meta.xhat.iter().chain(&self.meta.yhat).chain(&self.meta.lhat) {
             w.write_f64::<LittleEndian>(*v)?;
         }
@@ -381,13 +622,53 @@ impl GasSnapshot {
                     w.write_f32::<LittleEndian>(val)?;
                 }
             }
+            if !stars.is_empty() && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
+                for arr in [
+                    &stars.vx_kms,
+                    &stars.vy_kms,
+                    &stars.vz_kms,
+                    &stars.mass_msun,
+                    &stars.age_gyr,
+                    &stars.metallicity_zsun,
+                ] {
+                    for &val in arr {
+                        w.write_f32::<LittleEndian>(val)?;
+                    }
+                }
+            }
         } else {
             w.write_u64::<LittleEndian>(0)?;
+        }
+
+        // Optional PartType5 SMBH block (v3)
+        if flags & CGS1_FLAG_BLACK_HOLES != 0 {
+            if let Some(bhs) = &self.black_holes {
+                w.write_u64::<LittleEndian>(bhs.len() as u64)?;
+                for arr in [
+                    &bhs.x_kpc,
+                    &bhs.y_kpc,
+                    &bhs.z_kpc,
+                    &bhs.vx_kms,
+                    &bhs.vy_kms,
+                    &bhs.vz_kms,
+                    &bhs.mass_msun,
+                    &bhs.mdot_msun_yr,
+                    &bhs.cum_egy_therm,
+                    &bhs.cum_egy_kin,
+                    &bhs.eddington_ratio,
+                ] {
+                    for &val in arr {
+                        w.write_f32::<LittleEndian>(val)?;
+                    }
+                }
+            } else {
+                w.write_u64::<LittleEndian>(0)?;
+            }
         }
         Ok(())
     }
 
-    /// Read snapshot from a `CGS1` v1 or v2 binary stream.
+    /// Read snapshot from a `CGS1` v1, v2, or v3 binary stream.
     pub fn read_cgs1<R: Read>(mut r: R, name: String) -> Result<Self, SnapshotError> {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
@@ -398,7 +679,7 @@ impl GasSnapshot {
             )));
         }
         let version = r.read_u32::<LittleEndian>()?;
-        if version != 1 && version != 2 {
+        if version != 1 && version != 2 && version != 3 {
             return Err(SnapshotError::InvalidFormat(format!(
                 "unsupported CGS1 version {version}"
             )));
@@ -411,6 +692,11 @@ impl GasSnapshot {
         let cz = r.read_f64::<LittleEndian>()?;
         let rvir_kpc = r.read_f64::<LittleEndian>()?;
         let code_id = r.read_u32::<LittleEndian>()?;
+        let flags = if version >= 3 {
+            r.read_u32::<LittleEndian>()?
+        } else {
+            0u32
+        };
 
         let read_vec = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
             let mut raw = vec![0u8; n * 4];
@@ -435,7 +721,32 @@ impl GasSnapshot {
         let mass_msun = read_vec(&mut r, num_cells)?;
         let x_hi = read_vec(&mut r, num_cells)?;
 
-        let (xhat, yhat, lhat, stars) = if version == 2 {
+        let (bx_ug, by_ug, bz_ug) = if version >= 3 && (flags & CGS1_FLAG_BFIELD != 0) {
+            (
+                read_vec(&mut r, num_cells)?,
+                read_vec(&mut r, num_cells)?,
+                read_vec(&mut r, num_cells)?,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let ne_cm3 = if version >= 3 && (flags & CGS1_FLAG_NE != 0) {
+            read_vec(&mut r, num_cells)?
+        } else {
+            Vec::new()
+        };
+        let sfr_msun_yr = if version >= 3 && (flags & CGS1_FLAG_SFR != 0) {
+            read_vec(&mut r, num_cells)?
+        } else {
+            Vec::new()
+        };
+        let dust_msun = if version >= 3 && (flags & CGS1_FLAG_DUST != 0) {
+            read_vec(&mut r, num_cells)?
+        } else {
+            Vec::new()
+        };
+
+        let (xhat, yhat, lhat, stars) = if version >= 2 {
             let xh = [
                 r.read_f64::<LittleEndian>()?,
                 r.read_f64::<LittleEndian>()?,
@@ -460,6 +771,26 @@ impl GasSnapshot {
                 let slg = read_vec(&mut r, num_stars)?;
                 let slr = read_vec(&mut r, num_stars)?;
                 let sli = read_vec(&mut r, num_stars)?;
+                let (svx, svy, svz, smass, sage, smet) =
+                    if version >= 3 && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
+                        (
+                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars)?,
+                        )
+                    } else {
+                        (
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                        )
+                    };
                 Some(StarParticles {
                     x_kpc: sx,
                     y_kpc: sy,
@@ -468,6 +799,12 @@ impl GasSnapshot {
                     lum_g: slg,
                     lum_r: slr,
                     lum_i: sli,
+                    vx_kms: svx,
+                    vy_kms: svy,
+                    vz_kms: svz,
+                    mass_msun: smass,
+                    age_gyr: sage,
+                    metallicity_zsun: smet,
                 })
             } else {
                 None
@@ -475,6 +812,29 @@ impl GasSnapshot {
             (xh, yh, lh, stars_opt)
         } else {
             (default_xhat(), default_yhat(), default_lhat(), None)
+        };
+
+        let black_holes = if version >= 3 && (flags & CGS1_FLAG_BLACK_HOLES != 0) {
+            let num_bh = r.read_u64::<LittleEndian>()? as usize;
+            if num_bh > 0 {
+                Some(BlackHoleParticles {
+                    x_kpc: read_vec(&mut r, num_bh)?,
+                    y_kpc: read_vec(&mut r, num_bh)?,
+                    z_kpc: read_vec(&mut r, num_bh)?,
+                    vx_kms: read_vec(&mut r, num_bh)?,
+                    vy_kms: read_vec(&mut r, num_bh)?,
+                    vz_kms: read_vec(&mut r, num_bh)?,
+                    mass_msun: read_vec(&mut r, num_bh)?,
+                    mdot_msun_yr: read_vec(&mut r, num_bh)?,
+                    cum_egy_therm: read_vec(&mut r, num_bh)?,
+                    cum_egy_kin: read_vec(&mut r, num_bh)?,
+                    eddington_ratio: read_vec(&mut r, num_bh)?,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         Ok(Self {
@@ -504,7 +864,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug,
+            by_ug,
+            bz_ug,
+            ne_cm3,
+            sfr_msun_yr,
+            dust_msun,
             stars,
+            black_holes,
         })
     }
 
@@ -647,7 +1014,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes: None,
         })
     }
 
@@ -708,10 +1082,16 @@ impl GasSnapshot {
         let mut hsml_kpc = Vec::with_capacity(num_cells);
         let mut mass_msun = Vec::with_capacity(num_cells);
         let mut x_hi = Vec::with_capacity(num_cells);
+        let mut bx_ug = Vec::with_capacity(num_cells);
+        let mut by_ug = Vec::with_capacity(num_cells);
+        let mut bz_ug = Vec::with_capacity(num_cells);
+        let mut ne_cm3 = Vec::with_capacity(num_cells);
+        let mut sfr_msun_yr = Vec::with_capacity(num_cells);
+        let mut dust_msun = Vec::with_capacity(num_cells);
 
         for i in 0..num_cells {
             let u_phase = rng.next_f64();
-            let (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi) = if u_phase < 0.14 {
+            let (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi, bx, by, bz, sfr, dust) = if u_phase < 0.14 {
                 // Dense rotating ISM disk (triggers Springel & Hernquist eEOS reconstruction)
                 let r_cyl = 12.0 * (-rng.next_f64().max(1e-6).ln()).min(3.0);
                 let phi = rng.next_f64() * std::f64::consts::TAU;
@@ -726,7 +1106,14 @@ impl GasSnapshot {
                 // Intentionally set effective eEOS temperature > 1e4 K so apply_eeos_cold_phase() reconstructs it
                 let t = 1.5e4 * (nh / 0.1).powf(0.4);
                 let z_met = 1.2 * (-r_cyl / 18.0).exp().max(0.2);
-                (x, y, z_h, vx, vy, vz, nh, t, z_met, 0.35, 0.65)
+                // Azimuthal/toroidal ordered disk magnetic field (~3-10 uG) + turbulent component
+                let b_tor = 8.5 * (-r_cyl / 12.0).exp() + 1.5;
+                let bx = -b_tor * phi.sin() + rng.next_gaussian() * 1.4;
+                let by = b_tor * phi.cos() + rng.next_gaussian() * 1.4;
+                let bz = 0.8 * (-r_cyl / 15.0).exp() + rng.next_gaussian() * 0.9;
+                let sfr = 3.5e-4 * (nh / 0.11).powf(1.4);
+                let dust = 8.5e4 * 0.0127 * z_met * 0.4;
+                (x, y, z_h, vx, vy, vz, nh, t, z_met, 0.35, 0.65, bx, by, bz, sfr, dust)
             } else if u_phase < 0.38 {
                 // Cool multiphase CGM clouds & accreting filaments (T ~ 10^4 - 3e4 K)
                 let r = 15.0 + rng.next_f64().powf(0.8) * (rvir - 15.0);
@@ -747,7 +1134,12 @@ impl GasSnapshot {
                 let z_met = (0.45 * (r / 50.0).powf(-0.4)).clamp(0.05, 1.5);
                 let hsml = (1.2 + 0.025 * r).min(8.0);
                 let xhi = if nh > 0.02 { 0.08 } else { 5e-4 };
-                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi)
+                let b_amp = 1.8 * (1.0 + r / 45.0).powf(-1.1);
+                let bx = -b_amp * phi.sin() + rng.next_gaussian() * 0.35 * b_amp;
+                let by = b_amp * phi.cos() + rng.next_gaussian() * 0.35 * b_amp;
+                let bz = 0.25 * b_amp * cos_t + rng.next_gaussian() * 0.25 * b_amp;
+                let dust = 8.5e4 * 0.0127 * z_met * 0.12;
+                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, xhi, bx, by, bz, 0.0, dust)
             } else if u_phase < 0.52 {
                 // Biconical warm-hot outflow (T ~ 3e5 - 1e6 K, strong OVI / NeVIII)
                 let r = 8.0 + rng.next_f64() * 140.0;
@@ -765,7 +1157,12 @@ impl GasSnapshot {
                 let t = 3.5e5 * 10.0_f64.powf(rng.next_gaussian() * 0.25);
                 let z_met = (1.1 * (r / 30.0).powf(-0.3)).clamp(0.2, 2.5);
                 let hsml = (1.5 + 0.03 * r).min(10.0);
-                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-6)
+                // Helical + radial outflow magnetic field
+                let b_amp = 2.6 * (1.0 + r / 30.0).powf(-1.2);
+                let bx = b_amp * (0.5 * (x / r) - 0.5 * phi.sin()) + rng.next_gaussian() * 0.25 * b_amp;
+                let by = b_amp * (0.5 * (y / r) + 0.5 * phi.cos()) + rng.next_gaussian() * 0.25 * b_amp;
+                let bz = b_amp * 0.7 * (z / r) + rng.next_gaussian() * 0.25 * b_amp;
+                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-6, bx, by, bz, 0.0, 0.0)
             } else {
                 // Volume-filling hot virial halo (T ~ 1.5e6 - 3e6 K, OVII / OVIII)
                 let r = 10.0 + rng.next_f64().powf(0.55) * (rvir * 1.15 - 10.0);
@@ -782,8 +1179,14 @@ impl GasSnapshot {
                 let t = 1.8e6 * (1.0 + r / 200.0).powf(-0.25) * 10.0_f64.powf(rng.next_gaussian() * 0.15);
                 let z_met = (0.30 * (1.0 + r / 100.0).powf(-0.5)).clamp(0.04, 1.0);
                 let hsml = (2.5 + 0.045 * r).min(16.0);
-                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-7)
+                let b_amp = 1.2 * (1.0 + (r / 45.0).powi(2)).powf(-0.65);
+                let bx = -0.6 * b_amp * phi.sin() + rng.next_gaussian() * 0.5 * b_amp;
+                let by = 0.6 * b_amp * phi.cos() + rng.next_gaussian() * 0.5 * b_amp;
+                let bz = 0.35 * b_amp * cos_t + rng.next_gaussian() * 0.45 * b_amp;
+                (x, y, z, vx, vy, vz, nh, t, z_met, hsml, 1e-7, bx, by, bz, 0.0, 0.0)
             };
+
+            let ne = nh * (1.0_f64 - xhi).max(1e-4) * 1.16;
 
             x_kpc.push(x as f32);
             y_kpc.push(y as f32);
@@ -797,7 +1200,27 @@ impl GasSnapshot {
             hsml_kpc.push(hsml as f32);
             mass_msun.push(8.5e4);
             x_hi.push(xhi as f32);
+            bx_ug.push(bx as f32);
+            by_ug.push(by as f32);
+            bz_ug.push(bz as f32);
+            ne_cm3.push(ne as f32);
+            sfr_msun_yr.push(sfr as f32);
+            dust_msun.push(dust as f32);
         }
+
+        let black_holes = Some(BlackHoleParticles {
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![4.2e6],
+            mdot_msun_yr: vec![2.5e-4],
+            cum_egy_therm: vec![1.2e6],
+            cum_egy_kin: vec![3.5e4],
+            eddington_ratio: vec![2.7e-3],
+        });
 
         Self {
             meta: SnapshotMeta {
@@ -826,7 +1249,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug,
+            by_ug,
+            bz_ug,
+            ne_cm3,
+            sfr_msun_yr,
+            dust_msun,
             stars: None,
+            black_holes,
         }
     }
 
@@ -846,6 +1276,11 @@ impl GasSnapshot {
         let mut hsml_kpc = Vec::with_capacity(num_cells);
         let mut mass_msun = Vec::with_capacity(num_cells);
         let mut x_hi = Vec::with_capacity(num_cells);
+        let mut bx_ug = Vec::with_capacity(num_cells);
+        let mut by_ug = Vec::with_capacity(num_cells);
+        let mut bz_ug = Vec::with_capacity(num_cells);
+        let mut ne_cm3 = Vec::with_capacity(num_cells);
+        let mut sfr_msun_yr = Vec::with_capacity(num_cells);
 
         for _ in 0..num_cells {
             let r = 8.0 + rng.next_f64().powf(0.65) * (r200 * 1.1 - 8.0);
@@ -862,20 +1297,46 @@ impl GasSnapshot {
             let t = t_core * (1.0 + r / 1800.0).powf(-0.3) * 10.0_f64.powf(rng.next_gaussian() * 0.08);
             let z_met = (0.8 * (1.0 + (r / 200.0).powi(2)).powf(-0.35)).max(0.2);
             let hsml = (6.0 + 0.03 * r).min(60.0);
+            // Cluster magnetic field: ~10 uG in cool core scaling as (n_e / n_0)^0.5 + coherent swirl
+            let b_amp = 10.0 * (nh / 0.04).max(1e-5).powf(0.5);
+            let bx = -0.45 * b_amp * phi.sin() + rng.next_gaussian() * 0.65 * b_amp;
+            let by = 0.45 * b_amp * phi.cos() + rng.next_gaussian() * 0.65 * b_amp;
+            let bz = 0.35 * b_amp * cos_t + rng.next_gaussian() * 0.65 * b_amp;
+            let ne = nh * 1.16;
+            let sfr = if r < 30.0 && nh > 0.02 { 0.015 } else { 0.0 };
 
             x_kpc.push(x as f32);
             y_kpc.push(y as f32);
             z_kpc.push(z as f32);
             vx_kms.push((rng.next_gaussian() * 320.0) as f32);
             vy_kms.push((rng.next_gaussian() * 320.0) as f32);
-            vz_kms.push((rng.next_gaussian() * 320.0) as f32);
+            vz_kms.push((rng.next_gaussian() * 320.0 + 180.0 * (x / r)) as f32);
             nh_cm3.push(nh as f32);
             temp_k.push(t as f32);
             metallicity_zsun.push(z_met as f32);
             hsml_kpc.push(hsml as f32);
             mass_msun.push(1.1e7);
             x_hi.push(1e-8);
+            bx_ug.push(bx as f32);
+            by_ug.push(by as f32);
+            bz_ug.push(bz as f32);
+            ne_cm3.push(ne as f32);
+            sfr_msun_yr.push(sfr as f32);
         }
+
+        let black_holes = Some(BlackHoleParticles {
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![3.8e9],
+            mdot_msun_yr: vec![0.08],
+            cum_egy_therm: vec![8.5e8],
+            cum_egy_kin: vec![4.2e8],
+            eddington_ratio: vec![9.5e-4],
+        });
 
         Self {
             meta: SnapshotMeta {
@@ -904,7 +1365,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug,
+            by_ug,
+            bz_ug,
+            ne_cm3,
+            sfr_msun_yr,
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes,
         }
     }
 
@@ -924,22 +1392,35 @@ impl GasSnapshot {
         let mut hsml_kpc = Vec::with_capacity(num_cells);
         let mut mass_msun = Vec::with_capacity(num_cells);
         let mut x_hi = Vec::with_capacity(num_cells);
+        let mut bx_ug = Vec::with_capacity(num_cells);
+        let mut by_ug = Vec::with_capacity(num_cells);
+        let mut bz_ug = Vec::with_capacity(num_cells);
+        let mut ne_cm3 = Vec::with_capacity(num_cells);
+        let mut sfr_msun_yr = Vec::with_capacity(num_cells);
+        let mut dust_msun = Vec::with_capacity(num_cells);
 
         for _ in 0..num_cells {
             let x = (rng.next_f64() * 2.0 - 1.0) * half;
             let y = (rng.next_f64() * 2.0 - 1.0) * half;
             let z = (rng.next_f64() * 2.0 - 1.0) * half;
             let p = rng.next_f64();
-            let (nh, t, xhi, sigma_v) = if p < 0.35 {
+            let (nh, t, xhi, sigma_v, b0, sfr) = if p < 0.35 {
                 // CNM / molecular clouds
-                (30.0 * 10.0_f64.powf(rng.next_gaussian() * 0.5), 120.0, 0.95, 6.0)
+                let n_c = 30.0 * 10.0_f64.powf(rng.next_gaussian() * 0.5);
+                (n_c, 120.0, 0.95, 6.0, 9.5, 2.0e-5 * (n_c / 30.0))
             } else if p < 0.75 {
                 // WNM
-                (0.4 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 8000.0, 0.35, 11.0)
+                (0.4 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 8000.0, 0.35, 11.0, 4.5, 0.0)
             } else {
                 // Supernova-heated HIM
-                (3e-3 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 1.5e6, 1e-6, 60.0)
+                (3e-3 * 10.0_f64.powf(rng.next_gaussian() * 0.3), 1.5e6, 1e-6, 60.0, 1.8, 0.0)
             };
+
+            let bx = b0 * 0.75 + rng.next_gaussian() * (0.35 * b0);
+            let by = b0 * 0.35 + rng.next_gaussian() * (0.35 * b0);
+            let bz = b0 * 0.25 + rng.next_gaussian() * (0.30 * b0);
+            let ne = nh * (1.0_f64 - xhi).max(1e-4) * 1.16;
+            let dust = if t < 1.0e4 { 50.0 * 0.008 } else { 0.0 };
 
             x_kpc.push(x as f32);
             y_kpc.push(y as f32);
@@ -953,6 +1434,12 @@ impl GasSnapshot {
             hsml_kpc.push(0.015);
             mass_msun.push(50.0);
             x_hi.push(xhi as f32);
+            bx_ug.push(bx as f32);
+            by_ug.push(by as f32);
+            bz_ug.push(bz as f32);
+            ne_cm3.push(ne as f32);
+            sfr_msun_yr.push(sfr as f32);
+            dust_msun.push(dust as f32);
         }
 
         Self {
@@ -982,7 +1469,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug,
+            by_ug,
+            bz_ug,
+            ne_cm3,
+            sfr_msun_yr,
+            dust_msun,
             stars: None,
+            black_holes: None,
         }
     }
 
@@ -1002,6 +1496,10 @@ impl GasSnapshot {
         let mut hsml_kpc = Vec::with_capacity(num_cells);
         let mut mass_msun = Vec::with_capacity(num_cells);
         let mut x_hi = Vec::with_capacity(num_cells);
+        let mut bx_ug = Vec::with_capacity(num_cells);
+        let mut by_ug = Vec::with_capacity(num_cells);
+        let mut bz_ug = Vec::with_capacity(num_cells);
+        let mut ne_cm3 = Vec::with_capacity(num_cells);
 
         for _ in 0..num_cells {
             let x = (rng.next_f64() * 2.0 - 1.0) * half;
@@ -1017,6 +1515,12 @@ impl GasSnapshot {
                 1.2e4 * overdensity.powf(0.55) // Diffuse Ly-alpha forest
             };
             let z_met = (0.01 * overdensity.powf(0.4)).min(0.3);
+            // Cosmic web filament B-field: ~1-50 nG (0.001 - 0.05 uG) scaling as delta^(2/3)
+            let b_amp = 0.002 * overdensity.powf(0.67);
+            let bx = b_amp * (x / 5000.0).cos() + rng.next_gaussian() * 0.4 * b_amp;
+            let by = b_amp * (y / 5000.0).sin() + rng.next_gaussian() * 0.4 * b_amp;
+            let bz = b_amp * 0.5 + rng.next_gaussian() * 0.4 * b_amp;
+            let ne = nh * 1.16;
 
             x_kpc.push(x as f32);
             y_kpc.push(y as f32);
@@ -1030,7 +1534,25 @@ impl GasSnapshot {
             hsml_kpc.push(350.0);
             mass_msun.push(5e7);
             x_hi.push(1e-5);
+            bx_ug.push(bx as f32);
+            by_ug.push(by as f32);
+            bz_ug.push(bz as f32);
+            ne_cm3.push(ne as f32);
         }
+
+        let black_holes = Some(BlackHoleParticles {
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![1.5e8],
+            mdot_msun_yr: vec![0.01],
+            cum_egy_therm: vec![2.0e7],
+            cum_egy_kin: vec![5.0e6],
+            eddington_ratio: vec![3.0e-3],
+        });
 
         Self {
             meta: SnapshotMeta {
@@ -1059,7 +1581,14 @@ impl GasSnapshot {
             hsml_kpc,
             mass_msun,
             x_hi,
+            bx_ug,
+            by_ug,
+            bz_ug,
+            ne_cm3,
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
             stars: None,
+            black_holes,
         }
     }
 }
@@ -1181,7 +1710,6 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
 
     #[test]
     fn test_eeos_cold_phase_reconstruction() {
@@ -1203,12 +1731,171 @@ mod tests {
     fn test_cgs1_binary_roundtrip() {
         let mut snap = GasSnapshot::generate_synthetic_cgm(512, 7);
         snap.apply_eeos_cold_phase();
-        let mut buf = Vec::new();
-        snap.write_cgs1(&mut buf).unwrap();
-        let mut decoded = GasSnapshot::read_cgs1(Cursor::new(buf), "roundtrip".into()).unwrap();
+        let buf = snap.to_cgs1_bytes().unwrap();
+        let mut decoded = GasSnapshot::from_cgs1_bytes(&buf, "roundtrip".into()).unwrap();
         decoded.apply_eeos_cold_phase();
         assert_eq!(decoded.len(), snap.len());
         assert!((decoded.nh_cm3[17] - snap.nh_cm3[17]).abs() < 1e-7);
         assert!((decoded.temp_k[17] - snap.temp_k[17]).abs() < 1e-4);
+        assert!(decoded.has_bfield());
+        assert!(decoded.has_ne());
+        assert!(decoded.has_sfr());
+        assert!(decoded.has_dust());
+        assert!((decoded.bx_ug[17] - snap.bx_ug[17]).abs() < 1e-7);
+        assert!((decoded.by_ug[17] - snap.by_ug[17]).abs() < 1e-7);
+        assert!((decoded.bz_ug[17] - snap.bz_ug[17]).abs() < 1e-7);
+        assert!((decoded.ne_cm3[17] - snap.ne_cm3[17]).abs() < 1e-7);
+        assert!((decoded.sfr_msun_yr[17] - snap.sfr_msun_yr[17]).abs() < 1e-7);
+        assert!((decoded.dust_msun[17] - snap.dust_msun[17]).abs() < 1e-7);
+        let bh = decoded.black_holes.as_ref().expect("demo-cgm should have central SMBH");
+        assert_eq!(bh.len(), 1);
+        assert!((bh.mass_msun[0] - 4.2e6).abs() < 1e-1);
+    }
+
+    #[test]
+    fn test_cgs1_v1_v2_v3_backwards_compat_and_full_v3_roundtrip() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(64, 99);
+        snap.stars = Some(StarParticles {
+            x_kpc: vec![1.5, -2.0],
+            y_kpc: vec![0.5, 1.0],
+            z_kpc: vec![-0.1, 0.2],
+            hsml_kpc: vec![0.25, 0.3],
+            lum_g: vec![1.0e5, 2.0e5],
+            lum_r: vec![1.2e5, 2.5e5],
+            lum_i: vec![1.4e5, 3.0e5],
+            vx_kms: vec![120.0, -95.0],
+            vy_kms: vec![-45.0, 180.0],
+            vz_kms: vec![12.0, -8.5],
+            mass_msun: vec![8.5e4, 1.2e5],
+            age_gyr: vec![2.4, 8.7],
+            metallicity_zsun: vec![1.1, 0.45],
+        });
+
+        // 1. Construct a legacy CGS1 v1 stream manually and decode it
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(CGS1_MAGIC);
+        v1.write_u32::<LittleEndian>(1).unwrap();
+        v1.write_u64::<LittleEndian>(snap.len() as u64).unwrap();
+        v1.write_f64::<LittleEndian>(0.25).unwrap();
+        v1.write_f64::<LittleEndian>(snap.meta.box_size_kpc).unwrap();
+        for c in snap.meta.center_kpc {
+            v1.write_f64::<LittleEndian>(c).unwrap();
+        }
+        v1.write_f64::<LittleEndian>(snap.meta.rvir_kpc).unwrap();
+        v1.write_u32::<LittleEndian>(SimFormat::ArepoTng.to_code_id()).unwrap();
+        for arr in [
+            &snap.x_kpc, &snap.y_kpc, &snap.z_kpc,
+            &snap.vx_kms, &snap.vy_kms, &snap.vz_kms,
+            &snap.nh_cm3, &snap.temp_k, &snap.metallicity_zsun,
+            &snap.hsml_kpc, &snap.mass_msun, &snap.x_hi,
+        ] {
+            for &val in arr {
+                v1.write_f32::<LittleEndian>(val).unwrap();
+            }
+        }
+        let dec_v1 = GasSnapshot::from_cgs1_bytes(&v1, "legacy-v1".into()).unwrap();
+        assert_eq!(dec_v1.len(), snap.len());
+        assert!((dec_v1.meta.redshift - 0.25).abs() < 1e-12);
+        assert!(!dec_v1.has_bfield());
+        assert!(!dec_v1.has_ne());
+        assert!(dec_v1.stars.is_none());
+        assert!(dec_v1.black_holes.is_none());
+        // Verify graceful n_e fallback when ne_cm3 is empty
+        let expected_ne = (dec_v1.nh_cm3[5] as f64)
+            * (1.0 - (dec_v1.x_hi[5] as f64).clamp(0.0, 1.0)).max(1e-4)
+            * 1.16;
+        assert!((dec_v1.electron_density(5) - expected_ne).abs() < 1e-12);
+
+        // 2. Construct a legacy CGS1 v2 stream (with disk frame + 7-column stars) and decode it
+        let mut v2 = Vec::new();
+        v2.extend_from_slice(CGS1_MAGIC);
+        v2.write_u32::<LittleEndian>(2).unwrap();
+        v2.write_u64::<LittleEndian>(snap.len() as u64).unwrap();
+        v2.write_f64::<LittleEndian>(snap.meta.redshift).unwrap();
+        v2.write_f64::<LittleEndian>(snap.meta.box_size_kpc).unwrap();
+        for c in snap.meta.center_kpc {
+            v2.write_f64::<LittleEndian>(c).unwrap();
+        }
+        v2.write_f64::<LittleEndian>(snap.meta.rvir_kpc).unwrap();
+        v2.write_u32::<LittleEndian>(SimFormat::ArepoTng.to_code_id()).unwrap();
+        for arr in [
+            &snap.x_kpc, &snap.y_kpc, &snap.z_kpc,
+            &snap.vx_kms, &snap.vy_kms, &snap.vz_kms,
+            &snap.nh_cm3, &snap.temp_k, &snap.metallicity_zsun,
+            &snap.hsml_kpc, &snap.mass_msun, &snap.x_hi,
+        ] {
+            for &val in arr {
+                v2.write_f32::<LittleEndian>(val).unwrap();
+            }
+        }
+        for &v in &[1.0_f64, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] {
+            v2.write_f64::<LittleEndian>(v).unwrap();
+        }
+        let st = snap.stars.as_ref().unwrap();
+        v2.write_u64::<LittleEndian>(st.len() as u64).unwrap();
+        for arr in [&st.x_kpc, &st.y_kpc, &st.z_kpc, &st.hsml_kpc, &st.lum_g, &st.lum_r, &st.lum_i] {
+            for &val in arr {
+                v2.write_f32::<LittleEndian>(val).unwrap();
+            }
+        }
+        let dec_v2 = GasSnapshot::from_cgs1_bytes(&v2, "legacy-v2".into()).unwrap();
+        assert_eq!(dec_v2.len(), snap.len());
+        assert!(!dec_v2.has_bfield());
+        let st_v2 = dec_v2.stars.as_ref().unwrap();
+        assert_eq!(st_v2.len(), 2);
+        assert!(!st_v2.has_kinematics());
+        assert!((st_v2.lum_r[1] - 2.5e5).abs() < 1e-1);
+
+        // 3. Full CGS1 v3 round-trip (all flags set: B, ne, SFR, dust, PartType4 kinematics, PartType5 SMBH)
+        let expected_flags = CGS1_FLAG_BFIELD
+            | CGS1_FLAG_NE
+            | CGS1_FLAG_SFR
+            | CGS1_FLAG_DUST
+            | CGS1_FLAG_STAR_KINEMATICS
+            | CGS1_FLAG_BLACK_HOLES;
+        assert_eq!(snap.cgs1_v3_flags(), expected_flags);
+        let v3_bytes = snap.to_cgs1_bytes().unwrap();
+        let dec_v3 = GasSnapshot::from_cgs1_bytes(&v3_bytes, "full-v3".into()).unwrap();
+        assert_eq!(dec_v3.cgs1_v3_flags(), expected_flags);
+        let st_v3 = dec_v3.stars.as_ref().unwrap();
+        assert!(st_v3.has_kinematics());
+        assert!((st_v3.vx_kms[0] - 120.0).abs() < 1e-6);
+        assert!((st_v3.age_gyr[1] - 8.7).abs() < 1e-6);
+        assert!((st_v3.metallicity_zsun[1] - 0.45).abs() < 1e-6);
+        let bh_v3 = dec_v3.black_holes.as_ref().unwrap();
+        assert_eq!(bh_v3.len(), 1);
+        assert!((bh_v3.eddington_ratio[0] - 2.7e-3).abs() < 1e-7);
+
+        // 4. Optional v3 blocks consume ZERO bytes when absent
+        let mut minimal = dec_v1;
+        let min_bytes = minimal.to_cgs1_bytes().unwrap();
+        assert_eq!(minimal.cgs1_v3_flags(), 0);
+        // Header (4+4+8+6*8+4+4=72) + 12*N*4 + disk frame (72) + num_stars (8)
+        assert_eq!(min_bytes.len(), 72 + 12 * minimal.len() * 4 + 72 + 8);
+        minimal.apply_eeos_cold_phase();
+        let dec_min = GasSnapshot::from_cgs1_bytes(&min_bytes, "min-v3".into()).unwrap();
+        assert_eq!(dec_min.len(), minimal.len());
+    }
+
+    #[test]
+    fn test_real_tng50_cutout_cgs1_v3_bridge_if_available() {
+        let tng_path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
+        if !tng_path.exists() {
+            return;
+        }
+        let snap = GasSnapshot::load_hdf5_via_bridge(tng_path, Some(25_000))
+            .expect("TNG50-1 cutout_590218.hdf5 should stream cleanly via CGS1 v3 bridge");
+        assert!(snap.len() > 1_000 && snap.len() <= 25_000);
+        assert!(snap.has_bfield(), "TNG50-1 must populate B-field");
+        assert!(snap.has_ne(), "TNG50-1 must populate ne_cm3");
+        assert!(snap.has_sfr(), "TNG50-1 must populate sfr_msun_yr");
+        let max_b = (0..snap.len())
+            .map(|i| snap.b_mag_ug(i))
+            .fold(0.0_f64, f64::max);
+        assert!(max_b > 0.1 && max_b.is_finite(), "Expected physical uG B-field in TNG50-1, got max_b={max_b}");
+        let stars = snap.stars.as_ref().expect("TNG50-1 must populate PartType4 stars");
+        assert!(stars.has_kinematics(), "TNG50-1 stars must include CGS1 v3 kinematics/ages/Z");
+        let bhs = snap.black_holes.as_ref().expect("TNG50-1 must populate PartType5 SMBH");
+        assert!(!bhs.is_empty() && bhs.mass_msun[0] > 1.0e5);
     }
 }

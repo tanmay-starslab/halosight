@@ -316,6 +316,66 @@ const GAS_FIELD_SPECS: &[FieldSpec] = &[
         proj_vmax: 16.9,
         vol_window: [-8.3, -4.4],
     },
+    FieldSpec {
+        key: "Bmag",
+        label: "|B|",
+        units: "uG",
+        kind: "mass_weighted",
+        vmin: -3.0,
+        vmax: 2.0,
+        cmap: "magma",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("nH"),
+        proj_units: "uG",
+        proj_vmin: -1.8,
+        proj_vmax: 1.2,
+        vol_window: [-1.5, 1.2],
+    },
+    FieldSpec {
+        key: "PlasmaBeta",
+        label: "Plasma beta",
+        units: "Pth/PB",
+        kind: "mass_weighted",
+        vmin: -2.0,
+        vmax: 5.5,
+        cmap: "viridis",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("nH"),
+        proj_units: "Pth/PB",
+        proj_vmin: -0.5,
+        proj_vmax: 4.0,
+        vol_window: [-0.5, 4.0],
+    },
+    FieldSpec {
+        key: "ComptonY",
+        label: "Compton-y",
+        units: "kpc^-1",
+        kind: "mass_weighted",
+        vmin: -13.0,
+        vmax: -4.5,
+        cmap: "inferno",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("nH"),
+        proj_units: "kpc^-1",
+        proj_vmin: -11.5,
+        proj_vmax: -5.5,
+        vol_window: [-11.5, -5.5],
+    },
+    FieldSpec {
+        key: "Ksz",
+        label: "kSZ",
+        units: "cm^-3 km/s",
+        kind: "mass_weighted",
+        vmin: -4.0,
+        vmax: 4.0,
+        cmap: "tng_vel",
+        proj_kind: "weighted_mean",
+        proj_weight: Some("nH"),
+        proj_units: "cm^-3 km/s",
+        proj_vmin: -2.0,
+        proj_vmax: 2.0,
+        vol_window: [-2.0, 2.0],
+    },
 ];
 
 fn field_spec_by_key(key: &str) -> Option<&'static FieldSpec> {
@@ -747,7 +807,7 @@ fn compute_single_level_gz(
 ) -> Result<(CachedLocalVizLevel, f64), String> {
     let half_width_kpc = (loaded.snapshot.meta.box_size_kpc * 0.5).max(1.0);
     let is_stars = field == VolumeField::StarsGri;
-    let is_vel = field.is_linear_velocity();
+    let is_vel = matches!(field, VolumeField::Vx | VolumeField::Vy | VolumeField::Vz);
     let fixed_gas_bounds = if is_stars {
         None
     } else if is_vel {
