@@ -37,6 +37,7 @@ export interface ExportModalOptions {
   getContext: () => ExportContext;
   onImportSession: (session: Record<string, unknown>) => Promise<void> | void;
   onOpenFigureComposer?: () => void;
+  onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onClose?: () => void;
 }
 
@@ -1132,6 +1133,13 @@ export class ExportModal {
               data-export-catalog-csv
               title="Download RFC-4180 CSV catalog of all sightlines in the active halo"
             >Export Catalog CSV</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              style="height:28px;padding:0 11px;"
+              data-open-vo-interop
+              title="Open IVOA VOTable 1.4, SAMP Hub Bridge (TOPCAT/Aladin/DS9), .cgs.json Session Bundles & Auto-BibTeX"
+            >VO / SAMP / BibTeX</button>
             <span class="export-status mono" data-export-status role="status" aria-live="polite"></span>
             <span class="export-status mono" data-session-status role="status" aria-live="polite" hidden></span>
             <span class="export-status mono" data-export-catalog-status role="status" aria-live="polite" hidden></span>
@@ -1194,6 +1202,11 @@ export class ExportModal {
     this.el.querySelector('[data-open-figure-composer]')?.addEventListener('click', () => {
       this.close({ silent: true });
       this.opts.onOpenFigureComposer?.();
+    });
+
+    this.el.querySelector('[data-open-vo-interop]')?.addEventListener('click', () => {
+      this.close({ silent: true });
+      this.opts.onOpenVoInterop?.('votable');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {

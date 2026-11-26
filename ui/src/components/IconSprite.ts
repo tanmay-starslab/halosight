@@ -40,6 +40,7 @@ export type IconName =
   | 'timeseries'
   | 'radio-dish'
   | 'jwst-prism'
+  | 'server-cluster'
   | 'fullscreen'
   | 'exit-fullscreen'
   | 'settings'
@@ -201,6 +202,14 @@ const SPRITE_MARKUP = `
       <polygon points="8,1.8 13.4,4.9 13.4,11.1 8,14.2 2.6,11.1 2.6,4.9"/>
       <polygon points="8,4.6 10.9,6.3 10.9,9.7 8,11.4 5.1,9.7 5.1,6.3" opacity="0.72"/>
       <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="cgs-server-cluster" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="2" y="2.2" width="12" height="4.4" rx="1.2"/>
+      <rect x="2" y="9.4" width="12" height="4.4" rx="1.2"/>
+      <circle cx="4.6" cy="4.4" r="0.8" fill="currentColor" stroke="none"/>
+      <circle cx="4.6" cy="11.6" r="0.8" fill="currentColor" stroke="none"/>
+      <path d="M7.4 4.4h4.4M7.4 11.6h4.4"/>
+      <path d="M8 6.6v2.8"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

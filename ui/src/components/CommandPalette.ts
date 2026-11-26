@@ -119,8 +119,10 @@ export interface CommandPaletteActions {
   onOpenRadioObservatory?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -346,6 +348,33 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Virtual Observatory: IVOA VOTable 1.4 & SAMP Hub Bridge',
+      'Export VOTable 1.4 XML (UCD1+/VOUnits) and 1-click SAMP broadcast to TOPCAT, Aladin & DS9',
+      'virtual observatory vo ivoa votable 1.4 xml samp hub topcat aladin ds9 saoimageds9 broadcast fits table ucd vounit',
+      31,
+      () => this.extraActions.onOpenVoInterop?.('votable'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Session Bundle (.cgs.json) Export & Restore',
+      'Deterministic studio snapshot with SHA-256 fingerprint, shareable link & drag-drop restore',
+      'session bundle cgs json sha256 fingerprint reproducible export import restore workspace state',
+      30,
+      () => this.extraActions.onOpenVoInterop?.('session'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Cite This View: Auto-BibTeX & AAS Methods',
+      'Context-aware ADS @article BibTeX & LaTeX Methods / \\software{} strictly for active session',
+      'bibtex cite citation references ads latex methods software tng fire simba cloudy cos-halos accept sparc',
+      31,
+      () => this.extraActions.onOpenVoInterop?.('bibtex'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Gravitational Lensing & Cluster Phase-Space Lab',
       '2D FFT convergence, shear, Einstein rings, mock JWST lensed arcs, DeltaSigma(R) & Rhee+17 infall lab',
       'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
@@ -360,6 +389,15 @@ export class CommandPalette {
       'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
       30,
       () => this.extraActions.onOpenJwstAlma?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Remote SSH & HPC Cluster Compute',
+      'Connect to Slurm / PBS / LSF / Direct SSH compute nodes with CPU, RAM, GPU sliders & auto-tunnel',
+      'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
+      31,
+      () => this.extraActions.onOpenRemoteCompute?.(),
     );
     this.pushItem(
       items,

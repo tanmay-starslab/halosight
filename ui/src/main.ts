@@ -34,6 +34,7 @@ import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -56,6 +57,7 @@ import {
   type RayPickResult,
   type RoiSelectionResult,
 } from './components/Viewport3D';
+import { VoInteropModal, type VoInteropTabId } from './components/VoInteropModal';
 import { CATALOG_OBJECTS } from './data/catalog';
 import {
   formatObservatoryWindow,
@@ -896,8 +898,10 @@ function bootstrap(): void {
   let openRadioObservatory = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
+  let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -944,8 +948,10 @@ function bootstrap(): void {
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
   const showToast = createToastController(root);
@@ -993,6 +999,18 @@ function bootstrap(): void {
   });
   const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const remoteComputeModal = new RemoteComputeModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onStatusChange: (st) => {
+      header.setComputeTarget({
+        mode: st.mode,
+        host: st.remote_node || st.profile?.ssh_host || null,
+        cpus: st.allocated_cpus,
+        ramGb: st.allocated_ram_gb,
+        jobId: st.job_id,
+      });
+    },
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -1238,6 +1256,18 @@ function bootstrap(): void {
     getContext: getExportContext,
     onImportSession: handleImportSession,
     onOpenFigureComposer: () => openFigureComposer(),
+    onOpenVoInterop: (tab) => openVoInterop(tab),
+  });
+
+  const voInteropModal = new VoInteropModal({
+    getContext: () => ({
+      serializeSession: () => getExportContext().serializeSession(),
+      getActiveSpectra: () => spectra.getActiveSpectra(),
+      getCatalogRows: () => spectra.getAnalysisView().getCatalogExportRows(),
+      getShareableUrl: () => store.getShareableUrl(),
+    }),
+    onImportSession: handleImportSession,
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
 
   const getFigureComposerContext = (): FigureComposerContext => {
@@ -1302,6 +1332,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1830,6 +1861,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -1853,6 +1885,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -1877,6 +1910,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1899,6 +1933,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1921,6 +1956,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1944,6 +1980,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1967,6 +2004,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1991,7 +2029,9 @@ function bootstrap(): void {
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
     if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2043,6 +2083,9 @@ function bootstrap(): void {
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
+    if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2066,13 +2109,41 @@ function bootstrap(): void {
     if (settingsModal.isOpen()) settingsModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
+    if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    voigtLabModal.open('demo_cos_ovi');
+  };
+
+  openVoInterop = (tab: VoInteropTabId = 'votable') => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
     store.closeAllModals();
-    voigtLabModal.open('demo_cos_ovi');
+    voInteropModal.open(tab);
   };
 
   openLensingPhaseSpace = () => {
@@ -2092,13 +2163,43 @@ function bootstrap(): void {
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
     store.closeAllModals();
     lensingPhaseSpaceModal.open();
+  };
+
+  openRemoteCompute = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
+    if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
+    if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    remoteComputeModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2117,6 +2218,7 @@ function bootstrap(): void {
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
     if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2166,6 +2268,9 @@ function bootstrap(): void {
     if (voigtLabModal.isOpen()) {
       voigtLabModal.close({ silent: true });
     }
+    if (remoteComputeModal.isOpen()) {
+      remoteComputeModal.close({ silent: true });
+    }
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2184,8 +2289,10 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2213,6 +2320,7 @@ function bootstrap(): void {
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
     if (lensingPhaseSpaceModal.isOpen()) lensingPhaseSpaceModal.close({ silent: true });
     if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
+    if (remoteComputeModal.isOpen()) remoteComputeModal.close({ silent: true });
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -2815,8 +2923,10 @@ function bootstrap(): void {
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
+      onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3094,8 +3204,10 @@ function bootstrap(): void {
     radioObservatoryModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
+    voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -3104,6 +3216,7 @@ function bootstrap(): void {
   installTooltipManager();
   installModalFocusTrap();
   initLiveRpcSync();
+  void remoteComputeModal.syncStatusSilently();
 
   settingsStore.subscribe((_s, changed) => {
     if (changed.has('showPerfFooter') || changed.has('uiDensity')) {
@@ -3412,6 +3525,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
       if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
@@ -3474,6 +3588,7 @@ function bootstrap(): void {
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
       if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+      if (voInteropModal.isOpen()) voInteropModal.close({ silent: true });
       if (multiSimCompareModal.isOpen()) multiSimCompareModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
@@ -3497,8 +3612,12 @@ function bootstrap(): void {
         jwstAlmaModal.close();
         return;
       }
-      if (radioObservatoryModal.isOpen()) {
-        radioObservatoryModal.close();
+      if (remoteComputeModal.isOpen()) {
+        remoteComputeModal.close();
+        return;
+      }
+      if (voInteropModal.isOpen()) {
+        voInteropModal.close();
         return;
       }
       if (shocksCavitiesModal.isOpen()) {

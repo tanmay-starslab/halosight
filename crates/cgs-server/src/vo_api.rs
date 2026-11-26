@@ -1,0 +1,1568 @@
+//! Axum HTTP handlers for Wave 42A — Virtual Observatory Interoperability,
+//! IVOA VOTable 1.4, Live Local SAMP 1.3 Hub Bridge, `.cgs.json` Session Bundles,
+//! and Context-Aware Auto-BibTeX Citation Engine:
+//!
+//! - `POST /api/vo/votable` (alias `/api/export/votable`)
+//! - `POST /api/vo/votable/parse`
+//! - `GET  /api/vo/samp/status` (alias `/api/samp/status`)
+//! - `POST /api/vo/samp/broadcast` (alias `/api/samp/broadcast`)
+//! - `GET  /api/vo/samp/staged/{id}`
+//! - `POST /api/vo/session/export` (alias `/api/session/bundle`)
+//! - `POST /api/vo/session/validate`
+//! - `POST /api/vo/citations` (alias `/api/session/bibtex`)
+
+use crate::{AppState, LoadedSnapshot};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::{
+    io::{write_spectrum_fits_1d, SpectrumExportMeta},
+    profiles::{compute_radial_profiles, RadialProfileRequest},
+    projections::{
+        export_projected_map_fits, project_multi_messenger_maps, ProjectionCamera, ProjectionConfig,
+        ProjectionMapKind,
+    },
+    raycast::RaySpec,
+    vo_interop::{
+        absorber_summary_rows_from_spectra, build_absorber_summary_votable,
+        build_catalog_table_votable, build_dynamic_catalog_votable, build_radial_profiles_votable,
+        build_samp_message, build_voigt_components_votable, build_xmlrpc_call,
+        export_session_bundle, generate_citations, parse_samp_lockfile, parse_votable_xml,
+        parse_xmlrpc_response, validate_loopback_samp_url, validate_session_bundle,
+        voigt_rows_from_spectra, write_votable_xml, AbsorberSummaryRow, CitationContext,
+        SampLockfile, SessionStatePayload, VoigtComponentRow, VotableDocument, VotableField,
+        XmlRpcValue,
+    },
+    voigt::{synthesize_all_16_ions, SynthesisConfig},
+    ENGINE_VERSION,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_STAGED_ASSETS: usize = 32;
+const SAMP_OFFLINE_MSG: &str =
+    "No active SAMP hub detected — launch TOPCAT, Aladin, or DS9 to enable 1-click broadcast";
+
+static STAGED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Temporary staged VOTable/FITS asset served over loopback HTTP for SAMP recipients (TOPCAT/Aladin/DS9).
+#[derive(Debug, Clone)]
+pub struct StagedVoAsset {
+    pub id: String,
+    pub content_type: String,
+    pub filename: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Bounded FIFO store for staged SAMP broadcast payloads.
+#[derive(Debug, Default)]
+pub struct VoStagedStore {
+    items: VecDeque<StagedVoAsset>,
+}
+
+impl VoStagedStore {
+    pub fn insert(&mut self, content_type: impl Into<String>, filename: impl Into<String>, bytes: Vec<u8>) -> String {
+        let seq = STAGED_SEQ.fetch_add(1, Ordering::Relaxed);
+        let id = format!("cgs-vo-{seq}");
+        if self.items.len() >= MAX_STAGED_ASSETS {
+            self.items.pop_front();
+        }
+        self.items.push_back(StagedVoAsset {
+            id: id.clone(),
+            content_type: content_type.into(),
+            filename: filename.into(),
+            bytes,
+        });
+        id
+    }
+
+    pub fn get(&self, id: &str) -> Option<StagedVoAsset> {
+        self.items.iter().find(|a| a.id == id).cloned()
+    }
+}
+
+fn now_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Civil date conversion from Unix epoch seconds (Howard Hinnant algorithm)
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn sanitize_filename_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if (ch.is_whitespace() || ch == '.' || ch == '/')
+            && !out.ends_with('-')
+            && !out.is_empty()
+        {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "cgs-table".to_string()
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_active_or_object_snapshot(
+    state: &AppState,
+    object_id: Option<&str>,
+    scale: Option<&str>,
+    suite: Option<&str>,
+) -> Arc<LoadedSnapshot> {
+    if let Some(oid) = object_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return state.get_or_build_object_snapshot(oid, scale, suite, None);
+    }
+    if let Ok(guard) = state.loaded.read() {
+        if let Some(loaded) = guard.as_ref() {
+            return Arc::clone(loaded);
+        }
+    }
+    state.get_or_build_object_snapshot("native-tng50-472", Some("CGM"), Some("TNG50-1"), Some(320.0))
+}
+
+// ============================================================================
+// VOTable 1.4 Endpoints
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct VotableExportRequest {
+    /// Table kind: `"components"` (Voigt components & column densities),
+    /// `"radial_profiles"`, or `"catalog"`.
+    #[serde(default = "default_votable_kind")]
+    pub kind: String,
+    /// `"xml"` (raw VOTable XML download) or `"json"` (envelope with XML + metadata for UI preview).
+    #[serde(default = "default_votable_format")]
+    pub response_format: String,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub object_name: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub impact_b_kpc: Option<f64>,
+    #[serde(default)]
+    pub sightline_id: Option<String>,
+    #[serde(default)]
+    pub resolving_power: Option<f64>,
+    #[serde(default)]
+    pub snr: Option<f64>,
+    #[serde(default)]
+    pub n_bins: Option<usize>,
+    /// Optional explicit Voigt component rows supplied directly from the active UI sightline.
+    #[serde(default)]
+    pub components: Option<Vec<VoigtComponentRow>>,
+    /// Optional explicit per-ion absorber summary rows supplied directly from the active UI sightline.
+    #[serde(default)]
+    pub absorber_summary: Option<Vec<AbsorberSummaryRow>>,
+    /// Optional explicit catalog rows supplied directly from the active UI sightline catalog.
+    #[serde(default)]
+    pub catalog_rows: Option<Vec<Map<String, Value>>>,
+    #[serde(default)]
+    pub table_name: Option<String>,
+}
+
+fn default_votable_kind() -> String {
+    "components".to_string()
+}
+
+fn default_votable_format() -> String {
+    "xml".to_string()
+}
+
+#[derive(Debug, Serialize)]
+pub struct VotableJsonResponse {
+    pub kind: String,
+    pub filename: String,
+    pub table_name: String,
+    pub description: String,
+    pub row_count: usize,
+    pub field_count: usize,
+    pub fields: Vec<VotableField>,
+    pub xml: String,
+}
+
+fn build_votable_for_request(
+    state: &AppState,
+    req: &VotableExportRequest,
+) -> (VotableDocument, String) {
+    let kind = req.kind.trim().to_ascii_lowercase();
+    let obj_name = req
+        .object_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| req.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("TNG50-1 #472");
+    let suite = req
+        .suite
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TNG50-1");
+
+    match kind.as_str() {
+        "absorber_summary" | "summary" | "absorbers" => {
+            let slug = sanitize_filename_slug(obj_name);
+            let redshift = req.redshift.unwrap_or(0.0);
+            let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
+            let sightline_id = req
+                .sightline_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
+            let rows = if let Some(ref provided) = req.absorber_summary {
+                if !provided.is_empty() {
+                    provided.clone()
+                } else {
+                    synthesize_absorber_summary_from_state(state, req, &sightline_id, b_kpc, redshift)
+                }
+            } else {
+                synthesize_absorber_summary_from_state(state, req, &sightline_id, b_kpc, redshift)
+            };
+            let doc = build_absorber_summary_votable(obj_name, suite, redshift, &rows);
+            (doc, format!("cgs-{slug}-absorber-summary.vot"))
+        }
+        "radial_profiles" | "radial" | "profiles" => {
+            let loaded = resolve_active_or_object_snapshot(
+                state,
+                req.object_id.as_deref(),
+                req.scale.as_deref(),
+                req.suite.as_deref(),
+            );
+            let prof_req = RadialProfileRequest {
+                n_bins: req.n_bins.unwrap_or(24).clamp(6, 64),
+                ..RadialProfileRequest::default()
+            };
+            let prof = compute_radial_profiles(&loaded.snapshot, &prof_req);
+            let doc = build_radial_profiles_votable(obj_name, suite, &prof);
+            let slug = sanitize_filename_slug(obj_name);
+            (doc, format!("cgs-{slug}-radial-profiles.vot"))
+        }
+        "catalog" | "galaxies" | "sightlines" => {
+            let slug = sanitize_filename_slug(obj_name);
+            // Priority 1: explicit catalog rows from UI (e.g., active halo sightline catalog)
+            if let Some(ref rows) = req.catalog_rows {
+                if !rows.is_empty() {
+                    let tname = req
+                        .table_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{obj_name} Sightline Catalog"));
+                    let desc = format!(
+                        "Sightline & galaxy catalog ({} rows) exported by Cosmic Gas Studio v{ENGINE_VERSION} for {obj_name} ({suite}).",
+                        rows.len()
+                    );
+                    let doc = build_dynamic_catalog_votable(&tname, &desc, rows);
+                    return (doc, format!("cgs-{slug}-catalog.vot"));
+                }
+            }
+            // Priority 2: attached joined catalog table in server CatalogStore
+            if let Ok(store_guard) = state.catalog_store.read() {
+                if let Some(first_table) = store_guard.tables.first() {
+                    let doc = build_catalog_table_votable(first_table, 5_000);
+                    return (doc, format!("cgs-{}-catalog.vot", sanitize_filename_slug(&first_table.name)));
+                }
+            }
+            // Priority 3: Atlas Registry summary catalog
+            let atlas_rows: Vec<Map<String, Value>> = state
+                .registry
+                .atlases
+                .iter()
+                .map(|a| {
+                    let mut m = Map::new();
+                    m.insert("id".into(), Value::String(a.slug.clone()));
+                    m.insert("name".into(), Value::String(a.title.clone()));
+                    m.insert("scale".into(), Value::String(a.scale.slug().to_ascii_uppercase()));
+                    m.insert("object_count".into(), Value::from(a.object_count));
+                    m.insert("spatial_range".into(), Value::String(a.spatial_range.clone()));
+                    m
+                })
+                .collect();
+            let doc = build_dynamic_catalog_votable(
+                "CosmicGasStudio_AtlasCatalog",
+                &format!("Cosmic Gas Studio v{ENGINE_VERSION} Multi-Scale Atlas Catalog"),
+                &atlas_rows,
+            );
+            (doc, "cgs-atlas-catalog.vot".to_string())
+        }
+        _ => {
+            // "components" (default): Active Sightline Voigt Components & Column Densities
+            let slug = sanitize_filename_slug(obj_name);
+            let redshift = req.redshift.unwrap_or(0.0);
+            let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
+            let sightline_id = req
+                .sightline_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("{slug}_b{b_kpc:.0}kpc"));
+
+            let rows = if let Some(ref provided) = req.components {
+                if !provided.is_empty() {
+                    provided.clone()
+                } else {
+                    synthesize_voigt_rows_from_state(state, req, &sightline_id, b_kpc, redshift)
+                }
+            } else {
+                synthesize_voigt_rows_from_state(state, req, &sightline_id, b_kpc, redshift)
+            };
+            let doc = build_voigt_components_votable(obj_name, suite, redshift, &rows);
+            (doc, format!("cgs-{slug}-voigt-components.vot"))
+        }
+    }
+}
+
+fn synthesize_voigt_rows_from_state(
+    state: &AppState,
+    req: &VotableExportRequest,
+    sightline_id: &str,
+    b_kpc: f64,
+    redshift: f64,
+) -> Vec<VoigtComponentRow> {
+    let loaded = resolve_active_or_object_snapshot(
+        state,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+    );
+    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+    let b_clamped = b_kpc.min(half_box * 0.9);
+    let ray = RaySpec {
+        origin_kpc: [-half_box, b_clamped, 0.0],
+        direction: [1.0, 0.0, 0.0],
+        length_kpc: 2.0 * half_box,
+        step_kpc: None,
+        num_samples: None,
+        redshift: Some(redshift),
+    };
+    let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
+    let synth_cfg = SynthesisConfig {
+        resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
+        snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+        run_voigt_fit: true,
+        ..SynthesisConfig::default()
+    };
+    let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
+    voigt_rows_from_spectra(sightline_id, b_kpc, &spectra)
+}
+
+fn synthesize_absorber_summary_from_state(
+    state: &AppState,
+    req: &VotableExportRequest,
+    sightline_id: &str,
+    b_kpc: f64,
+    redshift: f64,
+) -> Vec<AbsorberSummaryRow> {
+    let loaded = resolve_active_or_object_snapshot(
+        state,
+        req.object_id.as_deref(),
+        req.scale.as_deref(),
+        req.suite.as_deref(),
+    );
+    let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+    let b_clamped = b_kpc.min(half_box * 0.9);
+    let ray = RaySpec {
+        origin_kpc: [-half_box, b_clamped, 0.0],
+        direction: [1.0, 0.0, 0.0],
+        length_kpc: 2.0 * half_box,
+        step_kpc: None,
+        num_samples: None,
+        redshift: Some(redshift),
+    };
+    let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
+    let synth_cfg = SynthesisConfig {
+        resolving_power: Some(req.resolving_power.unwrap_or(18_000.0).clamp(300.0, 150_000.0)),
+        snr: Some(req.snr.unwrap_or(25.0).clamp(2.0, 200.0)),
+        run_voigt_fit: true,
+        ..SynthesisConfig::default()
+    };
+    let spectra = synthesize_all_16_ions(&ray_res.samples, &synth_cfg);
+    absorber_summary_rows_from_spectra(sightline_id, b_kpc, &spectra)
+}
+
+/// `POST /api/vo/votable` (and `/api/export/votable`)
+pub async fn vo_votable_handler(
+    State(state): State<AppState>,
+    Json(req): Json<VotableExportRequest>,
+) -> Response {
+    let format = req.response_format.trim().to_ascii_lowercase();
+    let kind = req.kind.trim().to_ascii_lowercase();
+    let state_clone = state.clone();
+
+    let built = tokio::task::spawn_blocking(move || {
+        let (doc, filename) = build_votable_for_request(&state_clone, &req);
+        let xml = write_votable_xml(&doc);
+        (doc, filename, xml)
+    })
+    .await;
+
+    let (doc, filename, xml) = match built {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("VOTable generation failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if format == "json" {
+        return Json(VotableJsonResponse {
+            kind,
+            filename,
+            table_name: doc.table_name,
+            description: doc.description,
+            row_count: doc.rows.len(),
+            field_count: doc.fields.len(),
+            fields: doc.fields,
+            xml,
+        })
+        .into_response();
+    }
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/x-votable+xml; charset=utf-8"),
+    );
+    if let Ok(disp) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, disp);
+    }
+    (StatusCode::OK, headers, xml).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VotableParseRequest {
+    pub xml: String,
+    #[serde(default)]
+    pub max_preview_rows: Option<usize>,
+}
+
+/// `POST /api/vo/votable/parse` — Parse an uploaded IVOA VOTable XML into structured preview metadata.
+pub async fn vo_votable_parse_handler(Json(req): Json<VotableParseRequest>) -> Response {
+    let max_preview = req.max_preview_rows.unwrap_or(25).clamp(1, 200);
+    match parse_votable_xml(&req.xml) {
+        Ok(doc) => {
+            let preview_rows: Vec<Vec<String>> = doc.rows.iter().take(max_preview).cloned().collect();
+            Json(serde_json::json!({
+                "ok": true,
+                "resource_name": doc.resource_name,
+                "table_id": doc.table_id,
+                "table_name": doc.table_name,
+                "description": doc.description,
+                "coosys": doc.coosys,
+                "params": doc.params,
+                "fields": doc.fields,
+                "row_count": doc.rows.len(),
+                "preview_rows": preview_rows,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+// ============================================================================
+// Live Local SAMP 1.3 Hub Bridge
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampPeerInfo {
+    pub client_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SampStatusResponse {
+    pub hub_detected: bool,
+    pub connected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lockfile_path: Option<String>,
+    pub peers: Vec<SampPeerInfo>,
+    pub status_message: String,
+}
+
+fn discover_samp_lockfile_path() -> Option<PathBuf> {
+    if let Ok(override_path) = std::env::var("CGS_SAMP_LOCKFILE") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".samp"));
+        }
+    }
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        let trimmed = userprofile.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".samp"));
+        }
+    }
+    None
+}
+
+fn load_local_samp_lockfile(override_path: Option<&PathBuf>) -> Result<(PathBuf, SampLockfile), String> {
+    let path = override_path
+        .cloned()
+        .or_else(discover_samp_lockfile_path)
+        .ok_or_else(|| SAMP_OFFLINE_MSG.to_string())?;
+    let content = std::fs::read_to_string(&path).map_err(|_| SAMP_OFFLINE_MSG.to_string())?;
+    let lockfile = parse_samp_lockfile(&content)?;
+    Ok((path, lockfile))
+}
+
+async fn samp_xmlrpc_post(
+    client: &reqwest::Client,
+    hub_url: &str,
+    method: &str,
+    params: &[XmlRpcValue],
+) -> Result<XmlRpcValue, String> {
+    validate_loopback_samp_url(hub_url)?;
+    let body = build_xmlrpc_call(method, params);
+    let resp = client
+        .post(hub_url)
+        .timeout(Duration::from_secs(3))
+        .header(header::CONTENT_TYPE, "text/xml; charset=utf-8")
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach local SAMP hub: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("SAMP hub returned HTTP {}", resp.status()));
+    }
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read SAMP XML-RPC response: {e}"))?;
+    parse_xmlrpc_response(&text)
+}
+
+async fn probe_samp_hub_with_lockfile(
+    client: &reqwest::Client,
+    lockfile_override: Option<&PathBuf>,
+) -> SampStatusResponse {
+    let (path, lockfile) = match load_local_samp_lockfile(lockfile_override) {
+        Ok(v) => v,
+        Err(msg) => {
+            return SampStatusResponse {
+                hub_detected: false,
+                connected: false,
+                hub_url: None,
+                profile_version: None,
+                lockfile_path: None,
+                peers: vec![],
+                status_message: msg,
+            };
+        }
+    };
+
+    let reg = match samp_xmlrpc_post(
+        client,
+        &lockfile.hub_xmlrpc_url,
+        "samp.hub.register",
+        &[XmlRpcValue::String(lockfile.secret.clone())],
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return SampStatusResponse {
+                hub_detected: false,
+                connected: false,
+                hub_url: Some(lockfile.hub_xmlrpc_url),
+                profile_version: Some(lockfile.profile_version),
+                lockfile_path: Some(path.to_string_lossy().into_owned()),
+                peers: vec![],
+                status_message: SAMP_OFFLINE_MSG.to_string(),
+            };
+        }
+    };
+
+    let priv_key = reg
+        .as_struct()
+        .and_then(|m| m.get("samp.private-key"))
+        .and_then(XmlRpcValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let self_id = reg
+        .as_struct()
+        .and_then(|m| m.get("samp.self-id"))
+        .and_then(XmlRpcValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut peers = Vec::new();
+    if !priv_key.is_empty() {
+        if let Ok(clients_val) = samp_xmlrpc_post(
+            client,
+            &lockfile.hub_xmlrpc_url,
+            "samp.hub.getRegisteredClients",
+            &[XmlRpcValue::String(priv_key.clone())],
+        )
+        .await
+        {
+            if let Some(arr) = clients_val.as_array() {
+                for item in arr {
+                    if let Some(cid) = item.as_str() {
+                        if cid == self_id {
+                            continue;
+                        }
+                        let mut name = cid.to_string();
+                        let mut description = None;
+                        if let Ok(meta_val) = samp_xmlrpc_post(
+                            client,
+                            &lockfile.hub_xmlrpc_url,
+                            "samp.hub.getMetadata",
+                            &[
+                                XmlRpcValue::String(priv_key.clone()),
+                                XmlRpcValue::String(cid.to_string()),
+                            ],
+                        )
+                        .await
+                        {
+                            if let Some(m) = meta_val.as_struct() {
+                                if let Some(n) = m.get("samp.name").and_then(XmlRpcValue::as_str) {
+                                    if !n.trim().is_empty() {
+                                        name = n.trim().to_string();
+                                    }
+                                }
+                                if let Some(d) = m
+                                    .get("samp.description.text")
+                                    .and_then(XmlRpcValue::as_str)
+                                {
+                                    if !d.trim().is_empty() {
+                                        description = Some(d.trim().to_string());
+                                    }
+                                }
+                            }
+                        }
+                        peers.push(SampPeerInfo {
+                            client_id: cid.to_string(),
+                            name,
+                            description,
+                        });
+                    }
+                }
+            }
+        }
+        // Always cleanly unregister after status probe
+        let _ = samp_xmlrpc_post(
+            client,
+            &lockfile.hub_xmlrpc_url,
+            "samp.hub.unregister",
+            &[XmlRpcValue::String(priv_key)],
+        )
+        .await;
+    }
+
+    let peer_summary = if peers.is_empty() {
+        "Hub active (0 peer apps attached)".to_string()
+    } else {
+        let names: Vec<&str> = peers.iter().map(|p| p.name.as_str()).collect();
+        format!("Connected to SAMP Hub ({})", names.join(", "))
+    };
+
+    SampStatusResponse {
+        hub_detected: true,
+        connected: true,
+        hub_url: Some(lockfile.hub_xmlrpc_url),
+        profile_version: Some(lockfile.profile_version),
+        lockfile_path: Some(path.to_string_lossy().into_owned()),
+        peers,
+        status_message: peer_summary,
+    }
+}
+
+/// `GET /api/vo/samp/status` (and `/api/samp/status`)
+pub async fn vo_samp_status_handler(State(state): State<AppState>) -> Json<SampStatusResponse> {
+    let status = probe_samp_hub_with_lockfile(&state.http_client, None).await;
+    Json(status)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SampBroadcastRequest {
+    /// SAMP MType: `"table.load.votable"`, `"image.load.fits"`, `"spectrum.load.ssa-generic"`, or `"coord.pointAt.sky"`.
+    #[serde(default = "default_samp_mtype")]
+    pub mtype: String,
+    /// For `table.load.votable`: `"components"`, `"radial_profiles"`, or `"catalog"`.
+    #[serde(default = "default_votable_kind")]
+    pub votable_kind: String,
+    /// Optional pre-built VOTable XML payload.
+    #[serde(default)]
+    pub votable_xml: Option<String>,
+    /// Display name advertised to TOPCAT / Aladin / DS9.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub object_name: Option<String>,
+    #[serde(default)]
+    pub scale: Option<String>,
+    #[serde(default)]
+    pub suite: Option<String>,
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    #[serde(default)]
+    pub impact_b_kpc: Option<f64>,
+    #[serde(default)]
+    pub components: Option<Vec<VoigtComponentRow>>,
+    #[serde(default)]
+    pub catalog_rows: Option<Vec<Map<String, Value>>>,
+    /// For `image.load.fits`: map kind (`"xray_sb"`, `"compton_y"`, `"frb_dm"`, `"faraday_rm"`).
+    #[serde(default)]
+    pub map_kind: Option<String>,
+    /// For `coord.pointAt.sky`
+    #[serde(default)]
+    pub ra_deg: Option<f64>,
+    #[serde(default)]
+    pub dec_deg: Option<f64>,
+}
+
+fn default_samp_mtype() -> String {
+    "table.load.votable".to_string()
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SampBroadcastResponse {
+    pub ok: bool,
+    pub hub_detected: bool,
+    pub mtype: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
+    pub recipients_notified: usize,
+    pub status_message: String,
+}
+
+fn resolve_loopback_base_url(headers: &HeaderMap) -> String {
+    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let candidate = format!("http://{}", host_val.trim());
+        if validate_loopback_samp_url(&candidate).is_ok() {
+            return candidate;
+        }
+    }
+    "http://127.0.0.1:8790".to_string()
+}
+
+pub async fn execute_samp_broadcast(
+    state: &AppState,
+    base_url: &str,
+    req: SampBroadcastRequest,
+    lockfile_override: Option<&PathBuf>,
+) -> Result<SampBroadcastResponse, (StatusCode, String)> {
+    let mtype = req.mtype.trim().to_string();
+    if !matches!(
+        mtype.as_str(),
+        "table.load.votable"
+            | "image.load.fits"
+            | "spectrum.load.ssa-generic"
+            | "coord.pointAt.sky"
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("Unsupported SAMP MType '{mtype}'"),
+        ));
+    }
+
+    let obj_name = req
+        .object_name
+        .clone()
+        .or_else(|| req.object_id.clone())
+        .unwrap_or_else(|| "TNG50-1 #472".to_string());
+    let display_name = req
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Cosmic Gas Studio - {obj_name}"));
+
+    // Stage artifact on local loopback HTTP if this MType carries a URL payload
+    let (staged_url, filename, table_id) = match mtype.as_str() {
+        "table.load.votable" => {
+            let (xml, fname) = if let Some(ref prebuilt) = req.votable_xml {
+                (prebuilt.clone(), format!("cgs-{}.vot", sanitize_filename_slug(&obj_name)))
+            } else {
+                let vot_req = VotableExportRequest {
+                    kind: req.votable_kind.clone(),
+                    response_format: "xml".into(),
+                    object_id: req.object_id.clone(),
+                    object_name: Some(obj_name.clone()),
+                    scale: req.scale.clone(),
+                    suite: req.suite.clone(),
+                    redshift: req.redshift,
+                    impact_b_kpc: req.impact_b_kpc,
+                    sightline_id: None,
+                    resolving_power: None,
+                    snr: None,
+                    n_bins: None,
+                    components: req.components.clone(),
+                    absorber_summary: None,
+                    catalog_rows: req.catalog_rows.clone(),
+                    table_name: Some(display_name.clone()),
+                };
+                let state_clone = state.clone();
+                tokio::task::spawn_blocking(move || {
+                    let (doc, fname) = build_votable_for_request(&state_clone, &vot_req);
+                    (write_votable_xml(&doc), fname)
+                })
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("VOTable staging failed: {e}")))?
+            };
+            let asset_id = state
+                .vo_staged
+                .write()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
+                .insert("application/x-votable+xml; charset=utf-8", fname.clone(), xml.into_bytes());
+            (
+                Some(format!("{base_url}/api/vo/temp/{asset_id}.vot")),
+                Some(fname),
+                Some(asset_id),
+            )
+        }
+        "image.load.fits" => {
+            let state_clone = state.clone();
+            let oid = req.object_id.clone();
+            let scale = req.scale.clone();
+            let suite = req.suite.clone();
+            let map_kind_raw = req.map_kind.clone().unwrap_or_else(|| "xray_sb".into());
+            let (fits_bytes, fname) = tokio::task::spawn_blocking(move || {
+                let loaded = resolve_active_or_object_snapshot(
+                    &state_clone,
+                    oid.as_deref(),
+                    scale.as_deref(),
+                    suite.as_deref(),
+                );
+                let kind = match map_kind_raw.to_ascii_lowercase().as_str() {
+                    "compton_y" | "sz" => ProjectionMapKind::ComptonY,
+                    "frb_dm" | "dm" => ProjectionMapKind::FrbDm,
+                    "faraday_rm" | "rm" => ProjectionMapKind::FaradayRm,
+                    _ => ProjectionMapKind::XraySoftSb,
+                };
+                let cfg = ProjectionConfig {
+                    maps: vec![kind],
+                    size: 96,
+                    half_extent_kpc: 0.0,
+                    camera: ProjectionCamera::from_view_name(&loaded.snapshot, "face"),
+                };
+                let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
+                let bytes = bundle
+                    .maps
+                    .first()
+                    .map(|m| export_projected_map_fits(&bundle, m))
+                    .unwrap_or_default();
+                let slug = sanitize_filename_slug(&loaded.snapshot.meta.name);
+                (bytes, format!("cgs-{slug}-{map_kind_raw}.fits"))
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("FITS map staging failed: {e}")))?;
+
+            let asset_id = state
+                .vo_staged
+                .write()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
+                .insert("application/fits", fname.clone(), fits_bytes);
+            (
+                Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
+                Some(fname),
+                Some(asset_id),
+            )
+        }
+        "spectrum.load.ssa-generic" => {
+            let state_clone = state.clone();
+            let oid = req.object_id.clone();
+            let scale = req.scale.clone();
+            let suite = req.suite.clone();
+            let b_kpc = req.impact_b_kpc.unwrap_or(45.0).max(0.0);
+            let redshift = req.redshift.unwrap_or(0.0);
+            let obj_label = obj_name.clone();
+            let (fits_bytes, fname) = tokio::task::spawn_blocking(move || {
+                let loaded = resolve_active_or_object_snapshot(
+                    &state_clone,
+                    oid.as_deref(),
+                    scale.as_deref(),
+                    suite.as_deref(),
+                );
+                let half_box = (loaded.snapshot.meta.box_size_kpc * 0.5).max(10.0);
+                let ray = RaySpec {
+                    origin_kpc: [-half_box, b_kpc.min(half_box * 0.9), 0.0],
+                    direction: [1.0, 0.0, 0.0],
+                    length_kpc: 2.0 * half_box,
+                    step_kpc: None,
+                    num_samples: None,
+                    redshift: Some(redshift),
+                };
+                let ray_res = loaded.index.cast_ray(&loaded.snapshot, &ray);
+                let spectra = synthesize_all_16_ions(&ray_res.samples, &SynthesisConfig::default());
+                let spec = spectra
+                    .iter()
+                    .find(|s| s.name == "OVI")
+                    .or_else(|| spectra.first());
+                let bytes = if let Some(sp) = spec {
+                    let meta = SpectrumExportMeta {
+                        object: obj_label.clone(),
+                        ion: sp.label.clone(),
+                        lambda_rest_a: sp.lambda_a,
+                        redshift,
+                        resolving_power: 18_000.0,
+                        snr: 25.0,
+                    };
+                    write_spectrum_fits_1d(
+                        &sp.velocity_kms,
+                        &sp.flux_observed,
+                        &sp.flux_err,
+                        &sp.tau,
+                        &meta,
+                    )
+                    .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let slug = sanitize_filename_slug(&obj_label);
+                (bytes, format!("cgs-{slug}-spectrum.fits"))
+            })
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("1D FITS spectrum staging failed: {e}")))?;
+
+            let asset_id = state
+                .vo_staged
+                .write()
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Staged store lock error".into()))?
+                .insert("application/fits", fname.clone(), fits_bytes);
+            (
+                Some(format!("{base_url}/api/vo/temp/{asset_id}.fits")),
+                Some(fname),
+                Some(asset_id),
+            )
+        }
+        _ => (None, None, None),
+    };
+
+    // Connect to local SAMP hub, register, declareMetadata, notifyAll, and unregister cleanly
+    let (_path, lockfile) = match load_local_samp_lockfile(lockfile_override) {
+        Ok(v) => v,
+        Err(msg) => {
+            return Ok(SampBroadcastResponse {
+                ok: false,
+                hub_detected: false,
+                mtype,
+                staged_url,
+                filename,
+                hub_url: None,
+                recipients_notified: 0,
+                status_message: msg,
+            });
+        }
+    };
+
+    let reg = match samp_xmlrpc_post(
+        &state.http_client,
+        &lockfile.hub_xmlrpc_url,
+        "samp.hub.register",
+        &[XmlRpcValue::String(lockfile.secret.clone())],
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => {
+            return Ok(SampBroadcastResponse {
+                ok: false,
+                hub_detected: false,
+                mtype,
+                staged_url,
+                filename,
+                hub_url: Some(lockfile.hub_xmlrpc_url),
+                recipients_notified: 0,
+                status_message: SAMP_OFFLINE_MSG.to_string(),
+            });
+        }
+    };
+
+    let priv_key = reg
+        .as_struct()
+        .and_then(|m| m.get("samp.private-key"))
+        .and_then(XmlRpcValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    if priv_key.is_empty() {
+        return Ok(SampBroadcastResponse {
+            ok: false,
+            hub_detected: true,
+            mtype,
+            staged_url,
+            filename,
+            hub_url: Some(lockfile.hub_xmlrpc_url),
+            recipients_notified: 0,
+            status_message: "SAMP hub registration did not return samp.private-key".to_string(),
+        });
+    }
+
+    let mut meta = BTreeMap::new();
+    meta.insert("samp.name".into(), XmlRpcValue::String("Cosmic Gas Studio".into()));
+    meta.insert(
+        "samp.description.text".into(),
+        XmlRpcValue::String(format!("Cosmic Gas Studio v{ENGINE_VERSION} VO Bridge")),
+    );
+    let _ = samp_xmlrpc_post(
+        &state.http_client,
+        &lockfile.hub_xmlrpc_url,
+        "samp.hub.declareMetadata",
+        &[XmlRpcValue::String(priv_key.clone()), XmlRpcValue::Struct(meta)],
+    )
+    .await;
+
+    let samp_msg = build_samp_message(
+        &mtype,
+        staged_url.as_deref(),
+        &display_name,
+        table_id.as_deref(),
+        req.ra_deg,
+        req.dec_deg,
+    );
+
+    let notify_res = samp_xmlrpc_post(
+        &state.http_client,
+        &lockfile.hub_xmlrpc_url,
+        "samp.hub.notifyAll",
+        &[XmlRpcValue::String(priv_key.clone()), samp_msg],
+    )
+    .await;
+
+    // Always cleanly unregister after broadcast
+    let _ = samp_xmlrpc_post(
+        &state.http_client,
+        &lockfile.hub_xmlrpc_url,
+        "samp.hub.unregister",
+        &[XmlRpcValue::String(priv_key)],
+    )
+    .await;
+
+    match notify_res {
+        Ok(val) => {
+            let recipients = val.as_array().map(|a| a.len()).unwrap_or(1);
+            Ok(SampBroadcastResponse {
+                ok: true,
+                hub_detected: true,
+                mtype: mtype.clone(),
+                staged_url,
+                filename,
+                hub_url: Some(lockfile.hub_xmlrpc_url),
+                recipients_notified: recipients,
+                status_message: format!(
+                    "Broadcasted {mtype} to local SAMP Hub ({recipients} recipient(s) notified)"
+                ),
+            })
+        }
+        Err(err) => Ok(SampBroadcastResponse {
+            ok: false,
+            hub_detected: true,
+            mtype,
+            staged_url,
+            filename,
+            hub_url: Some(lockfile.hub_xmlrpc_url),
+            recipients_notified: 0,
+            status_message: format!("SAMP broadcast error: {err}"),
+        }),
+    }
+}
+
+/// `POST /api/vo/samp/broadcast` (and `/api/samp/broadcast`)
+pub async fn vo_samp_broadcast_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SampBroadcastRequest>,
+) -> Response {
+    let base_url = resolve_loopback_base_url(&headers);
+    match execute_samp_broadcast(&state, &base_url, req, None).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "ok": false, "error": msg }))).into_response(),
+    }
+}
+
+/// `GET /api/vo/samp/staged/{id}` (and `/api/vo/temp/{id}`) — Serves temporary VOTable/FITS blobs to TOPCAT/Aladin/DS9.
+pub async fn vo_samp_staged_handler(
+    State(state): State<AppState>,
+    AxumPath(raw_id): AxumPath<String>,
+) -> Response {
+    let lookup_id = raw_id
+        .strip_suffix(".vot")
+        .or_else(|| raw_id.strip_suffix(".fits"))
+        .or_else(|| raw_id.strip_suffix(".xml"))
+        .unwrap_or(&raw_id);
+    let asset = state
+        .vo_staged
+        .read()
+        .ok()
+        .and_then(|store| store.get(lookup_id));
+
+    match asset {
+        Some(a) => {
+            let mut headers = HeaderMap::new();
+            if let Ok(ct) = HeaderValue::from_str(&a.content_type) {
+                headers.insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(cd) = HeaderValue::from_str(&format!("inline; filename=\"{}\"", a.filename)) {
+                headers.insert(header::CONTENT_DISPOSITION, cd);
+            }
+            (StatusCode::OK, headers, a.bytes).into_response()
+        }
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Staged VO asset '{raw_id}' not found or expired") })),
+        )
+            .into_response(),
+    }
+}
+
+// ============================================================================
+// Reproducible `.cgs.json` Session Bundles & Auto-BibTeX Endpoints
+// ============================================================================
+
+/// `POST /api/vo/session/export` (and `/api/session/bundle`)
+pub async fn vo_session_export_handler(Json(state_payload): Json<SessionStatePayload>) -> Response {
+    let bundle = export_session_bundle(state_payload, now_utc_iso8601());
+    Json(bundle).into_response()
+}
+
+/// `POST /api/vo/session/validate`
+pub async fn vo_session_validate_handler(Json(raw_bundle): Json<Value>) -> Response {
+    let report = validate_session_bundle(&raw_bundle);
+    Json(report).into_response()
+}
+
+/// `POST /api/vo/citations` (and `/api/session/bibtex`)
+pub async fn vo_citations_handler(Json(ctx): Json<CitationContext>) -> Response {
+    let bundle = generate_citations(&ctx);
+    Json(bundle).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_router;
+    use axum::{body::Body, http::Request, routing::post, Router};
+    use cgs_core::vo_interop::{
+        build_xmlrpc_response, parse_votable_xml, CgsSessionBundleV1, CitationsBundle,
+        SessionCameraState, SessionInstrumentState, SessionSightlineState, SessionValidationReport,
+    };
+    use http_body_util::BodyExt;
+    use std::sync::Mutex;
+    use tower::ServiceExt;
+
+    fn test_state() -> AppState {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-vo-test-{}",
+            STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        AppState::new(&tmp, &tmp)
+    }
+
+    #[tokio::test]
+    async fn api_votable_components_and_radial_profiles_return_valid_xml() {
+        let app = build_router(test_state());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/vo/votable")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "kind": "components",
+                    "object_name": "TNG50-1 #472",
+                    "suite": "TNG50-1",
+                    "impact_b_kpc": 55.0
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(ct.contains("application/x-votable+xml"));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let xml = String::from_utf8(body.to_vec()).unwrap();
+        let parsed = parse_votable_xml(&xml).expect("valid VOTable 1.4 XML");
+        assert!(!parsed.rows.is_empty());
+        assert!(parsed.fields.iter().any(|f| f.ucd.as_deref() == Some("phys.columnDensity")));
+
+        // Radial profiles JSON mode
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/vo/votable")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "kind": "radial_profiles",
+                    "response_format": "json",
+                    "object_name": "TNG50-1 #472",
+                    "n_bins": 12
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp2 = app.clone().oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let json: Value = serde_json::from_slice(&resp2.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(json["row_count"].as_u64().unwrap() >= 6);
+        assert!(json["xml"].as_str().unwrap().contains("<VOTABLE version=\"1.4\""));
+
+        // Absorber summary JSON mode
+        let req3 = Request::builder()
+            .method("POST")
+            .uri("/api/vo/votable")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "kind": "absorber_summary",
+                    "response_format": "json",
+                    "object_name": "TNG50-1 #472",
+                    "suite": "TNG50-1",
+                    "impact_b_kpc": 55.0
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp3 = app.oneshot(req3).await.unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let json3: Value = serde_json::from_slice(&resp3.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(json3["row_count"].as_u64().unwrap() >= 12);
+        assert!(json3["xml"].as_str().unwrap().contains("cgs_absorber_summary"));
+    }
+
+    #[tokio::test]
+    async fn api_session_export_validate_and_citations_round_trip() {
+        let app = build_router(test_state());
+
+        let state_payload = SessionStatePayload {
+            scale: "CGM".into(),
+            object_id: "cgm-488530".into(),
+            galaxy_label: "TNG50-1 #488530".into(),
+            suite: "TNG50-1".into(),
+            snapshot_source: Some("rust-object:cgm-488530".into()),
+            redshift: 0.25,
+            r200c_kpc: Some(215.0),
+            active_field: "OVI".into(),
+            render_mode: "absorption".into(),
+            active_emission_line: Some("OVI_1032".into()),
+            theme: "dark".into(),
+            layout_mode: "split".into(),
+            active_tab: "spectra".into(),
+            camera: SessionCameraState::default(),
+            sightline: SessionSightlineState::default(),
+            instrument: SessionInstrumentState::default(),
+            layers: serde_json::json!({ "gas": true }),
+            transfer: serde_json::json!({ "preset": "thor" }),
+            active_overlays: vec!["COS-Halos".into()],
+            active_modules: vec!["radial".into()],
+            filters: serde_json::json!({}),
+            favorites: vec![],
+            extra: BTreeMap::new(),
+        };
+
+        let export_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/session/export")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&state_payload).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_resp.status(), StatusCode::OK);
+        let bundle: CgsSessionBundleV1 = serde_json::from_slice(
+            &export_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(bundle.schema_version, 1);
+        assert_eq!(bundle.sha256_fingerprint.len(), 64);
+
+        let val_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/session/validate")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&bundle).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_resp.status(), StatusCode::OK);
+        let report: SessionValidationReport = serde_json::from_slice(
+            &val_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(report.valid);
+        assert!(report.integrity_verified);
+
+        let bib_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/vo/citations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "suite": "TNG50-1",
+                            "galaxy_label": "TNG50-1 #488530",
+                            "cloudy_model": "c17-fg11",
+                            "active_overlays": ["COS-Halos"],
+                            "include_vo_interop": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bib_resp.status(), StatusCode::OK);
+        let cites: CitationsBundle = serde_json::from_slice(
+            &bib_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(cites.bibtex.contains("@ARTICLE{Pillepich2018"));
+        assert!(cites.bibtex.contains("@ARTICLE{Tumlinson2013"));
+        assert!(!cites.bibtex.contains("@ARTICLE{Hopkins2018"));
+    }
+
+    #[tokio::test]
+    async fn mock_samp_hub_register_broadcast_and_unregister() {
+        let log: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let log_hub = Arc::clone(&log);
+
+        let mock_hub = Router::new().route(
+            "/xmlrpc",
+            post(move |body: String| {
+                let log_ref = Arc::clone(&log_hub);
+                async move {
+                    let resp_val = if body.contains("samp.hub.register") {
+                        log_ref.lock().unwrap().push("register".into());
+                        let mut m = BTreeMap::new();
+                        m.insert("samp.private-key".into(), XmlRpcValue::String("mock-priv-99".into()));
+                        m.insert("samp.hub-id".into(), XmlRpcValue::String("hub-0".into()));
+                        m.insert("samp.self-id".into(), XmlRpcValue::String("cgs-client".into()));
+                        XmlRpcValue::Struct(m)
+                    } else if body.contains("samp.hub.declareMetadata") {
+                        log_ref.lock().unwrap().push("declareMetadata".into());
+                        XmlRpcValue::String("ok".into())
+                    } else if body.contains("samp.hub.getRegisteredClients") {
+                        log_ref.lock().unwrap().push("getRegisteredClients".into());
+                        XmlRpcValue::Array(vec![
+                            XmlRpcValue::String("cgs-client".into()),
+                            XmlRpcValue::String("topcat-1".into()),
+                        ])
+                    } else if body.contains("samp.hub.getMetadata") {
+                        log_ref.lock().unwrap().push("getMetadata".into());
+                        let mut m = BTreeMap::new();
+                        m.insert("samp.name".into(), XmlRpcValue::String("TOPCAT".into()));
+                        m.insert(
+                            "samp.description.text".into(),
+                            XmlRpcValue::String("Tool for OPerations on Catalogues And Tables".into()),
+                        );
+                        XmlRpcValue::Struct(m)
+                    } else if body.contains("samp.hub.notifyAll") {
+                        let tag = if body.contains("table.load.votable") {
+                            "notifyAll:table.load.votable"
+                        } else if body.contains("image.load.fits") {
+                            "notifyAll:image.load.fits"
+                        } else {
+                            "notifyAll:other"
+                        };
+                        log_ref.lock().unwrap().push(tag.into());
+                        XmlRpcValue::Array(vec![XmlRpcValue::String("topcat-1".into())])
+                    } else if body.contains("samp.hub.unregister") {
+                        log_ref.lock().unwrap().push("unregister".into());
+                        XmlRpcValue::String("ok".into())
+                    } else {
+                        XmlRpcValue::String("unknown".into())
+                    };
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/xml")],
+                        build_xmlrpc_response(&resp_val),
+                    )
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_hub).await;
+        });
+
+        let lockfile_path = std::env::temp_dir().join(format!(
+            "cgs-mock-samp-{}.samp",
+            STAGED_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(
+            &lockfile_path,
+            format!(
+                "samp.secret=test-secret-42\nsamp.hub.xmlrpc.url=http://127.0.0.1:{}/xmlrpc\nsamp.profile.version=1.3\n",
+                addr.port()
+            ),
+        )
+        .unwrap();
+
+        let state = test_state();
+
+        // 1. Probe status against mock hub
+        let status = probe_samp_hub_with_lockfile(&state.http_client, Some(&lockfile_path)).await;
+        assert!(status.hub_detected);
+        assert!(status.connected);
+        assert_eq!(status.peers.len(), 1);
+        assert_eq!(status.peers[0].name, "TOPCAT");
+
+        // 2. Broadcast VOTable (`table.load.votable`)
+        let b1 = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "table.load.votable".into(),
+                votable_kind: "components".into(),
+                votable_xml: None,
+                name: Some("TNG50 Voigt".into()),
+                object_id: None,
+                object_name: Some("TNG50-1 #472".into()),
+                scale: Some("CGM".into()),
+                suite: Some("TNG50-1".into()),
+                redshift: Some(0.0),
+                impact_b_kpc: Some(50.0),
+                components: None,
+                catalog_rows: None,
+                map_kind: None,
+                ra_deg: None,
+                dec_deg: None,
+            },
+            Some(&lockfile_path),
+        )
+        .await
+        .expect("broadcast votable");
+        assert!(b1.ok);
+        assert_eq!(b1.recipients_notified, 1);
+        let staged_path = b1
+            .staged_url
+            .as_deref()
+            .unwrap()
+            .strip_prefix("http://127.0.0.1:19041")
+            .unwrap()
+            .to_string();
+        assert!(staged_path.starts_with("/api/vo/temp/") && staged_path.ends_with(".vot"));
+
+        // Verify staged VOTable is actually served by router!
+        let app = build_router(state.clone());
+        let staged_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(&staged_path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(staged_resp.status(), StatusCode::OK);
+        let staged_xml = String::from_utf8(
+            staged_resp.into_body().collect().await.unwrap().to_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(staged_xml.contains("<VOTABLE version=\"1.4\""));
+
+        // 3. Broadcast 2D FITS (`image.load.fits`)
+        let b2 = execute_samp_broadcast(
+            &state,
+            "http://127.0.0.1:19041",
+            SampBroadcastRequest {
+                mtype: "image.load.fits".into(),
+                votable_kind: "components".into(),
+                votable_xml: None,
+                name: Some("X-Ray SB Map".into()),
+                object_id: None,
+                object_name: Some("TNG50-1 #472".into()),
+                scale: Some("CGM".into()),
+                suite: Some("TNG50-1".into()),
+                redshift: Some(0.0),
+                impact_b_kpc: None,
+                components: None,
+                catalog_rows: None,
+                map_kind: Some("xray_sb".into()),
+                ra_deg: None,
+                dec_deg: None,
+            },
+            Some(&lockfile_path),
+        )
+        .await
+        .expect("broadcast fits");
+        assert!(b2.ok);
+        assert!(b2.staged_url.is_some());
+
+        let calls = log.lock().unwrap().clone();
+        assert!(calls.contains(&"register".to_string()));
+        assert!(calls.contains(&"declareMetadata".to_string()));
+        assert!(calls.contains(&"notifyAll:table.load.votable".to_string()));
+        assert!(calls.contains(&"notifyAll:image.load.fits".to_string()));
+        assert!(calls.contains(&"unregister".to_string()));
+
+        let _ = std::fs::remove_file(&lockfile_path);
+        hub_handle.abort();
+    }
+}
