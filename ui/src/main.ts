@@ -49,6 +49,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
@@ -930,6 +931,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openStarforgeGmc = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
@@ -999,6 +1001,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
@@ -1128,6 +1131,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const starforgeGmcModal = new StarforgeGmcModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const cosmicRaysModal = new CosmicRaysModal({
@@ -1813,6 +1819,10 @@ function bootstrap(): void {
         case 'merger_history':
           openMergerHistory();
           return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
+        case 'starforge':
+        case 'starforge_gmc':
+          openStarforgeGmc();
+          return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }
@@ -2373,6 +2383,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'starforgeGmc',
+    el: starforgeGmcModal.el,
+    isOpen: () => starforgeGmcModal.isOpen(),
+    close: (opts) => starforgeGmcModal.close(opts),
+  });
+  modalManager.register({
     id: 'cosmicRays',
     el: cosmicRaysModal.el,
     isOpen: () => cosmicRaysModal.isOpen(),
@@ -2497,6 +2513,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openStarforgeGmc = () => {
+    modalManager.open('starforgeGmc', () => starforgeGmcModal.open());
   };
 
   openCosmicRays = () => {
@@ -3228,6 +3248,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
@@ -3544,6 +3565,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    starforgeGmcModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,

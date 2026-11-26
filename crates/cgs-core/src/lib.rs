@@ -62,6 +62,7 @@ pub mod roi;
 pub mod selection;
 pub mod shocks;
 pub mod snapshot;
+pub mod starforge_gmc;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
@@ -349,6 +350,19 @@ pub use shocks::{
     DetectedXrayCavity, RpsAnalysisRequest, RpsAnalysisResult, RpsRadialBin, ShockAnalysisRequest,
     ShockAnalysisResult, ShockSpectrumBin, SyntheticCavitySpec, XrayCavityRequest,
     XrayCavityResult,
+};
+pub use starforge_gmc::{
+    analyze_starforge_gmc, au_to_pc, builtin_starforge_presets, chabrier2005_pdf,
+    chabrier2005_unnorm, compute_npdf_analysis, crossing_time_myr,
+    default_starforge_schema_inspection, find_starforge_preset, format_gmc_length,
+    format_starforge_apj_latex, format_starforge_bibtex, format_starforge_csv, freefall_time_myr,
+    inspect_starforge_schema, jeans_mass_msun, kroupa2001_pdf, kroupa2001_unnorm,
+    ks_test_against_imf, molecular_sound_speed_kms, pc_to_au, sigma_1d_from_virial,
+    starforge_data_guide, starforge_scale_ladder, virial_parameter, FeedbackBudget,
+    FeedbackChannel, GmcColumnMap, ImfAnalysis, ImfBin, NpdfAnalysis, NpdfBin, ProtostarStage,
+    ScaleLadderTier, SfeTimePoint, StarforgeAnalyzeRequest, StarforgeAnalyzeResult,
+    StarforgeCloudPreset, StarforgeDataGuide, StarforgePresetId, StarforgeSchemaInspection,
+    StarforgeSinkParticle, VirialStateSummary, G_PC_KMS2_PER_MSUN, PC_TO_AU,
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
