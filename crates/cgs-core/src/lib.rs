@@ -42,6 +42,7 @@ pub mod profiles;
 pub mod projections;
 pub mod radio;
 pub mod raycast;
+pub mod regions;
 pub mod roi;
 pub mod selection;
 pub mod shocks;
@@ -50,6 +51,7 @@ pub mod stretch;
 pub mod survey;
 pub mod timeseries;
 pub mod voigt;
+pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
@@ -151,6 +153,12 @@ pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,
     MAX_LOS_SAMPLES,
 };
+pub use regions::{
+    compute_region_stats, compute_region_stats_f32, extract_pv_slice, format_ds9_regions,
+    parse_ds9_regions, planck18_angular_diameter_distance_mpc, wcs_kpc_per_arcsec,
+    wcs_kpc_per_arcsec_or_distance, wcs_scale_info, Ds9RegionFile, PvSliceResult, PvSlit,
+    RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
+};
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
@@ -198,8 +206,9 @@ pub use snapshot::{
     CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
 };
 pub use stretch::{
-    asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
-    zscale_limits, StretchMode,
+    apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
+    minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
+    sqrt_stretch, zscale_limits, StretchMode,
 };
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
@@ -219,6 +228,15 @@ pub use voigt::{
     synthesize_all_16_ions_scalar, synthesize_ion_spectrum, synthesize_ion_spectrum_scalar,
     voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
     VoigtComponent, VoigtFitResult,
+};
+pub use voigt_fit::{
+    build_demo_spectrum, compute_aod_profile, decode_base64, evaluate_voigt_transition_flux,
+    fit_voigt_lm, format_voigt_apj_latex, format_voigt_csv, identify_lines_at_wavelength,
+    lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
+    parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,
+    AtomicLineEntry, ContinuumNode, ContinuumNormResult, FittedVoigtComponent, LineIdMatch,
+    ParsedDoubletPartner, ParsedObservedSpectrum, TransitionFitOutput, TransitionSpectrumInput,
+    VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,

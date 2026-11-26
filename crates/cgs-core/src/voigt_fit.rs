@@ -1,0 +1,3894 @@
+//! Jdaviz / Specviz-Grade Interactive Voigt Fitting Lab Engine (`voigt_fit`):
+//!
+//! 1. **Offline Rest-Wavelength Atomic Line-ID Catalog** (`LINE_ID_CATALOG`, 54 UV/EUV/Optical/X-ray
+//!    absorption & emission transitions with Morton 2003 / NIST / Cashman+17 $\lambda_0$, $f_{\rm osc}$,
+//!    $\gamma$, $m_{\rm amu}$, and doublet pairings) + instant redshift/line-ID matcher.
+//! 2. **Damped Levenberg-Marquardt Multi-Component & Joint-Multiplet Voigt Fitter** (`fit_voigt_lm`):
+//!    - Supports 1..=8 Voigt components `(v_c, log10_N, b)` with per-parameter `fix_*` and
+//!      component `tie_v_to` / `tie_b_to` constraints.
+//!    - Joint doublet / Lyman-series simultaneous fitting sharing `(v_c, log10_N, b)` across
+//!      multiple transitions to break optical-depth saturation degeneracy.
+//!    - Exact 4-wide SIMD FP64 Weideman Faddeeva kernel (`crate::voigt::voigt_profile_slice`) +
+//!      configurable Gaussian LSF convolution ($R = \lambda / \mathrm{FWHM}$).
+//!    - Central-difference Jacobian $J$, adaptive damped LM updates, physical parameter bounds,
+//!      and true Jacobian covariance $\mathrm{Cov} = (J^T W J)^{-1} \cdot \max(1, \chi^2_\nu)$
+//!      yielding exact $1\sigma$ uncertainties, $\chi^2_\nu$, AIC, and BIC.
+//! 3. **Savage & Sembach (1991) Apparent Optical Depth $N_a(v)$ Saturation Diagnostic**
+//!    (`compute_aod_profile`): exact $\tau_a(v)$, $N_a(v)$, integrated $\log_{10} N_a \pm \sigma$,
+//!    and strong-vs-weak doublet hidden unresolved saturation detection.
+//! 4. **Real Observed 1D Spectrum Importer** (`parse_observed_spectrum`): parses ASCII / CSV / TSV /
+//!    VPFIT / linetools tables and 1D FITS (`NAXIS=1`, `NAXIS=2` multi-row, and `BINTABLE`
+//!    including HST/COS `x1d` vector cells), plus monotone cubic Hermite (PCHIP) continuum spline
+//!    normalization (`normalize_continuum_nodes`).
+//! 5. **Built-in Benchmark Doublet Spectra** (`build_demo_spectrum`: HST/COS O VI 1032+1038 &
+//!    Keck/HIRES Mg II 2796+2803) and **ApJ LaTeX `deluxetable`** / **CSV** exporters.
+
+use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
+use crate::kinematics::{AOD_CONST, C_KMS};
+use crate::voigt::{apply_photon_noise, convolve_lsf, voigt_profile_slice};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::fmt::Write as FmtWrite;
+
+/// Exact classical Voigt prefactor: $\sqrt{\pi} e^2 / (m_e c)\;[\mathrm{cm^2\,s^{-1}}]$.
+const SQRT_PI_E2_OVER_MEC: f64 = 0.014_973_585_06;
+
+/// Minimum allowed flux floor when evaluating $\tau_a(v) = -\ln(\max(F, F_{\rm floor}))$.
+const AOD_FLUX_FLOOR: f64 = 0.005;
+
+/// Physical bounds for fitted Voigt parameters.
+pub const V_BOUND_MARGIN_KMS: f64 = 80.0;
+pub const LOG_N_MIN: f64 = 10.0;
+pub const LOG_N_MAX: f64 = 22.5;
+pub const B_KMS_MIN: f64 = 1.0;
+pub const B_KMS_MAX: f64 = 250.0;
+pub const MAX_VOIGT_COMPONENTS: usize = 8;
+
+// ============================================================================
+// 1. Offline Rest-Wavelength Atomic Line-ID Catalog (54 transitions)
+// ============================================================================
+
+/// Atomic line transition metadata for absorption & emission line identification and Voigt fitting.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct AtomicLineEntry {
+    pub id: &'static str,
+    pub ion: &'static str,
+    pub label: &'static str,
+    pub band: &'static str,
+    pub lambda_rest_a: f64,
+    pub f_osc: f64,
+    pub gamma_s: f64,
+    pub mass_amu: f64,
+    pub doublet_partner: Option<&'static str>,
+    pub is_emission: bool,
+}
+
+/// Offline catalog of 54 canonical UV / EUV / Optical / X-ray absorption & emission lines
+/// (Morton 2003, Cashman+17, Verner+96, NIST ASD).
+pub const LINE_ID_CATALOG: &[AtomicLineEntry] = &[
+    // --- Hydrogen Lyman series (FUV / EUV) ---
+    AtomicLineEntry {
+        id: "HI_1216",
+        ion: "H I",
+        label: "H I Lyα 1215.67",
+        band: "UV",
+        lambda_rest_a: 1215.6701,
+        f_osc: 0.4164,
+        gamma_s: 6.265e8,
+        mass_amu: 1.008,
+        doublet_partner: Some("HI_1026"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "HI_1026",
+        ion: "H I",
+        label: "H I Lyβ 1025.72",
+        band: "UV",
+        lambda_rest_a: 1025.7223,
+        f_osc: 0.07912,
+        gamma_s: 1.897e8,
+        mass_amu: 1.008,
+        doublet_partner: Some("HI_1216"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "HI_973",
+        ion: "H I",
+        label: "H I Lyγ 972.54",
+        band: "UV",
+        lambda_rest_a: 972.5368,
+        f_osc: 0.02900,
+        gamma_s: 8.127e7,
+        mass_amu: 1.008,
+        doublet_partner: Some("HI_1026"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "HI_950",
+        ion: "H I",
+        label: "H I Lyδ 949.74",
+        band: "UV",
+        lambda_rest_a: 949.7431,
+        f_osc: 0.01394,
+        gamma_s: 4.204e7,
+        mass_amu: 1.008,
+        doublet_partner: Some("HI_973"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "HI_938",
+        ion: "H I",
+        label: "H I Lyε 937.80",
+        band: "UV",
+        lambda_rest_a: 937.8035,
+        f_osc: 0.007799,
+        gamma_s: 2.450e7,
+        mass_amu: 1.008,
+        doublet_partner: Some("HI_950"),
+        is_emission: false,
+    },
+    // --- O VI Doublet ---
+    AtomicLineEntry {
+        id: "OVI_1032",
+        ion: "O VI",
+        label: "O VI 1031.93",
+        band: "UV",
+        lambda_rest_a: 1031.9261,
+        f_osc: 0.1325,
+        gamma_s: 4.149e8,
+        mass_amu: 15.999,
+        doublet_partner: Some("OVI_1038"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "OVI_1038",
+        ion: "O VI",
+        label: "O VI 1037.62",
+        band: "UV",
+        lambda_rest_a: 1037.6167,
+        f_osc: 0.06580,
+        gamma_s: 4.076e8,
+        mass_amu: 15.999,
+        doublet_partner: Some("OVI_1032"),
+        is_emission: false,
+    },
+    // --- C IV Doublet ---
+    AtomicLineEntry {
+        id: "CIV_1548",
+        ion: "C IV",
+        label: "C IV 1548.20",
+        band: "UV",
+        lambda_rest_a: 1548.2040,
+        f_osc: 0.1899,
+        gamma_s: 2.643e8,
+        mass_amu: 12.011,
+        doublet_partner: Some("CIV_1551"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "CIV_1551",
+        ion: "C IV",
+        label: "C IV 1550.78",
+        band: "UV",
+        lambda_rest_a: 1550.7785,
+        f_osc: 0.09475,
+        gamma_s: 2.628e8,
+        mass_amu: 12.011,
+        doublet_partner: Some("CIV_1548"),
+        is_emission: false,
+    },
+    // --- Mg II Doublet ---
+    AtomicLineEntry {
+        id: "MgII_2796",
+        ion: "Mg II",
+        label: "Mg II 2796.35",
+        band: "UV",
+        lambda_rest_a: 2796.3543,
+        f_osc: 0.6155,
+        gamma_s: 2.625e8,
+        mass_amu: 24.305,
+        doublet_partner: Some("MgII_2803"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "MgII_2803",
+        ion: "Mg II",
+        label: "Mg II 2803.53",
+        band: "UV",
+        lambda_rest_a: 2803.5315,
+        f_osc: 0.3058,
+        gamma_s: 2.595e8,
+        mass_amu: 24.305,
+        doublet_partner: Some("MgII_2796"),
+        is_emission: false,
+    },
+    // --- Si IV Doublet ---
+    AtomicLineEntry {
+        id: "SiIV_1394",
+        ion: "Si IV",
+        label: "Si IV 1393.76",
+        band: "UV",
+        lambda_rest_a: 1393.7602,
+        f_osc: 0.513,
+        gamma_s: 8.80e8,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiIV_1403"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiIV_1403",
+        ion: "Si IV",
+        label: "Si IV 1402.77",
+        band: "UV",
+        lambda_rest_a: 1402.7729,
+        f_osc: 0.254,
+        gamma_s: 8.63e8,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiIV_1394"),
+        is_emission: false,
+    },
+    // --- N V Doublet ---
+    AtomicLineEntry {
+        id: "NV_1239",
+        ion: "N V",
+        label: "N V 1238.82",
+        band: "UV",
+        lambda_rest_a: 1238.821,
+        f_osc: 0.1560,
+        gamma_s: 3.40e8,
+        mass_amu: 14.007,
+        doublet_partner: Some("NV_1243"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NV_1243",
+        ion: "N V",
+        label: "N V 1242.80",
+        band: "UV",
+        lambda_rest_a: 1242.804,
+        f_osc: 0.07770,
+        gamma_s: 3.37e8,
+        mass_amu: 14.007,
+        doublet_partner: Some("NV_1239"),
+        is_emission: false,
+    },
+    // --- Ne VIII & Mg X EUV Doublets ---
+    AtomicLineEntry {
+        id: "NeVIII_770",
+        ion: "Ne VIII",
+        label: "Ne VIII 770.41",
+        band: "EUV",
+        lambda_rest_a: 770.409,
+        f_osc: 0.103,
+        gamma_s: 5.79e8,
+        mass_amu: 20.180,
+        doublet_partner: Some("NeVIII_780"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NeVIII_780",
+        ion: "Ne VIII",
+        label: "Ne VIII 780.32",
+        band: "EUV",
+        lambda_rest_a: 780.324,
+        f_osc: 0.0505,
+        gamma_s: 5.57e8,
+        mass_amu: 20.180,
+        doublet_partner: Some("NeVIII_770"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "MgX_610",
+        ion: "Mg X",
+        label: "Mg X 609.79",
+        band: "EUV",
+        lambda_rest_a: 609.793,
+        f_osc: 0.0842,
+        gamma_s: 7.57e8,
+        mass_amu: 24.305,
+        doublet_partner: Some("MgX_625"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "MgX_625",
+        ion: "Mg X",
+        label: "Mg X 624.94",
+        band: "EUV",
+        lambda_rest_a: 624.941,
+        f_osc: 0.0410,
+        gamma_s: 7.03e8,
+        mass_amu: 24.305,
+        doublet_partner: Some("MgX_610"),
+        is_emission: false,
+    },
+    // --- Low / Intermediate Metal UV Lines ---
+    AtomicLineEntry {
+        id: "CII_1335",
+        ion: "C II",
+        label: "C II 1334.53",
+        band: "UV",
+        lambda_rest_a: 1334.5323,
+        f_osc: 0.1278,
+        gamma_s: 2.88e8,
+        mass_amu: 12.011,
+        doublet_partner: Some("CII_1036"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "CII_1036",
+        ion: "C II",
+        label: "C II 1036.34",
+        band: "UV",
+        lambda_rest_a: 1036.3367,
+        f_osc: 0.1180,
+        gamma_s: 7.71e8,
+        mass_amu: 12.011,
+        doublet_partner: Some("CII_1335"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "CIII_977",
+        ion: "C III",
+        label: "C III 977.02",
+        band: "UV",
+        lambda_rest_a: 977.0201,
+        f_osc: 0.7570,
+        gamma_s: 1.77e9,
+        mass_amu: 12.011,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiII_1260",
+        ion: "Si II",
+        label: "Si II 1260.42",
+        band: "UV",
+        lambda_rest_a: 1260.4221,
+        f_osc: 1.22,
+        gamma_s: 2.57e9,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiII_1193"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiII_1193",
+        ion: "Si II",
+        label: "Si II 1193.29",
+        band: "UV",
+        lambda_rest_a: 1193.2897,
+        f_osc: 0.575,
+        gamma_s: 2.69e9,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiII_1260"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiII_1190",
+        ion: "Si II",
+        label: "Si II 1190.42",
+        band: "UV",
+        lambda_rest_a: 1190.4158,
+        f_osc: 0.277,
+        gamma_s: 6.53e8,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiII_1260"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiII_1527",
+        ion: "Si II",
+        label: "Si II 1526.71",
+        band: "UV",
+        lambda_rest_a: 1526.7070,
+        f_osc: 0.133,
+        gamma_s: 3.81e8,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiII_1260"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiII_1808",
+        ion: "Si II",
+        label: "Si II 1808.01",
+        band: "UV",
+        lambda_rest_a: 1808.0129,
+        f_osc: 0.00208,
+        gamma_s: 4.24e6,
+        mass_amu: 28.085,
+        doublet_partner: Some("SiII_1260"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "SiIII_1206",
+        ion: "Si III",
+        label: "Si III 1206.50",
+        band: "UV",
+        lambda_rest_a: 1206.500,
+        f_osc: 1.67,
+        gamma_s: 2.55e9,
+        mass_amu: 28.085,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "OI_1302",
+        ion: "O I",
+        label: "O I 1302.17",
+        band: "UV",
+        lambda_rest_a: 1302.1685,
+        f_osc: 0.0480,
+        gamma_s: 5.65e8,
+        mass_amu: 15.999,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NII_1084",
+        ion: "N II",
+        label: "N II 1083.99",
+        band: "UV",
+        lambda_rest_a: 1083.9937,
+        f_osc: 0.111,
+        gamma_s: 3.18e8,
+        mass_amu: 14.007,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NIII_990",
+        ion: "N III",
+        label: "N III 989.80",
+        band: "UV",
+        lambda_rest_a: 989.799,
+        f_osc: 0.123,
+        gamma_s: 4.19e8,
+        mass_amu: 14.007,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "AlII_1671",
+        ion: "Al II",
+        label: "Al II 1670.79",
+        band: "UV",
+        lambda_rest_a: 1670.7886,
+        f_osc: 1.74,
+        gamma_s: 1.41e9,
+        mass_amu: 26.982,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "AlIII_1855",
+        ion: "Al III",
+        label: "Al III 1854.72",
+        band: "UV",
+        lambda_rest_a: 1854.7183,
+        f_osc: 0.559,
+        gamma_s: 5.42e8,
+        mass_amu: 26.982,
+        doublet_partner: Some("AlIII_1863"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "AlIII_1863",
+        ion: "Al III",
+        label: "Al III 1862.79",
+        band: "UV",
+        lambda_rest_a: 1862.7910,
+        f_osc: 0.278,
+        gamma_s: 5.35e8,
+        mass_amu: 26.982,
+        doublet_partner: Some("AlIII_1855"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "MgI_2853",
+        ion: "Mg I",
+        label: "Mg I 2852.96",
+        band: "UV",
+        lambda_rest_a: 2852.9631,
+        f_osc: 1.83,
+        gamma_s: 4.91e8,
+        mass_amu: 24.305,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    // --- Fe II Multiplet ---
+    AtomicLineEntry {
+        id: "FeII_2600",
+        ion: "Fe II",
+        label: "Fe II 2600.17",
+        band: "UV",
+        lambda_rest_a: 2600.1729,
+        f_osc: 0.2394,
+        gamma_s: 2.36e8,
+        mass_amu: 55.845,
+        doublet_partner: Some("FeII_2383"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "FeII_2383",
+        ion: "Fe II",
+        label: "Fe II 2382.77",
+        band: "UV",
+        lambda_rest_a: 2382.7652,
+        f_osc: 0.320,
+        gamma_s: 3.13e8,
+        mass_amu: 55.845,
+        doublet_partner: Some("FeII_2600"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "FeII_2344",
+        ion: "Fe II",
+        label: "Fe II 2344.21",
+        band: "UV",
+        lambda_rest_a: 2344.2139,
+        f_osc: 0.114,
+        gamma_s: 2.68e8,
+        mass_amu: 55.845,
+        doublet_partner: Some("FeII_2600"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "FeII_2587",
+        ion: "Fe II",
+        label: "Fe II 2586.65",
+        band: "UV",
+        lambda_rest_a: 2586.6500,
+        f_osc: 0.0691,
+        gamma_s: 2.72e8,
+        mass_amu: 55.845,
+        doublet_partner: Some("FeII_2600"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "FeII_1608",
+        ion: "Fe II",
+        label: "Fe II 1608.45",
+        band: "UV",
+        lambda_rest_a: 1608.4511,
+        f_osc: 0.0577,
+        gamma_s: 2.77e8,
+        mass_amu: 55.845,
+        doublet_partner: Some("FeII_2600"),
+        is_emission: false,
+    },
+    // --- Optical Absorption Doublets ---
+    AtomicLineEntry {
+        id: "CaII_3935",
+        ion: "Ca II",
+        label: "Ca II K 3934.78",
+        band: "Optical",
+        lambda_rest_a: 3934.7750,
+        f_osc: 0.6267,
+        gamma_s: 1.47e8,
+        mass_amu: 40.078,
+        doublet_partner: Some("CaII_3970"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "CaII_3970",
+        ion: "Ca II",
+        label: "Ca II H 3969.59",
+        band: "Optical",
+        lambda_rest_a: 3969.5901,
+        f_osc: 0.3116,
+        gamma_s: 1.44e8,
+        mass_amu: 40.078,
+        doublet_partner: Some("CaII_3935"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NaI_5892",
+        ion: "Na I",
+        label: "Na I D2 5891.58",
+        band: "Optical",
+        lambda_rest_a: 5891.5833,
+        f_osc: 0.6405,
+        gamma_s: 6.16e7,
+        mass_amu: 22.990,
+        doublet_partner: Some("NaI_5898"),
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NaI_5898",
+        ion: "Na I",
+        label: "Na I D1 5897.56",
+        band: "Optical",
+        lambda_rest_a: 5897.5581,
+        f_osc: 0.3199,
+        gamma_s: 6.14e7,
+        mass_amu: 22.990,
+        doublet_partner: Some("NaI_5892"),
+        is_emission: false,
+    },
+    // --- Optical Nebular Emission Lines (Line-ID Reference) ---
+    AtomicLineEntry {
+        id: "OII_3727",
+        ion: "[O II]",
+        label: "[O II] 3727.09",
+        band: "Optical",
+        lambda_rest_a: 3727.092,
+        f_osc: 0.0,
+        gamma_s: 0.0,
+        mass_amu: 15.999,
+        doublet_partner: Some("OII_3730"),
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "OII_3730",
+        ion: "[O II]",
+        label: "[O II] 3729.88",
+        band: "Optical",
+        lambda_rest_a: 3729.875,
+        f_osc: 0.0,
+        gamma_s: 0.0,
+        mass_amu: 15.999,
+        doublet_partner: Some("OII_3727"),
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "Hb_4863",
+        ion: "H I",
+        label: "Hβ 4862.68",
+        band: "Optical",
+        lambda_rest_a: 4862.683,
+        f_osc: 0.1194,
+        gamma_s: 8.42e7,
+        mass_amu: 1.008,
+        doublet_partner: None,
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "OIII_4960",
+        ion: "[O III]",
+        label: "[O III] 4960.30",
+        band: "Optical",
+        lambda_rest_a: 4960.295,
+        f_osc: 0.0,
+        gamma_s: 0.0,
+        mass_amu: 15.999,
+        doublet_partner: Some("OIII_5008"),
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "OIII_5008",
+        ion: "[O III]",
+        label: "[O III] 5008.24",
+        band: "Optical",
+        lambda_rest_a: 5008.240,
+        f_osc: 0.0,
+        gamma_s: 0.0,
+        mass_amu: 15.999,
+        doublet_partner: Some("OIII_4960"),
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "Ha_6565",
+        ion: "H I",
+        label: "Hα 6564.61",
+        band: "Optical",
+        lambda_rest_a: 6564.614,
+        f_osc: 0.6407,
+        gamma_s: 4.41e7,
+        mass_amu: 1.008,
+        doublet_partner: None,
+        is_emission: true,
+    },
+    AtomicLineEntry {
+        id: "NII_6585",
+        ion: "[N II]",
+        label: "[N II] 6585.27",
+        band: "Optical",
+        lambda_rest_a: 6585.27,
+        f_osc: 0.0,
+        gamma_s: 0.0,
+        mass_amu: 14.007,
+        doublet_partner: None,
+        is_emission: true,
+    },
+    // --- X-Ray Resonance Absorption Lines ---
+    AtomicLineEntry {
+        id: "OVII_21.6",
+        ion: "O VII",
+        label: "O VII Heα 21.602",
+        band: "X-ray",
+        lambda_rest_a: 21.6019,
+        f_osc: 0.696,
+        gamma_s: 3.32e12,
+        mass_amu: 15.999,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "OVIII_18.97",
+        ion: "O VIII",
+        label: "O VIII Lyα 18.969",
+        band: "X-ray",
+        lambda_rest_a: 18.9689,
+        f_osc: 0.416,
+        gamma_s: 2.57e12,
+        mass_amu: 15.999,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "NeIX_13.45",
+        ion: "Ne IX",
+        label: "Ne IX Heα 13.447",
+        band: "X-ray",
+        lambda_rest_a: 13.4471,
+        f_osc: 0.724,
+        gamma_s: 8.87e12,
+        mass_amu: 20.180,
+        doublet_partner: None,
+        is_emission: false,
+    },
+    AtomicLineEntry {
+        id: "FeXVII_15.01",
+        ion: "Fe XVII",
+        label: "Fe XVII 15.014",
+        band: "X-ray",
+        lambda_rest_a: 15.014,
+        f_osc: 2.49,
+        gamma_s: 2.66e13,
+        mass_amu: 55.845,
+        doublet_partner: None,
+        is_emission: false,
+    },
+];
+
+/// Look up a transition in `LINE_ID_CATALOG` by id, ion name, or partial label (case-insensitive).
+pub fn lookup_line(query: &str) -> Option<&'static AtomicLineEntry> {
+    let q = query.trim().to_ascii_lowercase().replace([' ', '-'], "_");
+    if q.is_empty() {
+        return None;
+    }
+    if let Some(hit) = LINE_ID_CATALOG
+        .iter()
+        .find(|e| e.id.to_ascii_lowercase() == q)
+    {
+        return Some(hit);
+    }
+    if let Some(hit) = LINE_ID_CATALOG
+        .iter()
+        .find(|e| e.ion.to_ascii_lowercase().replace(' ', "_") == q)
+    {
+        return Some(hit);
+    }
+    let q_compact = q.replace('_', "");
+    LINE_ID_CATALOG.iter().find(|e| {
+        e.id.to_ascii_lowercase().replace('_', "") == q_compact
+            || e.ion.to_ascii_lowercase().replace(' ', "") == q_compact
+    })
+}
+
+/// Candidate line identification match returned by [`identify_lines_at_wavelength`].
+#[derive(Debug, Clone, Serialize)]
+pub struct LineIdMatch {
+    pub line: AtomicLineEntry,
+    pub obs_wave_a: f64,
+    pub rest_wave_query_a: f64,
+    pub delta_lambda_rest_a: f64,
+    pub delta_v_kms: f64,
+    pub implied_z: f64,
+}
+
+/// Identify atomic transitions matching an observed wavelength `obs_wave_a` [Å] at trial
+/// redshift `z_guess` within rest-frame tolerance `tol_a` [Å], sorted by `|Δλ_rest|`.
+pub fn identify_lines_at_wavelength(
+    obs_wave_a: f64,
+    z_guess: f64,
+    tol_a: f64,
+) -> Vec<LineIdMatch> {
+    if !obs_wave_a.is_finite() || obs_wave_a <= 0.0 || !z_guess.is_finite() || z_guess <= -0.99 {
+        return Vec::new();
+    }
+    let tol = tol_a.abs().max(0.01);
+    let rest_q = obs_wave_a / (1.0 + z_guess);
+    let mut matches: Vec<LineIdMatch> = LINE_ID_CATALOG
+        .iter()
+        .filter_map(|&line| {
+            let dlam = rest_q - line.lambda_rest_a;
+            if dlam.abs() <= tol {
+                let dv = C_KMS * dlam / line.lambda_rest_a;
+                let implied_z = (obs_wave_a / line.lambda_rest_a) - 1.0;
+                Some(LineIdMatch {
+                    line,
+                    obs_wave_a,
+                    rest_wave_query_a: rest_q,
+                    delta_lambda_rest_a: dlam,
+                    delta_v_kms: dv,
+                    implied_z,
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    matches.sort_by(|a, b| {
+        a.delta_lambda_rest_a
+            .abs()
+            .partial_cmp(&b.delta_lambda_rest_a.abs())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    matches
+}
+
+// ============================================================================
+// 2. Damped Levenberg-Marquardt Multi-Component & Joint-Multiplet Voigt Fitter
+// ============================================================================
+
+/// One spectral transition supplied to [`fit_voigt_lm`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionSpectrumInput {
+    #[serde(default)]
+    pub line_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub lambda_rest_a: Option<f64>,
+    #[serde(default)]
+    pub f_osc: Option<f64>,
+    #[serde(default)]
+    pub gamma_s: Option<f64>,
+    pub vel_kms: Vec<f64>,
+    pub flux: Vec<f64>,
+    pub flux_err: Vec<f64>,
+    #[serde(default)]
+    pub resolving_power: Option<f64>,
+}
+
+/// Resolved atomic & spectral data for one transition inside the LM fitter.
+#[derive(Debug, Clone)]
+struct ResolvedTransition {
+    line_id: String,
+    label: String,
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+    vel_kms: Vec<f64>,
+    flux: Vec<f64>,
+    flux_err: Vec<f64>,
+    resolving_power: Option<f64>,
+    dv_kms: f64,
+    mask: Vec<bool>,
+}
+
+/// Initial guess and tie/fix constraints for a single Voigt absorption component.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtComponentGuess {
+    pub v_center_kms: f64,
+    pub log10_n_cm2: f64,
+    pub b_kms: f64,
+    #[serde(default)]
+    pub fixed: bool,
+    #[serde(default)]
+    pub fix_v: bool,
+    #[serde(default)]
+    pub fix_log_n: bool,
+    #[serde(default)]
+    pub fix_b: bool,
+    #[serde(default)]
+    pub tie_v_to: Option<usize>,
+    #[serde(default)]
+    pub tie_b_to: Option<usize>,
+}
+
+/// Request payload for [`fit_voigt_lm`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtLmRequest {
+    pub transitions: Vec<TransitionSpectrumInput>,
+    #[serde(default)]
+    pub resolving_power: Option<f64>,
+    #[serde(default)]
+    pub initial_components: Vec<VoigtComponentGuess>,
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    #[serde(default)]
+    pub v_fit_min_kms: Option<f64>,
+    #[serde(default)]
+    pub v_fit_max_kms: Option<f64>,
+    #[serde(default)]
+    pub object_name: Option<String>,
+}
+
+/// Fitted Voigt component with exact Jacobian covariance $1\sigma$ uncertainties.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FittedVoigtComponent {
+    pub index: usize,
+    pub v_center_kms: f64,
+    pub v_err_kms: f64,
+    pub log10_n_cm2: f64,
+    pub log_n_err_dex: f64,
+    pub b_kms: f64,
+    pub b_err_kms: f64,
+    pub fixed_v: bool,
+    pub fixed_log_n: bool,
+    pub fixed_b: bool,
+    pub tie_v_to: Option<usize>,
+    pub tie_b_to: Option<usize>,
+}
+
+/// Fitted model curves & normalized residuals for a single transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransitionFitOutput {
+    pub line_id: String,
+    pub label: String,
+    pub lambda_rest_a: f64,
+    pub f_osc: f64,
+    pub gamma_s: f64,
+    pub vel_kms: Vec<f64>,
+    pub flux_obs: Vec<f64>,
+    pub flux_err: Vec<f64>,
+    pub model_flux: Vec<f64>,
+    pub residuals_sigma: Vec<f64>,
+    pub component_fluxes: Vec<Vec<f64>>,
+}
+
+/// Complete output of [`fit_voigt_lm`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtLmResult {
+    pub converged: bool,
+    pub iterations: usize,
+    pub n_data: usize,
+    pub n_free_params: usize,
+    pub dof: usize,
+    pub chi2: f64,
+    pub chi2_red: f64,
+    pub aic: f64,
+    pub bic: f64,
+    pub log10_n_total: f64,
+    pub log10_n_total_err: f64,
+    pub resolving_power: Option<f64>,
+    pub components: Vec<FittedVoigtComponent>,
+    pub transitions: Vec<TransitionFitOutput>,
+    pub covariance: Vec<Vec<f64>>,
+    pub apj_latex: String,
+    pub csv: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompState {
+    v: f64,
+    log_n: f64,
+    b: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ParamSlot {
+    V(usize),
+    LogN(usize),
+    B(usize),
+}
+
+fn resolve_transition(
+    t: &TransitionSpectrumInput,
+    global_r: Option<f64>,
+    v_fit_min: Option<f64>,
+    v_fit_max: Option<f64>,
+) -> Result<ResolvedTransition, String> {
+    let n = t.vel_kms.len().min(t.flux.len());
+    if n < 5 {
+        return Err("Transition spectrum must have at least 5 velocity/flux pixels".into());
+    }
+    let cat = t.line_id.as_deref().and_then(lookup_line);
+    let lambda_rest_a = t
+        .lambda_rest_a
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or_else(|| cat.map(|c| c.lambda_rest_a))
+        .unwrap_or(1031.9261);
+    let f_osc = t
+        .f_osc
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or_else(|| cat.map(|c| c.f_osc))
+        .filter(|x| *x > 0.0)
+        .unwrap_or(0.1325);
+    let gamma_s = t
+        .gamma_s
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .or_else(|| cat.map(|c| c.gamma_s))
+        .unwrap_or(4.149e8);
+    let line_id = t
+        .line_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.id.to_string()))
+        .unwrap_or_else(|| format!("LINE_{lambda_rest_a:.2}"));
+    let label = t
+        .label
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.label.to_string()))
+        .unwrap_or_else(|| line_id.clone());
+
+    let vel_kms: Vec<f64> = t.vel_kms[..n].to_vec();
+    let flux: Vec<f64> = t.flux[..n]
+        .iter()
+        .map(|&f| if f.is_finite() { f } else { 1.0 })
+        .collect();
+    let flux_err: Vec<f64> = (0..n)
+        .map(|i| {
+            t.flux_err
+                .get(i)
+                .copied()
+                .filter(|e| e.is_finite() && *e > 1e-4)
+                .unwrap_or(0.03)
+        })
+        .collect();
+
+    let dv_kms = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
+    let r = t.resolving_power.or(global_r).filter(|&v| v.is_finite() && v > 10.0);
+
+    let mask: Vec<bool> = vel_kms
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            let in_v = v_fit_min.is_none_or(|lo| v >= lo) && v_fit_max.is_none_or(|hi| v <= hi);
+            in_v && t.flux[i].is_finite()
+        })
+        .collect();
+    if !mask.iter().any(|&m| m) {
+        return Err("No valid pixels fall within the requested velocity fitting window".into());
+    }
+
+    Ok(ResolvedTransition {
+        line_id,
+        label,
+        lambda_rest_a,
+        f_osc,
+        gamma_s,
+        vel_kms,
+        flux,
+        flux_err,
+        resolving_power: r,
+        dv_kms,
+        mask,
+    })
+}
+
+/// Evaluate exact multi-component Voigt model flux (with optional Gaussian LSF convolution)
+/// for a given transition atomic spec and velocity grid.
+pub fn evaluate_voigt_transition_flux(
+    lambda_rest_a: f64,
+    f_osc: f64,
+    gamma_s: f64,
+    vel_kms: &[f64],
+    components: &[(f64, f64, f64)],
+    resolving_power: Option<f64>,
+) -> Vec<f64> {
+    let n = vel_kms.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let lambda_cm = lambda_rest_a * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
+    let mut tau = vec![0.0_f64; n];
+    let mut u_buf = vec![0.0_f64; n];
+    let mut h_buf = vec![0.0_f64; n];
+
+    for &(vc, log_n, b_in) in components {
+        let b_kms = b_in.clamp(B_KMS_MIN, B_KMS_MAX);
+        let b_cms = b_kms * 1e5;
+        let inv_b = 1.0 / b_kms;
+        let n_col = 10.0_f64.powf(log_n.clamp(LOG_N_MIN, LOG_N_MAX));
+        let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+        let tau_0 = coeff_tau * n_col / b_cms;
+        for i in 0..n {
+            u_buf[i] = (vel_kms[i] - vc) * inv_b;
+        }
+        voigt_profile_slice(&u_buf, a_damp, &mut h_buf);
+        for i in 0..n {
+            tau[i] += tau_0 * h_buf[i];
+        }
+    }
+
+    let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
+    if let Some(r) = resolving_power {
+        if r > 10.0 && n >= 3 {
+            let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
+            return convolve_lsf(&flux, dv, r);
+        }
+    }
+    flux
+}
+
+fn eval_transition_model_with_bufs(
+    tr: &ResolvedTransition,
+    comps: &[CompState],
+    u_buf: &mut [f64],
+    h_buf: &mut [f64],
+    tau_buf: &mut [f64],
+) -> Vec<f64> {
+    let n = tr.vel_kms.len();
+    tau_buf[..n].fill(0.0);
+    let lambda_cm = tr.lambda_rest_a * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
+
+    for c in comps {
+        let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
+        let b_cms = b_kms * 1e5;
+        let inv_b = 1.0 / b_kms;
+        let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
+        let a_damp = (tr.gamma_s * lambda_cm) / (4.0 * PI * b_cms);
+        let tau_0 = coeff_tau * n_col / b_cms;
+        for i in 0..n {
+            u_buf[i] = (tr.vel_kms[i] - c.v) * inv_b;
+        }
+        voigt_profile_slice(&u_buf[..n], a_damp, &mut h_buf[..n]);
+        for i in 0..n {
+            tau_buf[i] += tau_0 * h_buf[i];
+        }
+    }
+
+    let flux: Vec<f64> = tau_buf[..n].iter().map(|&t| (-t.min(500.0)).exp()).collect();
+    if let Some(r) = tr.resolving_power {
+        convolve_lsf(&flux, tr.dv_kms, r)
+    } else {
+        flux
+    }
+}
+
+/// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
+fn auto_seed_components(tr: &ResolvedTransition, max_k: usize) -> Vec<VoigtComponentGuess> {
+    let n = tr.vel_kms.len();
+    let lambda_cm = tr.lambda_rest_a * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
+    let tau_raw: Vec<f64> = tr
+        .flux
+        .iter()
+        .map(|&f| -(f.clamp(0.01, 1.0)).ln())
+        .collect();
+    let mut tau_sm = vec![0.0_f64; n];
+    for (i, slot) in tau_sm.iter_mut().enumerate() {
+        let i0 = i.saturating_sub(2);
+        let i1 = (i + 2).min(n - 1);
+        let s: f64 = tau_raw[i0..=i1].iter().sum();
+        *slot = s / ((i1 - i0 + 1) as f64);
+    }
+
+    let mut peaks: Vec<(usize, f64)> = Vec::new();
+    for i in 2..(n - 2) {
+        if !tr.mask[i] {
+            continue;
+        }
+        let thresh = (3.5 * tr.flux_err[i]).max(0.10);
+        if tau_sm[i] > thresh
+            && tau_sm[i] >= tau_sm[i - 1]
+            && tau_sm[i] >= tau_sm[i + 1]
+            && tau_sm[i] >= tau_sm[i - 2]
+            && tau_sm[i] >= tau_sm[i + 2]
+        {
+            peaks.push((i, tau_sm[i]));
+        }
+    }
+    peaks.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut out = Vec::new();
+    for (idx, tau_pk) in peaks {
+        let vc = tr.vel_kms[idx];
+        if out
+            .iter()
+            .any(|c: &VoigtComponentGuess| (c.v_center_kms - vc).abs() < 20.0)
+        {
+            continue;
+        }
+        let b_init = 18.0;
+        let n_init = (tau_pk * (b_init * 1e5) / coeff_tau).max(1e11);
+        out.push(VoigtComponentGuess {
+            v_center_kms: vc,
+            log10_n_cm2: n_init.log10().clamp(11.0, 20.0),
+            b_kms: b_init,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        });
+        if out.len() >= max_k {
+            break;
+        }
+    }
+
+    if out.is_empty() {
+        // Fallback single component at deepest pixel
+        let (min_idx, _) = tr
+            .flux
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| tr.mask[*i])
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or((n / 2, &0.5));
+        let tau_pk = (-(tr.flux[min_idx].clamp(0.05, 0.95)).ln()).max(0.2);
+        let b_init = 20.0;
+        let n_init = (tau_pk * (b_init * 1e5) / coeff_tau).max(1e12);
+        out.push(VoigtComponentGuess {
+            v_center_kms: tr.vel_kms[min_idx],
+            log10_n_cm2: n_init.log10().clamp(11.0, 20.0),
+            b_kms: b_init,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.v_center_kms
+            .partial_cmp(&b.v_center_kms)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    out
+}
+
+/// Solve a linear system $M x = b$ ($n \times n$) via Gaussian elimination with partial pivoting.
+fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
+    let n = b.len();
+    if n == 0 || a.len() != n {
+        return Some(Vec::new());
+    }
+    for col in 0..n {
+        let mut pivot_row = col;
+        let mut pivot_abs = a[col][col].abs();
+        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
+            let v = r_vals[col].abs();
+            if v > pivot_abs {
+                pivot_abs = v;
+                pivot_row = row;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs < 1e-18 {
+            return None;
+        }
+        if pivot_row != col {
+            a.swap(col, pivot_row);
+            b.swap(col, pivot_row);
+        }
+        let diag = a[col][col];
+        for row in (col + 1)..n {
+            let factor = a[row][col] / diag;
+            if factor == 0.0 {
+                continue;
+            }
+            a[row][col] = 0.0;
+            for k in (col + 1)..n {
+                a[row][k] -= factor * a[col][k];
+            }
+            b[row] -= factor * b[col];
+        }
+    }
+    let mut x = vec![0.0_f64; n];
+    for row in (0..n).rev() {
+        let mut s = b[row];
+        for k in (row + 1)..n {
+            s -= a[row][k] * x[k];
+        }
+        let d = a[row][row];
+        if !d.is_finite() || d.abs() < 1e-18 {
+            return None;
+        }
+        x[row] = s / d;
+    }
+    Some(x)
+}
+
+/// Invert a symmetric positive-(semi)definite $n \times n$ matrix via Gauss-Jordan with partial
+/// pivoting; falls back to tiny ridge regularization only if strictly rank-deficient.
+fn invert_matrix(mat: &[Vec<f64>]) -> Vec<Vec<f64>> {
+    let n = mat.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    for &ridge in &[0.0, 1e-12, 1e-9, 1e-6, 1e-3] {
+        let mut aug = vec![vec![0.0_f64; 2 * n]; n];
+        for i in 0..n {
+            for j in 0..n {
+                aug[i][j] = mat[i][j];
+            }
+            if ridge > 0.0 {
+                aug[i][i] += ridge * mat[i][i].abs().max(1.0);
+            }
+            aug[i][n + i] = 1.0;
+        }
+
+        let mut ok = true;
+        for col in 0..n {
+            let mut pivot_row = col;
+            let mut pivot_abs = aug[col][col].abs();
+            for (row, r_vals) in aug.iter().enumerate().skip(col + 1) {
+                let v = r_vals[col].abs();
+                if v > pivot_abs {
+                    pivot_abs = v;
+                    pivot_row = row;
+                }
+            }
+            if !pivot_abs.is_finite() || pivot_abs < 1e-16 {
+                ok = false;
+                break;
+            }
+            if pivot_row != col {
+                aug.swap(col, pivot_row);
+            }
+            let inv_diag = 1.0 / aug[col][col];
+            for val in aug[col].iter_mut().skip(col) {
+                *val *= inv_diag;
+            }
+            for row in 0..n {
+                if row == col {
+                    continue;
+                }
+                let factor = aug[row][col];
+                if factor == 0.0 {
+                    continue;
+                }
+                for k in col..(2 * n) {
+                    let sub = factor * aug[col][k];
+                    aug[row][k] -= sub;
+                }
+            }
+        }
+        if ok {
+            let mut inv = vec![vec![0.0_f64; n]; n];
+            for i in 0..n {
+                for j in 0..n {
+                    inv[i][j] = aug[i][n + j];
+                }
+            }
+            return inv;
+        }
+    }
+    vec![vec![0.0_f64; n]; n]
+}
+
+fn apply_ties(comps: &mut [CompState], guesses: &[VoigtComponentGuess]) {
+    let k = comps.len();
+    for i in 0..k {
+        if let Some(target) = guesses[i].tie_v_to {
+            if target < k && target != i {
+                comps[i].v = comps[target].v;
+            }
+        }
+        if let Some(target) = guesses[i].tie_b_to {
+            if target < k && target != i {
+                comps[i].b = comps[target].b;
+            }
+        }
+    }
+}
+
+fn clamp_comp(c: &mut CompState, v_lo: f64, v_hi: f64) {
+    c.v = c.v.clamp(v_lo, v_hi);
+    c.log_n = c.log_n.clamp(LOG_N_MIN, LOG_N_MAX);
+    c.b = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
+}
+
+/// Run the Damped Levenberg-Marquardt Multi-Component & Joint-Multiplet Voigt Fitter.
+pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
+    if req.transitions.is_empty() {
+        return Err("At least one transition spectrum is required for Voigt fitting".into());
+    }
+
+    let mut transitions = Vec::with_capacity(req.transitions.len());
+    for t in &req.transitions {
+        transitions.push(resolve_transition(
+            t,
+            req.resolving_power,
+            req.v_fit_min_kms,
+            req.v_fit_max_kms,
+        )?);
+    }
+
+    let v_lo = transitions
+        .iter()
+        .flat_map(|t| t.vel_kms.iter().copied())
+        .fold(f64::INFINITY, f64::min)
+        - V_BOUND_MARGIN_KMS;
+    let v_hi = transitions
+        .iter()
+        .flat_map(|t| t.vel_kms.iter().copied())
+        .fold(f64::NEG_INFINITY, f64::max)
+        + V_BOUND_MARGIN_KMS;
+
+    let mut guesses: Vec<VoigtComponentGuess> = if req.initial_components.is_empty() {
+        auto_seed_components(&transitions[0], 4)
+    } else {
+        req.initial_components
+            .iter()
+            .take(MAX_VOIGT_COMPONENTS)
+            .cloned()
+            .collect()
+    };
+
+    if guesses.is_empty() {
+        return Err("No Voigt components available to fit".into());
+    }
+    let n_comp = guesses.len();
+    for (i, g) in guesses.iter_mut().enumerate() {
+        if g.tie_v_to.is_some_and(|t| t >= n_comp || t == i) {
+            g.tie_v_to = None;
+        }
+        if g.tie_b_to.is_some_and(|t| t >= n_comp || t == i) {
+            g.tie_b_to = None;
+        }
+    }
+
+    // Build free parameter slot table
+    let mut slots: Vec<ParamSlot> = Vec::new();
+    for (i, g) in guesses.iter().enumerate() {
+        if !g.fixed && !g.fix_v && g.tie_v_to.is_none() {
+            slots.push(ParamSlot::V(i));
+        }
+        if !g.fixed && !g.fix_log_n {
+            slots.push(ParamSlot::LogN(i));
+        }
+        if !g.fixed && !g.fix_b && g.tie_b_to.is_none() {
+            slots.push(ParamSlot::B(i));
+        }
+    }
+    let n_params = slots.len();
+
+    let mut comps: Vec<CompState> = guesses
+        .iter()
+        .map(|g| {
+            let mut c = CompState {
+                v: g.v_center_kms,
+                log_n: g.log10_n_cm2,
+                b: g.b_kms,
+            };
+            clamp_comp(&mut c, v_lo, v_hi);
+            c
+        })
+        .collect();
+    apply_ties(&mut comps, &guesses);
+
+    let max_pix = transitions
+        .iter()
+        .map(|t| t.vel_kms.len())
+        .max()
+        .unwrap_or(16);
+    let mut u_buf = vec![0.0_f64; max_pix];
+    let mut h_buf = vec![0.0_f64; max_pix];
+    let mut tau_buf = vec![0.0_f64; max_pix];
+
+    // Total active masked data points across all transitions
+    let n_data: usize = transitions
+        .iter()
+        .map(|t| t.mask.iter().filter(|&&m| m).count())
+        .sum();
+
+    let eval_residuals_and_chi2 = |c_state: &[CompState],
+                                   u: &mut [f64],
+                                   h: &mut [f64],
+                                   tau: &mut [f64]|
+     -> (Vec<f64>, f64, Vec<Vec<f64>>) {
+        let mut r = Vec::with_capacity(n_data);
+        let mut chi2 = 0.0_f64;
+        let mut models = Vec::with_capacity(transitions.len());
+        for tr in &transitions {
+            let m = eval_transition_model_with_bufs(tr, c_state, u, h, tau);
+            for i in 0..tr.vel_kms.len() {
+                if tr.mask[i] {
+                    let ri = (tr.flux[i] - m[i]) / tr.flux_err[i];
+                    chi2 += ri * ri;
+                    r.push(ri);
+                }
+            }
+            models.push(m);
+        }
+        (r, chi2, models)
+    };
+
+    let compute_jacobian = |c_state: &[CompState],
+                            u: &mut [f64],
+                            h: &mut [f64],
+                            tau: &mut [f64]|
+     -> Vec<Vec<f64>> {
+        // J[p][data_idx] = (d M_i / d theta_p) / sigma_i
+        let mut jac = vec![vec![0.0_f64; n_data]; n_params];
+        let mut c_plus = c_state.to_vec();
+        let mut c_minus = c_state.to_vec();
+        for (p, &slot) in slots.iter().enumerate() {
+            c_plus.copy_from_slice(c_state);
+            c_minus.copy_from_slice(c_state);
+            let step = match slot {
+                ParamSlot::V(idx) => {
+                    let h_step = 0.05;
+                    c_plus[idx].v = (c_state[idx].v + h_step).min(v_hi);
+                    c_minus[idx].v = (c_state[idx].v - h_step).max(v_lo);
+                    apply_ties(&mut c_plus, &guesses);
+                    apply_ties(&mut c_minus, &guesses);
+                    c_plus[idx].v - c_minus[idx].v
+                }
+                ParamSlot::LogN(idx) => {
+                    let h_step = 1.5e-3;
+                    c_plus[idx].log_n = (c_state[idx].log_n + h_step).min(LOG_N_MAX);
+                    c_minus[idx].log_n = (c_state[idx].log_n - h_step).max(LOG_N_MIN);
+                    c_plus[idx].log_n - c_minus[idx].log_n
+                }
+                ParamSlot::B(idx) => {
+                    let h_step = (0.005 * c_state[idx].b).clamp(0.02, 0.25);
+                    c_plus[idx].b = (c_state[idx].b + h_step).min(B_KMS_MAX);
+                    c_minus[idx].b = (c_state[idx].b - h_step).max(B_KMS_MIN);
+                    apply_ties(&mut c_plus, &guesses);
+                    apply_ties(&mut c_minus, &guesses);
+                    c_plus[idx].b - c_minus[idx].b
+                }
+            };
+            if step.abs() < 1e-12 {
+                continue;
+            }
+            let inv_step = 1.0 / step;
+            let mut d_idx = 0usize;
+            for tr in &transitions {
+                let m_plus = eval_transition_model_with_bufs(tr, &c_plus, u, h, tau);
+                let m_minus = eval_transition_model_with_bufs(tr, &c_minus, u, h, tau);
+                for i in 0..tr.vel_kms.len() {
+                    if tr.mask[i] {
+                        jac[p][d_idx] = (m_plus[i] - m_minus[i]) * inv_step / tr.flux_err[i];
+                        d_idx += 1;
+                    }
+                }
+            }
+        }
+        jac
+    };
+
+    let (mut residuals, mut chi2, mut models) =
+        eval_residuals_and_chi2(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+
+    let max_iter = req.max_iterations.unwrap_or(80).clamp(1, 200);
+    let mut lambda = 1e-2_f64;
+    let mut converged = n_params == 0;
+    let mut iterations = 0usize;
+
+    if n_params > 0 {
+        for iter in 0..max_iter {
+            iterations = iter + 1;
+            let jac = compute_jacobian(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+
+            // Build normal matrix H = J^T J and gradient g = J^T r
+            let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
+            let mut grad = vec![0.0_f64; n_params];
+            for p in 0..n_params {
+                let jp = &jac[p];
+                let mut gp = 0.0_f64;
+                for k in 0..n_data {
+                    gp += jp[k] * residuals[k];
+                }
+                grad[p] = gp;
+                for q in p..n_params {
+                    let jq = &jac[q];
+                    let mut sum = 0.0_f64;
+                    for k in 0..n_data {
+                        sum += jp[k] * jq[k];
+                    }
+                    h_mat[p][q] = sum;
+                    h_mat[q][p] = sum;
+                }
+            }
+
+            let mut accepted = false;
+            for _sub in 0..12 {
+                let mut damped = h_mat.clone();
+                for p in 0..n_params {
+                    let diag_scale = h_mat[p][p].abs().max(1e-4);
+                    damped[p][p] += lambda * diag_scale;
+                }
+                let Some(delta) = solve_linear_system(damped, grad.clone()) else {
+                    lambda = (lambda * 10.0).min(1e10);
+                    continue;
+                };
+
+                // Clamp per-step trust region to prevent wild jumps on flat regions
+                let mut cand = comps.clone();
+                let mut max_rel_step = 0.0_f64;
+                for (p, &slot) in slots.iter().enumerate() {
+                    let d = delta[p];
+                    if !d.is_finite() {
+                        continue;
+                    }
+                    match slot {
+                        ParamSlot::V(idx) => {
+                            let step = d.clamp(-40.0, 40.0);
+                            cand[idx].v = (cand[idx].v + step).clamp(v_lo, v_hi);
+                            max_rel_step = max_rel_step.max(step.abs() / 10.0);
+                        }
+                        ParamSlot::LogN(idx) => {
+                            let step = d.clamp(-1.0, 1.0);
+                            cand[idx].log_n = (cand[idx].log_n + step).clamp(LOG_N_MIN, LOG_N_MAX);
+                            max_rel_step = max_rel_step.max(step.abs());
+                        }
+                        ParamSlot::B(idx) => {
+                            let step = d.clamp(-25.0, 25.0);
+                            cand[idx].b = (cand[idx].b + step).clamp(B_KMS_MIN, B_KMS_MAX);
+                            max_rel_step = max_rel_step.max(step.abs() / 10.0);
+                        }
+                    }
+                }
+                apply_ties(&mut cand, &guesses);
+
+                let (cand_res, cand_chi2, cand_models) =
+                    eval_residuals_and_chi2(&cand, &mut u_buf, &mut h_buf, &mut tau_buf);
+                if cand_chi2.is_finite() && cand_chi2 < chi2 {
+                    let d_chi2 = chi2 - cand_chi2;
+                    comps = cand;
+                    residuals = cand_res;
+                    models = cand_models;
+                    chi2 = cand_chi2;
+                    lambda = (lambda / 3.0).max(1e-9);
+                    accepted = true;
+                    if d_chi2 < 1e-7 * chi2.max(1.0) && max_rel_step < 1e-4 {
+                        converged = true;
+                    }
+                    break;
+                } else {
+                    lambda = (lambda * 5.0).min(1e10);
+                }
+            }
+
+            if converged || (!accepted && lambda >= 1e9) {
+                converged = true;
+                break;
+            }
+        }
+    }
+
+    // Final Jacobian & true covariance matrix Cov = (J^T W J)^-1 * max(1, chi2_red)
+    let dof = n_data.saturating_sub(n_params).max(1);
+    let chi2_red = chi2 / (dof as f64);
+    let aic = chi2 + 2.0 * (n_params as f64);
+    let bic = chi2 + (n_params as f64) * ((n_data.max(1) as f64).ln());
+
+    let cov_scale = chi2_red.max(1.0);
+    let covariance: Vec<Vec<f64>> = if n_params > 0 {
+        let jac = compute_jacobian(&comps, &mut u_buf, &mut h_buf, &mut tau_buf);
+        let mut h_mat = vec![vec![0.0_f64; n_params]; n_params];
+        for p in 0..n_params {
+            for q in p..n_params {
+                let mut s = 0.0_f64;
+                for k in 0..n_data {
+                    s += jac[p][k] * jac[q][k];
+                }
+                h_mat[p][q] = s;
+                h_mat[q][p] = s;
+            }
+        }
+        let mut inv = invert_matrix(&h_mat);
+        for row in &mut inv {
+            for val in row.iter_mut() {
+                *val *= cov_scale;
+            }
+        }
+        inv
+    } else {
+        Vec::new()
+    };
+
+    // Extract 1-sigma parameter errors from Cov diagonal
+    let mut v_errs = vec![0.0_f64; n_comp];
+    let mut logn_errs = vec![0.0_f64; n_comp];
+    let mut b_errs = vec![0.0_f64; n_comp];
+    for (p, &slot) in slots.iter().enumerate() {
+        let sigma = covariance
+            .get(p)
+            .and_then(|row| row.get(p))
+            .copied()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .map(f64::sqrt)
+            .unwrap_or(0.0);
+        match slot {
+            ParamSlot::V(idx) => v_errs[idx] = sigma,
+            ParamSlot::LogN(idx) => logn_errs[idx] = sigma,
+            ParamSlot::B(idx) => b_errs[idx] = sigma,
+        }
+    }
+    for (i, g) in guesses.iter().enumerate() {
+        if let Some(t) = g.tie_v_to {
+            v_errs[i] = v_errs[t];
+        }
+        if let Some(t) = g.tie_b_to {
+            b_errs[i] = b_errs[t];
+        }
+    }
+
+    // Total column density & error propagation: N_tot = sum 10^{logN_i}
+    let mut n_tot = 0.0_f64;
+    let mut var_n_tot = 0.0_f64;
+    let ln10 = 10.0_f64.ln();
+    for i in 0..n_comp {
+        let ni = 10.0_f64.powf(comps[i].log_n);
+        let dni = ni * ln10 * logn_errs[i];
+        n_tot += ni;
+        var_n_tot += dni * dni;
+    }
+    let log10_n_total = if n_tot > 0.0 { n_tot.log10() } else { 0.0 };
+    let log10_n_total_err = if n_tot > 0.0 {
+        var_n_tot.sqrt() / (n_tot * ln10)
+    } else {
+        0.0
+    };
+
+    // Build fitted components list
+    let fitted_components: Vec<FittedVoigtComponent> = (0..n_comp)
+        .map(|i| FittedVoigtComponent {
+            index: i + 1,
+            v_center_kms: comps[i].v,
+            v_err_kms: v_errs[i],
+            log10_n_cm2: comps[i].log_n,
+            log_n_err_dex: logn_errs[i],
+            b_kms: comps[i].b,
+            b_err_kms: b_errs[i],
+            fixed_v: guesses[i].fixed || guesses[i].fix_v,
+            fixed_log_n: guesses[i].fixed || guesses[i].fix_log_n,
+            fixed_b: guesses[i].fixed || guesses[i].fix_b,
+            tie_v_to: guesses[i].tie_v_to,
+            tie_b_to: guesses[i].tie_b_to,
+        })
+        .collect();
+
+    // Build per-transition output including individual component profiles
+    let mut transition_outputs = Vec::with_capacity(transitions.len());
+    for (ti, tr) in transitions.iter().enumerate() {
+        let model_flux = models[ti].clone();
+        let residuals_sigma: Vec<f64> = (0..tr.vel_kms.len())
+            .map(|i| (tr.flux[i] - model_flux[i]) / tr.flux_err[i])
+            .collect();
+        let component_fluxes: Vec<Vec<f64>> = comps
+            .iter()
+            .map(|c| {
+                eval_transition_model_with_bufs(tr, &[*c], &mut u_buf, &mut h_buf, &mut tau_buf)
+            })
+            .collect();
+        transition_outputs.push(TransitionFitOutput {
+            line_id: tr.line_id.clone(),
+            label: tr.label.clone(),
+            lambda_rest_a: tr.lambda_rest_a,
+            f_osc: tr.f_osc,
+            gamma_s: tr.gamma_s,
+            vel_kms: tr.vel_kms.clone(),
+            flux_obs: tr.flux.clone(),
+            flux_err: tr.flux_err.clone(),
+            model_flux,
+            residuals_sigma,
+            component_fluxes,
+        });
+    }
+
+    let obj_name = req
+        .object_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Sightline");
+
+    let mut result = VoigtLmResult {
+        converged,
+        iterations,
+        n_data,
+        n_free_params: n_params,
+        dof,
+        chi2,
+        chi2_red,
+        aic,
+        bic,
+        log10_n_total,
+        log10_n_total_err,
+        resolving_power: req.resolving_power,
+        components: fitted_components,
+        transitions: transition_outputs,
+        covariance,
+        apj_latex: String::new(),
+        csv: String::new(),
+    };
+    result.apj_latex = format_voigt_apj_latex(&result, obj_name);
+    result.csv = format_voigt_csv(&result);
+    Ok(result)
+}
+
+// ============================================================================
+// 3. Savage & Sembach (1991) Apparent Optical Depth N_a(v) Diagnostic
+// ============================================================================
+
+/// Single transition input for [`compute_aod_profile`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AodTransitionInput {
+    #[serde(default)]
+    pub line_id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub lambda_rest_a: Option<f64>,
+    #[serde(default)]
+    pub f_osc: Option<f64>,
+    pub vel_kms: Vec<f64>,
+    pub flux: Vec<f64>,
+    pub flux_err: Vec<f64>,
+}
+
+/// Request payload for [`compute_aod_profile`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AodRequest {
+    pub strong: AodTransitionInput,
+    #[serde(default)]
+    pub weak: Option<AodTransitionInput>,
+    #[serde(default)]
+    pub v_min_kms: Option<f64>,
+    #[serde(default)]
+    pub v_max_kms: Option<f64>,
+}
+
+/// Savage & Sembach (1991) AOD profile for one transition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AodLineProfile {
+    pub line_id: String,
+    pub label: String,
+    pub lambda_rest_a: f64,
+    pub f_osc: f64,
+    pub vel_kms: Vec<f64>,
+    pub tau_a: Vec<f64>,
+    pub na_v: Vec<f64>,
+    pub na_v_err: Vec<f64>,
+    pub n_a_total: f64,
+    pub n_a_err: f64,
+    pub log10_n_a: f64,
+    pub log10_n_a_err: f64,
+    pub min_flux: f64,
+    pub saturated_pixels: usize,
+}
+
+/// Full Savage & Sembach (1991) AOD & Doublet Hidden-Saturation Result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AodResult {
+    pub v_min_kms: f64,
+    pub v_max_kms: f64,
+    pub strong: AodLineProfile,
+    pub weak: Option<AodLineProfile>,
+    /// Difference $N_{a,\rm weak}(v) - N_{a,\rm strong}(v)$ evaluated on strong's velocity grid.
+    pub delta_na_v: Option<Vec<f64>>,
+    /// $\log_{10} N_{a,\rm weak} - \log_{10} N_{a,\rm strong}$ [dex] (positive implies hidden saturation).
+    pub saturation_excess_dex: Option<f64>,
+    /// Signal-to-noise significance of $(N_{a,\rm weak} - N_{a,\rm strong}) / \sigma$.
+    pub saturation_sigma: Option<f64>,
+    /// `true` if doublet comparison indicates hidden unresolved saturation (or strong line hits saturation floor).
+    pub hidden_saturation: bool,
+    pub diagnostic_label: String,
+}
+
+fn compute_single_aod(
+    inp: &AodTransitionInput,
+    v_min: f64,
+    v_max: f64,
+) -> Result<AodLineProfile, String> {
+    let n = inp.vel_kms.len().min(inp.flux.len());
+    if n < 3 {
+        return Err("AOD profile requires at least 3 velocity/flux pixels".into());
+    }
+    let cat = inp.line_id.as_deref().and_then(lookup_line);
+    let lambda_rest_a = inp
+        .lambda_rest_a
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or_else(|| cat.map(|c| c.lambda_rest_a))
+        .unwrap_or(1031.9261);
+    let f_osc = inp
+        .f_osc
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or_else(|| cat.map(|c| c.f_osc))
+        .filter(|x| *x > 0.0)
+        .unwrap_or(0.1325);
+    let line_id = inp
+        .line_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.id.to_string()))
+        .unwrap_or_else(|| format!("LINE_{lambda_rest_a:.2}"));
+    let label = inp
+        .label
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| cat.map(|c| c.label.to_string()))
+        .unwrap_or_else(|| line_id.clone());
+
+    let prefactor = AOD_CONST / (f_osc * lambda_rest_a);
+    let mut tau_a = Vec::with_capacity(n);
+    let mut na_v = Vec::with_capacity(n);
+    let mut na_v_err = Vec::with_capacity(n);
+    let mut min_flux = f64::INFINITY;
+    let mut saturated_pixels = 0usize;
+
+    for i in 0..n {
+        let f_raw = if inp.flux[i].is_finite() {
+            inp.flux[i]
+        } else {
+            1.0
+        };
+        let err_raw = inp
+            .flux_err
+            .get(i)
+            .copied()
+            .filter(|e| e.is_finite() && *e > 0.0)
+            .unwrap_or(0.03);
+        let f_eff = f_raw.max(AOD_FLUX_FLOOR);
+        if inp.vel_kms[i] >= v_min && inp.vel_kms[i] <= v_max {
+            min_flux = min_flux.min(f_raw);
+            if f_raw < 0.05 {
+                saturated_pixels += 1;
+            }
+        }
+        let t = -f_eff.ln();
+        let dt = err_raw / f_eff;
+        tau_a.push(t);
+        na_v.push(prefactor * t);
+        na_v_err.push(prefactor * dt);
+    }
+
+    // Integrate N_a = \int_{v_min}^{v_max} N_a(v) dv using midpoint pixel widths
+    let mut n_a_total = 0.0_f64;
+    let mut var_n_a = 0.0_f64;
+    for i in 0..n {
+        let v = inp.vel_kms[i];
+        if v < v_min || v > v_max {
+            continue;
+        }
+        let dv = if i == 0 {
+            (inp.vel_kms[1] - inp.vel_kms[0]).abs()
+        } else if i == n - 1 {
+            (inp.vel_kms[n - 1] - inp.vel_kms[n - 2]).abs()
+        } else {
+            0.5 * (inp.vel_kms[i + 1] - inp.vel_kms[i - 1]).abs()
+        };
+        n_a_total += na_v[i] * dv;
+        let sig = na_v_err[i] * dv;
+        var_n_a += sig * sig;
+    }
+
+    let n_a_err = var_n_a.sqrt();
+    let ln10 = 10.0_f64.ln();
+    let (log10_n_a, log10_n_a_err) = if n_a_total > 0.0 {
+        (n_a_total.log10(), (n_a_err / (n_a_total * ln10)).min(2.0))
+    } else {
+        (0.0, 0.0)
+    };
+
+    Ok(AodLineProfile {
+        line_id,
+        label,
+        lambda_rest_a,
+        f_osc,
+        vel_kms: inp.vel_kms[..n].to_vec(),
+        tau_a,
+        na_v,
+        na_v_err,
+        n_a_total: n_a_total.max(0.0),
+        n_a_err,
+        log10_n_a,
+        log10_n_a_err,
+        min_flux: if min_flux.is_finite() { min_flux } else { 1.0 },
+        saturated_pixels,
+    })
+}
+
+fn lerp_series(xs: &[f64], ys: &[f64], xq: f64) -> f64 {
+    let n = xs.len().min(ys.len());
+    if n == 0 {
+        return 0.0;
+    }
+    if xq <= xs[0] {
+        return ys[0];
+    }
+    if xq >= xs[n - 1] {
+        return ys[n - 1];
+    }
+    let mut lo = 0usize;
+    let mut hi = n - 2;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if xs[mid + 1] < xq {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let span = xs[lo + 1] - xs[lo];
+    let t = if span.abs() > 1e-12 {
+        (xq - xs[lo]) / span
+    } else {
+        0.0
+    };
+    ys[lo] + t * (ys[lo + 1] - ys[lo])
+}
+
+/// Compute Savage & Sembach (1991) Apparent Optical Depth $N_a(v)$ profile(s) and check
+/// doublet saturation consistency.
+pub fn compute_aod_profile(req: &AodRequest) -> Result<AodResult, String> {
+    let n_s = req.strong.vel_kms.len();
+    if n_s < 3 {
+        return Err("Strong transition requires at least 3 velocity pixels".into());
+    }
+    let v_lo_default = req.strong.vel_kms.iter().copied().fold(f64::INFINITY, f64::min);
+    let v_hi_default = req
+        .strong
+        .vel_kms
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let v_min = req.v_min_kms.unwrap_or(v_lo_default);
+    let v_max = req.v_max_kms.unwrap_or(v_hi_default);
+    let (v_min, v_max) = if v_min <= v_max {
+        (v_min, v_max)
+    } else {
+        (v_max, v_min)
+    };
+
+    let strong = compute_single_aod(&req.strong, v_min, v_max)?;
+    let weak = match &req.weak {
+        Some(w) if w.vel_kms.len() >= 3 && w.flux.len() >= 3 => {
+            Some(compute_single_aod(w, v_min, v_max)?)
+        }
+        _ => None,
+    };
+
+    let (delta_na_v, saturation_excess_dex, saturation_sigma, hidden_saturation, diagnostic_label) =
+        if let Some(ref w) = weak {
+            let delta: Vec<f64> = strong
+                .vel_kms
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| lerp_series(&w.vel_kms, &w.na_v, v) - strong.na_v[i])
+                .collect();
+            let excess = if w.log10_n_a > 0.0 && strong.log10_n_a > 0.0 {
+                w.log10_n_a - strong.log10_n_a
+            } else {
+                0.0
+            };
+            let sigma_comb = (w.n_a_err * w.n_a_err + strong.n_a_err * strong.n_a_err).sqrt();
+            let sig = if sigma_comb > 0.0 {
+                (w.n_a_total - strong.n_a_total) / sigma_comb
+            } else {
+                0.0
+            };
+            let is_sat = (excess > 0.08 && sig > 2.0)
+                || excess > 0.14
+                || (strong.min_flux < 0.05 && excess > 0.05);
+            let label = if is_sat {
+                format!("Hidden Saturation (+{excess:.2} dex)")
+            } else if strong.saturated_pixels > 0 {
+                "Core Saturated (Lower Limit)".to_string()
+            } else {
+                "Optically Thin (Consistent)".to_string()
+            };
+            (Some(delta), Some(excess), Some(sig), is_sat, label)
+        } else {
+            let is_sat = strong.min_flux < 0.05 || strong.saturated_pixels >= 2;
+            let label = if is_sat {
+                "Core Saturated (Lower Limit)".to_string()
+            } else {
+                "Optically Thin".to_string()
+            };
+            (None, None, None, is_sat, label)
+        };
+
+    Ok(AodResult {
+        v_min_kms: v_min,
+        v_max_kms: v_max,
+        strong,
+        weak,
+        delta_na_v,
+        saturation_excess_dex,
+        saturation_sigma,
+        hidden_saturation,
+        diagnostic_label,
+    })
+}
+
+// ============================================================================
+// 4. Real Observed 1D Spectrum Importer & Monotone Cubic Continuum Spline
+// ============================================================================
+
+/// Anchor node for interactive continuum spline normalization.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ContinuumNode {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Output of [`normalize_continuum_nodes`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContinuumNormResult {
+    pub continuum: Vec<f64>,
+    pub flux_norm: Vec<f64>,
+    pub err_norm: Vec<f64>,
+}
+
+/// Fritsch-Carlson monotone piecewise cubic Hermite (PCHIP) continuum spline normalization.
+/// Never rings or overshoots between user continuum anchor nodes.
+pub fn normalize_continuum_nodes(
+    x: &[f64],
+    flux: &[f64],
+    err: &[f64],
+    nodes: &[ContinuumNode],
+) -> ContinuumNormResult {
+    let n = x.len().min(flux.len());
+    let mut clean_nodes: Vec<ContinuumNode> = nodes
+        .iter()
+        .copied()
+        .filter(|nd| nd.x.is_finite() && nd.y.is_finite() && nd.y > 0.0)
+        .collect();
+    clean_nodes.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
+    // Deduplicate nearly identical x nodes
+    let mut dedup: Vec<ContinuumNode> = Vec::with_capacity(clean_nodes.len());
+    for nd in clean_nodes {
+        if let Some(last) = dedup.last_mut() {
+            if (nd.x - last.x).abs() < 1e-9 {
+                last.y = 0.5 * (last.y + nd.y);
+                continue;
+            }
+        }
+        dedup.push(nd);
+    }
+
+    let continuum: Vec<f64> = if dedup.is_empty() {
+        vec![1.0; n]
+    } else if dedup.len() == 1 {
+        vec![dedup[0].y; n]
+    } else if dedup.len() == 2 {
+        let dx = dedup[1].x - dedup[0].x;
+        let slope = (dedup[1].y - dedup[0].y) / dx;
+        (0..n)
+            .map(|i| {
+                let xq = x[i].clamp(dedup[0].x, dedup[1].x);
+                (dedup[0].y + slope * (xq - dedup[0].x)).max(1e-12)
+            })
+            .collect()
+    } else {
+        // Fritsch-Carlson PCHIP slopes
+        let m = dedup.len();
+        let mut h = vec![0.0_f64; m - 1];
+        let mut delta = vec![0.0_f64; m - 1];
+        for k in 0..(m - 1) {
+            h[k] = dedup[k + 1].x - dedup[k].x;
+            delta[k] = (dedup[k + 1].y - dedup[k].y) / h[k];
+        }
+        let mut d = vec![0.0_f64; m];
+        for k in 1..(m - 1) {
+            if delta[k - 1] * delta[k] > 0.0 {
+                let w1 = 2.0 * h[k] + h[k - 1];
+                let w2 = h[k] + 2.0 * h[k - 1];
+                d[k] = (w1 + w2) / (w1 / delta[k - 1] + w2 / delta[k]);
+            }
+        }
+        // Endpoint derivatives (shape-preserving one-sided 3-point formula)
+        d[0] = ((2.0 * h[0] + h[1]) * delta[0] - h[0] * delta[1]) / (h[0] + h[1]);
+        if d[0].signum() != delta[0].signum() {
+            d[0] = 0.0;
+        } else if delta[0].signum() != delta[1].signum() && d[0].abs() > 3.0 * delta[0].abs() {
+            d[0] = 3.0 * delta[0];
+        }
+        let last = m - 1;
+        d[last] = ((2.0 * h[last - 1] + h[last - 2]) * delta[last - 1]
+            - h[last - 1] * delta[last - 2])
+            / (h[last - 1] + h[last - 2]);
+        if d[last].signum() != delta[last - 1].signum() {
+            d[last] = 0.0;
+        } else if delta[last - 1].signum() != delta[last - 2].signum()
+            && d[last].abs() > 3.0 * delta[last - 1].abs()
+        {
+            d[last] = 3.0 * delta[last - 1];
+        }
+
+        (0..n)
+            .map(|i| {
+                let xi = x[i];
+                if xi <= dedup[0].x {
+                    return dedup[0].y.max(1e-12);
+                }
+                if xi >= dedup[last].x {
+                    return dedup[last].y.max(1e-12);
+                }
+                let mut lo = 0usize;
+                let mut hi = last - 1;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    if dedup[mid + 1].x < xi {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let t = (xi - dedup[lo].x) / h[lo];
+                let t2 = t * t;
+                let t3 = t2 * t;
+                let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+                let h10 = t3 - 2.0 * t2 + t;
+                let h01 = -2.0 * t3 + 3.0 * t2;
+                let h11 = t3 - t2;
+                let val = h00 * dedup[lo].y
+                    + h10 * h[lo] * d[lo]
+                    + h01 * dedup[lo + 1].y
+                    + h11 * h[lo] * d[lo + 1];
+                val.max(1e-12)
+            })
+            .collect()
+    };
+
+    let mut flux_norm = Vec::with_capacity(n);
+    let mut err_norm = Vec::with_capacity(n);
+    for i in 0..n {
+        let c = continuum[i].max(1e-12);
+        flux_norm.push(flux[i] / c);
+        let e = err.get(i).copied().unwrap_or(0.03 * c);
+        err_norm.push((e / c).max(1e-4));
+    }
+
+    ContinuumNormResult {
+        continuum,
+        flux_norm,
+        err_norm,
+    }
+}
+
+/// Parsed observed (or demo) 1D absorption spectrum ready for the Voigt Lab.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedObservedSpectrum {
+    pub format: String,
+    pub object_name: String,
+    pub line_id: String,
+    pub label: String,
+    pub lambda_rest_a: f64,
+    pub f_osc: f64,
+    pub gamma_s: f64,
+    pub redshift: f64,
+    pub resolving_power: Option<f64>,
+    pub x_axis_kind: String,
+    pub vel_kms: Vec<f64>,
+    pub wave_obs_a: Vec<f64>,
+    pub flux_raw: Vec<f64>,
+    pub flux_norm: Vec<f64>,
+    pub flux_err: Vec<f64>,
+    pub continuum: Vec<f64>,
+    pub default_continuum_nodes: Vec<ContinuumNode>,
+    pub doublet_partner: Option<ParsedDoubletPartner>,
+    pub initial_components: Vec<VoigtComponentGuess>,
+}
+
+/// Optional weaker doublet member attached to a parsed spectrum or demo dataset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParsedDoubletPartner {
+    pub line_id: String,
+    pub label: String,
+    pub lambda_rest_a: f64,
+    pub f_osc: f64,
+    pub gamma_s: f64,
+    pub vel_kms: Vec<f64>,
+    pub flux_norm: Vec<f64>,
+    pub flux_err: Vec<f64>,
+}
+
+/// Parse an ASCII / CSV / TSV / VPFIT / linetools 1D spectrum string.
+pub fn parse_ascii_spectrum(
+    text: &str,
+    filename: Option<&str>,
+    lambda_rest_override: Option<f64>,
+    redshift_override: Option<f64>,
+    continuum_nodes: Option<&[ContinuumNode]>,
+) -> Result<ParsedObservedSpectrum, String> {
+    let mut header_object: Option<String> = None;
+    let mut header_ion: Option<String> = None;
+    let mut header_lam: Option<f64> = None;
+    let mut header_z: Option<f64> = None;
+    let mut header_r: Option<f64> = None;
+    let mut col_names: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<f64>> = Vec::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('#') || line.starts_with('!') || line.starts_with("//") {
+            let body = line.trim_start_matches(['#', '!', '/', ' ']);
+            if let Some(rest) = body.strip_prefix("OBJECT:") {
+                header_object = Some(rest.trim().to_string());
+            } else if let Some(rest) = body.strip_prefix("ION:") {
+                header_ion = Some(rest.trim().to_string());
+            } else if let Some(rest) = body.strip_prefix("LAMREST_A:") {
+                header_lam = rest.trim().parse::<f64>().ok();
+            } else if let Some(rest) = body.strip_prefix("REDSHIFT:") {
+                header_z = rest.trim().parse::<f64>().ok();
+            } else if let Some(rest) = body.strip_prefix("RESOLV:") {
+                header_r = rest.trim().parse::<f64>().ok();
+            }
+            continue;
+        }
+
+        let tokens: Vec<&str> = if line.contains(',') {
+            line.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if tokens.len() < 2 {
+            continue;
+        }
+        let parsed: Vec<Option<f64>> = tokens.iter().map(|t| t.parse::<f64>().ok()).collect();
+        if parsed.iter().all(Option::is_some) {
+            rows.push(parsed.into_iter().map(Option::unwrap).collect());
+        } else if rows.is_empty() && col_names.is_empty() {
+            col_names = tokens.iter().map(|s| s.to_ascii_lowercase()).collect();
+        }
+    }
+
+    if rows.len() < 5 {
+        return Err("ASCII/CSV spectrum must contain at least 5 numeric rows".into());
+    }
+
+    // Identify columns by header name or position
+    let ncols = rows[0].len();
+    let find_col = |needles: &[&str]| -> Option<usize> {
+        col_names
+            .iter()
+            .position(|c| needles.iter().any(|n| c.contains(n)))
+    };
+
+    let vel_col = find_col(&["v_kms", "vel", "velocity"]);
+    let wave_col = find_col(&["lambda_obs", "wave_obs", "wave", "wavelength", "lambda"]);
+    let flux_col = find_col(&["flux", "fnorm", "norm_flux", "spec", "intensity"])
+        .unwrap_or(if ncols >= 4 && vel_col == Some(0) && wave_col.is_some() { 3 } else { 1 });
+    let err_col = find_col(&["err", "error", "sigma", "unc"]).or_else(|| {
+        if flux_col + 1 < ncols {
+            Some(flux_col + 1)
+        } else {
+            None
+        }
+    });
+    let cont_col = find_col(&["cont", "continuum"]);
+
+    let x_col = vel_col.or(wave_col).unwrap_or(0);
+    let x_vals: Vec<f64> = rows.iter().filter_map(|r| r.get(x_col).copied()).collect();
+    let flux_raw: Vec<f64> = rows.iter().filter_map(|r| r.get(flux_col).copied()).collect();
+    let n = x_vals.len().min(flux_raw.len());
+    if n < 5 {
+        return Err("Could not extract valid x/flux columns from spectrum".into());
+    }
+
+    let x_is_vel = if vel_col.is_some() && x_col == vel_col.unwrap() {
+        true
+    } else if wave_col.is_some() && x_col == wave_col.unwrap() {
+        false
+    } else {
+        // Heuristic: negative values or centered near 0 -> velocity [km/s]
+        let x_min = x_vals[..n].iter().copied().fold(f64::INFINITY, f64::min);
+        let x_max = x_vals[..n].iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        x_min < 0.0 && x_max > 0.0 && x_max < 5000.0
+    };
+
+    let cat_line = header_ion.as_deref().and_then(lookup_line);
+    let lambda_rest_a = lambda_rest_override
+        .filter(|x| x.is_finite() && *x > 0.0)
+        .or(header_lam)
+        .or_else(|| cat_line.map(|c| c.lambda_rest_a))
+        .unwrap_or_else(|| {
+            if !x_is_vel {
+                let mid = x_vals[n / 2];
+                let z = redshift_override.or(header_z).unwrap_or(0.0);
+                let rest_mid = mid / (1.0 + z);
+                // Pick closest catalog line if within 15 Å, else use midpoint
+                identify_lines_at_wavelength(mid, z, 15.0)
+                    .first()
+                    .map(|m| m.line.lambda_rest_a)
+                    .unwrap_or(rest_mid.max(10.0))
+            } else {
+                1031.9261
+            }
+        });
+    let z = redshift_override
+        .filter(|v| v.is_finite())
+        .or(header_z)
+        .unwrap_or(0.0);
+
+    let (vel_kms, wave_obs_a) = if x_is_vel {
+        let v = x_vals[..n].to_vec();
+        let w: Vec<f64> = v
+            .iter()
+            .map(|&vi| lambda_rest_a * (1.0 + z) * (1.0 + vi / C_KMS))
+            .collect();
+        (v, w)
+    } else {
+        let w = x_vals[..n].to_vec();
+        let v: Vec<f64> = w
+            .iter()
+            .map(|&wi| C_KMS * (wi / (1.0 + z) - lambda_rest_a) / lambda_rest_a)
+            .collect();
+        (v, w)
+    };
+
+    let err_raw: Vec<f64> = if let Some(ec) = err_col {
+        rows[..n]
+            .iter()
+            .map(|r| r.get(ec).copied().filter(|e| e.is_finite() && *e > 0.0).unwrap_or(0.03))
+            .collect()
+    } else {
+        let est = estimate_flux_rms(&flux_raw[..n]);
+        vec![est; n]
+    };
+
+    let explicit_cont: Option<Vec<f64>> = cont_col.map(|cc| {
+        rows[..n]
+            .iter()
+            .map(|r| r.get(cc).copied().filter(|c| c.is_finite() && *c > 0.0).unwrap_or(1.0))
+            .collect()
+    });
+
+    finalize_parsed_spectrum(
+        "ascii".to_string(),
+        header_object
+            .or_else(|| filename.map(str::to_string))
+            .unwrap_or_else(|| "Observed 1D Spectrum".to_string()),
+        cat_line,
+        lambda_rest_a,
+        z,
+        header_r,
+        if x_is_vel { "velocity" } else { "wavelength" },
+        vel_kms,
+        wave_obs_a,
+        flux_raw[..n].to_vec(),
+        err_raw,
+        explicit_cont,
+        continuum_nodes,
+    )
+}
+
+fn estimate_flux_rms(flux: &[f64]) -> f64 {
+    let mut sorted: Vec<f64> = flux.iter().copied().filter(|x| x.is_finite()).collect();
+    if sorted.len() < 4 {
+        return 0.03;
+    }
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let upper_start = (sorted.len() * 6) / 10;
+    let upper = &sorted[upper_start..];
+    let med = upper[upper.len() / 2];
+    let mut devs: Vec<f64> = upper.iter().map(|&v| (v - med).abs()).collect();
+    devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mad = devs[devs.len() / 2];
+    (1.4826 * mad).max(0.01 * med.abs().max(1.0))
+}
+
+fn default_continuum_anchors(vel_kms: &[f64], flux_raw: &[f64]) -> Vec<ContinuumNode> {
+    let n = vel_kms.len().min(flux_raw.len());
+    if n < 4 {
+        return vec![];
+    }
+    let n_bins = 5usize.min(n);
+    let mut nodes = Vec::with_capacity(n_bins);
+    for b in 0..n_bins {
+        let i0 = (b * n) / n_bins;
+        let i1 = (((b + 1) * n) / n_bins).max(i0 + 1).min(n);
+        let mut vals: Vec<f64> = flux_raw[i0..i1]
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+        if vals.is_empty() {
+            continue;
+        }
+        vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        // 85th percentile tracks the continuum above absorption troughs
+        let y = vals[(vals.len() - 1) * 85 / 100];
+        let x = 0.5 * (vel_kms[i0] + vel_kms[i1 - 1]);
+        nodes.push(ContinuumNode { x, y });
+    }
+    nodes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_parsed_spectrum(
+    format: String,
+    object_name: String,
+    cat_line: Option<&'static AtomicLineEntry>,
+    lambda_rest_a: f64,
+    redshift: f64,
+    resolving_power: Option<f64>,
+    x_axis_kind: &str,
+    mut vel_kms: Vec<f64>,
+    mut wave_obs_a: Vec<f64>,
+    mut flux_raw: Vec<f64>,
+    mut err_raw: Vec<f64>,
+    explicit_cont: Option<Vec<f64>>,
+    continuum_nodes: Option<&[ContinuumNode]>,
+) -> Result<ParsedObservedSpectrum, String> {
+    // Ensure ascending velocity order
+    let n = vel_kms.len();
+    if n >= 2 && vel_kms[0] > vel_kms[n - 1] {
+        vel_kms.reverse();
+        wave_obs_a.reverse();
+        flux_raw.reverse();
+        err_raw.reverse();
+    }
+
+    let default_nodes = default_continuum_anchors(&vel_kms, &flux_raw);
+
+    // Determine continuum normalization
+    let (continuum, flux_norm, flux_err) = if let Some(nodes) = continuum_nodes.filter(|nd| !nd.is_empty()) {
+        let normed = normalize_continuum_nodes(&vel_kms, &flux_raw, &err_raw, nodes);
+        (normed.continuum, normed.flux_norm, normed.err_norm)
+    } else if let Some(mut cont) = explicit_cont {
+        if cont.len() == n && vel_kms.len() == n {
+            let fn_v: Vec<f64> = (0..n).map(|i| flux_raw[i] / cont[i].max(1e-12)).collect();
+            let en_v: Vec<f64> = (0..n)
+                .map(|i| (err_raw[i] / cont[i].max(1e-12)).max(1e-4))
+                .collect();
+            (cont, fn_v, en_v)
+        } else {
+            cont.resize(n, 1.0);
+            (cont, flux_raw.clone(), err_raw.clone())
+        }
+    } else {
+        // Check if raw flux already looks continuum-normalized (85th percentile in [0.6, 1.4])
+        let mut sorted: Vec<f64> = flux_raw.iter().copied().filter(|v| v.is_finite()).collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p85 = sorted.get((sorted.len().saturating_sub(1)) * 85 / 100).copied().unwrap_or(1.0);
+        if (0.6..=1.4).contains(&p85) {
+            let cont = vec![1.0; n];
+            let err_clean: Vec<f64> = err_raw.iter().map(|&e| e.max(1e-4)).collect();
+            (cont, flux_raw.clone(), err_clean)
+        } else {
+            let normed = normalize_continuum_nodes(&vel_kms, &flux_raw, &err_raw, &default_nodes);
+            (normed.continuum, normed.flux_norm, normed.err_norm)
+        }
+    };
+
+    let matched_cat = cat_line.or_else(|| {
+        identify_lines_at_wavelength(lambda_rest_a, 0.0, 2.0)
+            .first()
+            .map(|m| &LINE_ID_CATALOG[LINE_ID_CATALOG.iter().position(|e| e.id == m.line.id).unwrap()])
+    });
+    let line_id = matched_cat
+        .map(|c| c.id.to_string())
+        .unwrap_or_else(|| format!("LINE_{lambda_rest_a:.2}"));
+    let label = matched_cat
+        .map(|c| c.label.to_string())
+        .unwrap_or_else(|| format!("λ {lambda_rest_a:.2} Å"));
+    let f_osc = matched_cat.map(|c| c.f_osc).filter(|x| *x > 0.0).unwrap_or(0.1325);
+    let gamma_s = matched_cat.map(|c| c.gamma_s).unwrap_or(4.149e8);
+
+    // Auto-seed initial components for convenience
+    let dummy_tr = ResolvedTransition {
+        line_id: line_id.clone(),
+        label: label.clone(),
+        lambda_rest_a,
+        f_osc,
+        gamma_s,
+        vel_kms: vel_kms.clone(),
+        flux: flux_norm.clone(),
+        flux_err: flux_err.clone(),
+        resolving_power,
+        dv_kms: ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1).max(1) as f64)).max(1e-3),
+        mask: vec![true; n],
+    };
+    let initial_components = auto_seed_components(&dummy_tr, 3);
+
+    Ok(ParsedObservedSpectrum {
+        format,
+        object_name,
+        line_id,
+        label,
+        lambda_rest_a,
+        f_osc,
+        gamma_s,
+        redshift,
+        resolving_power,
+        x_axis_kind: x_axis_kind.to_string(),
+        vel_kms,
+        wave_obs_a,
+        flux_raw,
+        flux_norm,
+        flux_err,
+        continuum,
+        default_continuum_nodes: default_nodes,
+        doublet_partner: None,
+        initial_components,
+    })
+}
+
+/// Pure-Rust FITS header card parser helper for 1D spectra (`NAXIS=1`, `NAXIS=2`, and `BINTABLE`).
+struct SimpleFitsHduHeader {
+    xtension: String,
+    bitpix: i32,
+    naxis: usize,
+    naxis1: usize,
+    naxis2: usize,
+    pcount: usize,
+    gcount: usize,
+    tfields: usize,
+    bscale: f64,
+    bzero: f64,
+    crval1: Option<f64>,
+    cdelt1: Option<f64>,
+    crpix1: Option<f64>,
+    ctype1: String,
+    object: String,
+    ion: String,
+    lamrest: Option<f64>,
+    redshift: Option<f64>,
+    resolv: Option<f64>,
+    ttype: Vec<String>,
+    tform: Vec<String>,
+    header_bytes: usize,
+}
+
+fn parse_card_str_val(raw: &str) -> String {
+    let t = raw.trim_start();
+    if let Some(after) = t.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = after.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out.trim().to_string();
+    }
+    match t.find('/') {
+        Some(p) => t[..p].trim().to_string(),
+        None => t.trim().to_string(),
+    }
+}
+
+fn parse_card_f64_val(raw: &str) -> Option<f64> {
+    let s = parse_card_str_val(raw);
+    s.parse::<f64>()
+        .ok()
+        .or_else(|| s.replace(['D', 'd'], "E").parse::<f64>().ok())
+}
+
+fn parse_hdu_header(bytes: &[u8], offset: usize) -> Result<SimpleFitsHduHeader, String> {
+    if offset >= bytes.len() {
+        return Err("Unexpected EOF before FITS HDU header".into());
+    }
+    let mut hdr = SimpleFitsHduHeader {
+        xtension: String::new(),
+        bitpix: 8,
+        naxis: 0,
+        naxis1: 0,
+        naxis2: 0,
+        pcount: 0,
+        gcount: 1,
+        tfields: 0,
+        bscale: 1.0,
+        bzero: 0.0,
+        crval1: None,
+        cdelt1: None,
+        crpix1: None,
+        ctype1: String::new(),
+        object: String::new(),
+        ion: String::new(),
+        lamrest: None,
+        redshift: None,
+        resolv: None,
+        ttype: Vec::new(),
+        tform: Vec::new(),
+        header_bytes: 0,
+    };
+
+    let mut pos = offset;
+    let mut found_end = false;
+    while pos + FITS_BLOCK_BYTES <= bytes.len() {
+        let block = &bytes[pos..pos + FITS_BLOCK_BYTES];
+        pos += FITS_BLOCK_BYTES;
+        for c in 0..(FITS_BLOCK_BYTES / FITS_CARD_BYTES) {
+            let card = std::str::from_utf8(&block[c * FITS_CARD_BYTES..(c + 1) * FITS_CARD_BYTES])
+                .unwrap_or("");
+            let key = card[..8.min(card.len())].trim();
+            if key == "END" && (card.len() < 10 || &card[8..10] != "= ") {
+                found_end = true;
+                break;
+            }
+            if card.len() < 10 || &card[8..10] != "= " {
+                continue;
+            }
+            let val = &card[10..];
+            match key {
+                "XTENSION" => hdr.xtension = parse_card_str_val(val),
+                "BITPIX" => hdr.bitpix = parse_card_f64_val(val).unwrap_or(8.0) as i32,
+                "NAXIS" => hdr.naxis = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
+                "NAXIS1" => hdr.naxis1 = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
+                "NAXIS2" => hdr.naxis2 = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
+                "PCOUNT" => hdr.pcount = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
+                "GCOUNT" => hdr.gcount = parse_card_f64_val(val).unwrap_or(1.0).max(1.0) as usize,
+                "TFIELDS" => hdr.tfields = parse_card_f64_val(val).unwrap_or(0.0).max(0.0) as usize,
+                "BSCALE" => {
+                    if let Some(v) = parse_card_f64_val(val) {
+                        hdr.bscale = v;
+                    }
+                }
+                "BZERO" => {
+                    if let Some(v) = parse_card_f64_val(val) {
+                        hdr.bzero = v;
+                    }
+                }
+                "CRVAL1" => hdr.crval1 = parse_card_f64_val(val),
+                "CDELT1" | "CD1_1" => {
+                    if hdr.cdelt1.is_none() || key == "CDELT1" {
+                        hdr.cdelt1 = parse_card_f64_val(val);
+                    }
+                }
+                "CRPIX1" => hdr.crpix1 = parse_card_f64_val(val),
+                "CTYPE1" => hdr.ctype1 = parse_card_str_val(val),
+                "OBJECT" => hdr.object = parse_card_str_val(val),
+                "ION" => hdr.ion = parse_card_str_val(val),
+                "LAMREST" => hdr.lamrest = parse_card_f64_val(val),
+                "REDSHIFT" => hdr.redshift = parse_card_f64_val(val),
+                "RESOLV" => hdr.resolv = parse_card_f64_val(val),
+                _ => {
+                    if let Some(rest) = key.strip_prefix("TTYPE") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if idx >= 1 {
+                                if hdr.ttype.len() < idx {
+                                    hdr.ttype.resize(idx, String::new());
+                                }
+                                hdr.ttype[idx - 1] = parse_card_str_val(val).to_ascii_lowercase();
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("TFORM") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if idx >= 1 {
+                                if hdr.tform.len() < idx {
+                                    hdr.tform.resize(idx, String::new());
+                                }
+                                hdr.tform[idx - 1] = parse_card_str_val(val).to_ascii_uppercase();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if found_end {
+            break;
+        }
+    }
+    if !found_end {
+        return Err("FITS header END card not found".into());
+    }
+    hdr.header_bytes = pos - offset;
+    Ok(hdr)
+}
+
+fn decode_fits_array(raw: &[u8], bitpix: i32, bscale: f64, bzero: f64) -> Result<Vec<f64>, String> {
+    let out: Vec<f64> = match bitpix {
+        -32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| (f32::from_be_bytes(*c) as f64) * bscale + bzero)
+            .collect(),
+        -64 => raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_be_bytes(*c) * bscale + bzero)
+            .collect(),
+        16 => raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (i16::from_be_bytes(*c) as f64) * bscale + bzero)
+            .collect(),
+        32 => raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| (i32::from_be_bytes(*c) as f64) * bscale + bzero)
+            .collect(),
+        8 => raw.iter().map(|&b| (b as f64) * bscale + bzero).collect(),
+        other => return Err(format!("Unsupported FITS BITPIX={other}")),
+    };
+    Ok(out)
+}
+
+fn parse_tform(tform: &str) -> (usize, char, usize) {
+    let s = tform.trim();
+    let code_pos = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(0);
+    let repeat: usize = if code_pos == 0 {
+        1
+    } else {
+        s[..code_pos].parse::<usize>().unwrap_or(1)
+    };
+    let code = s.as_bytes().get(code_pos).copied().unwrap_or(b'B') as char;
+    let elem_bytes = match code {
+        'L' | 'B' | 'A' => 1,
+        'I' => 2,
+        'J' | 'E' => 4,
+        'K' | 'D' | 'C' => 8,
+        'M' => 16,
+        _ => 1,
+    };
+    (repeat, code, elem_bytes)
+}
+
+fn read_bintable_col_f64(
+    table_bytes: &[u8],
+    row_stride: usize,
+    n_rows: usize,
+    col_offset: usize,
+    repeat: usize,
+    code: char,
+    elem_bytes: usize,
+) -> Vec<f64> {
+    let mut out = Vec::new();
+    let decode_one = |slice: &[u8]| -> f64 {
+        match code {
+            'E' if slice.len() >= 4 => {
+                f32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64
+            }
+            'D' if slice.len() >= 8 => f64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]),
+            'J' if slice.len() >= 4 => {
+                i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]) as f64
+            }
+            'I' if slice.len() >= 2 => i16::from_be_bytes([slice[0], slice[1]]) as f64,
+            'K' if slice.len() >= 8 => i64::from_be_bytes([
+                slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+            ]) as f64,
+            _ => 0.0,
+        }
+    };
+
+    if repeat > 1 && n_rows >= 1 {
+        // HST/COS x1d style: vector array stored inside row 0
+        let base = col_offset;
+        for k in 0..repeat {
+            let p = base + k * elem_bytes;
+            if p + elem_bytes <= table_bytes.len() {
+                out.push(decode_one(&table_bytes[p..p + elem_bytes]));
+            }
+        }
+    } else {
+        for r in 0..n_rows {
+            let p = r * row_stride + col_offset;
+            if p + elem_bytes <= table_bytes.len() {
+                out.push(decode_one(&table_bytes[p..p + elem_bytes]));
+            }
+        }
+    }
+    out
+}
+
+/// Parse a 1D FITS spectrum (`NAXIS=1` primary, `NAXIS=2` multi-row `[WAVE, FLUX, ERR, TAU]`,
+/// or `BINTABLE` extension such as HST/COS `x1d.fits`, Keck/HIRES, VLT/UVES, JWST).
+pub fn parse_fits_1d_spectrum(
+    bytes: &[u8],
+    filename: Option<&str>,
+    lambda_rest_override: Option<f64>,
+    redshift_override: Option<f64>,
+    continuum_nodes: Option<&[ContinuumNode]>,
+) -> Result<ParsedObservedSpectrum, String> {
+    if bytes.len() < FITS_BLOCK_BYTES {
+        return Err("FITS payload is shorter than one 2880-byte FITS block".into());
+    }
+
+    let primary = parse_hdu_header(bytes, 0)?;
+    let primary_bpp = (primary.bitpix.unsigned_abs() as usize / 8).max(1);
+    let primary_elems = match primary.naxis {
+        0 => 0,
+        1 => primary.naxis1,
+        2 => primary.naxis1.saturating_mul(primary.naxis2),
+        _ => primary.naxis1.saturating_mul(primary.naxis2),
+    };
+    let primary_data_bytes = primary_elems * primary_bpp;
+    let primary_data_padded = primary_data_bytes.div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES;
+
+    let mut object = if !primary.object.is_empty() {
+        primary.object.clone()
+    } else {
+        filename.unwrap_or("FITS 1D Spectrum").to_string()
+    };
+    let mut ion_str = primary.ion.clone();
+    let mut hdr_lam = primary.lamrest;
+    let mut hdr_z = primary.redshift;
+    let mut hdr_r = primary.resolv;
+
+    // 1. Check for a BINTABLE extension first if primary has NAXIS=0 or is empty
+    let mut offset = primary.header_bytes + primary_data_padded;
+    while offset + FITS_BLOCK_BYTES <= bytes.len() {
+        let Ok(ext) = parse_hdu_header(bytes, offset) else {
+            break;
+        };
+        let ext_data_raw = ext.naxis1.saturating_mul(ext.naxis2).saturating_add(ext.pcount) * ext.gcount;
+        let ext_data_start = offset + ext.header_bytes;
+        let ext_data_end = (ext_data_start + ext_data_raw).min(bytes.len());
+
+        if ext.xtension.eq_ignore_ascii_case("BINTABLE") && ext.tfields >= 2 && ext.naxis2 >= 1 {
+            if !ext.object.is_empty() {
+                object = ext.object.clone();
+            }
+            if !ext.ion.is_empty() {
+                ion_str = ext.ion.clone();
+            }
+            hdr_lam = hdr_lam.or(ext.lamrest);
+            hdr_z = hdr_z.or(ext.redshift);
+            hdr_r = hdr_r.or(ext.resolv);
+
+            // Compute byte offsets for each column
+            let mut offsets = Vec::with_capacity(ext.tfields);
+            let mut specs = Vec::with_capacity(ext.tfields);
+            let mut cur = 0usize;
+            for c in 0..ext.tfields {
+                let tf = ext.tform.get(c).map(String::as_str).unwrap_or("1E");
+                let (rep, code, eb) = parse_tform(tf);
+                offsets.push(cur);
+                specs.push((rep, code, eb));
+                cur += rep * eb;
+            }
+            let find_col = |needles: &[&str]| -> Option<usize> {
+                ext.ttype
+                    .iter()
+                    .position(|name| needles.iter().any(|nd| name.contains(nd)))
+            };
+            let vel_c = find_col(&["vel", "v_kms"]);
+            let wave_c = find_col(&["wave", "lam"]);
+            let flux_c = find_col(&["flux", "spec", "fnorm"]).unwrap_or(1.min(ext.tfields - 1));
+            let err_c = find_col(&["err", "sigma", "unc"]);
+            let cont_c = find_col(&["cont"]);
+
+            let x_c = vel_c.or(wave_c).unwrap_or(0);
+            let tbl = &bytes[ext_data_start..ext_data_end];
+            let read_c = |ci: usize| {
+                let (rep, code, eb) = specs[ci];
+                read_bintable_col_f64(tbl, ext.naxis1, ext.naxis2, offsets[ci], rep, code, eb)
+            };
+
+            let x_vals = read_c(x_c);
+            let flux_raw = read_c(flux_c);
+            let n = x_vals.len().min(flux_raw.len());
+            if n >= 5 {
+                let err_raw = err_c
+                    .map(read_c)
+                    .filter(|v| v.len() >= n)
+                    .map(|v| v[..n].to_vec())
+                    .unwrap_or_else(|| vec![estimate_flux_rms(&flux_raw[..n]); n]);
+                let explicit_cont = cont_c
+                    .map(read_c)
+                    .filter(|v| v.len() >= n)
+                    .map(|v| v[..n].to_vec());
+
+                let x_is_vel = vel_c.is_some() && x_c == vel_c.unwrap();
+                let cat_line = lookup_line(&ion_str);
+                let z = redshift_override.or(hdr_z).unwrap_or(0.0);
+                let lam0 = lambda_rest_override
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .or(hdr_lam)
+                    .or_else(|| cat_line.map(|c| c.lambda_rest_a))
+                    .unwrap_or_else(|| {
+                        if !x_is_vel {
+                            identify_lines_at_wavelength(x_vals[n / 2], z, 15.0)
+                                .first()
+                                .map(|m| m.line.lambda_rest_a)
+                                .unwrap_or((x_vals[n / 2] / (1.0 + z)).max(10.0))
+                        } else {
+                            1031.9261
+                        }
+                    });
+                let (vel_kms, wave_obs_a) = if x_is_vel {
+                    let v = x_vals[..n].to_vec();
+                    let w = v
+                        .iter()
+                        .map(|&vi| lam0 * (1.0 + z) * (1.0 + vi / C_KMS))
+                        .collect();
+                    (v, w)
+                } else {
+                    let w = x_vals[..n].to_vec();
+                    let v = w
+                        .iter()
+                        .map(|&wi| C_KMS * (wi / (1.0 + z) - lam0) / lam0)
+                        .collect();
+                    (v, w)
+                };
+
+                return finalize_parsed_spectrum(
+                    "fits-bintable".to_string(),
+                    object,
+                    cat_line,
+                    lam0,
+                    z,
+                    hdr_r,
+                    if x_is_vel { "velocity" } else { "wavelength" },
+                    vel_kms,
+                    wave_obs_a,
+                    flux_raw[..n].to_vec(),
+                    err_raw,
+                    explicit_cont,
+                    continuum_nodes,
+                );
+            }
+        }
+
+        let ext_data_padded = ext_data_raw.div_ceil(FITS_BLOCK_BYTES) * FITS_BLOCK_BYTES;
+        offset = ext_data_start + ext_data_padded;
+    }
+
+    // 2. Otherwise parse Primary HDU NAXIS=1 or NAXIS=2 (e.g. CGS 4-row 1D spectrum FITS)
+    if primary.naxis == 0 || primary.naxis1 < 5 {
+        return Err("FITS file contains no readable 1D spectrum or BINTABLE extension".into());
+    }
+    let start = primary.header_bytes;
+    let end = (start + primary_data_bytes).min(bytes.len());
+    let arr = decode_fits_array(&bytes[start..end], primary.bitpix, primary.bscale, primary.bzero)?;
+    let n = primary.naxis1;
+    let cat_line = lookup_line(&ion_str);
+    let z = redshift_override.or(hdr_z).unwrap_or(0.0);
+
+    if primary.naxis == 2 && primary.naxis2 >= 2 && arr.len() >= 2 * n {
+        // Row 0 = WAVE_OBS_A, Row 1 = FLUX, Row 2 (opt) = ERROR
+        let row0 = &arr[0..n];
+        let row1 = &arr[n..2 * n];
+        let row2 = if primary.naxis2 >= 3 && arr.len() >= 3 * n {
+            arr[2 * n..3 * n].to_vec()
+        } else {
+            vec![estimate_flux_rms(row1); n]
+        };
+        let lam0 = lambda_rest_override
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .or(hdr_lam)
+            .or_else(|| cat_line.map(|c| c.lambda_rest_a))
+            .unwrap_or_else(|| {
+                identify_lines_at_wavelength(row0[n / 2], z, 15.0)
+                    .first()
+                    .map(|m| m.line.lambda_rest_a)
+                    .unwrap_or((row0[n / 2] / (1.0 + z)).max(10.0))
+            });
+        let wave_obs_a = row0.to_vec();
+        let vel_kms: Vec<f64> = match (
+            primary.ctype1.to_ascii_uppercase().contains("VEL"),
+            primary.crval1,
+            primary.cdelt1,
+        ) {
+            (true, Some(crval), Some(cdelt)) => {
+                let crpix = primary.crpix1.unwrap_or(1.0);
+                (0..n)
+                    .map(|i| crval + ((i as f64 + 1.0) - crpix) * cdelt)
+                    .collect()
+            }
+            _ => wave_obs_a
+                .iter()
+                .map(|&wi| C_KMS * (wi / (1.0 + z) - lam0) / lam0)
+                .collect(),
+        };
+        return finalize_parsed_spectrum(
+            "fits-1d-multirow".to_string(),
+            object,
+            cat_line,
+            lam0,
+            z,
+            hdr_r,
+            "wavelength",
+            vel_kms,
+            wave_obs_a,
+            row1.to_vec(),
+            row2,
+            None,
+            continuum_nodes,
+        );
+    }
+
+    // NAXIS=1 primary spectrum using WCS CRVAL1 / CDELT1 / CRPIX1
+    let flux_raw = arr[..n.min(arr.len())].to_vec();
+    let n = flux_raw.len();
+    let crval1 = primary.crval1.unwrap_or(-300.0);
+    let cdelt1 = primary.cdelt1.unwrap_or(2.0);
+    let crpix1 = primary.crpix1.unwrap_or(1.0);
+    let x_vals: Vec<f64> = (0..n)
+        .map(|i| crval1 + ((i as f64 + 1.0) - crpix1) * cdelt1)
+        .collect();
+    let x_is_vel = primary.ctype1.to_ascii_uppercase().contains("VEL")
+        || (x_vals[0] < 0.0 && x_vals[n - 1] > 0.0);
+    let lam0 = lambda_rest_override
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or(hdr_lam)
+        .or_else(|| cat_line.map(|c| c.lambda_rest_a))
+        .unwrap_or_else(|| {
+            if !x_is_vel {
+                identify_lines_at_wavelength(x_vals[n / 2], z, 15.0)
+                    .first()
+                    .map(|m| m.line.lambda_rest_a)
+                    .unwrap_or((x_vals[n / 2] / (1.0 + z)).max(10.0))
+            } else {
+                1031.9261
+            }
+        });
+    let (vel_kms, wave_obs_a) = if x_is_vel {
+        let w = x_vals
+            .iter()
+            .map(|&vi| lam0 * (1.0 + z) * (1.0 + vi / C_KMS))
+            .collect();
+        (x_vals, w)
+    } else {
+        let v = x_vals
+            .iter()
+            .map(|&wi| C_KMS * (wi / (1.0 + z) - lam0) / lam0)
+            .collect();
+        (v, x_vals)
+    };
+    let err_raw = vec![estimate_flux_rms(&flux_raw); n];
+    finalize_parsed_spectrum(
+        "fits-1d-primary".to_string(),
+        object,
+        cat_line,
+        lam0,
+        z,
+        hdr_r,
+        if x_is_vel { "velocity" } else { "wavelength" },
+        vel_kms,
+        wave_obs_a,
+        flux_raw,
+        err_raw,
+        None,
+        continuum_nodes,
+    )
+}
+
+/// Unified entry point for observed 1D spectra (ASCII/CSV/TSV/VPFIT or raw FITS bytes).
+pub fn parse_observed_spectrum(
+    raw_bytes: &[u8],
+    filename: Option<&str>,
+    lambda_rest_override: Option<f64>,
+    redshift_override: Option<f64>,
+    continuum_nodes: Option<&[ContinuumNode]>,
+) -> Result<ParsedObservedSpectrum, String> {
+    let looks_fits = raw_bytes.len() >= 9 && raw_bytes.starts_with(b"SIMPLE  =");
+    if looks_fits {
+        parse_fits_1d_spectrum(
+            raw_bytes,
+            filename,
+            lambda_rest_override,
+            redshift_override,
+            continuum_nodes,
+        )
+    } else {
+        let text = std::str::from_utf8(raw_bytes)
+            .map_err(|_| "Uploaded file is neither valid FITS nor UTF-8 ASCII/CSV".to_string())?;
+        parse_ascii_spectrum(
+            text,
+            filename,
+            lambda_rest_override,
+            redshift_override,
+            continuum_nodes,
+        )
+    }
+}
+
+/// Zero-dependency standard Base64 decoder (for JSON FITS uploads in `voigt_api`).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity((input.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => (b - b'A') as u32,
+            b'a'..=b'z' => (b - b'a' + 26) as u32,
+            b'0'..=b'9' => (b - b'0' + 52) as u32,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err(format!("Invalid base64 byte: 0x{b:02X}")),
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// 5. Built-In Synthetic HST/COS O VI & Keck/HIRES Mg II Doublet Benchmarks
+// ============================================================================
+
+/// Generate a realistic built-in benchmark doublet spectrum (`"demo_cos_ovi"` or `"demo_hires_mgii"`).
+pub fn build_demo_spectrum(preset: &str) -> ParsedObservedSpectrum {
+    match preset.trim().to_ascii_lowercase().as_str() {
+        "demo_hires_mgii" | "mgii" | "hires_mgii" => build_demo_hires_mgii(),
+        _ => build_demo_cos_ovi(),
+    }
+}
+
+fn build_demo_cos_ovi() -> ParsedObservedSpectrum {
+    let strong_spec = lookup_line("OVI_1032").unwrap();
+    let weak_spec = lookup_line("OVI_1038").unwrap();
+    let n = 241usize;
+    let v_min = -240.0;
+    let v_max = 240.0;
+    let dv = (v_max - v_min) / ((n - 1) as f64);
+    let vel_kms: Vec<f64> = (0..n).map(|i| v_min + (i as f64) * dv).collect();
+    let r = 18_000.0;
+    let snr = 25.0;
+    let z = 0.2145;
+
+    // Two physical CGM O VI components:
+    // C1 has strong optical depth in 1032 (mildly unresolved hidden saturation at COS R=18k!)
+    // C2 is a broad warm-hot wing
+    let truth = [(-32.0, 14.88, 12.5), (48.0, 14.28, 32.0)];
+    let f_strong_clean = evaluate_voigt_transition_flux(
+        strong_spec.lambda_rest_a,
+        strong_spec.f_osc,
+        strong_spec.gamma_s,
+        &vel_kms,
+        &truth,
+        Some(r),
+    );
+    let f_weak_clean = evaluate_voigt_transition_flux(
+        weak_spec.lambda_rest_a,
+        weak_spec.f_osc,
+        weak_spec.gamma_s,
+        &vel_kms,
+        &truth,
+        Some(r),
+    );
+    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr, 401_032);
+    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr, 401_038);
+
+    let wave_obs_a: Vec<f64> = vel_kms
+        .iter()
+        .map(|&v| strong_spec.lambda_rest_a * (1.0 + z) * (1.0 + v / C_KMS))
+        .collect();
+
+    // Slightly offset initial guesses so clicking "Fit LM" demonstrates genuine convergence
+    let initial_components = vec![
+        VoigtComponentGuess {
+            v_center_kms: -28.0,
+            log10_n_cm2: 14.55,
+            b_kms: 18.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        },
+        VoigtComponentGuess {
+            v_center_kms: 54.0,
+            log10_n_cm2: 14.05,
+            b_kms: 26.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        },
+    ];
+
+    ParsedObservedSpectrum {
+        format: "demo-hst-cos".to_string(),
+        object_name: "COS-Halos J1133+0327 (z=0.2145)".to_string(),
+        line_id: strong_spec.id.to_string(),
+        label: strong_spec.label.to_string(),
+        lambda_rest_a: strong_spec.lambda_rest_a,
+        f_osc: strong_spec.f_osc,
+        gamma_s: strong_spec.gamma_s,
+        redshift: z,
+        resolving_power: Some(r),
+        x_axis_kind: "velocity".to_string(),
+        vel_kms: vel_kms.clone(),
+        wave_obs_a,
+        flux_raw: f_strong_obs.clone(),
+        flux_norm: f_strong_obs,
+        flux_err: e_strong,
+        continuum: vec![1.0; n],
+        default_continuum_nodes: vec![
+            ContinuumNode { x: -240.0, y: 1.0 },
+            ContinuumNode { x: -120.0, y: 1.0 },
+            ContinuumNode { x: 0.0, y: 1.0 },
+            ContinuumNode { x: 120.0, y: 1.0 },
+            ContinuumNode { x: 240.0, y: 1.0 },
+        ],
+        doublet_partner: Some(ParsedDoubletPartner {
+            line_id: weak_spec.id.to_string(),
+            label: weak_spec.label.to_string(),
+            lambda_rest_a: weak_spec.lambda_rest_a,
+            f_osc: weak_spec.f_osc,
+            gamma_s: weak_spec.gamma_s,
+            vel_kms,
+            flux_norm: f_weak_obs,
+            flux_err: e_weak,
+        }),
+        initial_components,
+    }
+}
+
+fn build_demo_hires_mgii() -> ParsedObservedSpectrum {
+    let strong_spec = lookup_line("MgII_2796").unwrap();
+    let weak_spec = lookup_line("MgII_2803").unwrap();
+    let n = 281usize;
+    let v_min = -180.0;
+    let v_max = 180.0;
+    let dv = (v_max - v_min) / ((n - 1) as f64);
+    let vel_kms: Vec<f64> = (0..n).map(|i| v_min + (i as f64) * dv).collect();
+    let r = 45_000.0;
+    let snr = 35.0;
+    let z = 0.7420;
+
+    let truth = [
+        (-66.0, 12.95, 8.5),
+        (-8.0, 13.72, 10.5),
+        (52.0, 12.65, 9.5),
+    ];
+    let f_strong_clean = evaluate_voigt_transition_flux(
+        strong_spec.lambda_rest_a,
+        strong_spec.f_osc,
+        strong_spec.gamma_s,
+        &vel_kms,
+        &truth,
+        Some(r),
+    );
+    let f_weak_clean = evaluate_voigt_transition_flux(
+        weak_spec.lambda_rest_a,
+        weak_spec.f_osc,
+        weak_spec.gamma_s,
+        &vel_kms,
+        &truth,
+        Some(r),
+    );
+    let (f_strong_obs, e_strong) = apply_photon_noise(&f_strong_clean, snr, 402_796);
+    let (f_weak_obs, e_weak) = apply_photon_noise(&f_weak_clean, snr, 402_803);
+
+    let wave_obs_a: Vec<f64> = vel_kms
+        .iter()
+        .map(|&v| strong_spec.lambda_rest_a * (1.0 + z) * (1.0 + v / C_KMS))
+        .collect();
+
+    let initial_components = vec![
+        VoigtComponentGuess {
+            v_center_kms: -62.0,
+            log10_n_cm2: 12.75,
+            b_kms: 11.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        },
+        VoigtComponentGuess {
+            v_center_kms: -5.0,
+            log10_n_cm2: 13.45,
+            b_kms: 13.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        },
+        VoigtComponentGuess {
+            v_center_kms: 55.0,
+            log10_n_cm2: 12.45,
+            b_kms: 12.0,
+            fixed: false,
+            fix_v: false,
+            fix_log_n: false,
+            fix_b: false,
+            tie_v_to: None,
+            tie_b_to: None,
+        },
+    ];
+
+    ParsedObservedSpectrum {
+        format: "demo-keck-hires".to_string(),
+        object_name: "Keck/HIRES Q1217+023 (z=0.7420)".to_string(),
+        line_id: strong_spec.id.to_string(),
+        label: strong_spec.label.to_string(),
+        lambda_rest_a: strong_spec.lambda_rest_a,
+        f_osc: strong_spec.f_osc,
+        gamma_s: strong_spec.gamma_s,
+        redshift: z,
+        resolving_power: Some(r),
+        x_axis_kind: "velocity".to_string(),
+        vel_kms: vel_kms.clone(),
+        wave_obs_a,
+        flux_raw: f_strong_obs.clone(),
+        flux_norm: f_strong_obs,
+        flux_err: e_strong,
+        continuum: vec![1.0; n],
+        default_continuum_nodes: vec![
+            ContinuumNode { x: -180.0, y: 1.0 },
+            ContinuumNode { x: -90.0, y: 1.0 },
+            ContinuumNode { x: 0.0, y: 1.0 },
+            ContinuumNode { x: 90.0, y: 1.0 },
+            ContinuumNode { x: 180.0, y: 1.0 },
+        ],
+        doublet_partner: Some(ParsedDoubletPartner {
+            line_id: weak_spec.id.to_string(),
+            label: weak_spec.label.to_string(),
+            lambda_rest_a: weak_spec.lambda_rest_a,
+            f_osc: weak_spec.f_osc,
+            gamma_s: weak_spec.gamma_s,
+            vel_kms,
+            flux_norm: f_weak_obs,
+            flux_err: e_weak,
+        }),
+        initial_components,
+    }
+}
+
+// ============================================================================
+// 6. Publication-Grade ApJ LaTeX `deluxetable` & CSV Exporters
+// ============================================================================
+
+/// Format fitted Voigt components with $1\sigma$ Jacobian uncertainties as an ApJ `deluxetable`.
+pub fn format_voigt_apj_latex(result: &VoigtLmResult, object_name: &str) -> String {
+    let lines_label: String = result
+        .transitions
+        .iter()
+        .map(|t| t.label.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let r_label = match result.resolving_power {
+        Some(r) if r > 10.0 => format!("R = {:.0}", r),
+        _ => "unconvolved".to_string(),
+    };
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "\\begin{{deluxetable}}{{cccc}}");
+    let _ = writeln!(
+        out,
+        "\\tablecaption{{Joint Levenberg--Marquardt Voigt Profile Fit: {} ({})}}",
+        object_name, lines_label
+    );
+    let _ = writeln!(
+        out,
+        "\\tablehead{{\\colhead{{Comp}} & \\colhead{{$v_c$ (km s$^{{-1}}$)}} & \\colhead{{$\\log(N / \\mathrm{{cm}}^{{-2}})$}} & \\colhead{{$b$ (km s$^{{-1}}$)}}}}"
+    );
+    let _ = writeln!(out, "\\startdata");
+    for c in &result.components {
+        let v_str = if c.fixed_v {
+            format!("${:.2}$ (fixed)", c.v_center_kms)
+        } else {
+            format!("${:.2} \\pm {:.2}$", c.v_center_kms, c.v_err_kms)
+        };
+        let n_str = if c.fixed_log_n {
+            format!("${:.3}$ (fixed)", c.log10_n_cm2)
+        } else {
+            format!("${:.3} \\pm {:.3}$", c.log10_n_cm2, c.log_n_err_dex)
+        };
+        let b_str = if c.fixed_b {
+            format!("${:.2}$ (fixed)", c.b_kms)
+        } else {
+            format!("${:.2} \\pm {:.2}$", c.b_kms, c.b_err_kms)
+        };
+        let _ = writeln!(out, "{} & {} & {} & {} \\\\", c.index, v_str, n_str, b_str);
+    }
+    let _ = writeln!(out, "\\hline");
+    let _ = writeln!(
+        out,
+        "Total & \\nodata & ${:.3} \\pm {:.3}$ & \\nodata \\\\",
+        result.log10_n_total, result.log10_n_total_err
+    );
+    let _ = writeln!(out, "\\enddata");
+    let _ = writeln!(
+        out,
+        "\\tablecomments{{Damped Levenberg--Marquardt fit ({}; $N_{{\\rm pix}}={}$, dof $={}$, $\\chi^2_\\nu={:.3}$, $\\mathrm{{AIC}}={:.1}$, $\\mathrm{{BIC}}={:.1}$). Uncertainties are $1\\sigma$ from $(J^T W J)^{{-1}} \\max(1, \\chi^2_\\nu)$.}}",
+        r_label, result.n_data, result.dof, result.chi2_red, result.aic, result.bic
+    );
+    let _ = writeln!(out, "\\end{{deluxetable}}");
+    out
+}
+
+/// Format fitted Voigt components with $1\sigma$ uncertainties as a clean CSV table.
+pub fn format_voigt_csv(result: &VoigtLmResult) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(
+        out,
+        "# chi2_red={:.4}, aic={:.2}, bic={:.2}, dof={}, log10_n_total={:.4}+/-{:.4}",
+        result.chi2_red,
+        result.aic,
+        result.bic,
+        result.dof,
+        result.log10_n_total,
+        result.log10_n_total_err
+    );
+    let _ = writeln!(
+        out,
+        "component,v_center_kms,v_err_kms,log10_n_cm2,log_n_err_dex,b_kms,b_err_kms,fixed_v,fixed_log_n,fixed_b"
+    );
+    for c in &result.components {
+        let _ = writeln!(
+            out,
+            "{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{}",
+            c.index,
+            c.v_center_kms,
+            c.v_err_kms,
+            c.log10_n_cm2,
+            c.log_n_err_dex,
+            c.b_kms,
+            c.b_err_kms,
+            c.fixed_v,
+            c.fixed_log_n,
+            c.fixed_b
+        );
+    }
+    out
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::io::fits_writer::{write_spectrum_fits_1d, SpectrumExportMeta};
+
+    #[test]
+    fn test_line_id_catalog_coverage_and_matching() {
+        assert!(
+            LINE_ID_CATALOG.len() >= 45,
+            "expected >= 45 transitions, got {}",
+            LINE_ID_CATALOG.len()
+        );
+        // Check Ly alpha at z = 0.5 -> obs = 1823.505 A
+        let obs = 1215.6701 * 1.5;
+        let matches = identify_lines_at_wavelength(obs, 0.5, 2.0);
+        assert!(!matches.is_empty());
+        assert_eq!(matches[0].line.id, "HI_1216");
+        assert!(matches[0].delta_v_kms.abs() < 1e-3);
+        assert!((matches[0].implied_z - 0.5).abs() < 1e-6);
+
+        // Check O VI doublet lookup
+        let ovi = lookup_line("OVI_1032").unwrap();
+        assert_eq!(ovi.doublet_partner, Some("OVI_1038"));
+    }
+
+    #[test]
+    fn test_lm_two_component_noisy_recovery_within_3sigma() {
+        let line = lookup_line("CIV_1548").unwrap();
+        let n = 261usize;
+        let vel: Vec<f64> = (0..n).map(|i| -200.0 + 1.5 * (i as f64)).collect();
+        let r = 45_000.0;
+        let snr = 30.0;
+        let truth = [(-38.0, 13.75, 14.0), (26.0, 13.45, 22.0)];
+
+        let clean = evaluate_voigt_transition_flux(
+            line.lambda_rest_a,
+            line.f_osc,
+            line.gamma_s,
+            &vel,
+            &truth,
+            Some(r),
+        );
+        let (flux_obs, flux_err) = apply_photon_noise(&clean, snr, 202_601);
+
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("CIV_1548".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                gamma_s: None,
+                vel_kms: vel,
+                flux: flux_obs,
+                flux_err,
+                resolving_power: Some(r),
+            }],
+            resolving_power: Some(r),
+            initial_components: vec![
+                VoigtComponentGuess {
+                    v_center_kms: -32.0,
+                    log10_n_cm2: 13.4,
+                    b_kms: 19.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+                VoigtComponentGuess {
+                    v_center_kms: 32.0,
+                    log10_n_cm2: 13.2,
+                    b_kms: 17.0,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                },
+            ],
+            max_iterations: Some(80),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("Synthetic-CIV".into()),
+        };
+
+        let res = fit_voigt_lm(&req).unwrap();
+        assert!(res.converged, "LM should converge");
+        assert!(
+            (0.6..=1.5).contains(&res.chi2_red),
+            "expected chi2_red in [0.6, 1.5], got {}",
+            res.chi2_red
+        );
+        assert!(res.aic.is_finite() && res.bic > res.aic);
+        assert_eq!(res.components.len(), 2);
+
+        let mut fitted = res.components.clone();
+        fitted.sort_by(|a, b| a.v_center_kms.partial_cmp(&b.v_center_kms).unwrap());
+
+        for (comp, &(tv, tn, tb)) in fitted.iter().zip(truth.iter()) {
+            assert!(
+                comp.v_err_kms > 0.0 && comp.v_err_kms.is_finite(),
+                "positive finite v_err expected"
+            );
+            assert!(
+                comp.log_n_err_dex > 0.0 && comp.log_n_err_dex.is_finite(),
+                "positive finite log_n_err expected"
+            );
+            assert!(
+                comp.b_err_kms > 0.0 && comp.b_err_kms.is_finite(),
+                "positive finite b_err expected"
+            );
+            let zv = (comp.v_center_kms - tv).abs() / comp.v_err_kms;
+            let zn = (comp.log10_n_cm2 - tn).abs() / comp.log_n_err_dex;
+            let zb = (comp.b_kms - tb).abs() / comp.b_err_kms;
+            assert!(
+                zv < 3.0 && zn < 3.0 && zb < 3.0,
+                "component recovery outside 3 sigma: v={:.2}+/-{:.2} (true {tv}), logN={:.3}+/-{:.3} (true {tn}), b={:.2}+/-{:.2} (true {tb})",
+                comp.v_center_kms, comp.v_err_kms, comp.log10_n_cm2, comp.log_n_err_dex, comp.b_kms, comp.b_err_kms
+            );
+        }
+        assert!(res.apj_latex.contains("\\begin{deluxetable}"));
+        assert!(res.csv.contains("v_center_kms,v_err_kms"));
+    }
+
+    #[test]
+    fn test_joint_ovi_doublet_breaks_saturation_degeneracy() {
+        let s_line = lookup_line("OVI_1032").unwrap();
+        let w_line = lookup_line("OVI_1038").unwrap();
+        let n = 221usize;
+        let vel: Vec<f64> = (0..n).map(|i| -220.0 + 2.0 * (i as f64)).collect();
+        let r = 18_000.0;
+        let snr = 30.0;
+        let truth = [(0.0, 14.90, 12.0)];
+
+        let f_s_clean = evaluate_voigt_transition_flux(
+            s_line.lambda_rest_a,
+            s_line.f_osc,
+            s_line.gamma_s,
+            &vel,
+            &truth,
+            Some(r),
+        );
+        let f_w_clean = evaluate_voigt_transition_flux(
+            w_line.lambda_rest_a,
+            w_line.f_osc,
+            w_line.gamma_s,
+            &vel,
+            &truth,
+            Some(r),
+        );
+        let (f_s, e_s) = apply_photon_noise(&f_s_clean, snr, 991032);
+        let (f_w, e_w) = apply_photon_noise(&f_w_clean, snr, 991038);
+
+        let req = VoigtLmRequest {
+            transitions: vec![
+                TransitionSpectrumInput {
+                    line_id: Some("OVI_1032".into()),
+                    label: None,
+                    lambda_rest_a: None,
+                    f_osc: None,
+                    gamma_s: None,
+                    vel_kms: vel.clone(),
+                    flux: f_s,
+                    flux_err: e_s,
+                    resolving_power: Some(r),
+                },
+                TransitionSpectrumInput {
+                    line_id: Some("OVI_1038".into()),
+                    label: None,
+                    lambda_rest_a: None,
+                    f_osc: None,
+                    gamma_s: None,
+                    vel_kms: vel,
+                    flux: f_w,
+                    flux_err: e_w,
+                    resolving_power: Some(r),
+                },
+            ],
+            resolving_power: Some(r),
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: 4.0,
+                log10_n_cm2: 14.4,
+                b_kms: 18.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            max_iterations: Some(80),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("Joint-OVI".into()),
+        };
+
+        let res = fit_voigt_lm(&req).unwrap();
+        assert!(res.converged);
+        assert_eq!(res.transitions.len(), 2);
+        let c = &res.components[0];
+        assert!(
+            (c.log10_n_cm2 - 14.90).abs() < 0.08,
+            "joint doublet should recover saturated logN=14.90 cleanly, got {:.3} +/- {:.3}",
+            c.log10_n_cm2,
+            c.log_n_err_dex
+        );
+        assert!(
+            (c.b_kms - 12.0).abs() < 2.0,
+            "joint doublet should recover b=12.0 cleanly, got {:.2} +/- {:.2}",
+            c.b_kms,
+            c.b_err_kms
+        );
+    }
+
+    #[test]
+    fn test_savage_sembach_aod_thin_accuracy_and_hidden_saturation() {
+        let s_line = lookup_line("OVI_1032").unwrap();
+        let w_line = lookup_line("OVI_1038").unwrap();
+        let n = 401usize;
+        let vel: Vec<f64> = (0..n).map(|i| -200.0 + 1.0 * (i as f64)).collect();
+
+        // 1. Optically thin line: logN_a must match true logN to < 0.02 dex
+        let log_n_thin = 13.60;
+        let f_thin = evaluate_voigt_transition_flux(
+            s_line.lambda_rest_a,
+            s_line.f_osc,
+            s_line.gamma_s,
+            &vel,
+            &[(0.0, log_n_thin, 25.0)],
+            None,
+        );
+        let f_thin_w = evaluate_voigt_transition_flux(
+            w_line.lambda_rest_a,
+            w_line.f_osc,
+            w_line.gamma_s,
+            &vel,
+            &[(0.0, log_n_thin, 25.0)],
+            None,
+        );
+        let aod_thin = compute_aod_profile(&AodRequest {
+            strong: AodTransitionInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                vel_kms: vel.clone(),
+                flux: f_thin,
+                flux_err: vec![0.02; n],
+            },
+            weak: Some(AodTransitionInput {
+                line_id: Some("OVI_1038".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                vel_kms: vel.clone(),
+                flux: f_thin_w,
+                flux_err: vec![0.02; n],
+            }),
+            v_min_kms: Some(-120.0),
+            v_max_kms: Some(120.0),
+        })
+        .unwrap();
+        assert!(
+            (aod_thin.strong.log10_n_a - log_n_thin).abs() < 0.02,
+            "thin AOD logN={:.4} vs true {log_n_thin}",
+            aod_thin.strong.log10_n_a
+        );
+        assert!(
+            !aod_thin.hidden_saturation,
+            "optically thin doublet should NOT flag hidden saturation"
+        );
+
+        // 2. Narrow saturated doublet convolved with COS R=18,000 LSF -> hidden saturation!
+        let f_sat_s = evaluate_voigt_transition_flux(
+            s_line.lambda_rest_a,
+            s_line.f_osc,
+            s_line.gamma_s,
+            &vel,
+            &[(0.0, 14.95, 6.0)],
+            Some(18_000.0),
+        );
+        let f_sat_w = evaluate_voigt_transition_flux(
+            w_line.lambda_rest_a,
+            w_line.f_osc,
+            w_line.gamma_s,
+            &vel,
+            &[(0.0, 14.95, 6.0)],
+            Some(18_000.0),
+        );
+        let aod_sat = compute_aod_profile(&AodRequest {
+            strong: AodTransitionInput {
+                line_id: Some("OVI_1032".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                vel_kms: vel.clone(),
+                flux: f_sat_s,
+                flux_err: vec![0.02; n],
+            },
+            weak: Some(AodTransitionInput {
+                line_id: Some("OVI_1038".into()),
+                label: None,
+                lambda_rest_a: None,
+                f_osc: None,
+                vel_kms: vel,
+                flux: f_sat_w,
+                flux_err: vec![0.02; n],
+            }),
+            v_min_kms: Some(-80.0),
+            v_max_kms: Some(80.0),
+        })
+        .unwrap();
+        assert!(
+            aod_sat.hidden_saturation,
+            "saturated unresolved COS doublet MUST trigger hidden_saturation (excess={:?})",
+            aod_sat.saturation_excess_dex
+        );
+        assert!(aod_sat.saturation_excess_dex.unwrap_or(0.0) > 0.10);
+    }
+
+    #[test]
+    fn test_parse_ascii_csv_fits_and_continuum_spline() {
+        // 1. ASCII CSV with tilted unnormalized continuum
+        let mut csv = String::from("# OBJECT: Test-QSO\n# ION: OVI_1032\nvel,flux,err\n");
+        for i in 0..41 {
+            let v = -200.0 + 10.0 * (i as f64);
+            let cont = 10.0 + 0.01 * v;
+            let abs = (-0.8 * (-(v / 25.0).powi(2)).exp()).exp();
+            csv.push_str(&format!("{v:.2},{:.5},0.25\n", cont * abs));
+        }
+        let nodes = vec![
+            ContinuumNode { x: -200.0, y: 8.0 },
+            ContinuumNode { x: 0.0, y: 10.0 },
+            ContinuumNode { x: 200.0, y: 12.0 },
+        ];
+        let parsed = parse_ascii_spectrum(&csv, Some("test.csv"), None, None, Some(&nodes)).unwrap();
+        assert_eq!(parsed.vel_kms.len(), 41);
+        assert!((parsed.flux_norm[0] - 1.0).abs() < 0.01);
+        assert!((parsed.flux_norm[40] - 1.0).abs() < 0.01);
+        assert!((parsed.flux_norm[20] - (-0.8_f64).exp()).abs() < 0.01);
+
+        // 2. Round-trip 1D FITS spectrum written by fits_writer
+        let vel: Vec<f64> = (0..61).map(|i| -150.0 + 5.0 * (i as f64)).collect();
+        let flux: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-0.7 * (-(v / 20.0).powi(2)).exp()).exp())
+            .collect();
+        let err = vec![0.03; 61];
+        let tau: Vec<f64> = flux.iter().map(|&f| -f.ln()).collect();
+        let meta = SpectrumExportMeta {
+            object: "FITS-Test-QSO".into(),
+            ion: "OVI_1032".into(),
+            lambda_rest_a: 1031.9261,
+            redshift: 0.15,
+            resolving_power: 18_000.0,
+            snr: 30.0,
+        };
+        let fits_bytes = write_spectrum_fits_1d(&vel, &flux, &err, &tau, &meta).unwrap();
+        let parsed_fits =
+            parse_observed_spectrum(&fits_bytes, Some("test.fits"), None, None, None).unwrap();
+        assert_eq!(parsed_fits.vel_kms.len(), 61);
+        assert_eq!(parsed_fits.object_name, "FITS-Test-QSO");
+        assert!((parsed_fits.flux_norm[30] - flux[30]).abs() < 1e-4);
+    }
+}

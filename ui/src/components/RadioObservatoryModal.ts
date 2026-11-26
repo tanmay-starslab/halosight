@@ -1,7 +1,14 @@
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import {
+  evalStretchValue,
+  Observatory2DInspector,
+  prepareStretchContext,
+  type Map2DDescriptor,
+} from './Observatory2DInspector';
 
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
@@ -292,6 +299,8 @@ export class RadioObservatoryModal {
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private inspector!: Observatory2DInspector;
+  private detachCanvas: (() => void) | null = null;
 
   constructor(opts: RadioObservatoryModalOptions = {}) {
     this.opts = opts;
@@ -301,7 +310,21 @@ export class RadioObservatoryModal {
     this.el.setAttribute('data-radio-observatory-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
 
+    this.inspector = new Observatory2DInspector({
+      scopeId: 'ro',
+      initialStretch: 'asinh',
+      enablePvSlit: false,
+      isHostOpen: () => this.openState,
+      getActiveMap: () => this.getActiveMapDescriptor(),
+      onRedraw: () => {
+        this.cachedMapKey = '';
+        this.drawRadioMap();
+      },
+      onNotify: this.opts.onNotify,
+    });
+
     this.render();
+    this.mountInspector();
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
@@ -311,8 +334,50 @@ export class RadioObservatoryModal {
         this.drawRadioMap();
         this.drawHiSpectrum();
         this.drawBtfrPlot();
+        this.inspector.redrawInspectorCanvases();
       }
     });
+  }
+
+  private mountInspector(): void {
+    const card = this.el.querySelector<HTMLElement>('.ro-card');
+    const header = this.el.querySelector<HTMLElement>('.ro-header');
+    const mapWrap = this.el.querySelector<HTMLElement>('.ro-map-wrap');
+    if (card) {
+      card.style.position = 'relative';
+      if (header) {
+        header.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+      }
+      card.appendChild(this.inspector.ds9OverlayEl);
+    }
+    if (mapWrap) {
+      mapWrap.insertAdjacentElement('afterend', this.inspector.drawerEl);
+    }
+  }
+
+  private getActiveMapDescriptor(): Map2DDescriptor | null {
+    const d = this.syncData;
+    if (!d) return null;
+    const values =
+      this.layer === 'stokes_i'
+        ? d.stokes_i_jy_beam
+        : this.layer === 'polarized_p'
+          ? d.polarized_p_jy_beam
+          : this.layer === 'f_pol'
+            ? d.f_pol
+            : d.spectral_alpha;
+    return {
+      width: d.size,
+      height: d.size,
+      values,
+      yUp: false,
+      unit: this.cachedMapBounds.unit,
+      label: `${d.band_label} ${this.layer}`,
+      halfExtentKpc: d.half_extent_kpc,
+      redshift: d.redshift,
+      distanceMpc: d.distance_mpc,
+      diverging: this.layer === 'spectral_alpha',
+    };
   }
 
   private render(): void {
@@ -494,6 +559,7 @@ export class RadioObservatoryModal {
         this.syncHeaderControls();
         this.drawRadioMap();
         this.updateMapReadout();
+        this.inspector.onMapDataUpdated();
       });
     });
 
@@ -535,8 +601,14 @@ export class RadioObservatoryModal {
       this.updateMapReadout();
     });
 
+    this.detachCanvas = this.inspector.attachCanvas(this.mapCanvasEl, (w, h) => {
+      const m = this.getMapRect(w, h);
+      return { x: m.x, y: m.y, w: m.size, h: m.size };
+    });
+
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.openState) {
+        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
         e.preventDefault();
         e.stopPropagation();
         this.close();
@@ -548,6 +620,7 @@ export class RadioObservatoryModal {
       this.drawRadioMap();
       this.drawHiSpectrum();
       this.drawBtfrPlot();
+      this.inspector.redrawInspectorCanvases();
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-radio-observatory-dialog]');
     if (dialog) this.ro.observe(dialog);
@@ -635,6 +708,7 @@ export class RadioObservatoryModal {
       this.drawRadioMap();
       this.renderRadioKpis();
       this.updateMapReadout();
+      this.inspector.onMapDataUpdated();
     } catch (err) {
       if (controller.signal.aborted || seq !== this.syncReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -764,7 +838,7 @@ export class RadioObservatoryModal {
   }
 
   private buildOffscreenMap(data: SynchrotronApiResponse, cvd: boolean): void {
-    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${data.elapsed_ms}`;
+    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${this.inspector.getStretchCacheKey()}|${data.elapsed_ms}`;
     if (this.cachedMapKey === key && this.cachedMapCanvas) return;
 
     const n = data.size;
@@ -817,20 +891,27 @@ export class RadioObservatoryModal {
     }
 
     const iMaskFloor = data.peak_i_jy_beam * 1e-4;
+    const isDiv = this.layer === 'spectral_alpha';
+    const isHdr = this.layer === 'stokes_i' || this.layer === 'polarized_p';
+    const sctx = prepareStretchContext(
+      arr,
+      lo,
+      hi,
+      this.inspector.getStretch(),
+      isDiv,
+      isHdr,
+      this.inspector.getContrast(),
+      this.inspector.getBias(),
+    );
     for (let i = 0; i < n * n; i++) {
       const v = arr[i] ?? 0;
       let t: number;
       if (this.layer === 'stokes_i' || this.layer === 'polarized_p') {
-        const u = Math.max(0, Math.min(1, v / hi));
-        const s = 0.025;
-        t = Math.asinh(u / s) / Math.asinh(1 / s);
+        t = evalStretchValue(sctx, v);
       } else if (this.layer === 'f_pol') {
-        t = data.stokes_i_jy_beam[i] > iMaskFloor ? Math.max(0, Math.min(1, (v - lo) / (hi - lo))) : 0;
+        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0;
       } else {
-        t =
-          data.stokes_i_jy_beam[i] > iMaskFloor
-            ? Math.max(0, Math.min(1, (v - lo) / (hi - lo)))
-            : 0.5;
+        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0.5;
       }
       const [r, g, b] = sampleRgb(stops, t);
       const o = i * 4;
@@ -961,6 +1042,11 @@ export class RadioObservatoryModal {
     ctx.font = `9px ${UI_MONO}`;
     ctx.fillText(`${data.beam_fwhm_kpc.toFixed(2)} kpc`, bx + beamR + 6, by + 6);
 
+    const activeDesc = this.getActiveMapDescriptor();
+    if (activeDesc) {
+      this.inspector.drawMapOverlays(ctx, { x: m.x, y: m.y, w: m.size, h: m.size }, activeDesc);
+    }
+
     // Axis ticks in kpc (left & bottom)
     const half = data.half_extent_kpc;
     const axisColor = isLight ? '#383e4a' : '#9aa3b8';
@@ -1028,11 +1114,9 @@ export class RadioObservatoryModal {
     ctx.save();
     ctx.translate(cbX + cbW + 46, cbY + cbH * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
     ctx.font = `600 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#383e4a' : '#bcc5d8';
-    ctx.fillText(unit, 0, 0);
+    drawMathText(ctx, unit, 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1050,7 +1134,9 @@ export class RadioObservatoryModal {
     const data = this.syncData;
     if (!data) return;
     if (!this.hoverNorm) {
-      this.mapReadoutEl.textContent = `Band ${data.freq_mhz >= 1000 ? `${(data.freq_mhz / 1000).toFixed(1)} GHz` : `${data.freq_mhz.toFixed(0)} MHz`} / λ = ${(data.wavelength_m * 100).toFixed(1)} cm / Peak ${formatFluxJy(data.peak_i_jy_beam)}`;
+      this.mapReadoutEl.innerHTML = formatMathHtml(
+        `Band ${data.freq_mhz >= 1000 ? `${(data.freq_mhz / 1000).toFixed(1)} GHz` : `${data.freq_mhz.toFixed(0)} MHz`} / λ = ${(data.wavelength_m * 100).toFixed(1)} cm / Peak ${formatFluxJy(data.peak_i_jy_beam)}`,
+      );
       return;
     }
     const ix = Math.max(0, Math.min(data.size - 1, Math.floor(this.hoverNorm.nx * data.size)));
@@ -1061,7 +1147,9 @@ export class RadioObservatoryModal {
     const iVal = data.stokes_i_jy_beam[idx] ?? 0;
     const fVal = (data.f_pol[idx] ?? 0) * 100;
     const aVal = data.spectral_alpha[idx] ?? data.alpha_theory;
-    this.mapReadoutEl.textContent = `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`;
+    this.mapReadoutEl.innerHTML = formatMathHtml(
+      `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`,
+    );
   }
 
   private renderRadioKpis(): void {
@@ -1073,24 +1161,24 @@ export class RadioObservatoryModal {
     const depol = d.depolarization_ratio.toFixed(2);
     this.radioKpiEl.innerHTML = `
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">Peak I / T_B</div>
+        <div class="ro-kpi-label">${formatMathHtml('Peak I / T_B')}</div>
         <div class="ro-kpi-val mono">${formatFluxJy(d.peak_i_jy_beam)}</div>
-        <div class="ro-kpi-sub mono">T_B ${formatTempK(d.peak_tb_k)}</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`T_B ${formatTempK(d.peak_tb_k)}`)}</div>
       </div>
       <div class="ro-kpi-card" data-slot="ro-fpol-card">
-        <div class="ro-kpi-label">&lt;f_pol&gt; Active Band</div>
+        <div class="ro-kpi-label">${formatMathHtml('<f_pol> Active Band')}</div>
         <div class="ro-kpi-val mono" data-slot="ro-fpol-val">${fpolPct}%</div>
-        <div class="ro-kpi-sub mono">p₀ = ${(d.p0_intrinsic * 100).toFixed(1)}%</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`p_0 = ${(d.p0_intrinsic * 100).toFixed(1)}%`)}</div>
       </div>
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">f_pol(150) / f_pol(10G)</div>
+        <div class="ro-kpi-label">${formatMathHtml('f_pol(150) / f_pol(10G)')}</div>
         <div class="ro-kpi-val mono" data-slot="ro-depol-val">${depol}</div>
         <div class="ro-kpi-sub mono">150M ${f150Pct}% vs 10G ${f10gPct}%</div>
       </div>
       <div class="ro-kpi-card">
-        <div class="ro-kpi-label">Spectral α / Max |RM|</div>
+        <div class="ro-kpi-label">${formatMathHtml('Spectral α / Max |RM|')}</div>
         <div class="ro-kpi-val mono">${d.mean_alpha.toFixed(2)}</div>
-        <div class="ro-kpi-sub mono">|RM| ${d.max_abs_rm_rad_m2.toFixed(0)} rad/m²</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`|RM| ${d.max_abs_rm_rad_m2.toFixed(0)} rad/m^2`)}</div>
       </div>
     `;
   }
@@ -1223,20 +1311,18 @@ export class RadioObservatoryModal {
       ctx.stroke();
 
       const midX = (x1 + x2) * 0.5;
-      ctx.font = `600 9.5px ${UI_MONO}`;
-      const tw = ctx.measureText(label).width;
+      ctx.font = `600 9.5px ${UI_SANS}`;
+      const tw = measureMathText(ctx, label).width;
       ctx.fillStyle = isLight ? 'rgba(250, 250, 246, 0.90)' : 'rgba(10, 12, 19, 0.86)';
       ctx.fillRect(midX - tw * 0.5 - 4, y - 7, tw + 8, 14);
       ctx.fillStyle = color;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(label, midX, y);
+      drawMathText(ctx, label, midX, y, { align: 'center', baseline: 'middle' });
     };
 
     const w50Color = cvd ? '#e69f00' : isLight ? '#b06a00' : '#f4c152';
     const w20Color = cvd ? '#d55e00' : isLight ? '#b83c24' : '#f28268';
-    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W50 ${d.w50_kms.toFixed(0)} km/s`, w50Color);
-    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W20 ${d.w20_kms.toFixed(0)} km/s`, w20Color);
+    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W_50 ${d.w50_kms.toFixed(0)} km s^-1`, w50Color);
+    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W_20 ${d.w20_kms.toFixed(0)} km s^-1`, w20Color);
 
     // Axes & labels
     const axisStroke = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.22)';
@@ -1266,14 +1352,15 @@ export class RadioObservatoryModal {
     }
 
     ctx.font = `500 9.5px ${UI_SANS}`;
-    ctx.fillText('LOS Velocity v [km/s]', padL + pw * 0.5, padT + ph + 16);
+    drawMathText(ctx, 'LOS Velocity v [km s^-1]', padL + pw * 0.5, padT + ph + 16, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     ctx.save();
     ctx.translate(12, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('S_ν [mJy]', 0, 0);
+    drawMathText(ctx, 'S_ν [mJy]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1282,11 +1369,11 @@ export class RadioObservatoryModal {
     if (!d) return;
     const logMhi = d.m_hi_derived_msun > 0 ? Math.log10(d.m_hi_derived_msun).toFixed(2) : '--';
     this.hiKpiEl.innerHTML = `
-      <span class="ro-chip">W50 <strong>${d.w50_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">W20 <strong>${d.w20_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">V_flat <strong>${d.v_flat_kms.toFixed(1)} km/s</strong></span>
-      <span class="ro-chip">log M_HI <strong>${logMhi}</strong></span>
-      <span class="ro-chip">S_int <strong>${d.s_int_jy_kms.toFixed(1)} Jy km/s</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_50')} <strong>${formatMathHtml(`${d.w50_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_20')} <strong>${formatMathHtml(`${d.w20_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('V_flat')} <strong>${formatMathHtml(`${d.v_flat_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('log M_HI')} <strong>${logMhi}</strong></span>
+      <span class="ro-chip">${formatMathHtml('S_int')} <strong>${formatMathHtml(`${d.s_int_jy_kms.toFixed(1)} Jy km/s`)}</strong></span>
     `;
   }
 
@@ -1318,9 +1405,9 @@ export class RadioObservatoryModal {
     const absDelta = Math.abs(btfr.delta_btfr_dex);
     const sign = btfr.delta_btfr_dex >= 0 ? '+' : '';
     const hasPoint = btfr.m_bar_msun > 0 && btfr.v_flat_kms > 5;
-    this.btfrBadgeEl.textContent = hasPoint
-      ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex`
-      : 'Δ_BTFR N/A';
+    this.btfrBadgeEl.innerHTML = formatMathHtml(
+      hasPoint ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex` : 'Δ_BTFR N/A',
+    );
     this.btfrBadgeEl.classList.remove('good', 'warn', 'alert');
     if (hasPoint) {
       if (absDelta <= btfr.btfr_scatter_dex * 1.25) this.btfrBadgeEl.classList.add('good');
@@ -1452,33 +1539,36 @@ export class RadioObservatoryModal {
     }
 
     ctx.font = `500 9.5px ${UI_SANS}`;
-    ctx.fillText('log₁₀(V_flat / km s⁻¹)', padL + pw * 0.5, padT + ph + 16);
+    drawMathText(ctx, 'log_10(V_flat / km s^-1)', padL + pw * 0.5, padT + ph + 16, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     ctx.save();
     ctx.translate(12, padT + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('log₁₀(M_bar / M☉)', 0, 0);
+    drawMathText(ctx, 'log_10(M_bar / M☉)', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     // Compact in-plot legend (top-left)
     ctx.fillStyle = isLight ? 'rgba(250, 250, 246, 0.86)' : 'rgba(10, 12, 19, 0.78)';
     ctx.fillRect(padL + 6, padT + 5, 168, 30);
-    ctx.font = `500 9.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'middle';
+    ctx.font = `500 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#383e4a' : '#c6d0e4';
-    ctx.fillText(`SPARC (N=40)  σ=${btfr.btfr_scatter_dex.toFixed(2)} dex`, padL + 12, padT + 14);
+    drawMathText(ctx, `SPARC (N=40)  σ=${btfr.btfr_scatter_dex.toFixed(2)} dex`, padL + 12, padT + 14, {
+      align: 'left',
+      baseline: 'middle',
+    });
     ctx.fillStyle = isLight ? '#996400' : '#f5c248';
-    ctx.fillText(
-      `★ M_bar ${formatMassMsun(btfr.m_bar_msun)}`,
-      padL + 12,
-      padT + 27,
-    );
+    drawMathText(ctx, `★ M_bar ${formatMassMsun(btfr.m_bar_msun)}`, padL + 12, padT + 27, {
+      align: 'left',
+      baseline: 'middle',
+    });
   }
 
   destroy(): void {
+    this.detachCanvas?.();
+    this.inspector.destroy();
     this.syncAbort?.abort();
     this.hiAbort?.abort();
     if (this.hiDebounceTimer !== null) {

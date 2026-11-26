@@ -32,6 +32,7 @@ import {
 import { BrushOverlay, ensureBrushStyles } from './BrushOverlay';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import {
   ObsOverlayPicker,
@@ -2297,16 +2298,15 @@ export class ScalingExplorerModal {
     // Axis titles
     ctx.fillStyle = labelColor;
     ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(preset.xLabel, bounds.left + bounds.width * 0.5, bounds.bottom + 36);
+    drawMathText(ctx, preset.xLabel, bounds.left + bounds.width * 0.5, bounds.bottom + 36, {
+      align: 'center',
+      baseline: 'bottom',
+    });
 
     ctx.save();
     ctx.translate(18, bounds.top + bounds.height * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(preset.yLabel, 0, 0);
+    drawMathText(ctx, preset.yLabel, 0, 0, { align: 'center', baseline: 'top' });
     ctx.restore();
 
     // Export footer suite legend strip
@@ -2676,16 +2676,15 @@ export class ScalingExplorerModal {
     // Axis titles
     ctx.fillStyle = labelColor;
     ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(formatSuppAxisTitle(q.x_meta, q.x_log), left + width * 0.5, bottom + 36);
+    drawMathText(ctx, formatSuppAxisTitle(q.x_meta, q.x_log), left + width * 0.5, bottom + 36, {
+      align: 'center',
+      baseline: 'bottom',
+    });
 
     ctx.save();
     ctx.translate(16, top + height * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(formatSuppAxisTitle(q.y_meta, q.y_log), 0, 0);
+    drawMathText(ctx, formatSuppAxisTitle(q.y_meta, q.y_log), 0, 0, { align: 'center', baseline: 'top' });
     ctx.restore();
 
     // Vertical colorbar on right
@@ -2717,9 +2716,10 @@ export class ScalingExplorerModal {
       ctx.rotate(-Math.PI / 2);
       ctx.fillStyle = labelColor;
       ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(formatSuppAxisTitle(q.color_meta, q.color_log), 0, 0);
+      drawMathText(ctx, formatSuppAxisTitle(q.color_meta, q.color_log), 0, 0, {
+        align: 'center',
+        baseline: 'bottom',
+      });
       ctx.restore();
     }
   }
