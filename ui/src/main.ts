@@ -849,7 +849,7 @@ function bootstrap(): void {
 
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
-  let openScalingExplorer = (): void => {};
+  let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -894,7 +894,10 @@ function bootstrap(): void {
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
-  const hdf5Modal = new Hdf5Modal();
+  const hdf5Modal = new Hdf5Modal({
+    onOpenScalingExplorer: (mode) => openScalingExplorer(mode),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const helpModal = new HelpModal();
   mountIconSprite();
   const shortcutsModal = new ShortcutsModal();
@@ -1205,6 +1208,12 @@ function bootstrap(): void {
     },
     onNotify: (msg, sub) => {
       showToast(msg, sub);
+    },
+    onOpenCatalogManager: () => {
+      scalingExplorerModal.close({ silent: true });
+      store.closeAllModals();
+      hdf5Modal.setActiveTab('catalogs');
+      store.patch({ hdf5ModalOpen: true });
     },
   });
 
@@ -1568,7 +1577,7 @@ function bootstrap(): void {
     },
   });
 
-  openScalingExplorer = () => {
+  openScalingExplorer = (mode?: 'atlas' | 'supplementary') => {
     if (askDrawer.isOpen()) {
       askDrawer.close();
       header.setAskOpen(false);
@@ -1577,7 +1586,7 @@ function bootstrap(): void {
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
-    scalingExplorerModal.open();
+    scalingExplorerModal.open(mode);
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {

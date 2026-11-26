@@ -1,6 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod cache;
+pub mod catalog_api;
 pub mod chat;
 pub mod live_rpc;
 pub mod local_viz;
@@ -222,6 +223,7 @@ pub struct AppState {
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
+    pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
     pub http_client: reqwest::Client,
@@ -257,6 +259,7 @@ impl AppState {
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
+            catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
             http_client,
@@ -571,6 +574,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(kinematics_thermal_decomp_handler),
         )
         .route("/api/catalogs", get(catalogs_handler))
+        .route("/api/catalog/inspect", post(catalog_api::catalog_inspect_handler))
+        .route("/api/catalog/load", post(catalog_api::catalog_load_handler))
+        .route("/api/catalog/columns", get(catalog_api::catalog_columns_handler))
+        .route("/api/catalog/query", post(catalog_api::catalog_query_handler))
+        .route(
+            "/api/catalog/subhalo/{id}",
+            get(catalog_api::catalog_subhalo_dossier_handler),
+        )
+        .route("/api/catalog/clear", post(catalog_api::catalog_clear_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
@@ -2321,7 +2333,7 @@ pub struct SimulationOpenResponse {
     pub streaming_stats: Option<StreamingLoadStats>,
 }
 
-fn resolve_python_executable() -> String {
+pub(crate) fn resolve_python_executable() -> String {
     std::env::var("CGS_PYTHON")
         .ok()
         .filter(|s| !s.trim().is_empty())

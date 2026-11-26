@@ -23,6 +23,7 @@
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod atlas;
+pub mod catalog;
 pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
@@ -42,6 +43,13 @@ pub mod voronoi_render;
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,
+};
+pub use catalog::{
+    build_demo_tng50_bundle, detect_catalog_family, enrich_column_metadata, load_csv_catalog,
+    parse_csv_catalog_str, BinnedMedianPoint, CatalogColumn, CatalogColumnDtype,
+    CatalogColumnMeta, CatalogColumnsOverview, CatalogFamily, CatalogTable, ColumnFilter,
+    DossierFamilyGroup, DossierField, JoinMode, JoinedCatalogStore, JoinedCatalogSummary,
+    ScatterPoint, ScatterQueryRequest, ScatterQueryResponse, SubhaloDossier,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{

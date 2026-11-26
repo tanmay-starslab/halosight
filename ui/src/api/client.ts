@@ -2984,6 +2984,261 @@ export async function fetchAzimuthalProfile(params: {
   return computeAzimuthalProfileLocal(params.az_deg, params.log_n, params.threshold, nBins);
 }
 
+/* ============================================================================
+ * Wave 29A: Universal TNG Supplementary & Multi-Simulation Catalog Auto-Joiner
+ * ============================================================================ */
+
+export interface CatalogColumnMeta {
+  key: string;
+  label: string;
+  unit: string;
+  description: string;
+  family: string;
+  family_label: string;
+  log_recommended: boolean;
+  min: number | null;
+  max: number | null;
+  finite_count: number;
+  dtype: 'float64' | 'int64' | 'string';
+}
+
+export interface JoinedCatalogSummary {
+  id: string;
+  name: string;
+  path: string;
+  family: string;
+  family_label: string;
+  snapshot_num: number | null;
+  id_column: string;
+  row_count: number;
+  matched_rows: number;
+  column_count: number;
+}
+
+export interface CatalogColumnsOverview {
+  loaded_count: number;
+  row_count: number;
+  join_mode: 'left' | 'inner';
+  join_elapsed_ms: number;
+  catalogs: JoinedCatalogSummary[];
+  columns: CatalogColumnMeta[];
+}
+
+export interface CatalogInspectFileInfo {
+  path: string;
+  name: string;
+  format?: string;
+  family?: string;
+  family_label?: string;
+  default_group?: string;
+  snapshot_num?: number | null;
+  available_snapshots?: number[];
+  available_groups?: string[];
+  id_dataset?: string;
+  row_count?: number;
+  datasets?: Array<{ name: string; shape: number[]; dtype: string; unit?: string }>;
+  size_bytes?: number;
+  inspect_ms?: number;
+  error?: string;
+}
+
+export interface CatalogInspectResponse extends CatalogInspectFileInfo {
+  is_dir?: boolean;
+  file_count?: number;
+  files?: CatalogInspectFileInfo[];
+}
+
+export interface CatalogColumnFilter {
+  column: string;
+  min?: number | null;
+  max?: number | null;
+}
+
+export interface CatalogScatterQueryRequest {
+  x_col: string;
+  y_col: string;
+  color_col?: string | null;
+  x_log?: boolean;
+  y_log?: boolean;
+  color_log?: boolean;
+  filters?: CatalogColumnFilter[];
+  max_points?: number;
+}
+
+export interface CatalogScatterPoint {
+  id: number;
+  x: number;
+  y: number;
+  color?: number | null;
+}
+
+export interface CatalogBinnedMedian {
+  x_center: number;
+  y_median: number;
+  y_p16: number;
+  y_p84: number;
+  count: number;
+}
+
+export interface CatalogScatterQueryResponse {
+  points: CatalogScatterPoint[];
+  x_meta: CatalogColumnMeta;
+  y_meta: CatalogColumnMeta;
+  color_meta?: CatalogColumnMeta | null;
+  x_log: boolean;
+  y_log: boolean;
+  color_log: boolean;
+  pearson_r: number | null;
+  spearman_rho: number | null;
+  slope: number | null;
+  intercept: number | null;
+  median_y_binned: CatalogBinnedMedian[];
+  total_matched: number;
+  subsampled: boolean;
+}
+
+export interface SubhaloDossierField {
+  key: string;
+  label: string;
+  value: number | null;
+  str_value?: string | null;
+  unit: string;
+  description: string;
+}
+
+export interface SubhaloDossierGroup {
+  family: string;
+  family_label: string;
+  table_name: string;
+  snapshot_num: number | null;
+  fields: SubhaloDossierField[];
+}
+
+export interface SubhaloDossier {
+  subhalo_id: number;
+  groups: SubhaloDossierGroup[];
+}
+
+type CatalogOverviewListener = (overview: CatalogColumnsOverview) => void;
+const catalogOverviewListeners = new Set<CatalogOverviewListener>();
+let lastCatalogOverview: CatalogColumnsOverview | null = null;
+
+export function getCachedCatalogOverview(): CatalogColumnsOverview | null {
+  return lastCatalogOverview;
+}
+
+export function subscribeCatalogOverview(listener: CatalogOverviewListener): () => void {
+  catalogOverviewListeners.add(listener);
+  return () => {
+    catalogOverviewListeners.delete(listener);
+  };
+}
+
+function emitCatalogOverview(overview: CatalogColumnsOverview): void {
+  lastCatalogOverview = overview;
+  for (const fn of catalogOverviewListeners) {
+    try {
+      fn(overview);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+async function readApiError(res: Response): Promise<string> {
+  let detail = `HTTP ${res.status}`;
+  try {
+    const json = (await res.json()) as { error?: string };
+    if (json.error) detail = json.error;
+  } catch {
+    // ignore JSON parse errors
+  }
+  return detail;
+}
+
+export async function inspectCatalogPath(path: string): Promise<CatalogInspectResponse> {
+  const res = await fetch(`${API_BASE}/api/catalog/inspect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path }),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as CatalogInspectResponse;
+}
+
+export async function loadSupplementaryCatalogs(req: {
+  paths?: string[];
+  snapshot?: number | null;
+  group?: string | null;
+  join_mode?: 'left' | 'inner';
+  append?: boolean;
+  demo_bundle?: string;
+  max_rows?: number;
+}): Promise<CatalogColumnsOverview> {
+  const res = await fetch(`${API_BASE}/api/catalog/load`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  const overview = (await res.json()) as CatalogColumnsOverview;
+  emitCatalogOverview(overview);
+  return overview;
+}
+
+export async function fetchCatalogColumns(): Promise<CatalogColumnsOverview> {
+  const res = await fetch(`${API_BASE}/api/catalog/columns`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  const overview = (await res.json()) as CatalogColumnsOverview;
+  emitCatalogOverview(overview);
+  return overview;
+}
+
+export async function queryCatalogScatter(
+  req: CatalogScatterQueryRequest,
+): Promise<CatalogScatterQueryResponse> {
+  const res = await fetch(`${API_BASE}/api/catalog/query`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as CatalogScatterQueryResponse;
+}
+
+export async function fetchSubhaloDossier(subhaloId: number): Promise<SubhaloDossier> {
+  const res = await fetch(`${API_BASE}/api/catalog/subhalo/${encodeURIComponent(String(subhaloId))}`);
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as SubhaloDossier;
+}
+
+export async function clearSupplementaryCatalogs(): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/catalog/clear`, {
+    method: 'POST',
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  emitCatalogOverview({
+    loaded_count: 0,
+    row_count: 0,
+    join_mode: 'left',
+    join_elapsed_ms: 0,
+    catalogs: [],
+    columns: [],
+  });
+}
+
 // ============================================================================
 // Wave 29B: Direct IllustrisTNG Web API Connector & SSD Write-Through Cache
 // ============================================================================
@@ -3132,14 +3387,7 @@ function buildTngHeaders(apiKey?: string): Record<string, string> {
 }
 
 async function parseTngError(res: Response): Promise<string> {
-  let detail = `HTTP ${res.status}`;
-  try {
-    const json = (await res.json()) as { error?: string };
-    if (json.error) detail = json.error;
-  } catch {
-    // ignore JSON parse errors
-  }
-  return detail;
+  return readApiError(res);
 }
 
 /**
