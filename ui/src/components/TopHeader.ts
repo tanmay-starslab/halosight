@@ -73,6 +73,7 @@ export interface TopHeaderActions {
   onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onOpenAdaptiveLod?: () => void;
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
@@ -473,6 +474,9 @@ export class TopHeader {
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-macro-recorder">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Python Macro &amp; Jupyter (.ipynb) Studio</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-adaptive-lod">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>Adaptive Spatial LOD Studio (SVO)</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
@@ -1277,6 +1281,9 @@ export class TopHeader {
         break;
       case 'open-macro-recorder':
         this.actions.onOpenMacroRecorder?.('ipynb');
+        break;
+      case 'open-adaptive-lod':
+        this.actions.onOpenAdaptiveLod?.();
         break;
       case 'open-lya-mcrt':
         this.actions.onOpenLyaMcrt?.();

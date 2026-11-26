@@ -31,6 +31,7 @@ pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
 pub mod substructure_api;
+pub mod svo_api;
 pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -253,6 +254,7 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
+    pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
@@ -296,6 +298,7 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
+            svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -993,6 +996,8 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/volume/svo-manifest", post(svo_api::svo_manifest_handler))
+        .route("/api/volume/svo-bricks", post(svo_api::svo_bricks_handler))
         .route("/api/volume/compare", post(volume_compare_handler))
         .route("/api/compare/multisim", post(compare_api::multisim_compare_handler))
         .route("/api/compare/multi-sim", post(compare_api::multisim_compare_handler))

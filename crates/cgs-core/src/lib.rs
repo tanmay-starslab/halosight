@@ -22,6 +22,7 @@
 //! - [`io`]: Pure-Rust multi-format, multi-file shard discovery, FITS 2D/3D/4D cube parser,
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
+pub mod adaptive_svo;
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod catalog;
@@ -76,6 +77,12 @@ pub mod voronoi_render;
 pub mod xray;
 pub mod xrism_sz;
 
+pub use adaptive_svo::{
+    build_adaptive_svo, AdaptiveSvo, AdaptiveSvoConfig, BrickPool, BrickStreamPlan, CameraFrustum,
+    GhostApronBrick, RefinementHotspot, RefinementMode, SelectedBrickEntry, SightlineRay,
+    SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode, SvoRaymarchResult, WireframeBrick3D,
+    BRICK_VRAM_BYTES_PER_VOXEL,
+};
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
     DiskPruneReport,

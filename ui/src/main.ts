@@ -52,6 +52,7 @@ import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
+import { AdaptiveLodModal } from './components/AdaptiveLodModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -936,6 +937,7 @@ function bootstrap(): void {
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
+  let openAdaptiveLod = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
   let openArchiveCollector = (): void => {};
@@ -1005,6 +1007,7 @@ function bootstrap(): void {
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenAdaptiveLod: () => openAdaptiveLod(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenPerfProfiler: () => openPerfProfiler(),
     onOpenArchiveCollector: () => openArchiveCollector(),
@@ -1117,6 +1120,13 @@ function bootstrap(): void {
   });
   const lyaMcrtModal = new LyaMcrtModal({
     onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const adaptiveLodModal = new AdaptiveLodModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
+    onInspectHotspot: (_hotspot, st) => {
+      viewport.setAdaptiveLodState(st);
+    },
   });
   const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
@@ -2431,6 +2441,12 @@ function bootstrap(): void {
     close: (opts) => macroRecorderModal.close(opts),
   });
   modalManager.register({
+    id: 'adaptiveLod',
+    el: adaptiveLodModal.el,
+    isOpen: () => adaptiveLodModal.isOpen(),
+    close: (opts) => adaptiveLodModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2567,6 +2583,10 @@ function bootstrap(): void {
 
   openMacroRecorder = (tab?: MacroPreviewTabId) => {
     modalManager.open('macroRecorder', () => macroRecorderModal.open(tab));
+  };
+
+  openAdaptiveLod = () => {
+    modalManager.open('adaptiveLod', () => adaptiveLodModal.open());
   };
 
   toggleMacroRecording = () => {
@@ -3252,6 +3272,7 @@ function bootstrap(): void {
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onOpenAdaptiveLod: () => openAdaptiveLod(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenPerfProfiler: () => openPerfProfiler(),
       onOpenArchiveCollector: () => openArchiveCollector(),
@@ -3560,6 +3581,7 @@ function bootstrap(): void {
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     lyaMcrtModal.el,
+    adaptiveLodModal.el,
     jwstAlmaModal.el,
     substructureLabModal.el,
     dmHaloLabModal.el,
