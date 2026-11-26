@@ -61,6 +61,7 @@ pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
 pub mod survey;
+pub mod tap_archive;
 pub mod timeseries;
 pub mod vo_interop;
 pub mod voigt;

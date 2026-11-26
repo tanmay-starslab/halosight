@@ -43,6 +43,7 @@ import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -920,6 +921,7 @@ function bootstrap(): void {
   let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
+  let openArchiveCollector = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -978,6 +980,7 @@ function bootstrap(): void {
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenArchiveCollector: () => openArchiveCollector(),
   });
 
   const showToast = createToastController(root);
@@ -1064,6 +1067,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const archiveCollectorModal = new ArchiveCollectorModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -2212,6 +2218,12 @@ function bootstrap(): void {
     close: (opts) => lyaMcrtModal.close(opts),
   });
   modalManager.register({
+    id: 'archiveCollector',
+    el: archiveCollectorModal.el,
+    isOpen: () => archiveCollectorModal.isOpen(),
+    close: (opts) => archiveCollectorModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2320,6 +2332,10 @@ function bootstrap(): void {
 
   openLyaMcrt = () => {
     modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+  };
+
+  openArchiveCollector = () => {
+    modalManager.open('archiveCollector', () => archiveCollectorModal.open());
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2932,6 +2948,7 @@ function bootstrap(): void {
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
+      onOpenArchiveCollector: () => openArchiveCollector(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3232,6 +3249,7 @@ function bootstrap(): void {
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
+    archiveCollectorModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,

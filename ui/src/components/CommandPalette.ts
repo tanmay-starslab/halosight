@@ -132,6 +132,7 @@ export interface CommandPaletteActions {
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenLyaMcrt?: () => void;
+  onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -479,6 +480,15 @@ export class CommandPalette {
       'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
       31,
       () => this.extraActions.onOpenLyaMcrt?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IVOA TAP Observational Archive Collector & Galaxy–QSO Cross-Match',
+      'Query SIMBAD, VizieR, MAST (HST/COS, JWST), Gaia DR3 & NED via ADQL and cross-match rho [kpc] pairs',
+      'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
+      31,
+      () => this.extraActions.onOpenArchiveCollector?.(),
     );
     this.pushItem(
       items,

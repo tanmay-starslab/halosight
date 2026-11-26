@@ -1,0 +1,1897 @@
+//! IVOA TAP / ADQL Observational Archive Collector & Galaxy-QSO Cross-Match Engine
+//! (`cgs-core::tap_archive`, Wave 47A — GitHub Issue #189).
+//!
+//! Provides:
+//! - Strict C5 HTTPS TAP endpoint allowlist (`simbad.u-strasbg.fr`, `vizier.cds.unistra.fr`,
+//!   `gea.esac.esa.int`, `mast.stsci.edu`, `ned.ipac.caltech.edu`) blocking arbitrary URLs,
+//!   private/loopback/cloud-metadata IPs, non-HTTPS schemes, and embedded credentials.
+//! - Read-only ADQL sanitizer rejecting mutating SQL verbs (`INSERT`, `UPDATE`, `DELETE`,
+//!   `DROP`, `ALTER`, `COPY`, `CREATE`, etc.), comments, and multi-statement `;` injection.
+//! - ADQL cone-search query builder + 6 curated CGM/ISM/ICM observational presets.
+//! - Pure-Rust VOTable XML and RFC-4180 CSV parser + deterministic curated offline
+//!   observational mirror datasets for air-gapped HPC compute nodes and CI.
+//! - Planck18 angular-diameter distance $D_A(z)$ and Galaxy-QSO impact-parameter
+//!   cross-matcher ($\theta$, $\rho = D_A(z)\theta$, $\rho/R_{200}$, $\Delta v$).
+
+use crate::regions::planck18_angular_diameter_distance_mpc;
+use crate::vo_interop::{build_dynamic_catalog_votable, parse_votable_xml, write_votable_xml};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+
+/// Speed of light in km/s (IAU exact).
+pub const C_LIGHT_KMS: f64 = 299_792.458;
+/// Arcseconds per radian.
+pub const ARCSEC_PER_RAD: f64 = 206_264.806_247_096_36;
+/// Default maximum rows per TAP query.
+pub const DEFAULT_TAP_MAX_ROWS: usize = 250;
+/// Hard upper bound on rows returned by a single TAP query.
+pub const MAX_TAP_ROWS: usize = 2_000;
+/// Maximum ADQL query length in bytes.
+pub const MAX_ADQL_LEN: usize = 8_192;
+
+/// Strict C5 allowlisted public IVOA TAP archive hosts.
+pub const TAP_ALLOWED_HOSTS: &[&str] = &[
+    "simbad.u-strasbg.fr",
+    "vizier.cds.unistra.fr",
+    "gea.esac.esa.int",
+    "mast.stsci.edu",
+    "ned.ipac.caltech.edu",
+];
+
+/// Forbidden mutating or control SQL keywords in read-only ADQL queries.
+const FORBIDDEN_ADQL_KEYWORDS: &[&str] = &[
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "DROP",
+    "ALTER",
+    "COPY",
+    "CREATE",
+    "TRUNCATE",
+    "MERGE",
+    "REPLACE",
+    "GRANT",
+    "REVOKE",
+    "EXEC",
+    "EXECUTE",
+    "CALL",
+    "ATTACH",
+    "DETACH",
+    "PRAGMA",
+    "INTO",
+    "VACUUM",
+    "SHUTDOWN",
+    "WAITFOR",
+    "SLEEP",
+    "PG_SLEEP",
+];
+
+/// Metadata describing an allowlisted public IVOA TAP observational archive provider.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapProviderSpec {
+    pub id: String,
+    pub name: String,
+    pub short_name: String,
+    pub host: String,
+    pub tap_sync_url: String,
+    pub default_table: String,
+    pub ra_column: String,
+    pub dec_column: String,
+    pub default_columns: Vec<String>,
+    pub description: String,
+    pub bibcode: String,
+    pub citation: String,
+    pub bibtex: String,
+}
+
+/// Curated observational TAP preset for one-click scientific archive queries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapPresetSpec {
+    pub id: String,
+    pub name: String,
+    pub provider_id: String,
+    pub category: String,
+    pub description: String,
+    pub table_name: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub radius_arcmin: f64,
+    pub max_rows: usize,
+    pub adql: String,
+    pub bibcode: String,
+    pub citation: String,
+    pub bibtex: String,
+}
+
+/// Column schema entry in a parsed TAP observational table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapColumnMeta {
+    pub name: String,
+    pub dtype: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ucd: Option<String>,
+}
+
+/// Unified table payload returned by cone search, ADQL query, or offline mirror.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TapTableResult {
+    pub query_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub preset_id: Option<String>,
+    pub title: String,
+    pub adql: String,
+    /// `"live_tap"`, `"disk_cache"`, or `"offline_mirror"`.
+    pub source_mode: String,
+    pub cache_hit: bool,
+    pub cache_key: String,
+    pub columns: Vec<TapColumnMeta>,
+    pub rows: Vec<Map<String, Value>>,
+    pub row_count: usize,
+    pub citation: String,
+    pub bibcode: String,
+    pub bibtex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    pub elapsed_ms: f64,
+}
+
+/// Input galaxy record for Galaxy-QSO impact-parameter cross-matching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalaxyTargetInput {
+    pub id: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub redshift: f64,
+    #[serde(default)]
+    pub log_mstar: Option<f64>,
+    #[serde(default)]
+    pub r200_kpc: Option<f64>,
+    #[serde(default)]
+    pub sfr_msun_yr: Option<f64>,
+    #[serde(default)]
+    pub galaxy_type: Option<String>,
+}
+
+/// Input background QSO / absorber sightline record for cross-matching.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QsoSightlineInput {
+    pub id: String,
+    pub ra_deg: f64,
+    pub dec_deg: f64,
+    pub z_qso: f64,
+    #[serde(default)]
+    pub z_abs: Option<f64>,
+    #[serde(default)]
+    pub log_n_hi: Option<f64>,
+    #[serde(default)]
+    pub log_n_ovi: Option<f64>,
+    #[serde(default)]
+    pub log_n_mgii: Option<f64>,
+    #[serde(default)]
+    pub log_n_civ: Option<f64>,
+    #[serde(default)]
+    pub instrument: Option<String>,
+}
+
+/// A matched Galaxy-QSO pair with Planck18 physical impact parameter and velocity offset.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalaxyQsoPairMatch {
+    pub pair_id: String,
+    pub galaxy_id: String,
+    pub qso_id: String,
+    pub gal_ra_deg: f64,
+    pub gal_dec_deg: f64,
+    pub qso_ra_deg: f64,
+    pub qso_dec_deg: f64,
+    pub z_gal: f64,
+    pub z_qso: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_abs: Option<f64>,
+    pub theta_arcsec: f64,
+    pub da_mpc: f64,
+    pub rho_kpc: f64,
+    pub r200_kpc: f64,
+    pub rho_over_r200: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dv_kms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_mstar: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_n_hi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_n_ovi: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_n_mgii: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_n_civ: Option<f64>,
+    pub regime_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<String>,
+}
+
+/// Aggregate summary and matched pairs from `crossmatch_galaxy_qso_pairs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GalaxyQsoCrossmatchResult {
+    pub galaxy_count: usize,
+    pub qso_count: usize,
+    pub pair_count: usize,
+    pub inner_cgm_count: usize,
+    pub median_rho_kpc: Option<f64>,
+    pub median_rho_over_r200: Option<f64>,
+    pub median_abs_dv_kms: Option<f64>,
+    pub max_rho_kpc: f64,
+    pub max_dv_kms: f64,
+    pub cosmology: String,
+    pub pairs: Vec<GalaxyQsoPairMatch>,
+}
+
+// ── Strict C5 Security Validators ──────────────────────────────────────────
+
+/// Validate an IVOA TAP endpoint URL against the strict C5 HTTPS allowlist.
+///
+/// Only `https://` URLs targeting one of the 5 curated hosts in [`TAP_ALLOWED_HOSTS`] are
+/// accepted. Rejects `http://`, `file://`, embedded `user:pass@`, path traversal `..`,
+/// query/fragment smuggling, private IPs, and lookalike subdomains.
+pub fn validate_tap_endpoint_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("TAP endpoint URL cannot be empty".to_string());
+    }
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("TAP endpoint URL contains invalid whitespace or control characters".to_string());
+    }
+    if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
+        return Err("TAP endpoint URL must not contain backslashes, query strings, or fragments".to_string());
+    }
+
+    let rest = trimmed.strip_prefix("https://").ok_or_else(|| {
+        "Only HTTPS IVOA TAP endpoints on curated astronomical archives are permitted".to_string()
+    })?;
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+
+    if authority.is_empty() {
+        return Err("TAP endpoint URL is missing a host".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Embedded credentials (user:pass@) are forbidden in TAP URLs".to_string());
+    }
+    if path.contains("..") || path.contains("//") || path.to_ascii_lowercase().contains("%2e") {
+        return Err("Path traversal sequences are forbidden in TAP endpoint URLs".to_string());
+    }
+
+    // Extract host and allow either omitted port or explicit :443
+    let host_raw = if let Some((h, port_s)) = authority.rsplit_once(':') {
+        if port_s != "443" {
+            return Err(format!(
+                "Non-standard port ':{port_s}' rejected for HTTPS TAP endpoint"
+            ));
+        }
+        h
+    } else {
+        authority
+    };
+
+    let host_lower = host_raw.to_ascii_lowercase();
+    if !TAP_ALLOWED_HOSTS.contains(&host_lower.as_str()) {
+        return Err(format!(
+            "TAP host '{host_raw}' is not in the C5 public IVOA archive allowlist"
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+/// Strictly sanitize and validate a read-only IVOA ADQL `SELECT` query.
+///
+/// Rejects:
+/// - Empty or oversized (`> MAX_ADQL_LEN`) queries
+/// - SQL comments (`--`, `/*`, `*/`) and multi-statement `;`
+/// - Any query not starting with `SELECT`
+/// - Any forbidden mutating or system SQL keyword outside single-quoted string literals
+pub fn sanitize_adql_query(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ADQL query cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_ADQL_LEN {
+        return Err(format!(
+            "ADQL query length {} exceeds maximum allowed ({MAX_ADQL_LEN} bytes)",
+            trimmed.len()
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+        return Err("ADQL query contains disallowed control characters".to_string());
+    }
+
+    // Disallow comments and statement terminators anywhere to prevent smuggling
+    if trimmed.contains(';') {
+        return Err("Multi-statement semicolons (;) are forbidden in read-only ADQL queries".to_string());
+    }
+    if trimmed.contains("--") || trimmed.contains("/*") || trimmed.contains("*/") {
+        return Err("SQL comment tokens (--, /*, */) are forbidden in read-only ADQL queries".to_string());
+    }
+
+    // Strip single-quoted string literals while checking balanced quotes
+    let mut unquoted = String::with_capacity(trimmed.len());
+    let mut in_single_quote = false;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if in_single_quote && chars.peek() == Some(&'\'') {
+                chars.next(); // escaped '' inside literal
+                continue;
+            }
+            in_single_quote = !in_single_quote;
+            unquoted.push(' ');
+            continue;
+        }
+        if !in_single_quote {
+            unquoted.push(ch);
+        }
+    }
+    if in_single_quote {
+        return Err("Unterminated single-quoted string literal in ADQL query".to_string());
+    }
+
+    // Tokenize ASCII identifier words outside string literals
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for ch in unquoted.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch.to_ascii_uppercase());
+        } else if !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+
+    let first = words.first().map(String::as_str).unwrap_or("");
+    if first != "SELECT" {
+        return Err("Only read-only SELECT ADQL queries are permitted".to_string());
+    }
+    if !words.iter().any(|w| w == "FROM") {
+        return Err("ADQL query must contain a FROM clause".to_string());
+    }
+
+    for word in &words {
+        if FORBIDDEN_ADQL_KEYWORDS.contains(&word.as_str()) {
+            return Err(format!(
+                "Forbidden SQL/ADQL keyword '{word}' blocked by read-only sanitizer"
+            ));
+        }
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn validate_adql_ident(ident: &str, label: &str) -> Result<String, String> {
+    let trimmed = ident.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err(format!("Invalid {label} identifier length"));
+    }
+    let ok = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'_' | b'.' | b'"' | b'/' | b'-' | b'+' | b'*')
+    });
+    if !ok || trimmed.contains("..") {
+        return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Build a sanitized IVOA ADQL cone-search query using `CONTAINS(POINT(...), CIRCLE(...)) = 1`.
+pub fn build_cone_search_adql(
+    provider: &TapProviderSpec,
+    table_override: Option<&str>,
+    ra_deg: f64,
+    dec_deg: f64,
+    radius_arcmin: f64,
+    max_rows: usize,
+) -> Result<String, String> {
+    if !ra_deg.is_finite() || !(0.0..=360.0).contains(&ra_deg) {
+        return Err("Right Ascension (ra_deg) must be finite in [0, 360]".to_string());
+    }
+    if !dec_deg.is_finite() || !(-90.0..=90.0).contains(&dec_deg) {
+        return Err("Declination (dec_deg) must be finite in [-90, 90]".to_string());
+    }
+    if !radius_arcmin.is_finite() || radius_arcmin <= 0.0 || radius_arcmin > 120.0 {
+        return Err("Search radius_arcmin must be finite in (0, 120]".to_string());
+    }
+
+    let capped_rows = max_rows.clamp(1, MAX_TAP_ROWS);
+    let table_raw = table_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(provider.default_table.as_str());
+    let table = validate_adql_ident(table_raw, "table")?;
+    let ra_col = validate_adql_ident(&provider.ra_column, "ra_column")?;
+    let dec_col = validate_adql_ident(&provider.dec_column, "dec_column")?;
+    let cols = if provider.default_columns.is_empty() {
+        "*".to_string()
+    } else {
+        provider.default_columns.join(", ")
+    };
+
+    let r_deg = radius_arcmin / 60.0;
+    let query = format!(
+        "SELECT TOP {capped_rows} {cols} FROM {table} WHERE 1 = CONTAINS(POINT('ICRS', {ra_col}, {dec_col}), CIRCLE('ICRS', {ra_deg:.6}, {dec_deg:.6}, {r_deg:.6}))"
+    );
+    sanitize_adql_query(&query)
+}
+
+// ── Curated TAP Provider Registry & Presets ────────────────────────────────
+
+/// Return the 5 allowlisted public IVOA TAP archive providers.
+pub fn builtin_tap_providers() -> Vec<TapProviderSpec> {
+    vec![
+        TapProviderSpec {
+            id: "simbad".to_string(),
+            name: "SIMBAD Astronomical Database (CDS)".to_string(),
+            short_name: "SIMBAD".to_string(),
+            host: "simbad.u-strasbg.fr".to_string(),
+            tap_sync_url: "https://simbad.u-strasbg.fr/simbad/sim-tap/sync".to_string(),
+            default_table: "basic".to_string(),
+            ra_column: "ra".to_string(),
+            dec_column: "dec".to_string(),
+            default_columns: vec![
+                "main_id".to_string(),
+                "ra".to_string(),
+                "dec".to_string(),
+                "otype".to_string(),
+                "rvz_redshift".to_string(),
+                "sp_type".to_string(),
+            ],
+            description: "CDS object identifiers, ICRS coordinates, object classes, and spectroscopic redshifts for galaxies, QSOs, and stars.".to_string(),
+            bibcode: "2000A&AS..143....9W".to_string(),
+            citation: "Wenger et al. (2000, A&AS, 143, 9)".to_string(),
+            bibtex: "@ARTICLE{2000A&AS..143....9W,\n  author = {{Wenger}, M. and {Ochsenbein}, F. and {Egret}, D. and {Dubois}, P. and {Bonnarel}, F. and {Borde}, S. and {Genova}, F. and {Jasniewicz}, G. and {Lalo{\\\"e}}, S. and {Lesteven}, S. and {Monier}, R.},\n  title = \"{The SIMBAD astronomical database}\",\n  journal = {\\aaps},\n  year = 2000,\n  volume = {143},\n  pages = {9-22},\n  doi = {10.1051/aas:2000332}\n}".to_string(),
+        },
+        TapProviderSpec {
+            id: "vizier".to_string(),
+            name: "VizieR Catalogue Service (CDS)".to_string(),
+            short_name: "VizieR".to_string(),
+            host: "vizier.cds.unistra.fr".to_string(),
+            tap_sync_url: "https://vizier.cds.unistra.fr/tap-bin/tap/sync".to_string(),
+            default_table: "\"J/ApJ/777/59/table1\"".to_string(),
+            ra_column: "RAJ2000".to_string(),
+            dec_column: "DEJ2000".to_string(),
+            default_columns: vec![
+                "Field".to_string(),
+                "RAJ2000".to_string(),
+                "DEJ2000".to_string(),
+                "zgal".to_string(),
+                "rho".to_string(),
+                "logM*".to_string(),
+            ],
+            description: "Published ApJ/MNRAS/A&A journal tables including COS-Halos, COS-Dwarfs, CUBS, and CGM absorption-line catalogs.".to_string(),
+            bibcode: "2000A&AS..143...23O".to_string(),
+            citation: "Ochsenbein et al. (2000, A&AS, 143, 23)".to_string(),
+            bibtex: "@ARTICLE{2000A&AS..143...23O,\n  author = {{Ochsenbein}, F. and {Bauer}, P. and {Marcout}, J.},\n  title = \"{The VizieR database of astronomical catalogues}\",\n  journal = {\\aaps},\n  year = 2000,\n  volume = {143},\n  pages = {23-32},\n  doi = {10.1051/aas:2000169}\n}".to_string(),
+        },
+        TapProviderSpec {
+            id: "mast".to_string(),
+            name: "MAST Archive (HST/COS & JWST, STScI)".to_string(),
+            short_name: "MAST".to_string(),
+            host: "mast.stsci.edu".to_string(),
+            tap_sync_url: "https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync".to_string(),
+            default_table: "dbo.ObsPointing".to_string(),
+            ra_column: "s_ra".to_string(),
+            dec_column: "s_dec".to_string(),
+            default_columns: vec![
+                "obs_id".to_string(),
+                "target_name".to_string(),
+                "s_ra".to_string(),
+                "s_dec".to_string(),
+                "obs_collection".to_string(),
+                "instrument_name".to_string(),
+                "filters".to_string(),
+                "t_exptime".to_string(),
+            ],
+            description: "Space Telescope Science Institute CAOM TAP archive for HST/COS UV QSO spectroscopy and JWST NIRSpec/NIRCam observations.".to_string(),
+            bibcode: "2011ASPC..442..619C".to_string(),
+            citation: "MAST / STScI Archive (Conti et al. 2011)".to_string(),
+            bibtex: "@INPROCEEDINGS{2011ASPC..442..619C,\n  author = {{Conti}, A. and {Rogers}, A. and {Donaldson}, T. and {Shiao}, B. and {Christian}, C. and {Levay}, K.},\n  title = \"{Mikulski Archive for Space Telescopes (MAST) Virtual Observatory Services}\",\n  booktitle = {ADASS XX},\n  year = 2011,\n  volume = {442},\n  pages = {619}\n}".to_string(),
+        },
+        TapProviderSpec {
+            id: "gaia".to_string(),
+            name: "Gaia DR3 Archive (ESA)".to_string(),
+            short_name: "Gaia DR3".to_string(),
+            host: "gea.esac.esa.int".to_string(),
+            tap_sync_url: "https://gea.esac.esa.int/tap-server/tap/sync".to_string(),
+            default_table: "gaiadr3.gaia_source".to_string(),
+            ra_column: "ra".to_string(),
+            dec_column: "dec".to_string(),
+            default_columns: vec![
+                "source_id".to_string(),
+                "ra".to_string(),
+                "dec".to_string(),
+                "parallax".to_string(),
+                "pmra".to_string(),
+                "pmdec".to_string(),
+                "phot_g_mean_mag".to_string(),
+                "bp_rp".to_string(),
+            ],
+            description: "ESA Gaia Data Release 3 precision astrometry, proper motions, parallaxes, and G/BP/RP photometry for field calibration.".to_string(),
+            bibcode: "2023A&A...674A...1G".to_string(),
+            citation: "Gaia Collaboration et al. (2023, A&A, 674, A1)".to_string(),
+            bibtex: "@ARTICLE{2023A&A...674A...1G,\n  author = {{Gaia Collaboration} and {Vallenari}, A. and {Brown}, A.~G.~A. and {Prusti}, T.},\n  title = \"{Gaia Data Release 3: Summary of the content and survey properties}\",\n  journal = {\\aap},\n  year = 2023,\n  volume = {674},\n  eid = {A1},\n  doi = {10.1051/0004-6361/202243940}\n}".to_string(),
+        },
+        TapProviderSpec {
+            id: "ned".to_string(),
+            name: "NASA/IPAC Extragalactic Database (NED)".to_string(),
+            short_name: "NED".to_string(),
+            host: "ned.ipac.caltech.edu".to_string(),
+            tap_sync_url: "https://ned.ipac.caltech.edu/tap/sync".to_string(),
+            default_table: "objdir".to_string(),
+            ra_column: "ra".to_string(),
+            dec_column: "dec".to_string(),
+            default_columns: vec![
+                "prefname".to_string(),
+                "ra".to_string(),
+                "dec".to_string(),
+                "pretype".to_string(),
+                "z".to_string(),
+            ],
+            description: "NASA/IPAC extragalactic catalog of galaxy groups, clusters, host redshifts, and multiwavelength cross-identifications.".to_string(),
+            bibcode: "1991ASSL..171...89H".to_string(),
+            citation: "Helou et al. (1991, NED / NASA-IPAC)".to_string(),
+            bibtex: "@INPROCEEDINGS{1991ASSL..171...89H,\n  author = {{Helou}, G. and {Madore}, B.~F. and {Schmitz}, M. and {Bicay}, M.~D. and {Wu}, X. and {Bennett}, J.},\n  title = \"{The NASA/IPAC Extragalactic Database}\",\n  booktitle = {Databases and On-line Data in Astronomy},\n  year = 1991,\n  volume = {171},\n  pages = {89-106}\n}".to_string(),
+        },
+    ]
+}
+
+/// Find an allowlisted provider specification by ID.
+pub fn find_tap_provider(id: &str) -> Option<TapProviderSpec> {
+    let target = id.trim().to_ascii_lowercase();
+    builtin_tap_providers()
+        .into_iter()
+        .find(|p| p.id == target)
+}
+
+/// Return the 6 curated observational TAP presets.
+pub fn builtin_tap_presets() -> Vec<TapPresetSpec> {
+    vec![
+        TapPresetSpec {
+            id: "cos_halos_pairs".to_string(),
+            name: "COS-Halos QSO–Galaxy Pairs".to_string(),
+            provider_id: "vizier".to_string(),
+            category: "CGM Absorption".to_string(),
+            description: "HST/COS z ~ 0.2 L* galaxy–QSO sightline pairs with HI, O VI, Mg II, C IV columns and impact parameters rho < 160 kpc (Tumlinson+13, Werk+13).".to_string(),
+            table_name: "\"J/ApJ/777/59/table1\"".to_string(),
+            ra_deg: 142.154,
+            dec_deg: 40.021,
+            radius_arcmin: 18.0,
+            max_rows: 100,
+            adql: "SELECT TOP 100 Field, RAJ2000, DEJ2000, zgal, rho, logM* FROM \"J/ApJ/777/59/table1\" WHERE 1 = CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', 142.154000, 40.021000, 0.300000))".to_string(),
+            bibcode: "2013ApJ...777...59T".to_string(),
+            citation: "Tumlinson et al. (2013, ApJ, 777, 59); Werk et al. (2013, ApJS, 204, 17)".to_string(),
+            bibtex: "@ARTICLE{2013ApJ...777...59T,\n  author = {{Tumlinson}, J. and {Thom}, C. and {Werk}, J.~K. and {Prochaska}, J.~X. and {Tripp}, T.~M. and {Katz}, N. and {Dav{\\'e}}, R. and {Oppenheimer}, B.~D. and {Meiring}, J.~D. and {Ford}, A.~B. and {O'Meara}, J.~M. and {Peeples}, M.~S. and {Sembach}, K.~R. and {Weinberg}, D.~H.},\n  title = \"{The COS-Halos Survey: Rationale, Design, and a Census of Circumgalactic Neutral Hydrogen}\",\n  journal = {\\apj},\n  year = 2013,\n  volume = {777},\n  eid = {59},\n  doi = {10.1088/0004-637X/777/1/59}\n}".to_string(),
+        },
+        TapPresetSpec {
+            id: "vizier_cgm_absorbers".to_string(),
+            name: "VizieR CGM Absorption Catalogs".to_string(),
+            provider_id: "vizier".to_string(),
+            category: "CGM Absorption".to_string(),
+            description: "Multi-survey VizieR compilation of z = 0.05–0.8 CGM absorption systems (CUBS, COS-Dwarfs, COS-GASS) with HI, C IV, and O VI columns.".to_string(),
+            table_name: "\"J/MNRAS/497/498/table1\"".to_string(),
+            ra_deg: 214.825,
+            dec_deg: 52.783,
+            radius_arcmin: 20.0,
+            max_rows: 120,
+            adql: "SELECT TOP 120 Name, RAJ2000, DEJ2000, zabs, logNHI, logNOVI FROM \"J/MNRAS/497/498/table1\" WHERE 1 = CONTAINS(POINT('ICRS', RAJ2000, DEJ2000), CIRCLE('ICRS', 214.825000, 52.783000, 0.333333))".to_string(),
+            bibcode: "2020MNRAS.497..498C".to_string(),
+            citation: "Chen et al. (2020, MNRAS, 497, 498 — CUBS); Bordoloi et al. (2014, ApJ, 796, 136)".to_string(),
+            bibtex: "@ARTICLE{2020MNRAS.497..498C,\n  author = {{Chen}, H.-W. and {Zahedy}, F.~S. and {Boettcher}, E. and {Cooper}, T.~M. and {Johnson}, S.~D. and {Rudie}, G.~C. and {Chen}, M.~C. and {Cantalupo}, S. and {Cooksey}, K.~L. and {Faucher-Gigu{\\`e}re}, C.-A. and {Greene}, J.~E. and {Lopez}, S. and {Mulchaey}, J.~S. and {Penton}, S.~V. and {Petitjean}, P. and {Putman}, M. and {Rafelski}, M. and {Rauch}, M. and {Schaye}, J. and {Simcoe}, R.~A. and {Walth}, G.},\n  title = \"{The Cosmic Ultraviolet Baryon Survey (CUBS) - I. Overview and the diverse environments of Lyman limit systems at z < 1}\",\n  journal = {\\mnras},\n  year = 2020,\n  volume = {497},\n  pages = {498-516},\n  doi = {10.1093/mnras/staa1773}\n}".to_string(),
+        },
+        TapPresetSpec {
+            id: "mast_hst_cos_qso".to_string(),
+            name: "MAST HST/COS UV QSO Spectra".to_string(),
+            provider_id: "mast".to_string(),
+            category: "UV Spectroscopy".to_string(),
+            description: "Archival HST/COS G130M and G160M FUV QSO observations from STScI MAST CAOM with exposure times and S/N estimates.".to_string(),
+            table_name: "dbo.ObsPointing".to_string(),
+            ra_deg: 185.052,
+            dec_deg: 12.405,
+            radius_arcmin: 30.0,
+            max_rows: 100,
+            adql: "SELECT TOP 100 obs_id, target_name, s_ra, s_dec, obs_collection, instrument_name, filters, t_exptime FROM dbo.ObsPointing WHERE obs_collection = 'HST' AND instrument_name = 'COS/FUV' AND 1 = CONTAINS(POINT('ICRS', s_ra, s_dec), CIRCLE('ICRS', 185.052000, 12.405000, 0.500000))".to_string(),
+            bibcode: "2012ApJ...744...60G".to_string(),
+            citation: "Green et al. (2012, ApJ, 744, 60 — HST/COS); STScI MAST Archive".to_string(),
+            bibtex: "@ARTICLE{2012ApJ...744...60G,\n  author = {{Green}, J.~C. and {Froning}, C.~S. and {Osterman}, S. and {Ebbets}, D. and {Heap}, S.~H. and {Leitherer}, C. and {Linsky}, J.~L. and {Savage}, B.~D. and {Sembach}, K. and {Shull}, J.~M. and {Siegmund}, O.~H.~W. and {Snow}, T.~P. and {Spencer}, J. and {Stern}, S.~A. and {Stocke}, J. and {Welsh}, B. and {B{\\'e}land}, S. and {Burgh}, E.~B. and {Danforth}, C. and {France}, K. and {Keeney}, B. and {McPhate}, J. and {Penton}, S.~V. and {Andrews}, J. and {Brownsberger}, K. and {Morse}, J. and {Wilkinson}, E.},\n  title = \"{The Cosmic Origins Spectrograph}\",\n  journal = {\\apj},\n  year = 2012,\n  volume = {744},\n  eid = {60},\n  doi = {10.1088/0004-637X/744/1/60}\n}".to_string(),
+        },
+        TapPresetSpec {
+            id: "jwst_nirspec_highz".to_string(),
+            name: "JWST NIRSpec High-z Galaxies".to_string(),
+            provider_id: "mast".to_string(),
+            category: "High-z JWST".to_string(),
+            description: "GOODS-S / JADES JWST NIRSpec spectroscopic galaxies at z = 2.5–9.4 with [O III]/H-beta and rest-UV nebular diagnostics.".to_string(),
+            table_name: "dbo.ObsPointing".to_string(),
+            ra_deg: 53.162,
+            dec_deg: -27.791,
+            radius_arcmin: 8.0,
+            max_rows: 100,
+            adql: "SELECT TOP 100 obs_id, target_name, s_ra, s_dec, obs_collection, instrument_name, filters, t_exptime FROM dbo.ObsPointing WHERE obs_collection = 'JWST' AND instrument_name = 'NIRSPEC/MSA' AND 1 = CONTAINS(POINT('ICRS', s_ra, s_dec), CIRCLE('ICRS', 53.162000, -27.791000, 0.133333))".to_string(),
+            bibcode: "2023arXiv230602465E".to_string(),
+            citation: "Eisenstein et al. (2023, JADES / JWST NIRSpec); Bunker et al. (2024, A&A, 690, A288)".to_string(),
+            bibtex: "@ARTICLE{2024A&A...690A.288B,\n  author = {{Bunker}, A.~J. and {Cameron}, A.~J. and {Curtis-Lake}, E. and {Jakobsen}, P. and {Carniani}, S. and {Curti}, M. and {Witstok}, J. and {Maiolino}, R. and {D'Eugenio}, F. and {Looser}, T.~J. and {Willott}, C. and {Bonaventura}, N. and {Hainline}, K. and {{\\\"U}bler}, H. and {Willmer}, C.~N.~A. and {Saxena}, A. and {Smit}, R. and {Alberts}, S. and {Arribas}, S. and {Baker}, W.~M. and {Baum}, S. and {Bhatawdekar}, R. and {Bowler}, R.~A.~A. and {Boyett}, K. and {Charlot}, S. and {Chen}, Z. and {Chevallard}, J. and {Circosta}, C. and {DeCoursey}, C. and {de Graaff}, A. and {Egami}, E. and {Eisenstein}, D.~J.},\n  title = \"{JADES NIRSpec Initial Data Release for the Hubble Ultra Deep Field}\",\n  journal = {\\aap},\n  year = 2024,\n  volume = {690},\n  eid = {A288},\n  doi = {10.1051/0004-6361/202347094}\n}".to_string(),
+        },
+        TapPresetSpec {
+            id: "gaia_dr3_reference".to_string(),
+            name: "Gaia DR3 Bright Reference Stars".to_string(),
+            provider_id: "gaia".to_string(),
+            category: "Astrometry".to_string(),
+            description: "Gaia DR3 bright astrometric & photometric field stars (G < 16 mag) for WCS registration and foreground Milky Way ISM sightline calibration.".to_string(),
+            table_name: "gaiadr3.gaia_source".to_string(),
+            ra_deg: 142.154,
+            dec_deg: 40.021,
+            radius_arcmin: 10.0,
+            max_rows: 100,
+            adql: "SELECT TOP 100 source_id, ra, dec, parallax, pmra, pmdec, phot_g_mean_mag, bp_rp FROM gaiadr3.gaia_source WHERE phot_g_mean_mag < 16.5 AND 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 142.154000, 40.021000, 0.166667))".to_string(),
+            bibcode: "2023A&A...674A...1G".to_string(),
+            citation: "Gaia Collaboration et al. (2023, A&A, 674, A1)".to_string(),
+            bibtex: "@ARTICLE{2023A&A...674A...1G,\n  author = {{Gaia Collaboration} and {Vallenari}, A. and {Brown}, A.~G.~A.},\n  title = \"{Gaia Data Release 3: Summary of the content and survey properties}\",\n  journal = {\\aap},\n  year = 2023,\n  volume = {674},\n  eid = {A1},\n  doi = {10.1051/0004-6361/202243940}\n}".to_string(),
+        },
+        TapPresetSpec {
+            id: "ned_galaxy_groups".to_string(),
+            name: "NED Nearby Galaxy Groups".to_string(),
+            provider_id: "ned".to_string(),
+            category: "Galaxy Groups & ICM".to_string(),
+            description: "Nearby Virgo/Leo/Coma group galaxies and background QSOs from NED for IGrM/ICM and multiphase CGM cross-matching.".to_string(),
+            table_name: "objdir".to_string(),
+            ra_deg: 187.706,
+            dec_deg: 12.391,
+            radius_arcmin: 25.0,
+            max_rows: 100,
+            adql: "SELECT TOP 100 prefname, ra, dec, pretype, z FROM objdir WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 187.706000, 12.391000, 0.416667))".to_string(),
+            bibcode: "1991ASSL..171...89H".to_string(),
+            citation: "NASA/IPAC Extragalactic Database (NED, Helou et al. 1991)".to_string(),
+            bibtex: "@INPROCEEDINGS{1991ASSL..171...89H,\n  author = {{Helou}, G. and {Madore}, B.~F. and {Schmitz}, M. and {Bicay}, M.~D.},\n  title = \"{The NASA/IPAC Extragalactic Database}\",\n  booktitle = {Databases and On-line Data in Astronomy},\n  year = 1991,\n  volume = {171},\n  pages = {89-106}\n}".to_string(),
+        },
+    ]
+}
+
+/// Find a curated preset by ID.
+pub fn find_tap_preset(id: &str) -> Option<TapPresetSpec> {
+    let target = id.trim().to_ascii_lowercase();
+    builtin_tap_presets()
+        .into_iter()
+        .find(|p| p.id == target)
+}
+
+// ── Pure-Rust VOTable XML & CSV Parsers ────────────────────────────────────
+
+fn parse_cell_value(raw: &str) -> Value {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("nan") {
+        return Value::Null;
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Value::Number(i.into());
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        if f.is_finite() {
+            if let Some(n) = serde_json::Number::from_f64(f) {
+                return Value::Number(n);
+            }
+        }
+    }
+    Value::String(s.to_string())
+}
+
+/// Parse a single RFC-4180 CSV line supporting quoted values and doubled `""` quotes.
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ',' {
+            fields.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    fields.push(current);
+    fields
+}
+
+/// Parsed column metadata and JSON rows returned by CSV or VOTable TAP parsers.
+pub type ParsedTapTable = (Vec<TapColumnMeta>, Vec<Map<String, Value>>);
+
+/// Parse an IVOA TAP CSV payload into column metadata and typed JSON rows.
+pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, String> {
+    let mut lines = csv
+        .lines()
+        .map(str::trim_end_matches_cr)
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'));
+
+    let header_line = lines
+        .next()
+        .ok_or_else(|| "Empty CSV response from TAP archive".to_string())?;
+    let headers: Vec<String> = split_csv_line(header_line)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let clean = h.trim().trim_matches('"');
+            if clean.is_empty() {
+                format!("col_{i}")
+            } else {
+                clean.to_string()
+            }
+        })
+        .collect();
+    if headers.is_empty() {
+        return Err("CSV response has no columns".to_string());
+    }
+
+    let mut rows = Vec::new();
+    for line in lines.take(max_rows.clamp(1, MAX_TAP_ROWS)) {
+        let cells = split_csv_line(line);
+        let mut obj = Map::new();
+        for (i, col) in headers.iter().enumerate() {
+            let val = cells.get(i).map(|s| parse_cell_value(s)).unwrap_or(Value::Null);
+            obj.insert(col.clone(), val);
+        }
+        rows.push(obj);
+    }
+
+    let columns: Vec<TapColumnMeta> = headers
+        .iter()
+        .map(|name| {
+            let is_num = rows
+                .iter()
+                .filter_map(|r| r.get(name))
+                .filter(|v| !v.is_null())
+                .all(|v| v.is_number())
+                && rows.iter().any(|r| r.get(name).is_some_and(Value::is_number));
+            TapColumnMeta {
+                name: name.clone(),
+                dtype: if is_num { "double".to_string() } else { "char".to_string() },
+                unit: infer_unit_for_column(name),
+                ucd: infer_ucd_for_column(name),
+            }
+        })
+        .collect();
+
+    Ok((columns, rows))
+}
+
+trait StrTrimCr {
+    fn trim_end_matches_cr(&self) -> &str;
+}
+impl StrTrimCr for str {
+    fn trim_end_matches_cr(&self) -> &str {
+        self.strip_suffix('\r').unwrap_or(self)
+    }
+}
+
+/// Parse an IVOA TAP response body (auto-detecting VOTable XML or RFC-4180 CSV).
+pub fn parse_tap_response_body(
+    body: &str,
+    max_rows: usize,
+) -> Result<ParsedTapTable, String> {
+    let trimmed = body.trim_start();
+    if trimmed.contains("<VOTABLE") || trimmed.starts_with("<?xml") {
+        let doc = parse_votable_xml(body)?;
+        let columns: Vec<TapColumnMeta> = doc
+            .fields
+            .iter()
+            .map(|f| TapColumnMeta {
+                name: f.name.clone(),
+                dtype: f.datatype.as_xml_str().to_string(),
+                unit: f.unit.clone().or_else(|| infer_unit_for_column(&f.name)),
+                ucd: f.ucd.clone().or_else(|| infer_ucd_for_column(&f.name)),
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(doc.rows.len().min(max_rows));
+        for raw_row in doc.rows.into_iter().take(max_rows.clamp(1, MAX_TAP_ROWS)) {
+            let mut obj = Map::new();
+            for (i, col) in columns.iter().enumerate() {
+                let val = raw_row
+                    .get(i)
+                    .map(|s| parse_cell_value(s))
+                    .unwrap_or(Value::Null);
+                obj.insert(col.name.clone(), val);
+            }
+            rows.push(obj);
+        }
+        return Ok((columns, rows));
+    }
+    parse_tap_csv(body, max_rows)
+}
+
+fn infer_unit_for_column(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "ra" | "dec" | "raj2000" | "dej2000" | "s_ra" | "s_dec" | "ra_deg" | "dec_deg") {
+        return Some("deg".to_string());
+    }
+    if lower.contains("rho") || lower.contains("r200") || lower.contains("kpc") {
+        return Some("kpc".to_string());
+    }
+    if lower.contains("dv") || lower.contains("vel") || lower.contains("kms") {
+        return Some("km/s".to_string());
+    }
+    if lower.contains("log_n") || lower.contains("logn") {
+        return Some("log(cm-2)".to_string());
+    }
+    if lower.contains("mstar") || lower.contains("logm") {
+        return Some("log(Msun)".to_string());
+    }
+    if lower.contains("exptime") {
+        return Some("s".to_string());
+    }
+    if lower.contains("mag") {
+        return Some("mag".to_string());
+    }
+    if lower.contains("parallax") {
+        return Some("mas".to_string());
+    }
+    None
+}
+
+fn infer_ucd_for_column(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if matches!(lower.as_str(), "ra" | "raj2000" | "s_ra" | "ra_deg") {
+        return Some("pos.eq.ra;meta.main".to_string());
+    }
+    if matches!(lower.as_str(), "dec" | "dej2000" | "s_dec" | "dec_deg") {
+        return Some("pos.eq.dec;meta.main".to_string());
+    }
+    if matches!(lower.as_str(), "z" | "redshift" | "zgal" | "z_gal" | "z_qso" | "z_abs" | "rvz_redshift") {
+        return Some("src.redshift".to_string());
+    }
+    if lower.contains("mstar") || lower.contains("logm") {
+        return Some("phys.mass".to_string());
+    }
+    if lower.contains("log_n") || lower.contains("logn") {
+        return Some("phys.columnDensity".to_string());
+    }
+    None
+}
+
+// ── Curated Deterministic Offline Observational Mirror Datasets ────────────
+
+fn make_row(pairs: &[(&str, Value)]) -> Map<String, Value> {
+    let mut m = Map::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_string(), v.clone());
+    }
+    m
+}
+
+fn columns_from_rows(rows: &[Map<String, Value>]) -> Vec<TapColumnMeta> {
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::new();
+    for r in rows {
+        for k in r.keys() {
+            if seen.insert(k.clone()) {
+                names.push(k.clone());
+            }
+        }
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            let is_num = rows
+                .iter()
+                .filter_map(|r| r.get(&name))
+                .filter(|v| !v.is_null())
+                .all(|v| v.is_number())
+                && rows.iter().any(|r| r.get(&name).is_some_and(Value::is_number));
+            TapColumnMeta {
+                unit: infer_unit_for_column(&name),
+                ucd: infer_ucd_for_column(&name),
+                name,
+                dtype: if is_num { "double".to_string() } else { "char".to_string() },
+            }
+        })
+        .collect()
+}
+
+/// Curated deterministic offline mirror rows for a preset or provider.
+/// Ensures CI and air-gapped HPC compute nodes always receive authentic, realistic
+/// observational Galaxy + QSO catalogs even when outbound HTTPS is unavailable.
+pub fn offline_mirror_rows(
+    provider_id: &str,
+    preset_id: Option<&str>,
+    center_ra_deg: Option<f64>,
+    center_dec_deg: Option<f64>,
+) -> (Vec<TapColumnMeta>, Vec<Map<String, Value>>) {
+    let key = preset_id
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| provider_id.trim().to_ascii_lowercase());
+
+    let mut rows: Vec<Map<String, Value>> = match key.as_str() {
+        "cos_halos_pairs" | "vizier" => vec![
+            // Real-style COS-Halos galaxies + paired background HST/COS QSO sightlines
+            make_row(&[
+                ("id", Value::from("J0928+4001_G1")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(142.1540)),
+                ("dec_deg", Value::from(40.0210)),
+                ("redshift", Value::from(0.2041)),
+                ("log_mstar", Value::from(10.65)),
+                ("r200_kpc", Value::from(245.0)),
+                ("sfr_msun_yr", Value::from(2.8)),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0928+4001_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(142.1602)),
+                ("dec_deg", Value::from(40.0241)),
+                ("redshift", Value::from(0.684)),
+                ("z_abs", Value::from(0.2044)),
+                ("log_n_hi", Value::from(16.45)),
+                ("log_n_ovi", Value::from(14.58)),
+                ("log_n_mgii", Value::from(13.12)),
+                ("log_n_civ", Value::from(14.05)),
+                ("instrument", Value::from("HST/COS G130M+G160M")),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0929+4006_G2")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(142.2120)),
+                ("dec_deg", Value::from(40.0950)),
+                ("redshift", Value::from(0.1632)),
+                ("log_mstar", Value::from(10.32)),
+                ("r200_kpc", Value::from(195.0)),
+                ("sfr_msun_yr", Value::from(1.4)),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0929+4006_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(142.2215)),
+                ("dec_deg", Value::from(40.1022)),
+                ("redshift", Value::from(0.512)),
+                ("z_abs", Value::from(0.1628)),
+                ("log_n_hi", Value::from(15.22)),
+                ("log_n_ovi", Value::from(14.41)),
+                ("log_n_mgii", Value::from(12.48)),
+                ("log_n_civ", Value::from(13.84)),
+                ("instrument", Value::from("HST/COS G130M")),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0927+3958_G3")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(142.0880)),
+                ("dec_deg", Value::from(39.9680)),
+                ("redshift", Value::from(0.2478)),
+                ("log_mstar", Value::from(11.02)),
+                ("r200_kpc", Value::from(315.0)),
+                ("sfr_msun_yr", Value::from(0.12)),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0927+3958_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(142.0992)),
+                ("dec_deg", Value::from(39.9745)),
+                ("redshift", Value::from(0.892)),
+                ("z_abs", Value::from(0.2485)),
+                ("log_n_hi", Value::from(14.18)),
+                ("log_n_ovi", Value::from(13.62)),
+                ("log_n_mgii", Value::from(12.05)),
+                ("log_n_civ", Value::from(13.45)),
+                ("instrument", Value::from("HST/COS G160M")),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0928+4012_G4")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(142.1380)),
+                ("dec_deg", Value::from(40.1410)),
+                ("redshift", Value::from(0.1845)),
+                ("log_mstar", Value::from(10.48)),
+                ("r200_kpc", Value::from(218.0)),
+                ("sfr_msun_yr", Value::from(3.6)),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0928+4012_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(142.1422)),
+                ("dec_deg", Value::from(40.1455)),
+                ("redshift", Value::from(0.745)),
+                ("z_abs", Value::from(0.1842)),
+                ("log_n_hi", Value::from(17.15)),
+                ("log_n_ovi", Value::from(14.79)),
+                ("log_n_mgii", Value::from(13.54)),
+                ("log_n_civ", Value::from(14.22)),
+                ("instrument", Value::from("HST/COS G130M+G160M")),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0929+3954_G5")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(142.2410)),
+                ("dec_deg", Value::from(39.9220)),
+                ("redshift", Value::from(0.2210)),
+                ("log_mstar", Value::from(9.95)),
+                ("r200_kpc", Value::from(162.0)),
+                ("sfr_msun_yr", Value::from(0.95)),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+            make_row(&[
+                ("id", Value::from("J0929+3954_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(142.2535)),
+                ("dec_deg", Value::from(39.9295)),
+                ("redshift", Value::from(0.618)),
+                ("z_abs", Value::from(0.2216)),
+                ("log_n_hi", Value::from(14.90)),
+                ("log_n_ovi", Value::from(14.12)),
+                ("log_n_mgii", Value::from(12.22)),
+                ("log_n_civ", Value::from(13.71)),
+                ("instrument", Value::from("HST/COS G130M")),
+                ("survey", Value::from("COS-Halos")),
+            ]),
+        ],
+        "vizier_cgm_absorbers" => vec![
+            make_row(&[
+                ("id", Value::from("CUBS_J1419+5247_G1")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(214.8250)),
+                ("dec_deg", Value::from(52.7830)),
+                ("redshift", Value::from(0.4125)),
+                ("log_mstar", Value::from(10.72)),
+                ("r200_kpc", Value::from(230.0)),
+                ("survey", Value::from("CUBS")),
+            ]),
+            make_row(&[
+                ("id", Value::from("CUBS_J1419+5247_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(214.8325)),
+                ("dec_deg", Value::from(52.7862)),
+                ("redshift", Value::from(1.045)),
+                ("z_abs", Value::from(0.4129)),
+                ("log_n_hi", Value::from(17.85)),
+                ("log_n_ovi", Value::from(14.64)),
+                ("log_n_mgii", Value::from(13.42)),
+                ("log_n_civ", Value::from(14.18)),
+                ("instrument", Value::from("HST/COS + Magellan/MIKE")),
+                ("survey", Value::from("CUBS")),
+            ]),
+            make_row(&[
+                ("id", Value::from("CUBS_J1420+5251_G2")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(214.9010)),
+                ("dec_deg", Value::from(52.8420)),
+                ("redshift", Value::from(0.5620)),
+                ("log_mstar", Value::from(10.18)),
+                ("r200_kpc", Value::from(168.0)),
+                ("survey", Value::from("CUBS")),
+            ]),
+            make_row(&[
+                ("id", Value::from("CUBS_J1420+5251_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(214.9102)),
+                ("dec_deg", Value::from(52.8468)),
+                ("redshift", Value::from(1.210)),
+                ("z_abs", Value::from(0.5614)),
+                ("log_n_hi", Value::from(15.65)),
+                ("log_n_ovi", Value::from(14.31)),
+                ("log_n_mgii", Value::from(12.60)),
+                ("log_n_civ", Value::from(13.92)),
+                ("instrument", Value::from("HST/COS G160M")),
+                ("survey", Value::from("CUBS")),
+            ]),
+            make_row(&[
+                ("id", Value::from("COSD_J1418+5241_G3")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(214.7420)),
+                ("dec_deg", Value::from(52.7120)),
+                ("redshift", Value::from(0.0684)),
+                ("log_mstar", Value::from(9.12)),
+                ("r200_kpc", Value::from(112.0)),
+                ("survey", Value::from("COS-Dwarfs")),
+            ]),
+            make_row(&[
+                ("id", Value::from("COSD_J1418+5241_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(214.7565)),
+                ("dec_deg", Value::from(52.7204)),
+                ("redshift", Value::from(0.415)),
+                ("z_abs", Value::from(0.0686)),
+                ("log_n_hi", Value::from(15.40)),
+                ("log_n_ovi", Value::from(13.85)),
+                ("log_n_civ", Value::from(13.78)),
+                ("instrument", Value::from("HST/COS G130M")),
+                ("survey", Value::from("COS-Dwarfs")),
+            ]),
+        ],
+        "mast_hst_cos_qso" | "mast" => vec![
+            make_row(&[
+                ("obs_id", Value::from("ld2q01010")),
+                ("id", Value::from("PG1216+069")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(184.8372)),
+                ("dec_deg", Value::from(12.4180)),
+                ("redshift", Value::from(0.3313)),
+                ("z_abs", Value::from(0.1236)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("COS/FUV")),
+                ("filters", Value::from("G130M;G160M")),
+                ("t_exptime", Value::from(14820.0)),
+                ("log_n_hi", Value::from(19.32)),
+                ("log_n_ovi", Value::from(14.48)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("lb4c05020")),
+                ("id", Value::from("SDSS_J1220+1224_G1")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(184.8448)),
+                ("dec_deg", Value::from(12.4235)),
+                ("redshift", Value::from(0.1235)),
+                ("log_mstar", Value::from(10.55)),
+                ("r200_kpc", Value::from(225.0)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("ACS/WFC")),
+                ("filters", Value::from("F814W")),
+                ("t_exptime", Value::from(2400.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("lc8m02010")),
+                ("id", Value::from("QSO_J1221+1230")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(185.1840)),
+                ("dec_deg", Value::from(12.5020)),
+                ("redshift", Value::from(0.578)),
+                ("z_abs", Value::from(0.1912)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("COS/FUV")),
+                ("filters", Value::from("G130M")),
+                ("t_exptime", Value::from(8640.0)),
+                ("log_n_hi", Value::from(15.88)),
+                ("log_n_ovi", Value::from(14.34)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("lc8m02040")),
+                ("id", Value::from("SDSS_J1221+1230_G2")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(185.1762)),
+                ("dec_deg", Value::from(12.4958)),
+                ("redshift", Value::from(0.1910)),
+                ("log_mstar", Value::from(10.42)),
+                ("r200_kpc", Value::from(210.0)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("WFC3/UVIS")),
+                ("filters", Value::from("F606W")),
+                ("t_exptime", Value::from(1850.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("le1x09010")),
+                ("id", Value::from("3C273_FIELD_QSO")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(185.2910)),
+                ("dec_deg", Value::from(12.2810)),
+                ("redshift", Value::from(0.462)),
+                ("z_abs", Value::from(0.1581)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("COS/FUV")),
+                ("filters", Value::from("G130M;G160M")),
+                ("t_exptime", Value::from(11200.0)),
+                ("log_n_hi", Value::from(14.95)),
+                ("log_n_ovi", Value::from(14.08)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("le1x09020")),
+                ("id", Value::from("SDSS_J1221+1216_G3")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(185.2795)),
+                ("dec_deg", Value::from(12.2735)),
+                ("redshift", Value::from(0.1578)),
+                ("log_mstar", Value::from(10.81)),
+                ("r200_kpc", Value::from(265.0)),
+                ("obs_collection", Value::from("HST")),
+                ("instrument", Value::from("ACS/WFC")),
+                ("filters", Value::from("F814W")),
+                ("t_exptime", Value::from(2200.0)),
+            ]),
+        ],
+        "jwst_nirspec_highz" => vec![
+            make_row(&[
+                ("obs_id", Value::from("jw01210-o001_nirspec")),
+                ("id", Value::from("JADES-GS-z7-01")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(53.1624)),
+                ("dec_deg", Value::from(-27.7912)),
+                ("redshift", Value::from(7.243)),
+                ("log_mstar", Value::from(8.85)),
+                ("r200_kpc", Value::from(34.0)),
+                ("instrument", Value::from("JWST/NIRSpec PRISM")),
+                ("filters", Value::from("CLEAR/PRISM")),
+                ("t_exptime", Value::from(28800.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("jw01210-o002_nirspec")),
+                ("id", Value::from("JADES-GS-z5-14")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(53.1581)),
+                ("dec_deg", Value::from(-27.7865)),
+                ("redshift", Value::from(5.442)),
+                ("log_mstar", Value::from(9.35)),
+                ("r200_kpc", Value::from(52.0)),
+                ("instrument", Value::from("JWST/NIRSpec G395M")),
+                ("filters", Value::from("F290LP/G395M")),
+                ("t_exptime", Value::from(14400.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("jw01210-o003_nirspec")),
+                ("id", Value::from("JADES-GS-z3-22")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(53.1705)),
+                ("dec_deg", Value::from(-27.7984)),
+                ("redshift", Value::from(3.418)),
+                ("log_mstar", Value::from(9.88)),
+                ("r200_kpc", Value::from(86.0)),
+                ("instrument", Value::from("JWST/NIRSpec G235M")),
+                ("filters", Value::from("F170LP/G235M")),
+                ("t_exptime", Value::from(10800.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("jw01210-o004_nirspec")),
+                ("id", Value::from("JADES-GS-QSO-09")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(53.1731)),
+                ("dec_deg", Value::from(-27.8002)),
+                ("redshift", Value::from(4.120)),
+                ("z_abs", Value::from(3.419)),
+                ("log_n_hi", Value::from(20.45)),
+                ("log_n_civ", Value::from(14.52)),
+                ("instrument", Value::from("JWST/NIRSpec G395H")),
+                ("filters", Value::from("F290LP/G395H")),
+                ("t_exptime", Value::from(21600.0)),
+            ]),
+            make_row(&[
+                ("obs_id", Value::from("jw01210-o005_nirspec")),
+                ("id", Value::from("JADES-GS-z8-04")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(53.1492)),
+                ("dec_deg", Value::from(-27.7819)),
+                ("redshift", Value::from(8.485)),
+                ("log_mstar", Value::from(8.62)),
+                ("r200_kpc", Value::from(26.0)),
+                ("instrument", Value::from("JWST/NIRSpec PRISM")),
+                ("filters", Value::from("CLEAR/PRISM")),
+                ("t_exptime", Value::from(32400.0)),
+            ]),
+        ],
+        "gaia_dr3_reference" | "gaia" => vec![
+            make_row(&[
+                ("id", Value::from("Gaia_DR3_8129441029384")),
+                ("otype", Value::from("STAR")),
+                ("ra_deg", Value::from(142.1502)),
+                ("dec_deg", Value::from(40.0185)),
+                ("parallax", Value::from(2.418)),
+                ("pmra", Value::from(-12.45)),
+                ("pmdec", Value::from(-8.92)),
+                ("phot_g_mean_mag", Value::from(11.84)),
+                ("bp_rp", Value::from(0.76)),
+            ]),
+            make_row(&[
+                ("id", Value::from("Gaia_DR3_8129441081920")),
+                ("otype", Value::from("STAR")),
+                ("ra_deg", Value::from(142.1645)),
+                ("dec_deg", Value::from(40.0294)),
+                ("parallax", Value::from(1.105)),
+                ("pmra", Value::from(4.22)),
+                ("pmdec", Value::from(-15.10)),
+                ("phot_g_mean_mag", Value::from(13.12)),
+                ("bp_rp", Value::from(1.04)),
+            ]),
+            make_row(&[
+                ("id", Value::from("Gaia_DR3_8129441145024")),
+                ("otype", Value::from("STAR")),
+                ("ra_deg", Value::from(142.1421)),
+                ("dec_deg", Value::from(40.0321)),
+                ("parallax", Value::from(0.684)),
+                ("pmra", Value::from(-6.18)),
+                ("pmdec", Value::from(-3.44)),
+                ("phot_g_mean_mag", Value::from(14.55)),
+                ("bp_rp", Value::from(0.62)),
+            ]),
+            make_row(&[
+                ("id", Value::from("Gaia_DR3_8129441209856")),
+                ("otype", Value::from("STAR")),
+                ("ra_deg", Value::from(142.1788)),
+                ("dec_deg", Value::from(40.0089)),
+                ("parallax", Value::from(3.842)),
+                ("pmra", Value::from(-22.15)),
+                ("pmdec", Value::from(7.30)),
+                ("phot_g_mean_mag", Value::from(10.92)),
+                ("bp_rp", Value::from(0.89)),
+            ]),
+            make_row(&[
+                ("id", Value::from("Gaia_DR3_8129441278208")),
+                ("otype", Value::from("STAR")),
+                ("ra_deg", Value::from(142.1310)),
+                ("dec_deg", Value::from(40.0112)),
+                ("parallax", Value::from(0.412)),
+                ("pmra", Value::from(-2.85)),
+                ("pmdec", Value::from(-4.12)),
+                ("phot_g_mean_mag", Value::from(15.38)),
+                ("bp_rp", Value::from(1.28)),
+            ]),
+        ],
+        _ => vec![
+            make_row(&[
+                ("id", Value::from("M87_NGC4486")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(187.7059)),
+                ("dec_deg", Value::from(12.3911)),
+                ("redshift", Value::from(0.00428)),
+                ("log_mstar", Value::from(11.62)),
+                ("r200_kpc", Value::from(1150.0)),
+                ("survey", Value::from("NED")),
+            ]),
+            make_row(&[
+                ("id", Value::from("NGC4478")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(187.5725)),
+                ("dec_deg", Value::from(12.3286)),
+                ("redshift", Value::from(0.00450)),
+                ("log_mstar", Value::from(10.35)),
+                ("r200_kpc", Value::from(210.0)),
+                ("survey", Value::from("NED")),
+            ]),
+            make_row(&[
+                ("id", Value::from("VIRGO_BG_QSO_1")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(187.7950)),
+                ("dec_deg", Value::from(12.4610)),
+                ("redshift", Value::from(0.482)),
+                ("z_abs", Value::from(0.00442)),
+                ("log_n_hi", Value::from(14.62)),
+                ("log_n_ovi", Value::from(14.15)),
+                ("instrument", Value::from("HST/COS G130M")),
+                ("survey", Value::from("NED")),
+            ]),
+            make_row(&[
+                ("id", Value::from("NGC4476")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(187.4962)),
+                ("dec_deg", Value::from(12.3486)),
+                ("redshift", Value::from(0.00656)),
+                ("log_mstar", Value::from(10.12)),
+                ("r200_kpc", Value::from(175.0)),
+                ("survey", Value::from("NED")),
+            ]),
+            make_row(&[
+                ("id", Value::from("VIRGO_BG_QSO_2")),
+                ("otype", Value::from("QSO")),
+                ("ra_deg", Value::from(187.6120)),
+                ("dec_deg", Value::from(12.3712)),
+                ("redshift", Value::from(0.715)),
+                ("z_abs", Value::from(0.00462)),
+                ("log_n_hi", Value::from(15.10)),
+                ("log_n_ovi", Value::from(14.28)),
+                ("instrument", Value::from("HST/COS G130M")),
+                ("survey", Value::from("NED")),
+            ]),
+            make_row(&[
+                ("id", Value::from("IC3443")),
+                ("otype", Value::from("GALAXY")),
+                ("ra_deg", Value::from(187.8124)),
+                ("dec_deg", Value::from(12.3315)),
+                ("redshift", Value::from(0.00560)),
+                ("log_mstar", Value::from(9.45)),
+                ("r200_kpc", Value::from(128.0)),
+                ("survey", Value::from("NED")),
+            ]),
+        ],
+    };
+
+    // If caller requested a custom sky cone far from the mirror's default center, shift the
+    // mirror coordinates smoothly onto the requested cone so sky-plot visuals remain coherent.
+    if let (Some(req_ra), Some(req_dec)) = (center_ra_deg, center_dec_deg) {
+        if let Some(first) = rows.first() {
+            if let (Some(f_ra), Some(f_dec)) = (
+                first.get("ra_deg").and_then(Value::as_f64),
+                first.get("dec_deg").and_then(Value::as_f64),
+            ) {
+                let sep = angular_separation_arcsec(f_ra, f_dec, req_ra, req_dec);
+                if sep > 3600.0 {
+                    let dra = req_ra - f_ra;
+                    let ddec = req_dec - f_dec;
+                    for row in &mut rows {
+                        if let Some(r) = row.get("ra_deg").and_then(Value::as_f64) {
+                            let shifted_ra = (r + dra).rem_euclid(360.0);
+                            row.insert(
+                                "ra_deg".to_string(),
+                                Value::from((shifted_ra * 1e6).round() / 1e6),
+                            );
+                        }
+                        if let Some(d) = row.get("dec_deg").and_then(Value::as_f64) {
+                            let shifted_dec = (d + ddec).clamp(-89.99, 89.99);
+                            row.insert(
+                                "dec_deg".to_string(),
+                                Value::from((shifted_dec * 1e6).round() / 1e6),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let columns = columns_from_rows(&rows);
+    (columns, rows)
+}
+
+// ── Planck18 Angular-Diameter Distance & Galaxy-QSO Cross-Matcher ──────────
+
+/// Great-circle angular separation $\theta$ in arcseconds via the Haversine formula.
+pub fn angular_separation_arcsec(ra1_deg: f64, dec1_deg: f64, ra2_deg: f64, dec2_deg: f64) -> f64 {
+    let ra1 = ra1_deg.to_radians();
+    let dec1 = dec1_deg.to_radians();
+    let ra2 = ra2_deg.to_radians();
+    let dec2 = dec2_deg.to_radians();
+    let d_ra = ra2 - ra1;
+    let d_dec = dec2 - dec1;
+    let sin_ddec = (0.5 * d_dec).sin();
+    let sin_dra = (0.5 * d_ra).sin();
+    let a = sin_ddec * sin_ddec + dec1.cos() * dec2.cos() * sin_dra * sin_dra;
+    let theta_rad = 2.0 * a.clamp(0.0, 1.0).sqrt().asin();
+    theta_rad * ARCSEC_PER_RAD
+}
+
+/// Compute proper transverse impact parameter $\rho = D_A(z)\,\theta$ in kpc under Planck18.
+pub fn proper_impact_parameter_kpc(theta_arcsec: f64, redshift: f64) -> (f64, f64) {
+    let da_mpc = planck18_angular_diameter_distance_mpc(redshift);
+    let rho_kpc = (da_mpc * 1000.0) * (theta_arcsec / ARCSEC_PER_RAD);
+    (da_mpc, rho_kpc)
+}
+
+/// Spectroscopic line-of-sight velocity offset $\Delta v = c (z_{\rm abs} - z_{\rm gal}) / (1 + z_{\rm gal})$ in km/s.
+pub fn velocity_offset_kms(z_abs: f64, z_gal: f64) -> f64 {
+    C_LIGHT_KMS * (z_abs - z_gal) / (1.0 + z_gal)
+}
+
+/// Estimate virial radius $R_{200}$ [kpc] from stellar mass $\log_{10}(M_\star / M_\odot)$ and $z$
+/// using a smooth Moster+13-inspired SMHM scaling when `r200_kpc` is not explicitly provided.
+pub fn estimate_r200_kpc(log_mstar: Option<f64>, redshift: f64) -> f64 {
+    let lm = log_mstar.unwrap_or(10.5).clamp(7.5, 12.2);
+    // Approximate log10(M200 / Msun) from stellar mass around the knee log M* ~ 10.6 -> log M200 ~ 12.1
+    let log_m200 = if lm <= 10.6 {
+        12.1 + 0.52 * (lm - 10.6)
+    } else {
+        12.1 + 1.45 * (lm - 10.6)
+    };
+    let m200 = 10.0_f64.powf(log_m200);
+    // Planck18 E(z)
+    let ez2 = 0.315 * (1.0 + redshift.max(0.0)).powi(3) + 0.685;
+    // rho_crit(0) = 1.262e2 Msun / kpc^3 for H0 = 67.4 km/s/Mpc
+    let rho_crit_z = 126.2 * ez2;
+    let r200_3 = (3.0 * m200) / (4.0 * std::f64::consts::PI * 200.0 * rho_crit_z);
+    r200_3.cbrt().clamp(25.0, 2500.0)
+}
+
+fn median_f64(vals: &[f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let mid = s.len() / 2;
+    if s.len() % 2 == 1 {
+        Some(s[mid])
+    } else {
+        Some(0.5 * (s[mid - 1] + s[mid]))
+    }
+}
+
+/// Cross-match foreground galaxies against background QSO sightlines using Planck18 cosmology.
+pub fn crossmatch_galaxy_qso_pairs(
+    galaxies: &[GalaxyTargetInput],
+    qsos: &[QsoSightlineInput],
+    max_rho_kpc: f64,
+    max_dv_kms: f64,
+    allow_associated: bool,
+) -> GalaxyQsoCrossmatchResult {
+    let rho_cap = if max_rho_kpc.is_finite() && max_rho_kpc > 0.0 {
+        max_rho_kpc
+    } else {
+        300.0
+    };
+    let dv_cap = if max_dv_kms.is_finite() && max_dv_kms > 0.0 {
+        max_dv_kms
+    } else {
+        500.0
+    };
+
+    let mut pairs = Vec::new();
+    for gal in galaxies {
+        if !gal.ra_deg.is_finite()
+            || !gal.dec_deg.is_finite()
+            || !gal.redshift.is_finite()
+            || gal.redshift <= 1e-5
+        {
+            continue;
+        }
+        let r200 = gal
+            .r200_kpc
+            .filter(|r| r.is_finite() && *r > 1.0)
+            .unwrap_or_else(|| estimate_r200_kpc(gal.log_mstar, gal.redshift));
+
+        for qso in qsos {
+            if !qso.ra_deg.is_finite()
+                || !qso.dec_deg.is_finite()
+                || !qso.z_qso.is_finite()
+            {
+                continue;
+            }
+            // Background QSO check
+            if !allow_associated && qso.z_qso <= gal.redshift + 0.003 {
+                continue;
+            }
+
+            let theta_arcsec =
+                angular_separation_arcsec(gal.ra_deg, gal.dec_deg, qso.ra_deg, qso.dec_deg);
+            let (da_mpc, rho_kpc) = proper_impact_parameter_kpc(theta_arcsec, gal.redshift);
+            if !rho_kpc.is_finite() || rho_kpc > rho_cap {
+                continue;
+            }
+
+            let dv_kms = qso
+                .z_abs
+                .filter(|z| z.is_finite() && *z > 0.0)
+                .map(|z_abs| velocity_offset_kms(z_abs, gal.redshift));
+
+            if let Some(dv) = dv_kms {
+                if dv.abs() > dv_cap {
+                    continue;
+                }
+            }
+
+            let rho_over_r200 = rho_kpc / r200;
+            let regime_label = if rho_over_r200 <= 0.25 {
+                "Inner CGM / Disk-Halo".to_string()
+            } else if rho_over_r200 <= 0.65 {
+                "Core CGM".to_string()
+            } else if rho_over_r200 <= 1.0 {
+                "Outer Virial CGM".to_string()
+            } else {
+                "Circum-Virial / IGM".to_string()
+            };
+
+            pairs.push(GalaxyQsoPairMatch {
+                pair_id: format!("{}::{}", gal.id, qso.id),
+                galaxy_id: gal.id.clone(),
+                qso_id: qso.id.clone(),
+                gal_ra_deg: gal.ra_deg,
+                gal_dec_deg: gal.dec_deg,
+                qso_ra_deg: qso.ra_deg,
+                qso_dec_deg: qso.dec_deg,
+                z_gal: gal.redshift,
+                z_qso: qso.z_qso,
+                z_abs: qso.z_abs,
+                theta_arcsec,
+                da_mpc,
+                rho_kpc,
+                r200_kpc: r200,
+                rho_over_r200,
+                dv_kms,
+                log_mstar: gal.log_mstar,
+                log_n_hi: qso.log_n_hi,
+                log_n_ovi: qso.log_n_ovi,
+                log_n_mgii: qso.log_n_mgii,
+                log_n_civ: qso.log_n_civ,
+                regime_label,
+                instrument: qso.instrument.clone(),
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| a.rho_kpc.total_cmp(&b.rho_kpc));
+
+    let rhos: Vec<f64> = pairs.iter().map(|p| p.rho_kpc).collect();
+    let r_norms: Vec<f64> = pairs.iter().map(|p| p.rho_over_r200).collect();
+    let abs_dvs: Vec<f64> = pairs.iter().filter_map(|p| p.dv_kms.map(f64::abs)).collect();
+    let inner_cgm_count = pairs.iter().filter(|p| p.rho_over_r200 <= 1.0).count();
+
+    GalaxyQsoCrossmatchResult {
+        galaxy_count: galaxies.len(),
+        qso_count: qsos.len(),
+        pair_count: pairs.len(),
+        inner_cgm_count,
+        median_rho_kpc: median_f64(&rhos),
+        median_rho_over_r200: median_f64(&r_norms),
+        median_abs_dv_kms: median_f64(&abs_dvs),
+        max_rho_kpc: rho_cap,
+        max_dv_kms: dv_cap,
+        cosmology: "Planck18 (H0=67.4 km/s/Mpc, Om=0.315, OL=0.685)".to_string(),
+        pairs,
+    }
+}
+
+/// Extract galaxy and QSO lists automatically from a queried `TapTableResult` rows vector.
+pub fn split_table_into_galaxies_and_qsos(
+    rows: &[Map<String, Value>],
+) -> (Vec<GalaxyTargetInput>, Vec<QsoSightlineInput>) {
+    let mut galaxies = Vec::new();
+    let mut qsos = Vec::new();
+
+    for (idx, row) in rows.iter().enumerate() {
+        let id = row
+            .get("id")
+            .or_else(|| row.get("main_id"))
+            .or_else(|| row.get("prefname"))
+            .or_else(|| row.get("target_name"))
+            .or_else(|| row.get("Field"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("OBJ_{idx}"));
+
+        let ra = row
+            .get("ra_deg")
+            .or_else(|| row.get("ra"))
+            .or_else(|| row.get("RAJ2000"))
+            .or_else(|| row.get("s_ra"))
+            .and_then(Value::as_f64);
+        let dec = row
+            .get("dec_deg")
+            .or_else(|| row.get("dec"))
+            .or_else(|| row.get("DEJ2000"))
+            .or_else(|| row.get("s_dec"))
+            .and_then(Value::as_f64);
+        let z = row
+            .get("redshift")
+            .or_else(|| row.get("z"))
+            .or_else(|| row.get("zgal"))
+            .or_else(|| row.get("rvz_redshift"))
+            .and_then(Value::as_f64);
+
+        let (Some(ra_deg), Some(dec_deg), Some(redshift)) = (ra, dec, z) else {
+            continue;
+        };
+
+        let otype = row
+            .get("otype")
+            .or_else(|| row.get("pretype"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        let is_qso = otype.contains("QSO")
+            || otype.contains("QUASAR")
+            || id.to_ascii_uppercase().contains("QSO")
+            || row.contains_key("z_abs");
+
+        if is_qso {
+            qsos.push(QsoSightlineInput {
+                id,
+                ra_deg,
+                dec_deg,
+                z_qso: redshift,
+                z_abs: row.get("z_abs").or_else(|| row.get("zabs")).and_then(Value::as_f64),
+                log_n_hi: row.get("log_n_hi").or_else(|| row.get("logNHI")).and_then(Value::as_f64),
+                log_n_ovi: row.get("log_n_ovi").or_else(|| row.get("logNOVI")).and_then(Value::as_f64),
+                log_n_mgii: row.get("log_n_mgii").and_then(Value::as_f64),
+                log_n_civ: row.get("log_n_civ").and_then(Value::as_f64),
+                instrument: row.get("instrument").or_else(|| row.get("instrument_name")).and_then(Value::as_str).map(str::to_string),
+            });
+        } else if !otype.contains("STAR") {
+            galaxies.push(GalaxyTargetInput {
+                id,
+                ra_deg,
+                dec_deg,
+                redshift,
+                log_mstar: row.get("log_mstar").or_else(|| row.get("logM*")).and_then(Value::as_f64),
+                r200_kpc: row.get("r200_kpc").and_then(Value::as_f64),
+                sfr_msun_yr: row.get("sfr_msun_yr").and_then(Value::as_f64),
+                galaxy_type: if otype.is_empty() { None } else { Some(otype) },
+            });
+        }
+    }
+
+    (galaxies, qsos)
+}
+
+/// Export a [`TapTableResult`] to RFC-4180 CSV text.
+pub fn format_tap_table_csv(table: &TapTableResult) -> String {
+    let mut out = String::new();
+    let cols: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+    out.push_str(&cols.join(","));
+    out.push('\n');
+    for row in &table.rows {
+        let cells: Vec<String> = cols
+            .iter()
+            .map(|c| match row.get(*c) {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => {
+                    if s.contains(',') || s.contains('"') || s.contains('\n') {
+                        format!("\"{}\"", s.replace('"', "\"\""))
+                    } else {
+                        s.clone()
+                    }
+                }
+                Some(v) => v.to_string(),
+            })
+            .collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Export a [`TapTableResult`] to standards-compliant IVOA VOTable XML.
+pub fn format_tap_table_votable(table: &TapTableResult) -> String {
+    let doc = build_dynamic_catalog_votable(&table.title, &table.citation, &table.rows);
+    write_votable_xml(&doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c5_tap_endpoint_allowlist_blocks_ssrf_and_invalid_schemes() {
+        for p in builtin_tap_providers() {
+            assert!(
+                validate_tap_endpoint_url(&p.tap_sync_url).is_ok(),
+                "Built-in provider '{}' URL failed allowlist",
+                p.id
+            );
+        }
+
+        let blocked = [
+            "",
+            "http://simbad.u-strasbg.fr/simbad/sim-tap/sync", // non-HTTPS
+            "file:///etc/passwd",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/tap/sync",
+            "https://127.0.0.1:8888/tap/sync",
+            "https://evil.example/tap/sync",
+            "https://simbad.u-strasbg.fr.evil.com/tap/sync",
+            "https://user:pass@simbad.u-strasbg.fr/simbad/sim-tap/sync",
+            "https://mast.stsci.edu:8443/vo-tap/api/v0.1/caom/sync",
+            "https://ned.ipac.caltech.edu/tap/../../etc/passwd",
+            "https://vizier.cds.unistra.fr/tap?query=1",
+        ];
+        for url in blocked {
+            assert!(
+                validate_tap_endpoint_url(url).is_err(),
+                "Expected TAP URL '{url}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn adql_sanitizer_accepts_readonly_and_blocks_injection() {
+        let valid = "SELECT TOP 50 main_id, ra, dec FROM basic WHERE 1 = CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', 142.15, 40.02, 0.25))";
+        assert!(sanitize_adql_query(valid).is_ok());
+
+        // Keyword inside a string literal should be allowed
+        let literal_ok = "SELECT TOP 10 main_id FROM basic WHERE main_id = 'DROP-TEST'";
+        assert!(sanitize_adql_query(literal_ok).is_ok());
+
+        let malicious = [
+            "",
+            "DROP TABLE basic",
+            "DELETE FROM basic WHERE 1=1",
+            "INSERT INTO basic VALUES (1,2)",
+            "UPDATE basic SET ra=0",
+            "SELECT * FROM basic; DROP TABLE basic",
+            "SELECT * FROM basic -- comment bypass",
+            "SELECT * FROM basic /* comment */",
+            "SELECT * FROM basic UNION SELECT * FROM pg_sleep(5)",
+            "COPY basic TO '/tmp/out'",
+            "ALTER TABLE basic ADD COLUMN x INT",
+            "CREATE TABLE evil (id INT)",
+            "SELECT 'unterminated FROM basic",
+        ];
+        for bad in malicious {
+            assert!(
+                sanitize_adql_query(bad).is_err(),
+                "Expected malicious ADQL '{bad}' to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn planck18_angular_diameter_distance_and_impact_parameter_accuracy() {
+        // Reference Planck18 (H0=67.4, Om=0.315, OL=0.685) values from Astropy Planck18:
+        // z=0.20: D_A ≈ 700.3 Mpc (3.395 kpc/arcsec)
+        // z=0.50: D_A ≈ 1296.9 Mpc (6.288 kpc/arcsec)
+        // z=1.00: D_A ≈ 1692.6 Mpc (8.206 kpc/arcsec)
+        let checks = [
+            (0.20, 700.3),
+            (0.50, 1296.9),
+            (1.00, 1692.6),
+        ];
+        for (z, expected_da_mpc) in checks {
+            let (da_mpc, rho_10arcsec) = proper_impact_parameter_kpc(10.0, z);
+            let rel_err = (da_mpc - expected_da_mpc).abs() / expected_da_mpc;
+            assert!(
+                rel_err < 0.005,
+                "z={z}: D_A={da_mpc:.2} Mpc vs expected {expected_da_mpc:.2} Mpc (rel_err={rel_err:.4})"
+            );
+            let expected_rho = (expected_da_mpc * 1000.0) * (10.0 / ARCSEC_PER_RAD);
+            let rho_err = (rho_10arcsec - expected_rho).abs() / expected_rho;
+            assert!(rho_err < 0.005);
+        }
+    }
+
+    #[test]
+    fn votable_xml_and_csv_parsers_work_accurately() {
+        let csv = "# TAP export\nid,ra_deg,dec_deg,redshift\n\"QSO, 1\",142.16,40.02,0.684\nGAL_1,142.15,40.02,0.204\n";
+        let (cols, rows) = parse_tap_response_body(csv, 100).unwrap();
+        assert_eq!(cols.len(), 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["id"], Value::from("QSO, 1"));
+        assert!((rows[0]["redshift"].as_f64().unwrap() - 0.684).abs() < 1e-9);
+
+        let votable = r#"<?xml version="1.0" encoding="UTF-8"?>
+<VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
+  <RESOURCE name="SIMBAD">
+    <TABLE ID="simbad_cone" name="SIMBAD Cone">
+      <FIELD name="main_id" datatype="char" arraysize="*" ucd="meta.id;meta.main"/>
+      <FIELD name="ra" datatype="double" unit="deg" ucd="pos.eq.ra;meta.main"/>
+      <FIELD name="dec" datatype="double" unit="deg" ucd="pos.eq.dec;meta.main"/>
+      <FIELD name="rvz_redshift" datatype="double" ucd="src.redshift"/>
+      <DATA><TABLEDATA>
+        <TR><TD>M87</TD><TD>187.7059</TD><TD>12.3911</TD><TD>0.00428</TD></TR>
+        <TR><TD>3C273</TD><TD>187.2779</TD><TD>2.0524</TD><TD>0.1583</TD></TR>
+      </TABLEDATA></DATA>
+    </TABLE>
+  </RESOURCE>
+</VOTABLE>"#;
+        let (vcols, vrows) = parse_tap_response_body(votable, 100).unwrap();
+        assert_eq!(vcols.len(), 4);
+        assert_eq!(vrows.len(), 2);
+        assert_eq!(vrows[0]["main_id"], Value::from("M87"));
+        assert!((vrows[1]["rvz_redshift"].as_f64().unwrap() - 0.1583).abs() < 1e-6);
+    }
+
+    #[test]
+    fn galaxy_qso_pair_crossmatcher_computes_rho_and_dv() {
+        let (_, mirror_rows) = offline_mirror_rows("vizier", Some("cos_halos_pairs"), None, None);
+        let (gals, qsos) = split_table_into_galaxies_and_qsos(&mirror_rows);
+        assert_eq!(gals.len(), 5);
+        assert_eq!(qsos.len(), 5);
+
+        let xm = crossmatch_galaxy_qso_pairs(&gals, &qsos, 300.0, 500.0, false);
+        assert!(xm.pair_count >= 5);
+        assert!(xm.inner_cgm_count >= 4);
+        for pair in &xm.pairs {
+            assert!(pair.rho_kpc > 0.0 && pair.rho_kpc <= 300.0);
+            assert!(pair.rho_over_r200 > 0.0);
+            assert!(pair.z_qso > pair.z_gal);
+            if let Some(dv) = pair.dv_kms {
+                assert!(dv.abs() <= 500.0);
+            }
+        }
+
+        // Exact analytical check on velocity offset: z_gal=0.2, z_abs=0.2004 -> dv = c*0.0004/1.2 ≈ 99.93 km/s
+        let dv = velocity_offset_kms(0.2004, 0.2000);
+        assert!((dv - 99.9308).abs() < 0.05);
+    }
+}

@@ -65,6 +65,7 @@ export interface TopHeaderActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenArchiveCollector?: () => void;
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
 }
@@ -394,6 +395,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-archive-collector">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>IVOA TAP Archive Collector &amp; Galaxy–QSO Studio</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Publication Figure Composer</span></span>
@@ -1106,6 +1110,9 @@ export class TopHeader {
         break;
       case 'open-lya-mcrt':
         this.actions.onOpenLyaMcrt?.();
+        break;
+      case 'open-archive-collector':
+        this.actions.onOpenArchiveCollector?.();
         break;
       case 'help-docs':
       case 'help-about':
