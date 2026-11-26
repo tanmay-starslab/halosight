@@ -14,6 +14,7 @@ import {
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { DiskIsmModal } from './components/DiskIsmModal';
+import { ExplorerHud } from './components/ExplorerHud';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import {
   FigureComposerModal,
@@ -24,22 +25,34 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
+import { LyaMcrtModal } from './components/LyaMcrtModal';
+import {
+  MacroRecorderModal,
+  type MacroPreviewTabId,
+} from './components/MacroRecorderModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
+import { XrismSzModal } from './components/XrismSzModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
+import { SubstructureLabModal } from './components/SubstructureLabModal';
+import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { CosmicRaysModal } from './components/CosmicRaysModal';
+import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -80,6 +93,7 @@ import {
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
+import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { settingsStore } from './state/settings';
 import { store } from './state/store';
@@ -103,6 +117,7 @@ import type {
   SpectraViewMode,
   ThemeMode,
   TransferPresetId,
+  UiMode,
 } from './types';
 import { uisfx } from './utils/uisfx';
 
@@ -904,16 +919,26 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openSubstructureLab = (): void => {};
+  let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openCosmicRays = (): void => {};
+  let openChemEvo = (): void => {};
+  let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
   let toggleNotebookConsole = (_snippetId?: string): void => {};
+  let openLyaMcrt = (): void => {};
+  let openArchiveCollector = (): void => {};
+  let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
+  let toggleMacroRecording = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -935,6 +960,9 @@ function bootstrap(): void {
   });
 
   let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -955,20 +983,30 @@ function bootstrap(): void {
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenXrismSz: () => openXrismSz(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
+    onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenCosmicRays: () => openCosmicRays(),
+    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
+    onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenArchiveCollector: () => openArchiveCollector(),
+    onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
+    onSetUiMode: (mode) => setUiMode(mode),
   });
 
   const showToast = createToastController(root);
@@ -991,6 +1029,51 @@ function bootstrap(): void {
     spectra.resize();
   };
 
+  setUiMode = (mode: UiMode, opts?: { silentToast?: boolean }) => {
+    const prev = store.get().uiMode;
+    if (mode === 'explorer') {
+      modalManager.closeAll({ silent: true, includeNonExclusive: true });
+    }
+    store.setUiMode(mode);
+    requestAnimationFrame(handleResize);
+    window.setTimeout(handleResize, 210);
+    if (!opts?.silentToast && prev !== mode) {
+      showToast(
+        mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
+        mode === 'explorer'
+          ? 'Full-bleed 3D universe discovery | Shift+E to switch'
+          : 'Full astrophysics observatory restored | Shift+E to switch',
+      );
+    }
+  };
+
+  const explorerHud = new ExplorerHud({
+    onCameraPreset: (preset) => {
+      viewport.setCameraPreset(preset);
+    },
+    onExplorerLayer: (layer) => {
+      viewport.setExplorerLayer(layer);
+    },
+    onShootBeam: () => {
+      void spectra.castRay();
+    },
+    onInspectInResearch: () => {
+      setUiMode('research', { silentToast: true });
+      if (store.get().layoutMode === '3d') {
+        store.patch({ layoutMode: 'split' });
+      }
+      setActiveRightTab(spectra.el, 'spectra');
+      void spectra.castRay();
+      requestAnimationFrame(handleResize);
+      showToast('Inspecting Starlight Spectrum', 'Switched to Research Mode');
+    },
+    onSwitchToResearch: () => {
+      setUiMode('research');
+    },
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+  });
+  viewport.el.appendChild(explorerHud.el);
+
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
   const hdf5Modal = new Hdf5Modal({
@@ -1002,10 +1085,16 @@ function bootstrap(): void {
   const multiMessengerModal = new MultiMessengerModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const xrismSzModal = new XrismSzModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const frbTomographyModal = new FrbTomographyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const multiSimCompareModal = new MultiSimCompareModal({
@@ -1023,13 +1112,28 @@ function bootstrap(): void {
   const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const lyaMcrtModal = new LyaMcrtModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const substructureLabModal = new SubstructureLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const dmHaloLabModal = new DmHaloLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const igmEorModal = new IgmEorModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const cosmicRaysModal = new CosmicRaysModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const chemEvoModal = new ChemEvoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -1043,6 +1147,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const archiveCollectorModal = new ArchiveCollectorModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -1300,6 +1407,83 @@ function bootstrap(): void {
       getShareableUrl: () => store.getShareableUrl(),
     }),
     onImportSession: handleImportSession,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+
+  const replayMacroStep = async (step: MacroStep): Promise<void> => {
+    const k = step.kind;
+    const st = store.get();
+    switch (k.type) {
+      case 'load_snapshot': {
+        const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+        const found = k.object_id
+          ? (allObjs.find((o) => o.id === k.object_id) ??
+            allObjs.find((o) => o.id.toLowerCase() === k.object_id!.toLowerCase()))
+          : k.scale
+            ? allObjs.find((o) => o.scale === k.scale)
+            : undefined;
+        if (found) {
+          store.selectObject(found);
+        }
+        break;
+      }
+      case 'set_camera': {
+        if (
+          k.preset === 'face-on' ||
+          k.preset === 'edge-on' ||
+          k.preset === 'iso' ||
+          k.preset === 'reset'
+        ) {
+          viewport.setCameraPreset(k.preset as CameraPreset);
+        }
+        break;
+      }
+      case 'set_rendering': {
+        const renderMode =
+          k.render_mode === 'absorption' ||
+          k.render_mode === 'emission' ||
+          k.render_mode === 'volume' ||
+          k.render_mode === 'slice'
+            ? k.render_mode
+            : st.renderMode;
+        store.patch({
+          renderMode,
+          activeField: k.field as FieldId,
+          ...(k.emission_line
+            ? { activeEmissionLine: k.emission_line as EmissionLineId }
+            : {}),
+        });
+        if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
+          store.updateTransfer({
+            ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
+            ...(typeof k.density_gain === 'number' ? { densityGain: k.density_gain } : {}),
+            ...(typeof k.gamma === 'number' ? { gamma: k.gamma } : {}),
+          });
+        }
+        break;
+      }
+      case 'cast_sightline': {
+        const obj = store.get().activeObject;
+        const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
+        const impactB = Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc));
+        store.updateRay({
+          impactB,
+          azimuthDeg: k.azimuth_deg,
+          inclinationDeg: k.inclination_deg,
+        });
+        store.updateSpectraControls({
+          rUV: k.resolving_power,
+          snr: k.snr,
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  const macroRecorderModal = new MacroRecorderModal({
+    onReplayStep: replayMacroStep,
     onNotify: (msg, sub) => showToast(msg, sub),
   });
 
@@ -1591,6 +1775,9 @@ function bootstrap(): void {
         case 'jwst_alma':
           openJwstAlma();
           return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
+        case 'cosmic_rays':
+          openCosmicRays();
+          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
         case 'multisim_compare':
           openMultiSimCompare();
           return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
@@ -2113,6 +2300,12 @@ function bootstrap(): void {
     close: (opts) => multiMessengerModal.close(opts),
   });
   modalManager.register({
+    id: 'xrismSz',
+    el: xrismSzModal.el,
+    isOpen: () => xrismSzModal.isOpen(),
+    close: (opts) => xrismSzModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2135,6 +2328,12 @@ function bootstrap(): void {
     el: mhdTopologyModal.el,
     isOpen: () => mhdTopologyModal.isOpen(),
     close: (opts) => mhdTopologyModal.close(opts),
+  });
+  modalManager.register({
+    id: 'frbTomography',
+    el: frbTomographyModal.el,
+    isOpen: () => frbTomographyModal.isOpen(),
+    close: (opts) => frbTomographyModal.close(opts),
   });
   modalManager.register({
     id: 'multiSimCompare',
@@ -2173,6 +2372,18 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'substructureLab',
+    el: substructureLabModal.el,
+    isOpen: () => substructureLabModal.isOpen(),
+    close: (opts) => substructureLabModal.close(opts),
+  });
+  modalManager.register({
+    id: 'dmHaloLab',
+    el: dmHaloLabModal.el,
+    isOpen: () => dmHaloLabModal.isOpen(),
+    close: (opts) => dmHaloLabModal.close(opts),
+  });
+  modalManager.register({
     id: 'igmEor',
     el: igmEorModal.el,
     isOpen: () => igmEorModal.isOpen(),
@@ -2185,10 +2396,40 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'cosmicRays',
+    el: cosmicRaysModal.el,
+    isOpen: () => cosmicRaysModal.isOpen(),
+    close: (opts) => cosmicRaysModal.close(opts),
+  });
+  modalManager.register({
+    id: 'chemEvo',
+    el: chemEvoModal.el,
+    isOpen: () => chemEvoModal.isOpen(),
+    close: (opts) => chemEvoModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
     close: (opts) => remoteComputeModal.close(opts),
+  });
+  modalManager.register({
+    id: 'lyaMcrt',
+    el: lyaMcrtModal.el,
+    isOpen: () => lyaMcrtModal.isOpen(),
+    close: (opts) => lyaMcrtModal.close(opts),
+  });
+  modalManager.register({
+    id: 'archiveCollector',
+    el: archiveCollectorModal.el,
+    isOpen: () => archiveCollectorModal.isOpen(),
+    close: (opts) => archiveCollectorModal.close(opts),
+  });
+  modalManager.register({
+    id: 'macroRecorder',
+    el: macroRecorderModal.el,
+    isOpen: () => macroRecorderModal.isOpen(),
+    close: (opts) => macroRecorderModal.close(opts),
   });
   modalManager.register({
     id: 'askDrawer',
@@ -2256,6 +2497,10 @@ function bootstrap(): void {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
   };
 
+  openFrbTomography = () => {
+    modalManager.open('frbTomography', () => frbTomographyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
@@ -2264,12 +2509,32 @@ function bootstrap(): void {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
   };
 
+  openSubstructureLab = () => {
+    modalManager.open('substructureLab', () => substructureLabModal.open());
+  };
+
+  openDmHaloLab = () => {
+    modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
+  };
+
   openIgmEor = () => {
     modalManager.open('igmEor', () => igmEorModal.open());
   };
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openCosmicRays = () => {
+    modalManager.open('cosmicRays', () => cosmicRaysModal.open());
+  };
+
+  openChemEvo = () => {
+    modalManager.open('chemEvo', () => chemEvoModal.open());
+  };
+
+  openXrismSz = () => {
+    modalManager.open('xrismSz', () => xrismSzModal.open());
   };
 
   openVoigtLab = () => {
@@ -2294,6 +2559,82 @@ function bootstrap(): void {
     modalManager.open('remoteCompute', () => remoteComputeModal.open());
   };
 
+  openLyaMcrt = () => {
+    modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+  };
+
+  openArchiveCollector = () => {
+    modalManager.open('archiveCollector', () => archiveCollectorModal.open());
+  };
+
+  openMacroRecorder = (tab?: MacroPreviewTabId) => {
+    modalManager.open('macroRecorder', () => macroRecorderModal.open(tab));
+  };
+
+  toggleMacroRecording = () => {
+    const obj = store.get().activeObject;
+    const summary = `${obj.name} (${obj.scale}, z = ${obj.redshift.toFixed(2)})`;
+    const active = macroStore.toggleRecording(summary);
+    uisfx.play(active ? 'toggle-on' : 'toggle-off');
+    showToast(
+      active ? 'Macro recording active' : 'Macro recording paused',
+      active
+        ? 'GUI actions are traced into your Python & .ipynb pipeline'
+        : `${macroStore.get().steps.filter((s) => s.enabled).length} steps captured`,
+    );
+  };
+
+  // Non-blocking background studio action tracer for Wave 46A Macro Recorder
+  store.subscribe((state, changed) => {
+    const obj = state.activeObject;
+    if (changed.has('activeObject')) {
+      macroStore.setActiveObjectSummary(`${obj.name} (${obj.scale}, z = ${obj.redshift.toFixed(2)})`);
+    }
+    if (!macroStore.get().isRecording) return;
+    if (changed.has('activeObject')) {
+      macroStore.recordStep(`Select ${obj.name}`, {
+        type: 'load_snapshot',
+        object_id: obj.id,
+        path: obj.hdf5Path ?? null,
+        scale: obj.scale,
+        suite: obj.suite,
+        redshift: obj.redshift,
+      });
+    }
+    if (
+      changed.has('activeField') ||
+      changed.has('renderMode') ||
+      changed.has('activeEmissionLine') ||
+      changed.has('transfer')
+    ) {
+      macroStore.recordStep(`Render ${state.activeField} (${state.renderMode})`, {
+        type: 'set_rendering',
+        render_mode: state.renderMode,
+        field: state.activeField,
+        colormap: state.transfer.colormap,
+        density_gain: state.transfer.densityGain,
+        gamma: state.transfer.gamma,
+        emission_line: state.renderMode === 'emission' ? state.activeEmissionLine : null,
+      });
+    }
+    if (changed.has('ray') || changed.has('spectraControls')) {
+      const halfBoxKpc = obj.boxSize * 0.5 * unitToKpcFactor(obj.unit);
+      const impactKpc = Number(Math.max(0.5, state.ray.impactB * halfBoxKpc).toFixed(2));
+      const activeSpecs = spectra.getActiveSpectra();
+      const primaryIon = activeSpecs[0]?.ionId ?? 'OVI';
+      macroStore.recordStep(`Cast Sightline (${primaryIon}, b = ${impactKpc} kpc)`, {
+        type: 'cast_sightline',
+        object_id: obj.id,
+        impact_kpc: impactKpc,
+        azimuth_deg: Number(state.ray.azimuthDeg.toFixed(1)),
+        inclination_deg: Number(state.ray.inclinationDeg.toFixed(1)),
+        ion: primaryIon,
+        resolving_power: state.spectraControls.rUV,
+        snr: state.spectraControls.snr,
+        redshift: obj.redshift,
+      });
+    }
+  });
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
     modalManager.open('explainer', () => explainerModal.open(initialCase));
   };
@@ -2505,7 +2846,13 @@ function bootstrap(): void {
       splitRatio: split.getRatio(),
       rightTab: curTab,
       theme: st.theme,
-      cameraPreset: lastCameraPreset,
+      cameraPreset:
+        lastCameraPreset === 'face-on' ||
+        lastCameraPreset === 'edge-on' ||
+        lastCameraPreset === 'iso' ||
+        lastCameraPreset === 'reset'
+          ? lastCameraPreset
+          : 'iso',
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
@@ -2898,20 +3245,31 @@ function bootstrap(): void {
       onOpenIfuViewer: () => openIfuViewer(),
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
+      onOpenXrismSz: () => openXrismSz(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenSubstructureLab: () => openSubstructureLab(),
+      onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenCosmicRays: () => openCosmicRays(),
+      onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleNotebookConsole: () => toggleNotebookConsole(),
+      onOpenLyaMcrt: () => openLyaMcrt(),
+      onOpenArchiveCollector: () => openArchiveCollector(),
+      onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
+      onToggleMacroRecording: () => toggleMacroRecording(),
+      onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3195,19 +3553,28 @@ function bootstrap(): void {
     ifuViewerModal.el,
     morphEnvModal.el,
     multiMessengerModal.el,
+    xrismSzModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
+    lyaMcrtModal.el,
     jwstAlmaModal.el,
+    substructureLabModal.el,
+    dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    cosmicRaysModal.el,
+    chemEvoModal.el,
     remoteComputeModal.el,
+    archiveCollectorModal.el,
+    macroRecorderModal.el,
     askDrawer.el,
     notebookConsoleDrawer.el,
     perfHud.el,
@@ -3338,7 +3705,7 @@ function bootstrap(): void {
   });
 
   store.subscribe((state, changed) => {
-    if (changed.has('railCollapsed') || changed.has('layoutMode')) {
+    if (changed.has('railCollapsed') || changed.has('layoutMode') || changed.has('uiMode')) {
       window.setTimeout(handleResize, 165);
     }
     if (changed.has('activeObject') || changed.has('engineMode')) {
@@ -3703,6 +4070,10 @@ function bootstrap(): void {
       } else {
         pinComparisonReference();
       }
+    } else if (noModifiers && e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      uisfx.play('select');
+      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');

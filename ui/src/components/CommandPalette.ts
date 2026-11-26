@@ -115,23 +115,34 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
+  onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenCosmicRays?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleNotebookConsole?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onToggleMacroRecording?: () => void;
+  onOpenLyaMcrt?: () => void;
+  onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
+  onSetUiMode?: (mode: 'explorer' | 'research') => void;
 }
 
 export class CommandPalette {
@@ -260,6 +271,36 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Switch to Explorer Mode (Guided 3D Discovery)',
+      'Shift+E — Full-bleed 3D universe discovery with plain-English layers, tours & starlight beams',
+      'explorer mode beginner outreach guided 3d tour discovery simple clean toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('explorer');
+        } else {
+          store.setUiMode('explorer');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Switch to Research Mode (Full Observatory)',
+      'Shift+E — Complete 901-object observatory, 19 labs, Voigt/MCMC fitting & multi-panel spectra',
+      'research mode expert observatory full studio labs voigt mcmc spectra toggle shift+e',
+      33,
+      () => {
+        if (this.extraActions.onSetUiMode) {
+          this.extraActions.onSetUiMode('research');
+        } else {
+          store.setUiMode('research');
+        }
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Studio Settings & Preferences…',
       '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
       'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
@@ -305,6 +346,15 @@ export class CommandPalette {
       'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
       30,
       () => this.extraActions.onOpenMultiMessenger?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
     );
     this.pushItem(
       items,
@@ -417,6 +467,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Substructure & Satellites Lab (SHMF / TBTF / 3D Planes)',
+      'SHMF vs Aquarius/ELVIS/TNG50, Satellite LF vs MW/M31/SAGA, Too-Big-to-Fail & 3D Plane MC p-value',
+      'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
+      31,
+      () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Dark Matter Halo & SPARC Lab',
+      'NFW / Einasto / Read+16 Core-NFW / Burkert fitter, SPARC rotation curve decomposition, RAR & cusp-core slope',
+      'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
+      31,
+      () => this.extraActions.onOpenDmHaloLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'IGM Lyα P_1D(k) & 21 cm EoR Observatory',
       'Ly-alpha forest P_1D(k) vs DESI/eBOSS, tau_eff(z), T_0-gamma thermal state, 21 cm Delta^2_21(k) wedge & bubbles',
       'igm lya lyman alpha forest p1d power spectrum desi edr eboss dr14 xqr30 bosman becker tau eff thermal state t0 gamma hui gnedin dark gap heii 21cm eor reionization hera lofar mwa foreground wedge bubble tomography',
@@ -435,6 +503,24 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Cosmic Ray Transport & Non-Thermal Feedback Studio',
+      'Radial P_CR/P_th support, Diffusion vs Alfvén Streaming, Fermi-LAT gamma-ray calorimetry, t_cool/t_ff & O VI / Mg II boost',
+      'cosmic ray rays cr feedback non-thermal diffusion alfven streaming fermi lat cta gamma ray calorimetry hadronic coulomb fire2 ji20 hopkins butsky tcool tff ovi mgii',
+      32,
+      () => this.extraActions.onOpenCosmicRays?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Chemical Evolution & Nucleosynthesis Lab',
+      '[alpha/Fe] vs [Fe/H] APOGEE knee, [N/O] & [C/O] vs JWST GN-z11, Peeples+14 CGM metal budget & CCSN/SN Ia/AGB yields',
+      'chemical evolution nucleosynthesis yields alpha/fe fe/h apogee dr17 knee snia dtd maoz mannucci ccsn agb vms n/o c/o jwst gn-z11 ceers-1019 glass-z12 sdss peeples14 cgm metal budget missing metals closed box rk4',
+      31,
+      () => this.extraActions.onOpenChemEvo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Remote SSH & HPC Cluster Compute',
       'Connect to Slurm / PBS / LSF / Direct SSH compute nodes with CPU, RAM, GPU sliders & auto-tunnel',
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
@@ -449,6 +535,60 @@ export class CommandPalette {
       'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
       31,
       () => this.extraActions.onToggleNotebookConsole?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
+      'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
+      'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
+      31,
+      () => this.extraActions.onOpenLyaMcrt?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IVOA TAP Observational Archive Collector & Galaxy–QSO Cross-Match',
+      'Query SIMBAD, VizieR, MAST (HST/COS, JWST), Gaia DR3 & NED via ADQL and cross-match rho [kpc] pairs',
+      'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
+      31,
+      () => this.extraActions.onOpenArchiveCollector?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'FRB Tomography, Macquart Relation & Missing Baryons',
+      'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
+      'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
+      31,
+      () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
+      'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
+      32,
+      () => this.extraActions.onOpenMacroRecorder?.('ipynb'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Macro Pipeline as Python (.py) Script',
+      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'python script export py cgs_client macro pipeline reproducible',
+      30,
+      () => this.extraActions.onOpenMacroRecorder?.('python'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Macro Recording (Start / Stop)',
+      'Start or stop background tracing of studio actions into the Python & Jupyter pipeline',
+      'macro record rec start stop toggle trace pipeline',
+      30,
+      () => this.extraActions.onToggleMacroRecording?.(),
     );
     this.pushItem(
       items,
