@@ -3621,6 +3621,162 @@ export async function loadAssemblyHistory(req: HistoryLoadRequest): Promise<Asse
 }
 
 // ============================================================================
+// Wave 32: Optical Morphology (CAS / Gini-M20 / Sersic n), UVJ / CMD & Cosmic Web
+// ============================================================================
+
+export type MorphEnvPreset = 'active' | 'spiral_disk' | 'elliptical_bulge' | 'major_merger';
+export type OpticalViewMode = 'face_on' | 'edge_on';
+export type CosmicWebClass = 'node' | 'filament' | 'sheet' | 'void';
+
+export interface SersicProfileResult {
+  sersic_n: number;
+  sersic_re_kpc: number;
+  sersic_re_px: number;
+  sersic_ie: number;
+  rms_residual_mag: number;
+  r_kpc: number[];
+  mu_r: number[];
+  sersic_model_mu: number[];
+}
+
+export interface OpticalMorphologyMetrics {
+  centroid_x_px: number;
+  centroid_y_px: number;
+  ellipticity: number;
+  position_angle_deg: number;
+  r_petrosian_px: number;
+  r_petrosian_kpc: number;
+  r_half_px: number;
+  r_half_kpc: number;
+  r20_px: number;
+  r80_px: number;
+  concentration_c: number;
+  asymmetry_a: number;
+  smoothness_s: number;
+  gini: number;
+  m20: number;
+  s_g_m20: number;
+  is_merger: boolean;
+  morph_locus: string;
+  sersic: SersicProfileResult;
+}
+
+export interface GalaxyPhotometry {
+  m_r_abs: number;
+  g_minus_r: number;
+  u_minus_v: number;
+  v_minus_j: number;
+  av_dust_mag: number;
+  is_quiescent_uvj: boolean;
+  uvj_class: string;
+  source_label: string;
+}
+
+export interface PopulationGalaxyPoint {
+  id: number;
+  gini: number;
+  m20: number;
+  u_minus_v: number;
+  v_minus_j: number;
+  m_r_abs: number;
+  g_minus_r: number;
+  sersic_n: number;
+  is_quiescent: boolean;
+  is_merger: boolean;
+}
+
+export interface MorphologyAnalysisResponse {
+  preset: string;
+  view: OpticalViewMode;
+  source_label: string;
+  image_source: string;
+  cutout_size: number;
+  fov_kpc: number;
+  cutout_rgb_base64: string;
+  metrics: OpticalMorphologyMetrics;
+  photometry: GalaxyPhotometry;
+  population_source: string;
+  population: PopulationGalaxyPoint[];
+}
+
+export interface CosmicWebFractions {
+  f_vol_node: number;
+  f_vol_filament: number;
+  f_vol_sheet: number;
+  f_vol_void: number;
+  f_mass_node: number;
+  f_mass_filament: number;
+  f_mass_sheet: number;
+  f_mass_void: number;
+}
+
+export interface DisperseCompass {
+  d_skel_mpc_h: number;
+  d_node_mpc_h: number;
+  d_saddle_1_mpc_h: number;
+  d_saddle_2_mpc_h: number | null;
+  d_minima_mpc_h: number;
+  delta_5: number;
+  subhalo_id: number | null;
+  from_catalog: boolean;
+  source_label: string;
+}
+
+export interface EnvironmentAnalysisResponse {
+  source_label: string;
+  preset: string;
+  grid_n: number;
+  box_size_mpc: number;
+  smoothing_mpc: number;
+  lambda_th: number;
+  halo_class: CosmicWebClass;
+  halo_class_label: string;
+  halo_eigenvalues: [number, number, number];
+  halo_shear_qr: number;
+  halo_overdensity: number;
+  halo_slice_xy: [number, number];
+  fractions: CosmicWebFractions;
+  slice_classes: number[];
+  slice_log_one_plus_delta: number[];
+  slice_shear_qr: number[];
+  disperse: DisperseCompass;
+}
+
+export async function fetchMorphologyAnalysis(req: {
+  preset?: MorphEnvPreset;
+  view?: OpticalViewMode;
+  subhalo_id?: number;
+}): Promise<MorphologyAnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/morphology`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as MorphologyAnalysisResponse;
+}
+
+export async function fetchEnvironmentAnalysis(req: {
+  preset?: MorphEnvPreset;
+  grid_n?: number;
+  smoothing_mpc?: number;
+  lambda_th?: number;
+  subhalo_id?: number;
+}): Promise<EnvironmentAnalysisResponse> {
+  const res = await fetch(`${API_BASE}/api/analysis/environment`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    throw new Error(await readApiError(res));
+  }
+  return (await res.json()) as EnvironmentAnalysisResponse;
+}
+
+// ============================================================================
 // Wave 30B: On-the-Fly Galaxy Kinematics, HI/H2 Partitioning & Resolved KS Lab
 // ============================================================================
 

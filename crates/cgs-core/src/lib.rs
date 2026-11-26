@@ -28,12 +28,14 @@ pub mod clipmap;
 pub mod compare;
 pub mod diagnostics;
 pub mod emissivity;
+pub mod environment;
 pub mod galaxy_props;
 pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
+pub mod morphology;
 pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
@@ -74,6 +76,11 @@ pub use emissivity::{
     EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
     LOG10_4PI_ARCSEC2_PER_SR,
 };
+pub use environment::{
+    analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
+    eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
+    EnvironmentAnalysisResponse, TWebGridResult,
+};
 pub use galaxy_props::{
     compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
     nfw_enclosed_mass, orthonormal_disk_basis, symmetric_3x3_eigenvalues,
@@ -86,6 +93,12 @@ pub use hih2::{
     cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
     f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
     KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
+};
+pub use morphology::{
+    analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
+    is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
+    synthesize_sersic_image, GalaxyPhotometry, MorphologyAnalysisResponse,
+    OpticalMorphologyMetrics, OpticalView, PopulationGalaxyPoint, SersicProfileResult,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,

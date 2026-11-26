@@ -104,6 +104,8 @@ export interface CommandPaletteActions {
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenIfuViewer?: () => void;
+  onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -276,6 +278,24 @@ export class CommandPalette {
       'cosmic history merger tree sublink lhalotree mpb smbh agn kinetic feedback quenching eddington ex-situ',
       29,
       () => this.extraActions.onOpenMergerHistory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      '3D FITS IFU Moment-Map Viewer',
+      'MUSE / KCWI / iMaNGA / ALMA / VLA 3D FITS Moment-0/1/2 maps & 1D spaxel spectra',
+      '3d fits ifu moment map viewer muse kcwi manga imanga alma vla m61 spaxel velocity dispersion channel scrubber',
+      29,
+      () => this.extraActions.onOpenIfuViewer?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Optical Morphology, UVJ & Cosmic Web',
+      'CAS, Lotz+04 Gini-M20, Sersic n isophotes, Williams+09 UVJ/CMD & 3D T-Web / DisPerSE',
+      'optical morphology uvj cmd cosmic web disperse t-web tidal tensor gini m20 cas sersic merger quiescent filament node void',
+      29,
+      () => this.extraActions.onOpenMorphEnv?.(),
     );
     this.pushItem(
       items,

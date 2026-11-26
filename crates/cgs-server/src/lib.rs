@@ -5,8 +5,10 @@ pub mod catalog_api;
 pub mod chat;
 pub mod galaxy_props_api;
 pub mod history_api;
+pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod morph_env_api;
 pub mod obs_api;
 pub mod tng_api;
 pub mod xray_maps_api;
@@ -234,6 +236,7 @@ pub struct AppState {
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
+    pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
     pub cache: Arc<DiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
@@ -272,6 +275,7 @@ impl AppState {
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
             active_history: Arc::new(RwLock::new(None)),
+            active_ifu: Arc::new(RwLock::new(None)),
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
             cache: Arc::new(DiskCache::new(cache_dir.into())),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
@@ -610,6 +614,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/obs/surveys", get(obs_api::obs_surveys_handler))
         .route("/api/obs/upload", post(obs_api::obs_upload_handler))
         .route("/api/obs/crossmatch", post(obs_api::obs_crossmatch_handler))
+        .route(
+            "/api/trident/load-lightray",
+            post(interop_api::trident_load_lightray_handler),
+        )
+        .route("/api/ifu/load", post(interop_api::ifu_load_handler))
+        .route("/api/ifu/moments", post(interop_api::ifu_moments_handler))
+        .route("/api/ifu/spaxel", post(interop_api::ifu_spaxel_handler))
+        .route("/api/volume/push-raw", post(interop_api::volume_push_raw_handler))
+        .route(
+            "/api/analysis/morphology",
+            post(morph_env_api::morphology_analysis_handler),
+        )
+        .route(
+            "/api/analysis/environment",
+            post(morph_env_api::environment_analysis_handler),
+        )
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
         .route("/api/fs/list", get(fs_list_handler))
@@ -3559,7 +3579,10 @@ pub struct IonSpectrumWithKinematics {
     pub kinematics: SpectrumKinematics,
 }
 
-fn attach_kinematics(spectra: Vec<IonSpectrum>, snr: f64) -> Vec<IonSpectrumWithKinematics> {
+pub(crate) fn attach_kinematics(
+    spectra: Vec<IonSpectrum>,
+    snr: f64,
+) -> Vec<IonSpectrumWithKinematics> {
     spectra
         .into_iter()
         .map(|spectrum| {
