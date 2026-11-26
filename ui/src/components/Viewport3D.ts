@@ -301,6 +301,7 @@ export class Viewport3D {
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
   private voronoiCapable = false;
+  private localVizN: 128 | 256 | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
@@ -331,6 +332,7 @@ export class Viewport3D {
   private onDopplerProfileEventBound: (ev: Event) => void;
   private onBrushParcelEventBound: (ev: Event) => void;
   private onSubsetMaskEventBound: (ev: Event) => void;
+  private onLocalResEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
@@ -419,6 +421,14 @@ export class Viewport3D {
       this.setSubsetMask(d);
     };
     window.addEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
+
+    this.onLocalResEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ n?: number } | null>).detail;
+      if (d && (d.n === 128 || d.n === 256)) {
+        this.setLocalResolution(d.n);
+      }
+    };
+    window.addEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -521,6 +531,7 @@ export class Viewport3D {
     if (isLocal) {
       return {
         mode: 'local',
+        n: this.localVizN,
         viz_base: null,
         manifest_url: null,
         catalog_url: null,
@@ -1007,7 +1018,26 @@ export class Viewport3D {
       }
       this.clearStaleLoadingState();
       store.updateTelemetry({ lastError: null });
+      if (typeof msg.gridN === 'number') {
+        window.dispatchEvent(
+          new CustomEvent('cgs:viewport-quality', {
+            detail: {
+              mode: msg.mode,
+              gridN: msg.gridN,
+              lodLevels: msg.lodLevels ?? 5,
+              hasRealStars: Boolean(msg.hasRealStars),
+              numStars: Number(msg.numStars || 0),
+            },
+          }),
+        );
+      }
       this.syncLiveStateAfterReady();
+    } else if (msg.type === 'cgs:local-res-changed') {
+      const nextN = Number(msg.n);
+      if (nextN === 128 || nextN === 256) {
+        this.localVizN = nextN;
+        window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
+      }
     } else if (msg.type === 'cgs-handsfree-state') {
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
@@ -1133,6 +1163,13 @@ export class Viewport3D {
     }
     this.pendingRenderMode = null;
     this.post({ type: 'cgs:set-render-mode', mode });
+  }
+
+  setLocalResolution(n: 128 | 256): void {
+    this.localVizN = n;
+    if (this.iframeReady) {
+      this.post({ type: 'cgs:set-local-resolution', n });
+    }
   }
 
   getRenderMode(): RenderMode {
@@ -1365,6 +1402,7 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
     window.removeEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
     window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
+    window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
     this.pendingSubsetMask = null;
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;

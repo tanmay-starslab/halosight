@@ -52,7 +52,9 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenLensingPhaseSpace?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -293,8 +295,14 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-multisim-compare">
+                <span>Multi-Sim Comparison Studio</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
                 <span>Voigt &amp; AOD Fitting Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
+                <span>Gravitational Lensing &amp; Phase-Space Lab</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -947,8 +955,14 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-multisim-compare':
+        this.actions.onOpenMultiSimCompare?.();
+        break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-lensing-phase-space':
+        this.actions.onOpenLensingPhaseSpace?.();
         break;
       case 'help-docs':
       case 'help-about':

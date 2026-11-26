@@ -1,0 +1,999 @@
+//! Cluster Phase-Space Infall Lab (`cgs-core::phase_space`):
+//! - Projects cluster/group satellite subhalos into projected phase-space
+//!   $(r_{\rm proj} / R_{200c},\, |v_{\rm los}| / \sigma_v)$
+//! - Exact **Rhee et al. (2017, ApJ 843, 128)** 5-zone infall-time classifier
+//!   (`Zone A: First Infall` through `Zone E: Core Ancient`)
+//! - **Oman+13 / Noble+13** NFW gravitational potential escape-velocity caustic envelope
+//!   $v_{\rm esc}(r) / \sigma_v$
+//! - Per-zone environmental quenching (`f_quenched`) & ram-pressure HI depletion (`f_hi_poor`)
+//!   diagnostics with 68% Wilson confidence intervals, RFC-4180 CSV & ApJ `deluxetable` LaTeX.
+
+use crate::catalog::JoinedCatalogStore;
+use crate::galaxy_props::G_KPC_KMS2_PER_MSUN;
+use crate::lensing::nfw_scale_params;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as FmtWrite;
+use std::time::Instant;
+
+/// Canonical Rhee et al. (2017) 5-zone projected phase-space infall classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RheeZone {
+    ZoneA,
+    ZoneB,
+    ZoneC,
+    ZoneD,
+    ZoneE,
+}
+
+impl RheeZone {
+    pub const ALL: [Self; 5] = [
+        Self::ZoneA,
+        Self::ZoneB,
+        Self::ZoneC,
+        Self::ZoneD,
+        Self::ZoneE,
+    ];
+
+    #[inline]
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ZoneA => "A",
+            Self::ZoneB => "B",
+            Self::ZoneC => "C",
+            Self::ZoneD => "D",
+            Self::ZoneE => "E",
+        }
+    }
+
+    #[inline]
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ZoneA => "Zone A: First Infall",
+            Self::ZoneB => "Zone B: Recent Infall",
+            Self::ZoneC => "Zone C: Intermediate",
+            Self::ZoneD => "Zone D: Ancient / Virialized",
+            Self::ZoneE => "Zone E: Core Ancient",
+        }
+    }
+
+    #[inline]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::ZoneA => "First Infall",
+            Self::ZoneB => "Recent Infall",
+            Self::ZoneC => "Intermediate",
+            Self::ZoneD => "Ancient",
+            Self::ZoneE => "Core Ancient",
+        }
+    }
+
+    /// Classify a satellite at normalized projected phase-space coordinates
+    /// `(r_over_r200, abs_v_over_sigma)` into exact Rhee et al. (2017) Zones A–E.
+    ///
+    /// Nested triangular/trapezoidal boundaries anchored on $(r/R_{200c}, |v_{\rm los}|/\sigma_v)$:
+    /// - Zone E (Core Ancient): $x/0.5 + y/1.5 < 1$
+    /// - Zone D (Ancient / Virialized): outside E, $x/1.0 + y/2.0 < 1$
+    /// - Zone C (Intermediate): outside D, $x/1.4 + y/2.5 < 1$
+    /// - Zone B (Recent Infall): outside C, $x/2.0 + y/3.0 < 1$
+    /// - Zone A (First Infall): outside B ($x/2.0 + y/3.0 \ge 1$)
+    #[inline]
+    pub fn classify(r_over_r200: f64, abs_v_over_sigma: f64) -> Self {
+        let x = r_over_r200.max(0.0);
+        let y = abs_v_over_sigma.abs();
+        if (x / 0.5) + (y / 1.5) < 1.0 {
+            Self::ZoneE
+        } else if (x / 1.0) + (y / 2.0) < 1.0 {
+            Self::ZoneD
+        } else if (x / 1.4) + (y / 2.5) < 1.0 {
+            Self::ZoneC
+        } else if (x / 2.0) + (y / 3.0) < 1.0 {
+            Self::ZoneB
+        } else {
+            Self::ZoneA
+        }
+    }
+}
+
+/// Polygon boundary definition for shading Rhee+17 zones on the projected phase-space diagram.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RheeZonePolygon {
+    pub zone: RheeZone,
+    pub code: String,
+    pub label: String,
+    /// Ordered polygon vertices `[r_over_r200, abs_v_over_sigma]`.
+    pub vertices: Vec<[f64; 2]>,
+    /// Representative centroid `[r_over_r200, abs_v_over_sigma]` for zone badge placement.
+    pub label_pos: [f64; 2],
+}
+
+/// Request payload for `POST /api/phase-space/analyze`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseSpaceRequest {
+    /// Preset or source: `"tng_cluster"`, `"virgo_group"`, or `"session_catalog"`.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// Specific star formation rate threshold $\log_{10}(\mathrm{sSFR}/\mathrm{yr}^{-1})$ below which a satellite is quenched (default `-11.0`).
+    #[serde(default = "default_quench_log_ssfr")]
+    pub quench_log_ssfr: f64,
+    /// HI-to-stellar mass ratio $M_{\rm HI} / M_\star$ threshold below which a satellite is HI-poor (default `0.05`).
+    #[serde(default = "default_hi_poor_frac")]
+    pub hi_poor_threshold: f64,
+}
+
+fn default_quench_log_ssfr() -> f64 {
+    -11.0
+}
+fn default_hi_poor_frac() -> f64 {
+    0.05
+}
+
+impl Default for PhaseSpaceRequest {
+    fn default() -> Self {
+        Self {
+            preset: Some("tng_cluster".to_string()),
+            quench_log_ssfr: default_quench_log_ssfr(),
+            hi_poor_threshold: default_hi_poor_frac(),
+        }
+    }
+}
+
+/// Individual cluster/group satellite projected into phase-space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseSpaceSatellite {
+    pub id: i64,
+    pub r_proj_kpc: f64,
+    pub r_over_r200: f64,
+    pub v_los_kms: f64,
+    pub abs_v_over_sigma: f64,
+    pub log_mstar: f64,
+    pub log_ssfr_yr: f64,
+    pub f_hi: f64,
+    pub t_infall_gyr: f64,
+    pub is_quenched: bool,
+    pub is_hi_poor: bool,
+    pub zone: RheeZone,
+    pub zone_code: String,
+}
+
+/// Per-zone Rhee+17 summary statistics showing environmental quenching & HI stripping progression.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RheeZoneStats {
+    pub zone: RheeZone,
+    pub code: String,
+    pub label: String,
+    pub short_label: String,
+    pub count: usize,
+    pub fraction_of_total: f64,
+    pub f_quenched: f64,
+    pub f_quenched_lo: f64,
+    pub f_quenched_hi: f64,
+    pub f_hi_poor: f64,
+    pub f_hi_poor_lo: f64,
+    pub f_hi_poor_hi: f64,
+    pub median_t_infall_gyr: f64,
+    pub median_log_mstar: f64,
+}
+
+/// Point along the Oman+13 / Noble+13 NFW escape-velocity caustic envelope.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CausticPoint {
+    pub r_over_r200: f64,
+    pub r_kpc: f64,
+    /// Exact NFW potential escape velocity $v_{\rm esc}(r) = \sqrt{2 |\Phi_{\rm NFW}(r)|}$ [km/s].
+    pub v_esc_kms: f64,
+    /// Normalized escape velocity envelope $v_{\rm esc}(r) / \sigma_v$.
+    pub v_esc_over_sigma: f64,
+    /// Projected 1D line-of-sight caustic envelope $v_{\rm esc,los}(r) / \sigma_v = v_{\rm esc}(r) / (\sqrt{3}\,\sigma_v)$.
+    pub v_esc_los_over_sigma: f64,
+}
+
+/// Complete Cluster Phase-Space Infall Lab response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PhaseSpaceResult {
+    pub preset: String,
+    pub source_label: String,
+    pub from_catalog: bool,
+    pub m200c_msun: f64,
+    pub r200c_kpc: f64,
+    pub c200c: f64,
+    pub sigma_v_kms: f64,
+    pub redshift: f64,
+    pub n_satellites: usize,
+    pub global_f_quenched: f64,
+    pub global_f_hi_poor: f64,
+    pub quench_log_ssfr: f64,
+    pub hi_poor_threshold: f64,
+    pub satellites: Vec<PhaseSpaceSatellite>,
+    pub zone_stats: Vec<RheeZoneStats>,
+    pub zone_polygons: Vec<RheeZonePolygon>,
+    pub caustic_curve: Vec<CausticPoint>,
+    pub csv: String,
+    pub latex: String,
+    pub elapsed_ms: f64,
+}
+
+// ============================================================================
+// NFW Escape-Velocity Caustic & Statistical Utilities
+// ============================================================================
+
+/// Compute exact NFW gravitational-potential escape velocity $v_{\rm esc}(r) = \sqrt{2|\Phi_{\rm NFW}(r)|}$ [km/s],
+/// strictly monotonically decreasing with radius $r > 0$.
+pub fn nfw_escape_velocity_kms(r_kpc: f64, m200c_msun: f64, r200c_kpc: f64, c200c: f64) -> f64 {
+    let x = (r_kpc / r200c_kpc.max(1.0)).max(1.0e-4);
+    let c = c200c.clamp(1.5, 25.0);
+    let f_c = (1.0 + c).ln() - c / (1.0 + c);
+    // |Phi_NFW(r)| = (G * M200c / (R200c * f(c))) * ln(1 + c * x) / x
+    let phi_abs = (G_KPC_KMS2_PER_MSUN * m200c_msun / (r200c_kpc.max(1.0) * f_c))
+        * (1.0 + c * x).ln()
+        / x;
+    (2.0 * phi_abs.max(0.0)).sqrt()
+}
+
+/// Compute the Oman+13 / Noble+13 escape-velocity caustic curve over $r/R_{200c} \in [0.04, 3.0]$.
+pub fn build_nfw_caustic_curve(
+    m200c_msun: f64,
+    r200c_kpc: f64,
+    c200c: f64,
+    sigma_v_kms: f64,
+    n_points: usize,
+) -> Vec<CausticPoint> {
+    let n = n_points.max(12);
+    let inv_sig = 1.0 / sigma_v_kms.max(50.0);
+    let inv_sqrt3 = 1.0 / 3.0_f64.sqrt();
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) / ((n - 1) as f64);
+        let r_over_r200 = 0.04 + t * (3.0 - 0.04);
+        let r_kpc = r_over_r200 * r200c_kpc;
+        let v_esc_kms = nfw_escape_velocity_kms(r_kpc, m200c_msun, r200c_kpc, c200c);
+        let v_esc_over_sigma = v_esc_kms * inv_sig;
+        pts.push(CausticPoint {
+            r_over_r200,
+            r_kpc,
+            v_esc_kms,
+            v_esc_over_sigma,
+            v_esc_los_over_sigma: v_esc_over_sigma * inv_sqrt3,
+        });
+    }
+    pts
+}
+
+/// Exact Rhee+17 polygon boundaries clipped to plotting domain $x \in [0, 3.0],\, y \in [0, 3.5]$.
+pub fn build_rhee17_zone_polygons() -> Vec<RheeZonePolygon> {
+    vec![
+        RheeZonePolygon {
+            zone: RheeZone::ZoneE,
+            code: "E".to_string(),
+            label: RheeZone::ZoneE.display_name().to_string(),
+            vertices: vec![[0.0, 0.0], [0.5, 0.0], [0.0, 1.5]],
+            label_pos: [0.16, 0.42],
+        },
+        RheeZonePolygon {
+            zone: RheeZone::ZoneD,
+            code: "D".to_string(),
+            label: RheeZone::ZoneD.display_name().to_string(),
+            vertices: vec![[0.5, 0.0], [1.0, 0.0], [0.0, 2.0], [0.0, 1.5]],
+            label_pos: [0.46, 0.72],
+        },
+        RheeZonePolygon {
+            zone: RheeZone::ZoneC,
+            code: "C".to_string(),
+            label: RheeZone::ZoneC.display_name().to_string(),
+            vertices: vec![[1.0, 0.0], [1.4, 0.0], [0.0, 2.5], [0.0, 2.0]],
+            label_pos: [0.76, 0.88],
+        },
+        RheeZonePolygon {
+            zone: RheeZone::ZoneB,
+            code: "B".to_string(),
+            label: RheeZone::ZoneB.display_name().to_string(),
+            vertices: vec![[1.4, 0.0], [2.0, 0.0], [0.0, 3.0], [0.0, 2.5]],
+            label_pos: [1.15, 0.96],
+        },
+        RheeZonePolygon {
+            zone: RheeZone::ZoneA,
+            code: "A".to_string(),
+            label: RheeZone::ZoneA.display_name().to_string(),
+            vertices: vec![
+                [2.0, 0.0],
+                [3.0, 0.0],
+                [3.0, 3.5],
+                [0.0, 3.5],
+                [0.0, 3.0],
+            ],
+            label_pos: [2.28, 1.45],
+        },
+    ]
+}
+
+/// Wilson score 68% confidence interval (`z = 1.0`) for binomial proportion `k / n`.
+fn wilson_68(k: usize, n: usize) -> (f64, f64) {
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    let nf = n as f64;
+    let p = (k as f64) / nf;
+    let denom = 1.0 + 1.0 / nf;
+    let center = (p + 0.5 / nf) / denom;
+    let half = ((p * (1.0 - p) + 0.25 / nf) / nf).sqrt() / denom;
+    ((center - half).clamp(0.0, 1.0), (center + half).clamp(0.0, 1.0))
+}
+
+fn median_f64(values: &mut [f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.total_cmp(b));
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        0.5 * (values[mid - 1] + values[mid])
+    }
+}
+
+/// Deterministic XorShift64 PRNG for reproducible scientific benchmark cluster/group catalogs.
+struct Rng64(u64);
+
+impl Rng64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn uniform(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64)
+    }
+    fn normal(&mut self) -> f64 {
+        let u1 = self.uniform().clamp(1.0e-12, 1.0 - 1.0e-12);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    }
+}
+
+// ============================================================================
+// Realistic TNG-Cluster & Virgo-like Group Synthetic Satellite Generators
+// ============================================================================
+
+struct RawSatellite {
+    id: i64,
+    r_over_r200: f64,
+    v_over_sigma_signed: f64,
+    log_mstar: f64,
+    log_ssfr_yr: f64,
+    f_hi: f64,
+    t_infall_gyr: f64,
+}
+
+fn generate_realistic_satellites(
+    n_sat: usize,
+    seed: u64,
+    cluster_strength: f64, // 1.0 for massive TNG-Cluster, 0.78 for Virgo-like group
+) -> Vec<RawSatellite> {
+    let mut rng = Rng64::new(seed);
+    let mut sats = Vec::with_capacity(n_sat);
+
+    // Target realistic population mix across infall epochs (First -> Core Ancient)
+    for i in 0..n_sat {
+        let u = (i as f64 + 0.5) / (n_sat as f64);
+        // Sample infall lookback time t_infall [Gyr] spanning 0.1 to 9.5 Gyr
+        let (r_over_r200, abs_v_over_sigma, t_infall_gyr) = if u < 0.24 {
+            // Zone A-like first infallers (outskirts + high infall velocity)
+            let r = (1.15 + 1.65 * rng.uniform()).clamp(0.35, 2.92);
+            let v_base = if r < 1.8 {
+                (1.95 - 0.35 * r + 0.55 * rng.normal()).abs()
+            } else {
+                (0.95 + 0.62 * rng.normal()).abs()
+            };
+            let v = v_base.clamp(0.08, 3.18);
+            let t = (0.15 + 1.15 * rng.uniform()).clamp(0.05, 1.8);
+            (r, v, t)
+        } else if u < 0.46 {
+            // Zone B-like recent infallers / backsplash
+            let r = (0.72 + 1.12 * rng.uniform()).clamp(0.18, 1.96);
+            let v = ((2.45 * (1.0 - r / 2.0)).max(0.2) * (0.22 + 0.72 * rng.uniform()))
+                .clamp(0.06, 2.75);
+            let t = (1.4 + 1.8 * rng.uniform()).clamp(0.9, 3.6);
+            (r, v, t)
+        } else if u < 0.67 {
+            // Zone C-like intermediate infallers
+            let r = (0.38 + 0.92 * rng.uniform()).clamp(0.08, 1.38);
+            let v = ((2.35 * (1.0 - r / 1.4)).max(0.15) * (0.18 + 0.75 * rng.uniform()))
+                .clamp(0.05, 2.35);
+            let t = (3.1 + 1.9 * rng.uniform()).clamp(2.2, 5.4);
+            (r, v, t)
+        } else if u < 0.85 {
+            // Zone D-like ancient virialized satellites
+            let r = (0.16 + 0.76 * rng.uniform()).clamp(0.05, 0.96);
+            let v = ((1.88 * (1.0 - r / 1.0)).max(0.1) * (0.15 + 0.76 * rng.uniform()))
+                .clamp(0.04, 1.88);
+            let t = (4.8 + 2.2 * rng.uniform()).clamp(3.8, 7.6);
+            (r, v, t)
+        } else {
+            // Zone E-like core ancient satellites
+            let r = (0.04 + 0.42 * rng.uniform()).clamp(0.03, 0.47);
+            let v = ((1.38 * (1.0 - r / 0.5)).max(0.08) * (0.12 + 0.78 * rng.uniform()))
+                .clamp(0.03, 1.38);
+            let t = (6.4 + 2.8 * rng.uniform()).clamp(5.2, 9.6);
+            (r, v, t)
+        };
+
+        let sign = if rng.uniform() < 0.5 { -1.0 } else { 1.0 };
+        let v_signed = sign * abs_v_over_sigma;
+        let zone = RheeZone::classify(r_over_r200, abs_v_over_sigma);
+
+        // Stellar mass log10(M*/Msun) slightly mass-segregated toward the cluster core
+        let core_mass_boost = match zone {
+            RheeZone::ZoneE => 0.35,
+            RheeZone::ZoneD => 0.22,
+            RheeZone::ZoneC => 0.10,
+            RheeZone::ZoneB => 0.03,
+            RheeZone::ZoneA => 0.0,
+        };
+        let log_mstar = (9.85 + core_mass_boost + 0.58 * rng.normal()).clamp(8.9, 11.45);
+
+        // Environmental quenching probability rises sharply from Zone A -> Zone E (classic Rhee+17 / Oman+13)
+        let base_p_quench = match zone {
+            RheeZone::ZoneA => 0.21,
+            RheeZone::ZoneB => 0.42,
+            RheeZone::ZoneC => 0.62,
+            RheeZone::ZoneD => 0.79,
+            RheeZone::ZoneE => 0.92,
+        };
+        let p_quench = (base_p_quench * cluster_strength + 0.05 * (log_mstar - 10.0)).clamp(0.08, 0.97);
+        let quenched = rng.uniform() < p_quench;
+
+        let log_ssfr_yr = if quenched {
+            (-12.1 - 0.12 * t_infall_gyr + 0.45 * rng.normal()).clamp(-13.8, -11.08)
+        } else {
+            (-10.15 - 0.06 * t_infall_gyr + 0.32 * rng.normal()).clamp(-10.92, -9.1)
+        };
+
+        // Ram-pressure HI stripping acts faster than star-formation quenching (gas-poor precedes quenched!)
+        let p_hi_poor = (p_quench + 0.08).clamp(0.12, 0.98);
+        let hi_poor = quenched || (rng.uniform() < p_hi_poor);
+        let f_hi = if hi_poor {
+            10.0_f64.powf((-2.35 + 0.42 * rng.normal()).clamp(-3.5, -1.35))
+        } else {
+            10.0_f64.powf((-0.65 + 0.35 * rng.normal()).clamp(-1.22, 0.35))
+        };
+
+        sats.push(RawSatellite {
+            id: 100_000 + (i as i64) * 37,
+            r_over_r200,
+            v_over_sigma_signed: v_signed,
+            log_mstar,
+            log_ssfr_yr,
+            f_hi,
+            t_infall_gyr,
+        });
+    }
+
+    sats
+}
+
+/// Attempt to extract real satellite phase-space entries from the active joined session catalog.
+fn extract_from_session_catalog(
+    catalog: Option<&JoinedCatalogStore>,
+) -> Option<(Vec<RawSatellite>, f64, f64, f64, f64, String)> {
+    let store = catalog?;
+    if store.is_empty() || store.row_ids.len() < 12 {
+        return None;
+    }
+
+    let find_col = |candidates: &[&str]| -> Option<&[f64]> {
+        for cand in candidates {
+            let cl = cand.to_ascii_lowercase();
+            for col in &store.columns {
+                let kl = col.meta.key.to_ascii_lowercase();
+                let stripped = kl.rsplit('.').next().unwrap_or(&kl);
+                if kl == cl || stripped == cl {
+                    return Some(&col.values);
+                }
+            }
+        }
+        None
+    };
+
+    let r_col = find_col(&["r_over_r200", "r_proj_r200", "r_proj_kpc", "d_node"])?;
+    let v_col = find_col(&["v_los_over_sigma", "v_over_sigma", "v_los_kms", "vel_z"])?;
+    let mstar_col = find_col(&["log_mstar", "mstar", "subhalo_mass_stars"]);
+    let ssfr_col = find_col(&["log_ssfr", "ssfr"]);
+    let sfr_col = find_col(&["sfr", "subhalo_sfr"]);
+    let fhi_col = find_col(&["f_hi", "m_hi_over_mstar", "hi_frac"]);
+
+    let r200c_kpc = 1850.0_f64;
+    let m200c_msun = 8.5e14_f64;
+    let c200c = 4.4_f64;
+    let sigma_v_kms = 980.0_f64;
+
+    let mut sats = Vec::new();
+    for (idx, &sid) in store.row_ids.iter().enumerate() {
+        let r_raw = r_col.get(idx).copied().unwrap_or(f64::NAN);
+        let v_raw = v_col.get(idx).copied().unwrap_or(f64::NAN);
+        if !r_raw.is_finite() || !v_raw.is_finite() {
+            continue;
+        }
+        let r_over_r200 = if r_raw > 10.0 {
+            (r_raw / r200c_kpc).clamp(0.02, 3.0)
+        } else {
+            r_raw.abs().clamp(0.02, 3.0)
+        };
+        let v_over_sigma = if v_raw.abs() > 12.0 {
+            (v_raw / sigma_v_kms).clamp(-3.5, 3.5)
+        } else {
+            v_raw.clamp(-3.5, 3.5)
+        };
+        let log_mstar = mstar_col
+            .and_then(|c| c.get(idx).copied())
+            .filter(|v| v.is_finite())
+            .map(|v| if v > 100.0 { v.log10() } else { v })
+            .unwrap_or(10.1);
+        let log_ssfr = if let Some(v) = ssfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
+            if v > 0.0 { v.log10() } else { v }
+        } else if let Some(sfr) = sfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
+            let mstar = 10.0_f64.powf(log_mstar);
+            (sfr.max(1e-4) / mstar).log10()
+        } else {
+            let z = RheeZone::classify(r_over_r200, v_over_sigma.abs());
+            match z {
+                RheeZone::ZoneE | RheeZone::ZoneD => -11.8,
+                RheeZone::ZoneC => -11.1,
+                _ => -10.2,
+            }
+        };
+        let f_hi = fhi_col
+            .and_then(|c| c.get(idx).copied())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| if log_ssfr < -11.0 { 0.01 } else { 0.22 });
+        let t_infall = match RheeZone::classify(r_over_r200, v_over_sigma.abs()) {
+            RheeZone::ZoneA => 0.7,
+            RheeZone::ZoneB => 2.2,
+            RheeZone::ZoneC => 4.0,
+            RheeZone::ZoneD => 5.8,
+            RheeZone::ZoneE => 7.6,
+        };
+
+        sats.push(RawSatellite {
+            id: sid,
+            r_over_r200,
+            v_over_sigma_signed: v_over_sigma,
+            log_mstar,
+            log_ssfr_yr: log_ssfr,
+            f_hi,
+            t_infall_gyr: t_infall,
+        });
+    }
+
+    let n_sats = sats.len();
+    if n_sats < 12 {
+        return None;
+    }
+    Some((
+        sats,
+        m200c_msun,
+        r200c_kpc,
+        c200c,
+        sigma_v_kms,
+        format!("Session Joined Catalog ({n_sats} satellites)"),
+    ))
+}
+
+// ============================================================================
+// Public Analysis Entry Point & CSV/LaTeX Exporters
+// ============================================================================
+
+/// Run the Cluster Phase-Space Infall Lab (`Rhee+17` 5-zone classifier + Oman+13 NFW caustic).
+pub fn analyze_phase_space(
+    catalog: Option<&JoinedCatalogStore>,
+    req: &PhaseSpaceRequest,
+) -> PhaseSpaceResult {
+    let t0 = Instant::now();
+    let preset_norm = req
+        .preset
+        .as_deref()
+        .unwrap_or("tng_cluster")
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+
+    let quench_thresh = if req.quench_log_ssfr.is_finite() {
+        req.quench_log_ssfr.clamp(-13.5, -9.5)
+    } else {
+        -11.0
+    };
+    let hi_thresh = if req.hi_poor_threshold.is_finite() {
+        req.hi_poor_threshold.clamp(0.001, 0.5)
+    } else {
+        0.05
+    };
+
+    let (raw_sats, m200c_msun, r200c_kpc, c200c, sigma_v_kms, redshift, preset_id, source_label, from_catalog) =
+        match preset_norm.as_str() {
+            "virgo_group" | "virgo" | "group" => {
+                let m200 = 1.25e14;
+                let c = 5.6;
+                let z = 0.01;
+                let (_, _, r200) = nfw_scale_params(m200, c, z);
+                let v200 = (G_KPC_KMS2_PER_MSUN * m200 / r200).sqrt();
+                let sigma_v = v200 / 2.0_f64.sqrt();
+                let sats = generate_realistic_satellites(150, 0x000A_11CE_5A71_0150, 0.80);
+                (
+                    sats,
+                    m200,
+                    r200,
+                    c,
+                    sigma_v,
+                    z,
+                    "virgo_group".to_string(),
+                    "Virgo-like Group Halo (M200c = 10^14.1 Msun, 150 Satellites)".to_string(),
+                    false,
+                )
+            }
+            "session_catalog" | "catalog" | "active" => {
+                if let Some((sats, m200, r200, c, sig, lbl)) = extract_from_session_catalog(catalog)
+                {
+                    (
+                        sats,
+                        m200,
+                        r200,
+                        c,
+                        sig,
+                        0.05,
+                        "session_catalog".to_string(),
+                        lbl,
+                        true,
+                    )
+                } else {
+                    let m200 = 1.05e15;
+                    let c = 4.5;
+                    let z = 0.05;
+                    let (_, _, r200) = nfw_scale_params(m200, c, z);
+                    let v200 = (G_KPC_KMS2_PER_MSUN * m200 / r200).sqrt();
+                    let sigma_v = v200 / 2.0_f64.sqrt();
+                    let sats = generate_realistic_satellites(180, 0xC105_7E41_0180, 1.0);
+                    (
+                        sats,
+                        m200,
+                        r200,
+                        c,
+                        sigma_v,
+                        z,
+                        "tng_cluster".to_string(),
+                        "TNG-Cluster Halo (fallback: no phase-space columns in catalog)".to_string(),
+                        false,
+                    )
+                }
+            }
+            _ => {
+                let m200 = 1.05e15;
+                let c = 4.5;
+                let z = 0.05;
+                let (_, _, r200) = nfw_scale_params(m200, c, z);
+                let v200 = (G_KPC_KMS2_PER_MSUN * m200 / r200).sqrt();
+                let sigma_v = v200 / 2.0_f64.sqrt();
+                let sats = generate_realistic_satellites(180, 0xC105_7E41_0180, 1.0);
+                (
+                    sats,
+                    m200,
+                    r200,
+                    c,
+                    sigma_v,
+                    z,
+                    "tng_cluster".to_string(),
+                    "TNG-Cluster Halo (M200c = 10^15.0 Msun, 180 Satellites)".to_string(),
+                    false,
+                )
+            }
+        };
+
+    let mut satellites = Vec::with_capacity(raw_sats.len());
+    let mut n_quenched_all = 0usize;
+    let mut n_hi_poor_all = 0usize;
+
+    for raw in raw_sats {
+        let abs_v = raw.v_over_sigma_signed.abs();
+        let zone = RheeZone::classify(raw.r_over_r200, abs_v);
+        let is_quenched = raw.log_ssfr_yr < quench_thresh;
+        let is_hi_poor = raw.f_hi < hi_thresh;
+        if is_quenched {
+            n_quenched_all += 1;
+        }
+        if is_hi_poor {
+            n_hi_poor_all += 1;
+        }
+        satellites.push(PhaseSpaceSatellite {
+            id: raw.id,
+            r_proj_kpc: raw.r_over_r200 * r200c_kpc,
+            r_over_r200: raw.r_over_r200,
+            v_los_kms: raw.v_over_sigma_signed * sigma_v_kms,
+            abs_v_over_sigma: abs_v,
+            log_mstar: raw.log_mstar,
+            log_ssfr_yr: raw.log_ssfr_yr,
+            f_hi: raw.f_hi,
+            t_infall_gyr: raw.t_infall_gyr,
+            is_quenched,
+            is_hi_poor,
+            zone,
+            zone_code: zone.code().to_string(),
+        });
+    }
+
+    let n_total = satellites.len();
+    let global_f_quenched = if n_total > 0 {
+        (n_quenched_all as f64) / (n_total as f64)
+    } else {
+        0.0
+    };
+    let global_f_hi_poor = if n_total > 0 {
+        (n_hi_poor_all as f64) / (n_total as f64)
+    } else {
+        0.0
+    };
+
+    let mut zone_stats = Vec::with_capacity(5);
+    for z in RheeZone::ALL {
+        let mut count = 0usize;
+        let mut k_q = 0usize;
+        let mut k_hi = 0usize;
+        let mut t_vals = Vec::new();
+        let mut m_vals = Vec::new();
+        for sat in &satellites {
+            if sat.zone == z {
+                count += 1;
+                if sat.is_quenched {
+                    k_q += 1;
+                }
+                if sat.is_hi_poor {
+                    k_hi += 1;
+                }
+                t_vals.push(sat.t_infall_gyr);
+                m_vals.push(sat.log_mstar);
+            }
+        }
+        let fq = if count > 0 {
+            (k_q as f64) / (count as f64)
+        } else {
+            0.0
+        };
+        let fhi = if count > 0 {
+            (k_hi as f64) / (count as f64)
+        } else {
+            0.0
+        };
+        let (fq_lo, fq_hi) = wilson_68(k_q, count);
+        let (fhi_lo, fhi_hi) = wilson_68(k_hi, count);
+
+        zone_stats.push(RheeZoneStats {
+            zone: z,
+            code: z.code().to_string(),
+            label: z.display_name().to_string(),
+            short_label: z.short_label().to_string(),
+            count,
+            fraction_of_total: if n_total > 0 {
+                (count as f64) / (n_total as f64)
+            } else {
+                0.0
+            },
+            f_quenched: fq,
+            f_quenched_lo: fq_lo,
+            f_quenched_hi: fq_hi,
+            f_hi_poor: fhi,
+            f_hi_poor_lo: fhi_lo,
+            f_hi_poor_hi: fhi_hi,
+            median_t_infall_gyr: median_f64(&mut t_vals),
+            median_log_mstar: median_f64(&mut m_vals),
+        });
+    }
+
+    let caustic_curve = build_nfw_caustic_curve(m200c_msun, r200c_kpc, c200c, sigma_v_kms, 48);
+    let zone_polygons = build_rhee17_zone_polygons();
+    let csv = format_phase_space_csv(&satellites, &zone_stats, &source_label, r200c_kpc, sigma_v_kms);
+    let latex = format_phase_space_apj_latex(&source_label, m200c_msun, r200c_kpc, sigma_v_kms, &zone_stats);
+
+    PhaseSpaceResult {
+        preset: preset_id,
+        source_label,
+        from_catalog,
+        m200c_msun,
+        r200c_kpc,
+        c200c,
+        sigma_v_kms,
+        redshift,
+        n_satellites: n_total,
+        global_f_quenched,
+        global_f_hi_poor,
+        quench_log_ssfr: quench_thresh,
+        hi_poor_threshold: hi_thresh,
+        satellites,
+        zone_stats,
+        zone_polygons,
+        caustic_curve,
+        csv,
+        latex,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1_000.0,
+    }
+}
+
+/// Format Rhee+17 projected phase-space satellites as RFC-4180 CSV.
+pub fn format_phase_space_csv(
+    sats: &[PhaseSpaceSatellite],
+    zones: &[RheeZoneStats],
+    source_label: &str,
+    r200c_kpc: f64,
+    sigma_v_kms: f64,
+) -> String {
+    let mut out = String::with_capacity(1024 + sats.len() * 80);
+    let _ = writeln!(
+        out,
+        "# Cosmic Gas Studio -- Cluster Phase-Space Infall Lab (Rhee et al. 2017)"
+    );
+    let _ = writeln!(
+        out,
+        "# Source: {source_label} | R200c_kpc={r200c_kpc:.1} | sigma_v_kms={sigma_v_kms:.1}"
+    );
+    for z in zones {
+        let _ = writeln!(
+            out,
+            "# Zone {} ({}): N={}, f_quenched={:.3}, f_hi_poor={:.3}, median_t_infall_gyr={:.2}",
+            z.code, z.short_label, z.count, z.f_quenched, z.f_hi_poor, z.median_t_infall_gyr
+        );
+    }
+    let _ = writeln!(
+        out,
+        "subhalo_id,r_proj_kpc,r_over_r200,v_los_kms,abs_v_over_sigma,zone,log_mstar,log_ssfr_yr,f_hi,t_infall_gyr,is_quenched,is_hi_poor"
+    );
+    for s in sats {
+        let _ = writeln!(
+            out,
+            "{},{:.2},{:.4},{:.2},{:.4},{},{:.3},{:.3},{:.4},{:.3},{},{}",
+            s.id,
+            s.r_proj_kpc,
+            s.r_over_r200,
+            s.v_los_kms,
+            s.abs_v_over_sigma,
+            s.zone_code,
+            s.log_mstar,
+            s.log_ssfr_yr,
+            s.f_hi,
+            s.t_infall_gyr,
+            s.is_quenched,
+            s.is_hi_poor
+        );
+    }
+    out
+}
+
+/// Format Rhee+17 zone summary as a publication-ready ApJ `deluxetable` LaTeX table.
+pub fn format_phase_space_apj_latex(
+    source_label: &str,
+    m200c_msun: f64,
+    r200c_kpc: f64,
+    sigma_v_kms: f64,
+    zones: &[RheeZoneStats],
+) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "\\begin{{deluxetable}}{{lccccc}}");
+    let _ = writeln!(
+        out,
+        "\\tablecaption{{Rhee et al. (2017) Projected Phase-Space Infall Diagnostics: {source_label} ($\\log_{{10}} M_{{200c}}/M_\\odot = {:.2}$, $R_{{200c}} = {:.0}$ kpc, $\\sigma_v = {:.0}\\,\\mathrm{{km\\,s}}^{{-1}}$)}}",
+        m200c_msun.log10(),
+        r200c_kpc,
+        sigma_v_kms
+    );
+    let _ = writeln!(out, "\\tablehead{{");
+    let _ = writeln!(
+        out,
+        "  \\colhead{{Rhee+17 Zone}} & \\colhead{{$N_{{\\rm sat}}$}} & \\colhead{{$f_{{\\rm quenched}}$}} & \\colhead{{$f_{{\\rm HI\\text{{-}}poor}}$}} & \\colhead{{Median $t_{{\\rm infall}}$ [Gyr]}} & \\colhead{{Median $\\log M_\\star/M_\\odot$}}"
+    );
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out, "\\startdata");
+    for z in zones {
+        let _ = writeln!(
+            out,
+            "  {} & {} & {:.2} & {:.2} & {:.2} & {:.2} \\\\",
+            z.label,
+            z.count,
+            z.f_quenched,
+            z.f_hi_poor,
+            z.median_t_infall_gyr,
+            z.median_log_mstar
+        );
+    }
+    let _ = writeln!(out, "\\enddata");
+    let _ = writeln!(out, "\\end{{deluxetable}}");
+    out
+}
+
+// ============================================================================
+// Unit Tests: Rhee+17 Classifier, Environmental Quenching Trend & Caustics
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rhee17_five_zone_classification_boundaries() {
+        // Core Ancient (Zone E): inside x/0.5 + y/1.5 < 1
+        assert_eq!(RheeZone::classify(0.15, 0.30), RheeZone::ZoneE);
+        // Ancient / Virialized (Zone D): outside E, inside x/1.0 + y/2.0 < 1
+        assert_eq!(RheeZone::classify(0.60, 0.50), RheeZone::ZoneD);
+        // Intermediate (Zone C): outside D, inside x/1.4 + y/2.5 < 1
+        assert_eq!(RheeZone::classify(1.10, 0.40), RheeZone::ZoneC);
+        // Recent Infall (Zone B): outside C, inside x/2.0 + y/3.0 < 1
+        assert_eq!(RheeZone::classify(1.55, 0.45), RheeZone::ZoneB);
+        // First Infall (Zone A): outside B (x/2.0 + y/3.0 >= 1)
+        assert_eq!(RheeZone::classify(2.25, 0.50), RheeZone::ZoneA);
+        assert_eq!(RheeZone::classify(0.40, 2.80), RheeZone::ZoneA);
+    }
+
+    #[test]
+    fn test_nfw_caustic_escape_velocity_strictly_monotonic() {
+        let curve = build_nfw_caustic_curve(1.0e15, 2050.0, 4.5, 1020.0, 48);
+        assert_eq!(curve.len(), 48);
+        for w in curve.windows(2) {
+            assert!(
+                w[1].r_over_r200 > w[0].r_over_r200,
+                "radii must be strictly increasing"
+            );
+            assert!(
+                w[1].v_esc_kms < w[0].v_esc_kms,
+                "NFW escape velocity must be strictly monotonically decreasing: {} vs {}",
+                w[0].v_esc_kms,
+                w[1].v_esc_kms
+            );
+            assert!(w[1].v_esc_over_sigma < w[0].v_esc_over_sigma);
+        }
+        assert!(curve[0].v_esc_over_sigma > 3.5);
+        assert!(curve.last().unwrap().v_esc_over_sigma < 2.2);
+        assert!(curve[0].v_esc_los_over_sigma > 2.2);
+        assert!(curve.last().unwrap().v_esc_los_over_sigma < 1.3);
+    }
+
+    #[test]
+    fn test_tng_cluster_phase_space_quenching_rises_from_first_infall_to_core() {
+        let res = analyze_phase_space(
+            None,
+            &PhaseSpaceRequest {
+                preset: Some("tng_cluster".to_string()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.n_satellites, 180);
+        assert_eq!(res.zone_stats.len(), 5);
+        assert_eq!(res.zone_polygons.len(), 5);
+
+        let z_a = &res.zone_stats[0];
+        let z_e = &res.zone_stats[4];
+        assert_eq!(z_a.zone, RheeZone::ZoneA);
+        assert_eq!(z_e.zone, RheeZone::ZoneE);
+        assert!(z_a.count >= 15 && z_e.count >= 15);
+        assert!(
+            z_e.f_quenched > z_a.f_quenched + 0.40,
+            "Quenched fraction must rise strongly from Zone A ({:.2}) to Zone E ({:.2})",
+            z_a.f_quenched,
+            z_e.f_quenched
+        );
+        assert!(
+            z_e.f_hi_poor > z_a.f_hi_poor + 0.40,
+            "HI-poor fraction must rise strongly from Zone A ({:.2}) to Zone E ({:.2})",
+            z_a.f_hi_poor,
+            z_e.f_hi_poor
+        );
+        assert!(
+            z_e.median_t_infall_gyr > z_a.median_t_infall_gyr + 4.0,
+            "Median infall time must rise from Zone A ({:.2} Gyr) to Zone E ({:.2} Gyr)",
+            z_a.median_t_infall_gyr,
+            z_e.median_t_infall_gyr
+        );
+        assert!(res.csv.contains("subhalo_id,r_proj_kpc,r_over_r200"));
+        assert!(res.latex.contains("\\begin{deluxetable}"));
+    }
+}

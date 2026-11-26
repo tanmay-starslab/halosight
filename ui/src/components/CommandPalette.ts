@@ -117,7 +117,9 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenLensingPhaseSpace?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -325,11 +327,29 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Multi-Sim Comparison Studio (Side-by-Side & Residual Δ)',
+      'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
+      'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
+      31,
+      () => this.extraActions.onOpenMultiSimCompare?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Interactive Voigt & AOD Fitting Lab',
       'Damped LM joint multiplet fitter, 1-sigma Jacobian errors, AIC/BIC, Savage & Sembach N_a(v), 1D FITS/CSV upload',
       'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
       31,
       () => this.extraActions.onOpenVoigtLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Gravitational Lensing & Cluster Phase-Space Lab',
+      '2D FFT convergence, shear, Einstein rings, mock JWST lensed arcs, DeltaSigma(R) & Rhee+17 infall lab',
+      'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
+      30,
+      () => this.extraActions.onOpenLensingPhaseSpace?.(),
     );
     this.pushItem(
       items,
