@@ -125,6 +125,7 @@ export interface CommandPaletteActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
@@ -416,6 +417,15 @@ export class CommandPalette {
       'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
       30,
       () => this.extraActions.onOpenJwstAlma?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Substructure & Satellites Lab (SHMF / TBTF / 3D Planes)',
+      'SHMF vs Aquarius/ELVIS/TNG50, Satellite LF vs MW/M31/SAGA, Too-Big-to-Fail & 3D Plane MC p-value',
+      'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
+      31,
+      () => this.extraActions.onOpenSubstructureLab?.(),
     );
     this.pushItem(
       items,

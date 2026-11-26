@@ -26,6 +26,7 @@ pub mod regions_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod substructure_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod vo_api;
@@ -873,6 +874,26 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(chem_evo_api::chem_benchmarks_handler),
         )
         .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
+        .route(
+            "/api/substructure/analyze",
+            post(substructure_api::substructure_analyze_handler),
+        )
+        .route(
+            "/api/substructure/shmf",
+            post(substructure_api::substructure_shmf_handler),
+        )
+        .route(
+            "/api/substructure/tbtf",
+            post(substructure_api::substructure_tbtf_handler),
+        )
+        .route(
+            "/api/substructure/planes",
+            post(substructure_api::substructure_planes_handler),
+        )
+        .route(
+            "/api/substructure/benchmarks",
+            get(substructure_api::substructure_benchmarks_handler),
+        )
         .route(
             "/api/dm-halos/analyze",
             post(dm_halos_api::dm_halos_analyze_handler),

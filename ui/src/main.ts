@@ -37,6 +37,7 @@ import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
@@ -913,6 +914,7 @@ function bootstrap(): void {
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -971,6 +973,7 @@ function bootstrap(): void {
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
@@ -1036,6 +1039,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const substructureLabModal = new SubstructureLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const dmHaloLabModal = new DmHaloLabModal({
@@ -2170,6 +2176,12 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'substructureLab',
+    el: substructureLabModal.el,
+    isOpen: () => substructureLabModal.isOpen(),
+    close: (opts) => substructureLabModal.close(opts),
+  });
+  modalManager.register({
     id: 'dmHaloLab',
     el: dmHaloLabModal.el,
     isOpen: () => dmHaloLabModal.isOpen(),
@@ -2274,6 +2286,10 @@ function bootstrap(): void {
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openSubstructureLab = () => {
+    modalManager.open('substructureLab', () => substructureLabModal.open());
   };
 
   openDmHaloLab = () => {
@@ -2925,6 +2941,7 @@ function bootstrap(): void {
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
@@ -3226,6 +3243,7 @@ function bootstrap(): void {
     lensingPhaseSpaceModal.el,
     lyaMcrtModal.el,
     jwstAlmaModal.el,
+    substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,

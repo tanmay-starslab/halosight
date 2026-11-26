@@ -60,6 +60,7 @@ pub mod selection;
 pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
+pub mod substructure;
 pub mod survey;
 pub mod timeseries;
 pub mod vo_interop;
@@ -345,6 +346,19 @@ pub use stretch::{
     apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
     minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
     sqrt_stretch, zscale_limits, StretchMode,
+};
+pub use substructure::{
+    analyze_substructure, classical_mw_dsphs, compute_plane_of_satellites, compute_radial_bins,
+    compute_satellite_lf, compute_shmf, compute_tbtf, compute_toi_plane, enrich_custom_subhalos,
+    fit_shmf_powerlaw_mle, format_substructure_apj_latex, format_substructure_csv,
+    generate_synthetic_subhalos, get_substructure_benchmarks, is_tbtf_massive_failure,
+    jacobi_eigen_sym3x3, mstar_to_mv, shmr_behroozi19_mstar, shmr_moster13_mstar, subhalo_vc_kms,
+    BenchmarkCurvePoint, ClassicalDsphPoint, McHistBin, PhysicsMode, PlaneOfSatellitesResult,
+    RadialSubstructureBin, SatLfPoint, SatMvPoint, SatelliteLfResult, SatellitePlanePoint,
+    ShmfBin, ShmfResult, ShmrPoint, SubhaloInput, SubhaloRecord, SubhaloVcCurve,
+    SubstructureAnalysisResult, SubstructureBenchmarks, SubstructurePreset, SubstructureRequest,
+    TbtfResult, VmaxFuncPoint, DEFAULT_MC_REALIZATIONS, MAX_MC_REALIZATIONS,
+    TBTF_VMAX_THRESHOLD_KMS,
 };
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
