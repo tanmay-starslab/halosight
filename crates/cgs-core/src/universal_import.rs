@@ -2506,13 +2506,13 @@ pub fn parse_gadget_swift_json(
             column_units.insert(k.clone(), "(km/s)^2".into());
         } else if kl.contains("temperature") {
             column_units.insert(k.clone(), "K".into());
+        } else if kl.contains("metal") {
+            column_units.insert(k.clone(), "mass_fraction".into());
         } else if kl.contains("mass") {
             column_units.insert(
                 k.clone(),
                 if is_swift { "1e10 Msun".into() } else { "1e10 Msun/h".into() },
             );
-        } else if kl.contains("metal") {
-            column_units.insert(k.clone(), "mass_fraction".into());
         } else if kl.contains("magnetic") {
             column_units.insert(k.clone(), "uG".into());
         }
