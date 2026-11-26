@@ -28,6 +28,7 @@ use cgs_core::{
     io::{
         filter_snapshot_subvolume,
         fits_loader::{load_fits_cube, FitsCube3D},
+        fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
         inspect_path_fast,
         multifile::{
             load_hdf5_subvolume, load_multifile_subvolume, resolve_snapshot_shards, FileFormat,
@@ -42,7 +43,10 @@ use cgs_core::{
         CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, IonizationModel,
         IonizationModelInfo, ALL_IONS, ION_SPECS,
     },
-    kinematics::{compute_cog_curves, compute_kinematics, CogResponse, SpectrumKinematics},
+    kinematics::{
+        compute_cog_curves, compute_kinematics, compute_velocity_xcorr, CogResponse,
+        SpectrumKinematics, VelocityXcorrResult,
+    },
     raycast::{LosSample, RayCastResult, RaySpec, SpatialIndex},
     roi::{
         cast_ion_bundle_from_snapshot, extract_roi_3d_histogram_from_snapshot, RayBundleResult,
@@ -538,6 +542,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/cloudy/emissivities", get(cloudy_emissivities_handler))
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
+        .route("/api/kinematics/xcorr", post(kinematics_xcorr_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
         .route("/api/emission-lines", get(emission_lines_handler))
@@ -554,6 +559,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/spectrum",
             get(spectrum_get_handler).post(spectrum_post_handler),
         )
+        .route("/api/spectrum/export", post(spectrum_export_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
@@ -1615,6 +1621,202 @@ async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) -> Response
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!("Unknown ion '{}'", q.ion),
+            })),
+        )
+            .into_response(),
+    }
+}
+
+const MAX_SPECTRUM_API_PIXELS: usize = 65_536;
+
+fn default_xcorr_max_lag_kms() -> f64 {
+    250.0
+}
+
+#[derive(Debug, Deserialize)]
+struct KinematicsXcorrRequest {
+    vel_kms: Vec<f64>,
+    flux_a: Vec<f64>,
+    flux_b: Vec<f64>,
+    #[serde(default = "default_xcorr_max_lag_kms")]
+    max_lag_kms: f64,
+}
+
+async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequest>) -> Response {
+    if req.vel_kms.len() < 3
+        || req.vel_kms.len() != req.flux_a.len()
+        || req.vel_kms.len() != req.flux_b.len()
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms, flux_a, and flux_b must have equal length >= 3",
+            })),
+        )
+            .into_response();
+    }
+    if req.vel_kms.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Spectrum length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.max_lag_kms.is_finite() || req.max_lag_kms <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "max_lag_kms must be a positive finite number",
+            })),
+        )
+            .into_response();
+    }
+
+    let res = compute_velocity_xcorr(&req.vel_kms, &req.flux_a, &req.flux_b, req.max_lag_kms);
+    (StatusCode::OK, Json::<VelocityXcorrResult>(res)).into_response()
+}
+
+fn default_export_format() -> String {
+    "fits".to_string()
+}
+
+fn default_export_lambda_rest() -> f64 {
+    1215.6701
+}
+
+fn default_export_resolving_power() -> f64 {
+    18_000.0
+}
+
+fn default_export_snr() -> f64 {
+    25.0
+}
+
+#[derive(Debug, Deserialize)]
+struct SpectrumExportRequest {
+    #[serde(default = "default_export_format")]
+    format: String,
+    #[serde(default)]
+    object: String,
+    #[serde(default)]
+    ion: String,
+    #[serde(default = "default_export_lambda_rest")]
+    lambda_rest_a: f64,
+    #[serde(default)]
+    redshift: f64,
+    #[serde(default = "default_export_resolving_power")]
+    resolving_power: f64,
+    #[serde(default = "default_export_snr")]
+    snr: f64,
+    vel_kms: Vec<f64>,
+    flux: Vec<f64>,
+    #[serde(default)]
+    error: Vec<f64>,
+    #[serde(default)]
+    tau: Vec<f64>,
+}
+
+fn sanitize_filename_token(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(48));
+    for ch in raw.chars() {
+        if out.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' {
+            out.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches(['_', '.', '-']);
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn spectrum_export_handler(Json(req): Json<SpectrumExportRequest>) -> Response {
+    if req.vel_kms.len() < 2 || req.vel_kms.len() != req.flux.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms and flux must have equal length >= 2",
+            })),
+        )
+            .into_response();
+    }
+    if req.vel_kms.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Spectrum length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+
+    let fmt = req.format.trim().to_ascii_lowercase();
+    let meta = SpectrumExportMeta {
+        object: if req.object.trim().is_empty() {
+            "CGS-Sightline".to_string()
+        } else {
+            req.object.trim().to_string()
+        },
+        ion: if req.ion.trim().is_empty() {
+            "HI_1216".to_string()
+        } else {
+            req.ion.trim().to_string()
+        },
+        lambda_rest_a: req.lambda_rest_a,
+        redshift: req.redshift,
+        resolving_power: req.resolving_power,
+        snr: req.snr,
+    };
+    let obj_tok = sanitize_filename_token(&meta.object, "sightline");
+    let ion_tok = sanitize_filename_token(&meta.ion, "ion");
+
+    match fmt.as_str() {
+        "fits" => match write_spectrum_fits_1d(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta)
+        {
+            Ok(bytes) => {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/fits"),
+                );
+                let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.fits\"");
+                if let Ok(val) = HeaderValue::from_str(&disp) {
+                    headers.insert(header::CONTENT_DISPOSITION, val);
+                }
+                (StatusCode::OK, headers, bytes).into_response()
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        "ascii" => {
+            let text =
+                format_spectrum_ascii(&req.vel_kms, &req.flux, &req.error, &req.tau, &meta);
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; charset=utf-8"),
+            );
+            let disp = format!("attachment; filename=\"cgs_{obj_tok}_{ion_tok}.dat\"");
+            if let Ok(val) = HeaderValue::from_str(&disp) {
+                headers.insert(header::CONTENT_DISPOSITION, val);
+            }
+            (StatusCode::OK, headers, text).into_response()
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported export format '{other}' (expected 'fits' or 'ascii')"),
             })),
         )
             .into_response(),
@@ -11474,5 +11676,134 @@ mod tests {
         let snap_n = j_snap["meta"]["num_cells"].as_u64().unwrap();
         assert!(snap_n > 0 && snap_n < 3000);
         assert_eq!(j_snap["streaming_stats"]["cropped_by_radius"], true);
+    }
+
+    #[tokio::test]
+    async fn test_kinematics_xcorr_and_spectrum_export_endpoints() {
+        let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
+        let app = build_router(state);
+
+        let vel: Vec<f64> = (-150..=150).map(|i| (i as f64) * 2.0).collect();
+        let flux_a: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-1.2 * (-0.5 * (v / 20.0).powi(2)).exp()).exp())
+            .collect();
+        let flux_b: Vec<f64> = vel
+            .iter()
+            .map(|&v| (-1.2 * (-0.5 * ((v - 42.5) / 20.0).powi(2)).exp()).exp())
+            .collect();
+
+        // 1. POST /api/kinematics/xcorr recovers +42.5 km/s shift
+        let resp_xc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/kinematics/xcorr")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "vel_kms": vel,
+                            "flux_a": flux_a,
+                            "flux_b": flux_b,
+                            "max_lag_kms": 150.0
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_xc.status(), StatusCode::OK);
+        let j_xc: serde_json::Value = serde_json::from_slice(
+            &resp_xc.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let dv_peak = j_xc["dv_peak_kms"].as_f64().unwrap();
+        let r_max = j_xc["r_max"].as_f64().unwrap();
+        assert!((dv_peak - 42.5).abs() < 0.5, "got dv_peak={dv_peak}");
+        assert!(r_max > 0.98, "got r_max={r_max}");
+        assert_eq!(j_xc["aligned"], false);
+
+        // 2. POST /api/spectrum/export (FITS)
+        let resp_fits = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum/export")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "format": "fits",
+                            "object": "cgm-488530",
+                            "ion": "OVI 1032",
+                            "lambda_rest_a": 1031.9261,
+                            "redshift": 0.2,
+                            "resolving_power": 18000.0,
+                            "snr": 25.0,
+                            "vel_kms": vel,
+                            "flux": flux_a,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fits.status(), StatusCode::OK);
+        assert_eq!(
+            resp_fits.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/fits"
+        );
+        assert!(resp_fits
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".fits"));
+        let fits_bytes = resp_fits.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(fits_bytes.len() % 2880, 0);
+        assert!(fits_bytes.starts_with(b"SIMPLE  =                    T"));
+
+        // 3. POST /api/spectrum/export (ASCII)
+        let resp_ascii = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/spectrum/export")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "format": "ascii",
+                            "object": "cgm-488530",
+                            "ion": "OVI 1032",
+                            "lambda_rest_a": 1031.9261,
+                            "redshift": 0.2,
+                            "resolving_power": 18000.0,
+                            "snr": 25.0,
+                            "vel_kms": vel,
+                            "flux": flux_a,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ascii.status(), StatusCode::OK);
+        assert!(resp_ascii
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".dat"));
+        let ascii_text =
+            String::from_utf8(resp_ascii.into_body().collect().await.unwrap().to_bytes().to_vec())
+                .unwrap();
+        assert!(ascii_text.contains("# OBJECT: cgm-488530"));
+        assert!(ascii_text.contains("v_kms\tlambda_rest_A\tlambda_obs_A\tflux\terror\ttau"));
     }
 }

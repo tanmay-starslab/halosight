@@ -10,6 +10,7 @@
 
 pub mod brick_index;
 pub mod fits_loader;
+pub mod fits_writer;
 pub mod multifile;
 pub mod schema;
 
@@ -21,6 +22,7 @@ pub use fits_loader::{
     inspect_fits_header, load_fits_cube, parse_fits_cube_from_bytes,
     parse_fits_header_from_reader, FitsCube3D, FitsHeader, FITS_BLOCK_BYTES, FITS_CARD_BYTES,
 };
+pub use fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta};
 pub use multifile::{
     filter_snapshot_subvolume, find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,
     periodic_delta, periodic_displacement, periodic_dist_sq, plan_brick_index_culling,

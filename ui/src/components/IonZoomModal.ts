@@ -1,5 +1,6 @@
 import {
   API_BASE,
+  exportSpectrumFile,
   formatPhysicalLength,
   getPhysicalRayBounds,
   unitToKpcFactor,
@@ -597,7 +598,8 @@ function ensureZoomStyles(): void {
     .ion-zoom-head-left {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 6px 10px;
+      flex: 1 1 auto;
       min-width: 0;
       flex-wrap: wrap;
     }
@@ -688,7 +690,7 @@ function ensureZoomStyles(): void {
     .ion-zoom-actions {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 5px;
       flex-shrink: 0;
     }
     .ion-zoom-subbar {
@@ -1722,6 +1724,8 @@ export class IonZoomModal {
   private statusPillEl!: HTMLElement;
   private refitBtn!: HTMLButtonElement;
   private copyLatexBtn!: HTMLButtonElement;
+  private exportFitsBtn!: HTMLButtonElement;
+  private exportAsciiBtn!: HTMLButtonElement;
   private canvasWrap!: HTMLElement;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
@@ -1969,7 +1973,7 @@ export class IonZoomModal {
               class="primary-btn"
               data-action="refit-voigt"
               title="Run fresh multi-component Faddeeva Voigt refit on noisy observation"
-              style="height:30px;padding:0 12px;font-size:12.5px;"
+              style="height:28px;padding:0 10px;font-size:12px;"
             >
               ${iconSvg('refresh', 12)}
               <span>Refit Voigt</span>
@@ -1979,22 +1983,36 @@ export class IonZoomModal {
               class="mini-pill-btn"
               data-zoom-copy-latex
               title="Copy publication-ready LaTeX kinematics table row for this ion"
-              style="height:30px;padding:0 11px;font-size:12.5px;"
-            >Copy LaTeX</button>
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >LaTeX</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-png"
               title="Export 2x Retina publication-grade PNG"
-              style="height:30px;padding:0 11px;font-size:12.5px;"
-            >Export PNG</button>
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >PNG</button>
             <button
               type="button"
               class="mini-pill-btn"
               data-action="export-csv"
               title="Export velocity, flux, Voigt model & O−C residual CSV"
-              style="height:30px;padding:0 11px;font-size:12.5px;"
-            >Export CSV</button>
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >CSV</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-action="export-fits"
+              title="Download observer-ready 1D FITS spectrum (WAVE_OBS_A, FLUX, ERROR, TAU)"
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >FITS</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
+              data-action="export-ascii"
+              title="Download VPFIT / linetools-ready ASCII (.dat) 1D spectrum"
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >ASCII</button>
             <button
               type="button"
               class="icon-btn"
@@ -2109,6 +2127,8 @@ export class IonZoomModal {
     this.statusPillEl = this.el.querySelector('[data-slot="status-pill"]')!;
     this.refitBtn = this.el.querySelector('[data-action="refit-voigt"]')!;
     this.copyLatexBtn = this.el.querySelector('[data-zoom-copy-latex]')!;
+    this.exportFitsBtn = this.el.querySelector('[data-action="export-fits"]')!;
+    this.exportAsciiBtn = this.el.querySelector('[data-action="export-ascii"]')!;
     this.canvasWrap = this.el.querySelector('[data-slot="canvas-wrap"]')!;
     this.canvas = this.el.querySelector('[data-slot="canvas"]')!;
     this.ctx = this.canvas.getContext('2d')!;
@@ -2198,6 +2218,16 @@ export class IonZoomModal {
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.exportCsv();
+    });
+
+    this.exportFitsBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.exportServerSpectrum('fits');
+    });
+
+    this.exportAsciiBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.exportServerSpectrum('ascii');
     });
 
     this.resetZoomBtn.addEventListener('click', () => {
@@ -3057,7 +3087,7 @@ export class IonZoomModal {
     if (this.copyResetTimer !== null) window.clearTimeout(this.copyResetTimer);
     this.copyResetTimer = window.setTimeout(() => {
       this.copyResetTimer = null;
-      this.copyLatexBtn.textContent = 'Copy LaTeX';
+      this.copyLatexBtn.textContent = 'LaTeX';
       this.copyLatexBtn.classList.remove('active');
     }, 1800);
   }
@@ -5291,5 +5321,74 @@ export class IonZoomModal {
     a.click();
     document.body.removeChild(a);
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  private async exportServerSpectrum(format: 'fits' | 'ascii'): Promise<void> {
+    if (!this.context) return;
+    const { spec, state } = this.context;
+    const n = spec.velocity.length;
+    if (n < 2) return;
+
+    const btn = format === 'fits' ? this.exportFitsBtn : this.exportAsciiBtn;
+    const idleLabel = format === 'fits' ? 'FITS' : 'ASCII';
+    btn.disabled = true;
+    btn.classList.add('ion-zoom-btn-busy');
+
+    try {
+      const obsState = getObservatoryState();
+      const redshift =
+        obsState.zObs > 0 ? obsState.zObs : state.activeObject.redshift || 0;
+      const sig = Math.max(0.005, this.activeSigma);
+      const fluxArr = new Float64Array(n);
+      const errArr = new Float64Array(n);
+      const tauArr = new Float64Array(n);
+
+      for (let i = 0; i < n; i++) {
+        const fObs = state.spectraControls.showNoise
+          ? (spec.noisy[i] ?? spec.intrinsic[i] ?? 1)
+          : (spec.intrinsic[i] ?? 1);
+        const fMod = this.activeModelFlux[i] ?? fObs;
+        fluxArr[i] = fObs;
+        errArr[i] = sig;
+        tauArr[i] = Math.max(0, -Math.log(Math.max(1e-4, Math.min(1, fMod))));
+      }
+
+      const { blob, filename } = await exportSpectrumFile({
+        format,
+        object: state.activeObject.id,
+        ion: spec.label || spec.ionId,
+        lambda_rest_a: spec.wavelengthA,
+        redshift,
+        resolving_power: this.activeR,
+        snr: state.spectraControls.snr,
+        vel_kms: spec.velocity,
+        flux: fluxArr,
+        error: errArr,
+        tau: tauArr,
+      });
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1200);
+
+      btn.textContent = `${idleLabel} ✓`;
+      window.setTimeout(() => {
+        btn.textContent = idleLabel;
+      }, 1400);
+    } catch {
+      btn.textContent = `${idleLabel} !`;
+      window.setTimeout(() => {
+        btn.textContent = idleLabel;
+      }, 1600);
+    } finally {
+      btn.disabled = false;
+      btn.classList.remove('ion-zoom-btn-busy');
+    }
   }
 }
