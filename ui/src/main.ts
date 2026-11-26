@@ -34,6 +34,7 @@ import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
@@ -908,6 +909,7 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
@@ -967,6 +969,7 @@ function bootstrap(): void {
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
@@ -1018,6 +1021,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const frbTomographyModal = new FrbTomographyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const multiSimCompareModal = new MultiSimCompareModal({
@@ -2140,6 +2146,12 @@ function bootstrap(): void {
     close: (opts) => mhdTopologyModal.close(opts),
   });
   modalManager.register({
+    id: 'frbTomography',
+    el: frbTomographyModal.el,
+    isOpen: () => frbTomographyModal.isOpen(),
+    close: (opts) => frbTomographyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2278,6 +2290,10 @@ function bootstrap(): void {
 
   openMhdTopology = () => {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
+  };
+
+  openFrbTomography = () => {
+    modalManager.open('frbTomography', () => frbTomographyModal.open());
   };
 
   openMultiSimCompare = () => {
@@ -2936,6 +2952,7 @@ function bootstrap(): void {
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
@@ -3236,6 +3253,7 @@ function bootstrap(): void {
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
