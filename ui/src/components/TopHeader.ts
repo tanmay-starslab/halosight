@@ -52,12 +52,18 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenDmHaloLab?: () => void;
+  onOpenIgmEor?: () => void;
+  onOpenOutflowsLab?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
 }
@@ -300,12 +306,18 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom &amp; Multi-Component Analysis</span></span>
                       <span class="menu-kbd">↵</span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>3D FITS IFU Viewer</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
                     </button>
                   </div>
 
@@ -317,8 +329,17 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
@@ -345,6 +366,9 @@ export class TopHeader {
                 <div class="menu-labs-col">
                   <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
                     <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dm-halo-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Dark Matter Halo &amp; SPARC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
                     </button>
@@ -1019,6 +1043,9 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-mhd-topology':
+        this.actions.onOpenMhdTopology?.();
+        break;
       case 'open-frb-tomography':
         this.actions.onOpenFrbTomography?.();
         break;
@@ -1027,6 +1054,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-bayesian-lab':
+        this.actions.onOpenBayesianLab?.();
         break;
       case 'open-ion-zoom':
         uisfx.play('popover-open');
@@ -1054,6 +1084,18 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-dm-halo-lab':
+        this.actions.onOpenDmHaloLab?.();
+        break;
+      case 'open-igm-eor':
+        this.actions.onOpenIgmEor?.();
+        break;
+      case 'open-outflows-lab':
+        this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-chem-evo':
+        this.actions.onOpenChemEvo?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
