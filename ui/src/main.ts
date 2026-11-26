@@ -35,6 +35,7 @@ import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
+import { XrismSzModal } from './components/XrismSzModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
@@ -51,6 +52,7 @@ import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -930,9 +932,11 @@ function bootstrap(): void {
   let openOutflowsLab = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
+  let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
+  let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
 
@@ -979,6 +983,7 @@ function bootstrap(): void {
     onOpenIfuViewer: () => openIfuViewer(),
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
+    onOpenXrismSz: () => openXrismSz(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
@@ -999,6 +1004,7 @@ function bootstrap(): void {
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenPerfProfiler: () => openPerfProfiler(),
+    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onSetUiMode: (mode) => setUiMode(mode),
   });
@@ -1079,6 +1085,9 @@ function bootstrap(): void {
   const multiMessengerModal = new MultiMessengerModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const xrismSzModal = new XrismSzModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1138,6 +1147,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const archiveCollectorModal = new ArchiveCollectorModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -2265,6 +2277,12 @@ function bootstrap(): void {
     close: (opts) => multiMessengerModal.close(opts),
   });
   modalManager.register({
+    id: 'xrismSz',
+    el: xrismSzModal.el,
+    isOpen: () => xrismSzModal.isOpen(),
+    close: (opts) => xrismSzModal.close(opts),
+  });
+  modalManager.register({
     id: 'shocksCavities',
     el: shocksCavitiesModal.el,
     isOpen: () => shocksCavitiesModal.isOpen(),
@@ -2385,6 +2403,12 @@ function bootstrap(): void {
     close: (opts) => perfProfilerModal.close(opts),
   });
   modalManager.register({
+    id: 'archiveCollector',
+    el: archiveCollectorModal.el,
+    isOpen: () => archiveCollectorModal.isOpen(),
+    close: (opts) => archiveCollectorModal.close(opts),
+  });
+  modalManager.register({
     id: 'macroRecorder',
     el: macroRecorderModal.el,
     isOpen: () => macroRecorderModal.isOpen(),
@@ -2483,6 +2507,10 @@ function bootstrap(): void {
     modalManager.open('chemEvo', () => chemEvoModal.open());
   };
 
+  openXrismSz = () => {
+    modalManager.open('xrismSz', () => xrismSzModal.open());
+  };
+
   openVoigtLab = () => {
     modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
   };
@@ -2511,6 +2539,10 @@ function bootstrap(): void {
 
   openPerfProfiler = () => {
     modalManager.open('perfProfiler', () => perfProfilerModal.open());
+  };
+
+  openArchiveCollector = () => {
+    modalManager.open('archiveCollector', () => archiveCollectorModal.open());
   };
 
   openMacroRecorder = (tab?: MacroPreviewTabId) => {
@@ -3180,6 +3212,7 @@ function bootstrap(): void {
       onOpenIfuViewer: () => openIfuViewer(),
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
+      onOpenXrismSz: () => openXrismSz(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
@@ -3200,6 +3233,7 @@ function bootstrap(): void {
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenPerfProfiler: () => openPerfProfiler(),
+      onOpenArchiveCollector: () => openArchiveCollector(),
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
       onToggleMacroRecording: () => toggleMacroRecording(),
       onSetUiMode: (mode) => setUiMode(mode),
@@ -3493,6 +3527,7 @@ function bootstrap(): void {
     ifuViewerModal.el,
     morphEnvModal.el,
     multiMessengerModal.el,
+    xrismSzModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
@@ -3513,6 +3548,7 @@ function bootstrap(): void {
     chemEvoModal.el,
     remoteComputeModal.el,
     perfProfilerModal.el,
+    archiveCollectorModal.el,
     macroRecorderModal.el,
     askDrawer.el,
     perfHud.el,

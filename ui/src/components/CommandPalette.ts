@@ -115,6 +115,7 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -137,6 +138,7 @@ export interface CommandPaletteActions {
   onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
   onOpenPerfProfiler?: () => void;
+  onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -348,6 +350,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Shocks, Jellyfish & X-Ray Cavities',
       '3D Rankine-Hugoniot Mach shocks (Kang+07), Gunn & Gott RPS lab & beta-model AGN cavities (4PV)',
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
@@ -533,6 +544,15 @@ export class CommandPalette {
       'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
       31,
       () => this.extraActions.onOpenPerfProfiler?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IVOA TAP Observational Archive Collector & Galaxy–QSO Cross-Match',
+      'Query SIMBAD, VizieR, MAST (HST/COS, JWST), Gaia DR3 & NED via ADQL and cross-match rho [kpc] pairs',
+      'tap adql archive simbad vizier mast gaia dr3 ned cone search cos-halos cubs jwst nirspec qso galaxy crossmatch impact parameter rho votable bibtex',
+      31,
+      () => this.extraActions.onOpenArchiveCollector?.(),
     );
     this.pushItem(
       items,

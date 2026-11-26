@@ -30,11 +30,13 @@ pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod substructure_api;
+pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
+pub mod xrism_sz_api;
 
 use axum::{
     extract::{
@@ -737,6 +739,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
+        .route("/api/xrism/spectrum", post(xrism_sz_api::xrism_spectrum_handler))
+        .route(
+            "/api/xrism/sz-hydrostatic",
+            post(xrism_sz_api::xrism_sz_hydrostatic_handler),
+        )
+        .route(
+            "/api/xrism/benchmarks",
+            get(xrism_sz_api::xrism_benchmarks_handler),
+        )
+        .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
@@ -952,6 +964,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(remote_ssh::disconnect_handler),
         )
         .route("/api/remote/status", get(remote_ssh::status_handler))
+        .route("/api/archive/providers", get(tap_archive_api::archive_providers_handler))
+        .route(
+            "/api/archive/cone-search",
+            post(tap_archive_api::archive_cone_search_handler),
+        )
+        .route("/api/archive/adql", post(tap_archive_api::archive_adql_handler))
+        .route(
+            "/api/archive/crossmatch-pairs",
+            post(tap_archive_api::archive_crossmatch_pairs_handler),
+        )
+        .route("/api/archive/ingest", post(tap_archive_api::archive_ingest_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
