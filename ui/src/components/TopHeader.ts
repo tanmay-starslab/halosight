@@ -1,7 +1,7 @@
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
 import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { store } from '../state/store';
-import type { LayoutMode, ScaleId, StudioState } from '../types';
+import type { LayoutMode, ScaleId, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
@@ -71,6 +71,7 @@ export interface TopHeaderActions {
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
+  onSetUiMode?: (mode: UiMode) => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -153,6 +154,7 @@ function ensureTopHeaderStyles(): void {
 export class TopHeader {
   readonly el: HTMLElement;
   private layoutBtns = new Map<LayoutMode, HTMLButtonElement>();
+  private uiModeBtns = new Map<UiMode, HTMLButtonElement>();
   private breadcrumbEl!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
@@ -201,6 +203,7 @@ export class TopHeader {
         >
           <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
           <span class="brand-title">Cosmic Gas Studio</span>
+          <span class="explorer-mode-badge" aria-hidden="true">Explorer</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
@@ -308,6 +311,10 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="toggle-theme">
                 <span data-label="theme-mode">Switch to Light Alabaster</span>
                 <span class="menu-kbd">T</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="toggle-ui-mode">
+                <span data-label="ui-mode-toggle">Switch to Explorer Mode</span>
+                <span class="menu-kbd">⇧E</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -565,6 +572,32 @@ export class TopHeader {
       ></button>
 
       <div class="header-right">
+        <div
+          class="segmented ui-mode-segmented"
+          role="group"
+          aria-label="Workspace mode"
+          data-ui-mode-toggle
+        >
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="explorer"
+            aria-pressed="false"
+            data-tip-title="Explorer Mode (Guided 3D Discovery)"
+            data-tip="Calm full-bleed 3D universe discovery with plain-English stories, visual layers, camera presets, and interactive starlight beams."
+            data-tip-shortcut="Shift+E"
+          >Explorer</button>
+          <button
+            type="button"
+            class="segmented-btn ui-mode-btn"
+            data-ui-mode-btn="research"
+            aria-pressed="true"
+            data-tip-title="Research Mode (Full Observatory)"
+            data-tip="Complete astrophysics studio with 901 galaxies & clusters, 19 labs, Voigt/MCMC fitting, and multi-panel spectroscopy."
+            data-tip-shortcut="Shift+E"
+          >Research</button>
+        </div>
+
         <div class="segmented" role="group" aria-label="Workspace layout">
           <button
             class="segmented-btn"
@@ -732,6 +765,21 @@ export class TopHeader {
       uisfx.play('popover-open');
       store.closeAllModals();
       store.patch({ paletteOpen: true });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-ui-mode-btn]').forEach((btn) => {
+      const mode = btn.dataset.uiModeBtn as UiMode;
+      this.uiModeBtns.set(mode, btn);
+      btn.addEventListener('click', () => {
+        if (store.get().uiMode !== mode) {
+          uisfx.play('select');
+          if (this.actions.onSetUiMode) {
+            this.actions.onSetUiMode(mode);
+          } else {
+            store.setUiMode(mode);
+          }
+        }
+      });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-layout]').forEach((btn) => {
@@ -1042,6 +1090,16 @@ export class TopHeader {
         uisfx.play('click');
         store.patch({ theme: st.theme === 'dark' ? 'light' : 'dark' });
         break;
+      case 'toggle-ui-mode': {
+        uisfx.play('select');
+        const nextMode: UiMode = st.uiMode === 'explorer' ? 'research' : 'explorer';
+        if (this.actions.onSetUiMode) {
+          this.actions.onSetUiMode(nextMode);
+        } else {
+          store.setUiMode(nextMode);
+        }
+        break;
+      }
       case 'open-github':
         uisfx.play('click');
         window.open(GITHUB_REPO_URL, '_blank', 'noopener,noreferrer');
@@ -1220,6 +1278,18 @@ export class TopHeader {
   private sync(state: StudioState): void {
     for (const [mode, btn] of this.layoutBtns) {
       btn.classList.toggle('active', state.layoutMode === mode);
+    }
+
+    for (const [mode, btn] of this.uiModeBtns) {
+      const active = state.uiMode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+
+    const uiModeMenuLabel = this.el.querySelector('[data-label="ui-mode-toggle"]');
+    if (uiModeMenuLabel) {
+      uiModeMenuLabel.textContent =
+        state.uiMode === 'explorer' ? 'Switch to Research Mode' : 'Switch to Explorer Mode';
     }
 
     const obj = state.activeObject;

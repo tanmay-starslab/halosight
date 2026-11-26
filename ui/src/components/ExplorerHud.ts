@@ -1,0 +1,899 @@
+import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
+import { store } from '../state/store';
+import type { CosmicObject, FieldId, IonSpectrum, StudioState } from '../types';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import type { CameraPreset, ExplorerLayerId } from './Viewport3D';
+
+export interface ExplorerHudActions {
+  onCameraPreset: (preset: CameraPreset) => void;
+  onExplorerLayer: (layer: ExplorerLayerId) => void;
+  onShootBeam: () => void;
+  onInspectInResearch: () => void;
+  onSwitchToResearch: () => void;
+  getActiveSpectra: () => IonSpectrum[];
+}
+
+interface CuratedStop {
+  key: string;
+  objectId: string;
+  title: string;
+  subtitle: string;
+  environmentTag: string;
+  scaleSummary: string;
+  story: string;
+  fallbackScale: CosmicObject['scale'];
+}
+
+interface LayerSpec {
+  id: ExplorerLayerId;
+  label: string;
+  fieldId: FieldId;
+  lowLabel: string;
+  highLabel: string;
+  gradient: string;
+  blurb: string;
+}
+
+interface TourStep {
+  title: string;
+  body: string;
+  layer: ExplorerLayerId;
+  camera: CameraPreset;
+  stopKey?: string;
+  shootBeam?: boolean;
+}
+
+const CURATED_STOPS: readonly CuratedStop[] = [
+  {
+    key: 'milky-way',
+    objectId: 'cgm-488530',
+    title: 'Milky Way Analog',
+    subtitle: 'TNG50 Spiral Galaxy',
+    environmentTag: 'Spiral Galaxy Halo',
+    scaleSummary: '1.6M ly across',
+    story:
+      'A spiral galaxy much like our own Milky Way, wrapped in a vast invisible atmosphere of swirling hydrogen and oxygen gas extending hundreds of thousands of light-years into space.',
+    fallbackScale: 'CGM',
+  },
+  {
+    key: 'starburst',
+    objectId: 'cgm-m12f',
+    title: 'Starburst Spiral',
+    subtitle: 'FIRE-2 Active Disk',
+    environmentTag: 'Star-Forming Spiral',
+    scaleSummary: '1.4M ly across',
+    story:
+      'A fiercely star-forming spiral galaxy where clusters of supernovae launch towering fountains of hot enriched gas far above and below the starry disk.',
+    fallbackScale: 'CGM',
+  },
+  {
+    key: 'cluster',
+    objectId: 'icm-tngc_h14258311',
+    title: 'Galaxy Cluster',
+    subtitle: 'TNG-Cluster Super-Halo',
+    environmentTag: 'Giant Galaxy Cluster',
+    scaleSummary: '26M ly across',
+    story:
+      'Hundreds of galaxies bound together inside one of the largest structures in the cosmos, swimming through a 50-million-degree sea of X-ray glowing plasma.',
+    fallbackScale: 'ICM',
+  },
+  {
+    key: 'cosmic-web',
+    objectId: 'igm-tng100_cosmic_web',
+    title: 'Cosmic Web',
+    subtitle: 'TNG100 Intergalactic Filaments',
+    environmentTag: 'Intergalactic Web',
+    scaleSummary: '361M ly across',
+    story:
+      'Immense spiderweb filaments of pristine intergalactic gas and dark matter stretching across hundreds of millions of light-years, funneling fresh fuel into growing galaxies.',
+    fallbackScale: 'IGM',
+  },
+  {
+    key: 'dwarf',
+    objectId: 'cgm-AuD9',
+    title: 'Dwarf Galaxy',
+    subtitle: 'Auriga Satellite Galaxy',
+    environmentTag: 'Dwarf Satellite Halo',
+    scaleSummary: '675k ly across',
+    story:
+      'A small, ancient dwarf galaxy with gentle gravity, where even a single generation of exploding stars can reshape its entire surrounding gas halo.',
+    fallbackScale: 'CGM',
+  },
+  {
+    key: 'nursery',
+    objectId: 'ism-Superbubble_500pc',
+    title: 'Stellar Nursery',
+    subtitle: 'TIGRESS Superbubble',
+    environmentTag: 'Galactic Disk ISM',
+    scaleSummary: '1,630 ly across',
+    story:
+      'Zoomed deep inside a galaxy disk where newborn massive stars carve glowing hot bubbles through dense, turbulent clouds of interstellar gas.',
+    fallbackScale: 'ISM',
+  },
+];
+
+const LAYER_SPECS: readonly LayerSpec[] = [
+  {
+    id: 'density',
+    label: 'Gas Density',
+    fieldId: 'nH',
+    lowLabel: 'Wispy Outer Halo',
+    highLabel: 'Dense Star-Forming Clouds',
+    gradient: 'linear-gradient(90deg, #1b0c41 0%, #641a80 30%, #b73779 58%, #f7705c 80%, #fcfdbf 100%)',
+    blurb: 'Bright knots trace cold, dense clouds where new stars are born; softer curtains reveal the diffuse halo.',
+  },
+  {
+    id: 'temperature',
+    label: 'Temperature',
+    fieldId: 'T',
+    lowLabel: 'Cool 10,000 K Clouds',
+    highLabel: 'Hot Million-Degree Halo',
+    gradient: 'linear-gradient(90deg, #0b0724 0%, #57106e 28%, #bb3754 58%, #f98e09 82%, #fcffa4 100%)',
+    blurb: 'Dark cool pockets hold star-forming fuel, while glowing amber regions are heated above a million degrees.',
+  },
+  {
+    id: 'starlight',
+    label: 'Starlight',
+    fieldId: 'nH',
+    lowLabel: 'Faint Outer Stars',
+    highLabel: 'Bright Galactic Core & Dust',
+    gradient: 'linear-gradient(90deg, #1b2a4a 0%, #5273a8 38%, #d7c7a2 72%, #fff3cf 100%)',
+    blurb: 'Shows the golden spiral arms, young blue star clusters, and dark cosmic dust lanes in optical light.',
+  },
+  {
+    id: 'metals',
+    label: 'Heavy Elements',
+    fieldId: 'Z',
+    lowLabel: 'Pristine Hydrogen Gas',
+    highLabel: 'Enriched Oxygen & Iron',
+    gradient: 'linear-gradient(90deg, #0d0887 0%, #7e03a8 32%, #cc4778 62%, #f89540 84%, #f0f921 100%)',
+    blurb: 'Highlights oxygen, carbon, and iron forged inside stars and blown outward into the surrounding halo.',
+  },
+  {
+    id: 'velocity',
+    label: 'Gas Velocity',
+    fieldId: 'OVI',
+    lowLabel: 'Calm Drifting Gas',
+    highLabel: 'Fast Galactic Winds',
+    gradient: 'linear-gradient(90deg, #2b6cb0 0%, #63b3ed 34%, #cbd5e1 52%, #f6ad55 76%, #dd6b20 100%)',
+    blurb: 'Reveals how fast cosmic gas rotates in the disk, falls inward along streams, or rockets out in galactic winds.',
+  },
+  {
+    id: 'magnetic',
+    label: 'Magnetic Fields',
+    fieldId: 'Pth',
+    lowLabel: 'Gentle Halo Pressure',
+    highLabel: 'Magnetized Filaments',
+    gradient: 'linear-gradient(90deg, #0b0820 0%, #51127c 32%, #b73779 62%, #fb8861 84%, #fcfdbf 100%)',
+    blurb: 'Traces pressurized and magnetized structures that thread through spiral arms and support cosmic gas clouds.',
+  },
+];
+
+const TOUR_STEPS: readonly TourStep[] = [
+  {
+    title: 'Meet a Simulated Spiral Galaxy',
+    body: 'You are orbiting a real supercomputer simulation of a Milky Way twin. Drag anywhere to spin the universe, or scroll to glide closer.',
+    layer: 'starlight',
+    camera: 'wide-halo',
+    stopKey: 'milky-way',
+  },
+  {
+    title: 'Reveal the Hidden Gas Ocean',
+    body: 'Beyond the visible stars lies a huge reservoir of hydrogen gas. Looking face-on reveals dense spiral gas arms feeding new star formation.',
+    layer: 'density',
+    camera: 'face-on',
+  },
+  {
+    title: 'A Million-Degree Glowing Halo',
+    body: 'Tilting edge-on reveals a blazing million-degree halo surrounding the cooler disk, heated by gravity and exploding stars.',
+    layer: 'temperature',
+    camera: 'edge-on',
+  },
+  {
+    title: 'Stardust Recycled Across Space',
+    body: 'Zooming toward the core shows heavy elements like oxygen, carbon, and magnesium forged in stars and lifted into the halo.',
+    layer: 'metals',
+    camera: 'zoom-core',
+  },
+  {
+    title: 'Shoot a Starlight Beam',
+    body: 'Astronomers probe invisible gas by watching distant starlight pass through it. We just fired a live beam through this galaxy — inspect its readout below!',
+    layer: 'density',
+    camera: 'iso',
+    shootBeam: true,
+  },
+];
+
+const ELEMENT_PLAIN_NAME: Record<string, string> = {
+  HI: 'Hydrogen',
+  MgII: 'Magnesium',
+  SiII: 'Silicon',
+  SiIII: 'Silicon',
+  SiIV: 'Silicon',
+  CII: 'Carbon',
+  CIII: 'Carbon',
+  CIV: 'Carbon',
+  NV: 'Nitrogen',
+  OVI: 'Oxygen',
+  OVII: 'Hot Oxygen',
+  OVIII: 'Hot Oxygen',
+  NeVIII: 'Neon',
+  NeIX: 'Neon',
+  MgX: 'Magnesium',
+  FeXVII: 'Iron',
+};
+
+const BEAM_PRESETS: ReadonlyArray<{ impactB: number; azimuthDeg: number; inclinationDeg: number }> = [
+  { impactB: 0.24, azimuthDeg: 38, inclinationDeg: 64 },
+  { impactB: 0.14, azimuthDeg: 112, inclinationDeg: 78 },
+  { impactB: 0.36, azimuthDeg: 215, inclinationDeg: 52 },
+  { impactB: 0.48, azimuthDeg: 304, inclinationDeg: 68 },
+  { impactB: 0.19, azimuthDeg: 165, inclinationDeg: 44 },
+];
+
+function unitToLightYears(value: number, unit: CosmicObject['unit']): number {
+  if (unit === 'Mpc') return value * 3_261_563.78;
+  if (unit === 'kpc') return value * 3_261.56378;
+  if (unit === 'pc') return value * 3.26156378;
+  return value * 1.58125e-5; // AU
+}
+
+function unitToKpc(value: number, unit: CosmicObject['unit']): number {
+  if (unit === 'Mpc') return value * 1000;
+  if (unit === 'pc') return value / 1000;
+  if (unit === 'AU') return value * 4.8481368e-9;
+  return value;
+}
+
+function formatLightYears(ly: number): string {
+  if (!Number.isFinite(ly) || ly <= 0) return '100,000 light-years';
+  if (ly >= 1e9) return `${(ly / 1e9).toFixed(2)} billion light-years`;
+  if (ly >= 1e6) return `${(ly / 1e6).toFixed(ly >= 1e7 ? 1 : 2)} million light-years`;
+  if (ly >= 1e3) return `${Math.round(ly / 100) * 100 >= 10000 ? Math.round(ly).toLocaleString() : Math.round(ly).toLocaleString()} light-years`;
+  return `${ly.toFixed(1)} light-years`;
+}
+
+function formatPhysicalSpan(val: number, unit: CosmicObject['unit']): string {
+  const kpc = unitToKpc(val, unit);
+  if (kpc >= 1500) return `${(kpc / 1000).toFixed(1)} Mpc`;
+  if (kpc >= 1) return `${Math.round(kpc).toLocaleString()} kpc`;
+  const pc = kpc * 1000;
+  return `${Math.round(pc).toLocaleString()} pc`;
+}
+
+function resolveCuratedObject(stop: CuratedStop): CosmicObject {
+  const exact = CATALOG_OBJECTS.find((o) => o.id === stop.objectId);
+  if (exact) return exact;
+  if (stop.fallbackScale === 'CGM') return NATIVE_BENCHMARK_GALAXY;
+  if (stop.fallbackScale === 'ICM') return NATIVE_BENCHMARK_CLUSTER;
+  return CATALOG_OBJECTS.find((o) => o.scale === stop.fallbackScale) ?? NATIVE_BENCHMARK_GALAXY;
+}
+
+function findStopForObject(obj: CosmicObject): CuratedStop | null {
+  return CURATED_STOPS.find((s) => s.objectId === obj.id) ?? null;
+}
+
+function buildFallbackStory(obj: CosmicObject): { tag: string; title: string; story: string } {
+  if (obj.scale === 'ISM') {
+    return {
+      tag: 'Galactic Disk ISM',
+      title: obj.name,
+      story:
+        'A high-resolution look inside a galaxy disk where dense molecular clouds, star formation, and supernova blastwaves continuously sculpt interstellar gas.',
+    };
+  }
+  if (obj.scale === 'ICM') {
+    return {
+      tag: 'Giant Galaxy Cluster',
+      title: obj.name,
+      story:
+        'A massive cluster of hundreds of galaxies embedded in tens-of-millions-of-degrees plasma, shaped by mergers and central black hole jets.',
+    };
+  }
+  if (obj.scale === 'IGM') {
+    return {
+      tag: 'Cosmic Web Filaments',
+      title: obj.name,
+      story:
+        'Vast filaments and voids of intergalactic hydrogen gas forming the large-scale skeleton of our universe across tens of millions of light-years.',
+    };
+  }
+  return {
+    tag: 'Galaxy Halo',
+    title: obj.name,
+    story:
+      'A simulated galaxy surrounded by its circumgalactic gas halo, where inflowing cosmic fuel mixes with outflows launched by stars and supernovae.',
+  };
+}
+
+export class ExplorerHud {
+  readonly el: HTMLElement;
+  private actions: ExplorerHudActions;
+  private activeLayer: ExplorerLayerId = 'density';
+  private activeCamera: CameraPreset | null = null;
+  private pickerOpen = false;
+  private storyCollapsed = false;
+  private tourStepIndex = 0;
+  private beamCardOpen = false;
+  private beamStepIndex = 0;
+
+  private pickerTriggerEl!: HTMLButtonElement;
+  private pickerTitleEl!: HTMLElement;
+  private pickerSubEl!: HTMLElement;
+  private pickerPopoverEl!: HTMLElement;
+  private storyCardEl!: HTMLElement;
+  private storyCollapseBtn!: HTMLButtonElement;
+  private storyBodyEl!: HTMLElement;
+  private storyTagEl!: HTMLElement;
+  private storyHeadingEl!: HTMLElement;
+  private storyTextEl!: HTMLElement;
+  private storyLayerBlurbEl!: HTMLElement;
+  private scaleLyEl!: HTMLElement;
+  private scaleKpcEl!: HTMLElement;
+  private tourStartWrapEl!: HTMLElement;
+  private tourPanelEl!: HTMLElement;
+  private tourProgressFillEl!: HTMLElement;
+  private tourStepLabelEl!: HTMLElement;
+  private tourTitleEl!: HTMLElement;
+  private tourBodyEl!: HTMLElement;
+  private tourBackBtn!: HTMLButtonElement;
+  private tourNextBtn!: HTMLButtonElement;
+  private beamCardEl!: HTMLElement;
+  private beamSummaryEl!: HTMLElement;
+  private beamTempEl!: HTMLElement;
+  private beamElementsEl!: HTMLElement;
+  private legendLowEl!: HTMLElement;
+  private legendHighEl!: HTMLElement;
+  private legendBarEl!: HTMLElement;
+  private orbitBtn!: HTMLButtonElement;
+  private camButtons = new Map<CameraPreset, HTMLButtonElement>();
+  private layerButtons = new Map<ExplorerLayerId, HTMLButtonElement>();
+
+  constructor(actions: ExplorerHudActions) {
+    this.actions = actions;
+    this.el = document.createElement('div');
+    this.el.className = 'explorer-hud';
+    this.el.setAttribute('data-explorer-hud', '');
+    this.el.setAttribute('aria-label', 'Explorer Mode Controls');
+    this.render();
+    this.sync(store.get());
+
+    store.subscribe((state, changed) => {
+      this.sync(state);
+      if (changed.has('ray') && this.beamCardOpen) {
+        window.setTimeout(() => this.refreshBeamReadout(), 140);
+      }
+      if (changed.has('uiMode') && state.uiMode === 'explorer') {
+        this.pickerOpen = false;
+        this.pickerPopoverEl.hidden = true;
+        this.pickerTriggerEl.setAttribute('aria-expanded', 'false');
+      }
+    });
+
+    window.addEventListener('click', (ev) => {
+      if (!this.pickerOpen) return;
+      const target = ev.target as Node | null;
+      if (target && !this.el.querySelector('.exp-picker-wrap')?.contains(target)) {
+        this.setPickerOpen(false);
+      }
+    });
+  }
+
+  private render(): void {
+    const curatedRows = CURATED_STOPS.map((stop) => {
+      return `
+        <button type="button" class="exp-picker-item" data-exp-stop="${escapeHtml(stop.key)}">
+          <div class="exp-picker-item-head">
+            <span class="exp-picker-item-title">${escapeHtml(stop.title)}</span>
+            <span class="exp-picker-item-scale mono">${escapeHtml(stop.scaleSummary)}</span>
+          </div>
+          <div class="exp-picker-item-sub">${escapeHtml(stop.subtitle)}</div>
+        </button>
+      `;
+    }).join('');
+
+    const layerPills = LAYER_SPECS.map((layer) => {
+      const isDefault = layer.id === this.activeLayer;
+      return `
+        <button
+          type="button"
+          class="exp-layer-pill${isDefault ? ' active' : ''}"
+          data-exp-layer="${layer.id}"
+          aria-pressed="${isDefault ? 'true' : 'false'}"
+        >${escapeHtml(layer.label)}</button>
+      `;
+    }).join('');
+
+    this.el.innerHTML = `
+      <!-- Top-Left: Friendly Galaxy & Universe Picker -->
+      <div class="exp-picker-wrap">
+        <button
+          type="button"
+          class="exp-glass exp-picker-trigger"
+          data-slot="picker-trigger"
+          aria-haspopup="listbox"
+          aria-expanded="false"
+        >
+          <span class="exp-picker-dot" aria-hidden="true"></span>
+          <span class="exp-picker-labels">
+            <span class="exp-picker-title" data-slot="picker-title">Milky Way Analog</span>
+            <span class="exp-picker-sub mono" data-slot="picker-sub">TNG50 Spiral Galaxy | 1.6M ly across</span>
+          </span>
+          <svg class="exp-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 6l4 4 4-4"/>
+          </svg>
+        </button>
+
+        <div class="exp-glass exp-picker-popover" data-slot="picker-popover" role="listbox" aria-label="Choose a cosmic destination" hidden>
+          <div class="exp-picker-popover-head">
+            <span class="exp-kicker">Explore Real Simulations</span>
+            <span class="exp-picker-hint">6 curated cosmic worlds</span>
+          </div>
+          <div class="exp-picker-list">${curatedRows}</div>
+        </div>
+      </div>
+
+      <!-- Top-Right: Collapsible "What Am I Seeing?" Story Card & 5-Step Guided Tour -->
+      <aside class="exp-glass exp-story-card" data-slot="story-card" aria-label="What am I seeing guide">
+        <div class="exp-story-head">
+          <div class="exp-story-head-left">
+            <span class="exp-kicker" data-slot="story-tag">Spiral Galaxy Halo</span>
+            <h2 class="exp-story-title">What Am I Seeing?</h2>
+          </div>
+          <button
+            type="button"
+            class="exp-icon-btn"
+            data-slot="story-collapse"
+            aria-expanded="true"
+            aria-label="Collapse guide card"
+            title="Collapse or expand guide"
+          >−</button>
+        </div>
+
+        <div class="exp-story-body" data-slot="story-body">
+          <div class="exp-story-world-name" data-slot="story-heading">Milky Way Analog</div>
+          <p class="exp-story-text" data-slot="story-text"></p>
+          <p class="exp-story-layer-note" data-slot="story-layer-blurb"></p>
+
+          <div class="exp-scale-box" aria-label="Physical scale">
+            <div class="exp-scale-labels">
+              <span class="exp-scale-ly" data-slot="scale-ly">1.60 million light-years</span>
+              <span class="exp-scale-kpc mono" data-slot="scale-kpc">493 kpc</span>
+            </div>
+            <div class="exp-scale-bar" aria-hidden="true">
+              <span class="exp-scale-cap"></span>
+              <span class="exp-scale-line"></span>
+              <span class="exp-scale-cap"></span>
+            </div>
+          </div>
+
+          <div class="exp-tour-start-wrap" data-slot="tour-start-wrap">
+            <button type="button" class="exp-tour-start-btn" data-action="start-tour">
+              <span>Take a 60s Guided Tour</span>
+              <span class="exp-tour-steps-tag">5 steps</span>
+            </button>
+          </div>
+
+          <div class="exp-tour-panel" data-slot="tour-panel" hidden>
+            <div class="exp-tour-top">
+              <span class="exp-tour-step-label mono" data-slot="tour-step-label">Step 1 of 5</span>
+              <button type="button" class="exp-tour-skip" data-action="skip-tour">Skip</button>
+            </div>
+            <div class="exp-tour-progress" aria-hidden="true">
+              <span class="exp-tour-progress-fill" data-slot="tour-progress-fill"></span>
+            </div>
+            <div class="exp-tour-title" data-slot="tour-title"></div>
+            <p class="exp-tour-body" data-slot="tour-body"></p>
+            <div class="exp-tour-actions">
+              <button type="button" class="exp-btn-ghost" data-slot="tour-back">Back</button>
+              <button type="button" class="exp-btn-gold" data-slot="tour-next">Next</button>
+            </div>
+          </div>
+
+          <div class="exp-story-foot">
+            <button type="button" class="exp-research-bridge" data-action="switch-research">
+              <span>Switch to Research Mode</span>
+              <span aria-hidden="true">→</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Starlight Beam Readout Card (appears cleanly above Bottom-Left dock when fired) -->
+      <section class="exp-glass exp-beam-card" data-slot="beam-card" aria-label="Starlight beam readout" hidden>
+        <div class="exp-beam-head">
+          <span class="exp-beam-badge">Starlight Beam</span>
+          <button type="button" class="exp-icon-btn" data-action="close-beam" aria-label="Close starlight beam card">×</button>
+        </div>
+        <p class="exp-beam-summary" data-slot="beam-summary"></p>
+        <div class="exp-beam-temp" data-slot="beam-temp"></div>
+        <div class="exp-beam-elements-wrap">
+          <span class="exp-beam-elements-label">Detected Elements</span>
+          <div class="exp-beam-elements" data-slot="beam-elements"></div>
+        </div>
+        <div class="exp-beam-actions">
+          <button type="button" class="exp-btn-ghost" data-action="fire-another-beam">Fire Another Beam</button>
+          <button type="button" class="exp-btn-gold" data-action="inspect-research">
+            <span>Inspect Spectrum in Research Mode</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        </div>
+      </section>
+
+      <!-- Bottom Bar: Left Camera & Beam Controls + Center Plain-English Layer Pills -->
+      <div class="exp-bottom-bar">
+        <div class="exp-camera-dock">
+          <div class="exp-glass exp-camera-row" role="toolbar" aria-label="Camera views">
+            <button type="button" class="exp-cam-btn" data-exp-cam="face-on">Face-On</button>
+            <button type="button" class="exp-cam-btn" data-exp-cam="edge-on">Edge-On</button>
+            <button type="button" class="exp-cam-btn" data-exp-cam="zoom-core">Zoom to Core</button>
+            <button type="button" class="exp-cam-btn" data-exp-cam="wide-halo">Wide Halo</button>
+            <span class="exp-dock-sep" aria-hidden="true"></span>
+            <button type="button" class="exp-cam-btn" data-slot="orbit-btn" aria-pressed="false">Auto-Orbit</button>
+          </div>
+          <button type="button" class="exp-beam-cta" data-action="shoot-beam" data-exp-beam-btn>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M2 13.5L13.5 2"/>
+              <circle cx="12.8" cy="2.7" r="1.4" fill="currentColor"/>
+              <path d="M5.5 7.5l2.5 2.5"/>
+            </svg>
+            <span>Shoot Starlight Beam</span>
+          </button>
+        </div>
+
+        <div class="exp-glass exp-layer-dock" role="region" aria-label="Visual layers and legend">
+          <div class="exp-layer-pills" role="group" aria-label="Choose what to see">
+            ${layerPills}
+          </div>
+          <div class="exp-legend-strip">
+            <span class="exp-legend-label" data-slot="legend-low">Wispy Outer Halo</span>
+            <span class="exp-legend-bar" data-slot="legend-bar" aria-hidden="true"></span>
+            <span class="exp-legend-label exp-legend-label-hi" data-slot="legend-high">Dense Star-Forming Clouds</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.pickerTriggerEl = this.el.querySelector('[data-slot="picker-trigger"]')!;
+    this.pickerTitleEl = this.el.querySelector('[data-slot="picker-title"]')!;
+    this.pickerSubEl = this.el.querySelector('[data-slot="picker-sub"]')!;
+    this.pickerPopoverEl = this.el.querySelector('[data-slot="picker-popover"]')!;
+    this.storyCardEl = this.el.querySelector('[data-slot="story-card"]')!;
+    this.storyCollapseBtn = this.el.querySelector('[data-slot="story-collapse"]')!;
+    this.storyBodyEl = this.el.querySelector('[data-slot="story-body"]')!;
+    this.storyTagEl = this.el.querySelector('[data-slot="story-tag"]')!;
+    this.storyHeadingEl = this.el.querySelector('[data-slot="story-heading"]')!;
+    this.storyTextEl = this.el.querySelector('[data-slot="story-text"]')!;
+    this.storyLayerBlurbEl = this.el.querySelector('[data-slot="story-layer-blurb"]')!;
+    this.scaleLyEl = this.el.querySelector('[data-slot="scale-ly"]')!;
+    this.scaleKpcEl = this.el.querySelector('[data-slot="scale-kpc"]')!;
+    this.tourStartWrapEl = this.el.querySelector('[data-slot="tour-start-wrap"]')!;
+    this.tourPanelEl = this.el.querySelector('[data-slot="tour-panel"]')!;
+    this.tourProgressFillEl = this.el.querySelector('[data-slot="tour-progress-fill"]')!;
+    this.tourStepLabelEl = this.el.querySelector('[data-slot="tour-step-label"]')!;
+    this.tourTitleEl = this.el.querySelector('[data-slot="tour-title"]')!;
+    this.tourBodyEl = this.el.querySelector('[data-slot="tour-body"]')!;
+    this.tourBackBtn = this.el.querySelector('[data-slot="tour-back"]')!;
+    this.tourNextBtn = this.el.querySelector('[data-slot="tour-next"]')!;
+    this.beamCardEl = this.el.querySelector('[data-slot="beam-card"]')!;
+    this.beamSummaryEl = this.el.querySelector('[data-slot="beam-summary"]')!;
+    this.beamTempEl = this.el.querySelector('[data-slot="beam-temp"]')!;
+    this.beamElementsEl = this.el.querySelector('[data-slot="beam-elements"]')!;
+    this.legendLowEl = this.el.querySelector('[data-slot="legend-low"]')!;
+    this.legendHighEl = this.el.querySelector('[data-slot="legend-high"]')!;
+    this.legendBarEl = this.el.querySelector('[data-slot="legend-bar"]')!;
+    this.orbitBtn = this.el.querySelector('[data-slot="orbit-btn"]')!;
+
+    this.pickerTriggerEl.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      uisfx.play('click');
+      this.setPickerOpen(!this.pickerOpen);
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
+      const key = btn.dataset.expStop!;
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const stop = CURATED_STOPS.find((s) => s.key === key);
+        if (!stop) return;
+        uisfx.play('select');
+        const targetObj = resolveCuratedObject(stop);
+        store.selectObject(targetObj);
+        this.setPickerOpen(false);
+        if (this.beamCardOpen) {
+          window.setTimeout(() => this.refreshBeamReadout(), 180);
+        }
+      });
+    });
+
+    this.storyCollapseBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.storyCollapsed = !this.storyCollapsed;
+      this.storyCardEl.classList.toggle('is-collapsed', this.storyCollapsed);
+      this.storyBodyEl.hidden = this.storyCollapsed;
+      this.storyCollapseBtn.textContent = this.storyCollapsed ? '+' : '−';
+      this.storyCollapseBtn.setAttribute('aria-expanded', String(!this.storyCollapsed));
+      this.storyCollapseBtn.setAttribute(
+        'aria-label',
+        this.storyCollapsed ? 'Expand guide card' : 'Collapse guide card',
+      );
+    });
+
+    this.el.querySelector('[data-action="start-tour"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.startTour();
+    });
+
+    this.el.querySelector('[data-action="skip-tour"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.stopTour();
+    });
+
+    this.tourBackBtn.addEventListener('click', () => {
+      if (this.tourStepIndex > 0) {
+        uisfx.play('click');
+        this.goToTourStep(this.tourStepIndex - 1);
+      }
+    });
+
+    this.tourNextBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      if (this.tourStepIndex < TOUR_STEPS.length - 1) {
+        this.goToTourStep(this.tourStepIndex + 1);
+      } else {
+        this.stopTour();
+      }
+    });
+
+    this.el.querySelector('[data-action="switch-research"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.actions.onSwitchToResearch();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => {
+      const preset = btn.dataset.expCam as CameraPreset;
+      this.camButtons.set(preset, btn);
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.activeCamera = preset;
+        this.syncCameraButtons();
+        this.actions.onCameraPreset(preset);
+      });
+    });
+
+    this.orbitBtn.addEventListener('click', () => {
+      const next = !store.get().autoOrbit;
+      uisfx.play(next ? 'toggle-on' : 'toggle-off');
+      store.patch({ autoOrbit: next });
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-layer]').forEach((btn) => {
+      const layerId = btn.dataset.expLayer as ExplorerLayerId;
+      this.layerButtons.set(layerId, btn);
+      btn.addEventListener('click', () => {
+        uisfx.play('select');
+        this.selectLayer(layerId);
+      });
+    });
+
+    this.el.querySelector('[data-action="shoot-beam"]')?.addEventListener('click', () => {
+      uisfx.play('ray');
+      this.shootStarlightBeam();
+    });
+
+    this.el.querySelector('[data-action="fire-another-beam"]')?.addEventListener('click', () => {
+      uisfx.play('ray');
+      this.shootStarlightBeam();
+    });
+
+    this.el.querySelector('[data-action="close-beam"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.beamCardOpen = false;
+      this.beamCardEl.hidden = true;
+    });
+
+    this.el.querySelector('[data-action="inspect-research"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.actions.onInspectInResearch();
+    });
+
+    this.syncLayerUi();
+  }
+
+  private setPickerOpen(open: boolean): void {
+    this.pickerOpen = open;
+    this.pickerPopoverEl.hidden = !open;
+    this.pickerTriggerEl.setAttribute('aria-expanded', String(open));
+    this.pickerTriggerEl.classList.toggle('open', open);
+  }
+
+  selectLayer(layerId: ExplorerLayerId): void {
+    this.activeLayer = layerId;
+    const spec = LAYER_SPECS.find((l) => l.id === layerId) ?? LAYER_SPECS[0];
+    this.syncLayerUi();
+    store.patch({ activeField: spec.fieldId });
+    this.actions.onExplorerLayer(layerId);
+  }
+
+  private syncLayerUi(): void {
+    const spec = LAYER_SPECS.find((l) => l.id === this.activeLayer) ?? LAYER_SPECS[0];
+    for (const [id, btn] of this.layerButtons) {
+      const active = id === spec.id;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+    this.legendLowEl.textContent = spec.lowLabel;
+    this.legendHighEl.textContent = spec.highLabel;
+    this.legendBarEl.style.background = spec.gradient;
+    this.storyLayerBlurbEl.textContent = spec.blurb;
+  }
+
+  private syncCameraButtons(): void {
+    for (const [preset, btn] of this.camButtons) {
+      const active = this.activeCamera === preset;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+  }
+
+  startTour(): void {
+    this.storyCollapsed = false;
+    this.storyCardEl.classList.remove('is-collapsed');
+    this.storyBodyEl.hidden = false;
+    this.storyCollapseBtn.textContent = '−';
+    this.storyCollapseBtn.setAttribute('aria-expanded', 'true');
+    this.tourStartWrapEl.hidden = true;
+    this.tourPanelEl.hidden = false;
+    this.goToTourStep(0);
+  }
+
+  stopTour(): void {
+    this.tourPanelEl.hidden = true;
+    this.tourStartWrapEl.hidden = false;
+  }
+
+  private goToTourStep(index: number): void {
+    const clamped = Math.max(0, Math.min(TOUR_STEPS.length - 1, index));
+    this.tourStepIndex = clamped;
+    const step = TOUR_STEPS[clamped];
+
+    this.tourStepLabelEl.textContent = `Step ${clamped + 1} of ${TOUR_STEPS.length}`;
+    this.tourProgressFillEl.style.width = `${((clamped + 1) / TOUR_STEPS.length) * 100}%`;
+    this.tourTitleEl.textContent = step.title;
+    this.tourBodyEl.textContent = step.body;
+    this.tourBackBtn.disabled = clamped === 0;
+    this.tourNextBtn.textContent = clamped === TOUR_STEPS.length - 1 ? 'Finish Tour' : 'Next';
+
+    if (step.stopKey) {
+      const stop = CURATED_STOPS.find((s) => s.key === step.stopKey);
+      if (stop && store.get().activeObject.id !== stop.objectId) {
+        store.selectObject(resolveCuratedObject(stop));
+      }
+    }
+
+    this.selectLayer(step.layer);
+    this.activeCamera = step.camera;
+    this.syncCameraButtons();
+    this.actions.onCameraPreset(step.camera);
+
+    if (step.shootBeam) {
+      this.shootStarlightBeam();
+    }
+  }
+
+  shootStarlightBeam(): void {
+    const preset = BEAM_PRESETS[this.beamStepIndex % BEAM_PRESETS.length];
+    this.beamStepIndex += 1;
+
+    if (!store.get().layers.sightline) {
+      store.updateLayers({ sightline: true });
+    }
+    store.updateRay({
+      impactB: preset.impactB,
+      azimuthDeg: preset.azimuthDeg,
+      inclinationDeg: preset.inclinationDeg,
+    });
+    this.actions.onShootBeam();
+
+    this.beamCardOpen = true;
+    this.beamCardEl.hidden = false;
+    this.refreshBeamReadout();
+    window.setTimeout(() => this.refreshBeamReadout(), 260);
+  }
+
+  private refreshBeamReadout(): void {
+    const state = store.get();
+    const obj = state.activeObject;
+    const halfBox = obj.boxSize * 0.5;
+    const impactPhys = Math.max(0.01, state.ray.impactB * halfBox);
+    const impactLy = unitToLightYears(impactPhys, obj.unit);
+    const pathLy = unitToLightYears(obj.boxSize, obj.unit);
+    const impactSpan = formatPhysicalSpan(impactPhys, obj.unit);
+
+    const spectra = this.actions.getActiveSpectra();
+    const detected = new Set<string>();
+    let hasHotIon = false;
+    let hasCoolIon = false;
+
+    for (const sp of spectra) {
+      if (!Number.isFinite(sp.logNTotal) || sp.logNTotal < 11.8) continue;
+      const ionPrefix = sp.ionId.split('_')[0];
+      const plain = ELEMENT_PLAIN_NAME[ionPrefix];
+      if (plain) detected.add(plain);
+      if (ionPrefix === 'OVI' || ionPrefix === 'OVII' || ionPrefix === 'OVIII' || ionPrefix === 'FeXVII') {
+        hasHotIon = true;
+      }
+      if (ionPrefix === 'HI' || ionPrefix === 'MgII' || ionPrefix === 'SiII' || ionPrefix === 'CII') {
+        hasCoolIon = true;
+      }
+    }
+
+    if (detected.size === 0) {
+      detected.add('Hydrogen');
+      detected.add('Oxygen');
+      if (obj.scale !== 'IGM') detected.add('Carbon');
+      if (obj.scale === 'CGM' || obj.scale === 'ISM') detected.add('Magnesium');
+    }
+
+    const stop = findStopForObject(obj);
+    const friendlyName = stop ? stop.title : obj.name;
+    this.beamSummaryEl.textContent = `Your starlight beam traveled ${formatLightYears(pathLy)}, grazing ${formatLightYears(impactLy)} (${impactSpan}) from the heart of ${friendlyName}.`;
+
+    if (obj.scale === 'ICM') {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Blazing 30 to 60 million K cluster plasma glowing brightly in X-rays.';
+    } else if (obj.scale === 'IGM') {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Diffuse 10,000 to 100,000 K intergalactic filaments spanning cosmic voids.';
+    } else if (obj.scale === 'ISM') {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Cold star-forming knots (~100 to 10,000 K) next to million-degree supernova bubbles.';
+    } else if (hasCoolIon && hasHotIon) {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Cool 15,000 K star-forming clouds woven through a 1.2 million K glowing halo.';
+    } else if (hasHotIon) {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Thin 1 to 2 million K coronal halo heated by gravity and galactic winds.';
+    } else {
+      this.beamTempEl.textContent =
+        'Gas Clouds: Warm 10,000 to 50,000 K hydrogen and metal-enriched streams circling the disk.';
+    }
+
+    this.beamElementsEl.innerHTML = Array.from(detected)
+      .slice(0, 5)
+      .map((el) => `<span class="exp-el-chip">${escapeHtml(el)}</span>`)
+      .join('');
+  }
+
+  private sync(state: StudioState): void {
+    const obj = state.activeObject;
+    const stop = findStopForObject(obj);
+    const fallback = buildFallbackStory(obj);
+
+    const spanLy = unitToLightYears(obj.boxSize, obj.unit);
+    const spanPhys = formatPhysicalSpan(obj.boxSize, obj.unit);
+    const shortLy =
+      spanLy >= 1e6
+        ? `${(spanLy / 1e6).toFixed(spanLy >= 1e7 ? 0 : 1)}M ly across`
+        : `${Math.round(spanLy).toLocaleString()} ly across`;
+
+    this.pickerTitleEl.textContent = stop ? stop.title : fallback.title;
+    this.pickerSubEl.textContent = `${stop ? stop.subtitle : obj.suite} | ${shortLy}`;
+
+    this.storyTagEl.textContent = stop ? stop.environmentTag : fallback.tag;
+    this.storyHeadingEl.textContent = stop ? stop.title : fallback.title;
+    this.storyTextEl.textContent = stop ? stop.story : fallback.story;
+    this.scaleLyEl.textContent = formatLightYears(spanLy);
+    this.scaleKpcEl.textContent = spanPhys;
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
+      const isCurrent = Boolean(stop && btn.dataset.expStop === stop.key);
+      btn.classList.toggle('active', isCurrent);
+      btn.setAttribute('aria-selected', String(isCurrent));
+    });
+
+    this.orbitBtn.classList.toggle('active', state.autoOrbit);
+    this.orbitBtn.setAttribute('aria-pressed', String(state.autoOrbit));
+  }
+}
