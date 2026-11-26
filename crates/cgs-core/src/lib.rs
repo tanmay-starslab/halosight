@@ -51,6 +51,7 @@ pub mod multisim_compare;
 pub mod nebular_sed;
 pub mod obs_benchmarks;
 pub mod outflows;
+pub mod perf_accel;
 pub mod phase_space;
 pub mod profiles;
 pub mod projections;
@@ -297,6 +298,14 @@ pub use outflows::{
     ObsOutflowGalaxyPoint, OutflowAnalysisRequest, OutflowBenchmarksBundle, OutflowDemoPreset,
     OutflowScalingSeries, OutflowsAnalysisResult, RadialLoadingBin, ScalingCurvePoint,
     ThermalPhase3, ThermalPhase4, ALL_DTB_IONS,
+};
+pub use perf_accel::{
+    brute_force_column_projection, brute_force_ray_query, clamp_benchmark_cells,
+    fft1d_radix2_inplace, inspect_hdf5_streaming_plan, morton3d_decode, morton3d_encode,
+    morton3d_from_pos, ray_aabb_hit, rayon_thread_count, run_engine_benchmark, ApiFamily,
+    BenchmarkReport, BenchmarkStage, BvhNode, EndpointFamilyLatency, EndpointLatencyTracker,
+    FieldRamPlan, Hdf5StreamingPlan, MortonBvhIndex, StreamingPlanRequest, DEFAULT_BVH_LEAF_SIZE,
+    MAX_BENCHMARK_CELLS, MIN_BENCHMARK_CELLS, MORTON3D_MAX_COORD,
 };
 pub use phase_space::{
     analyze_phase_space, build_nfw_caustic_curve, build_rhee17_zone_polygons,

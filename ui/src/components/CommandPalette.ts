@@ -137,6 +137,7 @@ export interface CommandPaletteActions {
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
+  onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -534,6 +535,15 @@ export class CommandPalette {
       'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
       31,
       () => this.extraActions.onOpenLyaMcrt?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Performance & Memory Profiler Studio',
+      'Live RSS & Rayon telemetry, p50/p95 latency waterfall, Morton BVH benchmarks & streaming HDF5 planner',
+      'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
+      31,
+      () => this.extraActions.onOpenPerfProfiler?.(),
     );
     this.pushItem(
       items,

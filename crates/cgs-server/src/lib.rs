@@ -23,6 +23,7 @@ pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod outflows_api;
+pub mod perf_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
@@ -255,6 +256,7 @@ pub struct AppState {
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
     pub counters: Arc<RwLock<PerfCounters>>,
+    pub latency_tracker: Arc<cgs_core::perf_accel::EndpointLatencyTracker>,
     pub stats_cache: StatsCache,
     pub started_at: Instant,
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
@@ -301,6 +303,7 @@ impl AppState {
                 OBJECT_CACHE_TTL,
             ))),
             counters: Arc::new(RwLock::new(PerfCounters::default())),
+            latency_tracker: Arc::new(cgs_core::perf_accel::EndpointLatencyTracker::new()),
             stats_cache: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             telemetry_cache: Arc::new(RwLock::new(None)),
@@ -638,6 +641,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/chat/status", get(chat::chat_status_handler))
         .route("/api/check-update", get(check_update_handler))
         .route("/api/telemetry", get(telemetry_handler))
+        .route("/api/perf/telemetry", get(perf_api::perf_telemetry_handler))
+        .route("/api/perf/benchmark", post(perf_api::perf_benchmark_handler))
+        .route("/api/perf/hdf5-plan", post(perf_api::perf_hdf5_plan_handler))
         .route("/api/stats", get(stats_handler))
         .route("/api/cache/clear", post(cache_clear_handler))
         .route("/api/cloudy/models", get(cloudy_models_handler))
@@ -1015,6 +1021,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/portals/{*path}", get(portals_asset_handler))
         .route("/ws/telemetry", get(ws_telemetry_handler))
         .route("/ws/live", get(live_rpc::ws_live_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            perf_api::latency_tracking_middleware,
+        ))
         .with_state(state);
 
     let router = if ui_dir.exists() {

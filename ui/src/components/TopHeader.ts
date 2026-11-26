@@ -69,6 +69,7 @@ export interface TopHeaderActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onOpenIonZoom?: () => void;
@@ -471,6 +472,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-perf-profiler">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Performance &amp; Memory Profiler Studio</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
@@ -1269,6 +1273,9 @@ export class TopHeader {
         break;
       case 'open-lya-mcrt':
         this.actions.onOpenLyaMcrt?.();
+        break;
+      case 'open-perf-profiler':
+        this.actions.onOpenPerfProfiler?.();
         break;
       case 'open-archive-collector':
         this.actions.onOpenArchiveCollector?.();
