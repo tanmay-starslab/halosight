@@ -133,6 +133,8 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
   onOpenArchiveCollector?: () => void;
   onToggleSightlineFinder?: () => void;
@@ -540,6 +542,33 @@ export class CommandPalette {
       'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
+      'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
+      32,
+      () => this.extraActions.onOpenMacroRecorder?.('ipynb'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Macro Pipeline as Python (.py) Script',
+      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'python script export py cgs_client macro pipeline reproducible',
+      30,
+      () => this.extraActions.onOpenMacroRecorder?.('python'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Macro Recording (Start / Stop)',
+      'Start or stop background tracing of studio actions into the Python & Jupyter pipeline',
+      'macro record rec start stop toggle trace pipeline',
+      30,
+      () => this.extraActions.onToggleMacroRecording?.(),
     );
     this.pushItem(
       items,

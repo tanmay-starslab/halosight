@@ -26,6 +26,10 @@ import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
 import { LyaMcrtModal } from './components/LyaMcrtModal';
+import {
+  MacroRecorderModal,
+  type MacroPreviewTabId,
+} from './components/MacroRecorderModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
@@ -87,6 +91,7 @@ import {
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
+import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { settingsStore } from './state/settings';
 import { store } from './state/store';
@@ -928,6 +933,8 @@ function bootstrap(): void {
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
   let openArchiveCollector = (): void => {};
+  let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
+  let toggleMacroRecording = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -992,6 +999,7 @@ function bootstrap(): void {
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenArchiveCollector: () => openArchiveCollector(),
+    onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onSetUiMode: (mode) => setUiMode(mode),
   });
 
@@ -1390,6 +1398,83 @@ function bootstrap(): void {
       getShareableUrl: () => store.getShareableUrl(),
     }),
     onImportSession: handleImportSession,
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+
+  const replayMacroStep = async (step: MacroStep): Promise<void> => {
+    const k = step.kind;
+    const st = store.get();
+    switch (k.type) {
+      case 'load_snapshot': {
+        const allObjs = [...st.nativeSnapshots, ...CATALOG_OBJECTS];
+        const found = k.object_id
+          ? (allObjs.find((o) => o.id === k.object_id) ??
+            allObjs.find((o) => o.id.toLowerCase() === k.object_id!.toLowerCase()))
+          : k.scale
+            ? allObjs.find((o) => o.scale === k.scale)
+            : undefined;
+        if (found) {
+          store.selectObject(found);
+        }
+        break;
+      }
+      case 'set_camera': {
+        if (
+          k.preset === 'face-on' ||
+          k.preset === 'edge-on' ||
+          k.preset === 'iso' ||
+          k.preset === 'reset'
+        ) {
+          viewport.setCameraPreset(k.preset as CameraPreset);
+        }
+        break;
+      }
+      case 'set_rendering': {
+        const renderMode =
+          k.render_mode === 'absorption' ||
+          k.render_mode === 'emission' ||
+          k.render_mode === 'volume' ||
+          k.render_mode === 'slice'
+            ? k.render_mode
+            : st.renderMode;
+        store.patch({
+          renderMode,
+          activeField: k.field as FieldId,
+          ...(k.emission_line
+            ? { activeEmissionLine: k.emission_line as EmissionLineId }
+            : {}),
+        });
+        if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
+          store.updateTransfer({
+            ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
+            ...(typeof k.density_gain === 'number' ? { densityGain: k.density_gain } : {}),
+            ...(typeof k.gamma === 'number' ? { gamma: k.gamma } : {}),
+          });
+        }
+        break;
+      }
+      case 'cast_sightline': {
+        const obj = store.get().activeObject;
+        const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
+        const impactB = Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc));
+        store.updateRay({
+          impactB,
+          azimuthDeg: k.azimuth_deg,
+          inclinationDeg: k.inclination_deg,
+        });
+        store.updateSpectraControls({
+          rUV: k.resolving_power,
+          snr: k.snr,
+        });
+        break;
+      }
+      default:
+        break;
+    }
+  };
+
+  const macroRecorderModal = new MacroRecorderModal({
+    onReplayStep: replayMacroStep,
     onNotify: (msg, sub) => showToast(msg, sub),
   });
 
@@ -2299,6 +2384,12 @@ function bootstrap(): void {
     close: (opts) => archiveCollectorModal.close(opts),
   });
   modalManager.register({
+    id: 'macroRecorder',
+    el: macroRecorderModal.el,
+    isOpen: () => macroRecorderModal.isOpen(),
+    close: (opts) => macroRecorderModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2421,6 +2512,74 @@ function bootstrap(): void {
     modalManager.open('archiveCollector', () => archiveCollectorModal.open());
   };
 
+  openMacroRecorder = (tab?: MacroPreviewTabId) => {
+    modalManager.open('macroRecorder', () => macroRecorderModal.open(tab));
+  };
+
+  toggleMacroRecording = () => {
+    const obj = store.get().activeObject;
+    const summary = `${obj.name} (${obj.scale}, z = ${obj.redshift.toFixed(2)})`;
+    const active = macroStore.toggleRecording(summary);
+    uisfx.play(active ? 'toggle-on' : 'toggle-off');
+    showToast(
+      active ? 'Macro recording active' : 'Macro recording paused',
+      active
+        ? 'GUI actions are traced into your Python & .ipynb pipeline'
+        : `${macroStore.get().steps.filter((s) => s.enabled).length} steps captured`,
+    );
+  };
+
+  // Non-blocking background studio action tracer for Wave 46A Macro Recorder
+  store.subscribe((state, changed) => {
+    const obj = state.activeObject;
+    if (changed.has('activeObject')) {
+      macroStore.setActiveObjectSummary(`${obj.name} (${obj.scale}, z = ${obj.redshift.toFixed(2)})`);
+    }
+    if (!macroStore.get().isRecording) return;
+    if (changed.has('activeObject')) {
+      macroStore.recordStep(`Select ${obj.name}`, {
+        type: 'load_snapshot',
+        object_id: obj.id,
+        path: obj.hdf5Path ?? null,
+        scale: obj.scale,
+        suite: obj.suite,
+        redshift: obj.redshift,
+      });
+    }
+    if (
+      changed.has('activeField') ||
+      changed.has('renderMode') ||
+      changed.has('activeEmissionLine') ||
+      changed.has('transfer')
+    ) {
+      macroStore.recordStep(`Render ${state.activeField} (${state.renderMode})`, {
+        type: 'set_rendering',
+        render_mode: state.renderMode,
+        field: state.activeField,
+        colormap: state.transfer.colormap,
+        density_gain: state.transfer.densityGain,
+        gamma: state.transfer.gamma,
+        emission_line: state.renderMode === 'emission' ? state.activeEmissionLine : null,
+      });
+    }
+    if (changed.has('ray') || changed.has('spectraControls')) {
+      const halfBoxKpc = obj.boxSize * 0.5 * unitToKpcFactor(obj.unit);
+      const impactKpc = Number(Math.max(0.5, state.ray.impactB * halfBoxKpc).toFixed(2));
+      const activeSpecs = spectra.getActiveSpectra();
+      const primaryIon = activeSpecs[0]?.ionId ?? 'OVI';
+      macroStore.recordStep(`Cast Sightline (${primaryIon}, b = ${impactKpc} kpc)`, {
+        type: 'cast_sightline',
+        object_id: obj.id,
+        impact_kpc: impactKpc,
+        azimuth_deg: Number(state.ray.azimuthDeg.toFixed(1)),
+        inclination_deg: Number(state.ray.inclinationDeg.toFixed(1)),
+        ion: primaryIon,
+        resolving_power: state.spectraControls.rUV,
+        snr: state.spectraControls.snr,
+        redshift: obj.redshift,
+      });
+    }
+  });
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
     modalManager.open('explainer', () => explainerModal.open(initialCase));
   };
@@ -3040,6 +3199,8 @@ function bootstrap(): void {
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenArchiveCollector: () => openArchiveCollector(),
+      onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
+      onToggleMacroRecording: () => toggleMacroRecording(),
       onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3344,6 +3505,7 @@ function bootstrap(): void {
     chemEvoModal.el,
     remoteComputeModal.el,
     archiveCollectorModal.el,
+    macroRecorderModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
