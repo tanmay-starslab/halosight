@@ -59,6 +59,7 @@ export interface TopHeaderActions {
   onOpenJwstAlma?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenIonZoom?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -254,139 +255,164 @@ export class TopHeader {
             <button
               class="menu-trigger"
               data-menu="window"
-              data-tip-title="Window Menu"
-              data-tip="Jump across cosmic scales, open specialized astrophysics labs, and switch workspace layouts."
+              data-tip-title="Labs &amp; Window Menu"
+              data-tip="Launch all 18 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
-            >Window</button>
-            <div class="menu-dropdown" data-dropdown="window" role="menu">
-              <button class="menu-option" role="menuitem" data-cmd="scale-ism">
-                <span>Jump to ISM (6)</span>
-                <span class="menu-check" data-scale-check="ISM"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="scale-cgm">
-                <span>Jump to CGM (507)</span>
-                <span class="menu-check" data-scale-check="CGM"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="scale-icm">
-                <span>Jump to ICM (382)</span>
-                <span class="menu-check" data-scale-check="ICM"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="scale-igm">
-                <span>Jump to IGM (6)</span>
-                <span class="menu-check" data-scale-check="IGM"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
-                <span>Open Simulation…</span>
-                <span class="menu-kbd">⌘O</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer">
-                <span>Catalog Scaling Explorer</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-disk-ism">
-                <span>${formatMathHtml('Disk Kinematics & HI/H2 Lab')}</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
-                <span>Cosmic History &amp; Merger Tree</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-ifu-viewer">
-                <span>3D FITS IFU Moment-Map Viewer</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-morph-env">
-                <span>Optical Morphology, UVJ &amp; Cosmic Web</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-multimessenger">
-                <span>Multi-Messenger &amp; X-Ray Studio</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-shocks-cavities">
-                <span>Shocks, Jellyfish &amp; X-Ray Cavities</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-timeseries">
-                <span>Multi-Epoch Time-Series &amp; Movie Studio</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
-                <span>Radio &amp; HI 21 cm Observatory</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-multisim-compare">
-                <span>Multi-Sim Comparison Studio</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
-                <span>Voigt &amp; AOD Fitting Lab</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
-                <span>Virtual Observatory (VOTable / SAMP / BibTeX)</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
-                <span>Gravitational Lensing &amp; Phase-Space Lab</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-jwst-alma">
-                <span>JWST &amp; ALMA Nebular / SED Observatory</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-outflows-lab">
-                <span>Galactic Outflows &amp; Winds Lab</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
-                <span>Remote SSH &amp; HPC Cluster Compute…</span>
-              </button>
-              <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="layout-split">
-                <span>Split 3D + Spectra</span>
-                <span class="menu-meta">
-                  <span class="menu-check" data-layout-check="split"></span>
-                  <span class="menu-kbd">Alt+1</span>
-                </span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="layout-3d">
-                <span>3D Focus</span>
-                <span class="menu-meta">
-                  <span class="menu-check" data-layout-check="3d"></span>
-                  <span class="menu-kbd">Alt+2</span>
-                </span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="layout-spectra">
-                <span>Spectra Focus</span>
-                <span class="menu-meta">
-                  <span class="menu-check" data-layout-check="spectra"></span>
-                  <span class="menu-kbd">Alt+3</span>
-                </span>
-              </button>
-              <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="preset-spectroscopy-lab">
-                <span>Preset: Spectroscopy Lab</span>
-                <span class="menu-check" data-preset-check="spectroscopy-lab"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="preset-cluster-icm-xray">
-                <span>Preset: Cluster ICM / X-Ray</span>
-                <span class="menu-check" data-preset-check="cluster-icm-xray"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="preset-catalog-explorer">
-                <span>Preset: Catalog Explorer</span>
-                <span class="menu-check" data-preset-check="catalog-explorer"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="preset-3d-presentation">
-                <span>Preset: 3D Presentation</span>
-                <span class="menu-check" data-preset-check="3d-presentation"></span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="preset-save-current">
-                <span>Save Current Layout…</span>
-              </button>
-              <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="open-figure-composer">
-                <span>Publication Figure Composer…</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="undo-nav">
-                <span>Undo View / Navigation</span>
-                <span class="menu-kbd">⌘Z</span>
-              </button>
-              <button class="menu-option" role="menuitem" data-cmd="redo-nav">
-                <span>Redo View / Navigation</span>
-                <span class="menu-kbd">⇧⌘Z</span>
-              </button>
-              <div class="menu-divider"></div>
-              <button class="menu-option" role="menuitem" data-cmd="open-palette">
-                <span>Command Palette</span>
-                <span class="menu-kbd">⌘K</span>
-              </button>
+            >Labs</button>
+            <div class="menu-dropdown menu-dropdown-labs" data-dropdown="window" role="menu">
+              <div class="menu-labs-strip">
+                <div class="menu-strip-group" role="group" aria-label="Jump to cosmic scale">
+                  <span class="menu-strip-label">Scale</span>
+                  <button class="menu-chip" role="menuitem" data-cmd="scale-ism">
+                    <span>ISM</span><span class="menu-chip-count">6</span><span class="menu-check menu-chip-check" data-scale-check="ISM"></span>
+                  </button>
+                  <button class="menu-chip" role="menuitem" data-cmd="scale-cgm">
+                    <span>CGM</span><span class="menu-chip-count">507</span><span class="menu-check menu-chip-check" data-scale-check="CGM"></span>
+                  </button>
+                  <button class="menu-chip" role="menuitem" data-cmd="scale-icm">
+                    <span>ICM</span><span class="menu-chip-count">382</span><span class="menu-check menu-chip-check" data-scale-check="ICM"></span>
+                  </button>
+                  <button class="menu-chip" role="menuitem" data-cmd="scale-igm">
+                    <span>IGM</span><span class="menu-chip-count">6</span><span class="menu-check menu-chip-check" data-scale-check="IGM"></span>
+                  </button>
+                </div>
+                <div class="menu-strip-sep" aria-hidden="true"></div>
+                <div class="menu-strip-group" role="group" aria-label="Workspace layout">
+                  <span class="menu-strip-label">Layout</span>
+                  <button class="menu-chip" role="menuitem" data-cmd="layout-split" title="Split 3D + Spectra (Alt+1)">
+                    <span>Split</span><span class="menu-check menu-chip-check" data-layout-check="split"></span>
+                  </button>
+                  <button class="menu-chip" role="menuitem" data-cmd="layout-3d" title="3D Focus (Alt+2)">
+                    <span>3D</span><span class="menu-check menu-chip-check" data-layout-check="3d"></span>
+                  </button>
+                  <button class="menu-chip" role="menuitem" data-cmd="layout-spectra" title="Spectra Focus (Alt+3)">
+                    <span>Spectra</span><span class="menu-check menu-chip-check" data-layout-check="spectra"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="menu-labs-grid">
+                <div class="menu-labs-col">
+                  <div class="menu-cat-group" role="group" aria-label="Spectroscopy and Fitting">
+                    <div class="menu-cat-head">Spectroscopy &amp; Fitting</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ion-zoom">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Ion Zoom &amp; Multi-Component Analysis</span></span>
+                      <span class="menu-kbd">↵</span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>3D FITS IFU Viewer</span></span>
+                    </button>
+                  </div>
+
+                  <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
+                    <div class="menu-cat-head">ISM, Disks &amp; Multi-Messenger</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-disk-ism">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Disk / ISM &amp; HI–H<sub>2</sub> Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-jwst-alma">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('jwst-prism', 13)}</span><span>JWST / ALMA Nebular &amp; SED Observatory</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
+                    </button>
+                  </div>
+
+                  <div class="menu-cat-group" role="group" aria-label="Comparison, Brushing and Movies">
+                    <div class="menu-cat-head">Comparison, Brushing &amp; Movies</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multisim-compare">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('compare', 13)}</span><span>Multi-Sim Comparison Studio</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-timeseries">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('timeseries', 13)}</span><span>Time-Series &amp; Subbox Movie Studio</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-scaling-explorer">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Scaling Relations Explorer</span></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="menu-labs-col">
+                  <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
+                    <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-shocks-cavities">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>3D Shocks, RPS &amp; X-Ray Cavities</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-morph-env">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Morphology &amp; Cosmic Web</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
+                    </button>
+                  </div>
+
+                  <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
+                    <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-vo-interop">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Virtual Observatory (VOTable / SAMP / BibTeX)</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-figure-composer">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Publication Figure Composer</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-settings">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('settings', 13)}</span><span>Studio Settings</span></span>
+                      <span class="menu-kbd">⌘,</span>
+                    </button>
+                  </div>
+
+                  <div class="menu-cat-group menu-presets-group" role="group" aria-label="Workspace Presets">
+                    <div class="menu-cat-head">Workspace Presets</div>
+                    <div class="menu-preset-pills">
+                      <button class="menu-chip" role="menuitem" data-cmd="preset-spectroscopy-lab">
+                        <span>Spectroscopy</span><span class="menu-check menu-chip-check" data-preset-check="spectroscopy-lab"></span>
+                      </button>
+                      <button class="menu-chip" role="menuitem" data-cmd="preset-cluster-icm-xray">
+                        <span>Cluster X-Ray</span><span class="menu-check menu-chip-check" data-preset-check="cluster-icm-xray"></span>
+                      </button>
+                      <button class="menu-chip" role="menuitem" data-cmd="preset-catalog-explorer">
+                        <span>Catalog</span><span class="menu-check menu-chip-check" data-preset-check="catalog-explorer"></span>
+                      </button>
+                      <button class="menu-chip" role="menuitem" data-cmd="preset-3d-presentation">
+                        <span>3D Stage</span><span class="menu-check menu-chip-check" data-preset-check="3d-presentation"></span>
+                      </button>
+                      <button class="menu-chip" role="menuitem" data-cmd="preset-save-current">
+                        <span>Save Layout…</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="menu-labs-footer">
+                <button class="menu-footer-btn" role="menuitem" data-cmd="open-hdf5">
+                  <span>Open Sim…</span><span class="menu-kbd">⌘O</span>
+                </button>
+                <button class="menu-footer-btn" role="menuitem" data-cmd="undo-nav">
+                  <span>Undo</span><span class="menu-kbd">⌘Z</span>
+                </button>
+                <button class="menu-footer-btn" role="menuitem" data-cmd="redo-nav">
+                  <span>Redo</span><span class="menu-kbd">⇧⌘Z</span>
+                </button>
+                <button class="menu-footer-btn menu-footer-btn-right" role="menuitem" data-cmd="open-palette">
+                  <span>Command Palette</span><span class="menu-kbd">⌘K</span>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -998,6 +1024,24 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-ion-zoom':
+        uisfx.play('popover-open');
+        if (this.actions.onOpenIonZoom) {
+          this.actions.onOpenIonZoom();
+        } else {
+          if (st.layoutMode === '3d') {
+            store.patch({ layoutMode: 'split' });
+          }
+          const spectraTab = document.querySelector<HTMLButtonElement>('.pane-tab[data-tab="spectra"]');
+          if (spectraTab && !spectraTab.classList.contains('active')) {
+            spectraTab.click();
+          }
+          window.requestAnimationFrame(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>('.spectra-canvas');
+            canvas?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          });
+        }
         break;
       case 'open-vo-interop':
         this.actions.onOpenVoInterop?.('votable');
