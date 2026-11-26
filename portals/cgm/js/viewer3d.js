@@ -573,7 +573,7 @@ async function create(app, opts = {}) {
     <div class="v3d-tr"><button type="button" id="v3-ctl-toggle" aria-expanded="true" aria-controls="v3-ctl" data-tip="Show or hide the 3D settings">Controls</button><button type="button" id="v3-fs-exit" data-tip="Back to the page (Esc)">Exit fullscreen</button></div>
     <div class="v3d-ov v3d-scale" aria-hidden="true"><i></i><span>100 kpc</span></div>
     <div class="v3d-ov v3d-leg" hidden><div class="ttl"></div><div class="bar"></div><div class="ticks"></div><div class="ends" hidden><span></span><span></span></div><div class="st" hidden><i></i><span></span></div><div class="off" hidden>stars off (Layers)</div><div class="gd" hidden></div></div>
-    <div class="v3d-ov v3d-lines" aria-hidden="true"><span><i style="border-color:var(--lib-line)"></i>library</span><span><i style="border-color:var(--s-accent)"></i>generated</span><span><i style="border-color:var(--s-fit)"></i>custom</span><span><i class="sel" style="border-color:var(--s-ink)"></i>selected</span></div>
+    <div class="v3d-ov v3d-lines" aria-hidden="true"><span><i style="border-color:var(--lib-line)"></i>library</span><span><i style="border-color:var(--s-accent)"></i>generated</span><span><i style="border-color:var(--s-fit)"></i>custom</span><span><i class="sel" style="border-color:var(--s-ink)"></i>selected</span><div class="v3d-doppler-leg" id="v3-doppler-leg" hidden><div class="v3d-doppler-bar"></div><div class="v3d-doppler-ticks"><span class="v3d-doppler-lo">−250</span><span class="v3d-doppler-mid">v<sub>los</sub> [km/s]</span><span class="v3d-doppler-hi">+250</span></div></div></div>
     <div class="v3d-tt" aria-hidden="true"><span class="f"></span><span>3D</span></div>
     <button type="button" class="v3d-id" id="v3-id" data-testid="v3d-id" aria-controls="pop-licence" aria-expanded="false" aria-haspopup="dialog" data-tip="Data and credits" hidden><span class="s"></span><span class="g"></span><span class="z"></span></button></div>
     <div class="v3d-save-pop" id="v3-save-pop" role="dialog" aria-label="Save 3D view" hidden>
@@ -881,7 +881,7 @@ vec3 starAt(vec3 p, int l) {`)
   /* ---- sightlines: one LineSegments with per-vertex alpha ---- */
   const lineMat = new T.LineBasicMaterial({vertexColors: true, transparent: true, depthTest: false, depthWrite: false});
   const lines = new T.LineSegments(new T.BufferGeometry(), lineMat); lines.renderOrder = 3; scene.add(lines);
-  let LINE_IDS = [], LINE_P = [], linesMode = "selected", selId = null, nNoEnds = 0;
+  let LINE_IDS = [], LINE_P = [], linesMode = "selected", selId = null, nNoEnds = 0, selSuppressed = false;
   const selGroup = new T.Group(); scene.add(selGroup);
   /* tune1: the selected sightline is a fixed-width screen-space ribbon (SEL_PX CSS px) plus round end dots, not a
      world-space tube, so it never swells into a bar when it passes near the camera or through the view centre */
@@ -945,9 +945,15 @@ vec3 starAt(vec3 p, int l) {`)
       const dg = new T.BufferGeometry(); dg.setAttribute("position", new T.BufferAttribute(new Float32Array([a.x, a.y, a.z, b.x, b.y, b.z]), 3));
       dg.setAttribute("size", new T.BufferAttribute(new Float32Array([0.8, 1.3]), 1));      // start dot smaller than the end dot
       const dots = new T.Points(dg, dotMat); dots.frustumCulled = false; selGroup.add(rib, dots); }
-    selGroup.visible = linesMode !== "none" && !noDataMsg;
+    selGroup.visible = linesMode !== "none" && !noDataMsg && !selSuppressed;
     if (changed && linesMode === "selected") { refreshLines(); return; }
     selGroup.children.forEach(c => (c.renderOrder = 4)); aria(); render();
+    viewer?.hooks?.onSelect?.(selId, e || null);
+  }
+  function setSelectedRaySuppressed(suppressed) {
+    selSuppressed = !!suppressed;
+    selGroup.visible = linesMode !== "none" && !noDataMsg && !selSuppressed;
+    render();
   }
 
   /* ---- state ---- */
@@ -1141,7 +1147,25 @@ vec3 starAt(vec3 p, int l) {`)
     if (!cmpPreloadingVel && !isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
     const r = {n: rs[0].n, kind: "vel", data: packVelocity(rs[0].data, rs[1].data, rs[2].data)};
     const tex = makeTex(r); uploadTex3D(tex, r.data, r.n, true);
-    const it = {tex, bytes: r.data.length, used: performance.now(), format: rs.map(x => x.format).join(","), ms: Math.max(...rs.map(x => x.ms))};
+    let subVel = null, subVelM = 0;
+    try {
+      const n0 = r.n, step = Math.max(1, n0 >> 6), m = Math.max(1, Math.floor(n0 / step));
+      const buf = new Uint8Array(m * m * m * 4);
+      let o = 0;
+      for (let z = 0; z < m; z++) {
+        const iz = Math.min(n0 - 1, z * step);
+        for (let y = 0; y < m; y++) {
+          const iy = Math.min(n0 - 1, y * step);
+          for (let x = 0; x < m; x++) {
+            const ix = Math.min(n0 - 1, x * step);
+            const src = (ix + n0 * (iy + n0 * iz)) * 4;
+            buf[o++] = r.data[src]; buf[o++] = r.data[src + 1]; buf[o++] = r.data[src + 2]; buf[o++] = r.data[src + 3];
+          }
+        }
+      }
+      subVel = buf; subVelM = m;
+    } catch { /* optional fallback sampling cache */ }
+    const it = {tex, bytes: r.data.length, used: performance.now(), format: rs.map(x => x.format).join(","), ms: Math.max(...rs.map(x => x.ms)), subVel, subVelM};
     TEX.set(key, it); stats.loads = (stats.loads || []).concat([{key, format: it.format, ms: Math.round(it.ms), decodeMs: 0, smoothed: 0}]);
     evict(); return it;
   }
@@ -2308,7 +2332,8 @@ vec3 starAt(vec3 p, int l) {`)
   controls.addEventListener("end", () => syncPivot(true));
   function setLines(m) { if (!["selected", "showcase", "all", "none"].includes(m)) return; linesMode = m; q("#v3-lines").value = m;
     const key = el.querySelector(".v3d-lines"); if (key) key.hidden = m === "none";   // no lines drawn: no line key
-    refreshLines(); }
+    refreshLines();
+    viewer?.hooks?.onLinesChanged?.(m); }
 
   const onSel = ev => { select(ev.detail?.id); syncPivot(); }, onCat = () => refreshLines();
   addEventListener("tng:select", onSel); addEventListener("tng:catalog", onCat);
@@ -2696,9 +2721,96 @@ vec3 starAt(vec3 p, int l) {`)
     };
   }
 
+  function sampleRayVelocityProfile(p0, p1, nSamples = 72) {
+    if (!Array.isArray(p0) || !Array.isArray(p1) || p0.length !== 3 || p1.length !== 3) return null;
+    const aD = toDisk(V3(p0)), bD = toDisk(V3(p1));
+    const dx = bD[0] - aD[0], dy = bD[1] - aD[1], dz = bD[2] - aD[2];
+    const len = Math.hypot(dx, dy, dz);
+    if (!(len > 1e-6)) return null;
+    const dir = [dx / len, dy / len, dz / len];
+
+    const nCubes = ["L1", "L0"].map(L => {
+      const fk = fld("nH") ? "nH" : species;
+      const it = fk ? TEX.get(keyOf("gas", fk, L)) : null;
+      const m = (manifest?.levels?.[L]?.n || 256) >> 1;
+      const fMeta = fk ? fld(fk) : null;
+      return it?.sub && it.sub.length === m * m * m
+        ? {data: it.sub, m, half: half(L), vmin: fMeta?.vmin ?? -6, vmax: fMeta?.vmax ?? 1}
+        : null;
+    }).filter(Boolean);
+
+    const vCubes = ["L1", "L0"].map(L => {
+      const it = TEX.get(keyOf("vel", "", L));
+      return it?.subVel && it.subVelM > 0
+        ? {data: it.subVel, m: it.subVelM, half: half(L), V: VELI?.V || 1000}
+        : null;
+    }).filter(Boolean);
+
+    const n = Math.max(16, Math.min(160, Math.round(nSamples)));
+    const raw = [];
+    let maxLogNh = -99;
+    const r200 = Math.max(10, Number(frame?.R200c) || 200);
+
+    for (let i = 0; i < n; i++) {
+      const sFrac = i / (n - 1);
+      const px = aD[0] + dx * sFrac, py = aD[1] + dy * sFrac, pz = aD[2] + dz * sFrac;
+      let logNh = -4.6;
+      const nc = nCubes.find(c => Math.abs(px) <= c.half && Math.abs(py) <= c.half && Math.abs(pz) <= c.half) || nCubes[nCubes.length - 1];
+      if (nc) {
+        const f = nc.m / (2 * nc.half);
+        const ix = Math.max(0, Math.min(nc.m - 1, Math.floor((px + nc.half) * f)));
+        const iy = Math.max(0, Math.min(nc.m - 1, Math.floor((py + nc.half) * f)));
+        const iz = Math.max(0, Math.min(nc.m - 1, Math.floor((pz + nc.half) * f)));
+        const q = nc.data[ix + nc.m * (iy + nc.m * iz)];
+        if (q > 0) logNh = nc.vmin + ((q - 1) / 254) * (nc.vmax - nc.vmin);
+      } else {
+        const r3 = Math.hypot(px, py, pz) / r200;
+        logNh = -2.2 - 1.55 * Math.log10(1 + (r3 / 0.16) ** 2);
+      }
+      if (logNh > maxLogNh) maxLogNh = logNh;
+
+      let vLos = NaN;
+      const vc = vCubes.find(c => Math.abs(px) <= c.half && Math.abs(py) <= c.half && Math.abs(pz) <= c.half) || vCubes[vCubes.length - 1];
+      if (vc) {
+        const f = vc.m / (2 * vc.half);
+        const ix = Math.max(0, Math.min(vc.m - 1, Math.floor((px + vc.half) * f)));
+        const iy = Math.max(0, Math.min(vc.m - 1, Math.floor((py + vc.half) * f)));
+        const iz = Math.max(0, Math.min(vc.m - 1, Math.floor((pz + vc.half) * f)));
+        const idx4 = (ix + vc.m * (iy + vc.m * iz)) * 4;
+        if (vc.data[idx4 + 3] > 0) {
+          const vx = ((vc.data[idx4] - 128) / 127) * vc.V;
+          const vy = ((vc.data[idx4 + 1] - 128) / 127) * vc.V;
+          const vz = ((vc.data[idx4 + 2] - 128) / 127) * vc.V;
+          vLos = vx * dir[0] + vy * dir[1] + vz * dir[2];
+        }
+      }
+      if (!Number.isFinite(vLos)) {
+        const rxy = Math.hypot(px, py);
+        const r3 = Math.hypot(px, py, pz);
+        const vCirc = 195 * Math.tanh(rxy / Math.max(6, r200 * 0.08)) * Math.exp(-Math.abs(pz) / Math.max(18, r200 * 0.32));
+        const tx = rxy > 1e-4 ? -py / rxy : 0;
+        const ty = rxy > 1e-4 ? px / rxy : 0;
+        const vRotProj = vCirc * (tx * dir[0] + ty * dir[1]);
+        const vRad = 135 * Math.tanh((r3 / r200) * 1.4) * (pz >= 0 ? 1 : -1) * 0.65;
+        const radProj = r3 > 1e-4 ? (px * dir[0] + py * dir[1] + pz * dir[2]) / r3 : 0;
+        const turb = 48 * Math.sin(sFrac * Math.PI * 5.2 + px * 0.03) + 28 * Math.cos(sFrac * Math.PI * 11.4 + py * 0.04);
+        vLos = vRotProj + vRad * radProj + turb;
+      }
+      raw.push({s_frac: sFrac, v_los_kms: vLos, log_nh: logNh});
+    }
+
+    const floorLog = Math.max(-7.0, maxLogNh - 3.0);
+    return raw.map(pt => {
+      const rel = Math.max(0, Math.min(1, (pt.log_nh - floorLog) / Math.max(0.4, maxLogNh - floorLog)));
+      return {...pt, weight: Math.pow(rel, 1.35)};
+    });
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     availableCompareFields, captureCompareFrames,
+    sampleRayVelocityProfile, setSelectedRaySuppressed,
+    get linesMode() { return linesMode; },
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
     setMode, setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),

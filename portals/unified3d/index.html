@@ -241,6 +241,58 @@
     outline: none !important;
     box-shadow: 0 0 6px rgba(255, 255, 255, 0.42);
   }
+  #v3d-stage .v3d-lines .v3d-doppler-leg[hidden] {
+    display: none !important;
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-leg {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    margin-top: 4px;
+    padding-top: 5px;
+    border-top: 1px solid var(--cgs-glass-border);
+    min-width: 146px;
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-bar {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #2f8cff 0%, #38a8ff 24%, #f5efe6 50%, #ff7a33 76%, #f57c20 100%);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-sizing: border-box;
+  }
+  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-bar {
+    border-color: rgba(24, 24, 27, 0.20);
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-ticks {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 10.5px;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-lo {
+    color: #5db8ff;
+    font-weight: 600;
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-mid {
+    color: var(--cgs-muted);
+    font-weight: 500;
+  }
+  #v3d-stage .v3d-lines .v3d-doppler-hi {
+    color: #ff944d;
+    font-weight: 600;
+  }
+  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-lo {
+    color: #1562c7;
+  }
+  [data-theme="light"] #v3d-stage .v3d-lines .v3d-doppler-hi {
+    color: #c8550e;
+  }
   /* Fade right-edge legends gracefully only when stage width < 520px and left drawer is open */
   @media (min-width: 560px) and (max-width: 700px) {
     #unified3d-shell.drawer-open #v3d-stage .v3d-leg {
@@ -1349,6 +1401,15 @@
   #v3d-controls .v3c-parttype-swatch.is-smbh {
     background: var(--cgs-gold);
     box-shadow: 0 0 6px var(--cgs-gold-glow);
+  }
+  #v3d-controls .v3c-parttype-swatch.is-doppler {
+    width: 9px;
+    height: 9px;
+    background: linear-gradient(135deg, #2f8cff 0%, #f5efe6 50%, #f57c20 100%);
+    box-shadow: 0 0 6px rgba(47, 140, 255, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.22);
+  }
+  [data-theme="light"] #v3d-controls .v3c-parttype-swatch.is-doppler {
+    box-shadow: 0 0 5px rgba(47, 140, 255, 0.28), 0 0 0 1px rgba(24, 24, 27, 0.20);
   }
 
   .local-picker {
@@ -3746,6 +3807,25 @@ const parcelState = {
   emphasis: 0,
 };
 
+/* ===== Wave 27B: Velocity-Encoded 3D Sightline Ribbon & Cloud Beads ===== */
+const dopplerRayState = {
+  enabled: false,
+  vScale: 250,
+  parcels: null,
+  sightlineId: null,
+  source: "fallback",
+  beads: [],
+};
+let pendingDopplerRayEnabled = null;
+let dopplerRayGroup = null;
+let dopplerLineObj = null;
+let dopplerRibbonMesh = null;
+let dopplerRibbonUniforms = null;
+let dopplerBeadsPoints = null;
+let dopplerBeadsUniforms = null;
+let dopplerEndsPoints = null;
+let dopplerEndsUniforms = null;
+
 let parcelSceneGroup = null;
 let parcelGlowMesh = null;
 let parcelGlowUniforms = null;
@@ -3779,6 +3859,26 @@ function parcelAccentHex(band) {
 function computeTargetT(v_kms, velWindow, explicitT) {
   if (Number.isFinite(explicitT)) {
     return clampNum(explicitT, 0.06, 0.94);
+  }
+  const activeParcels = dopplerRayState.parcels;
+  if (Array.isArray(activeParcels) && activeParcels.length >= 2 && Number.isFinite(v_kms)) {
+    const tol = Math.max(48, (Number.isFinite(velWindow) && velWindow > 0 ? velWindow : SCALE_DEFAULT_VWIN) * 0.28);
+    let bestScore = Infinity;
+    let bestS = null;
+    for (let i = 0; i < activeParcels.length; i++) {
+      const p = activeParcels[i];
+      const dv = Math.abs(p.v_los_kms - v_kms);
+      if (dv > tol) continue;
+      const w = Number.isFinite(p.weight) ? p.weight : 0;
+      const score = dv - w * 22;
+      if (score < bestScore) {
+        bestScore = score;
+        bestS = p.s_frac;
+      }
+    }
+    if (bestS !== null && Number.isFinite(bestS)) {
+      return clampNum(bestS, 0.04, 0.96);
+    }
   }
   const win = Math.max(60, Number.isFinite(velWindow) && velWindow > 0 ? velWindow : SCALE_DEFAULT_VWIN);
   const norm = Math.tanh((v_kms / win) * 1.15);
@@ -4490,8 +4590,35 @@ function attachPartTypeControls() {
     partTypeState.smbh,
   );
 
+  const dopplerRow = document.createElement("div");
+  dopplerRow.className = "v3c-row v3c-parttype-row";
+  const dopplerLab = document.createElement("label");
+  dopplerLab.className = "lab";
+  dopplerLab.htmlFor = "v3-doppler-ray";
+  const dopplerCb = document.createElement("input");
+  dopplerCb.type = "checkbox";
+  dopplerCb.id = "v3-doppler-ray";
+  dopplerCb.checked = Boolean(dopplerRayState.enabled);
+  dopplerCb.setAttribute("data-v3d-layer", "doppler");
+  dopplerCb.setAttribute("data-v3d-doppler-ray", "");
+  dopplerCb.setAttribute(
+    "data-tip",
+    "Velocity-encoded 3D sightline ribbon (approaching blue to receding amber) with absorber cloud beads",
+  );
+  dopplerCb.addEventListener("change", () => {
+    setDopplerRayEnabled(dopplerCb.checked);
+  });
+  dopplerLab.appendChild(dopplerCb);
+  dopplerLab.appendChild(document.createTextNode("Doppler ray (v_los)"));
+  const dopplerSw = document.createElement("span");
+  dopplerSw.className = "v3c-parttype-swatch is-doppler";
+  dopplerSw.setAttribute("aria-hidden", "true");
+  dopplerRow.appendChild(dopplerLab);
+  dopplerRow.appendChild(dopplerSw);
+
   anchor.insertAdjacentElement("afterend", dmRow);
   dmRow.insertAdjacentElement("afterend", smbhRow);
+  smbhRow.insertAdjacentElement("afterend", dopplerRow);
 }
 
 function renderPartTypeOverlay2D() {
@@ -4845,6 +4972,573 @@ function disposePartType3DLayer() {
   }
 }
 
+/* ===== Wave 27B: 3D Doppler-Colored Sightline Ribbon & Cloud-Core Beads ===== */
+function dopplerVelocityRgb(vKms, vScale = 250, isLight = false) {
+  const vmax = Math.max(40, Number.isFinite(vScale) ? vScale : 250);
+  const t = clampNum((Number(vKms) || 0) / vmax, -1, 1);
+  // CVD-safe diverging Okabe-Ito Blue (#2f8cff / #38a8ff) -> Neutral Systemic (#f5efe6) -> Vermilion/Amber (#ff7a33 / #f57c20)
+  // Perceptual gamma (0.68) keeps realistic CGM velocities (+/-40..150 km/s) vivid while 0 km/s stays exact neutral ivory.
+  const mid = isLight ? [0.955, 0.935, 0.895] : [0.961, 0.937, 0.902];
+  const lerp3 = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
+  if (t < 0) {
+    const u = Math.pow(-t, 0.68);
+    const blueMid = isLight ? [0.184, 0.549, 1.0] : [0.220, 0.659, 1.0]; // #2f8cff / #38a8ff
+    const blueHi = isLight ? [0.065, 0.390, 0.890] : [0.184, 0.549, 1.0]; // deep Okabe-Ito blue
+    return u <= 0.62 ? lerp3(mid, blueMid, u / 0.62) : lerp3(blueMid, blueHi, (u - 0.62) / 0.38);
+  }
+  const u = Math.pow(t, 0.68);
+  const redMid = isLight ? [0.961, 0.486, 0.125] : [1.0, 0.478, 0.200]; // #f57c20 / #ff7a33
+  const redHi = isLight ? [0.855, 0.340, 0.045] : [0.961, 0.486, 0.125]; // deep vermilion/amber
+  return u <= 0.62 ? lerp3(mid, redMid, u / 0.62) : lerp3(redMid, redHi, (u - 0.62) / 0.38);
+}
+
+function buildFallbackDopplerParcels(entry, nSamples = 72) {
+  if (viewer?.sampleRayVelocityProfile && entry?.p0 && entry?.p1) {
+    const sampled = viewer.sampleRayVelocityProfile(entry.p0, entry.p1, nSamples);
+    if (Array.isArray(sampled) && sampled.length >= 2) return sampled;
+  }
+  const r200 = Math.max(10, getActiveR200cKpc());
+  const p0 = entry?.p0 || [0, 0, -r200];
+  const p1 = entry?.p1 || [0, 0, r200];
+  const dx = p1[0] - p0[0], dy = p1[1] - p0[1], dz = p1[2] - p0[2];
+  const len = Math.hypot(dx, dy, dz) || 1;
+  const dir = [dx / len, dy / len, dz / len];
+  const raw = [];
+  let maxNh = -99;
+  for (let i = 0; i < nSamples; i++) {
+    const sFrac = i / (nSamples - 1);
+    const px = p0[0] + dx * sFrac;
+    const py = p0[1] + dy * sFrac;
+    const pz = p0[2] + dz * sFrac;
+    const rxy = Math.hypot(px, py);
+    const r3 = Math.hypot(px, py, pz);
+    const xR = Math.max(0.05, r3 / r200);
+    let logNh = -2.4 - 1.5 * Math.log10(1 + (xR / 0.18) ** 2);
+    // Crisp density clumps near inner/mid halo for absorber beads
+    logNh +=
+      0.85 * Math.exp(-(((sFrac - 0.24) / 0.055) ** 2)) +
+      1.15 * Math.exp(-(((sFrac - 0.48) / 0.045) ** 2)) +
+      0.95 * Math.exp(-(((sFrac - 0.67) / 0.050) ** 2)) +
+      0.72 * Math.exp(-(((sFrac - 0.81) / 0.055) ** 2));
+    if (logNh > maxNh) maxNh = logNh;
+    const vCirc = 195 * Math.tanh(rxy / Math.max(6, r200 * 0.08));
+    const tx = rxy > 1e-4 ? -py / rxy : 0;
+    const ty = rxy > 1e-4 ? px / rxy : 0;
+    const vRot = vCirc * (tx * dir[0] + ty * dir[1]);
+    const radProj = r3 > 1e-4 ? (px * dir[0] + py * dir[1] + pz * dir[2]) / r3 : 0;
+    const vLos = vRot + 145 * radProj * Math.min(1, 0.35 + 0.65 * Math.exp(-xR * 0.4)) + 65 * Math.sin(sFrac * Math.PI * 3.4);
+    raw.push({ s_frac: sFrac, v_los_kms: vLos, log_nh: logNh });
+  }
+  const floorNh = Math.max(-7.0, maxNh - 3.0);
+  return raw.map((pt) => {
+    const rel = clampNum((pt.log_nh - floorNh) / Math.max(0.4, maxNh - floorNh), 0, 1);
+    return { ...pt, weight: Math.pow(rel, 1.35) };
+  });
+}
+
+function selectAbsorberCloudBeads(parcels, maxBeads = 6, minBeads = 4) {
+  if (!Array.isArray(parcels) || parcels.length < 3) return [];
+  const scoreOf = (p) => {
+    const w = p.weight ?? 0;
+    const dCenter = (p.s_frac - 0.5) / 0.19;
+    const innerBias = 0.35 + 0.65 * Math.exp(-(dCenter * dCenter));
+    return w * innerBias;
+  };
+  const candidates = [];
+  for (let i = 1; i < parcels.length - 1; i++) {
+    const p = parcels[i];
+    if (p.s_frac < 0.22 || p.s_frac > 0.78) continue;
+    const prevW = parcels[i - 1].weight ?? 0;
+    const curW = p.weight ?? 0;
+    const nextW = parcels[i + 1].weight ?? 0;
+    if (curW >= prevW && curW >= nextW && curW > 0.10) {
+      candidates.push(p);
+    }
+  }
+  candidates.sort((a, b) => scoreOf(b) - scoreOf(a));
+  const picked = [];
+  const minSep = 0.048;
+  for (const c of candidates) {
+    if (picked.length >= maxBeads) break;
+    if (picked.every((q) => Math.abs(q.s_frac - c.s_frac) >= minSep)) {
+      picked.push(c);
+    }
+  }
+  if (picked.length < minBeads) {
+    const ranked = parcels
+      .filter((p) => p.s_frac >= 0.26 && p.s_frac <= 0.74)
+      .slice()
+      .sort((a, b) => scoreOf(b) - scoreOf(a));
+    for (const c of ranked) {
+      if (picked.length >= minBeads) break;
+      if (picked.every((q) => Math.abs(q.s_frac - c.s_frac) >= minSep)) {
+        picked.push(c);
+      }
+    }
+  }
+  picked.sort((a, b) => a.s_frac - b.s_frac);
+  return picked;
+}
+
+function ensureDopplerLegendElement() {
+  const linesBox = stageEl?.querySelector(".v3d-lines");
+  if (!linesBox) return null;
+  let leg = linesBox.querySelector("#v3-doppler-leg");
+  if (!leg) {
+    leg = document.createElement("div");
+    leg.className = "v3d-doppler-leg";
+    leg.id = "v3-doppler-leg";
+    leg.hidden = true;
+    leg.innerHTML =
+      '<div class="v3d-doppler-bar"></div>' +
+      '<div class="v3d-doppler-ticks">' +
+      '<span class="v3d-doppler-lo">−250</span>' +
+      '<span class="v3d-doppler-mid">v<sub>los</sub> [km/s]</span>' +
+      '<span class="v3d-doppler-hi">+250</span>' +
+      "</div>";
+    linesBox.appendChild(leg);
+  }
+  return leg;
+}
+
+function syncDopplerLegendDOM() {
+  const leg = ensureDopplerLegendElement();
+  if (!leg) return;
+  const linesHidden = viewer?.linesMode === "none";
+  const show = Boolean(dopplerRayState.enabled) && !linesHidden;
+  leg.hidden = !show;
+  const vMax = Math.round(dopplerRayState.vScale || 250);
+  const loEl = leg.querySelector(".v3d-doppler-lo");
+  const hiEl = leg.querySelector(".v3d-doppler-hi");
+  if (loEl) loEl.textContent = `−${vMax}`;
+  if (hiEl) hiEl.textContent = `+${vMax}`;
+}
+
+function syncDopplerRibbonUniforms() {
+  if (!viewer?.renderer || !viewer?.THREE) return;
+  const T = viewer.THREE;
+  const res = new T.Vector2();
+  viewer.renderer.getDrawingBufferSize(res);
+  const pr = viewer.renderer.getPixelRatio ? viewer.renderer.getPixelRatio() : 1;
+  const isLight = document.documentElement.dataset.theme === "light";
+  if (dopplerRibbonUniforms) {
+    dopplerRibbonUniforms.uRes.value.set(Math.max(1, res.x / 2), Math.max(1, res.y / 2));
+    dopplerRibbonUniforms.uPx.value = 2.7 * pr;
+    dopplerRibbonUniforms.uLight.value = isLight ? 1.0 : 0.0;
+  }
+  if (dopplerBeadsUniforms) {
+    dopplerBeadsUniforms.uPr.value = pr;
+    dopplerBeadsUniforms.uLight.value = isLight ? 1.0 : 0.0;
+  }
+  if (dopplerEndsUniforms) {
+    dopplerEndsUniforms.uPr.value = pr;
+    dopplerEndsUniforms.uLight.value = isLight ? 1.0 : 0.0;
+  }
+}
+
+function syncDopplerBeadFocus() {
+  if (!dopplerBeadsPoints || !dopplerRayState.beads.length) return;
+  const focusAttr = dopplerBeadsPoints.geometry?.getAttribute?.("aFocus");
+  if (!focusAttr) return;
+  const active = parcelState.active;
+  const targetS = parcelState.currentT;
+  const targetV = parcelState.v_kms;
+  for (let i = 0; i < dopplerRayState.beads.length; i++) {
+    const b = dopplerRayState.beads[i];
+    let f = 0;
+    if (active) {
+      const ds = Math.abs(b.s_frac - targetS);
+      const dv = Math.abs((b.v_los_kms || 0) - (targetV || 0));
+      if (ds < 0.065 || dv < 28) {
+        f = 1.0;
+      }
+    }
+    focusAttr.setX(i, f);
+  }
+  focusAttr.needsUpdate = true;
+}
+
+function rebuildDopplerRayGeometry({ triggerRender = true } = {}) {
+  if (!viewer?.THREE || !dopplerRayGroup) return;
+  const T = viewer.THREE;
+  const linesHidden = viewer?.linesMode === "none";
+  const visible = Boolean(dopplerRayState.enabled) && !linesHidden;
+  dopplerRayGroup.visible = visible;
+  viewer?.setSelectedRaySuppressed?.(visible);
+  syncDopplerLegendDOM();
+
+  if (!visible) {
+    if (triggerRender) viewer.render?.();
+    return;
+  }
+
+  const entry = activeRayEntry();
+  if (!entry || !Array.isArray(entry.p0) || !Array.isArray(entry.p1)) {
+    dopplerRayGroup.visible = false;
+    if (triggerRender) viewer.render?.();
+    return;
+  }
+
+  const p0 = entry.p0;
+  const p1 = entry.p1;
+  const isLight = document.documentElement.dataset.theme === "light";
+  const vScale = dopplerRayState.vScale || 250;
+  const parcels =
+    Array.isArray(dopplerRayState.parcels) && dopplerRayState.parcels.length >= 2
+      ? dopplerRayState.parcels
+      : buildFallbackDopplerParcels(entry, 72);
+
+  const n = parcels.length;
+  const pts = new Array(n);
+  const cols = new Array(n);
+  const linePos = new Float32Array(n * 3);
+  const lineCol = new Float32Array(n * 3);
+
+  for (let i = 0; i < n; i++) {
+    const s = clampNum(Number(parcels[i].s_frac) || 0, 0, 1);
+    const x = p0[0] + (p1[0] - p0[0]) * s;
+    const y = p0[1] + (p1[1] - p0[1]) * s;
+    const z = p0[2] + (p1[2] - p0[2]) * s;
+    pts[i] = [x, y, z];
+    const rgb = dopplerVelocityRgb(parcels[i].v_los_kms, vScale, isLight);
+    cols[i] = rgb;
+    linePos[i * 3] = x;
+    linePos[i * 3 + 1] = y;
+    linePos[i * 3 + 2] = z;
+    lineCol[i * 3] = rgb[0];
+    lineCol[i * 3 + 1] = rgb[1];
+    lineCol[i * 3 + 2] = rgb[2];
+  }
+
+  // 1. Vertex-colored THREE.Line core
+  if (dopplerLineObj) {
+    const lg = new T.BufferGeometry();
+    lg.setAttribute("position", new T.BufferAttribute(linePos, 3));
+    lg.setAttribute("color", new T.BufferAttribute(lineCol, 3));
+    dopplerLineObj.geometry?.dispose?.();
+    dopplerLineObj.geometry = lg;
+  }
+
+  // 2. Continuous seamless screen-space fixed-width vertex-colored ribbon mesh along chord (p0 -> p1)
+  if (dopplerRibbonMesh && dopplerRibbonUniforms) {
+    dopplerRibbonUniforms.uP0.value.set(p0[0], p0[1], p0[2]);
+    dopplerRibbonUniforms.uP1.value.set(p1[0], p1[1], p1[2]);
+    const segs = n - 1;
+    const rPos = new Float32Array(n * 2 * 3);
+    const rSide = new Float32Array(n * 2);
+    const rCol = new Float32Array(n * 2 * 3);
+    const rIdx = new Uint32Array(segs * 6);
+
+    for (let i = 0; i < n; i++) {
+      const a = pts[i];
+      const ca = cols[i];
+      const v0 = i * 2;
+      const pOff = v0 * 3;
+      rPos.set(a, pOff);
+      rPos.set(a, pOff + 3);
+      rSide[v0] = 1.0;
+      rSide[v0 + 1] = -1.0;
+      rCol.set(ca, pOff);
+      rCol.set(ca, pOff + 3);
+    }
+    for (let i = 0; i < segs; i++) {
+      const v0 = i * 2;
+      const iOff = i * 6;
+      rIdx[iOff] = v0;
+      rIdx[iOff + 1] = v0 + 1;
+      rIdx[iOff + 2] = v0 + 2;
+      rIdx[iOff + 3] = v0 + 1;
+      rIdx[iOff + 4] = v0 + 3;
+      rIdx[iOff + 5] = v0 + 2;
+    }
+
+    const rg = new T.BufferGeometry();
+    rg.setAttribute("position", new T.BufferAttribute(rPos, 3));
+    rg.setAttribute("side", new T.BufferAttribute(rSide, 1));
+    rg.setAttribute("aColor", new T.BufferAttribute(rCol, 3));
+    rg.setIndex(new T.BufferAttribute(rIdx, 1));
+    dopplerRibbonMesh.geometry?.dispose?.();
+    dopplerRibbonMesh.geometry = rg;
+  }
+
+  // 3. Start / end anchor dots colored by endpoint velocity
+  if (dopplerEndsPoints) {
+    const eg = new T.BufferGeometry();
+    eg.setAttribute("position", new T.BufferAttribute(new Float32Array([...pts[0], ...pts[n - 1]]), 3));
+    eg.setAttribute("aColor", new T.BufferAttribute(new Float32Array([...cols[0], ...cols[n - 1]]), 3));
+    eg.setAttribute("aSize", new T.BufferAttribute(new Float32Array([8.0, 11.0]), 1));
+    dopplerEndsPoints.geometry?.dispose?.();
+    dopplerEndsPoints.geometry = eg;
+  }
+
+  // 4. Top 3-6 strongest absorbing cloud-core beads along the sightline
+  const beads = selectAbsorberCloudBeads(parcels, 6, 4);
+  dopplerRayState.beads = beads;
+  if (dopplerBeadsPoints) {
+    const bCount = beads.length;
+    const bPos = new Float32Array(bCount * 3);
+    const bCol = new Float32Array(bCount * 3);
+    const bSize = new Float32Array(bCount);
+    const bFocus = new Float32Array(bCount);
+    for (let i = 0; i < bCount; i++) {
+      const b = beads[i];
+      const s = clampNum(Number(b.s_frac) || 0.5, 0, 1);
+      bPos[i * 3] = p0[0] + (p1[0] - p0[0]) * s;
+      bPos[i * 3 + 1] = p0[1] + (p1[1] - p0[1]) * s;
+      bPos[i * 3 + 2] = p0[2] + (p1[2] - p0[2]) * s;
+      const rgb = dopplerVelocityRgb(b.v_los_kms, vScale, isLight);
+      bCol[i * 3] = rgb[0];
+      bCol[i * 3 + 1] = rgb[1];
+      bCol[i * 3 + 2] = rgb[2];
+      const w = clampNum(Number(b.weight) || 0.4, 0, 1);
+      bSize[i] = 17.0 + w * 13.0;
+      bFocus[i] = 0.0;
+    }
+    const bg = new T.BufferGeometry();
+    bg.setAttribute("position", new T.BufferAttribute(bPos, 3));
+    bg.setAttribute("aColor", new T.BufferAttribute(bCol, 3));
+    bg.setAttribute("aSize", new T.BufferAttribute(bSize, 1));
+    bg.setAttribute("aFocus", new T.BufferAttribute(bFocus, 1));
+    dopplerBeadsPoints.geometry?.dispose?.();
+    dopplerBeadsPoints.geometry = bg;
+    dopplerBeadsPoints.visible = bCount > 0;
+    syncDopplerBeadFocus();
+  }
+
+  syncDopplerRibbonUniforms();
+  if (triggerRender) viewer.render?.();
+}
+
+function attachDopplerRay3DLayer(v) {
+  if (!v || !v.THREE || !v.scene || !v.renderer) return;
+  const T = v.THREE;
+
+  dopplerRayGroup = new T.Group();
+  dopplerRayGroup.name = "cgs-doppler-ray";
+  dopplerRayGroup.visible = false;
+
+  const lineMat = new T.LineBasicMaterial({
+    vertexColors: true,
+    transparent: true,
+    opacity: 0.72,
+    depthTest: false,
+    depthWrite: false,
+  });
+  dopplerLineObj = new T.Line(new T.BufferGeometry(), lineMat);
+  dopplerLineObj.renderOrder = 6;
+  dopplerLineObj.frustumCulled = false;
+
+  dopplerRibbonUniforms = {
+    uRes: { value: new T.Vector2(1, 1) },
+    uPx: { value: 2.7 },
+    uLight: { value: document.documentElement.dataset.theme === "light" ? 1.0 : 0.0 },
+    uP0: { value: new T.Vector3(0, 0, -10) },
+    uP1: { value: new T.Vector3(0, 0, 10) },
+  };
+  const ribbonMat = new T.ShaderMaterial({
+    uniforms: dopplerRibbonUniforms,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    side: T.DoubleSide,
+    vertexShader: `attribute float side; attribute vec3 aColor;
+      uniform vec2 uRes; uniform float uPx; uniform vec3 uP0; uniform vec3 uP1;
+      out vec3 vCol; out float vSide;
+      void main() {
+        mat4 M = projectionMatrix * modelViewMatrix;
+        vec4 p = M * vec4(position, 1.0);
+        vec4 a = M * vec4(uP0, 1.0), b = M * vec4(uP1, 1.0);
+        if (p.w <= 1e-3 || (a.w <= 1e-3 && b.w <= 1e-3)) {
+          gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+          vCol = aColor;
+          vSide = side;
+          return;
+        }
+        if (a.w <= 1e-3) { float f = (1e-3 - a.w) / (b.w - a.w); a = mix(a, b, f); }
+        if (b.w <= 1e-3) { float f = (1e-3 - b.w) / (a.w - b.w); b = mix(b, a, f); }
+        vec2 sa = a.xy / a.w * uRes, sb = b.xy / b.w * uRes, d = sb - sa;
+        d = length(d) > 1e-6 ? normalize(d) : vec2(1.0, 0.0);
+        vec2 off = vec2(-d.y, d.x) * side * uPx / uRes;
+        vCol = aColor;
+        vSide = side;
+        gl_Position = vec4((p.xy / p.w + off) * p.w, 0.0, p.w);
+      }`,
+    fragmentShader: `uniform float uLight; in vec3 vCol; in float vSide; out vec4 o;
+      void main() {
+        float r = abs(vSide);
+        float core = 1.0 - smoothstep(0.52, 0.80, r);
+        float rim = smoothstep(0.48, 0.74, r) * (1.0 - smoothstep(0.78, 1.0, r));
+        vec3 rimCol = uLight > 0.5 ? vec3(0.08, 0.09, 0.13) : vec3(0.04, 0.05, 0.09);
+        vec3 col = mix(rimCol, vCol, core);
+        float alpha = clamp(core * 0.96 + rim * (uLight > 0.5 ? 0.68 : 0.52), 0.0, 0.98);
+        o = vec4(col, alpha);
+      }`,
+    glslVersion: T.GLSL3,
+  });
+  dopplerRibbonMesh = new T.Mesh(new T.BufferGeometry(), ribbonMat);
+  dopplerRibbonMesh.renderOrder = 5;
+  dopplerRibbonMesh.frustumCulled = false;
+  dopplerRibbonMesh.onBeforeRender = () => syncDopplerRibbonUniforms();
+
+  dopplerEndsUniforms = {
+    uPr: { value: 1.0 },
+    uLight: { value: document.documentElement.dataset.theme === "light" ? 1.0 : 0.0 },
+  };
+  const endsMat = new T.ShaderMaterial({
+    uniforms: dopplerEndsUniforms,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: `attribute vec3 aColor; attribute float aSize; uniform float uPr; out vec3 vCol;
+      void main() {
+        vCol = aColor;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * uPr;
+      }`,
+    fragmentShader: `uniform float uLight; in vec3 vCol; out vec4 o;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float core = smoothstep(0.76, 0.44, r);
+        float ring = smoothstep(0.48, 0.72, r) * (1.0 - smoothstep(0.78, 1.0, r));
+        vec3 edge = uLight > 0.5 ? vec3(0.10, 0.11, 0.14) : vec3(1.0);
+        vec3 col = mix(edge, vCol, core);
+        o = vec4(col, clamp(core * 0.94 + ring * 0.72, 0.0, 0.98));
+      }`,
+    glslVersion: T.GLSL3,
+  });
+  dopplerEndsPoints = new T.Points(new T.BufferGeometry(), endsMat);
+  dopplerEndsPoints.renderOrder = 6;
+  dopplerEndsPoints.frustumCulled = false;
+  dopplerEndsPoints.onBeforeRender = () => syncDopplerRibbonUniforms();
+
+  dopplerBeadsUniforms = {
+    uPr: { value: 1.0 },
+    uLight: { value: document.documentElement.dataset.theme === "light" ? 1.0 : 0.0 },
+  };
+  const beadsMat = new T.ShaderMaterial({
+    uniforms: dopplerBeadsUniforms,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    vertexShader: `attribute vec3 aColor; attribute float aSize; attribute float aFocus; uniform float uPr;
+      out vec3 vCol; out float vFocus;
+      void main() {
+        vCol = aColor;
+        vFocus = aFocus;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_PointSize = aSize * (1.0 + 0.34 * aFocus) * uPr;
+      }`,
+    fragmentShader: `uniform float uLight; in vec3 vCol; in float vFocus; out vec4 o;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r = length(p);
+        if (r > 1.0) discard;
+        float hotCore = smoothstep(0.26, 0.04, r);
+        float body = smoothstep(0.62, 0.34, r);
+        float ring = exp(-pow((r - 0.58) * 10.5, 2.0));
+        float halo = exp(-r * r * 4.2) * (uLight > 0.5 ? 0.45 : 0.76);
+        vec3 coreLift = mix(vCol, vec3(1.0, 0.99, 0.96), hotCore * 0.34);
+        vec3 rimCol = uLight > 0.5 ? vec3(0.08, 0.09, 0.13) : mix(vCol, vec3(1.0), 0.36);
+        vec3 col = mix(coreLift, rimCol, ring * (uLight > 0.5 ? 0.65 : 0.38 + 0.32 * vFocus));
+        float alpha = clamp(body * 0.98 + ring * (0.62 + 0.32 * vFocus) + halo, 0.0, 1.0);
+        o = vec4(col, alpha);
+      }`,
+    glslVersion: T.GLSL3,
+  });
+  dopplerBeadsPoints = new T.Points(new T.BufferGeometry(), beadsMat);
+  dopplerBeadsPoints.renderOrder = 7;
+  dopplerBeadsPoints.frustumCulled = false;
+  dopplerBeadsPoints.onBeforeRender = () => syncDopplerRibbonUniforms();
+
+  dopplerRayGroup.add(dopplerRibbonMesh, dopplerLineObj, dopplerEndsPoints, dopplerBeadsPoints);
+  v.scene.add(dopplerRayGroup);
+
+  ensureDopplerLegendElement();
+
+  if (pendingDopplerRayEnabled !== null) {
+    const queued = pendingDopplerRayEnabled;
+    pendingDopplerRayEnabled = null;
+    setDopplerRayEnabled(queued, { silent: true });
+  } else if (dopplerRayState.enabled) {
+    rebuildDopplerRayGeometry({ triggerRender: true });
+  }
+}
+
+function setDopplerRayEnabled(enabled, { silent = false } = {}) {
+  const next = Boolean(enabled);
+  if (!viewer) {
+    pendingDopplerRayEnabled = next;
+  }
+  dopplerRayState.enabled = next;
+
+  const cb = document.querySelector('[data-v3d-layer="doppler"]');
+  if (cb && cb.checked !== next) {
+    cb.checked = next;
+  }
+  if (next && viewer?.linesMode === "none") {
+    viewer.setLines?.(lastNonNoneLines || "selected");
+  }
+  rebuildDopplerRayGeometry({ triggerRender: true });
+  postToParent({ type: "cgs:doppler-ray-changed", enabled: next });
+  if (!silent) {
+    sfx(next ? "toggle-on" : "toggle-off");
+  }
+}
+
+function setDopplerRayProfile(msg) {
+  const rawParcels = Array.isArray(msg?.parcels) ? msg.parcels : [];
+  const normalized = [];
+  for (let i = 0; i < rawParcels.length; i++) {
+    const p = rawParcels[i];
+    if (!p || typeof p !== "object") continue;
+    const sFrac = Number(p.s_frac ?? p.sFrac);
+    const vLos = Number(p.v_los_kms ?? p.v_los ?? p.vLos);
+    const logNh = Number(p.log_nh ?? p.logNh ?? -4.0);
+    const logT = Number(p.log_t ?? p.logT);
+    const weight = Number(p.weight ?? 0.3);
+    if (!Number.isFinite(sFrac) || !Number.isFinite(vLos)) continue;
+    normalized.push({
+      s_frac: clampNum(sFrac, 0, 1),
+      v_los_kms: vLos,
+      log_nh: Number.isFinite(logNh) ? logNh : -4.0,
+      ...(Number.isFinite(logT) ? { log_t: logT } : {}),
+      weight: clampNum(Number.isFinite(weight) ? weight : 0.3, 0, 1),
+    });
+  }
+  normalized.sort((a, b) => a.s_frac - b.s_frac);
+  dopplerRayState.parcels = normalized.length >= 2 ? normalized : null;
+  dopplerRayState.sightlineId = typeof msg?.sightlineId === "string" ? msg.sightlineId : null;
+  dopplerRayState.source = typeof msg?.source === "string" ? msg.source : "studio";
+  if (Number.isFinite(Number(msg?.vMaxKms)) && Number(msg.vMaxKms) > 0) {
+    dopplerRayState.vScale = Number(msg.vMaxKms);
+  }
+  if (dopplerRayState.enabled) {
+    rebuildDopplerRayGeometry({ triggerRender: true });
+  }
+}
+
+function disposeDopplerRay3DLayer() {
+  if (dopplerRayGroup && viewer?.scene) {
+    viewer.scene.remove(dopplerRayGroup);
+  }
+  dopplerRayGroup?.traverse?.((obj) => {
+    obj.geometry?.dispose?.();
+    obj.material?.dispose?.();
+  });
+  dopplerRayGroup = null;
+  dopplerLineObj = null;
+  dopplerRibbonMesh = null;
+  dopplerRibbonUniforms = null;
+  dopplerBeadsPoints = null;
+  dopplerBeadsUniforms = null;
+  dopplerEndsPoints = null;
+  dopplerEndsUniforms = null;
+  dopplerRayState.beads = [];
+  pendingDopplerRayEnabled = null;
+}
+
 function applyVelocityHighlight(detail) {
   const hasPayload =
     detail &&
@@ -4856,6 +5550,7 @@ function applyVelocityHighlight(detail) {
   if (!hasPayload) {
     parcelState.active = false;
     parcelState.pinned = false;
+    syncDopplerBeadFocus();
     updateParcelOverlayDOM();
     syncOrbitTrackingLoop();
     kickParcelAnimation();
@@ -4892,6 +5587,7 @@ function applyVelocityHighlight(detail) {
 
   syncParcelPillText();
   updateParcelOverlayDOM();
+  syncDopplerBeadFocus();
   syncOrbitTrackingLoop();
   kickParcelAnimation();
 }
@@ -4900,12 +5596,18 @@ function applyVelocityHighlight(detail) {
 window.addEventListener("cgs:highlight-velocity", (ev) => {
   applyVelocityHighlight(ev?.detail ?? null);
 });
+window.addEventListener("cgs-brush-parcel", (ev) => {
+  applyVelocityHighlight(ev?.detail ?? null);
+});
 
 app.addEventListener("select", () => {
   lastRaySig = "";
   if (parcelState.active || parcelState.emphasis > 0.005) {
     syncParcelWebGL(true);
     updateParcelOverlayDOM();
+  }
+  if (dopplerRayState.enabled) {
+    rebuildDopplerRayGeometry({ triggerRender: true });
   }
 });
 
@@ -5009,6 +5711,10 @@ function setDrawerOpen(open, { silent = false } = {}) {
   }
   if (partTypeState.dm || partTypeState.smbh) {
     renderPartTypeOverlay2D();
+  }
+  if (dopplerRayState.enabled) {
+    syncDopplerRibbonUniforms();
+    viewer?.render?.();
   }
   postToParent({ type: "cgs-drawer-state", open: drawerOpen });
   if (!silent) sfx(drawerOpen ? "toggle-on" : "toggle-off");
@@ -6239,6 +6945,9 @@ function bindViewerObservers() {
     if (linesSelect.value && linesSelect.value !== "none") {
       lastNonNoneLines = linesSelect.value;
     }
+    if (dopplerRayState.enabled) {
+      rebuildDopplerRayGeometry({ triggerRender: true });
+    }
   });
 
   // Close drawer cleanly if stage save popover is opened so they never collide
@@ -6302,6 +7011,7 @@ function disposeStage() {
   layersControlsObserver?.disconnect();
   disposeParcel3DLayer();
   disposePartType3DLayer();
+  disposeDopplerRay3DLayer();
   try {
     viewer?.dispose?.();
   } catch {
@@ -6337,6 +7047,7 @@ app.loadHostedCatalog().finally(() => {
     bindViewerObservers();
     attachParcel3DLayer(v);
     attachPartType3DLayer(v);
+    attachDopplerRay3DLayer(v);
     attachCanvasAimPicker(v);
     const galMeta = v.manifest?.galaxy;
     const hasRawParticles =
@@ -6378,6 +7089,16 @@ app.loadHostedCatalog().finally(() => {
           scheduleCompareCapture(CMP_SETTLE_MS);
         }
         postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
+      };
+      v.hooks.onSelect = () => {
+        if (dopplerRayState.enabled) {
+          rebuildDopplerRayGeometry({ triggerRender: true });
+        }
+      };
+      v.hooks.onLinesChanged = () => {
+        if (dopplerRayState.enabled) {
+          rebuildDopplerRayGeometry({ triggerRender: true });
+        }
       };
     }
     if (pendingCameraPreset) {
@@ -6437,6 +7158,9 @@ window.addEventListener("message", (ev) => {
         viewer?.render?.();
         renderPartTypeOverlay2D();
       }
+      if (dopplerRayState.enabled) {
+        rebuildDopplerRayGeometry({ triggerRender: true });
+      }
       if (cmp3dMode !== "off" && cmp3dCache) {
         render3dCompareOverlay();
       }
@@ -6445,6 +7169,10 @@ window.addEventListener("message", (ev) => {
     if (msg.layer === "dm" || msg.layer === "smbh") {
       setPartTypeLayer(msg.layer, Boolean(msg.enabled), { silent: Boolean(msg.silent) });
     }
+  } else if (msg.type === "cgs:set-doppler-ray") {
+    setDopplerRayEnabled(Boolean(msg.enabled), { silent: Boolean(msg.silent) });
+  } else if (msg.type === "cgs-set-doppler-ray-profile") {
+    setDopplerRayProfile(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {
@@ -6477,7 +7205,7 @@ window.addEventListener("message", (ev) => {
     handleProgrammaticRoiSelect(msg);
   } else if (msg.type === "cgs:aim-ray-pick") {
     handleProgrammaticAimPick(msg);
-  } else if (msg.type === "cgs-highlight-velocity") {
+  } else if (msg.type === "cgs-highlight-velocity" || msg.type === "cgs-brush-parcel") {
     applyVelocityHighlight(msg);
   } else if (msg.type === "cgs-recenter") {
     triggerRecenter();
@@ -6505,6 +7233,8 @@ window.addEventListener("message", (ev) => {
       viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
     } else if ((msg.layer === "dm" || msg.layer === "smbh") && typeof msg.value === "boolean") {
       setPartTypeLayer(msg.layer, msg.value, { silent: true });
+    } else if (msg.layer === "doppler" && typeof msg.value === "boolean") {
+      setDopplerRayEnabled(msg.value, { silent: true });
     }
     if (cmp3dMode !== "off") {
       scheduleCompareCapture(CMP_SETTLE_MS);
@@ -6620,6 +7350,9 @@ window.addEventListener("message", (ev) => {
         syncParcelWebGL(true);
         updateParcelOverlayDOM();
       }
+      if (dopplerRayState.enabled) {
+        rebuildDopplerRayGeometry({ triggerRender: true });
+      }
     }
   } else if (msg.type === "cgs-reload-manifest") {
     const nextUrl = new URL(location.href);
@@ -6656,6 +7389,10 @@ window.addEventListener("resize", () => {
   }
   if (partTypeState.dm || partTypeState.smbh) {
     renderPartTypeOverlay2D();
+  }
+  if (dopplerRayState.enabled) {
+    syncDopplerRibbonUniforms();
+    viewer?.render?.();
   }
   if (cmp3dMode !== "off") {
     cmpFrameLru.clear();
