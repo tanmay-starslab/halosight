@@ -109,6 +109,7 @@ export interface CommandPaletteActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenRadioObservatory?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -294,6 +295,15 @@ export class CommandPalette {
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
       30,
       () => this.extraActions.onOpenShocksCavities?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Radio Synchrotron & HI 21 cm Observatory',
+      'LOFAR 150 MHz, VLA/MeerKAT 1.4 GHz, SKA 10 GHz Stokes Q/U Faraday Depolarization & BTFR',
+      'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
+      30,
+      () => this.extraActions.onOpenRadioObservatory?.(),
     );
     this.pushItem(
       items,

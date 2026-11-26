@@ -53,6 +53,7 @@ export interface ScaleRailActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenRadioObservatory?: () => void;
 }
 
 function escapeHtml(value: string): string {
@@ -222,6 +223,13 @@ export class ScaleRail {
               data-tip-placement="right"
               aria-label="Open Shocks, Jellyfish and X-Ray Cavities Lab"
             >${iconSvg('shockwave', 13)}</button>
+            <button
+              type="button"
+              class="rail-explorer-btn"
+              data-open-radio-observatory
+              title="Radio Synchrotron, Stokes Q/U &amp; HI 21 cm Observatory"
+              aria-label="Open Radio Synchrotron and HI 21 cm Observatory"
+            >${iconSvg('radio-dish', 13)}</button>
           </div>
         </div>
         <button
@@ -387,6 +395,10 @@ export class ScaleRail {
 
     this.el.querySelector('[data-open-shocks-cavities]')?.addEventListener('click', () => {
       this.actions.onOpenShocksCavities?.();
+    });
+
+    this.el.querySelector('[data-open-radio-observatory]')?.addEventListener('click', () => {
+      this.actions.onOpenRadioObservatory?.();
     });
   }
 
