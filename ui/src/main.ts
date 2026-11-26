@@ -1988,30 +1988,35 @@ function bootstrap(): void {
     const preset = getWorkspacePresetById(presetId);
     if (!preset) return;
     uisfx.play('select');
-    const st = store.get();
-    if (preset.preferredScale && preset.preferredScale !== st.activeScale) {
-      jumpToScale(preset.preferredScale);
-    }
-    const patch: Partial<typeof st> = {
-      layoutMode: preset.layoutMode,
-      theme: preset.theme,
-      railCollapsed: preset.railCollapsed,
-    };
-    if (preset.activeField) patch.activeField = preset.activeField;
-    if (typeof preset.autoOrbit === 'boolean') patch.autoOrbit = preset.autoOrbit;
-    store.patch(patch);
-    if (preset.layoutMode === 'split') {
-      split.setRatio(preset.splitRatio, true);
-    }
-    setActiveRightTab(spectra.el, preset.rightTab);
-    lastCameraPreset = preset.cameraPreset;
-    viewport.setCameraPreset(preset.cameraPreset);
-    setActiveWorkspacePresetId(preset.id);
-    header.syncActivePreset(preset.id);
-    pushCurrentUndoSnapshot({
-      rightTab: preset.rightTab,
-      splitMode: preset.layoutMode,
-    });
+    void undoStack
+      .runWithoutRecording(() => {
+        const st = store.get();
+        if (preset.preferredScale && preset.preferredScale !== st.activeScale) {
+          jumpToScale(preset.preferredScale);
+        }
+        const patch: Partial<typeof st> = {
+          layoutMode: preset.layoutMode,
+          theme: preset.theme,
+          railCollapsed: preset.railCollapsed,
+        };
+        if (preset.activeField) patch.activeField = preset.activeField;
+        if (typeof preset.autoOrbit === 'boolean') patch.autoOrbit = preset.autoOrbit;
+        store.patch(patch);
+        if (preset.layoutMode === 'split') {
+          split.setRatio(preset.splitRatio, true);
+        }
+        setActiveRightTab(spectra.el, preset.rightTab);
+        lastCameraPreset = preset.cameraPreset;
+        viewport.setCameraPreset(preset.cameraPreset);
+        setActiveWorkspacePresetId(preset.id);
+        header.syncActivePreset(preset.id);
+      })
+      .then(() => {
+        pushCurrentUndoSnapshot({
+          rightTab: preset.rightTab,
+          splitMode: preset.layoutMode,
+        });
+      });
     showToast(`Workspace: ${preset.name}`, `${preset.layoutMode} | ${preset.rightTab} | ${preset.theme}`);
   };
 

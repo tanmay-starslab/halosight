@@ -678,6 +678,7 @@ export class FigureComposerModal {
 
     this.syncControlsUi();
     this.renderSlotsUi();
+    this.redrawAll();
     void this.captureSourcesAndRedraw();
   }
 
@@ -757,8 +758,12 @@ export class FigureComposerModal {
     this.lastCtx = ctx;
     this.cachedSpectraCanvas = ctx.captureSpectraCanvas();
     this.cachedAnalysisCanvas = ctx.captureAnalysisCanvas();
+    // Wait at most 1200 ms for 3D capture so preview updates promptly even under software WebGL2
     try {
-      this.cached3dDataUrl = await ctx.capture3dDataUrl();
+      this.cached3dDataUrl = await Promise.race([
+        ctx.capture3dDataUrl(),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1200)),
+      ]);
       this.cached3dImg = await loadImage(this.cached3dDataUrl);
     } catch {
       this.cached3dDataUrl = null;
