@@ -46,6 +46,7 @@ export interface TopHeaderActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenShocksCavities?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -234,6 +235,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-multimessenger">
                 <span>Multi-Messenger &amp; X-Ray Studio</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-shocks-cavities">
+                <span>Shocks, Jellyfish &amp; X-Ray Cavities</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -793,6 +797,9 @@ export class TopHeader {
         break;
       case 'open-multimessenger':
         this.actions.onOpenMultiMessenger?.();
+        break;
+      case 'open-shocks-cavities':
+        this.actions.onOpenShocksCavities?.();
         break;
       case 'help-docs':
       case 'help-about':

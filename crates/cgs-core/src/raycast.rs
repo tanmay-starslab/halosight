@@ -79,6 +79,21 @@ impl SpatialIndex {
         (nn.item as usize, nn.distance.sqrt())
     }
 
+    /// Find the `k` nearest Voronoi/gas cells `(index, distance_kpc)` to `point_kpc`.
+    #[inline]
+    pub fn nearest_k(&self, point_kpc: [f32; 3], k: usize) -> Vec<(usize, f32)> {
+        let qty = k.min(self.num_cells);
+        if qty == 0 {
+            return Vec::new();
+        }
+        let nz = std::num::NonZeroUsize::new(qty).unwrap();
+        self.tree
+            .nearest_n::<SquaredEuclidean>(&point_kpc, nz)
+            .into_iter()
+            .map(|nn| (nn.item as usize, nn.distance.sqrt()))
+            .collect()
+    }
+
     /// Return all cell indices within `radius_kpc` of `center_kpc`.
     #[inline]
     pub fn within_radius(&self, center_kpc: [f32; 3], radius_kpc: f32) -> Vec<usize> {
