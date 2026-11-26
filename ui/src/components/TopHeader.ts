@@ -61,6 +61,7 @@ export interface TopHeaderActions {
   onOpenJwstAlma?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenAgnSmbh?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
 }
@@ -259,7 +260,7 @@ export class TopHeader {
               class="menu-trigger"
               data-menu="window"
               data-tip-title="Labs &amp; Window Menu"
-              data-tip="Launch all 19 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              data-tip="Launch all 20 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
               aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
@@ -368,6 +369,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
                     </button>
                   </div>
 
@@ -1075,6 +1079,9 @@ export class TopHeader {
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-agn-smbh':
+        this.actions.onOpenAgnSmbh?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();

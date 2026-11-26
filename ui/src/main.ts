@@ -38,6 +38,7 @@ import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -911,6 +912,7 @@ function bootstrap(): void {
   let openJwstAlma = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openAgnSmbh = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -965,6 +967,7 @@ function bootstrap(): void {
     onOpenJwstAlma: () => openJwstAlma(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -1027,6 +1030,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const agnSmbhModal = new AgnSmbhModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -2155,6 +2161,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'agnSmbh',
+    el: agnSmbhModal.el,
+    isOpen: () => agnSmbhModal.isOpen(),
+    close: (opts) => agnSmbhModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2231,6 +2243,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openAgnSmbh = () => {
+    modalManager.open('agnSmbh', () => agnSmbhModal.open());
   };
 
   openVoigtLab = () => {
@@ -2860,6 +2876,7 @@ function bootstrap(): void {
       onOpenJwstAlma: () => openJwstAlma(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3156,6 +3173,7 @@ function bootstrap(): void {
     jwstAlmaModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    agnSmbhModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,

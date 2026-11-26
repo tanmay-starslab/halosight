@@ -1,5 +1,6 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
+pub mod agn_smbh_api;
 pub mod bayesian_api;
 pub mod cache;
 pub mod catalog_api;
@@ -833,6 +834,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/outflows/benchmarks",
             get(outflows_api::outflows_benchmarks_handler),
         )
+        .route("/api/agn/sed", post(agn_smbh_api::agn_sed_handler))
+        .route(
+            "/api/agn/reverberation",
+            post(agn_smbh_api::agn_reverberation_handler),
+        )
+        .route("/api/agn/scaling", post(agn_smbh_api::agn_scaling_handler))
+        .route(
+            "/api/agn/benchmarks",
+            get(agn_smbh_api::agn_benchmarks_handler),
+        )
+        .route("/api/agn/export", post(agn_smbh_api::agn_export_handler))
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
