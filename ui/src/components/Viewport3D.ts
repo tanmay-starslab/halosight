@@ -10,7 +10,14 @@ function isLocalHdf5Object(obj: CosmicObject): boolean {
 const RAPID_SWITCH_DEBOUNCE_MS = 55;
 const CAM_PRESET_STYLE_ID = 'cgs-viewport-cam-preset-styles';
 
-export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset';
+export type CameraPreset = 'face-on' | 'edge-on' | 'iso' | 'reset' | 'zoom-core' | 'wide-halo';
+export type ExplorerLayerId =
+  | 'density'
+  | 'temperature'
+  | 'starlight'
+  | 'metals'
+  | 'velocity'
+  | 'magnetic';
 export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
 export type PartTypeLayer = 'dm' | 'smbh';
@@ -286,6 +293,8 @@ export class Viewport3D {
   private ignoreNextOrbitSync = false;
   private pendingVelocityHighlight: Record<string, unknown> | null = null;
   private pendingCameraPreset: CameraPreset | null = null;
+  private pendingExplorerLayer: ExplorerLayerId | null = null;
+  private pendingSpecies: string | null = null;
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
   private pendingFov: number | null = null;
@@ -449,6 +458,15 @@ export class Viewport3D {
         this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
       }
 
+      if (changed.has('uiMode')) {
+        this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
+        this.updatePresetPillVisibility();
+      }
+
+      if (changed.has('activeField') && state.uiMode !== 'explorer') {
+        this.setSpecies(state.activeField);
+      }
+
       if (changed.has('layers')) {
         this.post({ type: 'cgs-toggle-layer', layer: 'gas', value: state.layers.gas });
         this.post({ type: 'cgs-toggle-layer', layer: 'stars', value: state.layers.stars });
@@ -567,6 +585,7 @@ export class Viewport3D {
     const params = new URLSearchParams();
     params.set('load_id', String(loadId));
     params.set('theme', state.theme);
+    params.set('ui_mode', state.uiMode);
     if (state.colorblindSafe) {
       params.set('cvd', '1');
     }
@@ -821,8 +840,18 @@ export class Viewport3D {
   private syncLiveStateAfterReady(): void {
     const state = store.get();
     this.post({ type: 'cgs-set-theme', theme: state.theme });
+    this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
+    if (this.pendingExplorerLayer) {
+      const layer = this.pendingExplorerLayer;
+      this.pendingExplorerLayer = null;
+      this.post({ type: 'cgs:set-explorer-layer', layer });
+    } else if (this.pendingSpecies) {
+      const sp = this.pendingSpecies;
+      this.pendingSpecies = null;
+      this.post({ type: 'cgs:set-species', species: sp });
+    }
     this.post({
       type: 'cgs-sync-ray',
       impactB: state.ray.impactB,
@@ -1089,7 +1118,14 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:camera-preset-applied') {
       const p = msg.preset;
-      if (p === 'face-on' || p === 'edge-on' || p === 'iso' || p === 'reset') {
+      if (
+        p === 'face-on' ||
+        p === 'edge-on' ||
+        p === 'iso' ||
+        p === 'reset' ||
+        p === 'zoom-core' ||
+        p === 'wide-halo'
+      ) {
         this.syncActivePresetUI(p);
       } else {
         this.syncActivePresetUI(null);
@@ -1188,6 +1224,26 @@ export class Viewport3D {
     }
     this.pendingCameraPreset = null;
     this.post({ type: 'cgs:camera-preset', preset });
+  }
+
+  setSpecies(species: string): void {
+    const clean = species.trim();
+    if (!clean) return;
+    if (!this.iframeReady) {
+      this.pendingSpecies = clean;
+      return;
+    }
+    this.pendingSpecies = null;
+    this.post({ type: 'cgs:set-species', species: clean });
+  }
+
+  setExplorerLayer(layer: ExplorerLayerId): void {
+    if (!this.iframeReady) {
+      this.pendingExplorerLayer = layer;
+      return;
+    }
+    this.pendingExplorerLayer = null;
+    this.post({ type: 'cgs:set-explorer-layer', layer });
   }
 
   getActiveCameraPreset(): CameraPreset | null {
@@ -1406,6 +1462,8 @@ export class Viewport3D {
     this.pendingSubsetMask = null;
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
+    this.pendingExplorerLayer = null;
+    this.pendingSpecies = null;
     this.pendingDepthBounds = null;
     this.pendingProjection = null;
     this.pendingFov = null;
