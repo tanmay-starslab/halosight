@@ -985,6 +985,7 @@ export interface HostedSightlineMeta {
   catalogSize: number;
   sightlineIndex: number;
   entryIds: string[];
+  entries?: HostedSightlineEntry[];
   provenanceLabel: string;
   cacheStatus: string;
   componentsByIonId: Record<string, HostedComponentDetail[]>;
@@ -1452,6 +1453,16 @@ async function fetchHostedCatalogCached(
 
   hostedCatalogInFlight.set(baseUrl, task);
   return task;
+}
+
+export async function fetchHostedCatalog(
+  object: CosmicObject,
+  signal?: AbortSignal,
+): Promise<HostedCatalog | null> {
+  const baseUrl = resolveHostedBaseUrl(object);
+  if (!baseUrl) return null;
+  const res = await fetchHostedCatalogCached(baseUrl, signal);
+  return res?.catalog ?? null;
 }
 
 async function fetchHostedBinCached(
@@ -1993,6 +2004,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
       catalogSize: catRes.catalog.entries.length,
       sightlineIndex: index,
       entryIds: catRes.catalog.entries.map((e) => e.id),
+      entries: catRes.catalog.entries,
       provenanceLabel: provenance,
       cacheStatus: binRes.cacheStatus,
       componentsByIonId: built.componentsByIonId,

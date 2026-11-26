@@ -101,6 +101,7 @@ export interface CommandPaletteActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onToggleSightlineFinder?: () => void;
 }
 
 export class CommandPalette {
@@ -285,6 +286,15 @@ export class CommandPalette {
         store.patch({ engineMode: 'rust-local' });
         store.selectObject(NATIVE_BENCHMARK_CLUSTER);
       },
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Open Smart Sightline Finder',
+      '⌘J / Ctrl+J — Filter rays by Strong O VI, LLS/DLA, Multiphase, Outflow or Disk',
+      'smart sightline finder filter query dla lls strong ovi multiphase outflow disk azimuth impact ray step cmd+j ctrl+j',
+      29,
+      () => this.extraActions.onToggleSightlineFinder?.(),
     );
     this.pushItem(
       items,

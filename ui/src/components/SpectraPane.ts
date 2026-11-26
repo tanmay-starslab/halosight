@@ -2,6 +2,8 @@ import {
   API_BASE,
   castSightlineRay,
   computeVelocityXcorr,
+  fetchHostedCatalog,
+  foldAzimuthDeg,
   formatPhysicalLength,
   getPhysicalRayBounds,
   resolveHostedBaseUrl,
@@ -9,6 +11,7 @@ import {
   toServerAssetUrl,
   unitToKpcFactor,
   type HostedComponentDetail,
+  type HostedSightlineEntry,
   type HostedSightlineMeta,
   type VelocityXcorrResult,
 } from '../api/client';
@@ -313,6 +316,148 @@ const IONIZATION_ENERGY_ORDER: ReadonlyArray<string> = [
 const IONIZATION_ENERGY_RANK = new Map<string, number>(
   IONIZATION_ENERGY_ORDER.map((ion, idx) => [ion.toLowerCase(), idx]),
 );
+
+type SightlineFinderIon =
+  | 'HI'
+  | 'MgII'
+  | 'SiII'
+  | 'CII'
+  | 'SiIII'
+  | 'CIII'
+  | 'SiIV'
+  | 'CIV'
+  | 'NV'
+  | 'OVI'
+  | 'NeVIII'
+  | 'OVII';
+
+type SightlineFinderPreset =
+  | 'all'
+  | 'strong-ovi'
+  | 'lls-dla'
+  | 'multiphase'
+  | 'outflow'
+  | 'disk'
+  | 'custom';
+
+type SightlineFinderSort = 'logN-desc' | 'b-asc' | 'phi-desc' | 'ray-id';
+
+interface SightlineFinderRow {
+  id: string;
+  catalogIndex: number;
+  bKpc: number;
+  azDeg: number;
+  phiDeg: number;
+  incDeg: number;
+  orientation: string;
+  logN: number | null;
+  entry: HostedSightlineEntry;
+}
+
+const SIGHTLINE_FINDER_IONS: ReadonlyArray<{ id: SightlineFinderIon; label: string }> = [
+  { id: 'HI', label: 'H I' },
+  { id: 'MgII', label: 'Mg II' },
+  { id: 'SiII', label: 'Si II' },
+  { id: 'CII', label: 'C II' },
+  { id: 'SiIII', label: 'Si III' },
+  { id: 'CIII', label: 'C III' },
+  { id: 'SiIV', label: 'Si IV' },
+  { id: 'CIV', label: 'C IV' },
+  { id: 'NV', label: 'N V' },
+  { id: 'OVI', label: 'O VI' },
+  { id: 'NeVIII', label: 'Ne VIII' },
+  { id: 'OVII', label: 'O VII' },
+];
+
+const SIGHTLINE_FINDER_ION_LABEL = new Map<SightlineFinderIon, string>(
+  SIGHTLINE_FINDER_IONS.map((item) => [item.id, item.label]),
+);
+
+function wrapDeg360(deg: number): number {
+  if (!Number.isFinite(deg)) return 0;
+  return ((deg % 360) + 360) % 360;
+}
+
+function deriveEntryAzimuthDeg(entry: HostedSightlineEntry): number {
+  const raw = entry as HostedSightlineEntry & { az?: unknown; az_deg?: unknown };
+  if (typeof raw.azimuth_deg === 'number' && Number.isFinite(raw.azimuth_deg)) {
+    return wrapDeg360(raw.azimuth_deg);
+  }
+  if (typeof raw.az_deg === 'number' && Number.isFinite(raw.az_deg)) {
+    return wrapDeg360(raw.az_deg);
+  }
+  if (typeof raw.az === 'number' && Number.isFinite(raw.az)) {
+    return wrapDeg360(raw.az);
+  }
+  const idMatch = String(entry.id ?? '').match(/_a(\d+(?:\.\d+)?)(?:_|$)/i);
+  if (idMatch) {
+    const parsed = Number(idMatch[1]);
+    if (Number.isFinite(parsed)) return wrapDeg360(parsed);
+  }
+  if (
+    Array.isArray(entry.p0) &&
+    entry.p0.length === 3 &&
+    Array.isArray(entry.p1) &&
+    entry.p1.length === 3
+  ) {
+    const [x0, y0, z0] = entry.p0.map(Number);
+    const [x1, y1, z1] = entry.p1.map(Number);
+    if ([x0, y0, z0, x1, y1, z1].every(Number.isFinite)) {
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const dz = z1 - z0;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const t = d2 > 1e-12 ? -(x0 * dx + y0 * dy + z0 * dz) / d2 : 0;
+      const cx = x0 + t * dx;
+      const cy = y0 + t * dy;
+      const cz = z0 + t * dz;
+      if (cx * cx + cy * cy > 1e-9) {
+        return wrapDeg360((Math.atan2(cy, cx) * 180) / Math.PI);
+      }
+      if (cx * cx + cz * cz > 1e-9) {
+        return wrapDeg360((Math.atan2(cz, cx) * 180) / Math.PI);
+      }
+    }
+  }
+  return 0;
+}
+
+function deriveEntryInclinationDeg(entry: HostedSightlineEntry): number {
+  if (typeof entry.inclination_deg === 'number' && Number.isFinite(entry.inclination_deg)) {
+    return entry.inclination_deg;
+  }
+  const o = (entry.orientation ?? '').toLowerCase();
+  if (o.startsWith('face')) return 12;
+  if (o.startsWith('edge')) return 86;
+  return 58;
+}
+
+function getEntryIonLogN(entry: HostedSightlineEntry, ion: SightlineFinderIon): number | null {
+  const direct = entry.logN?.[ion];
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  const aod = entry.logN_aod?.[ion];
+  if (typeof aod === 'number' && Number.isFinite(aod)) return aod;
+  return null;
+}
+
+function formatFinderImpactB(bKpc: number): string {
+  if (!Number.isFinite(bKpc)) return '0.0';
+  if (bKpc >= 1000) return `${(bKpc / 1000).toFixed(2)}M`;
+  if (bKpc >= 100) return bKpc.toFixed(0);
+  if (bKpc >= 10) return bKpc.toFixed(1);
+  return bKpc.toFixed(2);
+}
+
+function formatFinderLogN(val: number | null): string {
+  if (val === null || !Number.isFinite(val)) return '—';
+  if (val <= 0) return '< 10.0';
+  return val.toFixed(2);
+}
+
+function formatCompactRayId(id: string): string {
+  if (id.length <= 22) return id;
+  return `${id.slice(0, 14)}…${id.slice(-6)}`;
+}
 
 export type SpectraLayoutMode = 'grid' | 'stack';
 
@@ -1965,9 +2110,35 @@ export class SpectraPane {
   private provenanceBadgeEl!: HTMLElement;
   private provenanceDetailEl!: HTMLElement;
   private sightlineNavEl!: HTMLElement;
-  private sightlineIndexEl!: HTMLElement;
+  private sightlineIndexEl!: HTMLButtonElement;
   private sightlineBEl!: HTMLElement;
   private sightlineBSoloEl!: HTMLElement;
+  private sfPrevBtn!: HTMLButtonElement;
+  private sfNextBtn!: HTMLButtonElement;
+  private sightlineFinderPopover!: HTMLElement;
+  private sightlineFinderOpen = false;
+  private sfIonSelect!: HTMLSelectElement;
+  private sfMinLogNInput!: HTMLInputElement;
+  private sfMinLogNRange!: HTMLInputElement;
+  private sfMaxBInput!: HTMLInputElement;
+  private sfSortSelect!: HTMLSelectElement;
+  private sfCountEl!: HTMLElement;
+  private sfActiveSummaryEl!: HTMLElement;
+  private sfIonColHeadEl!: HTMLElement;
+  private sfListEl!: HTMLElement;
+  private sfResetBtn!: HTMLButtonElement;
+  private finderCatalogEntries: HostedSightlineEntry[] = [];
+  private finderCatalogObjectId: string | null = null;
+  private finderPreset: SightlineFinderPreset = 'all';
+  private finderIon: SightlineFinderIon = 'OVI';
+  private finderMinLogN: number | null = null;
+  private finderMaxBKpc: number | null = null;
+  private finderPhiMin: number | null = null;
+  private finderPhiMax: number | null = null;
+  private finderRequireMgII: number | null = null;
+  private finderSort: SightlineFinderSort = 'ray-id';
+  private finderMatches: SightlineFinderRow[] = [];
+  private finderCursorIndex = 0;
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -2055,6 +2226,7 @@ export class SpectraPane {
     this.onStepSightlineBound = (ev: Event) => this.handleStepSightlineEvent(ev);
     this.onWindowClickBound = () => {
       if (this.controlsOpen) this.setControlsOpen(false);
+      if (this.sightlineFinderOpen) this.closeSightlineFinder({ silent: true });
       if (this.xcorrPinned) {
         this.xcorrPinned = false;
         this.syncXcorrPopoverVisibility();
@@ -2128,6 +2300,12 @@ export class SpectraPane {
 
       if (changed.has('activeObject')) {
         this.activeHosted = null;
+        this.finderCatalogEntries = [];
+        this.finderCatalogObjectId = state.activeObject.id;
+        this.resetSightlineFinderFilter({ silent: true });
+        if (this.sightlineFinderOpen) {
+          this.closeSightlineFinder({ silent: true });
+        }
         this.syncProvenance(state);
         this.syncComparisonUi();
         this.syncEmissionSbStrip(state);
@@ -2240,6 +2418,52 @@ export class SpectraPane {
 
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal.isOpen()) return;
+    if (this.sightlineFinderOpen) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeSightlineFinder();
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inSelect = activeEl?.tagName === 'SELECT';
+      const inNumber =
+        activeEl?.tagName === 'INPUT' &&
+        ((activeEl as HTMLInputElement).type === 'number' ||
+          (activeEl as HTMLInputElement).type === 'range');
+      if (!inSelect && !inNumber && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        if (this.finderMatches.length > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          const delta = e.key === 'ArrowDown' ? 1 : -1;
+          this.finderCursorIndex =
+            (this.finderCursorIndex + delta + this.finderMatches.length) % this.finderMatches.length;
+          this.syncFinderCursorRow();
+        }
+        return;
+      }
+      if (e.key === 'Enter' && !inSelect) {
+        const insideFinder =
+          !activeEl ||
+          activeEl === document.body ||
+          this.sightlineFinderPopover.contains(activeEl) ||
+          activeEl === this.sightlineIndexEl;
+        const onButton =
+          activeEl?.tagName === 'BUTTON' &&
+          !activeEl.classList.contains('sf-row') &&
+          activeEl !== this.sightlineIndexEl;
+        if (insideFinder && !onButton && this.finderMatches.length > 0) {
+          const row = this.finderMatches[this.finderCursorIndex] ?? this.finderMatches[0];
+          if (row) {
+            e.preventDefault();
+            e.stopPropagation();
+            this.selectFinderRow(row);
+          }
+        }
+        return;
+      }
+      return;
+    }
     if (e.key === 'Escape') {
       if (this.controlsOpen) {
         this.setControlsOpen(false);
@@ -2451,11 +2675,35 @@ export class SpectraPane {
     }
     if (!nextSid) return;
 
+    const st = store.get();
+    const entry =
+      (nextIdx >= 0 ? this.finderCatalogEntries[nextIdx] : undefined) ??
+      this.finderCatalogEntries.find((e) => e.id === nextSid) ??
+      null;
+    let rayPatch: Partial<StudioState['ray']> | undefined;
+    let targetBKpc = this.activeHosted.bKpc;
+    let targetAzDeg = this.activeHosted.azimuthDeg;
+    let targetIncDeg = this.activeHosted.inclinationDeg;
+
+    if (entry) {
+      const bounds = getPhysicalRayBounds(st.activeObject);
+      const bKpc = Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0;
+      const bPhys = bKpc / Math.max(1e-9, bounds.toKpc);
+      const impactB = Math.max(0, Math.min(0.95, bPhys / Math.max(1e-6, bounds.halfBox)));
+      targetBKpc = bKpc;
+      targetAzDeg = deriveEntryAzimuthDeg(entry);
+      targetIncDeg = deriveEntryInclinationDeg(entry);
+      rayPatch = {
+        impactB,
+        azimuthDeg: targetAzDeg,
+        inclinationDeg: targetIncDeg,
+      };
+    }
+
     uisfx.play('select');
-    store.selectSightline(nextSid);
+    store.selectSightline(nextSid, rayPatch);
 
     if (opts?.dispatchEvent !== false) {
-      const st = store.get();
       window.dispatchEvent(
         new CustomEvent('cgs:select-sightline', {
           detail: {
@@ -2464,9 +2712,10 @@ export class SpectraPane {
             index: nextIdx >= 0 ? nextIdx : this.activeHosted.sightlineIndex,
             catalogSize: n,
             objectId: st.activeObject.id,
-            bKpc: this.activeHosted.bKpc,
-            azimuthDeg: this.activeHosted.azimuthDeg,
-            inclinationDeg: this.activeHosted.inclinationDeg,
+            bKpc: targetBKpc,
+            impactB: rayPatch?.impactB,
+            azimuthDeg: targetAzDeg,
+            inclinationDeg: targetIncDeg,
             source: 'spectra-scrubber',
           },
         }),
@@ -2532,6 +2781,24 @@ export class SpectraPane {
 
   stepSightline(delta: -1 | 1): void {
     if (!this.activeHosted || this.activeHosted.entryIds.length <= 1) return;
+    if (this.isSightlineFilterActive()) {
+      const matches = this.finderMatches;
+      if (matches.length === 0) return;
+      const curSid = this.activeHosted.sid;
+      const pos = matches.findIndex((m) => m.id === curSid);
+      let nextPos: number;
+      if (pos >= 0) {
+        nextPos = (pos + delta + matches.length) % matches.length;
+      } else {
+        nextPos = delta > 0 ? 0 : matches.length - 1;
+      }
+      const nextRow = matches[nextPos];
+      if (nextRow) {
+        this.finderCursorIndex = nextPos;
+        this.selectHostedSightline({ sid: nextRow.id }, { dispatchEvent: true });
+      }
+      return;
+    }
     const n = this.activeHosted.entryIds.length;
     const nextIdx = (this.activeHosted.sightlineIndex + delta + n) % n;
     this.selectHostedSightline({ index: nextIdx }, { dispatchEvent: true });
@@ -2547,18 +2814,29 @@ export class SpectraPane {
       this.prefetchTimer = null;
     }
 
-    const n = hosted.entryIds.length;
-    const adjIndices = [
-      (hosted.sightlineIndex + 1) % n,
-      (hosted.sightlineIndex - 1 + n) % n,
-    ];
-    const adjSids = Array.from(
-      new Set(
-        adjIndices
-          .map((idx) => hosted.entryIds[idx])
-          .filter((sid): sid is string => Boolean(sid && sid !== hosted.sid)),
-      ),
-    );
+    let adjSids: string[] = [];
+    if (this.isSightlineFilterActive() && this.finderMatches.length > 0) {
+      const m = this.finderMatches;
+      const pos = m.findIndex((row) => row.id === hosted.sid);
+      const nextSid = m[pos >= 0 ? (pos + 1) % m.length : 0]?.id;
+      const prevSid = m[pos >= 0 ? (pos - 1 + m.length) % m.length : m.length - 1]?.id;
+      adjSids = Array.from(
+        new Set([nextSid, prevSid].filter((sid): sid is string => Boolean(sid && sid !== hosted.sid))),
+      );
+    } else {
+      const n = hosted.entryIds.length;
+      const adjIndices = [
+        (hosted.sightlineIndex + 1) % n,
+        (hosted.sightlineIndex - 1 + n) % n,
+      ];
+      adjSids = Array.from(
+        new Set(
+          adjIndices
+            .map((idx) => hosted.entryIds[idx])
+            .filter((sid): sid is string => Boolean(sid && sid !== hosted.sid)),
+        ),
+      );
+    }
     if (adjSids.length === 0) return;
 
     const runPrefetch = () => {
@@ -2695,6 +2973,9 @@ export class SpectraPane {
     const obsOptionsHtml = OBSERVATORY_PRESETS.map(
       (p) => `<option value="${p.id}">${p.name}</option>`,
     ).join('');
+    const finderIonOptionsHtml = SIGHTLINE_FINDER_IONS.map(
+      (ion) => `<option value="${ion.id}"${ion.id === 'OVI' ? ' selected' : ''}>${ion.label}</option>`,
+    ).join('');
 
     this.el.innerHTML = `
       <div class="spectra-toolbar">
@@ -2719,10 +3000,15 @@ export class SpectraPane {
                 title="Previous hosted sightline (←)"
                 aria-label="Previous hosted sightline"
               >←</button>
-              <span
-                class="sightline-scrubber-index mono"
+              <button
+                type="button"
+                class="sightline-scrubber-index sightline-finder-trigger mono"
                 data-slot="sightline-index"
-              >Ray 1 / 1</span>
+                data-action="toggle-sightline-finder"
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                title="Smart Sightline Finder &amp; Scientific Filter (⌘J / Ctrl+J)"
+              >Ray 1 / 1</button>
               <button
                 type="button"
                 data-action="next-sightline"
@@ -2745,6 +3031,121 @@ export class SpectraPane {
               title="Return to real hosted THOR sightline spectrum"
               style="height:24px;font-size:11px;"
             >↩ Hosted</button>
+          </div>
+        </div>
+
+        <div
+          class="sightline-finder-popover"
+          data-slot="sightline-finder-popover"
+          role="dialog"
+          aria-label="Smart Sightline Finder"
+          aria-hidden="true"
+          tabindex="-1"
+        >
+          <div class="sf-header">
+            <div class="sf-title-group">
+              <span class="sf-title">Smart Sightline Finder</span>
+              <kbd class="sf-kbd">⌘J</kbd>
+            </div>
+            <div class="sf-header-actions">
+              <button
+                type="button"
+                class="mini-pill-btn sf-reset-btn"
+                data-action="finder-reset"
+                data-slot="sf-reset-btn"
+                title="Reset filter and restore all sightlines"
+                hidden
+              >Reset</button>
+              <button
+                type="button"
+                class="icon-btn-flat"
+                data-action="close-finder"
+                title="Close (Esc)"
+                aria-label="Close Smart Sightline Finder"
+              >×</button>
+            </div>
+          </div>
+
+          <div class="sf-presets" role="group" aria-label="Scientific sightline presets">
+            <button type="button" class="sf-preset-chip active" data-sf-preset="all">All</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="strong-ovi" title="log N(O VI) ≥ 14.5 cm⁻²">Strong O VI</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="lls-dla" title="log N(H I) ≥ 17.2 cm⁻²">LLS / DLA</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="multiphase" title="log N(Mg II) ≥ 12.5 and log N(O VI) ≥ 14.0">Multiphase</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="outflow" title="Folded minor-axis cone Φ ≥ 60°">Outflow (Φ ≥ 60°)</button>
+            <button type="button" class="sf-preset-chip" data-sf-preset="disk" title="Folded major-axis plane Φ ≤ 30°">Disk (Φ ≤ 30°)</button>
+          </div>
+
+          <div class="sf-controls">
+            <label class="sf-field">
+              <span class="sf-field-label">Ion</span>
+              <select class="sf-select" data-slot="sf-ion" aria-label="Filter ion">
+                ${finderIonOptionsHtml}
+              </select>
+            </label>
+
+            <label class="sf-field">
+              <span class="sf-field-label">min log N</span>
+              <div class="sf-logn-wrap">
+                <input
+                  type="number"
+                  class="sf-input mono"
+                  data-slot="sf-min-logn"
+                  min="8"
+                  max="23"
+                  step="0.1"
+                  placeholder="Any"
+                  aria-label="Minimum log column density"
+                />
+                <input
+                  type="range"
+                  class="sf-range"
+                  data-slot="sf-min-logn-range"
+                  min="10"
+                  max="21"
+                  step="0.1"
+                  value="10"
+                  aria-label="Minimum log column density slider"
+                />
+              </div>
+            </label>
+
+            <label class="sf-field">
+              <span class="sf-field-label">max b [kpc]</span>
+              <input
+                type="number"
+                class="sf-input mono"
+                data-slot="sf-max-b"
+                min="0"
+                step="5"
+                placeholder="Any"
+                aria-label="Maximum impact parameter in kpc"
+              />
+            </label>
+
+            <label class="sf-field">
+              <span class="sf-field-label">Sort</span>
+              <select class="sf-select" data-slot="sf-sort" aria-label="Sort matching sightlines">
+                <option value="logN-desc">log N (high → low)</option>
+                <option value="b-asc">b (inner → outer)</option>
+                <option value="phi-desc">Φ (outflow → disk)</option>
+                <option value="ray-id" selected>Ray ID</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="sf-summary">
+            <span class="sf-count mono" data-slot="sf-count">0 matching / 0 total</span>
+            <span class="sf-active-summary mono" data-slot="sf-active-summary">↑↓ Enter to jump</span>
+          </div>
+
+          <div class="sf-table-wrap">
+            <div class="sf-list-head mono" aria-hidden="true">
+              <span>Ray ID</span>
+              <span class="sf-col-num">b [kpc]</span>
+              <span class="sf-col-num">Φ [deg]</span>
+              <span class="sf-col-num" data-slot="sf-ion-col">log N (O VI)</span>
+            </div>
+            <div class="sf-list" data-slot="sf-list" role="listbox" aria-label="Matching sightlines"></div>
           </div>
         </div>
 
@@ -3155,9 +3556,22 @@ export class SpectraPane {
     this.provenanceBadgeEl = this.el.querySelector('[data-slot="provenance-badge"]')!;
     this.provenanceDetailEl = this.el.querySelector('[data-slot="provenance-detail"]')!;
     this.sightlineNavEl = this.el.querySelector('[data-slot="sightline-nav"]')!;
-    this.sightlineIndexEl = this.el.querySelector('[data-slot="sightline-index"]')!;
+    this.sightlineIndexEl = this.el.querySelector<HTMLButtonElement>('[data-slot="sightline-index"]')!;
     this.sightlineBEl = this.el.querySelector('[data-slot="sightline-b"]')!;
     this.sightlineBSoloEl = this.el.querySelector('[data-slot="sightline-b-solo"]')!;
+    this.sfPrevBtn = this.el.querySelector<HTMLButtonElement>('[data-action="prev-sightline"]')!;
+    this.sfNextBtn = this.el.querySelector<HTMLButtonElement>('[data-action="next-sightline"]')!;
+    this.sightlineFinderPopover = this.el.querySelector<HTMLElement>('[data-slot="sightline-finder-popover"]')!;
+    this.sfIonSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="sf-ion"]')!;
+    this.sfMinLogNInput = this.el.querySelector<HTMLInputElement>('[data-slot="sf-min-logn"]')!;
+    this.sfMinLogNRange = this.el.querySelector<HTMLInputElement>('[data-slot="sf-min-logn-range"]')!;
+    this.sfMaxBInput = this.el.querySelector<HTMLInputElement>('[data-slot="sf-max-b"]')!;
+    this.sfSortSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="sf-sort"]')!;
+    this.sfCountEl = this.el.querySelector<HTMLElement>('[data-slot="sf-count"]')!;
+    this.sfActiveSummaryEl = this.el.querySelector<HTMLElement>('[data-slot="sf-active-summary"]')!;
+    this.sfIonColHeadEl = this.el.querySelector<HTMLElement>('[data-slot="sf-ion-col"]')!;
+    this.sfListEl = this.el.querySelector<HTMLElement>('[data-slot="sf-list"]')!;
+    this.sfResetBtn = this.el.querySelector<HTMLButtonElement>('[data-slot="sf-reset-btn"]')!;
     this.snapHostedBtn = this.el.querySelector('[data-slot="snap-hosted-btn"]')!;
     this.comparePinBtn = this.el.querySelector('[data-spectra-compare-pin]')!;
     this.compareClearBtn = this.el.querySelector('[data-spectra-compare-clear]')!;
@@ -3533,12 +3947,352 @@ export class SpectraPane {
 
   private setControlsOpen(open: boolean): void {
     if (this.controlsOpen === open) return;
+    if (open && this.sightlineFinderOpen) {
+      this.closeSightlineFinder({ silent: true });
+    }
     this.controlsOpen = open;
     this.controlsPopover.classList.toggle('open', open);
     this.controlsPopover.setAttribute('aria-hidden', String(!open));
     this.controlsBtn.classList.toggle('active', open);
     this.controlsBtn.setAttribute('aria-expanded', String(open));
     uisfx.play(open ? 'popover-open' : 'popover-close');
+  }
+
+  isSightlineFinderOpen(): boolean {
+    return this.sightlineFinderOpen;
+  }
+
+  isSightlineFilterActive(): boolean {
+    return (
+      this.finderPreset !== 'all' ||
+      this.finderMinLogN !== null ||
+      this.finderMaxBKpc !== null ||
+      this.finderPhiMin !== null ||
+      this.finderPhiMax !== null ||
+      this.finderRequireMgII !== null
+    );
+  }
+
+  openSightlineFinder(): void {
+    if (this.sightlineFinderOpen) return;
+    if (this.controlsOpen) this.setControlsOpen(false);
+    this.sightlineFinderOpen = true;
+    this.sightlineFinderPopover.classList.add('open');
+    this.sightlineFinderPopover.setAttribute('aria-hidden', 'false');
+    this.sightlineIndexEl.classList.add('active');
+    this.sightlineIndexEl.setAttribute('aria-expanded', 'true');
+    uisfx.play('popover-open');
+    this.syncFinderControlsUi();
+    this.recomputeSightlineFinder();
+    void this.ensureFinderCatalogLoaded();
+    requestAnimationFrame(() => {
+      if (this.sightlineFinderOpen) {
+        this.sightlineFinderPopover.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  closeSightlineFinder(opts: { silent?: boolean } = {}): void {
+    if (!this.sightlineFinderOpen) return;
+    this.sightlineFinderOpen = false;
+    this.sightlineFinderPopover.classList.remove('open');
+    this.sightlineFinderPopover.setAttribute('aria-hidden', 'true');
+    this.sightlineIndexEl.classList.remove('active');
+    this.sightlineIndexEl.setAttribute('aria-expanded', 'false');
+    if (!opts.silent) {
+      uisfx.play('popover-close');
+    }
+  }
+
+  toggleSightlineFinder(): void {
+    if (this.sightlineFinderOpen) {
+      this.closeSightlineFinder();
+    } else {
+      this.openSightlineFinder();
+    }
+  }
+
+  private async ensureFinderCatalogLoaded(): Promise<void> {
+    const st = store.get();
+    const obj = st.activeObject;
+    if (this.finderCatalogObjectId === obj.id && this.finderCatalogEntries.length > 0) {
+      return;
+    }
+    const cat = await fetchHostedCatalog(obj);
+    if (!cat || store.get().activeObject.id !== obj.id) return;
+    this.finderCatalogObjectId = obj.id;
+    this.finderCatalogEntries = cat.entries;
+    this.recomputeSightlineFinder();
+    this.syncProvenance(store.get());
+  }
+
+  private applyFinderPreset(preset: SightlineFinderPreset): void {
+    uisfx.play('select');
+    if (preset === 'all') {
+      this.resetSightlineFinderFilter({ silent: true });
+      return;
+    }
+    this.finderPreset = preset;
+    this.finderMaxBKpc = null;
+    this.finderPhiMin = null;
+    this.finderPhiMax = null;
+    this.finderRequireMgII = null;
+
+    if (preset === 'strong-ovi') {
+      this.finderIon = 'OVI';
+      this.finderMinLogN = 14.5;
+      this.finderSort = 'logN-desc';
+    } else if (preset === 'lls-dla') {
+      this.finderIon = 'HI';
+      this.finderMinLogN = 17.2;
+      this.finderSort = 'logN-desc';
+    } else if (preset === 'multiphase') {
+      this.finderIon = 'OVI';
+      this.finderMinLogN = 14.0;
+      this.finderRequireMgII = 12.5;
+      this.finderSort = 'logN-desc';
+    } else if (preset === 'outflow') {
+      this.finderMinLogN = null;
+      this.finderPhiMin = 60;
+      this.finderSort = 'phi-desc';
+    } else if (preset === 'disk') {
+      this.finderMinLogN = null;
+      this.finderPhiMax = 30;
+      this.finderSort = 'b-asc';
+    }
+
+    this.finderCursorIndex = 0;
+    this.syncFinderControlsUi();
+    this.recomputeSightlineFinder();
+    this.syncProvenance(store.get());
+  }
+
+  private resetSightlineFinderFilter(opts: { silent?: boolean } = {}): void {
+    if (!opts.silent) uisfx.play('click');
+    this.finderPreset = 'all';
+    this.finderMinLogN = null;
+    this.finderMaxBKpc = null;
+    this.finderPhiMin = null;
+    this.finderPhiMax = null;
+    this.finderRequireMgII = null;
+    this.finderSort = 'ray-id';
+    this.finderCursorIndex = 0;
+    this.syncFinderControlsUi();
+    this.recomputeSightlineFinder();
+    this.syncProvenance(store.get());
+  }
+
+  private syncFinderControlsUi(): void {
+    if (!this.sightlineFinderPopover) return;
+    this.sightlineFinderPopover.querySelectorAll<HTMLButtonElement>('[data-sf-preset]').forEach((btn) => {
+      const isMatch = btn.dataset.sfPreset === this.finderPreset;
+      btn.classList.toggle('active', isMatch);
+      btn.setAttribute('aria-pressed', String(isMatch));
+    });
+    if (this.sfIonSelect && this.sfIonSelect.value !== this.finderIon) {
+      this.sfIonSelect.value = this.finderIon;
+    }
+    if (this.sfMinLogNInput) {
+      const targetStr = this.finderMinLogN !== null ? this.finderMinLogN.toFixed(1) : '';
+      if (document.activeElement !== this.sfMinLogNInput && this.sfMinLogNInput.value !== targetStr) {
+        this.sfMinLogNInput.value = targetStr;
+      }
+    }
+    if (this.sfMinLogNRange) {
+      const sliderVal =
+        this.finderMinLogN !== null ? Math.max(10, Math.min(21, this.finderMinLogN)) : 10;
+      this.sfMinLogNRange.value = sliderVal.toFixed(1);
+    }
+    if (this.sfMaxBInput) {
+      const targetB = this.finderMaxBKpc !== null ? String(this.finderMaxBKpc) : '';
+      if (document.activeElement !== this.sfMaxBInput && this.sfMaxBInput.value !== targetB) {
+        this.sfMaxBInput.value = targetB;
+      }
+    }
+    if (this.sfSortSelect && this.sfSortSelect.value !== this.finderSort) {
+      this.sfSortSelect.value = this.finderSort;
+    }
+    if (this.sfIonColHeadEl) {
+      const ionLabel = SIGHTLINE_FINDER_ION_LABEL.get(this.finderIon) ?? this.finderIon;
+      this.sfIonColHeadEl.textContent = `log N (${ionLabel})`;
+    }
+    if (this.sfResetBtn) {
+      this.sfResetBtn.hidden = !this.isSightlineFilterActive();
+    }
+  }
+
+  private buildFinderSummaryTag(): string {
+    const parts: string[] = [];
+    const ionLabel = SIGHTLINE_FINDER_ION_LABEL.get(this.finderIon) ?? this.finderIon;
+    if (this.finderRequireMgII !== null) {
+      parts.push(`Mg II ≥ ${this.finderRequireMgII.toFixed(1)}`);
+    }
+    if (this.finderMinLogN !== null) {
+      parts.push(`${ionLabel} ≥ ${this.finderMinLogN.toFixed(1)}`);
+    }
+    if (this.finderPhiMin !== null) {
+      parts.push(`Φ ≥ ${this.finderPhiMin}°`);
+    }
+    if (this.finderPhiMax !== null) {
+      parts.push(`Φ ≤ ${this.finderPhiMax}°`);
+    }
+    if (this.finderMaxBKpc !== null) {
+      parts.push(`b ≤ ${this.finderMaxBKpc} kpc`);
+    }
+    return parts.length > 0 ? parts.join(' & ') : '↑↓ Enter to jump';
+  }
+
+  private recomputeSightlineFinder(): void {
+    const entries = this.finderCatalogEntries;
+    const total = entries.length;
+    const rows: SightlineFinderRow[] = [];
+
+    for (let i = 0; i < total; i++) {
+      const entry = entries[i];
+      const bKpc = Number.isFinite(entry.b_kpc) ? entry.b_kpc : 0;
+      const azDeg = deriveEntryAzimuthDeg(entry);
+      const phiDeg = foldAzimuthDeg(azDeg);
+      const logN = getEntryIonLogN(entry, this.finderIon);
+
+      if (this.finderRequireMgII !== null) {
+        const mgLogN = getEntryIonLogN(entry, 'MgII');
+        if (mgLogN === null || mgLogN < this.finderRequireMgII) continue;
+      }
+      if (this.finderMinLogN !== null) {
+        if (logN === null || logN < this.finderMinLogN) continue;
+      }
+      if (this.finderMaxBKpc !== null && bKpc > this.finderMaxBKpc) {
+        continue;
+      }
+      if (this.finderPhiMin !== null && phiDeg < this.finderPhiMin) {
+        continue;
+      }
+      if (this.finderPhiMax !== null && phiDeg > this.finderPhiMax) {
+        continue;
+      }
+
+      rows.push({
+        id: entry.id,
+        catalogIndex: i,
+        bKpc,
+        azDeg,
+        phiDeg,
+        incDeg: deriveEntryInclinationDeg(entry),
+        orientation: entry.orientation || 'random',
+        logN,
+        entry,
+      });
+    }
+
+    if (this.finderSort === 'logN-desc') {
+      rows.sort((a, b) => {
+        const av = a.logN ?? -Infinity;
+        const bv = b.logN ?? -Infinity;
+        if (bv !== av) return bv - av;
+        return a.bKpc - b.bKpc;
+      });
+    } else if (this.finderSort === 'b-asc') {
+      rows.sort((a, b) => (a.bKpc !== b.bKpc ? a.bKpc - b.bKpc : a.catalogIndex - b.catalogIndex));
+    } else if (this.finderSort === 'phi-desc') {
+      rows.sort((a, b) => (b.phiDeg !== a.phiDeg ? b.phiDeg - a.phiDeg : (b.logN ?? -Infinity) - (a.logN ?? -Infinity)));
+    } else {
+      rows.sort((a, b) => a.catalogIndex - b.catalogIndex);
+    }
+
+    this.finderMatches = rows;
+    if (rows.length === 0) {
+      this.finderCursorIndex = 0;
+    } else if (this.finderCursorIndex >= rows.length) {
+      this.finderCursorIndex = 0;
+    }
+
+    if (this.sfCountEl) {
+      this.sfCountEl.textContent = `${rows.length} matching / ${total} total`;
+    }
+    if (this.sfActiveSummaryEl) {
+      this.sfActiveSummaryEl.textContent = this.buildFinderSummaryTag();
+    }
+
+    if (this.sightlineFinderOpen) {
+      this.renderSightlineFinderRows();
+    }
+  }
+
+  private renderSightlineFinderRows(): void {
+    if (!this.sfListEl) return;
+    this.sfListEl.innerHTML = '';
+
+    if (this.finderCatalogEntries.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sf-empty';
+      empty.textContent =
+        resolveHostedBaseUrl(store.get().activeObject) === null
+          ? 'Smart Sightline Finder operates on hosted sightline catalogs.'
+          : 'Loading sightline catalog…';
+      this.sfListEl.appendChild(empty);
+      return;
+    }
+
+    if (this.finderMatches.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'sf-empty';
+      empty.innerHTML = `<span>No sightlines match the current criteria.</span>`;
+      this.sfListEl.appendChild(empty);
+      return;
+    }
+
+    const activeSid = this.activeHosted?.sid ?? null;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < this.finderMatches.length; i++) {
+      const row = this.finderMatches[i];
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sf-row mono';
+      btn.setAttribute('role', 'option');
+      btn.dataset.sfSid = row.id;
+      btn.dataset.sfRowIdx = String(i);
+      const isActive = activeSid !== null && row.id === activeSid;
+      const isCursor = i === this.finderCursorIndex;
+      if (isActive) btn.classList.add('is-active');
+      if (isCursor) btn.classList.add('is-cursor');
+      btn.setAttribute('aria-selected', String(isActive));
+      btn.title = `${row.id} (Ray #${row.catalogIndex + 1}, b = ${row.bKpc.toFixed(1)} kpc, Φ = ${Math.round(row.phiDeg)}°, log N = ${formatFinderLogN(row.logN)})`;
+
+      const strongClass =
+        row.logN !== null &&
+        ((this.finderIon === 'HI' && row.logN >= 17.2) ||
+          (this.finderIon === 'OVI' && row.logN >= 14.5) ||
+          (this.finderIon !== 'HI' && this.finderIon !== 'OVI' && row.logN >= 14.0))
+          ? ' is-strong'
+          : '';
+
+      btn.innerHTML = `
+        <span class="sf-cell-id"><span class="sf-active-bar" aria-hidden="true"></span><span class="sf-id-text">${formatCompactRayId(row.id)}</span></span>
+        <span class="sf-col-num">${formatFinderImpactB(row.bKpc)}</span>
+        <span class="sf-col-num">${Math.round(row.phiDeg)}°</span>
+        <span class="sf-col-num sf-cell-logn${strongClass}">${formatFinderLogN(row.logN)}</span>
+      `;
+      frag.appendChild(btn);
+    }
+    this.sfListEl.appendChild(frag);
+  }
+
+  private syncFinderCursorRow(): void {
+    const rows = this.sfListEl.querySelectorAll<HTMLButtonElement>('.sf-row');
+    rows.forEach((el, i) => {
+      const match = i === this.finderCursorIndex;
+      el.classList.toggle('is-cursor', match);
+      if (match) {
+        el.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  private selectFinderRow(row: SightlineFinderRow): void {
+    const idx = this.finderMatches.findIndex((r) => r.id === row.id);
+    if (idx >= 0) this.finderCursorIndex = idx;
+    this.selectHostedSightline({ sid: row.id }, { dispatchEvent: true });
+    this.syncFinderCursorRow();
   }
 
   private computeGridLayout(w: number, h: number, count: number): GridLayout {
@@ -4335,11 +5089,148 @@ export class SpectraPane {
       store.updateRay({ inclinationDeg: Number(this.incInput.value), custom: true });
     });
 
-    this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', () => {
+    this.el.querySelector('[data-action="prev-sightline"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       this.stepSightline(-1);
     });
-    this.el.querySelector('[data-action="next-sightline"]')?.addEventListener('click', () => {
+    this.el.querySelector('[data-action="next-sightline"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
       this.stepSightline(1);
+    });
+    this.sightlineIndexEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.toggleSightlineFinder();
+    });
+    this.sightlineFinderPopover.addEventListener('click', (e) => e.stopPropagation());
+    this.el.querySelector('[data-action="close-finder"]')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.closeSightlineFinder();
+    });
+    this.sfResetBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.resetSightlineFinderFilter();
+    });
+    this.sightlineFinderPopover
+      .querySelectorAll<HTMLButtonElement>('[data-sf-preset]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const preset = btn.dataset.sfPreset as SightlineFinderPreset;
+          this.applyFinderPreset(preset);
+        });
+      });
+    this.sfIonSelect.addEventListener('change', () => {
+      uisfx.play('click');
+      this.finderIon = this.sfIonSelect.value as SightlineFinderIon;
+      if (this.finderPreset === 'strong-ovi' && this.finderIon !== 'OVI') {
+        this.finderPreset = 'custom';
+      } else if (this.finderPreset === 'lls-dla' && this.finderIon !== 'HI') {
+        this.finderPreset = 'custom';
+      } else if (this.finderPreset === 'multiphase' && this.finderIon !== 'OVI') {
+        this.finderRequireMgII = null;
+        this.finderPreset = 'custom';
+      }
+      this.finderCursorIndex = 0;
+      this.syncFinderControlsUi();
+      this.recomputeSightlineFinder();
+      this.syncProvenance(store.get());
+    });
+    const handleMinLogNChange = (rawVal: string) => {
+      const trimmed = rawVal.trim();
+      if (!trimmed) {
+        this.finderMinLogN = null;
+      } else {
+        const parsed = Number(trimmed);
+        this.finderMinLogN = Number.isFinite(parsed) ? parsed : null;
+      }
+      if (
+        this.finderPreset === 'strong-ovi' &&
+        (this.finderIon !== 'OVI' || this.finderMinLogN !== 14.5)
+      ) {
+        this.finderPreset = 'custom';
+      } else if (
+        this.finderPreset === 'lls-dla' &&
+        (this.finderIon !== 'HI' || this.finderMinLogN !== 17.2)
+      ) {
+        this.finderPreset = 'custom';
+      } else if (
+        this.finderPreset === 'all' &&
+        this.finderMinLogN !== null
+      ) {
+        this.finderPreset = 'custom';
+      } else if (
+        this.finderPreset === 'custom' &&
+        this.finderMinLogN === null &&
+        this.finderMaxBKpc === null &&
+        this.finderPhiMin === null &&
+        this.finderPhiMax === null &&
+        this.finderRequireMgII === null
+      ) {
+        this.finderPreset = 'all';
+      }
+      this.finderCursorIndex = 0;
+      this.syncFinderControlsUi();
+      this.recomputeSightlineFinder();
+      this.syncProvenance(store.get());
+    };
+    this.sfMinLogNInput.addEventListener('input', () => {
+      handleMinLogNChange(this.sfMinLogNInput.value);
+    });
+    this.sfMinLogNRange.addEventListener('input', () => {
+      const v = Number(this.sfMinLogNRange.value);
+      this.sfMinLogNInput.value = Number.isFinite(v) ? v.toFixed(1) : '';
+      handleMinLogNChange(this.sfMinLogNInput.value);
+    });
+    this.sfMaxBInput.addEventListener('input', () => {
+      const trimmed = this.sfMaxBInput.value.trim();
+      if (!trimmed) {
+        this.finderMaxBKpc = null;
+      } else {
+        const parsed = Number(trimmed);
+        this.finderMaxBKpc = Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+      }
+      if (this.finderPreset === 'all' && this.finderMaxBKpc !== null) {
+        this.finderPreset = 'custom';
+      } else if (
+        this.finderPreset === 'custom' &&
+        this.finderMinLogN === null &&
+        this.finderMaxBKpc === null &&
+        this.finderPhiMin === null &&
+        this.finderPhiMax === null &&
+        this.finderRequireMgII === null
+      ) {
+        this.finderPreset = 'all';
+      }
+      this.finderCursorIndex = 0;
+      this.syncFinderControlsUi();
+      this.recomputeSightlineFinder();
+      this.syncProvenance(store.get());
+    });
+    this.sfSortSelect.addEventListener('change', () => {
+      uisfx.play('click');
+      this.finderSort = this.sfSortSelect.value as SightlineFinderSort;
+      this.finderCursorIndex = 0;
+      this.recomputeSightlineFinder();
+      this.syncProvenance(store.get());
+    });
+    this.sfListEl.addEventListener('click', (e) => {
+      const target = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.sf-row');
+      if (!target) return;
+      const sid = target.dataset.sfSid;
+      const row = this.finderMatches.find((r) => r.id === sid);
+      if (row) {
+        this.selectFinderRow(row);
+      }
+    });
+    this.sfListEl.addEventListener('mousemove', (e) => {
+      const target = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('.sf-row');
+      if (!target) return;
+      const idx = Number(target.dataset.sfRowIdx);
+      if (Number.isInteger(idx) && idx >= 0 && idx !== this.finderCursorIndex) {
+        this.finderCursorIndex = idx;
+        this.sfListEl.querySelectorAll<HTMLButtonElement>('.sf-row').forEach((el, i) => {
+          el.classList.toggle('is-cursor', i === idx);
+        });
+      }
     });
     this.snapHostedBtn.addEventListener('click', () => {
       uisfx.play('select');
@@ -4875,7 +5766,34 @@ export class SpectraPane {
     if (this.sightlineNavEl && this.sightlineIndexEl) {
       if (isHostedActive && this.activeHosted && this.activeHosted.catalogSize > 1) {
         this.sightlineNavEl.hidden = false;
-        this.sightlineIndexEl.textContent = `Ray ${this.activeHosted.sightlineIndex + 1} / ${this.activeHosted.catalogSize}`;
+        const filtered = this.isSightlineFilterActive();
+        this.sightlineNavEl.classList.toggle('is-filtered', filtered);
+        if (filtered) {
+          const matchCount = this.finderMatches.length;
+          const posInMatches = this.finderMatches.findIndex((m) => m.id === this.activeHosted?.sid);
+          const posLabel = posInMatches >= 0 ? String(posInMatches + 1) : matchCount > 0 ? '–' : '0';
+          this.sightlineIndexEl.innerHTML = `Ray ${posLabel} / ${matchCount} <span class="sightline-filtered-tag">(filtered)</span>`;
+          this.sightlineIndexEl.title = `Smart Sightline Finder (⌘J) — ${matchCount} matching of ${this.activeHosted.catalogSize} total rays`;
+          if (this.sfPrevBtn) {
+            this.sfPrevBtn.disabled = matchCount === 0;
+            this.sfPrevBtn.title = 'Previous matching sightline (←)';
+          }
+          if (this.sfNextBtn) {
+            this.sfNextBtn.disabled = matchCount === 0;
+            this.sfNextBtn.title = 'Next matching sightline (→)';
+          }
+        } else {
+          this.sightlineIndexEl.textContent = `Ray ${this.activeHosted.sightlineIndex + 1} / ${this.activeHosted.catalogSize}`;
+          this.sightlineIndexEl.title = 'Open Smart Sightline Finder & Scientific Filter (⌘J / Ctrl+J)';
+          if (this.sfPrevBtn) {
+            this.sfPrevBtn.disabled = false;
+            this.sfPrevBtn.title = 'Previous hosted sightline (←)';
+          }
+          if (this.sfNextBtn) {
+            this.sfNextBtn.disabled = false;
+            this.sfNextBtn.title = 'Next hosted sightline (→)';
+          }
+        }
         if (this.sightlineBEl) {
           this.sightlineBEl.textContent = `b = ${activeBText}`;
         }
@@ -4884,6 +5802,7 @@ export class SpectraPane {
         }
       } else {
         this.sightlineNavEl.hidden = true;
+        this.sightlineNavEl.classList.remove('is-filtered');
         if (this.sightlineBSoloEl) {
           this.sightlineBSoloEl.hidden = false;
           this.sightlineBSoloEl.textContent = `b = ${activeBText}`;
@@ -5135,6 +6054,16 @@ export class SpectraPane {
           ? res.anomalies
           : this.deriveClientAnomalies(res.spectra);
       this.activeHosted = res.hosted ?? null;
+      if (res.hosted?.entries && res.hosted.entries.length > 0) {
+        const objId = store.get().activeObject.id;
+        if (this.finderCatalogObjectId !== objId || this.finderCatalogEntries.length !== res.hosted.entries.length) {
+          this.finderCatalogObjectId = objId;
+          this.finderCatalogEntries = res.hosted.entries;
+        }
+        this.recomputeSightlineFinder();
+      } else if (this.sightlineFinderOpen) {
+        this.renderSightlineFinderRows();
+      }
       this.lastLosProfile =
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
           ? res.losProfile
