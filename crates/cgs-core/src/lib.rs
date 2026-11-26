@@ -79,6 +79,10 @@ pub use roi::{
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
 };
+pub use io::{
+    filter_snapshot_subvolume, load_hdf5_subvolume, load_multifile_subvolume, StreamingLoadStats,
+    SubvolumeFilter,
+};
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
 pub use stretch::{
     asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,

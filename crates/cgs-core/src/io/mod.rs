@@ -21,7 +21,12 @@ pub use fits_loader::{
     inspect_fits_header, load_fits_cube, parse_fits_cube_from_bytes,
     parse_fits_header_from_reader, FitsCube3D, FitsHeader, FITS_BLOCK_BYTES, FITS_CARD_BYTES,
 };
-pub use multifile::{resolve_snapshot_shards, FileFormat, SnapshotShardSet};
+pub use multifile::{
+    filter_snapshot_subvolume, find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,
+    periodic_delta, periodic_displacement, periodic_dist_sq, plan_brick_index_culling,
+    resolve_snapshot_shards, BrickCullPlan, FileFormat, SnapshotShardSet, StreamingLoadStats,
+    SubvolumeChunkAccumulator, SubvolumeFilter, DEFAULT_STREAM_CHUNK_CELLS,
+};
 pub use schema::{
     CanonicalField, DiscoveredField, FieldAliasTable, PartTypeCounts, ResolvedFieldMap,
     SimCodeKind,

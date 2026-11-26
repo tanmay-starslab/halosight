@@ -3,10 +3,11 @@
 //! parsing, 63-bit Morton spatial brick directories, and schema-agnostic field aliases).
 
 use cgs_core::io::{
-    inspect_fits_header, inspect_path_fast, load_fits_cube, morton3_decode, morton3_encode,
-    morton3_from_pos, parse_fits_cube_from_bytes, resolve_snapshot_shards, BrickDirectory,
-    CanonicalField, FieldAliasTable, FileFormat, PartTypeCounts, RecommendedLoadMode, SimCodeKind,
-    SpatialBrick, CGS_IDX_MAGIC, FITS_BLOCK_BYTES, FITS_CARD_BYTES, HDF5_SIGNATURE,
+    inspect_fits_header, inspect_path_fast, load_fits_cube, load_hdf5_subvolume, morton3_decode,
+    morton3_encode, morton3_from_pos, parse_fits_cube_from_bytes, resolve_snapshot_shards,
+    BrickDirectory, CanonicalField, FieldAliasTable, FileFormat, PartTypeCounts,
+    RecommendedLoadMode, SimCodeKind, SpatialBrick, SubvolumeFilter, CGS_IDX_MAGIC,
+    FITS_BLOCK_BYTES, FITS_CARD_BYTES, HDF5_SIGNATURE,
 };
 use std::fs::{self, File};
 use std::io::Write;
@@ -458,4 +459,106 @@ fn sol_m61_fits_4d_cube_pure_rust_header_and_full_load() {
     assert!(cube.vmin < 0.0 && cube.vmax > 0.01);
     assert!(cube.vmin < cube.vmax);
     assert_eq!(cube.unit, "Jy/beam");
+}
+
+#[test]
+fn sol_tng50_cutout_590218_bounded_subvolume_crop_150kpc() {
+    let path = Path::new("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5");
+    if !path.exists() {
+        return;
+    }
+
+    let filter = SubvolumeFilter {
+        center_kpc: None,
+        radius_kpc: Some(150.0),
+        max_cells: None,
+    };
+    let (snap, stats) =
+        load_hdf5_subvolume(path, &filter).expect("stream 150 kpc subvolume from TNG50 cutout");
+
+    assert_eq!(stats.shards_total, 1);
+    assert_eq!(stats.shards_read, 1);
+    assert_eq!(stats.shards_skipped, 0);
+    assert!(stats.cropped_by_radius, "150 kpc crop should reject outer cutout cells");
+    assert!(!stats.strided_by_budget);
+    assert_eq!(stats.raw_cells_scanned, 417_504);
+    assert_eq!(stats.cells_loaded, snap.len());
+    assert!(
+        snap.len() > 250_000 && snap.len() < 417_504,
+        "expected cropped cell count strictly between 250k and 417,504, got {}",
+        snap.len()
+    );
+    // Every loaded gas cell must lie within 150 kpc of the halo center
+    for i in 0..snap.len() {
+        let r = (snap.x_kpc[i].powi(2) + snap.y_kpc[i].powi(2) + snap.z_kpc[i].powi(2)).sqrt();
+        assert!(
+            r <= 150.5,
+            "cropped cell {i} at r={r:.2} kpc exceeded 150 kpc crop radius"
+        );
+    }
+    eprintln!(
+        "[sol_tng50_150kpc] loaded {}/{} cells in {:.1} ms",
+        stats.cells_loaded, stats.raw_cells_scanned, stats.elapsed_ms
+    );
+}
+
+#[test]
+#[ignore = "Heavy 8.4 GB 8-shard FIRE-2 streaming benchmark; run explicitly on Sol with --ignored"]
+fn sol_fire2_8shard_bounded_subvolume_streaming_benchmark() {
+    let snapdir = Path::new("/scratch/tsingh65/FIRE/snapdir_600");
+    if !snapdir.exists() {
+        return;
+    }
+
+    // 1) Fast bounded-RAM budget load across all 8 shards (58.6M gas cells -> 200k cells)
+    let budget_filter = SubvolumeFilter {
+        center_kpc: None,
+        radius_kpc: None,
+        max_cells: Some(200_000),
+    };
+    let (budget_snap, budget_stats) =
+        load_hdf5_subvolume(snapdir, &budget_filter).expect("bounded budget stream FIRE-2 8-shard");
+    assert_eq!(budget_stats.shards_total, 8);
+    assert_eq!(budget_stats.shards_read, 8);
+    assert!(budget_stats.strided_by_budget);
+    assert!(
+        !budget_snap.is_empty() && budget_snap.len() <= 200_000,
+        "budgeted FIRE-2 load should stay <= 200k cells, got {}",
+        budget_snap.len()
+    );
+    eprintln!(
+        "[sol_fire2_budget] loaded {} cells (scanned {}) across {}/{} shards in {:.1} ms",
+        budget_stats.cells_loaded,
+        budget_stats.raw_cells_scanned,
+        budget_stats.shards_read,
+        budget_stats.shards_total,
+        budget_stats.elapsed_ms
+    );
+
+    // 2) Spherical 250 kpc halo crop with 250k bounded-RAM budget around auto dense center
+    let halo_filter = SubvolumeFilter {
+        center_kpc: None,
+        radius_kpc: Some(250.0),
+        max_cells: Some(250_000),
+    };
+    let (halo_snap, halo_stats) =
+        load_hdf5_subvolume(snapdir, &halo_filter).expect("250 kpc halo crop FIRE-2 8-shard");
+    assert_eq!(halo_stats.shards_total, 8);
+    assert!(halo_stats.cropped_by_radius);
+    assert!(!halo_snap.is_empty() && halo_snap.len() <= 250_000);
+    for i in 0..halo_snap.len() {
+        let r = (halo_snap.x_kpc[i].powi(2)
+            + halo_snap.y_kpc[i].powi(2)
+            + halo_snap.z_kpc[i].powi(2))
+        .sqrt();
+        assert!(r <= 250.5, "FIRE-2 cropped cell {i} at r={r:.2} kpc > 250 kpc");
+    }
+    eprintln!(
+        "[sol_fire2_250kpc] loaded {} cells (scanned {}) across {}/{} shards in {:.1} ms",
+        halo_stats.cells_loaded,
+        halo_stats.raw_cells_scanned,
+        halo_stats.shards_read,
+        halo_stats.shards_total,
+        halo_stats.elapsed_ms
+    );
 }

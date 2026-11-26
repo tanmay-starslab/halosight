@@ -1,4 +1,9 @@
-import { API_BASE, openNativeSnapshot } from '../api/client';
+import {
+  API_BASE,
+  openNativeSnapshot,
+  type StreamingLoadStats,
+  type SubvolumeFilterOptions,
+} from '../api/client';
 import { NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
@@ -802,8 +807,8 @@ function ensureBrowserStyles(): void {
       color: var(--text-secondary);
     }
     .hdf5-fs-list {
-      max-height: 210px;
-      min-height: 92px;
+      max-height: 150px;
+      min-height: 76px;
       overflow-y: auto;
       padding: 4px;
       display: flex;
@@ -928,6 +933,13 @@ export class Hdf5Modal {
   private pathInput!: HTMLInputElement;
   private dropzone!: HTMLElement;
   private inspectCardEl!: HTMLElement;
+  private regionDetailsEl!: HTMLDetailsElement;
+  private regionSummaryBadgeEl!: HTMLElement;
+  private regionRamHintEl!: HTMLElement;
+  private regionRadiusInput!: HTMLInputElement;
+  private regionCxInput!: HTMLInputElement;
+  private regionCyInput!: HTMLInputElement;
+  private regionCzInput!: HTMLInputElement;
   private feedbackEl!: HTMLElement;
   private fsCountEl!: HTMLElement;
   private fsShortcutsEl!: HTMLElement;
@@ -939,6 +951,8 @@ export class Hdf5Modal {
   private parentDir: string | null = null;
   private selectedPath: string | null = null;
   private lastInspection: NormalizedInspection | null = null;
+  private lastStreamingSummary: string | null = null;
+  private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
 
@@ -953,7 +967,7 @@ export class Hdf5Modal {
       if (changed.has('hdf5ModalOpen')) {
         this.el.classList.toggle('open', state.hdf5ModalOpen);
         if (state.hdf5ModalOpen) {
-          this.feedbackEl.textContent = '';
+          this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
           this.feedbackEl.classList.remove('is-error');
           void this.browseDir(this.currentDir ?? undefined);
           requestAnimationFrame(() => this.pathInput.focus());
@@ -1017,6 +1031,60 @@ export class Hdf5Modal {
 
         <div class="sim-inspect-card" data-sim-inspect-card="true" data-inspect-state="idle" hidden></div>
 
+        <details class="sim-region-details" data-slot="region-budget-details">
+          <summary class="sim-region-summary" data-slot="region-budget-summary">
+            <span class="sim-region-summary-left">
+              <span class="sim-region-caret" aria-hidden="true">▸</span>
+              <span>Region &amp; Memory Budget</span>
+            </span>
+            <span class="sim-region-summary-badge mono" data-slot="region-summary-badge">Full Cutout | Auto</span>
+          </summary>
+          <div class="sim-region-body">
+            <div class="sim-region-hint" data-slot="region-ram-hint" hidden></div>
+            <div class="sim-region-section">
+              <span class="sim-region-label">Region Preset</span>
+              <div class="sim-region-pills" role="group" aria-label="Region crop presets" data-slot="region-presets">
+                <button type="button" class="sim-region-pill is-active" data-region-preset="full" data-radius="">Full Cutout</button>
+                <button type="button" class="sim-region-pill" data-region-preset="halo-250" data-radius="250">250 kpc Halo</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cgm-500" data-radius="500">500 kpc CGM</button>
+                <button type="button" class="sim-region-pill" data-region-preset="cluster-2000" data-radius="2000">2 Mpc Cluster</button>
+              </div>
+            </div>
+            <div class="sim-region-inputs-row">
+              <label class="sim-region-field">
+                <span class="sim-region-label">Radius (kpc)</span>
+                <input
+                  type="number"
+                  class="studio-input mono sim-region-num"
+                  data-slot="region-radius"
+                  min="0"
+                  step="any"
+                  placeholder="Full"
+                  aria-label="Crop radius in kpc"
+                />
+              </label>
+              <div class="sim-region-field">
+                <span class="sim-region-label">Center (x, y, z kpc) <span class="sim-region-subhint">blank = auto dense center</span></span>
+                <div class="sim-region-xyz">
+                  <input type="number" class="studio-input mono sim-region-num" data-slot="region-cx" step="any" placeholder="X" aria-label="Center X in kpc" />
+                  <input type="number" class="studio-input mono sim-region-num" data-slot="region-cy" step="any" placeholder="Y" aria-label="Center Y in kpc" />
+                  <input type="number" class="studio-input mono sim-region-num" data-slot="region-cz" step="any" placeholder="Z" aria-label="Center Z in kpc" />
+                </div>
+              </div>
+            </div>
+            <div class="sim-region-section">
+              <span class="sim-region-label">Cell Budget</span>
+              <div class="sim-region-pills" role="group" aria-label="Cell memory budget" data-slot="budget-presets">
+                <button type="button" class="sim-region-pill is-active" data-budget-preset="auto">Auto</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="250k">250k</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="1m">1M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="4m">4M</button>
+                <button type="button" class="sim-region-pill" data-budget-preset="unlimited">Unlimited</button>
+              </div>
+            </div>
+          </div>
+        </details>
+
         <div class="hdf5-fs-panel" data-slot="fs-browser" aria-label="Browse Local Files">
           <div class="hdf5-fs-header">
             <div class="hdf5-fs-title-wrap">
@@ -1061,12 +1129,55 @@ export class Hdf5Modal {
     this.pathInput = this.el.querySelector('[data-slot="path-input"]')!;
     this.dropzone = this.el.querySelector('[data-slot="dropzone"]')!;
     this.inspectCardEl = this.el.querySelector('[data-sim-inspect-card]')!;
+    this.regionDetailsEl = this.el.querySelector('[data-slot="region-budget-details"]')!;
+    this.regionSummaryBadgeEl = this.el.querySelector('[data-slot="region-summary-badge"]')!;
+    this.regionRamHintEl = this.el.querySelector('[data-slot="region-ram-hint"]')!;
+    this.regionRadiusInput = this.el.querySelector('[data-slot="region-radius"]')!;
+    this.regionCxInput = this.el.querySelector('[data-slot="region-cx"]')!;
+    this.regionCyInput = this.el.querySelector('[data-slot="region-cy"]')!;
+    this.regionCzInput = this.el.querySelector('[data-slot="region-cz"]')!;
     this.feedbackEl = this.el.querySelector('[data-slot="feedback"]')!;
     this.fsCountEl = this.el.querySelector('[data-slot="fs-count"]')!;
     this.fsShortcutsEl = this.el.querySelector('[data-slot="fs-shortcuts"]')!;
     this.fsUpBtn = this.el.querySelector('[data-action="fs-up"]')!;
     this.fsCurrentDirEl = this.el.querySelector('[data-slot="fs-current-dir"]')!;
     this.fsEntriesEl = this.el.querySelector('[data-slot="fs-entries"]')!;
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-region-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        const radiusStr = btn.dataset.radius ?? '';
+        this.regionRadiusInput.value = radiusStr;
+        this.syncRegionPresetPills();
+        this.updateRegionSummaryBadge();
+      });
+    });
+
+    this.regionRadiusInput.addEventListener('input', () => {
+      this.syncRegionPresetPills();
+      this.updateRegionSummaryBadge();
+    });
+
+    for (const inp of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) {
+      inp.addEventListener('input', () => this.updateRegionSummaryBadge());
+    }
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-budget-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        const mode = (btn.dataset.budgetPreset ?? 'auto') as
+          | 'auto'
+          | '250k'
+          | '1m'
+          | '4m'
+          | 'unlimited';
+        this.budgetMode = mode;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-budget-preset]').forEach((b) => {
+          b.classList.toggle('is-active', b.dataset.budgetPreset === mode);
+        });
+        this.updateRegionSummaryBadge();
+      });
+    });
 
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
@@ -1433,6 +1544,7 @@ export class Hdf5Modal {
       const info = normalizeInspectionResponse(path, raw, elapsedMs);
       this.lastInspection = info;
       this.renderInspectCard(info);
+      this.syncLargeSimulationRamHint(info);
     } catch (err) {
       if (reqId !== this.inspectReqId) return;
       this.lastInspection = null;
@@ -1634,12 +1746,129 @@ export class Hdf5Modal {
     return { object, latencyMs };
   }
 
+  private syncRegionPresetPills(): void {
+    const raw = this.regionRadiusInput.value.trim();
+    const num = raw.length > 0 ? Number(raw) : null;
+    this.el.querySelectorAll<HTMLButtonElement>('[data-region-preset]').forEach((btn) => {
+      const target = btn.dataset.radius ?? '';
+      const active =
+        target === ''
+          ? raw === ''
+          : num !== null && Number.isFinite(num) && Math.abs(num - Number(target)) < 1e-6;
+      btn.classList.toggle('is-active', active);
+    });
+  }
+
+  private updateRegionSummaryBadge(): void {
+    const rawRad = this.regionRadiusInput.value.trim();
+    const radNum = rawRad.length > 0 ? Number(rawRad) : null;
+    let regionLabel = 'Full Cutout';
+    if (radNum !== null && Number.isFinite(radNum) && radNum > 0) {
+      if (Math.abs(radNum - 250) < 1e-6) regionLabel = '250 kpc Halo';
+      else if (Math.abs(radNum - 500) < 1e-6) regionLabel = '500 kpc CGM';
+      else if (Math.abs(radNum - 2000) < 1e-6) regionLabel = '2 Mpc Cluster';
+      else regionLabel = `r <= ${radNum} kpc`;
+    }
+    const budgetLabels: Record<typeof this.budgetMode, string> = {
+      auto: 'Auto',
+      '250k': '250k',
+      '1m': '1M',
+      '4m': '4M',
+      unlimited: 'Unlimited',
+    };
+    const isLarge = (this.lastInspection?.gasCount ?? 0) > 5_000_000;
+    const budgetText =
+      this.budgetMode === 'auto' && isLarge ? 'Auto (1M cap)' : budgetLabels[this.budgetMode];
+    this.regionSummaryBadgeEl.textContent = `${regionLabel} | ${budgetText}`;
+  }
+
+  private syncLargeSimulationRamHint(info: NormalizedInspection): void {
+    const isLarge = info.gasCount > 5_000_000;
+    this.regionDetailsEl.classList.toggle('is-large-box', isLarge);
+    if (isLarge) {
+      this.regionDetailsEl.open = true;
+      this.regionRamHintEl.hidden = false;
+      const sizeNote = info.totalSizeBytes > 0 ? `, ${formatFileSize(info.totalSizeBytes)}` : '';
+      this.regionRamHintEl.textContent = `Large simulation (${formatCompactCount(info.gasCount)} gas cells${sizeNote}) — pick 250 kpc Halo or a Cell Budget to stream safely within laptop RAM.`;
+    } else {
+      this.regionRamHintEl.hidden = true;
+      this.regionRamHintEl.textContent = '';
+    }
+    this.updateRegionSummaryBadge();
+  }
+
+  private getSubvolumeFilter(): SubvolumeFilterOptions {
+    const filter: SubvolumeFilterOptions = {};
+    const radRaw = this.regionRadiusInput.value.trim();
+    if (radRaw.length > 0) {
+      const r = Number(radRaw);
+      if (Number.isFinite(r) && r > 0) {
+        filter.radius_kpc = r;
+      }
+    }
+    const cxRaw = this.regionCxInput.value.trim();
+    const cyRaw = this.regionCyInput.value.trim();
+    const czRaw = this.regionCzInput.value.trim();
+    if (cxRaw.length > 0 && cyRaw.length > 0 && czRaw.length > 0) {
+      const cx = Number(cxRaw);
+      const cy = Number(cyRaw);
+      const cz = Number(czRaw);
+      if (Number.isFinite(cx) && Number.isFinite(cy) && Number.isFinite(cz)) {
+        filter.center_kpc = [cx, cy, cz];
+      }
+    }
+    if (this.budgetMode === '250k') {
+      filter.max_cells = 250_000;
+    } else if (this.budgetMode === '1m') {
+      filter.max_cells = 1_000_000;
+    } else if (this.budgetMode === '4m') {
+      filter.max_cells = 4_000_000;
+    } else if (this.budgetMode === 'auto' && (this.lastInspection?.gasCount ?? 0) > 5_000_000) {
+      filter.max_cells = 1_000_000;
+    }
+    return filter;
+  }
+
+  private formatStreamingTelemetry(
+    stats: StreamingLoadStats | undefined,
+    filter: SubvolumeFilterOptions,
+    fallbackCells: number,
+    elapsedMs: number,
+  ): string {
+    if (!stats) {
+      return `Loaded ${Math.round(fallbackCells).toLocaleString('en-US')} cells in ${Math.round(elapsedMs)} ms`;
+    }
+    const loadedStr = Math.round(stats.cells_loaded).toLocaleString('en-US');
+    const scannedStr = Math.round(stats.raw_cells_scanned).toLocaleString('en-US');
+    const details: string[] = [];
+    if (stats.shards_total > 1 || stats.shards_skipped > 0) {
+      const skipTxt = stats.shards_skipped > 0 ? `, ${stats.shards_skipped} skipped` : '';
+      details.push(`${stats.shards_read}/${stats.shards_total} shards${skipTxt}`);
+    }
+    if (stats.cropped_by_radius && filter.radius_kpc) {
+      details.push(`r <= ${filter.radius_kpc} kpc`);
+    }
+    if (stats.strided_by_budget) {
+      details.push('strided');
+    }
+    const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : '';
+    const ms = Math.max(1, Math.round(stats.elapsed_ms || elapsedMs));
+    return `Loaded ${loadedStr} / ${scannedStr} cells${detailSuffix} in ${ms} ms`;
+  }
+
   private async postOpenEndpoint(
     endpoint: string,
     path: string,
+    filter: SubvolumeFilterOptions,
   ): Promise<{ ok: true; data: Record<string, unknown> } | { ok: false; status: number; error: string }> {
+    const filterFields: Record<string, unknown> = {};
+    if (filter.center_kpc) filterFields.center_kpc = filter.center_kpc;
+    if (filter.radius_kpc !== undefined) filterFields.radius_kpc = filter.radius_kpc;
+    if (filter.max_cells !== undefined) filterFields.max_cells = filter.max_cells;
     const payload =
-      endpoint === '/api/snapshot/open' ? { path_or_preset: path } : { path };
+      endpoint === '/api/snapshot/open'
+        ? { path_or_preset: path, ...filterFields }
+        : { path, ...filterFields };
     const res = await fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1660,44 +1889,50 @@ export class Hdf5Modal {
   }
 
   private async openPath(path: string, preset?: CosmicObject): Promise<void> {
+    const filter = preset ? {} : this.getSubvolumeFilter();
+    const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = `Loading ${basenameOf(path)} into Rust engine…`;
+    this.feedbackEl.textContent = `Streaming ${basenameOf(path)}${cropNote} into Rust engine…`;
     const t0 = performance.now();
 
     try {
       if (preset) {
         const res = await openNativeSnapshot(path, preset);
-        this.commitLoadedSnapshot(res.object, res.latencyMs);
+        this.commitLoadedSnapshot(res.object, res.latencyMs, res.streamingStats, filter);
         return;
       }
 
       // Primary: generalized POST /api/simulation/open
-      const primary = await this.postOpenEndpoint('/api/simulation/open', path);
+      const primary = await this.postOpenEndpoint('/api/simulation/open', path, filter);
       if (primary.ok) {
+        const elapsed = performance.now() - t0;
         const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
           path,
           primary.data,
-          performance.now() - t0,
+          elapsed,
         );
-        this.commitLoadedSnapshot(object, latencyMs);
+        const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
+        this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
         return;
       }
 
       // Graceful fallback when running against servers exposing /api/hdf5/open or /api/snapshot/open
       if (primary.status === 404 || primary.status === 405) {
-        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path);
+        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path, filter);
         if (hdf5Fallback.ok) {
+          const elapsed = performance.now() - t0;
           const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
             path,
             hdf5Fallback.data,
-            performance.now() - t0,
+            elapsed,
           );
-          this.commitLoadedSnapshot(object, latencyMs);
+          const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
+          this.commitLoadedSnapshot(object, latencyMs, stats, filter, elapsed);
           return;
         }
         if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
-          const res = await openNativeSnapshot(path);
-          this.commitLoadedSnapshot(res.object, res.latencyMs);
+          const res = await openNativeSnapshot(path, undefined, filter);
+          this.commitLoadedSnapshot(res.object, res.latencyMs, res.streamingStats, filter);
           return;
         }
         throw new Error(hdf5Fallback.error);
@@ -1710,7 +1945,26 @@ export class Hdf5Modal {
     }
   }
 
-  private commitLoadedSnapshot(object: CosmicObject, latencyMs: number): void {
+  private commitLoadedSnapshot(
+    object: CosmicObject,
+    latencyMs: number,
+    streamingStats?: StreamingLoadStats,
+    filter: SubvolumeFilterOptions = {},
+    wallMs?: number,
+  ): void {
+    const summary = this.formatStreamingTelemetry(
+      streamingStats,
+      filter,
+      object.cells,
+      wallMs ?? latencyMs,
+    );
+    this.lastStreamingSummary = summary;
+    this.feedbackEl.classList.remove('is-error');
+    this.feedbackEl.textContent = summary;
+    if (streamingStats) {
+      this.feedbackEl.dataset.streamingStats = JSON.stringify(streamingStats);
+    }
+
     const existing = store.get().nativeSnapshots.filter((s) => s.id !== object.id);
     store.patch({
       engineMode: 'rust-local',

@@ -11,9 +11,8 @@
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use thiserror::Error;
 
 pub const CGS1_MAGIC: &[u8; 4] = b"CGS1";
@@ -657,34 +656,37 @@ impl GasSnapshot {
         path: &Path,
         max_cells: Option<usize>,
     ) -> Result<Self, SnapshotError> {
-        let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
-            SnapshotError::Hdf5Bridge(
-                "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
-            )
-        })?;
+        let filter = crate::io::SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells,
+        };
+        let (snap, _stats) = crate::io::load_hdf5_subvolume(path, &filter)?;
+        Ok(snap)
+    }
 
-        let mut cmd = Command::new("python3");
-        cmd.arg(&bridge_script).arg(path);
-        if let Some(cap) = max_cells {
-            cmd.arg("--max-cells").arg(cap.to_string());
-        }
-        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    /// Out-of-core bounded-chunk HDF5 subvolume loader (single-file or multi-file `snapdir_*`).
+    pub fn load_hdf5_subvolume(
+        path: &Path,
+        filter: &crate::io::SubvolumeFilter,
+    ) -> Result<(Self, crate::io::StreamingLoadStats), SnapshotError> {
+        crate::io::load_hdf5_subvolume(path, filter)
+    }
 
-        let output = cmd.output().map_err(|e| {
-            SnapshotError::Hdf5Bridge(format!("Failed to launch python3 HDF5 bridge: {e}"))
-        })?;
+    /// Out-of-core bounded-chunk multi-file/single-file subvolume loader (HDF5, `.cgs-snap`, `.npz`).
+    pub fn load_multifile_subvolume(
+        path: &Path,
+        filter: &crate::io::SubvolumeFilter,
+    ) -> Result<(Self, crate::io::StreamingLoadStats), SnapshotError> {
+        crate::io::load_multifile_subvolume(path, filter)
+    }
 
-        if !output.status.success() {
-            let err_msg = String::from_utf8_lossy(&output.stderr);
-            return Err(SnapshotError::Hdf5Bridge(err_msg.trim().to_string()));
-        }
-
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("snapshot.hdf5")
-            .to_string();
-        Self::read_cgs1(Cursor::new(output.stdout), name)
+    /// Apply a spherical spatial crop and/or `max_cells` budget to this snapshot in bounded chunks.
+    pub fn filter_subvolume(
+        &self,
+        filter: &crate::io::SubvolumeFilter,
+    ) -> (Self, crate::io::StreamingLoadStats) {
+        crate::io::filter_snapshot_subvolume(self, filter)
     }
 
     /// Generate a realistic multiphase Milky Way / TNG50-like CGM halo (`R_vir = 220 kpc`).
@@ -1062,7 +1064,14 @@ impl GasSnapshot {
     }
 }
 
-fn find_hdf5_bridge_script() -> Option<PathBuf> {
+pub(crate) fn resolve_python_executable() -> String {
+    std::env::var("CGS_PYTHON")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "python3".to_string())
+}
+
+pub(crate) fn find_hdf5_bridge_script() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
         let p = PathBuf::from(env_path);
         if p.exists() {
@@ -1172,6 +1181,7 @@ impl SplitMix64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn test_eeos_cold_phase_reconstruction() {
