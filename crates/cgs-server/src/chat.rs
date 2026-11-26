@@ -830,7 +830,7 @@ pub fn hash_ip_short(ip: &str) -> String {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -2332,8 +2332,10 @@ mod tests {
         assert!(validate_request_body(&json!({"messages": [{"role": "user", "content": big}]}), &cfg).is_err());
 
         // Oversized total bytes
-        let mut tiny_cfg = ChatConfig::default();
-        tiny_cfg.max_bytes = 64;
+        let tiny_cfg = ChatConfig {
+            max_bytes: 64,
+            ..Default::default()
+        };
         assert!(validate_request_body(
             &json!({"messages": [{"role": "user", "content": "x".repeat(100)}]}),
             &tiny_cfg
@@ -2436,11 +2438,13 @@ mod tests {
         );
         let base = spawn_mock_server(mock).await;
 
-        let mut cfg = ChatConfig::default();
-        cfg.anthropic_api_key = Some("test-secret-key".to_string());
-        cfg.anthropic_api_url = format!("{base}/v1/messages");
-        cfg.upstream_url = None;
-        cfg.rl_burst = 10;
+        let cfg = ChatConfig {
+            anthropic_api_key: Some("test-secret-key".to_string()),
+            anthropic_api_url: format!("{base}/v1/messages"),
+            upstream_url: None,
+            rl_burst: 10,
+            ..Default::default()
+        };
 
         let app = build_app_with_chat(ChatState::new(cfg));
 
@@ -2535,9 +2539,11 @@ mod tests {
         );
         let base = spawn_mock_server(mock).await;
 
-        let mut cfg = ChatConfig::default();
-        cfg.anthropic_api_key = None;
-        cfg.upstream_url = Some(base);
+        let cfg = ChatConfig {
+            anthropic_api_key: None,
+            upstream_url: Some(base),
+            ..Default::default()
+        };
         let app = build_app_with_chat(ChatState::new(cfg));
 
         let (st, _, body) = post_chat(
@@ -2564,9 +2570,11 @@ mod tests {
         assert!(body["detail"].as_str().unwrap().contains("12"));
 
         // Unreachable upstream -> 503
-        let mut dead_cfg = ChatConfig::default();
-        dead_cfg.anthropic_api_key = None;
-        dead_cfg.upstream_url = Some("http://127.0.0.1:1".to_string());
+        let dead_cfg = ChatConfig {
+            anthropic_api_key: None,
+            upstream_url: Some("http://127.0.0.1:1".to_string()),
+            ..Default::default()
+        };
         let dead_app = build_app_with_chat(ChatState::new(dead_cfg));
         let (st, hdrs, _) = post_chat(
             &dead_app,
@@ -2614,17 +2622,19 @@ mod tests {
         let (wall, wall_bits) = test_clock(1_700_000_000.0); // Day N
         let (mono, _mono_bits) = test_clock(10.0);
 
-        let mut cfg = ChatConfig::default();
-        cfg.anthropic_api_key = Some("k".to_string());
-        cfg.anthropic_api_url = format!("{base}/v1/messages");
-        cfg.upstream_url = None;
-        cfg.trust_proxy = true;
-        cfg.rl_burst = 10;
-        cfg.client_daily_budget = 2;
-        cfg.daily_budget = 3;
-        cfg.daily_tokens = 2500;
-        cfg.large_daily_budget = 1;
-        cfg.max_concurrent = 1;
+        let cfg = ChatConfig {
+            anthropic_api_key: Some("k".to_string()),
+            anthropic_api_url: format!("{base}/v1/messages"),
+            upstream_url: None,
+            trust_proxy: true,
+            rl_burst: 10,
+            client_daily_budget: 2,
+            daily_budget: 3,
+            daily_tokens: 2500,
+            large_daily_budget: 1,
+            max_concurrent: 1,
+            ..Default::default()
+        };
 
         let chat = ChatState::with_clocks(cfg, wall, mono);
         let app = build_app_with_chat(chat.clone());
