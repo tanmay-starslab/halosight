@@ -10,10 +10,104 @@
 //!   - `RobustSignificance`: $(B - A) / (1.4826 \cdot \mathrm{MAD})$
 //! - Optional 2D whitened sub-pixel FFT/DFT phase correlation shift estimator (`estimate_subpixel_shift_2d`).
 
-use crate::stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode};
+use crate::stretch::{
+    compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch, StretchMode,
+};
+use crate::volume::VolumeField;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::f64::consts::PI;
+
+/// Physical unit family used to decide whether two fields share a quantitative locked
+/// display range (`same_units = true`) or require matched independent foreground ZScale
+/// ranges (`same_units = false`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareUnitFamily {
+    /// Log10 number density (`nH`, `HI`, `OVI`, `OVII`, etc.) in `log10(cm^-3)`.
+    #[default]
+    LogDensity,
+    /// Log10 gas temperature in `log10(K)`.
+    LogTemperature,
+    /// Log10 metallicity in `log10(Zsun)`.
+    LogMetallicity,
+    /// Linear gas velocity component (`vx`, `vy`, `vz`) in `km/s`.
+    Velocity,
+    /// Log10 thermal pressure in `log10(K cm^-3)`.
+    LogPressure,
+    /// Log10 adiabatic entropy in `log10(keV cm^2)`.
+    LogEntropy,
+    /// Log10 emission measure in `log10(cm^-6 K^1/2)`.
+    LogEmissionMeasure,
+    /// Log10 radiative cooling time in `log10(Gyr)`.
+    LogCoolingTime,
+    /// Dimensionless quantities (`Mach`).
+    Dimensionless,
+    /// Linear positive emission volume emissivity / surface brightness (`SB_*`).
+    SurfaceBrightness,
+    /// Generic / unspecified unit family.
+    Other,
+}
+
+impl CompareUnitFamily {
+    pub fn from_volume_field(field: VolumeField) -> Self {
+        match field {
+            VolumeField::NH | VolumeField::Ion(_) => Self::LogDensity,
+            VolumeField::T => Self::LogTemperature,
+            VolumeField::Z => Self::LogMetallicity,
+            VolumeField::Vx | VolumeField::Vy | VolumeField::Vz => Self::Velocity,
+            VolumeField::Pth => Self::LogPressure,
+            VolumeField::K => Self::LogEntropy,
+            VolumeField::EM => Self::LogEmissionMeasure,
+            VolumeField::Tcool => Self::LogCoolingTime,
+            VolumeField::Mach => Self::Dimensionless,
+            VolumeField::SbLine(_) => Self::SurfaceBrightness,
+            VolumeField::StarsGri => Self::Other,
+        }
+    }
+
+    #[inline]
+    pub fn is_log10(self) -> bool {
+        matches!(
+            self,
+            Self::LogDensity
+                | Self::LogTemperature
+                | Self::LogMetallicity
+                | Self::LogPressure
+                | Self::LogEntropy
+                | Self::LogEmissionMeasure
+                | Self::LogCoolingTime
+        )
+    }
+
+    #[inline]
+    pub fn is_linear_positive(self) -> bool {
+        matches!(self, Self::SurfaceBrightness)
+    }
+
+    /// Physical foreground floor below which sparse/trace background voxels should be
+    /// excluded before estimating ZScale display limits.
+    #[inline]
+    pub fn physical_floor(self) -> Option<f32> {
+        match self {
+            // Ignore ultra-trace neutral/ionized halo cells (e.g. -25.5 log cm^-3)
+            Self::LogDensity => Some(-12.5),
+            Self::SurfaceBrightness => Some(1e-45),
+            _ => None,
+        }
+    }
+
+    /// Maximum foreground dynamic range (below `p99.9`) kept for ZScale calibration of wide-tail
+    /// log fields so sparse outer wings never wash out galactic structure.
+    #[inline]
+    pub fn max_foreground_span(self) -> Option<f32> {
+        match self {
+            Self::LogDensity => Some(5.0),
+            Self::SurfaceBrightness => Some(5.5),
+            _ => None,
+        }
+    }
+}
 
 /// Differential comparison metric between two aligned 3D cubes `A` (reference) and `B` (active).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -49,16 +143,28 @@ impl CompareMode {
     }
 }
 
-/// Complete locked-bounds comparison result across two equal-shape 3D cubes `A` and `B`.
+/// Complete calibrated comparison result across two equal-shape 3D cubes `A` and `B`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompareResult {
     pub mode: CompareMode,
     pub stretch: StretchMode,
     pub resolution: usize,
-    /// Locked shared lower display bound across union(A, B).
+    /// `true` when Field A and Field B share the same physical unit family and are quantized on a
+    /// locked shared foreground ZScale range `[lo_shared, hi_shared]`; `false` when cross-unit
+    /// fields use matched independent foreground ZScale ranges `[lo_a, hi_a]` and `[lo_b, hi_b]`.
+    pub same_units: bool,
+    /// Locked shared lower display bound (same as `lo_a == lo_b` when `same_units == true`).
     pub lo_shared: f32,
-    /// Locked shared upper display bound across union(A, B).
+    /// Locked shared upper display bound (same as `hi_a == hi_b` when `same_units == true`).
     pub hi_shared: f32,
+    /// Foreground lower display bound used to quantize Field A.
+    pub lo_a: f32,
+    /// Foreground upper display bound used to quantize Field A.
+    pub hi_a: f32,
+    /// Foreground lower display bound used to quantize Field B.
+    pub lo_b: f32,
+    /// Foreground upper display bound used to quantize Field B.
+    pub hi_b: f32,
     /// Minimum finite value of the output differential cube.
     pub delta_min: f32,
     /// Maximum finite value of the output differential cube.
@@ -80,10 +186,10 @@ pub struct CompareResult {
     /// Float32 output differential cube (`NaN` wherever A or B is non-finite or invalid for LogRatio).
     #[serde(skip_serializing)]
     pub data: Vec<f32>,
-    /// Cube `A` quantized to `u8` (`0 = empty`, `1..=255`) using locked `[lo_shared, hi_shared]`.
+    /// Cube `A` quantized to `u8` (`0 = empty`, `1..=255`) using `[lo_a, hi_a]`.
     #[serde(skip_serializing)]
     pub quantized_a: Vec<u8>,
-    /// Cube `B` quantized to `u8` (`0 = empty`, `1..=255`) using locked `[lo_shared, hi_shared]`.
+    /// Cube `B` quantized to `u8` (`0 = empty`, `1..=255`) using `[lo_b, hi_b]`.
     #[serde(skip_serializing)]
     pub quantized_b: Vec<u8>,
     /// Signed differential cube quantized to `u8` (`0 = non-overlap/empty`, `1..=255` centered at `128`).
@@ -119,26 +225,237 @@ fn median_in_place(vals: &mut [f32]) -> f32 {
     }
 }
 
-/// Compute joint locked bounds `[lo_shared, hi_shared]` across the union of strictly finite
-/// voxels from `a` and `b`.
-pub fn locked_joint_bounds(a: &[f32], b: &[f32], stretch: StretchMode) -> (f32, f32) {
-    let mut joint = Vec::with_capacity((a.len() + b.len()).min(16384));
-    for &v in a {
+/// Transform a linear positive emission cube (`SB_*`) to `log10` for perceptually calibrated
+/// foreground bounds and quantization, preserving `NaN` for empty / `<= 0` background voxels.
+fn prepare_display_cube(cube: &[f32], unit_family: Option<CompareUnitFamily>) -> Vec<f32> {
+    if unit_family.is_some_and(CompareUnitFamily::is_linear_positive) {
+        let floor = unit_family
+            .and_then(CompareUnitFamily::physical_floor)
+            .unwrap_or(1e-45);
+        cube.iter()
+            .map(|&v| {
+                if v.is_finite() && v > floor {
+                    (v as f64).log10() as f32
+                } else {
+                    f32::NAN
+                }
+            })
+            .collect()
+    } else {
+        cube.to_vec()
+    }
+}
+
+/// Extract foreground voxels from `cube`, strictly excluding non-finite values, constant sentinel
+/// background plateaus (e.g. `voxelize_cube` min-fill or `0.0` padding), and ultra-sparse
+/// physical-floor tails (e.g. `-25.5 log cm^-3` ionized halo cells in `HI`).
+pub fn filter_foreground_voxels(
+    cube: &[f32],
+    unit_family: Option<CompareUnitFamily>,
+) -> Vec<f32> {
+    let mut finite = Vec::with_capacity(cube.len().min(16384));
+    for &v in cube {
         if v.is_finite() {
-            joint.push(v);
+            finite.push(v);
         }
     }
-    for &v in b {
-        if v.is_finite() {
-            joint.push(v);
+    if finite.len() < 8 {
+        return finite;
+    }
+
+    // 1. Apply physical floor when known (for already-log10 display cubes, SurfaceBrightness
+    //    has already been transformed via `prepare_display_cube` so floor is in log10 space).
+    let phys_floor = match unit_family {
+        Some(CompareUnitFamily::LogDensity) => CompareUnitFamily::LogDensity.physical_floor(),
+        Some(CompareUnitFamily::SurfaceBrightness) => Some(-45.0_f32),
+        Some(other) => other.physical_floor(),
+        None => None,
+    };
+
+    let mut clean: Vec<f32> = if let Some(fl) = phys_floor {
+        let above: Vec<f32> = finite.iter().copied().filter(|&v| v > fl).collect();
+        if above.len() >= 8 {
+            above
+        } else {
+            finite
+        }
+    } else {
+        finite
+    };
+
+    // 2. Strip constant sentinel floor plateaus (e.g. empty voxels pre-filled with `min_val` or `0.0`).
+    let (v_min, v_max) = minmax_limits(&clean);
+    if v_max - v_min > 1e-4 {
+        let eps = 1e-5_f32.max((v_max - v_min) * 1e-5);
+        let floor_count = clean.iter().filter(|&&v| v <= v_min + eps).count();
+        if floor_count * 50 >= clean.len() && clean.len() - floor_count >= 8 {
+            clean.retain(|&v| v > v_min + eps);
         }
     }
+
+    // 3. Apply robust [p10, p99.9] + physical dynamic-range foreground window for large cubes
+    //    so trace outer-halo corners never drag down the display lower bound, while preserving
+    //    compact galactic disks / dense CGM cores in the top 0.1%..1% of 3D volume voxels.
+    if clean.len() >= 16 {
+        let (p10, p999) = percentile_limits(&clean, 10.0, 99.9);
+        let fg_lo = match unit_family.and_then(CompareUnitFamily::max_foreground_span) {
+            Some(max_span) => p10.max(p999 - max_span),
+            None => p10,
+        };
+        if p999 > fg_lo + 1e-5 {
+            let trimmed: Vec<f32> = clean
+                .iter()
+                .copied()
+                .filter(|&v| v >= fg_lo && v <= p999)
+                .collect();
+            if trimmed.len() >= 8 {
+                return trimmed;
+            }
+        }
+    }
+
+    clean
+}
+
+/// Compute foreground-calibrated display bounds `[lo, hi]` for a single cube using `ZScale` /
+/// robust `[p10, p99.9]` foreground filtering.
+pub fn foreground_zscale_bounds(
+    cube: &[f32],
+    stretch: StretchMode,
+    unit_family: Option<CompareUnitFamily>,
+) -> (f32, f32) {
     let eff_mode = if stretch == StretchMode::Manifest {
-        StretchMode::MinMax
+        StretchMode::ZScale
     } else {
         stretch
     };
-    compute_stretch_limits(&joint, eff_mode, None)
+    if eff_mode == StretchMode::MinMax {
+        return minmax_limits(cube);
+    }
+
+    let fg = filter_foreground_voxels(cube, unit_family);
+    if fg.is_empty() {
+        return (0.0, 1.0);
+    }
+    let (mut lo, mut hi) = compute_stretch_limits(&fg, eff_mode, None);
+    if fg.len() >= 16 {
+        let (p10, p999) = percentile_limits(&fg, 10.0, 99.9);
+        if p999 > p10 + 1e-5 {
+            lo = lo.max(p10);
+            // In 3D astrophysical volumes, compact galactic disks occupy <1% of voxels, so pure
+            // median-slope ZScale can cap `hi` inside the diffuse halo and saturate the disk.
+            // Anchor `hi` up to `p99.9` of the filtered foreground to retain full disk-to-halo contrast.
+            hi = hi.max(p999);
+            if let Some(max_span) = unit_family.and_then(CompareUnitFamily::max_foreground_span) {
+                lo = lo.max(hi - max_span);
+            }
+            if hi <= lo + 1e-5 {
+                lo = p10;
+                hi = p999;
+            }
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        (0.0, 1.0)
+    } else if (hi - lo).abs() < 1e-6 {
+        (lo, lo + 1.0)
+    } else {
+        (lo, hi)
+    }
+}
+
+/// Compute joint locked bounds `[lo_shared, hi_shared]` across the union of strictly finite
+/// voxels from `a` and `b`.
+pub fn locked_joint_bounds(a: &[f32], b: &[f32], stretch: StretchMode) -> (f32, f32) {
+    if stretch == StretchMode::MinMax || stretch == StretchMode::Manifest {
+        let mut joint = Vec::with_capacity((a.len() + b.len()).min(16384));
+        for &v in a {
+            if v.is_finite() {
+                joint.push(v);
+            }
+        }
+        for &v in b {
+            if v.is_finite() {
+                joint.push(v);
+            }
+        }
+        return compute_stretch_limits(&joint, StretchMode::MinMax, None);
+    }
+    locked_joint_foreground_bounds(a, b, stretch, None)
+}
+
+/// Compute joint locked foreground bounds `[lo_shared, hi_shared]` for two cubes sharing the
+/// **same physical unit family**, excluding empty/floor/sparse-tail voxels from each cube before
+/// forming the shared quantitative display range.
+pub fn locked_joint_foreground_bounds(
+    a: &[f32],
+    b: &[f32],
+    stretch: StretchMode,
+    unit_family: Option<CompareUnitFamily>,
+) -> (f32, f32) {
+    let eff_mode = if stretch == StretchMode::Manifest {
+        StretchMode::ZScale
+    } else {
+        stretch
+    };
+    if eff_mode == StretchMode::MinMax {
+        let mut joint = Vec::with_capacity((a.len() + b.len()).min(16384));
+        for &v in a {
+            if v.is_finite() {
+                joint.push(v);
+            }
+        }
+        for &v in b {
+            if v.is_finite() {
+                joint.push(v);
+            }
+        }
+        return compute_stretch_limits(&joint, StretchMode::MinMax, None);
+    }
+
+    let (lo_a, hi_a) = foreground_zscale_bounds(a, eff_mode, unit_family);
+    let (lo_b, hi_b) = foreground_zscale_bounds(b, eff_mode, unit_family);
+    let lo_shared = lo_a.min(lo_b);
+    let hi_shared = hi_a.max(hi_b);
+    if !lo_shared.is_finite() || !hi_shared.is_finite() {
+        (0.0, 1.0)
+    } else if (hi_shared - lo_shared).abs() < 1e-6 {
+        (lo_shared, lo_shared + 1.0)
+    } else {
+        (lo_shared, hi_shared)
+    }
+}
+
+/// Compare two equal-length 3D cubes `cube_a` (reference) and `cube_b` (active) with
+/// physical-unit-aware ZScale foreground calibration:
+/// - **Same physical unit family** (`unit_a == unit_b`, e.g. `nH`/`HI`/`OVI`/`OVII`, or
+///   `SB_Ha_6563`/`SB_OVI_1032`): locks a shared joint foreground range `[lo_shared, hi_shared]`
+///   so brightness differences across Swipe Curtain & Blink are strictly quantitative.
+/// - **Different physical unit families** (`unit_a != unit_b`, e.g. `nH` vs `T`, `nH` vs `Z`,
+///   `nH` vs `SB_Ha`): applies matched independent foreground ZScale ranges `[lo_a, hi_a]` and
+///   `[lo_b, hi_b]` so both halves show full-contrast structure instead of washing out one half.
+pub fn compare_cubes_with_units(
+    cube_a: &[f32],
+    cube_b: &[f32],
+    resolution: usize,
+    mode: CompareMode,
+    stretch: StretchMode,
+    unit_a: CompareUnitFamily,
+    unit_b: CompareUnitFamily,
+) -> Result<CompareResult, String> {
+    let same_units = unit_a == unit_b;
+    let inputs_are_log10 = unit_a.is_log10() && unit_b.is_log10();
+    compare_cubes_internal(
+        cube_a,
+        cube_b,
+        resolution,
+        mode,
+        stretch,
+        inputs_are_log10,
+        same_units,
+        Some(unit_a),
+        Some(unit_b),
+    )
 }
 
 /// Compare two equal-length 3D cubes `cube_a` (reference) and `cube_b` (active) with locked
@@ -155,6 +472,31 @@ pub fn compare_cubes(
     stretch: StretchMode,
     inputs_are_log10: bool,
 ) -> Result<CompareResult, String> {
+    compare_cubes_internal(
+        cube_a,
+        cube_b,
+        resolution,
+        mode,
+        stretch,
+        inputs_are_log10,
+        true,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compare_cubes_internal(
+    cube_a: &[f32],
+    cube_b: &[f32],
+    resolution: usize,
+    mode: CompareMode,
+    stretch: StretchMode,
+    inputs_are_log10: bool,
+    same_units: bool,
+    unit_a: Option<CompareUnitFamily>,
+    unit_b: Option<CompareUnitFamily>,
+) -> Result<CompareResult, String> {
     if cube_a.len() != cube_b.len() {
         return Err(format!(
             "Cube length mismatch: cube_a has {} voxels, cube_b has {} voxels",
@@ -164,7 +506,21 @@ pub fn compare_cubes(
     }
 
     let n = cube_a.len();
-    let (lo_shared, hi_shared) = locked_joint_bounds(cube_a, cube_b, stretch);
+    let disp_a = prepare_display_cube(cube_a, unit_a);
+    let disp_b = prepare_display_cube(cube_b, unit_b);
+
+    let (lo_a, hi_a, lo_b, hi_b, lo_shared, hi_shared) = if same_units {
+        let (lo, hi) = if stretch == StretchMode::MinMax || stretch == StretchMode::Manifest {
+            locked_joint_bounds(&disp_a, &disp_b, stretch)
+        } else {
+            locked_joint_foreground_bounds(&disp_a, &disp_b, stretch, unit_a)
+        };
+        (lo, hi, lo, hi, lo, hi)
+    } else {
+        let (la, ha) = foreground_zscale_bounds(&disp_a, stretch, unit_a);
+        let (lb, hb) = foreground_zscale_bounds(&disp_b, stretch, unit_b);
+        (la, ha, lb, hb, la.min(lb), ha.max(hb))
+    };
 
     let mut raw_diff = vec![f32::NAN; n];
     let mut valid_diffs = Vec::with_capacity(n / 2);
@@ -266,29 +622,55 @@ pub fn compare_cubes(
     // Symmetric bound around 0 so diverging colormaps keep 0.0 anchored at u8 = 128
     let delta_abs_max = delta_min.abs().max(delta_max.abs()).max(1e-6);
 
-    let quantized_a = quantize_with_stretch(cube_a, stretch, lo_shared, hi_shared, true);
-    let quantized_b = quantize_with_stretch(cube_b, stretch, lo_shared, hi_shared, true);
+    let quantized_a = quantize_with_stretch(&disp_a, stretch, lo_a, hi_a, true);
+    let quantized_b = quantize_with_stretch(&disp_b, stretch, lo_b, hi_b, true);
 
-    // 0 = non-overlap / empty; 1..=255 = [-delta_abs_max, +delta_abs_max] with 128 = 0.0
-    let inv_sym = 127.0 / (delta_abs_max as f64);
-    let quantized_delta: Vec<u8> = data
-        .iter()
-        .map(|&v| {
-            if !v.is_finite() {
-                0u8
-            } else {
-                let q = 128.0 + (v as f64) * inv_sym;
-                q.round().clamp(1.0, 255.0) as u8
-            }
-        })
-        .collect();
+    // 0 = non-overlap / empty; 1..=255 = [-delta_abs_max, +delta_abs_max] with 128 = 0.0.
+    // When comparing cross-unit fields (e.g. nH vs T), quantize the normalized foreground score
+    // difference (t_B - t_A) in [-1, +1] so Δ Diff reveals structural anti-/co-correlations
+    // rather than a constant offset from mismatched physical units.
+    let quantized_delta: Vec<u8> = if same_units {
+        let inv_sym = 127.0 / (delta_abs_max as f64);
+        data.iter()
+            .map(|&v| {
+                if !v.is_finite() {
+                    0u8
+                } else {
+                    let q = 128.0 + (v as f64) * inv_sym;
+                    q.round().clamp(1.0, 255.0) as u8
+                }
+            })
+            .collect()
+    } else {
+        let span_a = ((hi_a - lo_a) as f64).max(1e-12);
+        let span_b = ((hi_b - lo_b) as f64).max(1e-12);
+        (0..n)
+            .map(|i| {
+                let da = disp_a[i];
+                let db = disp_b[i];
+                if !da.is_finite() || !db.is_finite() {
+                    0u8
+                } else {
+                    let ta = (((da as f64) - (lo_a as f64)) / span_a).clamp(0.0, 1.0);
+                    let tb = (((db as f64) - (lo_b as f64)) / span_b).clamp(0.0, 1.0);
+                    let q = 128.0 + (tb - ta) * 127.0;
+                    q.round().clamp(1.0, 255.0) as u8
+                }
+            })
+            .collect()
+    };
 
     Ok(CompareResult {
         mode,
         stretch,
         resolution,
+        same_units,
         lo_shared,
         hi_shared,
+        lo_a,
+        hi_a,
+        lo_b,
+        hi_b,
         delta_min,
         delta_max,
         delta_abs_max,
@@ -702,5 +1084,157 @@ mod tests {
             true_dy
         );
         assert!(est.peak_correlation > 0.1);
+    }
+
+    #[test]
+    fn test_compare_sparse_floor_exclusion_same_units() {
+        // Simulate nH in [-6.0, -1.5] vs HI with 55% sparse hot-halo trace voxels (~ -25.5)
+        // plus galactic disk / cool CGM structure in [-7.5, -1.8].
+        let n = 512usize;
+        let mut nh = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        for i in 0..n {
+            let frac = (i as f32) / ((n - 1) as f32);
+            nh.push(-6.0 + 4.5 * frac);
+            if i < 280 {
+                // Sparse ionized hot-halo floor voxels that previously dragged lo_shared to -25.5
+                hi.push(-25.5 + 0.01 * (i as f32));
+            } else {
+                let f_fg = ((i - 280) as f32) / ((n - 281) as f32);
+                hi.push(-7.5 + 5.7 * f_fg);
+            }
+        }
+
+        let res = compare_cubes_with_units(
+            &nh,
+            &hi,
+            8,
+            CompareMode::Diff,
+            StretchMode::ZScale,
+            CompareUnitFamily::LogDensity,
+            CompareUnitFamily::LogDensity,
+        )
+        .expect("same-unit compare");
+
+        assert!(res.same_units, "nH and HI share LogDensity unit family");
+        assert!(
+            (res.lo_a - res.lo_shared).abs() < 1e-6 && (res.lo_b - res.lo_shared).abs() < 1e-6,
+            "same-unit fields must lock shared lower bound"
+        );
+        assert!(
+            (res.hi_a - res.hi_shared).abs() < 1e-6 && (res.hi_b - res.hi_shared).abs() < 1e-6,
+            "same-unit fields must lock shared upper bound"
+        );
+        assert!(
+            res.lo_shared > -12.0,
+            "sparse -25.5 HI floor voxels must NOT pull lo_shared down; got {}",
+            res.lo_shared
+        );
+        // nH must preserve strong contrast (not squashed into 240..255 bright yellow slab)
+        let nh_min_q = *res.quantized_a.iter().filter(|&&q| q > 0).min().unwrap();
+        let nh_max_q = *res.quantized_a.iter().max().unwrap();
+        assert!(
+            nh_max_q - nh_min_q >= 120,
+            "nH must retain wide contrast under locked foreground bounds, got [{nh_min_q}, {nh_max_q}]"
+        );
+    }
+
+    #[test]
+    fn test_compare_cross_unit_independent_zscale() {
+        // Comparing nH (log cm^-3 in [-6.0, -1.5]) vs T (log K in [4.0, 6.5])
+        // must NOT lock a single shared [-6.0, 6.5] range that washes out both halves.
+        let n = 512usize;
+        let mut nh = Vec::with_capacity(n);
+        let mut temp = Vec::with_capacity(n);
+        for i in 0..n {
+            let frac = (i as f32) / ((n - 1) as f32);
+            nh.push(-6.0 + 4.5 * frac);
+            // Anti-correlated dense cold disk vs diffuse hot halo
+            temp.push(6.5 - 2.5 * frac);
+        }
+
+        let res = compare_cubes_with_units(
+            &nh,
+            &temp,
+            8,
+            CompareMode::Diff,
+            StretchMode::ZScale,
+            CompareUnitFamily::LogDensity,
+            CompareUnitFamily::LogTemperature,
+        )
+        .expect("cross-unit compare");
+
+        assert!(!res.same_units, "nH vs T have different physical units");
+        assert!(
+            res.lo_a >= -6.1 && res.hi_a <= -1.4 && res.hi_a > res.lo_a,
+            "Field A (nH) should use its own foreground ZScale range, got [{}, {}]",
+            res.lo_a,
+            res.hi_a
+        );
+        assert!(
+            res.lo_b >= 3.9 && res.hi_b <= 6.6 && res.hi_b > res.lo_b,
+            "Field B (T) should use its own foreground ZScale range, got [{}, {}]",
+            res.lo_b,
+            res.hi_b
+        );
+
+        let a_min = *res.quantized_a.iter().filter(|&&q| q > 0).min().unwrap();
+        let a_max = *res.quantized_a.iter().max().unwrap();
+        let b_min = *res.quantized_b.iter().filter(|&&q| q > 0).min().unwrap();
+        let b_max = *res.quantized_b.iter().max().unwrap();
+        assert!(
+            a_max - a_min >= 200 && b_max - b_min >= 200,
+            "Both cross-unit halves must span full contrast: A=[{a_min},{a_max}], B=[{b_min},{b_max}]"
+        );
+        // Normalized cross-unit diff must capture both negative and positive anti-correlation
+        let d_min = *res.quantized_delta.iter().filter(|&&q| q > 0).min().unwrap();
+        let d_max = *res.quantized_delta.iter().max().unwrap();
+        assert!(
+            d_min < 64 && d_max > 192,
+            "Cross-unit quantized_delta should span below and above 128, got [{d_min}, {d_max}]"
+        );
+    }
+
+    #[test]
+    fn test_compare_surface_brightness_excludes_zero_floor() {
+        let n = 512usize;
+        let mut sb_ha = Vec::with_capacity(n);
+        let mut sb_ovi = Vec::with_capacity(n);
+        for i in 0..n {
+            if i < 200 {
+                sb_ha.push(0.0);
+                sb_ovi.push(0.0);
+            } else {
+                let f = ((i - 200) as f32) / ((n - 201) as f32);
+                sb_ha.push(10.0_f32.powf(-26.0 + 5.0 * f));
+                sb_ovi.push(10.0_f32.powf(-27.0 + 4.5 * f));
+            }
+        }
+
+        let res = compare_cubes_with_units(
+            &sb_ha,
+            &sb_ovi,
+            8,
+            CompareMode::Diff,
+            StretchMode::ZScale,
+            CompareUnitFamily::SurfaceBrightness,
+            CompareUnitFamily::SurfaceBrightness,
+        )
+        .expect("SB same-unit compare");
+
+        assert!(res.same_units);
+        // Zero-background voxels map to empty sentinel 0
+        assert_eq!(res.quantized_a[0], 0);
+        assert_eq!(res.quantized_b[0], 0);
+        // Foreground log10 bounds should sit inside [-27.5, -20.5]
+        assert!(
+            res.lo_shared >= -27.5 && res.hi_shared <= -20.5,
+            "expected log10 SB bounds in [-27.5, -20.5], got [{}, {}]",
+            res.lo_shared,
+            res.hi_shared
+        );
+        let a_max = *res.quantized_a.iter().max().unwrap();
+        let b_max = *res.quantized_b.iter().max().unwrap();
+        assert!(a_max >= 240 && b_max >= 180);
     }
 }

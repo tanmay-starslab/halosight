@@ -183,7 +183,13 @@ export function formatShortCompareLabel(
     .replace(/\s*\([^)]*\)\s*/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const base = cleanName || label.trim() || 'Ref';
+  let base = cleanName || label.trim() || 'Ref';
+  if (base.length > maxLen) {
+    const idMatch = base.match(/^(?:Subhalo|Halo|Cluster|Galaxy)\s+([#A-Za-z0-9._-]+)$/i);
+    if (idMatch && idMatch[1]) {
+      base = idMatch[1];
+    }
+  }
   const combined =
     rayLabel && rayLabel.trim().length > 0 && base.length + rayLabel.length + 3 <= maxLen
       ? `${base} (${rayLabel.trim()})`

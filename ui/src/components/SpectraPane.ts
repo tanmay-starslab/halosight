@@ -1009,11 +1009,16 @@ function ensureObservatoryStyles(): void {
       align-items: center;
       justify-content: space-between;
       flex-wrap: nowrap;
-      gap: 4px 6px;
+      gap: 4px 5px;
       padding-top: 5px;
       border-top: 1px solid var(--border-hairline);
       overflow-x: auto;
       scrollbar-width: none;
+    }
+    .spectra-row-context.has-compare-ref {
+      flex-wrap: wrap;
+      overflow-x: visible;
+      row-gap: 4px;
     }
     .spectra-row-context::-webkit-scrollbar {
       display: none;
@@ -1028,7 +1033,12 @@ function ensureObservatoryStyles(): void {
       flex-wrap: nowrap;
       gap: 4px;
       min-width: 0;
-      flex-shrink: 0;
+      flex-shrink: 1;
+    }
+    .spectra-row-context.has-compare-ref .spectra-context-left,
+    .spectra-row-context.has-compare-ref .spectra-context-right {
+      flex-wrap: wrap;
+      flex-shrink: 1;
     }
     .spectra-row-context .mini-pill-btn {
       height: 22px;
@@ -1038,7 +1048,7 @@ function ensureObservatoryStyles(): void {
     }
     .spectra-row-context .segmented-btn {
       height: 20px;
-      padding: 0 6px;
+      padding: 0 5.5px;
       font-size: 11px;
     }
     .spectra-row-context .spectra-telemetry-pill {
@@ -1049,8 +1059,8 @@ function ensureObservatoryStyles(): void {
     .spectra-telemetry-content {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      font-size: 11.5px;
+      gap: 5px;
+      font-size: 11px;
     }
     .spectra-toolbar .spectra-popover-anchor {
       position: static;
@@ -2284,8 +2294,11 @@ export class SpectraPane {
       ? `Replace pinned reference (${ref.label}) with current galaxy & sightline`
       : 'Pin current galaxy & sightline as comparison reference';
 
-    if (ref && isSpectra) {
-      const shortLbl = formatShortCompareLabel(ref.label, undefined, 11);
+    const hasActiveCompare = Boolean(ref && isSpectra);
+    this.spectraContextRowEl?.classList.toggle('has-compare-ref', hasActiveCompare);
+
+    if (hasActiveCompare && ref) {
+      const shortLbl = formatShortCompareLabel(ref.label, undefined, 10);
       this.comparePillTextEl.textContent = `Ref: ${shortLbl}`;
       this.compareClearBtn.hidden = false;
       this.compareClearBtn.style.display = 'inline-flex';

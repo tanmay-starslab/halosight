@@ -100,23 +100,64 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         .build()
 }
 
-fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
-    if let Ok(res_dir) = app.path().resource_dir() {
-        let bundled = res_dir.join("portals");
-        if bundled.exists() {
-            return bundled;
-        }
-        // Tauri v2 on some platforms preserves relative `_up_/portals` structure
-        let up_bundled = res_dir.join("_up_").join("portals");
-        if up_bundled.exists() {
-            return up_bundled;
-        }
+fn has_complete_portals_bundle(dir: &std::path::Path) -> bool {
+    dir.join("unified3d").join("index.html").is_file()
+        && dir
+            .join("learn")
+            .join("how-a-spectrum-is-made")
+            .join("index.html")
+            .is_file()
+        && dir.join("learn").join("shared").join("js").is_dir()
+}
+
+fn resolve_portals_dir_from_candidates(candidates: &[PathBuf]) -> PathBuf {
+    // 1. Prefer a candidate containing both 3D portals and the complete offline story bundle
+    if let Some(complete) = candidates
+        .iter()
+        .find(|dir| has_complete_portals_bundle(dir))
+    {
+        return complete.clone();
     }
-    let dev_parent = PathBuf::from("../portals");
-    if dev_parent.exists() {
-        return dev_parent;
+    // 2. Fall back to a candidate containing at least unified3d/index.html
+    if let Some(with_3d) = candidates
+        .iter()
+        .find(|dir| dir.join("unified3d").join("index.html").is_file())
+    {
+        return with_3d.clone();
+    }
+    // 3. Fall back to any existing directory
+    if let Some(existing) = candidates.iter().find(|dir| dir.is_dir()) {
+        return existing.clone();
     }
     PathBuf::from("portals")
+}
+
+fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("portals"));
+        // Tauri v2 on some platforms preserves relative `_up_/portals` structure
+        candidates.push(res_dir.join("_up_").join("portals"));
+        candidates.push(res_dir.join("resources").join("portals"));
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            candidates.push(exe_dir.join("portals"));
+            candidates.push(exe_dir.join("../Resources/portals"));
+            candidates.push(exe_dir.join("../lib/cosmic-gas-studio/portals"));
+        }
+    }
+    candidates.push(PathBuf::from("../portals"));
+    candidates.push(PathBuf::from("portals"));
+
+    let resolved = resolve_portals_dir_from_candidates(&candidates);
+    if !has_complete_portals_bundle(&resolved) {
+        eprintln!(
+            "Cosmic Gas Studio desktop warning: resolved portals_dir ({}) is missing offline story bundle portals/learn/how-a-spectrum-is-made/index.html",
+            resolved.display()
+        );
+    }
+    resolved
 }
 
 fn main() {
@@ -159,4 +200,39 @@ fn main() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Cosmic Gas Studio desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolve_portals_dir_prefers_complete_offline_story_bundle() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-tauri-portals-test-{stamp}"));
+        let partial = root.join("partial");
+        let complete = root.join("_up_").join("portals");
+
+        std::fs::create_dir_all(partial.join("unified3d")).unwrap();
+        std::fs::write(partial.join("unified3d/index.html"), "<html></html>").unwrap();
+
+        std::fs::create_dir_all(complete.join("unified3d")).unwrap();
+        std::fs::write(complete.join("unified3d/index.html"), "<html></html>").unwrap();
+        std::fs::create_dir_all(complete.join("learn/how-a-spectrum-is-made")).unwrap();
+        std::fs::write(
+            complete.join("learn/how-a-spectrum-is-made/index.html"),
+            "<html></html>",
+        )
+        .unwrap();
+        std::fs::create_dir_all(complete.join("learn/shared/js")).unwrap();
+
+        let picked = resolve_portals_dir_from_candidates(&[partial.clone(), complete.clone()]);
+        assert_eq!(picked, complete);
+        assert!(has_complete_portals_bundle(&picked));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
