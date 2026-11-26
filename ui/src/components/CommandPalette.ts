@@ -128,6 +128,7 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -440,6 +441,15 @@ export class CommandPalette {
       'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
       31,
       () => this.extraActions.onOpenOutflowsLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Chemical Evolution & Nucleosynthesis Lab',
+      '[alpha/Fe] vs [Fe/H] APOGEE knee, [N/O] & [C/O] vs JWST GN-z11, Peeples+14 CGM metal budget & CCSN/SN Ia/AGB yields',
+      'chemical evolution nucleosynthesis yields alpha/fe fe/h apogee dr17 knee snia dtd maoz mannucci ccsn agb vms n/o c/o jwst gn-z11 ceers-1019 glass-z12 sdss peeples14 cgm metal budget missing metals closed box rk4',
+      31,
+      () => this.extraActions.onOpenChemEvo?.(),
     );
     this.pushItem(
       items,

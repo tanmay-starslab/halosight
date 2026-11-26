@@ -4,6 +4,7 @@ pub mod bayesian_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod chem_evo_api;
 pub mod compare_api;
 pub mod dm_halos_api;
 pub mod galaxy_props_api;
@@ -834,6 +835,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/outflows/benchmarks",
             get(outflows_api::outflows_benchmarks_handler),
         )
+        .route("/api/chem/evolve", post(chem_evo_api::chem_evolve_handler))
+        .route(
+            "/api/chem/metal-budget",
+            post(chem_evo_api::chem_metal_budget_handler),
+        )
+        .route(
+            "/api/chem/benchmarks",
+            get(chem_evo_api::chem_benchmarks_handler),
+        )
+        .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
         .route(
             "/api/dm-halos/analyze",
             post(dm_halos_api::dm_halos_analyze_handler),

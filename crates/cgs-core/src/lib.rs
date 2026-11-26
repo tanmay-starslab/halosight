@@ -25,6 +25,7 @@
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod catalog;
+pub mod chem_evo;
 pub mod clipmap;
 pub mod compare;
 pub mod derived_cache;
@@ -85,6 +86,13 @@ pub use catalog::{
     CatalogColumnMeta, CatalogColumnsOverview, CatalogFamily, CatalogTable, ColumnFilter,
     DossierFamilyGroup, DossierField, JoinMode, JoinedCatalogStore, JoinedCatalogSummary,
     ScatterPoint, ScatterQueryRequest, ScatterQueryResponse, SubhaloDossier,
+};
+pub use chem_evo::{
+    builtin_chem_benchmarks, evolve_chemical_model, extract_snapshot_metal_budget,
+    format_chem_apj_latex, format_chem_csv, maoz_mannucci_dtd, peeples14_benchmark,
+    resolve_chem_params, AlphaKneeSummary, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
+    ChemEvoResult, ChemEvoStep, ChemPresetInfo, JwstNoGalaxyPoint, MetalBudgetResult,
+    Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{
