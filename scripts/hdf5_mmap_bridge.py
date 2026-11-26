@@ -830,6 +830,48 @@ def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: 
     return np.maximum(0.0, t_now - t_form)
 
 
+def _compute_adaptive_stellar_hsml(coords_rel):
+    """
+    Compute adaptive 16-NN stellar smoothing lengths [kpc] clamped to [0.02, 25.0] kpc
+    using scipy.spatial.cKDTree when PartType4 lacks an explicit StellarHsml dataset.
+    Falls back gracefully to exact pairwise / radial-shell scaling if scipy is absent or N < 17.
+    """
+    import numpy as np
+
+    n_stars = int(coords_rel.shape[0])
+    if n_stars <= 0:
+        return np.empty(0, dtype=np.float64)
+    if n_stars == 1:
+        return np.full(1, 0.35, dtype=np.float64)
+
+    if n_stars >= 17:
+        try:
+            from scipy.spatial import cKDTree
+
+            tree = cKDTree(coords_rel)
+            try:
+                dists, _ = tree.query(coords_rel, k=17, workers=-1)
+            except TypeError:
+                # Older SciPy releases use n_jobs instead of workers
+                dists, _ = tree.query(coords_rel, k=17, n_jobs=-1)
+            return np.clip(np.asarray(dists[:, -1], dtype=np.float64), 0.02, 25.0)
+        except Exception:
+            pass
+
+    if n_stars <= 512:
+        k_eff = min(n_stars - 1, 16)
+        diff = coords_rel[:, None, :] - coords_rel[None, :, :]
+        d2 = np.sum(diff * diff, axis=2)
+        part = np.partition(d2, k_eff, axis=1)[:, k_eff]
+        return np.clip(np.sqrt(np.maximum(part, 0.0)), 0.02, 25.0)
+
+    # Large-N pure-NumPy fallback when SciPy is unavailable: radial local density estimator
+    r = np.linalg.norm(coords_rel, axis=1)
+    r_med = max(float(np.median(r)), 0.5)
+    h_est = 0.12 * (r_med / max(n_stars ** (1.0 / 3.0), 1.0)) * (1.0 + 3.0 * (r / r_med) ** 1.35)
+    return np.clip(h_est, 0.02, 25.0)
+
+
 def _load_stars_multifile(
     shards: list[str],
     a: float,
@@ -883,6 +925,7 @@ def _load_stars_multifile(
     age_chunks = []
     met_chunks = []
     has_star_kinematics = False
+    has_explicit_hsml = False
     retained_stars = 0
 
     for idx, n_sh in zip(indices, shard_counts):
@@ -910,6 +953,8 @@ def _load_stars_multifile(
             met_key = _first_present(pt4, ("GFM_Metallicity", "Metallicity", "SmoothedMetallicity", "MetalMassFractions"))
             if vel_key is not None or mass_key is not None or sft_key is not None or met_key is not None:
                 has_star_kinematics = True
+            if hsml_key is not None:
+                has_explicit_hsml = True
 
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)
@@ -989,7 +1034,7 @@ def _load_stars_multifile(
                 else:
                     met_sel = np.full(ns, 1.0, dtype=np.float64)
 
-                hsml_sel = np.clip(hsml_sel, 0.01, 50.0)
+                hsml_sel = np.clip(hsml_sel, 0.02, 25.0)
                 if phot_sel is not None and phot_sel.ndim == 2 and phot_sel.shape[1] >= 7:
                     mg = np.clip(phot_sel[:, 4], -35.0, 30.0)
                     mr = np.clip(phot_sel[:, 5], -35.0, 30.0)
@@ -1060,6 +1105,10 @@ def _load_stars_multifile(
         met_all = met_all[::sub]
 
     coords_rel = _periodic_diff(coords_all, center, periodic_box)
+    if not has_explicit_hsml:
+        hsml_all = _compute_adaptive_stellar_hsml(coords_rel)
+    else:
+        hsml_all = np.clip(hsml_all, 0.02, 25.0)
     coords_rot = coords_rel @ rot_mat.T
     vels_rot = (vels_all - v_sys) @ rot_mat.T
     out = {
@@ -1663,7 +1712,7 @@ def load_parttype0_multifile(
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
-    r_p999 = float(np.percentile(r_all, 99.9)) if n > 0 else 100.0
+    r_p95 = float(np.percentile(r_all, 95.0)) if n > 0 else 100.0
     r_p90 = float(np.percentile(r_all, 90.0)) if n > 0 else 100.0
 
     if radius_kpc is not None and radius_kpc > 0.0:
@@ -1675,9 +1724,17 @@ def load_parttype0_multifile(
     elif cutout_half_kpc is not None and cutout_half_kpc > 0.0:
         box_size_kpc = 2.0 * cutout_half_kpc
         rvir_kpc = min(r_p90, cutout_half_kpc * 0.62)
-    elif header_box_kpc > 2.2 * (2.0 * max(r_p999, 1.0)):
-        box_size_kpc = 2.0 * max(r_p999, 1.0)
-        rvir_kpc = min(r_p90, r_p999 * 0.62)
+    elif header_box_kpc > 2.2 * (2.0 * max(r_p95, 1.0)):
+        # Subhalo cutout inside a much larger cosmological box: anchor L0 half-width to
+        # the dense halo extent (1.6 * R_vir, floored by 95th-percentile gas radius and
+        # capped at 800 kpc for galaxy/group cutouts) so stray outer gas cells never inflate
+        # L0..L4 by 2-3x.
+        rvir_est = max(r_p90, 1.0)
+        half_cap = max(800.0, 1.8 * rvir_est) if rvir_est > 500.0 else 800.0
+        half_lo = min(max(r_p95, 1.0), half_cap)
+        half_kpc = min(max(1.6 * rvir_est, half_lo), half_cap)
+        box_size_kpc = 2.0 * half_kpc
+        rvir_kpc = min(rvir_est, half_kpc * 0.65)
     else:
         box_size_kpc = header_box_kpc
         rvir_kpc = max(r_p90, 1.0)

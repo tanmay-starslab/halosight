@@ -117,6 +117,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenLensingPhaseSpace?: () => void;
   onToggleSightlineFinder?: () => void;
@@ -322,6 +323,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Multi-Sim Comparison Studio (Side-by-Side & Residual Δ)',
+      'Synchronized TNG50-1 vs FIRE-2 / SIMBA / EAGLE / Cluster CC vs NCC, Swipe, Blink, Phase EMD & KS',
+      'multi sim multisim compare comparison studio side by side tng50 fire2 fire-2 simba eagle cluster cool core residual delta swipe curtain blink wasserstein emd ks ssim covering fraction',
+      31,
+      () => this.extraActions.onOpenMultiSimCompare?.(),
     );
     this.pushItem(
       items,

@@ -52,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenLensingPhaseSpace?: () => void;
 }
@@ -293,6 +294,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-multisim-compare">
+                <span>Multi-Sim Comparison Studio</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
                 <span>Voigt &amp; AOD Fitting Lab</span>
@@ -950,6 +954,9 @@ export class TopHeader {
         break;
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
+        break;
+      case 'open-multisim-compare':
+        this.actions.onOpenMultiSimCompare?.();
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
