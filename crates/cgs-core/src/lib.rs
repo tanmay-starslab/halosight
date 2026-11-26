@@ -34,6 +34,7 @@ pub mod diagnostics;
 pub mod dm_halos;
 pub mod emissivity;
 pub mod environment;
+pub mod frb_tomography;
 pub mod galaxy_props;
 pub mod hih2;
 pub mod igm_eor;
@@ -61,6 +62,7 @@ pub mod selection;
 pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
+pub mod substructure;
 pub mod survey;
 pub mod timeseries;
 pub mod vo_interop;
@@ -149,6 +151,18 @@ pub use environment::{
     analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
     eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
     EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use frb_tomography::{
+    analytical_halo_ne_cm3, builtin_frb_catalog, compute_analytical_halo_curve,
+    compute_halo_profile_analysis, compute_macquart_analysis, emission_measure_to_sm,
+    format_frb_apj_latex, format_frb_csv, frb_bibtex_entries, integrate_macquart_pdf,
+    integrate_spherical_los, macquart_mean_dm_cosmic, macquart_pdf_eval, macquart_quantiles,
+    raytrace_single_chord, raytrace_snapshot_halo_profile, scattering_timescale_ms,
+    solve_macquart_pdf, synthesize_demo_frb_cgm_snapshot, BaryonPartitionPosterior,
+    ChordFrbIntegral, FeedbackRegime, ForegroundHaloExcessPoint, HaloImpactBin, HaloProfileCurve,
+    HaloProfileRequest, HaloProfileResult, LocalizedFrbEntry, MacquartAnalysisResult,
+    MacquartCurvePoint, MacquartPdfParams, MacquartQuantiles, MacquartRequest, PdfSamplePoint,
+    ReferenceConstraintBox,
 };
 pub use galaxy_props::{
     compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
@@ -354,6 +368,19 @@ pub use stretch::{
     apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
     minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
     sqrt_stretch, zscale_limits, StretchMode,
+};
+pub use substructure::{
+    analyze_substructure, classical_mw_dsphs, compute_plane_of_satellites, compute_radial_bins,
+    compute_satellite_lf, compute_shmf, compute_tbtf, compute_toi_plane, enrich_custom_subhalos,
+    fit_shmf_powerlaw_mle, format_substructure_apj_latex, format_substructure_csv,
+    generate_synthetic_subhalos, get_substructure_benchmarks, is_tbtf_massive_failure,
+    jacobi_eigen_sym3x3, mstar_to_mv, shmr_behroozi19_mstar, shmr_moster13_mstar, subhalo_vc_kms,
+    BenchmarkCurvePoint, ClassicalDsphPoint, McHistBin, PhysicsMode, PlaneOfSatellitesResult,
+    RadialSubstructureBin, SatLfPoint, SatMvPoint, SatelliteLfResult, SatellitePlanePoint,
+    ShmfBin, ShmfResult, ShmrPoint, SubhaloInput, SubhaloRecord, SubhaloVcCurve,
+    SubstructureAnalysisResult, SubstructureBenchmarks, SubstructurePreset, SubstructureRequest,
+    TbtfResult, VmaxFuncPoint, DEFAULT_MC_REALIZATIONS, MAX_MC_REALIZATIONS,
+    TBTF_VMAX_THRESHOLD_KMS,
 };
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,

@@ -119,12 +119,14 @@ export interface CommandPaletteActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
@@ -421,6 +423,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Substructure & Satellites Lab (SHMF / TBTF / 3D Planes)',
+      'SHMF vs Aquarius/ELVIS/TNG50, Satellite LF vs MW/M31/SAGA, Too-Big-to-Fail & 3D Plane MC p-value',
+      'substructure satellites shmf subhalo mass function luminosity function saga aquarius elvis tng50 fire2 fire-2 dmo baryonic too big to fail tbtf dsph fornax sculptor draco plane of satellites pawlowski inertia tensor c/a monte carlo quenched fraction',
+      31,
+      () => this.extraActions.onOpenSubstructureLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Dark Matter Halo & SPARC Lab',
       'NFW / Einasto / Read+16 Core-NFW / Burkert fitter, SPARC rotation curve decomposition, RAR & cusp-core slope',
       'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
@@ -489,6 +500,15 @@ export class CommandPalette {
       'performance memory profiler studio benchmark morton bvh rayon rss telemetry latency waterfall cache hit rate hdf5 streaming chunk stride speedup voigt fft',
       31,
       () => this.extraActions.onOpenPerfProfiler?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'FRB Tomography, Macquart Relation & Missing Baryons',
+      'DM_cosmic(z), CGM DM_halo(rho/R_200) feedback, FLIMFLAM DR1 f_IGM/f_CGM posterior & RM/scattering',
+      'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
+      31,
+      () => this.extraActions.onOpenFrbTomography?.(),
     );
     this.pushItem(
       items,

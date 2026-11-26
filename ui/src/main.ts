@@ -35,9 +35,11 @@ import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
@@ -908,12 +910,14 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
@@ -967,12 +971,14 @@ function bootstrap(): void {
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
@@ -1020,6 +1026,9 @@ function bootstrap(): void {
   const mhdTopologyModal = new MhdTopologyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const frbTomographyModal = new FrbTomographyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const multiSimCompareModal = new MultiSimCompareModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1039,6 +1048,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const substructureLabModal = new SubstructureLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const dmHaloLabModal = new DmHaloLabModal({
@@ -2141,6 +2153,12 @@ function bootstrap(): void {
     close: (opts) => mhdTopologyModal.close(opts),
   });
   modalManager.register({
+    id: 'frbTomography',
+    el: frbTomographyModal.el,
+    isOpen: () => frbTomographyModal.isOpen(),
+    close: (opts) => frbTomographyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2175,6 +2193,12 @@ function bootstrap(): void {
     el: jwstAlmaModal.el,
     isOpen: () => jwstAlmaModal.isOpen(),
     close: (opts) => jwstAlmaModal.close(opts),
+  });
+  modalManager.register({
+    id: 'substructureLab',
+    el: substructureLabModal.el,
+    isOpen: () => substructureLabModal.isOpen(),
+    close: (opts) => substructureLabModal.close(opts),
   });
   modalManager.register({
     id: 'dmHaloLab',
@@ -2281,12 +2305,20 @@ function bootstrap(): void {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
   };
 
+  openFrbTomography = () => {
+    modalManager.open('frbTomography', () => frbTomographyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openSubstructureLab = () => {
+    modalManager.open('substructureLab', () => substructureLabModal.open());
   };
 
   openDmHaloLab = () => {
@@ -2937,11 +2969,13 @@ function bootstrap(): void {
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
@@ -3244,6 +3278,7 @@ function bootstrap(): void {
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
@@ -3251,6 +3286,7 @@ function bootstrap(): void {
     lensingPhaseSpaceModal.el,
     lyaMcrtModal.el,
     jwstAlmaModal.el,
+    substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,

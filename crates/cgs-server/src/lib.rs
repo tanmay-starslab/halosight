@@ -8,6 +8,7 @@ pub mod chem_evo_api;
 pub mod compare_api;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
+pub mod frb_api;
 pub mod galaxy_props_api;
 pub mod history_api;
 pub mod igm_eor_api;
@@ -27,6 +28,7 @@ pub mod regions_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod substructure_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod vo_api;
@@ -805,6 +807,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/frb/macquart", post(frb_api::frb_macquart_handler))
+        .route("/api/frb/halo-profile", post(frb_api::frb_halo_profile_handler))
+        .route("/api/frb/catalog", get(frb_api::frb_catalog_handler))
+        .route("/api/frb/export", post(frb_api::frb_export_handler))
         .route("/api/igm/lya-p1d", post(igm_eor_api::igm_lya_p1d_handler))
         .route("/api/igm/eor-21cm", post(igm_eor_api::igm_eor_21cm_handler))
         .route("/api/igm/benchmarks", get(igm_eor_api::igm_benchmarks_handler))
@@ -879,6 +885,26 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(chem_evo_api::chem_benchmarks_handler),
         )
         .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
+        .route(
+            "/api/substructure/analyze",
+            post(substructure_api::substructure_analyze_handler),
+        )
+        .route(
+            "/api/substructure/shmf",
+            post(substructure_api::substructure_shmf_handler),
+        )
+        .route(
+            "/api/substructure/tbtf",
+            post(substructure_api::substructure_tbtf_handler),
+        )
+        .route(
+            "/api/substructure/planes",
+            post(substructure_api::substructure_planes_handler),
+        )
+        .route(
+            "/api/substructure/benchmarks",
+            get(substructure_api::substructure_benchmarks_handler),
+        )
         .route(
             "/api/dm-halos/analyze",
             post(dm_halos_api::dm_halos_analyze_handler),
