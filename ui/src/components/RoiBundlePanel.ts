@@ -1,6 +1,7 @@
 import { API_BASE, type HostedSightlineEntry } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonSpectrum, IonTransition } from '../types';
+import { escapeHtml } from '../utils/mathFormat';
 
 export type RoiTabId = '2d-pixels' | '3d-cells' | 'bundle';
 export type RoiFluxMode = 'flux' | 'tau';
@@ -1581,7 +1582,7 @@ export class RoiBundlePanel {
           <span class="roi-code-chip">[${this.roiBox.x0_kpc.toFixed(0)}, ${this.roiBox.x1_kpc.toFixed(0)}] × [${this.roiBox.y0_kpc.toFixed(0)}, ${this.roiBox.y1_kpc.toFixed(0)}]</span>
         </div>
         <div class="roi-control-group">
-          <span class="roi-control-label">${label} (${unit})</span>
+          <span class="roi-control-label">${escapeHtml(label)} (${escapeHtml(unit)})</span>
         </div>
       `;
       return;

@@ -8,7 +8,7 @@ import {
 } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export interface DiskIsmModalOptions {
@@ -692,7 +692,7 @@ export class DiskIsmModal {
       : `${this.kinematics.num_stars_aperture.toLocaleString()} PartType4 stars`;
     const consErr = this.hih2.mass_conservation_rel_err.toExponential(1);
     this.statusEl.innerHTML = `
-      <span>${starLabel} | ${this.hih2.model_name} | ${this.hih2.ks_pixels.length} KS pixels (${this.hih2.pixel_kpc.toFixed(2)} kpc) | Neutral-H ΔM/M = ${consErr}</span>
+      <span>${escapeHtml(starLabel)} | ${escapeHtml(this.hih2.model_name)} | ${this.hih2.ks_pixels.length} KS pixels (${this.hih2.pixel_kpc.toFixed(2)} kpc) | Neutral-H ΔM/M = ${escapeHtml(consErr)}</span>
       <span class="mono">Kinematics ${kinMs} ms | HI/H2 ${h2Ms} ms</span>
     `;
   }

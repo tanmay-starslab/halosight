@@ -27,6 +27,8 @@ export function escapeMathHtml(raw: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export const escapeHtml = escapeMathHtml;
+
 const SUPERSCRIPT_MAP: Record<string, string> = {
   '\u2070': '0',
   '\u00b9': '1',
