@@ -1,4 +1,5 @@
 import { API_BASE, type HostedSightlineEntry } from '../api/client';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 
@@ -299,6 +300,7 @@ export class Viewport3D {
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
   private voronoiCapable = false;
+  private localVizN: 128 | 256 | null = null;
   private drawerOpen = false;
   private presetPillEl: HTMLElement | null = null;
   private staleFrameEl: HTMLImageElement | null = null;
@@ -328,7 +330,9 @@ export class Viewport3D {
   private onDopplerRayEventBound: (ev: Event) => void;
   private onDopplerProfileEventBound: (ev: Event) => void;
   private onBrushParcelEventBound: (ev: Event) => void;
+  private onLocalResEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
+  private unsubSettings: () => void;
 
   constructor() {
     ensureCameraPresetStyles();
@@ -410,6 +414,14 @@ export class Viewport3D {
     };
     window.addEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
 
+    this.onLocalResEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<{ n?: number } | null>).detail;
+      if (d && (d.n === 128 || d.n === 256)) {
+        this.setLocalResolution(d.n);
+      }
+    };
+    window.addEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
+
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
     if (typeof ResizeObserver !== 'undefined') {
@@ -477,6 +489,19 @@ export class Viewport3D {
         }
       }
     });
+
+    this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      if (
+        changed.has('tooltipsEnabled') ||
+        changed.has('tooltipDelayMs') ||
+        changed.has('tooltipShowShortcuts') ||
+        changed.has('tooltipShowPhysics') ||
+        changed.has('reducedMotion') ||
+        changed.has('mathTypography')
+      ) {
+        this.post(settingsStore.getIframeSyncPayload());
+      }
+    });
   }
 
   private objectReloadKey(obj: CosmicObject): string {
@@ -498,6 +523,7 @@ export class Viewport3D {
     if (isLocal) {
       return {
         mode: 'local',
+        n: this.localVizN,
         viz_base: null,
         manifest_url: null,
         catalog_url: null,
@@ -535,6 +561,9 @@ export class Viewport3D {
     params.set('theme', state.theme);
     if (state.colorblindSafe) {
       params.set('cvd', '1');
+    }
+    if (!settingsStore.get().tooltipsEnabled) {
+      params.set('tooltips', '0');
     }
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
@@ -577,11 +606,46 @@ export class Viewport3D {
     pill.setAttribute('aria-label', '3D camera presets');
     pill.setAttribute('data-camera-preset-pill', '');
 
-    const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
-      { preset: 'face-on', label: 'Face', title: 'Face-on view (1)' },
-      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (2)' },
-      { preset: 'iso', label: 'Iso', title: 'Isometric view (3)' },
-      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 or R)', sepBefore: true },
+    const specs: Array<{
+      preset: CameraPreset;
+      label: string;
+      tipTitle: string;
+      tipBody: string;
+      tipPhysics?: string;
+      tipShortcut: string;
+      sepBefore?: boolean;
+    }> = [
+      {
+        preset: 'face-on',
+        label: 'Face',
+        tipTitle: 'Face-On Camera',
+        tipBody: 'Align 3D view along the galaxy angular momentum axis to inspect spiral structure and azimuthal CGM.',
+        tipPhysics: 'Inclination i = 0° (along L̂)',
+        tipShortcut: '1',
+      },
+      {
+        preset: 'edge-on',
+        label: 'Edge',
+        tipTitle: 'Edge-On Camera',
+        tipBody: 'View the stellar disk edge-on to inspect biconical minor-axis outflows and extraplanar gas.',
+        tipPhysics: 'Inclination i = 90° (perpendicular to L̂)',
+        tipShortcut: '2',
+      },
+      {
+        preset: 'iso',
+        label: 'Iso',
+        tipTitle: 'Isometric 3D View',
+        tipBody: 'Balanced 35°/45° three-quarter framing highlighting 3D depth and virial shell geometry.',
+        tipShortcut: '3',
+      },
+      {
+        preset: 'reset',
+        label: 'Reset',
+        tipTitle: 'Reset Home View',
+        tipBody: 'Restore scale-calibrated default framing, zoom distance, and target center.',
+        tipShortcut: '0 / R',
+        sepBefore: true,
+      },
     ];
 
     for (const spec of specs) {
@@ -595,7 +659,11 @@ export class Viewport3D {
       btn.type = 'button';
       btn.className = 'cgs-cam-preset-btn';
       btn.dataset.cameraPreset = spec.preset;
-      btn.title = spec.title;
+      btn.dataset.tipTitle = spec.tipTitle;
+      btn.dataset.tip = spec.tipBody;
+      if (spec.tipPhysics) btn.dataset.tipPhysics = spec.tipPhysics;
+      btn.dataset.tipShortcut = spec.tipShortcut;
+      btn.dataset.tipPlacement = 'right';
       btn.textContent = spec.label;
       btn.setAttribute('aria-pressed', 'false');
       btn.addEventListener('click', (ev) => {
@@ -746,6 +814,7 @@ export class Viewport3D {
     const state = store.get();
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
+    this.post(settingsStore.getIframeSyncPayload());
     this.post({
       type: 'cgs-sync-ray',
       impactB: state.ray.impactB,
@@ -923,7 +992,26 @@ export class Viewport3D {
       }
       this.clearStaleLoadingState();
       store.updateTelemetry({ lastError: null });
+      if (typeof msg.gridN === 'number') {
+        window.dispatchEvent(
+          new CustomEvent('cgs:viewport-quality', {
+            detail: {
+              mode: msg.mode,
+              gridN: msg.gridN,
+              lodLevels: msg.lodLevels ?? 5,
+              hasRealStars: Boolean(msg.hasRealStars),
+              numStars: Number(msg.numStars || 0),
+            },
+          }),
+        );
+      }
       this.syncLiveStateAfterReady();
+    } else if (msg.type === 'cgs:local-res-changed') {
+      const nextN = Number(msg.n);
+      if (nextN === 128 || nextN === 256) {
+        this.localVizN = nextN;
+        window.dispatchEvent(new CustomEvent('cgs:local-res-changed', { detail: { n: nextN } }));
+      }
     } else if (msg.type === 'cgs-handsfree-state') {
       store.patch({ handsFree: Boolean(msg.active) });
     } else if (msg.type === 'cgs-orbit-state') {
@@ -1049,6 +1137,13 @@ export class Viewport3D {
     }
     this.pendingRenderMode = null;
     this.post({ type: 'cgs:set-render-mode', mode });
+  }
+
+  setLocalResolution(n: 128 | 256): void {
+    this.localVizN = n;
+    if (this.iframeReady) {
+      this.post({ type: 'cgs:set-local-resolution', n });
+    }
   }
 
   getRenderMode(): RenderMode {
@@ -1280,6 +1375,7 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-doppler-ray', this.onDopplerRayEventBound);
     window.removeEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
     window.removeEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
+    window.removeEventListener('cgs:set-local-resolution', this.onLocalResEventBound);
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingDepthBounds = null;
@@ -1314,6 +1410,7 @@ export class Viewport3D {
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
     this.unsubscribe();
+    this.unsubSettings();
     this.iframe?.remove();
     this.iframe = null;
   }

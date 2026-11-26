@@ -2913,11 +2913,46 @@ export class AnalysisView {
         <div class="analysis-toolbar-row is-primary">
           <div class="analysis-toolbar-group">
             <div class="segmented" role="group" aria-label="Analysis diagnostic mode">
-              <button type="button" class="segmented-btn active" data-analysis-mode="radial-phase" title="Radial Column Density Profile and T–nH Phase Diagram">Radial &amp; Phase</button>
-              <button type="button" class="segmented-btn" data-analysis-mode="fc-ion" title="Radial Covering Fraction f_c(>N_thresh) and Multi-Ion Ratios">Covering &amp; Ratios</button>
-              <button type="button" class="segmented-btn" data-analysis-mode="los" title="1D Line-of-Sight Physical Gas State (n_H, T) and Kinematics (v_los, Z)">LOS Profile</button>
-              <button type="button" class="segmented-btn" data-analysis-mode="azimuthal" title="Azimuthal CGM Bimodality: Polar Sky Map and Major-Axis vs. Minor-Axis Profile">Azimuthal</button>
-              <button type="button" class="segmented-btn" data-analysis-mode="profiles" title="3D Thermodynamic, Precipitation (t_cool/t_ff), Entropy and Multi-Phase Mass Flux Radial Profiles">Profiles</button>
+              <button
+                type="button"
+                class="segmented-btn active"
+                data-analysis-mode="radial-phase"
+                data-tip-title="Radial Column &amp; T–n_H Phase"
+                data-tip="Plot radial ion column density N_ion(b) alongside the sightline temperature-density phase diagram."
+                data-tip-physics="log N(b) [cm⁻²]  |  T [K] vs n_H [cm⁻³] + CLOUDY f_ion"
+              >Radial &amp; Phase</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-analysis-mode="fc-ion"
+                data-tip-title="Covering Fraction &amp; Ion Ratios"
+                data-tip="Compute radial covering fraction f_c(&gt;N_thresh) with Wilson 68% CI and ion-to-ion CIE/PIE diagnostics."
+                data-tip-physics="f_c(b) = k / n  |  log(N_Y / N_X) vs CLOUDY CIE &amp; PIE"
+              >Covering &amp; Ratios</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-analysis-mode="los"
+                data-tip-title="1D Line-of-Sight Gas Profile"
+                data-tip="Inspect density, temperature, metallicity, and Doppler velocity along the 3D ray path s [kpc]."
+                data-tip-physics="n_H(s), T(s), Z(s), v_los(s)  |  Linked to 3D ray parcel"
+              >LOS Profile</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-analysis-mode="azimuthal"
+                data-tip-title="Azimuthal CGM Bimodality"
+                data-tip="Compare major-axis disk inflows (Φ ≤ 30°) against minor-axis biconical outflows (Φ ≥ 60°)."
+                data-tip-physics="Folded galaxy-plane azimuth Φ ∈ [0°, 90°]"
+              >Azimuthal</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-analysis-mode="profiles"
+                data-tip-title="3D Thermodynamic Radial Profiles"
+                data-tip="Spherical/sector profiles of electron density, T_sl, entropy K(r), precipitation t_cool/t_ff, and mass flux."
+                data-tip-physics="K = k_B T n_e⁻²/³ [keV cm²]  |  Voit+15 t_cool / t_ff"
+              >Profiles</button>
             </div>
           </div>
 
@@ -2926,7 +2961,9 @@ export class AnalysisView {
               type="button"
               class="analysis-chip"
               data-compare-pin
-              title="Pin current galaxy &amp; sightline as comparison reference"
+              data-tip-title="Pin Analysis Reference"
+              data-tip="Pin the current halo's radial profile and covering fraction to compare across galaxies or suites."
+              data-tip-shortcut="P"
             >
               ${iconSvg('pin', 12)}
               <span>Pin Ref</span>
@@ -2937,7 +2974,9 @@ export class AnalysisView {
               data-compare-clear
               hidden
               style="display:none;max-width:94px;"
-              title="Clear pinned comparison reference"
+              data-tip-title="Clear Pinned Reference"
+              data-tip="Remove the reference galaxy overlay from Analysis plots."
+              data-tip-shortcut="P"
             >
               <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
               <span data-slot="compare-pill-text" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Ref: —</span>
@@ -2948,7 +2987,8 @@ export class AnalysisView {
               class="analysis-chip"
               data-action="export-png"
               aria-label="Export PNG"
-              title="Export active Analysis plots as 2× Retina PNG"
+              data-tip-title="Export Analysis Figure (PNG)"
+              data-tip="Download the active 2-panel Analysis figure as a crisp 2× Retina PNG."
             >
               ${iconSvg('download', 12)}
               <span>PNG</span>
@@ -2986,16 +3026,39 @@ export class AnalysisView {
               aria-label="Phase diagram coloring"
               data-slot="phase-color-group"
             >
-              <button type="button" class="segmented-btn active" data-phase-color="metallicity" title="Color gas parcels by metallicity log10(Z/Zsun)">${formatMathHtml('Metallicity Z')}</button>
-              <button type="button" class="segmented-btn" data-phase-color="phase" title="Color gas parcels by Cold / Warm / Hot phase">Temp Phase</button>
-              <button type="button" class="segmented-btn" data-phase-color="fion" title="Color gas parcels by exact CLOUDY c17.03 ionization fraction f_ion">${formatMathHtml('f_ion')}</button>
+              <button
+                type="button"
+                class="segmented-btn active"
+                data-phase-color="metallicity"
+                data-tip-title="Color by Gas Metallicity Z"
+                data-tip="Shade T–n_H phase parcels by solar-normalized metallicity to distinguish enriched outflows from pristine inflows."
+                data-tip-physics="log₁₀(Z / Z_☉)"
+              >${formatMathHtml('Metallicity Z')}</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-phase-color="phase"
+                data-tip-title="Color by Temperature Phase"
+                data-tip="Group sightline gas parcels into Cold (T < 10⁴.⁵ K), Warm (10⁴.⁵–10⁵.⁵ K), and Hot (> 10⁵.⁵ K) regimes."
+                data-tip-physics="Cold / Warm-Hot / Virial Hot Phases"
+              >Temp Phase</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-phase-color="fion"
+                data-tip-title="Color by CLOUDY f_ion"
+                data-tip="Shade parcels by the exact CLOUDY equilibrium ionization fraction for the selected ion."
+                data-tip-physics="f_ion(n_H, T, z) ∈ [0, 1]"
+              >${formatMathHtml('f_ion')}</button>
             </div>
             <button
               type="button"
               class="analysis-chip active mono"
               data-cloudy-contour-toggle
               aria-pressed="true"
-              title="Toggle exact CLOUDY c17.03 FG11 ionization fraction (f_ion) contours on T–nH phase diagram"
+              data-tip-title="CLOUDY Ionization Contours"
+              data-tip="Overlay 5%, 25%, and 50% peak f_ion contours from the active CLOUDY photo+collisional ionization grid."
+              data-tip-physics="CIE (T-driven) &amp; PIE (n_H-driven) ionization loci"
             >
               <span data-slot="cloudy-contour-dot" aria-hidden="true" style="width:6.5px;height:6.5px;border-radius:50%;flex-shrink:0;"></span>
               <span>${formatMathHtml('CLOUDY f_ion')}</span>
@@ -3061,7 +3124,9 @@ export class AnalysisView {
               data-cloudy-model
               aria-label="CLOUDY ionization grid model"
               class="analysis-select analysis-cloudy-model mono"
-              title="Select CLOUDY ionization grid (c17.03 FG11 or c23.01 FG20)"
+              data-tip-title="CLOUDY Ionization Grid &amp; UVB"
+              data-tip="Switch between CLOUDY c17.03 (FG11 UVB, TNG/THOR baseline) and CLOUDY c23.01 (CHIANTI v10 + FG20 UVB)."
+              data-tip-physics="Faucher-Giguère 2011 vs 2020 UV Background"
             >
               <option value="c17-fg11"${this.selectedCloudyModel === 'c17-fg11' ? ' selected' : ''}>c17.03 FG11</option>
               <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>c23.01 FG20</option>
