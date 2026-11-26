@@ -1,0 +1,731 @@
+//! Axum HTTP handlers for Universal TNG Supplementary & Multi-Simulation Catalog Auto-Joiner.
+//!
+//! Exposes:
+//! - `POST /api/catalog/inspect`
+//! - `POST /api/catalog/load`
+//! - `GET  /api/catalog/columns`
+//! - `POST /api/catalog/query`
+//! - `GET  /api/catalog/subhalo/{id}`
+//! - `POST /api/catalog/clear`
+
+use crate::{resolve_python_executable, AppState};
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::catalog::{
+    build_demo_tng50_bundle, load_csv_catalog, CatalogColumn, CatalogFamily, CatalogTable,
+    JoinMode, JoinedCatalogStore, ScatterQueryRequest,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+
+const ALLOWED_CATALOG_EXTS: &[&str] = &["hdf5", "h5", "csv", "tsv", "tab"];
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogInspectRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CatalogLoadRequest {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub snapshot: Option<i32>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub join_mode: JoinMode,
+    #[serde(default)]
+    pub append: bool,
+    #[serde(default)]
+    pub demo_bundle: Option<String>,
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CatalogClearResponse {
+    pub status: &'static str,
+    pub loaded_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeExtractPayload {
+    name: String,
+    path: String,
+    family: String,
+    snapshot_num: Option<i32>,
+    id_column: String,
+    row_ids: Vec<i64>,
+    row_count: usize,
+    columns: Vec<BridgeColumnPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeColumnPayload {
+    key: String,
+    #[serde(default)]
+    unit: String,
+    values: Vec<Option<f64>>,
+}
+
+fn locate_catalog_bridge_script() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("CGS_CATALOG_BRIDGE") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        PathBuf::from("scripts/tng_catalog_bridge.py"),
+        PathBuf::from("../scripts/tng_catalog_bridge.py"),
+        PathBuf::from("../../scripts/tng_catalog_bridge.py"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tng_catalog_bridge.py"),
+    ];
+    candidates.into_iter().find(|c| c.is_file())
+}
+
+/// Strictly validate a user-supplied catalog file or directory path (blocks NUL bytes and `..`
+/// traversal components, expands `~`, canonicalizes, and verifies extension/type).
+pub fn validate_catalog_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Catalog path cannot be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("Invalid catalog path: contains NUL byte".to_string());
+    }
+
+    let expanded = if trimmed == "~" {
+        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
+        PathBuf::from(home)
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var("HOME").map_err(|_| "HOME environment variable is not set")?;
+        PathBuf::from(home).join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    };
+
+    for comp in expanded.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err("Path traversal ('..') is not permitted in catalog paths".to_string());
+        }
+    }
+
+    let canonical = std::fs::canonicalize(&expanded)
+        .map_err(|e| format!("Catalog path '{}' not found: {e}", expanded.display()))?;
+
+    if canonical.is_file() {
+        let ext = canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !ALLOWED_CATALOG_EXTS.contains(&ext.as_str()) {
+            return Err(format!(
+                "Unsupported catalog extension '.{ext}'. Supported: .hdf5, .h5, .csv, .tsv"
+            ));
+        }
+    } else if !canonical.is_dir() {
+        return Err(format!(
+            "Catalog path '{}' must be a readable file or directory",
+            canonical.display()
+        ));
+    }
+
+    Ok(canonical)
+}
+
+fn is_hdf5_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("hdf5") | Some("h5")
+    )
+}
+
+fn is_csv_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("csv") | Some("tsv") | Some("tab")
+    )
+}
+
+fn run_catalog_bridge(args: &[String]) -> Result<serde_json::Value, String> {
+    let bridge = locate_catalog_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/tng_catalog_bridge.py; set CGS_CATALOG_BRIDGE".to_string()
+    })?;
+    let python = resolve_python_executable();
+    let output = std::process::Command::new(&python)
+        .arg(&bridge)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to launch {python} tng_catalog_bridge.py: {e}"))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Catalog HDF5 bridge error: {}", err.trim()));
+    }
+
+    serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
+}
+
+fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
+    let t0 = std::time::Instant::now();
+    let tbl = load_csv_catalog(path)?;
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let datasets: Vec<serde_json::Value> = tbl
+        .columns
+        .iter()
+        .take(120)
+        .map(|c| {
+            serde_json::json!({
+                "name": c.meta.key,
+                "shape": [tbl.row_count],
+                "dtype": format!("{:?}", c.meta.dtype).to_ascii_lowercase(),
+                "unit": c.meta.unit,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy(),
+        "name": tbl.name,
+        "format": "csv",
+        "family": tbl.family,
+        "family_label": tbl.family.display_name(),
+        "default_group": "/",
+        "snapshot_num": tbl.snapshot_num,
+        "available_snapshots": [],
+        "available_groups": [],
+        "id_dataset": tbl.id_column,
+        "row_count": tbl.row_count,
+        "datasets": datasets,
+        "size_bytes": size_bytes,
+        "inspect_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+    }))
+}
+
+fn inspect_catalog_blocking(raw_path: &str) -> Result<serde_json::Value, String> {
+    let canonical = validate_catalog_path(raw_path)?;
+    if canonical.is_file() {
+        if is_csv_path(&canonical) {
+            return inspect_csv_file(&canonical);
+        }
+        let mut val = run_catalog_bridge(&[
+            "--inspect".to_string(),
+            canonical.to_string_lossy().into_owned(),
+        ])?;
+        if let Some(fam_str) = val.get("family").and_then(|v| v.as_str()) {
+            let fam = CatalogFamily::from_str_loose(fam_str);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "family_label".to_string(),
+                    serde_json::Value::String(fam.display_name().to_string()),
+                );
+            }
+        }
+        return Ok(val);
+    }
+
+    // Directory inspection: scan HDF5 and CSV/TSV catalog files
+    let t0 = std::time::Instant::now();
+    let mut entries = Vec::new();
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&canonical)
+        .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
+        .collect();
+    paths.sort();
+
+    for p in paths.into_iter().take(48) {
+        let item = if is_csv_path(&p) {
+            inspect_csv_file(&p)
+        } else {
+            run_catalog_bridge(&["--inspect".to_string(), p.to_string_lossy().into_owned()]).map(
+                |mut v| {
+                    if let Some(fam_str) = v.get("family").and_then(|x| x.as_str()) {
+                        let fam = CatalogFamily::from_str_loose(fam_str);
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert(
+                                "family_label".to_string(),
+                                serde_json::Value::String(fam.display_name().to_string()),
+                            );
+                        }
+                    }
+                    v
+                },
+            )
+        };
+        match item {
+            Ok(v) => entries.push(v),
+            Err(err) => entries.push(serde_json::json!({
+                "path": p.to_string_lossy(),
+                "name": p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                "error": err,
+            })),
+        }
+    }
+
+    Ok(serde_json::json!({
+        "is_dir": true,
+        "path": canonical.to_string_lossy(),
+        "file_count": entries.len(),
+        "files": entries,
+        "inspect_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+    }))
+}
+
+fn load_single_hdf5_table(
+    path: &Path,
+    snapshot: Option<i32>,
+    group: Option<&str>,
+    max_rows: usize,
+) -> Result<CatalogTable, String> {
+    let mut args = vec![
+        "--extract".to_string(),
+        path.to_string_lossy().into_owned(),
+        "--max-rows".to_string(),
+        max_rows.to_string(),
+    ];
+    if let Some(snap) = snapshot {
+        args.push("--snapshot".to_string());
+        args.push(snap.to_string());
+    }
+    if let Some(grp) = group.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--group".to_string());
+        args.push(grp.to_string());
+    }
+
+    let raw_val = run_catalog_bridge(&args)?;
+    let parsed: BridgeExtractPayload = serde_json::from_value(raw_val)
+        .map_err(|e| format!("Malformed extract response for '{}': {e}", path.display()))?;
+
+    let family = CatalogFamily::from_str_loose(&parsed.family);
+    let columns: Vec<CatalogColumn> = parsed
+        .columns
+        .into_iter()
+        .map(|c| {
+            let vals: Vec<f64> = c
+                .values
+                .into_iter()
+                .map(|opt| opt.unwrap_or(f64::NAN))
+                .collect();
+            let unit = if c.unit.trim().is_empty() {
+                None
+            } else {
+                Some(c.unit)
+            };
+            CatalogColumn::from_f64(c.key, family, vals, unit, None)
+        })
+        .collect();
+
+    Ok(CatalogTable {
+        id: format!("{}:{}", family.short_prefix(), parsed.name),
+        name: parsed.name,
+        path: parsed.path,
+        family,
+        snapshot_num: parsed.snapshot_num,
+        id_column: parsed.id_column,
+        row_ids: parsed.row_ids,
+        row_count: parsed.row_count,
+        columns,
+    })
+}
+
+fn load_catalog_tables_blocking(req: &CatalogLoadRequest) -> Result<Vec<CatalogTable>, String> {
+    if let Some(bundle) = req.demo_bundle.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return match bundle.to_ascii_lowercase().as_str() {
+            "tng50-supp" | "tng50" | "demo" => Ok(build_demo_tng50_bundle()),
+            other => Err(format!(
+                "Unknown demo_bundle '{other}'. Supported: 'tng50-supp'"
+            )),
+        };
+    }
+
+    if req.paths.is_empty() {
+        return Err("Provide at least one path in 'paths' or set 'demo_bundle': 'tng50-supp'".to_string());
+    }
+
+    let max_rows = req.max_rows.unwrap_or(100_000).clamp(10, 500_000);
+    let mut expanded_files: Vec<PathBuf> = Vec::new();
+    for raw in &req.paths {
+        let canonical = validate_catalog_path(raw)?;
+        if canonical.is_dir() {
+            let mut children: Vec<PathBuf> = std::fs::read_dir(&canonical)
+                .map_err(|e| format!("Cannot read directory '{}': {e}", canonical.display()))?
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.is_file() && (is_hdf5_path(p) || is_csv_path(p)))
+                .collect();
+            children.sort();
+            if children.is_empty() {
+                return Err(format!(
+                    "No .hdf5, .h5, .csv, or .tsv catalog files found in '{}'",
+                    canonical.display()
+                ));
+            }
+            expanded_files.extend(children.into_iter().take(24));
+        } else {
+            expanded_files.push(canonical);
+        }
+    }
+
+    let mut tables = Vec::with_capacity(expanded_files.len());
+    for file_path in expanded_files {
+        let tbl = if is_csv_path(&file_path) {
+            load_csv_catalog(&file_path)?
+        } else {
+            load_single_hdf5_table(&file_path, req.snapshot, req.group.as_deref(), max_rows)?
+        };
+        tables.push(tbl);
+    }
+
+    Ok(tables)
+}
+
+pub async fn catalog_inspect_handler(Json(req): Json<CatalogInspectRequest>) -> Response {
+    let path = req.path;
+    let res = tokio::task::spawn_blocking(move || inspect_catalog_blocking(&path)).await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Catalog inspect worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn catalog_load_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CatalogLoadRequest>,
+) -> Response {
+    let state_clone = state.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let new_tables = load_catalog_tables_blocking(&req)?;
+        let mut combined = if req.append {
+            let existing = state_clone
+                .catalog_store
+                .read()
+                .map_err(|_| "Catalog store lock poisoned".to_string())?;
+            existing.tables.clone()
+        } else {
+            Vec::new()
+        };
+
+        // Deduplicate by path when appending
+        for tbl in new_tables {
+            if let Some(pos) = combined.iter().position(|t| t.path == tbl.path && t.snapshot_num == tbl.snapshot_num) {
+                combined[pos] = tbl;
+            } else {
+                combined.push(tbl);
+            }
+        }
+
+        let joined = JoinedCatalogStore::join_tables(combined, req.join_mode)?;
+        let overview = joined.overview();
+        let mut guard = state_clone
+            .catalog_store
+            .write()
+            .map_err(|_| "Catalog store lock poisoned".to_string())?;
+        *guard = joined;
+        Ok(overview)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(overview)) => (StatusCode::OK, Json(overview)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Catalog load worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn catalog_columns_handler(State(state): State<AppState>) -> Response {
+    match state.catalog_store.read() {
+        Ok(guard) => (StatusCode::OK, Json(guard.overview())).into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+        )
+            .into_response(),
+    }
+}
+
+
+pub async fn catalog_query_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ScatterQueryRequest>,
+) -> Response {
+    let store_arc = state.catalog_store.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = store_arc
+            .read()
+            .map_err(|_| "Catalog store lock poisoned".to_string())?;
+        if guard.is_empty() {
+            return Err("No supplementary catalogs are loaded in this session".to_string());
+        }
+        guard.query_scatter(&req)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Catalog query worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub async fn catalog_subhalo_dossier_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<i64>,
+) -> Response {
+    match state.catalog_store.read() {
+        Ok(guard) => match guard.get_subhalo_dossier(id) {
+            Some(dossier) => (StatusCode::OK, Json(dossier)).into_response(),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Subhalo ID {id} not found in joined catalogs") })),
+            )
+                .into_response(),
+        },
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+        )
+            .into_response(),
+    }
+}
+
+
+pub async fn catalog_clear_handler(State(state): State<AppState>) -> Response {
+    match state.catalog_store.write() {
+        Ok(mut guard) => {
+            guard.clear();
+            (
+                StatusCode::OK,
+                Json(CatalogClearResponse {
+                    status: "cleared",
+                    loaded_count: 0,
+                }),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "Catalog store lock poisoned" })),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{header, Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    #[test]
+    fn validate_catalog_path_blocks_traversal_and_bad_extensions() {
+        assert!(validate_catalog_path("").is_err());
+        assert!(validate_catalog_path("/tmp/../etc/passwd").is_err());
+        assert!(validate_catalog_path("foo\0bar.hdf5").is_err());
+    }
+
+    #[tokio::test]
+    async fn api_catalog_end_to_end_demo_bundle_query_dossier_clear() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-cat-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        // 1. Load built-in Demo TNG50-1 Supplementary Bundle
+        let load_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"demo_bundle":"tng50-supp"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(load_resp.status(), StatusCode::OK);
+        let load_json: serde_json::Value = serde_json::from_slice(
+            &load_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(load_json["loaded_count"].as_u64().unwrap(), 5);
+        assert_eq!(load_json["row_count"].as_u64().unwrap(), 500);
+
+        // 2. GET /api/catalog/columns
+        let cols_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/catalog/columns")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cols_resp.status(), StatusCode::OK);
+        let cols_json: serde_json::Value = serde_json::from_slice(
+            &cols_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!(cols_json["columns"].as_array().unwrap().len() >= 25);
+
+        // 3. POST /api/catalog/query
+        let q_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/query")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "x_col": "CircAbove07Frac",
+                            "y_col": "log_mh2_mhi",
+                            "color_col": "ExSituFrac",
+                            "max_points": 500
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(q_resp.status(), StatusCode::OK);
+        let q_json: serde_json::Value = serde_json::from_slice(
+            &q_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(q_json["total_matched"].as_u64().unwrap(), 500);
+        assert!(q_json["pearson_r"].as_f64().unwrap() > 0.5);
+        assert!(q_json["spearman_rho"].as_f64().unwrap() > 0.5);
+
+        // 4. GET /api/catalog/subhalo/488530
+        let dos_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/catalog/subhalo/488530")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dos_resp.status(), StatusCode::OK);
+        let dos_json: serde_json::Value = serde_json::from_slice(
+            &dos_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(dos_json["subhalo_id"].as_i64().unwrap(), 488530);
+        assert_eq!(dos_json["groups"].as_array().unwrap().len(), 5);
+
+        // 5. Path traversal on /api/catalog/inspect -> 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"path":"/tmp/../etc/passwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 6. Inspect + load real CSV file
+        let csv_path = tmp.join("fire2_sample.csv");
+        std::fs::write(
+            &csv_path,
+            "SubfindID,formed_mass_Msun,mean_SFR_Msun_per_yr\n1,1.5e10,3.2\n2,2.8e10,5.1\n3,4.1e10,6.8\n",
+        )
+        .unwrap();
+        let insp_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "path": csv_path.to_string_lossy() }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(insp_resp.status(), StatusCode::OK);
+        let insp_json: serde_json::Value = serde_json::from_slice(
+            &insp_resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(insp_json["family"].as_str().unwrap(), "Fire2Catalog");
+
+        // 7. POST /api/catalog/clear
+        let clr_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clr_resp.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,3 +1,16 @@
+import {
+  fetchCatalogColumns,
+  fetchSubhaloDossier,
+  getCachedCatalogOverview,
+  loadSupplementaryCatalogs,
+  queryCatalogScatter,
+  subscribeCatalogOverview,
+  type CatalogColumnMeta,
+  type CatalogColumnsOverview,
+  type CatalogScatterPoint,
+  type CatalogScatterQueryResponse,
+  type SubhaloDossier,
+} from '../api/client';
 import { CATALOG_OBJECTS } from '../data/catalog';
 import {
   clearPinnedRef,
@@ -13,11 +26,13 @@ import { iconSvg } from './IconSprite';
 
 export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'redshift' | 'rays';
 export type ScalingScaleFilter = 'ALL' | ScaleId;
+export type ScalingExplorerMode = 'atlas' | 'supplementary';
 
 export interface ScalingExplorerOptions {
   onSelectObject?: (obj: CosmicObject) => void;
   onPinRef?: (obj: CosmicObject) => void;
   onNotify?: (message: string, sub?: string) => void;
+  onOpenCatalogManager?: () => void;
   onClose?: () => void;
 }
 
@@ -42,6 +57,140 @@ interface PlottedPoint {
   yVal: number;
   px: number;
   py: number;
+}
+
+interface SuppPlottedPoint {
+  raw: CatalogScatterPoint;
+  px: number;
+  py: number;
+}
+
+interface SuppQuickPreset {
+  id: string;
+  label: string;
+  xCol: string;
+  yCol: string;
+  colorCol: string;
+  xLog: boolean;
+  yLog: boolean;
+  colorLog: boolean;
+}
+
+const SUPP_QUICK_PRESETS: readonly SuppQuickPreset[] = [
+  {
+    id: 'disk-h2hi',
+    label: 'Disk Frac vs H2/HI',
+    xCol: 'CircAbove07Frac',
+    yCol: 'log_mh2_mhi',
+    colorCol: 'ExSituFrac',
+    xLog: false,
+    yLog: false,
+    colorLog: false,
+  },
+  {
+    id: 'exsitu-disk',
+    label: 'Ex-Situ vs Disk Frac',
+    xCol: 'ExSituFrac',
+    yCol: 'CircAbove07Frac',
+    colorCol: 'SubhaloMassStellar',
+    xLog: false,
+    yLog: false,
+    colorLog: true,
+  },
+  {
+    id: 'mstar-sfr',
+    label: 'M* vs SFR',
+    xCol: 'SubhaloMassStellar',
+    yCol: 'SubhaloSFR',
+    colorCol: 'CircAbove07Frac',
+    xLog: true,
+    yLog: true,
+    colorLog: false,
+  },
+  {
+    id: 'disperse-fh2',
+    label: 'Filament Dist vs f_H2',
+    xCol: 'd_skel',
+    yCol: 'f_h2',
+    colorCol: 'ExSituFrac',
+    xLog: true,
+    yLog: false,
+    colorLog: false,
+  },
+  {
+    id: 'mstar-mhi',
+    label: 'M* vs M_HI',
+    xCol: 'SubhaloMassStellar',
+    yCol: 'm_hi',
+    colorCol: 'SubhaloGasMetallicity',
+    xLog: true,
+    yLog: true,
+    colorLog: false,
+  },
+];
+
+// Perceptual 5-stop Viridis / Plasma / Cividis color ramps
+const CMAP_PLASMA: readonly [number, number, number][] = [
+  [54, 18, 134],
+  [139, 34, 165],
+  [208, 76, 114],
+  [248, 149, 64],
+  [246, 233, 66],
+];
+
+const CMAP_VIRIDIS_LIGHT: readonly [number, number, number][] = [
+  [68, 1, 84],
+  [59, 82, 139],
+  [33, 145, 140],
+  [94, 184, 78],
+  [185, 152, 12],
+];
+
+const CMAP_CIVIDIS: readonly [number, number, number][] = [
+  [0, 34, 78],
+  [56, 78, 110],
+  [122, 122, 120],
+  [189, 173, 102],
+  [253, 231, 55],
+];
+
+function sampleContinuousColor(t: number, isLight: boolean, isCvd: boolean): string {
+  const clamped = Math.max(0, Math.min(1, t));
+  const stops = isCvd ? CMAP_CIVIDIS : isLight ? CMAP_VIRIDIS_LIGHT : CMAP_PLASMA;
+  const scaled = clamped * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const frac = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  const r = Math.round(a[0] + (b[0] - a[0]) * frac);
+  const g = Math.round(a[1] + (b[1] - a[1]) * frac);
+  const bl = Math.round(a[2] + (b[2] - a[2]) * frac);
+  return `rgb(${r}, ${g}, ${bl})`;
+}
+
+function formatAxisNumber(v: number): string {
+  if (!Number.isFinite(v)) return 'N/A';
+  const abs = Math.abs(v);
+  if (abs === 0) return '0';
+  if (abs >= 1e5 || (abs > 0 && abs < 1e-2)) return v.toExponential(2);
+  if (abs >= 100) return v.toFixed(1);
+  if (abs >= 10) return v.toFixed(2);
+  return v.toFixed(3);
+}
+
+function formatTickCompact(v: number): string {
+  if (!Number.isFinite(v)) return '';
+  const abs = Math.abs(v);
+  if (abs < 1e-10) return '0';
+  if (abs >= 1e5 || abs < 1e-2) return v.toExponential(1);
+  if (Math.abs(v - Math.round(v)) < 1e-4) return String(Math.round(v));
+  if (abs >= 10) return v.toFixed(1);
+  return v.toFixed(2);
+}
+
+function formatSuppAxisTitle(meta: CatalogColumnMeta, isLog: boolean): string {
+  const unitSuffix = meta.unit ? ` [${meta.unit}]` : '';
+  return isLog ? `log10(${meta.label})${unitSuffix}` : `${meta.label}${unitSuffix}`;
 }
 
 interface PlotBounds {
@@ -397,7 +546,20 @@ export class ScalingExplorerModal {
 
   private presetBarEl!: HTMLElement;
   private scaleBarEl!: HTMLElement;
+  private atlasControlsRowEl!: HTMLElement;
   private suiteBarEl!: HTMLElement;
+  private suppControlsEl!: HTMLElement;
+  private suppXSelectEl!: HTMLSelectElement;
+  private suppYSelectEl!: HTMLSelectElement;
+  private suppColorSelectEl!: HTMLSelectElement;
+  private suppPresetsEl!: HTMLElement;
+  private suppModeCountEl!: HTMLElement;
+  private suppEmptyEl!: HTMLElement;
+  private dossierDrawerEl!: HTMLElement;
+  private dossierHeadTitleEl!: HTMLElement;
+  private dossierHeadSubEl!: HTMLElement;
+  private dossierBodyEl!: HTMLElement;
+  private footerHintEl!: HTMLElement;
   private plotWrapEl!: HTMLElement;
   private canvasEl!: HTMLCanvasElement;
   private hoverCardEl!: HTMLElement;
@@ -408,6 +570,7 @@ export class ScalingExplorerModal {
   private cvdBadgeEl!: HTMLElement;
 
   private openState = false;
+  private mode: ScalingExplorerMode = 'atlas';
   private presetId: ScalingPresetId = 'shmr';
   private scaleFilter: ScalingScaleFilter = 'ALL';
   private selectedSuites = new Set<string>();
@@ -416,9 +579,27 @@ export class ScalingExplorerModal {
   private hoveredPoint: PlottedPoint | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
+  // Supplementary Catalog Explorer state
+  private suppOverview: CatalogColumnsOverview | null = getCachedCatalogOverview();
+  private suppQuery: CatalogScatterQueryResponse | null = null;
+  private suppPlottedPoints: SuppPlottedPoint[] = [];
+  private suppHoveredPoint: SuppPlottedPoint | null = null;
+  private suppSelectedId: number | null = null;
+  private suppDossier: SubhaloDossier | null = null;
+  private suppXCol = '';
+  private suppYCol = '';
+  private suppColorCol = '';
+  private suppLogX = false;
+  private suppLogY = false;
+  private suppLogColor = false;
+  private suppShowMedian = true;
+  private suppQueryReqId = 0;
+  private suppColorRange: [number, number] = [0, 1];
+
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubPinned: (() => void) | null = null;
+  private unsubCatalog: (() => void) | null = null;
 
   constructor(opts: ScalingExplorerOptions = {}) {
     this.opts = opts;
@@ -439,16 +620,25 @@ export class ScalingExplorerModal {
         changed.has('activeObject') ||
         changed.has('nativeSnapshots')
       ) {
-        this.rebuildAll();
+        if (this.mode === 'atlas') {
+          this.rebuildAll();
+        } else {
+          this.cvdBadgeEl.hidden = !store.get().colorblindSafe;
+          this.drawPlot();
+        }
       }
     });
 
     this.unsubPinned = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
-      if (this.openState) {
+      if (this.openState && this.mode === 'atlas') {
         this.syncQuickActionBar();
         this.drawPlot();
       }
+    });
+
+    this.unsubCatalog = subscribeCatalogOverview((overview) => {
+      this.applySuppOverview(overview);
     });
   }
 
@@ -514,16 +704,27 @@ export class ScalingExplorerModal {
             <span class="se-subtitle mono" data-slot="se-subtitle">901 objects across 4 cosmic scales</span>
             <span class="se-cvd-badge" data-slot="se-cvd-badge" hidden>Okabe-Ito CVD</span>
           </div>
-          <button
-            type="button"
-            class="icon-btn"
-            data-se-close
-            aria-label="Close Catalog Scaling Explorer"
-            title="Close (Esc)"
-          >${iconSvg('close', 14)}</button>
+          <div class="se-header-right">
+            <div class="se-mode-switch" role="tablist" aria-label="Catalog data source">
+              <button type="button" class="se-mode-btn active" role="tab" aria-selected="true" data-se-mode="atlas">
+                <span>901-Object Atlas</span>
+              </button>
+              <button type="button" class="se-mode-btn" role="tab" aria-selected="false" data-se-mode="supplementary">
+                <span>Supplementary Catalogs</span>
+                <span class="se-mode-count mono" data-slot="se-supp-count" hidden>0</span>
+              </button>
+            </div>
+            <button
+              type="button"
+              class="icon-btn"
+              data-se-close
+              aria-label="Close Catalog Scaling Explorer"
+              title="Close (Esc)"
+            >${iconSvg('close', 14)}</button>
+          </div>
         </div>
 
-        <div class="se-controls-row">
+        <div class="se-controls-row" data-slot="se-atlas-controls">
           <div class="se-presets" data-slot="se-presets" role="group" aria-label="Scaling relation axis presets">
             ${presetButtons}
           </div>
@@ -534,9 +735,59 @@ export class ScalingExplorerModal {
 
         <div class="se-suite-strip" data-slot="se-suites" role="group" aria-label="Filter by simulation suite"></div>
 
-        <div class="se-plot-wrap" data-slot="se-plot-wrap">
-          <canvas class="se-canvas" data-slot="se-canvas"></canvas>
-          <div class="se-hover-card" data-slot="se-hover-card" hidden></div>
+        <div class="se-supp-controls" data-slot="se-supp-controls" hidden>
+          <div class="se-supp-axes-row">
+            <div class="se-axis-group">
+              <span class="se-axis-tag">X</span>
+              <select class="se-axis-select" data-slot="se-supp-x" aria-label="Supplementary catalog X-axis column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="x" aria-pressed="false" title="Toggle log10 X axis">log</button>
+            </div>
+            <div class="se-axis-group">
+              <span class="se-axis-tag">Y</span>
+              <select class="se-axis-select" data-slot="se-supp-y" aria-label="Supplementary catalog Y-axis column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="y" aria-pressed="false" title="Toggle log10 Y axis">log</button>
+            </div>
+            <div class="se-axis-group">
+              <span class="se-axis-tag">Color</span>
+              <select class="se-axis-select" data-slot="se-supp-color" aria-label="Supplementary catalog color-by column"></select>
+              <button type="button" class="se-log-pill mono" data-se-log="color" aria-pressed="false" title="Toggle log10 Color scale">log</button>
+            </div>
+          </div>
+          <div class="se-supp-subrow">
+            <div class="se-supp-presets" data-slot="se-supp-presets" role="group" aria-label="TNG supplementary quick pairs"></div>
+            <div class="se-supp-tools">
+              <button type="button" class="se-supp-preset-btn active" data-se-median-toggle aria-pressed="true" title="Toggle binned median and 16th-84th percentile scatter band">Median Curve</button>
+              <button type="button" class="se-supp-preset-btn" data-se-manage-catalogs title="Attach local HDF5/CSV catalogs or load Demo TNG50 bundle">Manage Catalogs</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="se-workspace-row">
+          <div class="se-plot-wrap" data-slot="se-plot-wrap">
+            <canvas class="se-canvas" data-slot="se-canvas"></canvas>
+            <div class="se-hover-card" data-slot="se-hover-card" hidden></div>
+            <div class="se-supp-empty" data-slot="se-supp-empty" hidden>
+              <div class="se-supp-empty-title">No Supplementary Catalogs Attached Yet</div>
+              <div class="se-supp-empty-sub">
+                Attach any IllustrisTNG supplementary HDF5 catalog (stellar_circs, hih2_galaxy, stellar_assembly, sfr_catalog, disperse, fof_subhalo_tab_*), CAESAR/SIMBA, FIRE-2, or EAGLE table, or load the built-in 500-subhalo TNG50-1 Snap 99 bundle in one click.
+              </div>
+              <div class="se-supp-empty-actions">
+                <button type="button" class="primary-btn" style="height:32px;padding:0 14px;" data-se-supp-load-demo>Load Demo TNG50 Supplementary Bundle</button>
+                <button type="button" class="mini-pill-btn" style="height:32px;padding:0 12px;" data-se-manage-catalogs>Open Catalog Loader</button>
+              </div>
+            </div>
+          </div>
+
+          <aside class="se-dossier-drawer" data-slot="se-dossier-drawer" aria-label="Subhalo Supplementary Dossier" hidden>
+            <div class="se-dossier-head">
+              <div>
+                <div class="se-dossier-title mono" data-slot="se-dossier-title">SubfindID</div>
+                <div class="se-dossier-sub" data-slot="se-dossier-sub">Joined Supplementary Dossier</div>
+              </div>
+              <button type="button" class="icon-btn" data-se-dossier-close aria-label="Close dossier">${iconSvg('close', 13)}</button>
+            </div>
+            <div class="se-dossier-body" data-slot="se-dossier-body"></div>
+          </aside>
         </div>
 
         <div class="se-action-bar">
@@ -554,7 +805,7 @@ export class ScalingExplorerModal {
         </div>
 
         <div class="se-footer">
-          <span class="se-footer-hint">Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref</span>
+          <span class="se-footer-hint" data-slot="se-footer-hint">Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref</span>
           <div class="se-footer-exports">
             <button type="button" class="se-export-btn" data-se-export-csv title="Download filtered sample table as CSV">
               ${iconSvg('download', 12)}<span>Export CSV</span>
@@ -572,7 +823,20 @@ export class ScalingExplorerModal {
 
     this.presetBarEl = this.el.querySelector<HTMLElement>('[data-slot="se-presets"]')!;
     this.scaleBarEl = this.el.querySelector<HTMLElement>('[data-slot="se-scales"]')!;
+    this.atlasControlsRowEl = this.el.querySelector<HTMLElement>('[data-slot="se-atlas-controls"]')!;
     this.suiteBarEl = this.el.querySelector<HTMLElement>('[data-slot="se-suites"]')!;
+    this.suppControlsEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-controls"]')!;
+    this.suppXSelectEl = this.el.querySelector<HTMLSelectElement>('[data-slot="se-supp-x"]')!;
+    this.suppYSelectEl = this.el.querySelector<HTMLSelectElement>('[data-slot="se-supp-y"]')!;
+    this.suppColorSelectEl = this.el.querySelector<HTMLSelectElement>('[data-slot="se-supp-color"]')!;
+    this.suppPresetsEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-presets"]')!;
+    this.suppModeCountEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-count"]')!;
+    this.suppEmptyEl = this.el.querySelector<HTMLElement>('[data-slot="se-supp-empty"]')!;
+    this.dossierDrawerEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-drawer"]')!;
+    this.dossierHeadTitleEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-title"]')!;
+    this.dossierHeadSubEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-sub"]')!;
+    this.dossierBodyEl = this.el.querySelector<HTMLElement>('[data-slot="se-dossier-body"]')!;
+    this.footerHintEl = this.el.querySelector<HTMLElement>('[data-slot="se-footer-hint"]')!;
     this.plotWrapEl = this.el.querySelector<HTMLElement>('[data-slot="se-plot-wrap"]')!;
     this.canvasEl = this.el.querySelector<HTMLCanvasElement>('[data-slot="se-canvas"]')!;
     this.hoverCardEl = this.el.querySelector<HTMLElement>('[data-slot="se-hover-card"]')!;
@@ -592,6 +856,116 @@ export class ScalingExplorerModal {
 
     this.el.querySelector('[data-se-close]')?.addEventListener('click', () => {
       this.close();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.seMode === 'supplementary' ? 'supplementary' : 'atlas';
+        if (next === this.mode) return;
+        uisfx.play('select');
+        this.setMode(next);
+      });
+    });
+
+    this.suppXSelectEl.addEventListener('change', () => {
+      this.suppXCol = this.suppXSelectEl.value;
+      const meta = this.findSuppColumnMeta(this.suppXCol);
+      this.suppLogX = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
+      this.syncSuppLogButtons();
+      void this.runSuppQuery();
+    });
+
+    this.suppYSelectEl.addEventListener('change', () => {
+      this.suppYCol = this.suppYSelectEl.value;
+      const meta = this.findSuppColumnMeta(this.suppYCol);
+      this.suppLogY = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
+      this.syncSuppLogButtons();
+      void this.runSuppQuery();
+    });
+
+    this.suppColorSelectEl.addEventListener('change', () => {
+      this.suppColorCol = this.suppColorSelectEl.value;
+      const meta = this.findSuppColumnMeta(this.suppColorCol);
+      this.suppLogColor = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
+      this.syncSuppLogButtons();
+      void this.runSuppQuery();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-se-log]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const axis = btn.dataset.seLog;
+        if (axis === 'x') this.suppLogX = !this.suppLogX;
+        else if (axis === 'y') this.suppLogY = !this.suppLogY;
+        else if (axis === 'color') this.suppLogColor = !this.suppLogColor;
+        uisfx.play('click');
+        this.syncSuppLogButtons();
+        void this.runSuppQuery();
+      });
+    });
+
+    this.suppPresetsEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-supp-preset]');
+      if (!btn) return;
+      const preset = SUPP_QUICK_PRESETS.find((p) => p.id === btn.dataset.seSuppPreset);
+      if (!preset) return;
+      uisfx.play('select');
+      this.suppXCol = preset.xCol;
+      this.suppYCol = preset.yCol;
+      this.suppColorCol = preset.colorCol;
+      this.suppLogX = preset.xLog;
+      this.suppLogY = preset.yLog;
+      this.suppLogColor = preset.colorLog;
+      this.suppXSelectEl.value = this.suppXCol;
+      this.suppYSelectEl.value = this.suppYCol;
+      this.suppColorSelectEl.value = this.suppColorCol;
+      this.syncSuppLogButtons();
+      void this.runSuppQuery();
+    });
+
+    this.el.querySelector('[data-se-median-toggle]')?.addEventListener('click', (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      this.suppShowMedian = !this.suppShowMedian;
+      btn.classList.toggle('active', this.suppShowMedian);
+      btn.setAttribute('aria-pressed', String(this.suppShowMedian));
+      uisfx.play('click');
+      this.drawPlot();
+    });
+
+    this.el.querySelectorAll('[data-se-manage-catalogs]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        uisfx.play('click');
+        this.opts.onOpenCatalogManager?.();
+      });
+    });
+
+    this.el.querySelector('[data-se-supp-load-demo]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.loadDemoBundleInPlace();
+    });
+
+    this.el.querySelector('[data-se-dossier-close]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.suppSelectedId = null;
+      this.suppDossier = null;
+      this.dossierDrawerEl.hidden = true;
+      this.drawPlot();
+    });
+
+    this.dossierBodyEl.addEventListener('click', (e) => {
+      const loadBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-dossier-load3d]');
+      if (!loadBtn) return;
+      const objId = loadBtn.dataset.seDossierLoad3d;
+      if (!objId) return;
+      const found = this.getAllObjects().find((o) => o.id === objId);
+      if (!found) return;
+      uisfx.play('select');
+      if (this.opts.onSelectObject) {
+        this.opts.onSelectObject(found);
+      } else {
+        store.selectObject(found);
+      }
+      this.close({ silent: true });
+      this.opts.onNotify?.(`Loaded ${found.name} in 3D`, `${found.suite} | ${found.scale}`);
     });
 
     this.presetBarEl.addEventListener('click', (e) => {
@@ -650,6 +1024,15 @@ export class ScalingExplorerModal {
 
     this.canvasEl.addEventListener('mousemove', (e) => this.handleCanvasMove(e));
     this.canvasEl.addEventListener('mouseleave', () => {
+      if (this.mode === 'supplementary') {
+        if (this.suppHoveredPoint) {
+          this.suppHoveredPoint = null;
+          this.hideHoverCard();
+          this.canvasEl.style.cursor = 'crosshair';
+          this.drawPlot();
+        }
+        return;
+      }
       if (this.hoveredPoint) {
         this.hoveredPoint = null;
         this.hideHoverCard();
@@ -698,22 +1081,35 @@ export class ScalingExplorerModal {
     return this.openState;
   }
 
-  open(): void {
-    if (this.openState) return;
+  open(initialMode?: ScalingExplorerMode): void {
+    if (this.openState) {
+      if (initialMode && initialMode !== this.mode) {
+        this.setMode(initialMode);
+      }
+      return;
+    }
     if (!this.el.isConnected && typeof document !== 'undefined' && document.body) {
       document.body.appendChild(this.el);
     }
     this.openState = true;
     this.pinnedRef = getPinnedRef();
     this.hoveredPoint = null;
+    this.suppHoveredPoint = null;
     this.hideHoverCard();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
 
+    if (initialMode) {
+      this.mode = initialMode;
+    }
+    this.syncModeUi();
     this.syncPresetButtons();
     this.syncScaleButtons();
-    this.rebuildAll();
+    if (this.mode === 'atlas') {
+      this.rebuildAll();
+    }
+    void this.syncSuppOverviewFromServer();
 
     requestAnimationFrame(() => {
       if (!this.openState) return;
@@ -725,6 +1121,7 @@ export class ScalingExplorerModal {
     if (!this.openState) return;
     this.openState = false;
     this.hoveredPoint = null;
+    this.suppHoveredPoint = null;
     this.hideHoverCard();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -738,7 +1135,376 @@ export class ScalingExplorerModal {
     this.ro?.disconnect();
     this.unsubStore?.();
     this.unsubPinned?.();
+    this.unsubCatalog?.();
     this.el.remove();
+  }
+
+  private setMode(next: ScalingExplorerMode): void {
+    this.mode = next;
+    this.hoveredPoint = null;
+    this.suppHoveredPoint = null;
+    this.hideHoverCard();
+    this.syncModeUi();
+    if (next === 'atlas') {
+      this.rebuildAll();
+    } else {
+      void this.syncSuppOverviewFromServer();
+    }
+  }
+
+  private syncModeUi(): void {
+    const isSupp = this.mode === 'supplementary';
+    this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
+      const active = btn.dataset.seMode === this.mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    this.atlasControlsRowEl.hidden = isSupp;
+    this.suiteBarEl.hidden = isSupp;
+    this.suppControlsEl.hidden = !isSupp;
+    this.pinRefBtnEl.hidden = isSupp;
+    if (isSupp) {
+      this.clearRefChipEl.hidden = true;
+    }
+    const hasCatalogs = (this.suppOverview?.loaded_count ?? 0) > 0;
+    this.suppEmptyEl.hidden = !isSupp || hasCatalogs;
+    this.dossierDrawerEl.hidden = !isSupp || !this.suppDossier;
+    this.footerHintEl.textContent = isSupp
+      ? 'Click any point to inspect Subhalo Supplementary Dossier | Hover for joined values'
+      : 'Click any dot to load in 3D + Spectra | Shift+Click to pin as Ref';
+    this.cvdBadgeEl.hidden = !store.get().colorblindSafe;
+  }
+
+  private async syncSuppOverviewFromServer(): Promise<void> {
+    try {
+      const overview = await fetchCatalogColumns();
+      this.applySuppOverview(overview);
+    } catch {
+      if (this.suppOverview) {
+        this.applySuppOverview(this.suppOverview);
+      } else {
+        this.syncModeUi();
+      }
+    }
+  }
+
+  private applySuppOverview(overview: CatalogColumnsOverview): void {
+    this.suppOverview = overview;
+    const count = overview.loaded_count;
+    this.suppModeCountEl.hidden = count === 0;
+    this.suppModeCountEl.textContent = `${count}`;
+
+    const subtitleEl = this.el.querySelector<HTMLElement>('[data-slot="se-subtitle"]');
+    if (this.mode === 'supplementary' && subtitleEl) {
+      subtitleEl.textContent =
+        count > 0
+          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'} | ${overview.row_count.toLocaleString('en-US')} rows | ${overview.columns.length} columns`
+          : 'No supplementary catalogs loaded';
+    }
+
+    if (count === 0) {
+      this.suppQuery = null;
+      this.suppPlottedPoints = [];
+      this.suppDossier = null;
+      this.suppSelectedId = null;
+      this.suppXCol = '';
+      this.suppYCol = '';
+      this.suppColorCol = '';
+      this.syncModeUi();
+      if (this.mode === 'supplementary') {
+        this.actionSummaryEl.textContent = 'Attach TNG / CAESAR / FIRE-2 / EAGLE catalogs or load Demo TNG50 Bundle';
+        this.statsReadoutEl.textContent = '0 plotted';
+      }
+      return;
+    }
+
+    this.populateSuppColumnSelects(overview);
+    this.renderSuppQuickPresets(overview);
+    this.syncModeUi();
+    if (this.mode === 'supplementary' && this.openState) {
+      void this.runSuppQuery();
+    }
+  }
+
+  private findSuppColumnMeta(key: string): CatalogColumnMeta | undefined {
+    return this.suppOverview?.columns.find((c) => c.key === key);
+  }
+
+  private populateSuppColumnSelects(overview: CatalogColumnsOverview): void {
+    const numericCols = overview.columns.filter((c) => c.dtype !== 'string' && c.finite_count > 0);
+    const byFamily = new Map<string, CatalogColumnMeta[]>();
+    for (const c of numericCols) {
+      const list = byFamily.get(c.family_label) ?? [];
+      list.push(c);
+      byFamily.set(c.family_label, list);
+    }
+
+    const buildOptions = (includeNone: boolean): string => {
+      const parts: string[] = [];
+      if (includeNone) {
+        parts.push('<option value="">None (uniform color)</option>');
+      }
+      for (const [famLabel, cols] of byFamily.entries()) {
+        const opts = cols
+          .map((c) => {
+            const unitStr = c.unit ? ` [${c.unit}]` : '';
+            return `<option value="${escapeHtml(c.key)}">${escapeHtml(c.label + unitStr)}</option>`;
+          })
+          .join('');
+        parts.push(`<optgroup label="${escapeHtml(famLabel)}">${opts}</optgroup>`);
+      }
+      return parts.join('');
+    };
+
+    const optHtml = buildOptions(false);
+    this.suppXSelectEl.innerHTML = optHtml;
+    this.suppYSelectEl.innerHTML = optHtml;
+    this.suppColorSelectEl.innerHTML = buildOptions(true);
+
+    const keySet = new Set(numericCols.map((c) => c.key));
+    if (!this.suppXCol || !keySet.has(this.suppXCol)) {
+      if (keySet.has('CircAbove07Frac') && keySet.has('log_mh2_mhi')) {
+        this.suppXCol = 'CircAbove07Frac';
+        this.suppYCol = 'log_mh2_mhi';
+        this.suppColorCol = keySet.has('ExSituFrac') ? 'ExSituFrac' : (numericCols[2]?.key ?? '');
+        this.suppLogX = false;
+        this.suppLogY = false;
+        this.suppLogColor = false;
+      } else {
+        this.suppXCol = numericCols[0]?.key ?? '';
+        this.suppYCol = numericCols[1]?.key ?? numericCols[0]?.key ?? '';
+        this.suppColorCol = numericCols[2]?.key ?? '';
+        const mx = this.findSuppColumnMeta(this.suppXCol);
+        const my = this.findSuppColumnMeta(this.suppYCol);
+        const mc = this.findSuppColumnMeta(this.suppColorCol);
+        this.suppLogX = Boolean(mx?.log_recommended && (mx.min ?? 0) > 0);
+        this.suppLogY = Boolean(my?.log_recommended && (my.min ?? 0) > 0);
+        this.suppLogColor = Boolean(mc?.log_recommended && (mc.min ?? 0) > 0);
+      }
+    } else {
+      if (!keySet.has(this.suppYCol)) this.suppYCol = numericCols[1]?.key ?? numericCols[0]?.key ?? '';
+      if (this.suppColorCol && !keySet.has(this.suppColorCol)) this.suppColorCol = '';
+    }
+
+    this.suppXSelectEl.value = this.suppXCol;
+    this.suppYSelectEl.value = this.suppYCol;
+    this.suppColorSelectEl.value = this.suppColorCol;
+    this.syncSuppLogButtons();
+  }
+
+  private renderSuppQuickPresets(overview: CatalogColumnsOverview): void {
+    const keySet = new Set(overview.columns.map((c) => c.key));
+    const available = SUPP_QUICK_PRESETS.filter(
+      (p) => keySet.has(p.xCol) && keySet.has(p.yCol),
+    );
+    if (available.length === 0) {
+      this.suppPresetsEl.innerHTML = overview.catalogs
+        .slice(0, 4)
+        .map((c) => `<span class="sim-field-chip">${escapeHtml(c.family_label)}</span>`)
+        .join('');
+      return;
+    }
+    this.suppPresetsEl.innerHTML = available
+      .map((p) => {
+        const active = this.suppXCol === p.xCol && this.suppYCol === p.yCol;
+        return `<button type="button" class="se-supp-preset-btn${active ? ' active' : ''}" data-se-supp-preset="${p.id}">${escapeHtml(p.label)}</button>`;
+      })
+      .join('');
+  }
+
+  private syncSuppLogButtons(): void {
+    const map: Record<string, boolean> = {
+      x: this.suppLogX,
+      y: this.suppLogY,
+      color: this.suppLogColor,
+    };
+    this.el.querySelectorAll<HTMLButtonElement>('[data-se-log]').forEach((btn) => {
+      const k = btn.dataset.seLog ?? '';
+      const active = Boolean(map[k]);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  private async loadDemoBundleInPlace(): Promise<void> {
+    try {
+      const ov = await loadSupplementaryCatalogs({
+        demo_bundle: 'tng50-supp',
+        join_mode: 'left',
+        append: false,
+      });
+      this.applySuppOverview(ov);
+      this.opts.onNotify?.(
+        'Loaded Demo TNG50-1 Supplementary Bundle',
+        `${ov.loaded_count} tables | ${ov.row_count} subhalos`,
+      );
+    } catch (err) {
+      this.opts.onNotify?.(
+        'Failed to load Demo Bundle',
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  private async runSuppQuery(): Promise<void> {
+    if (!this.suppXCol || !this.suppYCol) return;
+    const reqId = ++this.suppQueryReqId;
+    try {
+      const resp = await queryCatalogScatter({
+        x_col: this.suppXCol,
+        y_col: this.suppYCol,
+        color_col: this.suppColorCol || null,
+        x_log: this.suppLogX,
+        y_log: this.suppLogY,
+        color_log: this.suppLogColor,
+        max_points: 10_000,
+      });
+      if (reqId !== this.suppQueryReqId) return;
+      this.suppQuery = resp;
+      this.suppPlottedPoints = resp.points.map((raw) => ({ raw, px: 0, py: 0 }));
+      this.suppHoveredPoint = null;
+      this.hideHoverCard();
+
+      // Compute robust [p2, p98] color scale range
+      const cVals = resp.points
+        .map((p) => p.color)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        .sort((a, b) => a - b);
+      if (cVals.length >= 2) {
+        const p2 = cVals[Math.floor((cVals.length - 1) * 0.02)];
+        const p98 = cVals[Math.floor((cVals.length - 1) * 0.98)];
+        this.suppColorRange = p98 > p2 + 1e-12 ? [p2, p98] : [cVals[0], cVals[cVals.length - 1] + 1e-6];
+      } else {
+        this.suppColorRange = [0, 1];
+      }
+
+      if (this.suppOverview) {
+        this.renderSuppQuickPresets(this.suppOverview);
+      }
+      this.syncSuppActionBar();
+      this.drawPlot();
+    } catch (err) {
+      if (reqId !== this.suppQueryReqId) return;
+      this.actionSummaryEl.textContent = `Query error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private syncSuppActionBar(): void {
+    const q = this.suppQuery;
+    if (!q) {
+      this.actionSummaryEl.textContent = 'Select X and Y columns to plot joined supplementary catalogs';
+      this.statsReadoutEl.textContent = '0 plotted';
+      return;
+    }
+
+    if (this.suppHoveredPoint) {
+      const p = this.suppHoveredPoint.raw;
+      const cStr =
+        q.color_meta && typeof p.color === 'number' && Number.isFinite(p.color)
+          ? ` | ${q.color_meta.label}: ${formatAxisNumber(p.color)}`
+          : '';
+      this.actionSummaryEl.textContent = `SubfindID ${p.id} | ${q.x_meta.label}: ${formatAxisNumber(p.x)} | ${q.y_meta.label}: ${formatAxisNumber(p.y)}${cStr}`;
+    } else if (this.suppSelectedId !== null) {
+      this.actionSummaryEl.textContent = `Selected SubfindID ${this.suppSelectedId} | Inspecting Supplementary Dossier`;
+    } else {
+      const families = (this.suppOverview?.catalogs ?? []).map((c) => c.family_label).slice(0, 3).join(' + ');
+      this.actionSummaryEl.textContent = `Joined: ${families}${(this.suppOverview?.loaded_count ?? 0) > 3 ? ` +${(this.suppOverview?.loaded_count ?? 0) - 3} more` : ''}`;
+    }
+
+    const parts = [
+      q.subsampled
+        ? `${q.points.length.toLocaleString('en-US')} / ${q.total_matched.toLocaleString('en-US')} subsampled`
+        : `${q.total_matched.toLocaleString('en-US')} matched`,
+    ];
+    if (q.pearson_r !== null && Number.isFinite(q.pearson_r)) {
+      parts.push(`r = ${q.pearson_r.toFixed(2)}`);
+    }
+    if (q.spearman_rho !== null && Number.isFinite(q.spearman_rho)) {
+      parts.push(`rho = ${q.spearman_rho.toFixed(2)}`);
+    }
+    if (q.slope !== null && Number.isFinite(q.slope)) {
+      parts.push(`m = ${q.slope.toFixed(2)}`);
+    }
+    this.statsReadoutEl.textContent = parts.join(' | ');
+  }
+
+  private async openSubhaloDossier(subhaloId: number): Promise<void> {
+    this.suppSelectedId = subhaloId;
+    this.dossierDrawerEl.hidden = false;
+    this.dossierHeadTitleEl.textContent = `SubfindID ${subhaloId}`;
+    this.dossierHeadSubEl.textContent = 'Loading joined supplementary dossier…';
+    this.dossierBodyEl.innerHTML = '';
+    this.syncSuppActionBar();
+    this.drawPlot();
+
+    try {
+      const dossier = await fetchSubhaloDossier(subhaloId);
+      this.suppDossier = dossier;
+      this.renderSubhaloDossier(dossier);
+      requestAnimationFrame(() => this.drawPlot());
+    } catch (err) {
+      this.dossierHeadSubEl.textContent = 'Dossier unavailable';
+      this.dossierBodyEl.innerHTML = `<div class="hdf5-fs-empty">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+    }
+  }
+
+  private findAtlasObjectForSubhalo(subhaloId: number): CosmicObject | undefined {
+    const idStr = String(subhaloId);
+    return this.getAllObjects().find(
+      (o) => o.rawId === idStr || o.id === `cgm-${idStr}` || o.id === `icm-${idStr}`,
+    );
+  }
+
+  private renderSubhaloDossier(dossier: SubhaloDossier): void {
+    this.dossierHeadTitleEl.textContent = `SubfindID ${dossier.subhalo_id}`;
+    this.dossierHeadSubEl.textContent = `${dossier.groups.length} joined ${dossier.groups.length === 1 ? 'catalog' : 'catalogs'}`;
+
+    const atlasMatch = this.findAtlasObjectForSubhalo(dossier.subhalo_id);
+    const load3dHtml = atlasMatch
+      ? `
+        <button
+          type="button"
+          class="se-dossier-load3d"
+          data-se-dossier-load3d="${escapeHtml(atlasMatch.id)}"
+          title="Load ${escapeHtml(atlasMatch.name)} (${escapeHtml(atlasMatch.suite)}) in the 3D Viewport & Spectra Engine"
+        >
+          ${iconSvg('hex', 13)}
+          <span>Load Subhalo in 3D (${escapeHtml(atlasMatch.suite)})</span>
+        </button>
+      `
+      : '';
+
+    const groupsHtml = dossier.groups
+      .map((g) => {
+        const snapStr = g.snapshot_num !== null ? `Snap ${g.snapshot_num}` : '';
+        const rowsHtml = g.fields
+          .map((f) => {
+            const valText =
+              f.value !== null && Number.isFinite(f.value)
+                ? formatAxisNumber(f.value)
+                : f.str_value ?? 'N/A';
+            const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
+            return `
+              <div class="se-dossier-row" title="${escapeHtml(f.description || f.key)}">
+                <span class="se-dossier-k">${escapeHtml(f.label)}</span>
+                <span class="se-dossier-v mono">${escapeHtml(valText)}${unitHtml}</span>
+              </div>
+            `;
+          })
+          .join('');
+        return `
+          <div class="se-dossier-group">
+            <div class="se-dossier-group-head">
+              <span>${escapeHtml(g.family_label)}</span>
+              <span class="mono">${escapeHtml(snapStr)}</span>
+            </div>
+            <div class="se-dossier-rows">${rowsHtml}</div>
+          </div>
+        `;
+      })
+      .join('');
+
+    this.dossierBodyEl.innerHTML = `${load3dHtml}${groupsHtml}`;
   }
 
   private syncPresetButtons(): void {
@@ -1312,8 +2078,339 @@ export class ScalingExplorerModal {
     if (!ctx) return;
     ctx.save();
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.renderScene(ctx, cssW, cssH, false);
+    if (this.mode === 'supplementary') {
+      this.renderSuppScene(ctx, cssW, cssH, false);
+    } else {
+      this.renderScene(ctx, cssW, cssH, false);
+    }
     ctx.restore();
+  }
+
+  private renderSuppScene(
+    ctx: CanvasRenderingContext2D,
+    cssW: number,
+    cssH: number,
+    isExport: boolean,
+  ): void {
+    const st = store.get();
+    const isLight = st.theme === 'light';
+    const isCvd = st.colorblindSafe;
+    const q = this.suppQuery;
+
+    const bgColor = isLight ? '#f7f7f2' : '#090b10';
+    const plotBgColor = isLight ? '#ffffff' : '#0c0f16';
+    const gridColor = isLight ? 'rgba(17, 19, 24, 0.08)' : 'rgba(255, 255, 255, 0.065)';
+    const axisColor = isLight ? 'rgba(17, 19, 24, 0.34)' : 'rgba(255, 255, 255, 0.24)';
+    const labelColor = isLight ? '#2c313c' : '#c0c6d2';
+    const tickColor = isLight ? '#4b515e' : '#9299a8';
+    const goldColor = isLight ? '#b87600' : '#f5c451';
+    const inkColor = isLight ? '#111318' : '#f4f5f7';
+
+    ctx.fillStyle = bgColor;
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    if (!q || this.suppPlottedPoints.length === 0) {
+      ctx.fillStyle = tickColor;
+      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(
+        q ? 'No finite rows matched the selected X / Y axes (try toggling log scale).' : 'Select supplementary catalog columns to plot.',
+        cssW * 0.5,
+        cssH * 0.5,
+      );
+      return;
+    }
+
+    const hasColorbar = Boolean(q.color_meta);
+    const topOffset = isExport ? 46 : 0;
+    const left = 68;
+    const right = Math.max(left + 100, cssW - (hasColorbar ? 92 : 24));
+    const top = 22 + topOffset;
+    const bottom = Math.max(top + 80, cssH - 46 - (isExport ? 26 : 0));
+    const width = right - left;
+    const height = bottom - top;
+
+    let xMin = Infinity;
+    let xMax = -Infinity;
+    let yMin = Infinity;
+    let yMax = -Infinity;
+    for (const pt of this.suppPlottedPoints) {
+      if (pt.raw.x < xMin) xMin = pt.raw.x;
+      if (pt.raw.x > xMax) xMax = pt.raw.x;
+      if (pt.raw.y < yMin) yMin = pt.raw.y;
+      if (pt.raw.y > yMax) yMax = pt.raw.y;
+    }
+    const xPad = xMax > xMin + 1e-9 ? (xMax - xMin) * 0.065 : 0.5;
+    const yPad = yMax > yMin + 1e-9 ? (yMax - yMin) * 0.08 : 0.5;
+    xMin -= xPad;
+    xMax += xPad;
+    yMin -= yPad;
+    yMax += yPad;
+
+    const toPx = (x: number) => left + ((x - xMin) / Math.max(1e-12, xMax - xMin)) * width;
+    const toPy = (y: number) => bottom - ((y - yMin) / Math.max(1e-12, yMax - yMin)) * height;
+
+    if (isExport) {
+      ctx.fillStyle = inkColor;
+      ctx.font = '600 15px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(`Cosmic Gas Studio | ${q.y_meta.label} vs. ${q.x_meta.label}`, left, 22);
+      ctx.fillStyle = tickColor;
+      ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+      ctx.textAlign = 'right';
+      const rTxt = q.pearson_r !== null ? ` | r = ${q.pearson_r.toFixed(2)}` : '';
+      const rhoTxt = q.spearman_rho !== null ? ` | rho = ${q.spearman_rho.toFixed(2)}` : '';
+      ctx.fillText(`N = ${q.total_matched.toLocaleString('en-US')}${rTxt}${rhoTxt}`, right, 22);
+    }
+
+    // Plot interior
+    ctx.fillStyle = plotBgColor;
+    ctx.fillRect(left, top, width, height);
+
+    const xTicks = niceTicks(xMin, xMax, Math.max(5, Math.floor(width / 100)));
+    const yTicks = niceTicks(yMin, yMax, Math.max(4, Math.floor(height / 64)));
+    ctx.lineWidth = 1;
+    ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+
+    for (const xt of xTicks) {
+      if (xt < xMin - 1e-9 || xt > xMax + 1e-9) continue;
+      const px = Math.round(toPx(xt)) + 0.5;
+      ctx.strokeStyle = gridColor;
+      ctx.beginPath();
+      ctx.moveTo(px, top);
+      ctx.lineTo(px, bottom);
+      ctx.stroke();
+      ctx.strokeStyle = axisColor;
+      ctx.beginPath();
+      ctx.moveTo(px, bottom);
+      ctx.lineTo(px, bottom - 5);
+      ctx.stroke();
+      ctx.fillStyle = tickColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'top';
+      ctx.fillText(formatTickCompact(xt), px, bottom + 7);
+    }
+
+    for (const yt of yTicks) {
+      if (yt < yMin - 1e-9 || yt > yMax + 1e-9) continue;
+      const py = Math.round(toPy(yt)) + 0.5;
+      ctx.strokeStyle = gridColor;
+      ctx.beginPath();
+      ctx.moveTo(left, py);
+      ctx.lineTo(right, py);
+      ctx.stroke();
+      ctx.strokeStyle = axisColor;
+      ctx.beginPath();
+      ctx.moveTo(left, py);
+      ctx.lineTo(left + 5, py);
+      ctx.stroke();
+      ctx.fillStyle = tickColor;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(formatTickCompact(yt), left - 8, py);
+    }
+
+    // Clipped points + binned median band
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, width, height);
+    ctx.clip();
+
+    const [cMin, cMax] = this.suppColorRange;
+    const cSpan = Math.max(1e-12, cMax - cMin);
+    const radius =
+      this.suppPlottedPoints.length > 3000 ? 2.2 : this.suppPlottedPoints.length > 800 ? 3.0 : 3.8;
+    const defaultDotColor = isLight ? '#1d6ec2' : '#60a5fa';
+    let selectedPt: SuppPlottedPoint | null = null;
+
+    for (const pt of this.suppPlottedPoints) {
+      const px = toPx(pt.raw.x);
+      const py = toPy(pt.raw.y);
+      if (!isExport) {
+        pt.px = px;
+        pt.py = py;
+      }
+      if (this.suppSelectedId !== null && pt.raw.id === this.suppSelectedId) {
+        selectedPt = pt;
+      }
+      let fill = defaultDotColor;
+      if (hasColorbar && typeof pt.raw.color === 'number' && Number.isFinite(pt.raw.color)) {
+        fill = sampleContinuousColor((pt.raw.color - cMin) / cSpan, isLight, isCvd);
+      }
+      ctx.globalAlpha = this.suppPlottedPoints.length > 2500 ? 0.62 : 0.8;
+      ctx.fillStyle = fill;
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // Binned median + 16th-84th percentile scatter band
+    if (this.suppShowMedian && q.median_y_binned.length >= 2) {
+      const bins = q.median_y_binned;
+      ctx.beginPath();
+      for (let i = 0; i < bins.length; i++) {
+        const px = toPx(bins[i].x_center);
+        const py = toPy(bins[i].y_p84);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      for (let i = bins.length - 1; i >= 0; i--) {
+        ctx.lineTo(toPx(bins[i].x_center), toPy(bins[i].y_p16));
+      }
+      ctx.closePath();
+      ctx.fillStyle = isLight ? 'rgba(17, 19, 24, 0.11)' : 'rgba(245, 196, 81, 0.14)';
+      ctx.fill();
+
+      // Bold median curve with halo stroke for contrast
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      for (let i = 0; i < bins.length; i++) {
+        const px = toPx(bins[i].x_center);
+        const py = toPy(bins[i].y_median);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.strokeStyle = plotBgColor;
+      ctx.lineWidth = 4.4;
+      ctx.stroke();
+
+      ctx.strokeStyle = isLight ? '#111318' : '#f8fafc';
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+
+      for (const b of bins) {
+        const px = toPx(b.x_center);
+        const py = toPy(b.y_median);
+        ctx.beginPath();
+        ctx.arc(px, py, 3.3, 0, Math.PI * 2);
+        ctx.fillStyle = isLight ? '#111318' : '#f8fafc';
+        ctx.fill();
+        ctx.strokeStyle = plotBgColor;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
+    }
+
+    // Highlight selected subhalo (gold halo)
+    if (selectedPt) {
+      const spx = toPx(selectedPt.raw.x);
+      const spy = toPy(selectedPt.raw.y);
+      ctx.beginPath();
+      ctx.arc(spx, spy, radius + 7.5, 0, Math.PI * 2);
+      ctx.fillStyle = isLight ? 'rgba(184, 118, 0, 0.16)' : 'rgba(245, 196, 81, 0.2)';
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(spx, spy, radius + 4.8, 0, Math.PI * 2);
+      ctx.strokeStyle = goldColor;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+
+    // Highlight hovered subhalo
+    if (!isExport && this.suppHoveredPoint) {
+      const hp = this.suppHoveredPoint;
+      const hpx = toPx(hp.raw.x);
+      const hpy = toPy(hp.raw.y);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.25)' : 'rgba(244, 245, 247, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(hpx, top);
+      ctx.lineTo(hpx, bottom);
+      ctx.moveTo(left, hpy);
+      ctx.lineTo(right, hpy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(hpx, hpy, radius + 4.5, 0, Math.PI * 2);
+      ctx.strokeStyle = inkColor;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Top-left correlation summary pill inside plot
+    if (q.pearson_r !== null || q.spearman_rho !== null) {
+      const statLine = [
+        q.pearson_r !== null ? `r = ${q.pearson_r.toFixed(2)}` : null,
+        q.spearman_rho !== null ? `rho = ${q.spearman_rho.toFixed(2)}` : null,
+      ]
+        .filter(Boolean)
+        .join('  |  ');
+      ctx.font = '600 11px ui-monospace, SFMono-Regular, Menlo, monospace';
+      const tw = ctx.measureText(statLine).width;
+      ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.88)' : 'rgba(12, 15, 22, 0.86)';
+      ctx.fillRect(left + 10, top + 9, tw + 16, 22);
+      ctx.strokeStyle = axisColor;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(left + 10.5, top + 9.5, tw + 15, 21);
+      ctx.fillStyle = inkColor;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(statLine, left + 18, top + 20);
+    }
+
+    ctx.restore();
+
+    // Plot border
+    ctx.strokeStyle = axisColor;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(left + 0.5, top + 0.5, width, height);
+
+    // Axis titles
+    ctx.fillStyle = labelColor;
+    ctx.font = '600 12px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(formatSuppAxisTitle(q.x_meta, q.x_log), left + width * 0.5, bottom + 36);
+
+    ctx.save();
+    ctx.translate(16, top + height * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    ctx.fillText(formatSuppAxisTitle(q.y_meta, q.y_log), 0, 0);
+    ctx.restore();
+
+    // Vertical colorbar on right
+    if (hasColorbar && q.color_meta) {
+      const cbX = right + 14;
+      const cbW = 12;
+      const cbSteps = 64;
+      for (let i = 0; i < cbSteps; i++) {
+        const frac = i / (cbSteps - 1);
+        const y0 = bottom - ((i + 1) / cbSteps) * height;
+        const h0 = height / cbSteps + 0.8;
+        ctx.fillStyle = sampleContinuousColor(frac, isLight, isCvd);
+        ctx.fillRect(cbX, y0, cbW, h0);
+      }
+      ctx.strokeStyle = axisColor;
+      ctx.strokeRect(cbX + 0.5, top + 0.5, cbW, height);
+
+      ctx.fillStyle = tickColor;
+      ctx.font = '500 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      const cMid = 0.5 * (cMin + cMax);
+      ctx.fillText(formatTickCompact(cMax), cbX + cbW + 5, top + 5);
+      ctx.fillText(formatTickCompact(cMid), cbX + cbW + 5, top + height * 0.5);
+      ctx.fillText(formatTickCompact(cMin), cbX + cbW + 5, bottom - 5);
+
+      ctx.save();
+      ctx.translate(cssW - 10, top + height * 0.5);
+      ctx.rotate(-Math.PI / 2);
+      ctx.fillStyle = labelColor;
+      ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(formatSuppAxisTitle(q.color_meta, q.color_log), 0, 0);
+      ctx.restore();
+    }
   }
 
   private findNearestPoint(mouseX: number, mouseY: number): PlottedPoint | null {
@@ -1334,10 +2431,43 @@ export class ScalingExplorerModal {
     return best;
   }
 
+  private findNearestSuppPoint(mouseX: number, mouseY: number): SuppPlottedPoint | null {
+    const hitRadius = 11;
+    let best: SuppPlottedPoint | null = null;
+    let bestD2 = hitRadius * hitRadius;
+    for (const pt of this.suppPlottedPoints) {
+      const dx = pt.px - mouseX;
+      const dy = pt.py - mouseY;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = pt;
+      }
+    }
+    return best;
+  }
+
   private handleCanvasMove(e: MouseEvent): void {
     const rect = this.canvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
+
+    if (this.mode === 'supplementary') {
+      const hit = this.findNearestSuppPoint(mx, my);
+      if (hit !== this.suppHoveredPoint) {
+        this.suppHoveredPoint = hit;
+        this.canvasEl.style.cursor = hit ? 'pointer' : 'crosshair';
+        this.syncSuppActionBar();
+        this.drawPlot();
+      }
+      if (hit) {
+        this.showSuppHoverCard(hit, rect.width, rect.height);
+      } else {
+        this.hideHoverCard();
+      }
+      return;
+    }
+
     const hit = this.findNearestPoint(mx, my);
 
     if (hit !== this.hoveredPoint) {
@@ -1358,6 +2488,15 @@ export class ScalingExplorerModal {
     const rect = this.canvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
+
+    if (this.mode === 'supplementary') {
+      const hit = this.findNearestSuppPoint(mx, my) ?? this.suppHoveredPoint;
+      if (!hit) return;
+      uisfx.play('select');
+      void this.openSubhaloDossier(hit.raw.id);
+      return;
+    }
+
     const hit = this.findNearestPoint(mx, my) ?? this.hoveredPoint;
     if (!hit) return;
 
@@ -1375,6 +2514,47 @@ export class ScalingExplorerModal {
     }
     this.close({ silent: true });
     this.opts.onNotify?.(`Loaded ${hit.obj.name}`, `${hit.obj.suite} | ${hit.obj.scale}`);
+  }
+
+  private showSuppHoverCard(pt: SuppPlottedPoint, wrapW: number, wrapH: number): void {
+    const q = this.suppQuery;
+    if (!q) return;
+    const atlasMatch = this.findAtlasObjectForSubhalo(pt.raw.id);
+    const badgeHtml = atlasMatch
+      ? `<span class="se-hc-badge is-active">3D Atlas (${escapeHtml(atlasMatch.suite)})</span>`
+      : '';
+    const metricsParts = [
+      `${escapeHtml(formatSuppAxisTitle(q.x_meta, q.x_log))}: ${formatAxisNumber(pt.raw.x)}`,
+      `${escapeHtml(formatSuppAxisTitle(q.y_meta, q.y_log))}: ${formatAxisNumber(pt.raw.y)}`,
+    ];
+    if (q.color_meta && typeof pt.raw.color === 'number' && Number.isFinite(pt.raw.color)) {
+      metricsParts.push(
+        `${escapeHtml(formatSuppAxisTitle(q.color_meta, q.color_log))}: ${formatAxisNumber(pt.raw.color)}`,
+      );
+    }
+
+    this.hoverCardEl.innerHTML = `
+      <div class="se-hc-head">
+        <span class="se-hc-title mono">SubfindID ${pt.raw.id}</span>
+        <span class="se-hc-badges">${badgeHtml}</span>
+      </div>
+      <div class="se-hc-metrics mono">${metricsParts.join(' | ')}</div>
+      <div class="se-hc-hint">Click to inspect full Supplementary Dossier</div>
+    `;
+    this.hoverCardEl.hidden = false;
+
+    const cardRect = this.hoverCardEl.getBoundingClientRect();
+    const cardW = Math.min(wrapW - 20, Math.max(240, cardRect.width || 320));
+    const cardH = Math.max(64, cardRect.height || 74);
+    const pad = 14;
+    let left = pt.px + 14;
+    if (left + cardW > wrapW - pad) left = pt.px - cardW - 14;
+    left = Math.max(pad, Math.min(wrapW - cardW - pad, left));
+    let top = pt.py - cardH - 12;
+    if (top < pad) top = pt.py + 14;
+    top = Math.max(pad, Math.min(wrapH - cardH - pad, top));
+    this.hoverCardEl.style.left = `${Math.round(left)}px`;
+    this.hoverCardEl.style.top = `${Math.round(top)}px`;
   }
 
   private pinObjectAsRef(obj: CosmicObject): void {
@@ -1449,6 +2629,31 @@ export class ScalingExplorerModal {
   }
 
   private exportCsv(): void {
+    if (this.mode === 'supplementary' && this.suppQuery) {
+      const q = this.suppQuery;
+      const header = ['subhalo_id', q.x_meta.key, q.y_meta.key];
+      if (q.color_meta) header.push(q.color_meta.key);
+      const rows = [header.map(escapeCsvCell).join(',')];
+      for (const p of q.points) {
+        const vals: Array<string | number> = [p.id, p.x, p.y];
+        if (q.color_meta) vals.push(typeof p.color === 'number' && Number.isFinite(p.color) ? p.color : '');
+        rows.push(vals.map(escapeCsvCell).join(','));
+      }
+      const csv = `${rows.join('\n')}\n`;
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cgs_catalog_${q.x_meta.key}_vs_${q.y_meta.key}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      uisfx.play('click');
+      this.opts.onNotify?.('Exported supplementary catalog CSV', `${q.points.length} rows`);
+      return;
+    }
+
     const header = [
       'id',
       'name',
@@ -1497,6 +2702,37 @@ export class ScalingExplorerModal {
   }
 
   private async copyApjLatex(): Promise<void> {
+    if (this.mode === 'supplementary' && this.suppQuery) {
+      const q = this.suppQuery;
+      const lines: string[] = [
+        '\\begin{deluxetable*}{rrrrr}',
+        `\\tablecaption{Binned Median Relation: ${escapeLatex(formatSuppAxisTitle(q.y_meta, q.y_log))} vs. ${escapeLatex(formatSuppAxisTitle(q.x_meta, q.x_log))}}`,
+        '\\tablehead{',
+        `  \\colhead{$X_{\\mathrm{med}}$} & \\colhead{$Y_{\\mathrm{med}}$} & \\colhead{$Y_{16}$} & \\colhead{$Y_{84}$} & \\colhead{$N$} \\\\`,
+        '}',
+        '\\startdata',
+      ];
+      for (const b of q.median_y_binned) {
+        lines.push(
+          `  ${b.x_center.toFixed(3)} & ${b.y_median.toFixed(3)} & ${b.y_p16.toFixed(3)} & ${b.y_p84.toFixed(3)} & ${b.count} \\\\`,
+        );
+      }
+      lines.push('\\enddata');
+      const rTxt = q.pearson_r !== null ? `, Pearson $r = ${q.pearson_r.toFixed(3)}$` : '';
+      const rhoTxt = q.spearman_rho !== null ? `, Spearman $\\rho = ${q.spearman_rho.toFixed(3)}$` : '';
+      lines.push(
+        `\\tablecomments{Cosmic Gas Studio Supplementary Catalog Auto-Joiner ($N = ${q.total_matched}$${rTxt}${rhoTxt}).}`,
+      );
+      lines.push('\\end{deluxetable*}');
+      const ok = await copyTextSafe(`${lines.join('\n')}\n`);
+      uisfx.play(ok ? 'select' : 'click');
+      this.opts.onNotify?.(
+        ok ? 'Copied ApJ LaTeX binned median table' : 'ApJ LaTeX table generated',
+        `${q.median_y_binned.length} bins | ${q.total_matched} rows`,
+      );
+      return;
+    }
+
     const preset = PRESET_MAP[this.presetId];
     const bySuite = new Map<string, CosmicObject[]>();
     for (const pt of this.plottedPoints) {
@@ -1566,12 +2802,19 @@ export class ScalingExplorerModal {
     if (!ctx) return;
 
     ctx.scale(scale, scale);
-    this.renderScene(ctx, outW, outH, true);
+    if (this.mode === 'supplementary') {
+      this.renderSuppScene(ctx, outW, outH, true);
+    } else {
+      this.renderScene(ctx, outW, outH, true);
+    }
 
     const dataUrl = canvas.toDataURL('image/png');
     const a = document.createElement('a');
     a.href = dataUrl;
-    a.download = `cgs_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.png`;
+    a.download =
+      this.mode === 'supplementary' && this.suppQuery
+        ? `cgs_catalog_${this.suppQuery.x_meta.key}_vs_${this.suppQuery.y_meta.key}.png`
+        : `cgs_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();
