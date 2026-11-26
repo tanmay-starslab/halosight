@@ -1,4 +1,5 @@
 import {
+  API_BASE,
   castSightlineRay,
   formatPhysicalLength,
   getPhysicalRayBounds,
@@ -51,6 +52,7 @@ import type {
   IonSpectrum,
   LosProfileSample,
   RadialSightlinePoint,
+  ScaleId,
   SightlineAnomalyFlag,
   SightlineProvenanceCapsule,
   SpectralBand,
@@ -131,6 +133,161 @@ const FACILITIES: FacilitySpec[] = [
   { id: 'hwo', label: 'HWO', band: 'UV', r: 60000, snr: 55, shape: 'diamond', labelDx: 0, labelDy: -18 },
   { id: 'eelt', label: 'E-ELT', band: 'UV', r: 100000, snr: 85, shape: 'square', labelDx: -6, labelDy: -18 },
 ];
+
+interface EmissionScaleConditions {
+  scale: ScaleId;
+  logNh: number;
+  logT: number;
+  logZ: number;
+  pathKpc: number;
+}
+
+const EMISSION_SCALE_CONDITIONS: Record<ScaleId, EmissionScaleConditions> = {
+  ISM: { scale: 'ISM', logNh: -0.5, logT: 4.0, logZ: -0.5, pathKpc: 2 },
+  CGM: { scale: 'CGM', logNh: -2.5, logT: 5.2, logZ: -0.5, pathKpc: 20 },
+  ICM: { scale: 'ICM', logNh: -3.2, logT: 7.0, logZ: -0.5, pathKpc: 200 },
+  IGM: { scale: 'IGM', logNh: -4.5, logT: 5.0, logZ: -0.5, pathKpc: 500 },
+};
+
+interface EmissionStripLineSpec {
+  id: string;
+  short: string;
+  facility: string;
+  limitLogSb: number;
+}
+
+const EMISSION_STRIP_LINES: ReadonlyArray<EmissionStripLineSpec> = [
+  { id: 'Ha_6563', short: 'Hα', facility: 'MUSE', limitLogSb: -19.5 },
+  { id: 'Lya_1216', short: 'Lyα', facility: 'KCWI', limitLogSb: -19.0 },
+  { id: 'OIII_5007', short: '[O III]', facility: 'MUSE', limitLogSb: -19.5 },
+  { id: 'OVI_1032', short: 'O VI', facility: 'Aspera', limitLogSb: -19.0 },
+  { id: 'OVII_21.6', short: 'O VII', facility: 'X-IFU', limitLogSb: -21.5 },
+];
+
+interface CloudyEmissionLineResult {
+  id: string;
+  short: string;
+  label: string;
+  band: string;
+  logEmissivity: number;
+  logSb: number;
+  referenceFacility?: string;
+  facilityLimitLogSb?: number;
+  detectable?: boolean;
+}
+
+interface CloudyEmissivitiesResult {
+  logNh: number;
+  logT: number;
+  logZ: number;
+  pathKpc: number;
+  linesById: Map<string, CloudyEmissionLineResult>;
+  linesByShort: Map<string, CloudyEmissionLineResult>;
+}
+
+const cloudyEmissivitiesCache = new Map<string, CloudyEmissivitiesResult>();
+const cloudyEmissivitiesInFlight = new Map<string, Promise<CloudyEmissivitiesResult | null>>();
+
+function parseCloudyEmissivitiesPayload(
+  raw: unknown,
+  cond: EmissionScaleConditions,
+): CloudyEmissivitiesResult | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const arr = Array.isArray(obj.lines)
+    ? obj.lines
+    : Array.isArray(obj.emissivities)
+      ? obj.emissivities
+      : null;
+  if (!arr || arr.length === 0) return null;
+
+  const linesById = new Map<string, CloudyEmissionLineResult>();
+  const linesByShort = new Map<string, CloudyEmissionLineResult>();
+  for (const item of arr) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const short = typeof rec.short === 'string' && rec.short.trim() ? rec.short.trim() : id;
+    const label = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim() : short;
+    const band = typeof rec.band === 'string' ? rec.band.trim() : '';
+    const logEmissivity = Number(rec.log_emissivity);
+    const logSb = Number(rec.log_sb);
+    if (!id || !Number.isFinite(logEmissivity) || !Number.isFinite(logSb)) continue;
+    const referenceFacility =
+      typeof rec.reference_facility === 'string' && rec.reference_facility.trim()
+        ? rec.reference_facility.trim()
+        : undefined;
+    const facilityLimitNum = Number(rec.facility_limit_log_sb);
+    const facilityLimitLogSb = Number.isFinite(facilityLimitNum) ? facilityLimitNum : undefined;
+    const detectable = typeof rec.detectable === 'boolean' ? rec.detectable : undefined;
+    const parsed: CloudyEmissionLineResult = {
+      id,
+      short,
+      label,
+      band,
+      logEmissivity,
+      logSb,
+      referenceFacility,
+      facilityLimitLogSb,
+      detectable,
+    };
+    linesById.set(id.toLowerCase(), parsed);
+    linesByShort.set(short.toLowerCase(), parsed);
+  }
+  if (linesById.size === 0) return null;
+
+  const parsedLogZ = Number(obj.log_z_sun ?? obj.log_z);
+  return {
+    logNh: Number.isFinite(Number(obj.log_nh)) ? Number(obj.log_nh) : cond.logNh,
+    logT: Number.isFinite(Number(obj.log_t)) ? Number(obj.log_t) : cond.logT,
+    logZ: Number.isFinite(parsedLogZ) ? parsedLogZ : cond.logZ,
+    pathKpc: Number.isFinite(Number(obj.path_kpc)) ? Number(obj.path_kpc) : cond.pathKpc,
+    linesById,
+    linesByShort,
+  };
+}
+
+function getEmissionConditionsCacheKey(cond: EmissionScaleConditions): string {
+  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}`;
+}
+
+async function fetchCloudyEmissivitiesCached(
+  cond: EmissionScaleConditions,
+): Promise<CloudyEmissivitiesResult | null> {
+  const key = getEmissionConditionsCacheKey(cond);
+  const cached = cloudyEmissivitiesCache.get(key);
+  if (cached) return cached;
+
+  const inflight = cloudyEmissivitiesInFlight.get(key);
+  if (inflight) return inflight;
+
+  const qs = new URLSearchParams({
+    log_nh: String(cond.logNh),
+    log_t: String(cond.logT),
+    log_z: String(cond.logZ),
+    path_kpc: String(cond.pathKpc),
+  });
+  const url = `${API_BASE}/api/cloudy/emissivities?${qs.toString()}`;
+  const task = (async (): Promise<CloudyEmissivitiesResult | null> => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const json: unknown = await res.json();
+      const parsed = parseCloudyEmissivitiesPayload(json, cond);
+      if (parsed) {
+        cloudyEmissivitiesCache.set(key, parsed);
+      }
+      return parsed;
+    } catch {
+      return null;
+    } finally {
+      cloudyEmissivitiesInFlight.delete(key);
+    }
+  })();
+
+  cloudyEmissivitiesInFlight.set(key, task);
+  return task;
+}
 
 const IONIZATION_ENERGY_ORDER: ReadonlyArray<string> = [
   'HI',
@@ -1284,6 +1441,127 @@ function ensureObservatoryStyles(): void {
       border-color: var(--border-hairline);
       color: var(--text-muted);
     }
+    .detect-emission-sb-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      padding: 4px 12px;
+      min-height: 28px;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      line-height: 1.25;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+    .detect-emission-sb-strip[hidden] {
+      display: none !important;
+    }
+    .emission-sb-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      flex: 0 1 auto;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+    .emission-sb-title {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: -0.005em;
+      color: var(--text-primary);
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .emission-sb-unit {
+      font-size: 10.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .emission-sb-chips {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+    }
+    .emission-sb-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 5px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      transition: border-color 140ms ease, background-color 140ms ease;
+    }
+    .emission-sb-line {
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+    .emission-sb-val {
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+    .emission-sb-chip.is-detectable {
+      background: rgba(74, 222, 128, 0.12);
+      border-color: rgba(74, 222, 128, 0.42);
+      color: #86efac;
+    }
+    .emission-sb-chip.is-detectable .emission-sb-line {
+      color: #f4f5f7;
+    }
+    .emission-sb-chip.is-detectable .emission-sb-val {
+      color: #86efac;
+      font-weight: 600;
+    }
+    [data-theme='light'] .detect-emission-sb-strip {
+      background: #fafaf7;
+      border-top-color: rgba(17, 19, 24, 0.14);
+      color: #2c313c;
+    }
+    [data-theme='light'] .emission-sb-title {
+      color: #111318;
+    }
+    [data-theme='light'] .emission-sb-unit {
+      color: #363c48;
+    }
+    [data-theme='light'] .emission-sb-chip {
+      background: #f0f0ea;
+      border-color: rgba(17, 19, 24, 0.18);
+      color: #2c313c;
+    }
+    [data-theme='light'] .emission-sb-line {
+      color: #111318;
+    }
+    [data-theme='light'] .emission-sb-val {
+      color: #2c313c;
+    }
+    [data-theme='light'] .emission-sb-chip.is-detectable {
+      background: rgba(21, 128, 61, 0.10);
+      border-color: rgba(21, 128, 61, 0.42);
+      color: #14532d;
+    }
+    [data-theme='light'] .emission-sb-chip.is-detectable .emission-sb-line {
+      color: #111318;
+    }
+    [data-theme='light'] .emission-sb-chip.is-detectable .emission-sb-val {
+      color: #14532d;
+      font-weight: 600;
+    }
     .spectra-view-toggle {
       flex-shrink: 0;
     }
@@ -1695,6 +1973,8 @@ export class SpectraPane {
   private obsInBandCountEl!: HTMLElement;
   private detectIonRailEl!: HTMLElement;
   private detectIonListEl!: HTMLElement;
+  private emissionSbStripEl!: HTMLElement;
+  private emissionSbReqId = 0;
   private spectraObsPresetSelect!: HTMLSelectElement;
   private spectraObsRedshiftInput!: HTMLInputElement;
   private spectraObsRedshiftValEl!: HTMLElement;
@@ -1815,6 +2095,7 @@ export class SpectraPane {
         this.activeHosted = null;
         this.syncProvenance(state);
         this.syncComparisonUi();
+        this.syncEmissionSbStrip(state);
       }
 
       if (changed.has('colorblindSafe')) {
@@ -1833,6 +2114,9 @@ export class SpectraPane {
         this.syncComparisonUi();
         this.syncInspector();
         this.syncDetectabilityIonRail();
+        if (changed.has('theme')) {
+          this.syncEmissionSbStrip(state);
+        }
         this.syncAnalysisView(state);
         if (this.hoverVel === null) {
           this.syncSelectedHighlight();
@@ -2692,6 +2976,15 @@ export class SpectraPane {
         hidden
       ></div>
 
+      <div
+        class="detect-emission-sb-strip"
+        data-emission-sb-strip
+        data-emission-loaded="false"
+        role="region"
+        aria-label="CLOUDY c17.03 Emission Surface Brightness"
+        hidden
+      ></div>
+
       <div class="spectra-footer-caption" data-provenance data-slot="provenance-bar">
         <div class="spectra-footer-left">
           <span class="spectra-footer-provenance" data-slot="provenance-badge">THOR / CLOUDY c17.03 (HF SSD)</span>
@@ -2830,6 +3123,7 @@ export class SpectraPane {
     this.obsInBandCountEl = this.el.querySelector('[data-obs-inband-count]')!;
     this.detectIonRailEl = this.el.querySelector('[data-obs-ion-rail]')!;
     this.detectIonListEl = this.el.querySelector('[data-obs-ion-list]')!;
+    this.emissionSbStripEl = this.el.querySelector('[data-emission-sb-strip]')!;
     this.spectraObsPresetSelect = this.el.querySelector('[data-spectra-obs-preset]')!;
     this.spectraObsRedshiftInput = this.el.querySelector('[data-spectra-obs-redshift]')!;
     this.spectraObsRedshiftValEl = this.el.querySelector('[data-spectra-obs-redshift-val]')!;
@@ -3015,6 +3309,90 @@ export class SpectraPane {
     if (restoredRow) {
       (restoredRow as HTMLElement).focus({ preventScroll: true });
     }
+  }
+
+  private renderEmissionSbStrip(
+    cond: EmissionScaleConditions,
+    data: CloudyEmissivitiesResult | null,
+  ): void {
+    if (!this.emissionSbStripEl) return;
+    this.emissionSbStripEl.dataset.emissionScale = cond.scale;
+    this.emissionSbStripEl.dataset.emissionLoaded = data ? 'true' : 'false';
+
+    const chipsHtml = EMISSION_STRIP_LINES.map((spec) => {
+      const entry =
+        data?.linesById.get(spec.id.toLowerCase()) ??
+        data?.linesByShort.get(spec.short.toLowerCase()) ??
+        null;
+      const logSb = entry ? entry.logSb : Number.NaN;
+      const isFiniteVal = Number.isFinite(logSb);
+      const isNegligible = Boolean(entry && entry.logEmissivity <= -59.5);
+      const facility = entry?.referenceFacility || spec.facility;
+      const limitLogSb = entry?.facilityLimitLogSb ?? spec.limitLogSb;
+      const isDetectable =
+        isFiniteVal &&
+        !isNegligible &&
+        (entry?.detectable !== undefined ? entry.detectable : logSb >= limitLogSb);
+      const valText = !isFiniteVal ? '—' : isNegligible ? '< -30' : logSb.toFixed(1);
+      const titleVal = !isFiniteVal
+        ? 'loading'
+        : isNegligible
+          ? '< -30 (negligible)'
+          : `${logSb.toFixed(2)} erg s⁻¹ cm⁻² arcsec⁻²`;
+      const statusText = isDetectable
+        ? `above ${facility} limit (${limitLogSb.toFixed(1)})`
+        : `${facility} limit ${limitLogSb.toFixed(1)}`;
+      const lineLabel = entry?.label || spec.short;
+      const tooltip = `${lineLabel} (CLOUDY c17.03, ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc) | log₁₀ SB = ${titleVal} | ${statusText}`;
+
+      return `
+        <span
+          class="emission-sb-chip${isDetectable ? ' is-detectable' : ''}"
+          role="listitem"
+          data-emission-chip="${spec.id}"
+          data-emission-facility="${facility.replace(/"/g, '&quot;')}"
+          data-detectable="${isDetectable ? 'true' : 'false'}"
+          data-log-sb="${isFiniteVal ? logSb.toFixed(2) : ''}"
+          title="${tooltip.replace(/"/g, '&quot;')}"
+        >
+          <span class="emission-sb-line">${spec.short}</span>
+          <span class="emission-sb-val mono">${valText}</span>
+        </span>
+      `;
+    }).join('');
+
+    const metaTitle = `CLOUDY c17.03 uniform slab surface brightness (log₁₀ erg s⁻¹ cm⁻² arcsec⁻², ${cond.scale}: log nH=${cond.logNh}, log T=${cond.logT}, log Z=${cond.logZ}, L=${cond.pathKpc} kpc)`;
+    this.emissionSbStripEl.innerHTML = `
+      <div class="emission-sb-meta">
+        <span class="emission-sb-title" title="${metaTitle}">CLOUDY SB</span>
+        <span class="v-sep" aria-hidden="true"></span>
+        <span class="emission-sb-unit mono" title="${metaTitle}">log₁₀ erg s⁻¹ cm⁻² arcsec⁻²</span>
+      </div>
+      <div class="emission-sb-chips" role="list" aria-label="CLOUDY c17.03 emission line surface brightness">${chipsHtml}</div>
+    `;
+  }
+
+  private syncEmissionSbStrip(state?: StudioState): void {
+    if (!this.emissionSbStripEl) return;
+    if (this.viewMode !== 'detectability') {
+      this.emissionSbStripEl.hidden = true;
+      return;
+    }
+
+    this.emissionSbStripEl.hidden = false;
+    const st = state ?? store.get();
+    const scale: ScaleId = st.activeObject?.scale ?? 'CGM';
+    const cond = EMISSION_SCALE_CONDITIONS[scale] ?? EMISSION_SCALE_CONDITIONS.CGM;
+    const cached = cloudyEmissivitiesCache.get(getEmissionConditionsCacheKey(cond)) ?? null;
+
+    this.renderEmissionSbStrip(cond, cached);
+    if (cached) return;
+
+    const reqId = ++this.emissionSbReqId;
+    void fetchCloudyEmissivitiesCached(cond).then((res) => {
+      if (reqId !== this.emissionSbReqId || this.viewMode !== 'detectability') return;
+      this.renderEmissionSbStrip(cond, res);
+    });
   }
 
   private setControlsOpen(open: boolean): void {
@@ -3619,6 +3997,7 @@ export class SpectraPane {
         }
         this.obsControlsEl.hidden = !isDetectability;
         this.detectIonRailEl.hidden = !isDetectability;
+        this.syncEmissionSbStrip(store.get());
         this.provenanceFooterEl.hidden = isAnalysis;
         this.canvas.hidden = isAnalysis;
         this.hoverReadout.hidden = isAnalysis;

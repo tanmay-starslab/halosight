@@ -56,13 +56,15 @@ Chromium:
   - Exact 16-Ion CLOUDY Fractions API & Analysis Publication Export (`cloudy_ion_fractions_api_and_export`: `GET /api/cloudy/ion-fractions?log_nh=-3.8&log_t=5.45&z=0.0` HTTP 200 JSON with 16 ions in `[0, 1]`, open Export Studio `[data-open-export]` on Analysis view -> toggle `[data-export-theme='light']` Light Journal Paper -> non-blank composite 3D + Analysis preview `export_analysis_paper.png` -> close modal cleanly)
   - Wave 19B CLOUDY c17.03 FG11 / c23.01 FG20 Ionization Grid Switcher (`GET /api/cloudy/models`, `[data-cloudy-model]`, Phase Diagram & Covering/Ratios CIE/PIE live updates, 0 overlaps, 0 errors)
   - Wave 19B All-PartType 3D Overlays (`[data-v3d-layer='dm']` NFW DM Halo shells + `[data-v3d-layer='smbh']` central SMBH marker & readout inside left 3D Controls drawer, 0 overlaps, 0 errors)
+  - Wave 22A CLOUDY c17.03 12-Line Emission Emissivities & Surface Brightness API (`cloudy_emissivities_api`: `GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0` HTTP 200 JSON with 12 lines, finite `log_emissivity` & `log_sb`, and `path_kpc=30.0` increasing `log_sb` by `~0.301 dex`)
+  - Wave 22A Detectability CLOUDY c17.03 Emission SB Strip (`detectability_emission_sb_strip`: Detectability tab `[data-emission-sb-strip]` visible with 5 emission chips, 0 middle dots & 0 overlaps in Dark Obsidian `detectability_emission_sb_dark.png` and Light Alabaster WCAG contrast `detectability_emission_sb_light.png`, clean restore to Dark Obsidian + Spectra)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (66 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & CLOUDY c23.01):
+Asserts (68 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer + CLOUDY f_ion Phase Coloring & Fractions API + Wave 19B All-PartType & CLOUDY c23.01 + Wave 22A CLOUDY Emission SB API & Detectability Strip):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -10240,6 +10242,419 @@ def run_suite(args: argparse.Namespace) -> int:
                         )
                     finally:
                         _restore_parttypes_dm_smbh()
+
+                    # Step 67 (Wave 22A): CLOUDY c17.03 12-Line Emission Emissivities & SB API
+                    #          (GET /api/cloudy/emissivities?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc=15.0
+                    #           returns HTTP 200 JSON with 12 lines, finite log_emissivity & log_sb;
+                    #           path_kpc=30.0 increases log_sb by ~log10(2) = 0.301 dex for emitting lines)
+                    def _step_cloudy_emissivities_api() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        def _fetch_emissivities(path_kpc: float) -> tuple[int, float, dict[str, Any]]:
+                            url = (
+                                f"http://127.0.0.1:{args.port}/api/cloudy/emissivities"
+                                f"?log_nh=-1.5&log_t=4.1&log_z=-0.5&path_kpc={path_kpc:.1f}"
+                            )
+                            t0 = time.perf_counter()
+                            with urllib.request.urlopen(url, timeout=10.0) as resp:
+                                status = resp.status
+                                payload = json.loads(resp.read().decode("utf-8"))
+                            dt_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                            return status, dt_ms, payload
+
+                        st15, ms15, p15 = _fetch_emissivities(15.0)
+                        if st15 != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/emissivities (path_kpc=15.0) returned HTTP {st15}"
+                            )
+                        lines15 = (
+                            p15.get("lines")
+                            if isinstance(p15.get("lines"), list)
+                            else p15.get("emissivities")
+                        )
+                        if not isinstance(lines15, list) or len(lines15) != 12:
+                            raise AssertionError(
+                                f"Expected 12 emission lines in /api/cloudy/emissivities (path_kpc=15.0), got: {p15}"
+                            )
+
+                        by_id_15: dict[str, dict[str, float]] = {}
+                        for entry in lines15:
+                            lid = entry.get("id")
+                            le = entry.get("log_emissivity")
+                            lsb = entry.get("log_sb")
+                            if not isinstance(lid, str) or not lid:
+                                raise AssertionError(f"Invalid line id in /api/cloudy/emissivities: {entry}")
+                            if not isinstance(le, (int, float)) or not math.isfinite(float(le)):
+                                raise AssertionError(f"Non-finite log_emissivity for {lid}: {entry}")
+                            if not isinstance(lsb, (int, float)) or not math.isfinite(float(lsb)):
+                                raise AssertionError(f"Non-finite log_sb for {lid}: {entry}")
+                            by_id_15[lid] = {"log_emissivity": float(le), "log_sb": float(lsb)}
+
+                        st30, ms30, p30 = _fetch_emissivities(30.0)
+                        if st30 != 200:
+                            raise AssertionError(
+                                f"GET /api/cloudy/emissivities (path_kpc=30.0) returned HTTP {st30}"
+                            )
+                        lines30 = (
+                            p30.get("lines")
+                            if isinstance(p30.get("lines"), list)
+                            else p30.get("emissivities")
+                        )
+                        if not isinstance(lines30, list) or len(lines30) != 12:
+                            raise AssertionError(
+                                f"Expected 12 emission lines in /api/cloudy/emissivities (path_kpc=30.0), got: {p30}"
+                            )
+
+                        expected_delta = math.log10(2.0)  # ~0.30103 dex
+                        deltas: dict[str, float] = {}
+                        for entry in lines30:
+                            lid = entry.get("id")
+                            le30 = entry.get("log_emissivity")
+                            lsb30 = entry.get("log_sb")
+                            if not isinstance(lid, str) or lid not in by_id_15:
+                                raise AssertionError(f"Line id mismatch at path_kpc=30.0: {entry}")
+                            if not isinstance(le30, (int, float)) or not math.isfinite(float(le30)):
+                                raise AssertionError(f"Non-finite log_emissivity at path_kpc=30.0 for {lid}: {entry}")
+                            if not isinstance(lsb30, (int, float)) or not math.isfinite(float(lsb30)):
+                                raise AssertionError(f"Non-finite log_sb at path_kpc=30.0 for {lid}: {entry}")
+                            # Verify exact path-length scaling (+log10(2) ~ 0.301 dex) for all non-negligible lines
+                            if by_id_15[lid]["log_emissivity"] > -59.0:
+                                delta = float(lsb30) - by_id_15[lid]["log_sb"]
+                                deltas[lid] = round(delta, 4)
+                                if abs(delta - expected_delta) > 0.015:
+                                    raise AssertionError(
+                                        f"Line {lid} path_kpc 15->30 log_sb delta={delta:.4f} dex, "
+                                        f"expected ~{expected_delta:.4f} dex (+/- 0.015)"
+                                    )
+
+                        if len(deltas) < 3 or "Ha_6563" not in deltas or "Lya_1216" not in deltas:
+                            raise AssertionError(
+                                f"Expected >= 3 emitting lines (including Ha_6563 and Lya_1216) to scale by +0.301 dex, got {deltas}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"cloudy_emissivities_api triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "status_15": st15,
+                            "status_30": st30,
+                            "latency_15_ms": ms15,
+                            "latency_30_ms": ms30,
+                            "line_count": len(lines15),
+                            "ha_log_sb_15": round(by_id_15["Ha_6563"]["log_sb"], 3),
+                            "lya_log_sb_15": round(by_id_15["Lya_1216"]["log_sb"], 3),
+                            "scaled_deltas_dex": deltas,
+                            "expected_delta_dex": round(expected_delta, 4),
+                        }
+
+                    record_step(
+                        "cloudy_emissivities_api",
+                        _step_cloudy_emissivities_api,
+                        page_ref=page,
+                        check_overlaps=False,
+                    )
+
+                    # Step 68 (Wave 22A): Detectability CLOUDY c17.03 Emission SB Readout Strip
+                    #          (Switch to Detectability tab -> verify [data-emission-sb-strip] visible
+                    #           with 5 emission chips, 0 middle dots, 0 overlaps in Dark Obsidian
+                    #           (detectability_emission_sb_dark.png) -> verify Light Alabaster WCAG
+                    #           contrast & 0 overlaps (detectability_emission_sb_light.png) -> restore
+                    #           Dark Obsidian + Spectra view cleanly)
+                    def _inspect_emission_sb_strip(expect_light: bool) -> dict[str, Any]:
+                        return page.evaluate(
+                            """(expectLight) => {
+                                const parseRgb = (str) => {
+                                    const m = String(str || '').match(/rgba?\\(\\s*([\\d.]+)\\s*,\\s*([\\d.]+)\\s*,\\s*([\\d.]+)(?:\\s*,\\s*([\\d.]+))?\\s*\\)/i);
+                                    if (!m) return null;
+                                    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: m[4] === undefined ? 1 : Number(m[4]) };
+                                };
+                                const blendOver = (fg, bg) => {
+                                    const a = Math.max(0, Math.min(1, fg.a));
+                                    return {
+                                        r: fg.r * a + bg.r * (1 - a),
+                                        g: fg.g * a + bg.g * (1 - a),
+                                        b: fg.b * a + bg.b * (1 - a),
+                                        a: 1,
+                                    };
+                                };
+                                const resolveEffectiveBg = (el) => {
+                                    const layers = [];
+                                    let cur = el;
+                                    while (cur) {
+                                        const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                                        if (rgb && rgb.a > 0.01) {
+                                            layers.push(rgb);
+                                            if (rgb.a >= 0.99) break;
+                                        }
+                                        cur = cur.parentElement;
+                                    }
+                                    let acc = expectLight ? { r: 243, g: 243, b: 239, a: 1 } : { r: 9, g: 10, b: 13, a: 1 };
+                                    for (let i = layers.length - 1; i >= 0; i--) {
+                                        acc = blendOver(layers[i], acc);
+                                    }
+                                    return acc;
+                                };
+                                const relLum = (r, g, b) => {
+                                    const lin = (v) => {
+                                        const s = v / 255;
+                                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                                    };
+                                    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+                                };
+                                const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+
+                                const strip = document.querySelector('[data-emission-sb-strip]');
+                                if (!strip || strip.hidden) return { ok: false, reason: 'missing-or-hidden-strip' };
+                                const cs = getComputedStyle(strip);
+                                const sr = strip.getBoundingClientRect();
+                                if (cs.display === 'none' || cs.visibility === 'hidden' || sr.width < 120 || sr.height < 18) {
+                                    return { ok: false, reason: 'collapsed-strip', width: sr.width, height: sr.height };
+                                }
+
+                                const chips = Array.from(strip.querySelectorAll('[data-emission-chip]'));
+                                const chipInfo = [];
+                                const chipRects = [];
+                                let minChipContrast = 999;
+                                for (const ch of chips) {
+                                    const r = ch.getBoundingClientRect();
+                                    const lineEl = ch.querySelector('.emission-sb-line');
+                                    const valEl = ch.querySelector('.emission-sb-val');
+                                    const chBg = resolveEffectiveBg(ch);
+                                    const chBgLum = relLum(chBg.r, chBg.g, chBg.b);
+                                    const lineFg = parseRgb(getComputedStyle(lineEl || ch).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                    const valFg = parseRgb(getComputedStyle(valEl || ch).color) || lineFg;
+                                    const lineCr = contrastRatio(chBgLum, relLum(lineFg.r, lineFg.g, lineFg.b));
+                                    const valCr = contrastRatio(chBgLum, relLum(valFg.r, valFg.g, valFg.b));
+                                    minChipContrast = Math.min(minChipContrast, lineCr, valCr);
+                                    chipRects.push(r);
+                                    chipInfo.push({
+                                        id: ch.getAttribute('data-emission-chip'),
+                                        line: (lineEl?.textContent || '').trim(),
+                                        val: (valEl?.textContent || '').trim(),
+                                        logSb: ch.getAttribute('data-log-sb'),
+                                        detectable: ch.getAttribute('data-detectable') === 'true',
+                                        width: Math.round(r.width),
+                                        height: Math.round(r.height),
+                                        lineContrast: +lineCr.toFixed(2),
+                                        valContrast: +valCr.toFixed(2),
+                                    });
+                                }
+
+                                let chipOverlaps = 0;
+                                for (let i = 0; i < chipRects.length; i++) {
+                                    for (let j = i + 1; j < chipRects.length; j++) {
+                                        const a = chipRects[i], b = chipRects[j];
+                                        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1.5 &&
+                                            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1.5) {
+                                            chipOverlaps++;
+                                        }
+                                    }
+                                }
+
+                                // Verify strip does not overlap canvas-wrap or footer
+                                const canvasWrap = document.querySelector('.spectra-canvas-wrap');
+                                const footer = document.querySelector('.spectra-footer-caption');
+                                const overlapsBox = (other) => {
+                                    if (!other || other.hidden) return false;
+                                    const r = other.getBoundingClientRect();
+                                    if (r.width < 2 || r.height < 2) return false;
+                                    return (Math.min(sr.right, r.right) - Math.max(sr.left, r.left) > 1.5) &&
+                                           (Math.min(sr.bottom, r.bottom) - Math.max(sr.top, r.top) > 1.5);
+                                };
+                                const overlapsCanvasWrap = overlapsBox(canvasWrap);
+                                const overlapsFooter = overlapsBox(footer);
+
+                                const stripBg = resolveEffectiveBg(strip);
+                                const stripBgLum = relLum(stripBg.r, stripBg.g, stripBg.b);
+                                const titleEl = strip.querySelector('.emission-sb-title') || strip;
+                                const titleFg = parseRgb(getComputedStyle(titleEl).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                const titleContrast = contrastRatio(stripBgLum, relLum(titleFg.r, titleFg.g, titleFg.b));
+
+                                const stripText = strip.innerText || '';
+                                const rootText = (document.querySelector('.spectra-root')?.innerText || '');
+                                const stripDots = (stripText.match(/[\\u00b7\\u2022]/g) || []).length;
+                                const rootMiddleDots = (rootText.match(/\\u00b7/g) || []).length;
+
+                                const contrastOk = expectLight
+                                    ? (stripBgLum > 0.65 && titleContrast >= 4.5 && minChipContrast >= 4.5)
+                                    : (stripBgLum < 0.25 && titleContrast >= 4.5 && minChipContrast >= 4.5);
+
+                                return {
+                                    ok: (
+                                        strip.getAttribute('data-emission-loaded') === 'true' &&
+                                        chipInfo.length === 5 &&
+                                        chipInfo.every((c) => c.width > 20 && c.height > 12 && c.val && c.val !== '—') &&
+                                        chipOverlaps === 0 &&
+                                        !overlapsCanvasWrap &&
+                                        !overlapsFooter &&
+                                        stripDots === 0 &&
+                                        rootMiddleDots === 0 &&
+                                        contrastOk
+                                    ),
+                                    loaded: strip.getAttribute('data-emission-loaded'),
+                                    scale: strip.getAttribute('data-emission-scale'),
+                                    stripRect: { width: Math.round(sr.width), height: Math.round(sr.height) },
+                                    stripBgLum: +stripBgLum.toFixed(3),
+                                    titleContrast: +titleContrast.toFixed(2),
+                                    minChipContrast: +minChipContrast.toFixed(2),
+                                    chipCount: chipInfo.length,
+                                    chips: chipInfo,
+                                    chipOverlaps,
+                                    overlapsCanvasWrap,
+                                    overlapsFooter,
+                                    stripDots,
+                                    rootMiddleDots,
+                                };
+                            }""",
+                            expect_light,
+                        )
+
+                    def _step_detectability_emission_sb_strip() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+
+                        split_btn = page.locator("[data-layout='split']").first
+                        if split_btn.count() > 0 and split_btn.is_visible():
+                            if "active" not in (split_btn.get_attribute("class") or ""):
+                                split_btn.click()
+                                page.wait_for_timeout(250)
+
+                        det_btn = page.locator("[data-view='detectability']").first
+                        det_btn.wait_for(state="visible", timeout=10000)
+                        det_btn.click()
+                        page.wait_for_timeout(350)
+
+                        strip_loc = page.locator("[data-emission-sb-strip]").first
+                        strip_loc.wait_for(state="visible", timeout=10000)
+                        page.wait_for_function(
+                            """() => {
+                                const el = document.querySelector('[data-emission-sb-strip]');
+                                return Boolean(el && !el.hidden && el.getAttribute('data-emission-loaded') === 'true');
+                            }""",
+                            timeout=12000,
+                        )
+                        wait_for_spectra_canvas(page, timeout_ms=10000)
+                        page.wait_for_timeout(250)
+
+                        dark_info = _inspect_emission_sb_strip(expect_light=False)
+                        if not dark_info.get("ok"):
+                            raise AssertionError(
+                                f"detectability_emission_sb_strip failed Dark Obsidian checks: {dark_info}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"detectability_emission_sb_strip (Dark) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return dark_info
+
+                    def _after_detectability_emission_sb_strip() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(450)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        frame = get_3d_frame(page, timeout_ms=15000)
+                        iframe_theme = frame.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light" or iframe_theme != "light":
+                            raise AssertionError(
+                                f"Light Alabaster theme sync failed in Detectability Emission SB Strip: host={host_theme!r}, iframe={iframe_theme!r}"
+                            )
+
+                        light_info = _inspect_emission_sb_strip(expect_light=True)
+                        if not light_info.get("ok"):
+                            raise AssertionError(
+                                f"detectability_emission_sb_strip failed Light Alabaster WCAG contrast/checks: {light_info}"
+                            )
+
+                        light_overlaps = check_layout_overlaps(page, "detectability_emission_sb_light")
+                        if light_overlaps:
+                            overlap_violations.extend(light_overlaps)
+                            raise AssertionError(
+                                f"Detectability Emission SB Strip (Light) has {len(light_overlaps)} overlap(s): {light_overlaps[:4]}"
+                            )
+
+                        light_shot = out_dir / "detectability_emission_sb_light.png"
+                        page.screenshot(
+                            path=str(light_shot),
+                            full_page=False,
+                            animations="disabled",
+                            timeout=60000,
+                        )
+
+                        # Restore Dark Obsidian + Spectra view cleanly
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian after detectability_emission_sb_strip: {restored_theme!r}"
+                            )
+
+                        spec_btn = page.locator("[data-view='spectra']").first
+                        if spec_btn.count() > 0 and spec_btn.is_visible():
+                            if "active" not in (spec_btn.get_attribute("class") or ""):
+                                spec_btn.click()
+                                page.wait_for_timeout(250)
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"detectability_emission_sb_strip (Light/restore) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "light_screenshot": "detectability_emission_sb_light.png",
+                            "light_info": light_info,
+                            "light_overlap_count": 0,
+                            "restored_theme": restored_theme,
+                            "restored_spectra_view": True,
+                        }
+
+                    try:
+                        record_step(
+                            "detectability_emission_sb_strip",
+                            _step_detectability_emission_sb_strip,
+                            screenshot_name="detectability_emission_sb_dark.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_detectability_emission_sb_strip,
+                        )
+                    finally:
+                        try:
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                page.wait_for_timeout(250)
+                            spec_btn = page.locator("[data-view='spectra']").first
+                            if spec_btn.count() > 0 and spec_btn.is_visible():
+                                if "active" not in (spec_btn.get_attribute("class") or ""):
+                                    spec_btn.click()
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
                 finally:
                     context.close()
                     browser.close()

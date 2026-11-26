@@ -21,7 +21,9 @@ use cgs_core::{
         compare_cubes, estimate_subpixel_shift_2d, CompareMode, SubpixelShift2D,
     },
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
-    emissivity::{CLOUDY_PROVENANCE, EMISSION_LINES},
+    emissivity::{
+        evaluate_all_emissivities, CloudyEmissivitiesResponse, CLOUDY_PROVENANCE, EMISSION_LINES,
+    },
     io::{
         fits_loader::{load_fits_cube, FitsCube3D},
         inspect_path_fast,
@@ -528,6 +530,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/cloudy/ion-fractions",
             get(cloudy_ion_fractions_handler),
         )
+        .route("/api/cloudy/emissivities", get(cloudy_emissivities_handler))
         .route("/api/kinematics/cog", get(kinematics_cog_handler))
         .route("/api/catalogs", get(catalogs_handler))
         .route("/api/ions", get(ions_handler))
@@ -1449,7 +1452,6 @@ async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery>) -> Respo
             .into_response(),
     }
 }
-
 #[derive(Debug, Deserialize)]
 struct CloudyIonFractionsQuery {
     #[serde(default)]
@@ -1509,6 +1511,49 @@ async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFractionsQuery>) 
 
     let res = evaluate_all_ion_fractions(log_nh, log_t, z);
     (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudyEmissivitiesQuery {
+    #[serde(default)]
+    log_nh: Option<String>,
+    #[serde(default)]
+    log_t: Option<String>,
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<String>,
+    #[serde(default)]
+    path_kpc: Option<String>,
+}
+
+async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
+    let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), Some(-2.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), Some(4.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_z = match parse_finite_query_f64("log_z", q.log_z.as_deref(), Some(-0.5)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let path_kpc = match parse_finite_query_f64("path_kpc", q.path_kpc.as_deref(), Some(15.0)) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    if path_kpc <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Query parameter 'path_kpc' must be a positive finite number (> 0), got {path_kpc}"),
+            })),
+        )
+            .into_response();
+    }
+
+    let res = evaluate_all_emissivities(log_nh, log_t, log_z, path_kpc);
+    (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -10593,6 +10638,120 @@ mod tests {
             assert!(
                 err["error"].as_str().unwrap_or("").contains("finite"),
                 "expected descriptive finite-number error for {uri}, got {err}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_defaults_and_explicit_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-valid-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        // 1. Defaults: log_nh=-2.5, log_t=4.5, log_z=-0.5, path_kpc=15.0
+        let resp_default = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_default.status(), StatusCode::OK);
+        let default_body = resp_default.into_body().collect().await.unwrap().to_bytes();
+        let default_data: CloudyEmissivitiesResponse =
+            serde_json::from_slice(&default_body).unwrap();
+        assert!((default_data.log_nh - (-2.5)).abs() < 1e-12);
+        assert!((default_data.log_t - 4.5).abs() < 1e-12);
+        assert!((default_data.log_z_sun - (-0.5)).abs() < 1e-12);
+        assert!((default_data.path_kpc - 15.0).abs() < 1e-12);
+        assert_eq!(default_data.provenance, CLOUDY_PROVENANCE);
+        assert_eq!(default_data.lines.len(), 12);
+        for line in &default_data.lines {
+            assert!(line.log_emissivity.is_finite());
+            assert!(line.log_sb.is_finite());
+            assert!(line.wavelength_a > 0.0);
+            assert!(!line.reference_facility.is_empty());
+            assert_eq!(line.detectable, line.log_sb >= line.facility_limit_log_sb);
+        }
+
+        // 2. Explicit parameters and exact +log10(2) path_kpc doubling check
+        let resp_10 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=10.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_10.status(), StatusCode::OK);
+        let body_10 = resp_10.into_body().collect().await.unwrap().to_bytes();
+        let d10: CloudyEmissivitiesResponse = serde_json::from_slice(&body_10).unwrap();
+        assert!((d10.log_nh - (-2.0)).abs() < 1e-12);
+        assert!((d10.log_t - 4.2).abs() < 1e-12);
+        assert!((d10.log_z_sun - (-0.5)).abs() < 1e-12);
+        assert!((d10.path_kpc - 10.0).abs() < 1e-12);
+        assert_eq!(d10.lines.len(), 12);
+
+        let resp_20 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=20.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_20.status(), StatusCode::OK);
+        let body_20 = resp_20.into_body().collect().await.unwrap().to_bytes();
+        let d20: CloudyEmissivitiesResponse = serde_json::from_slice(&body_20).unwrap();
+        let log10_2 = 2.0_f64.log10();
+        for (l10, l20) in d10.lines.iter().zip(d20.lines.iter()) {
+            assert_eq!(l10.id, l20.id);
+            assert!(((l20.log_sb - l10.log_sb) - log10_2).abs() < 1e-6);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_rejects_invalid_params() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-err-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        for uri in [
+            "/api/cloudy/emissivities?log_nh=NaN&log_t=4.2&log_z=-0.5&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=inf&log_z=-0.5&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-Infinity&path_kpc=10.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=-5.0",
+            "/api/cloudy/emissivities?log_nh=-2.0&log_t=4.2&log_z=-0.5&path_kpc=abc",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 BAD_REQUEST for {uri}"
+            );
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert!(
+                err["error"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected descriptive JSON error for {uri}, got {err}"
             );
         }
 

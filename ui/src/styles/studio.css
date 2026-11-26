@@ -6586,7 +6586,8 @@ input[type='range'].studio-range:focus-visible {
   .spectra-explainer-link,
   #ask-chat-drawer,
   #spectrum-explainer-modal,
-  #spectrum-explainer-modal .explainer-card {
+  #spectrum-explainer-modal .explainer-card,
+  [data-emission-sb-strip] .emission-sb-chip {
     animation: none !important;
     transition-duration: 1ms !important;
   }
@@ -6947,5 +6948,247 @@ input[type='range'].studio-range:focus-visible {
 
   .analysis-root [data-slot='ray-count'] {
     font-size: 11px;
+  }
+}
+
+/* ===== Wave 22A: Detectability CLOUDY c17.03 Emission SB Readout Strip ===== */
+.studio-shell .spectra-root [data-emission-sb-strip] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 4px 10px;
+  min-height: 30px;
+  border-top: 1px solid var(--border-hairline);
+  background: var(--bg-chrome);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 1.25;
+  flex-shrink: 0;
+  overflow: hidden;
+  container-type: inline-size;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip][hidden] {
+  display: none !important;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .v-sep {
+  width: 1px;
+  height: 11px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-title {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-unit {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--glass-specular);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-line {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-val {
+  font-family: var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: #c8ced9;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable {
+  background: rgba(74, 222, 128, 0.13);
+  border-color: rgba(74, 222, 128, 0.44);
+  color: #86efac;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable .emission-sb-line {
+  color: #f4f5f7;
+}
+
+.studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable .emission-sb-val {
+  color: #86efac;
+  font-weight: 600;
+}
+
+/* Light Alabaster theme parity (WCAG AA >= 4.5:1) */
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] {
+  background: #fafaf7;
+  border-top-color: rgba(17, 19, 24, 0.14);
+  color: #2c313c;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .v-sep {
+  background: rgba(17, 19, 24, 0.20);
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-title {
+  color: #111318;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-unit {
+  color: #363c48;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip {
+  background: #f0f0ea;
+  border-color: rgba(17, 19, 24, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  color: #2c313c;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip:hover {
+  border-color: rgba(17, 19, 24, 0.30);
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-line {
+  color: #111318;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-val {
+  color: #2c313c;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable {
+  background: rgba(21, 128, 61, 0.11);
+  border-color: rgba(21, 128, 61, 0.46);
+  color: #14532d;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable .emission-sb-line {
+  color: #111318;
+}
+
+[data-theme='light'] .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip.is-detectable .emission-sb-val {
+  color: #14532d;
+  font-weight: 600;
+}
+
+/* Container-responsive strip: hide long unit suffix in Split view so all 5 chips never clip */
+@container (max-width: 650px) {
+  .studio-shell .spectra-root [data-emission-sb-strip] .v-sep,
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-unit {
+    display: none;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-meta {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+}
+
+@container (max-width: 500px) {
+  .studio-shell .spectra-root [data-emission-sb-strip] {
+    padding: 3px 8px;
+    gap: 5px;
+    min-height: 26px;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-title {
+    font-size: 10.5px;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chips {
+    gap: 3px;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip {
+    height: 19px;
+    padding: 0 4.5px;
+    gap: 3px;
+    font-size: 10px;
+  }
+}
+
+@container (max-width: 440px) {
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-title {
+    font-size: 9.5px;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chips {
+    gap: 2px;
+  }
+
+  .studio-shell .spectra-root [data-emission-sb-strip] .emission-sb-chip {
+    height: 18px;
+    padding: 0 3.5px;
+    gap: 2px;
+    font-size: 9.5px;
+  }
+}
+
+/* Compact desktop viewport padding */
+@media (max-width: 1180px) {
+  .studio-shell .spectra-root [data-emission-sb-strip] {
+    padding: 3px 6px;
+    gap: 4px;
+    min-height: 26px;
   }
 }
