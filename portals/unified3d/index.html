@@ -5275,6 +5275,130 @@ function applySubsetMask3D(msg) {
   rebuildSubset3DVisuals();
 }
 
+const adaptiveLodState = {
+  wireframeEnabled: false,
+  progressiveStreaming: true,
+  refinementMode: "simulation_driven",
+  vramBudgetMb: 256,
+  beerLambertStepRefKpc: 1.0,
+  domainHalfSizeKpc: 200,
+  bricks: [],
+  focusHotspot: null,
+};
+let svoWireframeGroup = null;
+
+function disposeSvoWireframe3D() {
+  if (!svoWireframeGroup) return;
+  while (svoWireframeGroup.children.length > 0) {
+    const ch = svoWireframeGroup.children[0];
+    svoWireframeGroup.remove(ch);
+    ch.geometry?.dispose?.();
+    ch.material?.dispose?.();
+  }
+  svoWireframeGroup.visible = false;
+}
+
+function rebuildSvoWireframe3D() {
+  if (!viewer || !viewer.scene || !viewer.THREE) return;
+  const T = viewer.THREE;
+  if (!svoWireframeGroup) {
+    svoWireframeGroup = new T.Group();
+    svoWireframeGroup.name = "cgs-svo-wireframe";
+    svoWireframeGroup.renderOrder = 7;
+    viewer.scene.add(svoWireframeGroup);
+  }
+  disposeSvoWireframe3D();
+
+  if (!adaptiveLodState.wireframeEnabled || !Array.isArray(adaptiveLodState.bricks) || adaptiveLodState.bricks.length === 0) {
+    viewer.render?.();
+    return;
+  }
+
+  const stageHalf = Number(viewer.halfExtent) || Number(app.halfKpc) || 200;
+  const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || stageHalf);
+  const scaleK = stageHalf / domHalf;
+  const depthHex = [0x64748b, 0x22d3ee, 0x38bdf8, 0xfbbf24, 0xf43f5e, 0xc084fc];
+  const byDepth = new Map();
+
+  for (const b of adaptiveLodState.bricks) {
+    if (!b || !Array.isArray(b.center_kpc) || b.center_kpc.length !== 3) continue;
+    const d = Math.max(0, Math.min(depthHex.length - 1, Number(b.depth) || 0));
+    let arr = byDepth.get(d);
+    if (!arr) {
+      arr = [];
+      byDepth.set(d, arr);
+    }
+    const cx = Number(b.center_kpc[0]) * scaleK;
+    const cy = Number(b.center_kpc[1]) * scaleK;
+    const cz = Number(b.center_kpc[2]) * scaleK;
+    const h = Math.max(0.5, Number(b.half_size_kpc) * scaleK);
+    const x0 = cx - h, x1 = cx + h;
+    const y0 = cy - h, y1 = cy + h;
+    const z0 = cz - h, z1 = cz + h;
+    // 12 edges of the octree brick AABB
+    arr.push(
+      x0, y0, z0, x1, y0, z0,  x1, y0, z0, x1, y1, z0,  x1, y1, z0, x0, y1, z0,  x0, y1, z0, x0, y0, z0,
+      x0, y0, z1, x1, y0, z1,  x1, y0, z1, x1, y1, z1,  x1, y1, z1, x0, y1, z1,  x0, y1, z1, x0, y0, z1,
+      x0, y0, z0, x0, y0, z1,  x1, y0, z0, x1, y0, z1,  x1, y1, z0, x1, y1, z1,  x0, y1, z0, x0, y1, z1,
+    );
+  }
+
+  for (const [d, coords] of byDepth.entries()) {
+    if (coords.length === 0) continue;
+    const geo = new T.BufferGeometry();
+    geo.setAttribute("position", new T.Float32BufferAttribute(coords, 3));
+    const mat = new T.LineBasicMaterial({
+      color: depthHex[d],
+      transparent: true,
+      opacity: d >= 3 ? 0.58 : 0.28,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const segs = new T.LineSegments(geo, mat);
+    segs.renderOrder = 7;
+    segs.frustumCulled = false;
+    svoWireframeGroup.add(segs);
+  }
+
+  const fh = adaptiveLodState.focusHotspot;
+  if (fh && Array.isArray(fh.center_kpc) && fh.center_kpc.length === 3) {
+    const hs = Math.max(1.5, Number(fh.half_size_kpc) * scaleK * 2.15);
+    const fGeo = new T.EdgesGeometry(new T.BoxGeometry(hs, hs, hs));
+    const fMat = new T.LineBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.92,
+      depthTest: false,
+      depthWrite: false,
+    });
+    const fBox = new T.LineSegments(fGeo, fMat);
+    fBox.position.set(
+      Number(fh.center_kpc[0]) * scaleK,
+      Number(fh.center_kpc[1]) * scaleK,
+      Number(fh.center_kpc[2]) * scaleK,
+    );
+    fBox.renderOrder = 8;
+    fBox.frustumCulled = false;
+    svoWireframeGroup.add(fBox);
+  }
+
+  svoWireframeGroup.visible = true;
+  viewer.render?.();
+}
+
+function applyAdaptiveLod3D(msg) {
+  if (!msg || typeof msg !== "object") return;
+  adaptiveLodState.wireframeEnabled = Boolean(msg.wireframeEnabled);
+  adaptiveLodState.progressiveStreaming = msg.progressiveStreaming !== false;
+  adaptiveLodState.refinementMode = msg.refinementMode === "origin_pinned" ? "origin_pinned" : "simulation_driven";
+  adaptiveLodState.vramBudgetMb = Number(msg.vramBudgetMb) || 256;
+  adaptiveLodState.beerLambertStepRefKpc = Number(msg.beerLambertStepRefKpc) || 1.0;
+  adaptiveLodState.domainHalfSizeKpc = Number(msg.domainHalfSizeKpc) || Number(app.halfKpc) || 200;
+  adaptiveLodState.bricks = Array.isArray(msg.bricks) ? msg.bricks : [];
+  adaptiveLodState.focusHotspot = msg.focusHotspot || null;
+  rebuildSvoWireframe3D();
+}
+
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
   if (!layersCard) return;
@@ -7984,6 +8108,8 @@ window.addEventListener("message", (ev) => {
     setDopplerRayProfile(msg);
   } else if (msg.type === "cgs-set-subset-mask") {
     applySubsetMask3D(msg);
+  } else if (msg.type === "cgs:set-adaptive-lod") {
+    applyAdaptiveLod3D(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {

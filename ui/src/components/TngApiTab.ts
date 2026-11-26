@@ -1,5 +1,8 @@
 import {
+  batchFetchTngCutouts,
   cleanTngApiKey,
+  deleteTngCacheEntry,
+  fetchTngCache,
   fetchTngCutout,
   fetchTngSimulations,
   fetchTngTree,
@@ -11,6 +14,7 @@ import {
   subscribeTngSessionApiKey,
   verifyTngApiKey,
   type CachedTngCutout,
+  type TngCutoutProfile,
   type TngFetchCutoutResponse,
   type TngRedshiftPreset,
   type TngSearchCategory,
@@ -329,6 +333,30 @@ function formatNumericValue(val: unknown, kind?: string): string {
   return String(val);
 }
 
+const CUTOUT_PROFILE_HINTS: Record<TngCutoutProfile, string> = {
+  cgm_minimal:
+    '8 core gas fields (Coordinates, Density, InternalEnergy, ElectronAbundance, Masses, Velocities, GFM_Metallicity, SFR) | ~4x smaller cutouts, avoids EU 504 timeouts.',
+  mhd_metals:
+    'CGM Minimal + MagneticField + GFM_Metals (10 gas fields) | MHD topology & multi-element abundances without stellar/DM overhead.',
+  standard:
+    'Gas + Stars + Black Holes (PartType0/4/5) | Full multi-component rendering & stellar light.',
+  gas_only:
+    'All standard gas fields + MagneticField + NeutralHydrogenAbundance (no stars or DM).',
+  full:
+    'All Gas + Stars + BH + Dark Matter fields | Largest download; may take longer on massive TNG50-1 halos.',
+};
+
+interface BatchQueueEntry {
+  subhaloId: number;
+  sim: string;
+  snap: number;
+  status: 'queued' | 'fetching' | 'cached' | 'downloaded' | 'error';
+  bytes: number;
+  cutoutPath?: string;
+  sha256Short?: string;
+  error?: string;
+}
+
 function presetBadgeMeta(
   preset: string | null | undefined,
   sim: string,
@@ -337,6 +365,12 @@ function presetBadgeMeta(
   const isDark = sim.endsWith('-Dark');
   if (isDark || preset === 'dark') {
     return { label: 'Dark Matter', cls: '', isGasOnly: false };
+  }
+  if (preset === 'cgm_minimal') {
+    return { label: 'CGM Minimal', cls: 'is-minimal', isGasOnly: true };
+  }
+  if (preset === 'mhd_metals') {
+    return { label: 'MHD + Metals', cls: 'is-mhd', isGasOnly: true };
   }
   if (preset === 'gas_only' || hasStars === false) {
     return { label: 'Gas Only', cls: 'is-gas-only', isGasOnly: true };
@@ -370,11 +404,24 @@ export class TngApiTab {
 
   private subhaloIdInput!: HTMLInputElement;
   private fieldsPresetSelect!: HTMLSelectElement;
+  private profileHintEl!: HTMLElement;
   private fetchOpenBtn!: HTMLButtonElement;
   private fetchTreeBtn!: HTMLButtonElement;
   private statusBoxEl!: HTMLElement;
   private statusTextEl!: HTMLElement;
   private progressBarEl!: HTMLElement;
+
+  // Batch Queue refs
+  private batchIdsInput!: HTMLInputElement;
+  private batchAddBtn!: HTMLButtonElement;
+  private batchRunBtn!: HTMLButtonElement;
+  private batchClearBtn!: HTMLButtonElement;
+  private batchSummaryEl!: HTMLElement;
+  private batchProgressWrapEl!: HTMLElement;
+  private batchProgressFillEl!: HTMLElement;
+  private batchListEl!: HTMLElement;
+  private batchQueue: BatchQueueEntry[] = [];
+  private cachedTotalBytes = 0;
 
   // Multi-Category Search Builder refs
   private presetsStripEl!: HTMLElement;
@@ -453,6 +500,16 @@ export class TngApiTab {
       }
       this.hasServerKey = Boolean(data.has_server_key);
       this.cachedCutouts = Array.isArray(data.cached_cutouts) ? data.cached_cutouts : [];
+      this.cachedTotalBytes = this.cachedCutouts.reduce((acc, c) => acc + (c.size_bytes || 0), 0);
+      try {
+        const cacheInfo = await fetchTngCache();
+        if (Array.isArray(cacheInfo.cached_cutouts)) {
+          this.cachedCutouts = cacheInfo.cached_cutouts;
+          this.cachedTotalBytes = cacheInfo.total_bytes ?? this.cachedTotalBytes;
+        }
+      } catch {
+        // Fallback to cached_cutouts from /api/tng/simulations
+      }
       this.metadataLoaded = true;
       this.populateSimulationsSelect();
       this.populatePresetsSelect();
@@ -585,11 +642,13 @@ export class TngApiTab {
             />
           </label>
           <label class="tng-field tng-preset-field">
-            <span class="tng-label">Fields</span>
-            <select class="studio-select tng-select" data-slot="tng-fields-preset" aria-label="Cutout particle fields preset">
-              <option value="standard" selected>Standard (Gas + Stars + BH)</option>
-              <option value="gas_only">Gas Only (CGM / ICM Fast)</option>
-              <option value="full">Full Cutout (All + DM)</option>
+            <span class="tng-label">Cutout Field Profile</span>
+            <select class="studio-select tng-select" data-slot="tng-fields-preset" aria-label="Cutout field subset profile">
+              <option value="cgm_minimal" selected>CGM Minimal (Fast, ~4x smaller)</option>
+              <option value="mhd_metals">MHD + Metals (B-field + GFM_Metals)</option>
+              <option value="standard">Standard (Gas + Stars + BH)</option>
+              <option value="gas_only">Gas Only (All Gas + MHD)</option>
+              <option value="full">Full All Fields (Gas + Stars + BH + DM)</option>
             </select>
           </label>
           <div class="tng-direct-actions">
@@ -603,11 +662,41 @@ export class TngApiTab {
           </div>
         </div>
 
+        <div class="tng-profile-hint mono" data-slot="tng-profile-hint">${escapeHtml(CUTOUT_PROFILE_HINTS.cgm_minimal)}</div>
+
         <div class="tng-status-box" data-slot="tng-status-box" hidden>
           <div class="tng-status-text mono" data-slot="tng-status-text"></div>
           <div class="tng-progress-track" data-slot="tng-progress-bar" hidden>
             <div class="tng-progress-fill"></div>
           </div>
+        </div>
+      </div>
+
+      <div class="tng-section-card tng-batch-card" data-slot="tng-batch-panel">
+        <div class="tng-card-head">
+          <span class="tng-card-title">Multi-Subhalo Batch Cutout Queue</span>
+          <span class="tng-card-sub mono" data-slot="tng-batch-summary">0 queued | Sequential rate-safe prefetch</span>
+        </div>
+        <div class="tng-batch-controls">
+          <input
+            type="text"
+            class="studio-input mono tng-input tng-batch-input"
+            data-slot="tng-batch-ids"
+            placeholder="Subhalo IDs (comma-separated, e.g. 488530, 590218, 472) or check search rows below"
+            aria-label="Comma-separated Subhalo IDs for batch download"
+          />
+          <button type="button" class="mini-pill-btn" data-action="tng-batch-add">+ Queue IDs</button>
+          <button type="button" class="primary-btn tng-batch-run-btn" data-action="tng-batch-run" disabled>
+            ${iconSvg('download', 12)}
+            <span>Fetch Batch (0)</span>
+          </button>
+          <button type="button" class="mini-pill-btn" data-action="tng-batch-clear" disabled>Clear</button>
+        </div>
+        <div class="tng-batch-progress" data-slot="tng-batch-progress" hidden>
+          <div class="tng-batch-progress-fill" data-slot="tng-batch-progress-fill"></div>
+        </div>
+        <div class="tng-batch-list" data-slot="tng-batch-list">
+          <div class="tng-cached-empty">Queue multiple subhalos here (or select rows from Search Catalog) to prefetch cutouts sequentially using the selected Cutout Field Profile.</div>
         </div>
       </div>
 
@@ -717,11 +806,21 @@ export class TngApiTab {
 
     this.subhaloIdInput = this.el.querySelector('[data-slot="tng-subhalo-id"]')!;
     this.fieldsPresetSelect = this.el.querySelector('[data-slot="tng-fields-preset"]')!;
+    this.profileHintEl = this.el.querySelector('[data-slot="tng-profile-hint"]')!;
     this.fetchOpenBtn = this.el.querySelector('[data-action="tng-fetch-open"]')!;
     this.fetchTreeBtn = this.el.querySelector('[data-action="tng-fetch-tree"]')!;
     this.statusBoxEl = this.el.querySelector('[data-slot="tng-status-box"]')!;
     this.statusTextEl = this.el.querySelector('[data-slot="tng-status-text"]')!;
     this.progressBarEl = this.el.querySelector('[data-slot="tng-progress-bar"]')!;
+
+    this.batchIdsInput = this.el.querySelector('[data-slot="tng-batch-ids"]')!;
+    this.batchAddBtn = this.el.querySelector('[data-action="tng-batch-add"]')!;
+    this.batchRunBtn = this.el.querySelector('[data-action="tng-batch-run"]')!;
+    this.batchClearBtn = this.el.querySelector('[data-action="tng-batch-clear"]')!;
+    this.batchSummaryEl = this.el.querySelector('[data-slot="tng-batch-summary"]')!;
+    this.batchProgressWrapEl = this.el.querySelector('[data-slot="tng-batch-progress"]')!;
+    this.batchProgressFillEl = this.el.querySelector('[data-slot="tng-batch-progress-fill"]')!;
+    this.batchListEl = this.el.querySelector('[data-slot="tng-batch-list"]')!;
 
     this.presetsStripEl = this.el.querySelector('[data-slot="tng-presets-strip"]')!;
     this.builderBarEl = this.el.querySelector('[data-slot="tng-builder-bar"]')!;
@@ -912,6 +1011,34 @@ export class TngApiTab {
       if (this.busy || this.pageOffset + this.searchRows.length >= this.totalCount) return;
       uisfx.play('click');
       void this.runSearch(this.pageOffset + this.pageLimit);
+    });
+
+    this.fieldsPresetSelect.addEventListener('change', () => {
+      const p = (this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile;
+      this.profileHintEl.textContent = CUTOUT_PROFILE_HINTS[p] ?? CUTOUT_PROFILE_HINTS.cgm_minimal;
+    });
+
+    this.batchAddBtn.addEventListener('click', () => {
+      uisfx.play('click');
+      this.enqueueBatchIdsFromInput();
+    });
+    this.batchIdsInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        this.enqueueBatchIdsFromInput();
+      }
+    });
+    this.batchRunBtn.addEventListener('click', () => {
+      uisfx.play('select');
+      void this.runBatchQueue();
+    });
+    this.batchClearBtn.addEventListener('click', () => {
+      if (this.busy) return;
+      uisfx.play('click');
+      this.batchQueue = [];
+      this.batchProgressWrapEl.hidden = true;
+      this.renderBatchQueue();
+      if (this.searchRows.length > 0) this.renderSearchRows();
     });
 
     this.el.querySelector('[data-action="tng-refresh-cache"]')?.addEventListener('click', () => {
@@ -1248,6 +1375,7 @@ export class TngApiTab {
 
   private getActiveColumns(): Array<{ id: string; html: string }> {
     const cols: Array<{ id: string; html: string }> = [
+      { id: 'select', html: 'Batch' },
       { id: 'id', html: 'SubhaloID' },
       { id: 'log_mstar', html: formatSubfindLabelHtml('log M*') },
       { id: 'sfr', html: 'SFR' },
@@ -1347,6 +1475,9 @@ export class TngApiTab {
     this.fetchTreeBtn.disabled = busy;
     this.searchBtn.disabled = busy;
     this.verifyKeyBtn.disabled = busy;
+    this.batchAddBtn.disabled = busy;
+    this.batchRunBtn.disabled = busy || this.batchQueue.length === 0;
+    this.batchClearBtn.disabled = busy || this.batchQueue.length === 0;
     this.prevPageBtn.disabled = busy || this.pageOffset <= 0;
     this.nextPageBtn.disabled = busy || this.pageOffset + this.searchRows.length >= this.totalCount;
   }
@@ -1509,6 +1640,12 @@ export class TngApiTab {
 
       const cellsHtml = cols
         .map((col) => {
+          if (col.id === 'select') {
+            const checked = this.batchQueue.some(
+              (b) => b.subhaloId === row.id && b.sim === row.sim && b.snap === row.snap,
+            );
+            return `<td class="tng-col-chk"><input type="checkbox" class="tng-batch-chk" data-action="tng-row-batch-chk" ${checked ? 'checked' : ''} aria-label="Queue Subhalo ${row.id} for batch download" /></td>`;
+          }
           if (col.id === 'id') {
             return `<td class="mono tng-id-cell">${row.id}</td>`;
           }
@@ -1570,6 +1707,13 @@ export class TngApiTab {
         .join('');
 
       tr.innerHTML = cellsHtml;
+      tr.querySelector<HTMLInputElement>('[data-action="tng-row-batch-chk"]')?.addEventListener(
+        'change',
+        (ev) => {
+          const chk = ev.currentTarget as HTMLInputElement;
+          this.toggleBatchSubhalo(row.sim, row.snap, row.id, chk.checked);
+        },
+      );
       tr.querySelector<HTMLButtonElement>('[data-action="tng-row-open"]')?.addEventListener(
         'click',
         () => {
@@ -1584,23 +1728,231 @@ export class TngApiTab {
     this.searchTableBodyEl.appendChild(frag);
   }
 
+  private enqueueBatchIdsFromInput(): void {
+    const raw = this.batchIdsInput.value.trim();
+    if (!raw) return;
+    const sim = this.getSelectedSim();
+    const snap = this.getSelectedSnap();
+    const tokens = raw.split(/[\s,;]+/).filter(Boolean);
+    let added = 0;
+    for (const tok of tokens) {
+      const id = Number(tok);
+      if (!Number.isInteger(id) || id < 0 || id > 100_000_000) continue;
+      if (this.batchQueue.length >= 20) break;
+      if (!this.batchQueue.some((b) => b.sim === sim && b.snap === snap && b.subhaloId === id)) {
+        this.batchQueue.push({ subhaloId: id, sim, snap, status: 'queued', bytes: 0 });
+        added += 1;
+      }
+    }
+    if (added === 0) {
+      this.setStatus('Enter valid Subhalo IDs (0 to 100,000,000), max 20 queued.', 'error');
+      return;
+    }
+    this.batchIdsInput.value = '';
+    this.renderBatchQueue();
+    if (this.searchRows.length > 0) this.renderSearchRows();
+  }
+
+  private toggleBatchSubhalo(sim: string, snap: number, subhaloId: number, selected: boolean): void {
+    if (selected) {
+      if (
+        this.batchQueue.length < 20 &&
+        !this.batchQueue.some((b) => b.sim === sim && b.snap === snap && b.subhaloId === subhaloId)
+      ) {
+        this.batchQueue.push({ subhaloId, sim, snap, status: 'queued', bytes: 0 });
+      }
+    } else {
+      this.batchQueue = this.batchQueue.filter(
+        (b) => !(b.sim === sim && b.snap === snap && b.subhaloId === subhaloId),
+      );
+    }
+    this.renderBatchQueue();
+  }
+
+  private renderBatchQueue(): void {
+    const n = this.batchQueue.length;
+    const done = this.batchQueue.filter(
+      (b) => b.status === 'cached' || b.status === 'downloaded',
+    ).length;
+    const errs = this.batchQueue.filter((b) => b.status === 'error').length;
+    const summaryParts = [`${n} queued`];
+    if (done > 0) summaryParts.push(`${done} ready`);
+    if (errs > 0) summaryParts.push(`${errs} failed`);
+    summaryParts.push('Sequential rate-safe prefetch');
+    this.batchSummaryEl.textContent = summaryParts.join(' | ');
+
+    const runLabel = this.batchRunBtn.querySelector('span');
+    if (runLabel) runLabel.textContent = `Fetch Batch (${n})`;
+    this.batchRunBtn.disabled = this.busy || n === 0;
+    this.batchClearBtn.disabled = this.busy || n === 0;
+
+    this.batchListEl.innerHTML = '';
+    if (n === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'tng-cached-empty';
+      empty.textContent =
+        'Queue multiple subhalos here (or select rows from Search Catalog) to prefetch cutouts sequentially using the selected Cutout Field Profile.';
+      this.batchListEl.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of this.batchQueue) {
+      const row = document.createElement('div');
+      row.className = `tng-batch-item is-${item.status}`;
+      const statusText =
+        item.status === 'queued'
+          ? 'Queued'
+          : item.status === 'fetching'
+            ? 'Fetching...'
+            : item.status === 'cached'
+              ? `SSD Hit (${formatBytes(item.bytes)})`
+              : item.status === 'downloaded'
+                ? `Saved (${formatBytes(item.bytes)})`
+                : item.error || 'Failed';
+      const shaBit = item.sha256Short
+        ? `<span class="tng-sha-badge mono">sha:${escapeHtml(item.sha256Short)}</span>`
+        : '';
+      const loadBtn =
+        (item.status === 'cached' || item.status === 'downloaded') && item.cutoutPath
+          ? `<button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-batch-open">Load</button>`
+          : '';
+      row.innerHTML = `
+        <div class="tng-batch-item-left">
+          <span class="tng-cached-sim">${escapeHtml(item.sim)}</span>
+          <span class="mono tng-cached-sub">Snap ${item.snap} / Sub ${item.subhaloId}</span>
+          ${shaBit}
+        </div>
+        <div class="tng-batch-item-right">
+          <span class="tng-batch-status mono is-${item.status}">${escapeHtml(statusText)}</span>
+          ${loadBtn}
+          <button type="button" class="tng-filter-chip-rm" data-action="tng-batch-rm" aria-label="Remove Subhalo ${item.subhaloId} from batch queue">×</button>
+        </div>
+      `;
+      row.querySelector<HTMLButtonElement>('[data-action="tng-batch-rm"]')?.addEventListener(
+        'click',
+        () => {
+          if (this.busy) return;
+          this.toggleBatchSubhalo(item.sim, item.snap, item.subhaloId, false);
+          if (this.searchRows.length > 0) this.renderSearchRows();
+        },
+      );
+      row.querySelector<HTMLButtonElement>('[data-action="tng-batch-open"]')?.addEventListener(
+        'click',
+        () => {
+          if (!item.cutoutPath) return;
+          uisfx.play('select');
+          void this.onOpenCutout({
+            path: item.cutoutPath,
+            sim: item.sim,
+            snap: item.snap,
+            subhaloId: item.subhaloId,
+            meta: null,
+            cached: true,
+            bytes: item.bytes,
+            elapsedMs: 1.0,
+          });
+        },
+      );
+      frag.appendChild(row);
+    }
+    this.batchListEl.appendChild(frag);
+  }
+
+  private async runBatchQueue(): Promise<void> {
+    if (this.busy || this.batchQueue.length === 0) return;
+    const profile = (this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile;
+    this.setBusy(true);
+    this.batchProgressWrapEl.hidden = false;
+    this.batchProgressFillEl.style.width = '8%';
+
+    // Group queued entries by (sim, snap) so /api/tng/batch-fetch handles each group cleanly
+    const groups = new Map<string, BatchQueueEntry[]>();
+    for (const entry of this.batchQueue) {
+      entry.status = 'fetching';
+      entry.error = undefined;
+      const key = `${entry.sim}:${entry.snap}`;
+      const list = groups.get(key) ?? [];
+      list.push(entry);
+      groups.set(key, list);
+    }
+    this.renderBatchQueue();
+    this.setStatus(
+      `Prefetching ${this.batchQueue.length} subhalos (${profile}) sequentially...`,
+      'loading',
+    );
+
+    let completed = 0;
+    let okCount = 0;
+    let errCount = 0;
+    const total = this.batchQueue.length;
+
+    try {
+      for (const entries of groups.values()) {
+        const sim = entries[0].sim;
+        const snap = entries[0].snap;
+        const ids = entries.map((e) => e.subhaloId);
+        const res = await batchFetchTngCutouts(
+          { sim, snap, subhalo_ids: ids, cutout_profile: profile },
+          this.getSessionApiKey(),
+        );
+        const byId = new Map(res.items.map((it) => [it.subhalo_id, it]));
+        for (const entry of entries) {
+          const r = byId.get(entry.subhaloId);
+          if (r && r.status === 'ok') {
+            entry.status = r.cached ? 'cached' : 'downloaded';
+            entry.bytes = r.bytes;
+            entry.cutoutPath = r.cutout_path;
+            entry.sha256Short = r.sha256_short;
+            okCount += 1;
+          } else {
+            entry.status = 'error';
+            entry.error = r?.error || 'Cutout fetch failed';
+            errCount += 1;
+          }
+          completed += 1;
+        }
+        const pct = Math.min(100, Math.round((completed / Math.max(1, total)) * 100));
+        this.batchProgressFillEl.style.width = `${pct}%`;
+        this.renderBatchQueue();
+      }
+      await this.refreshMetadata();
+      this.setStatus(
+        `Batch prefetch finished (${profile}): ${okCount} ready, ${errCount} failed.`,
+        errCount > 0 && okCount === 0 ? 'error' : 'success',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      for (const entry of this.batchQueue) {
+        if (entry.status === 'fetching') {
+          entry.status = 'error';
+          entry.error = msg;
+        }
+      }
+      this.renderBatchQueue();
+      this.setStatus(msg, 'error');
+    } finally {
+      this.setBusy(false);
+    }
+  }
+
   private async fetchAndOpenSubhalo(
     sim: string,
     snap: number,
     subhaloId: number,
-    presetOverride?: 'standard' | 'full' | 'gas_only',
+    presetOverride?: TngCutoutProfile,
     forceRefresh = false,
   ): Promise<void> {
     if (this.busy) return;
     const preset =
       presetOverride ??
-      ((this.fieldsPresetSelect.value || 'standard') as 'standard' | 'full' | 'gas_only');
+      ((this.fieldsPresetSelect.value || 'cgm_minimal') as TngCutoutProfile);
 
     this.setBusy(true);
     this.setStatus(
       forceRefresh
         ? `Re-fetching cutout.hdf5 (${preset}) for ${sim} Snap ${snap} Subhalo ${subhaloId}...`
-        : `Fetching cutout.hdf5 for ${sim} Snap ${snap} Subhalo ${subhaloId}...`,
+        : `Fetching cutout.hdf5 (${preset}) for ${sim} Snap ${snap} Subhalo ${subhaloId}...`,
       'loading',
     );
 
@@ -1610,6 +1962,7 @@ export class TngApiTab {
           sim,
           snap,
           subhalo_id: subhaloId,
+          cutout_profile: preset,
           fields_preset: preset,
           force_refresh: forceRefresh,
           auto_open: true,
@@ -1669,7 +2022,11 @@ export class TngApiTab {
 
   private renderCachedCutouts(): void {
     const n = this.cachedCutouts.length;
-    this.cachedCountEl.textContent = `${n} ${n === 1 ? 'cutout' : 'cutouts'}`;
+    const totalBytes = this.cachedTotalBytes || this.cachedCutouts.reduce((acc, c) => acc + (c.size_bytes || 0), 0);
+    this.cachedCountEl.textContent =
+      n > 0
+        ? `${n} ${n === 1 ? 'cutout' : 'cutouts'} | ${formatBytes(totalBytes)}`
+        : '0 cutouts';
     this.cachedStripEl.innerHTML = '';
 
     if (n === 0) {
@@ -1692,6 +2049,10 @@ export class TngApiTab {
           ? ` | log M* ${item.meta.log_mstar.toFixed(2)}`
           : '';
       const mpbBadge = item.has_mpb ? `<span class="tng-mpb-badge">MPB</span>` : '';
+      const shaText = item.sha256_short ?? item.meta?.sha256_short ?? null;
+      const shaBadge = shaText
+        ? `<span class="tng-sha-badge mono" title="SHA-256 integrity fingerprint">sha:${escapeHtml(shaText)}</span>`
+        : '';
       const presetInfo = presetBadgeMeta(
         item.fields_preset ?? item.meta?.fields_preset,
         item.sim,
@@ -1712,11 +2073,13 @@ export class TngApiTab {
           <span class="mono tng-cached-sub">Snap ${item.snap} / Sub ${item.subhalo_id}</span>
           ${presetBadge}
           ${mpbBadge}
+          ${shaBadge}
         </div>
         <div class="tng-cached-chip-right">
           <span class="mono tng-cached-size">${escapeHtml(formatBytes(item.size_bytes))}${escapeHtml(mstarBit)}</span>
           ${refetchBtnHtml}
-          <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-open-cached">Open</button>
+          <button type="button" class="hdf5-fs-inline-btn tng-row-open-btn" data-action="tng-open-cached">Load</button>
+          <button type="button" class="tng-delete-cache-btn" data-action="tng-delete-cached" title="Delete cached cutout from local SSD">Delete</button>
         </div>
       `;
 
@@ -1726,7 +2089,27 @@ export class TngApiTab {
           uisfx.play('select');
           this.subhaloIdInput.value = String(item.subhalo_id);
           this.fieldsPresetSelect.value = 'standard';
+          this.profileHintEl.textContent = CUTOUT_PROFILE_HINTS.standard;
           void this.fetchAndOpenSubhalo(item.sim, item.snap, item.subhalo_id, 'standard', true);
+        },
+      );
+
+      chip.querySelector<HTMLButtonElement>('[data-action="tng-delete-cached"]')?.addEventListener(
+        'click',
+        () => {
+          if (this.busy) return;
+          uisfx.play('click');
+          void deleteTngCacheEntry(item.sim, item.snap, item.subhalo_id)
+            .then(async (delRes) => {
+              this.setStatus(
+                `Removed cached ${item.sim} Snap ${item.snap} Subhalo ${item.subhalo_id} (freed ${formatBytes(delRes.freed_bytes)}).`,
+                'success',
+              );
+              await this.refreshMetadata();
+            })
+            .catch((err) => {
+              this.setStatus(err instanceof Error ? err.message : String(err), 'error');
+            });
         },
       );
 

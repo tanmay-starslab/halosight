@@ -36,6 +36,7 @@ import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
 import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { XrismSzModal } from './components/XrismSzModal';
+import { GwSmbhModal } from './components/GwSmbhModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { PerfProfilerModal } from './components/PerfProfilerModal';
@@ -43,8 +44,10 @@ import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
+import { BlindFinderModal } from './components/BlindFinderModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { NotebookConsoleDrawer } from './components/NotebookConsoleDrawer';
 import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
@@ -52,6 +55,7 @@ import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
+import { AdaptiveLodModal } from './components/AdaptiveLodModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { UniversalImporterModal } from './components/UniversalImporterModal';
 import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
@@ -924,6 +928,7 @@ function bootstrap(): void {
   let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
+  let openBlindFinder = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
@@ -936,8 +941,11 @@ function bootstrap(): void {
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
   let openXrismSz = (): void => {};
+  let openGwSmbh = (): void => {};
   let openRemoteCompute = (): void => {};
   let openUniversalImporter = (_demoId?: string): void => {};
+  let openAdaptiveLod = (): void => {};
+  let toggleNotebookConsole = (_snippetId?: string): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
   let openArchiveCollector = (): void => {};
@@ -988,6 +996,7 @@ function bootstrap(): void {
     onOpenMorphEnv: () => openMorphEnv(),
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenXrismSz: () => openXrismSz(),
+    onOpenGwSmbh: () => openGwSmbh(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
@@ -995,6 +1004,7 @@ function bootstrap(): void {
     onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
+    onOpenBlindFinder: () => openBlindFinder(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
@@ -1008,6 +1018,8 @@ function bootstrap(): void {
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
+    onOpenAdaptiveLod: () => openAdaptiveLod(),
+    onToggleNotebookConsole: () => toggleNotebookConsole(),
     onOpenLyaMcrt: () => openLyaMcrt(),
     onOpenPerfProfiler: () => openPerfProfiler(),
     onOpenArchiveCollector: () => openArchiveCollector(),
@@ -1094,6 +1106,9 @@ function bootstrap(): void {
   const xrismSzModal = new XrismSzModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const gwSmbhModal = new GwSmbhModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1110,6 +1125,10 @@ function bootstrap(): void {
     getActiveSpectra: () => spectra.getActiveSpectra(),
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const blindFinderModal = new BlindFinderModal({
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const bayesianAbsorberModal = new BayesianAbsorberModal({
     getActiveSpectra: () => spectra.getActiveSpectra(),
     getActiveObject: () => store.get().activeObject,
@@ -1120,6 +1139,13 @@ function bootstrap(): void {
   });
   const lyaMcrtModal = new LyaMcrtModal({
     onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const adaptiveLodModal = new AdaptiveLodModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
+    onInspectHotspot: (_hotspot, st) => {
+      viewport.setAdaptiveLodState(st);
+    },
   });
   const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
@@ -1828,6 +1854,11 @@ function bootstrap(): void {
         case 'merger_history':
           openMergerHistory();
           return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
+        case 'notebook_console':
+        case 'python_console':
+        case 'jupyter':
+          toggleNotebookConsole(tabHint);
+          return { ok: true, lab, opened: 'Live Python & Jupyter Console' };
         case 'starforge':
         case 'starforge_gmc':
           openStarforgeGmc();
@@ -2186,6 +2217,28 @@ function bootstrap(): void {
     },
   });
 
+  const notebookConsoleDrawer = new NotebookConsoleDrawer({
+    getContext: () => {
+      const ctx = getAskContext();
+      const st = store.get();
+      return {
+        object_id: st.activeObject.id,
+        object_name: ctx.galaxyName,
+        scale: ctx.scale,
+        suite: ctx.suite,
+        redshift: ctx.redshift,
+        b_kpc: ctx.bKpc,
+        sightline_id: ctx.sightlineId ?? null,
+        active_field: ctx.activeField,
+      };
+    },
+    apiBase: API_BASE,
+    onNotify: (msg, sub) => showToast(msg, sub),
+    onClose: () => {
+      header.setNotebookConsoleOpen(false);
+    },
+  });
+
   // Register EVERY studio modal, lab dialog, drawer, and overlay with centralized ModalManager
   // for guaranteed mutual exclusion, LIFO Escape dismissal, shortcut suppression, and focus restoration.
   modalManager.register({
@@ -2300,6 +2353,12 @@ function bootstrap(): void {
     el: xrismSzModal.el,
     isOpen: () => xrismSzModal.isOpen(),
     close: (opts) => xrismSzModal.close(opts),
+  });
+  modalManager.register({
+    id: 'gwSmbh',
+    el: gwSmbhModal.el,
+    isOpen: () => gwSmbhModal.isOpen(),
+    close: (opts) => gwSmbhModal.close(opts),
   });
   modalManager.register({
     id: 'shocksCavities',
@@ -2446,12 +2505,33 @@ function bootstrap(): void {
     close: (opts) => macroRecorderModal.close(opts),
   });
   modalManager.register({
+    id: 'adaptiveLod',
+    el: adaptiveLodModal.el,
+    isOpen: () => adaptiveLodModal.isOpen(),
+    close: (opts) => adaptiveLodModal.close(opts),
+  });
+  modalManager.register({
+    id: 'blindFinder',
+    el: blindFinderModal.el,
+    isOpen: () => blindFinderModal.isOpen(),
+    close: (opts) => blindFinderModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
     close: () => {
       askDrawer.close();
       header.setAskOpen(false);
+    },
+  });
+  modalManager.register({
+    id: 'notebookConsole',
+    el: notebookConsoleDrawer.el,
+    isOpen: () => notebookConsoleDrawer.isOpen(),
+    close: (opts) => {
+      notebookConsoleDrawer.close(opts);
+      header.setNotebookConsoleOpen(false);
     },
   });
   modalManager.register({
@@ -2546,8 +2626,16 @@ function bootstrap(): void {
     modalManager.open('xrismSz', () => xrismSzModal.open());
   };
 
+  openGwSmbh = () => {
+    modalManager.open('gwSmbh', () => gwSmbhModal.open());
+  };
+
   openVoigtLab = () => {
     modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
+  };
+
+  openBlindFinder = () => {
+    modalManager.open('blindFinder', () => blindFinderModal.open());
   };
 
   openBayesianLab = (presetId?: string) => {
@@ -2586,6 +2674,10 @@ function bootstrap(): void {
 
   openMacroRecorder = (tab?: MacroPreviewTabId) => {
     modalManager.open('macroRecorder', () => macroRecorderModal.open(tab));
+  };
+
+  openAdaptiveLod = () => {
+    modalManager.open('adaptiveLod', () => adaptiveLodModal.open());
   };
 
   toggleMacroRecording = () => {
@@ -2664,6 +2756,17 @@ function bootstrap(): void {
     modalManager.open('askDrawer', () => {
       askDrawer.open();
       header.setAskOpen(true);
+    });
+  };
+
+  toggleNotebookConsole = (snippetId?: string) => {
+    if (!snippetId && notebookConsoleDrawer.isOpen()) {
+      modalManager.close('notebookConsole');
+      return;
+    }
+    modalManager.open('notebookConsole', () => {
+      notebookConsoleDrawer.open(snippetId);
+      header.setNotebookConsoleOpen(true);
     });
   };
 
@@ -3252,6 +3355,7 @@ function bootstrap(): void {
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
       onOpenXrismSz: () => openXrismSz(),
+      onOpenGwSmbh: () => openGwSmbh(),
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
@@ -3260,6 +3364,7 @@ function bootstrap(): void {
       onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
+      onOpenBlindFinder: () => openBlindFinder(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
@@ -3272,6 +3377,8 @@ function bootstrap(): void {
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenUniversalImporter: () => openUniversalImporter(),
+      onOpenAdaptiveLod: () => openAdaptiveLod(),
+      onToggleNotebookConsole: () => toggleNotebookConsole(),
       onOpenLyaMcrt: () => openLyaMcrt(),
       onOpenPerfProfiler: () => openPerfProfiler(),
       onOpenArchiveCollector: () => openArchiveCollector(),
@@ -3569,6 +3676,7 @@ function bootstrap(): void {
     morphEnvModal.el,
     multiMessengerModal.el,
     xrismSzModal.el,
+    gwSmbhModal.el,
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
@@ -3576,10 +3684,12 @@ function bootstrap(): void {
     frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
+    blindFinderModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     lyaMcrtModal.el,
+    adaptiveLodModal.el,
     jwstAlmaModal.el,
     substructureLabModal.el,
     dmHaloLabModal.el,
@@ -3594,6 +3704,7 @@ function bootstrap(): void {
     archiveCollectorModal.el,
     macroRecorderModal.el,
     askDrawer.el,
+    notebookConsoleDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
@@ -3907,6 +4018,15 @@ function bootstrap(): void {
       if (spectra.isSightlineFinderOpen()) {
         modalManager.noteOpened('sightlineFinder');
       }
+      return;
+    }
+
+    if (
+      ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && lowerKey === 'j') ||
+      (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === '`' || e.code === 'Backquote'))
+    ) {
+      e.preventDefault();
+      toggleNotebookConsole();
       return;
     }
 

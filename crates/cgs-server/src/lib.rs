@@ -1,6 +1,7 @@
 //! Cosmic Gas Studio — Axum + Tokio HTTP/WebSocket Workstation Server (`cgs-server`).
 
 pub mod bayesian_api;
+pub mod blind_finder_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
@@ -10,9 +11,11 @@ pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod frb_api;
 pub mod galaxy_props_api;
+pub mod gw_smbh_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
+pub mod jupyter_bridge;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
@@ -31,6 +34,7 @@ pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
 pub mod substructure_api;
+pub mod svo_api;
 pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -254,6 +258,7 @@ pub struct AppState {
     pub snapshot_version: Arc<AtomicU64>,
     pub superres_seq: Arc<AtomicU64>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
+    pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub local_viz_cache: Arc<RwLock<local_viz::LocalVizCache>>,
     pub local_viz_prewarming: Arc<Mutex<HashSet<local_viz::LocalVizPrewarmKey>>>,
     pub object_cache: Arc<RwLock<cache::LruTtlCache<String, Arc<LoadedSnapshot>>>>,
@@ -277,6 +282,7 @@ pub struct AppState {
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
     pub remote_ssh: remote_ssh::RemoteSshManager,
+    pub notebook: jupyter_bridge::NotebookBridgeState,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -297,6 +303,7 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             superres_seq: Arc::new(AtomicU64::new(0)),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
+            svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             local_viz_cache: Arc::new(RwLock::new(local_viz::new_local_viz_cache())),
             local_viz_prewarming: Arc::new(Mutex::new(HashSet::new())),
             object_cache: Arc::new(RwLock::new(cache::LruTtlCache::new(
@@ -324,6 +331,7 @@ impl AppState {
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
             remote_ssh,
+            notebook: jupyter_bridge::NotebookBridgeState::new(),
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -732,6 +740,15 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(tng_api::tng_fetch_cutout_handler),
         )
         .route("/api/tng/fetch-tree", post(tng_api::tng_fetch_tree_handler))
+        .route("/api/tng/cache", get(tng_api::tng_cache_list_handler))
+        .route(
+            "/api/tng/cache/{sim}/{snap}/{subhalo_id}",
+            delete(tng_api::tng_cache_delete_handler),
+        )
+        .route(
+            "/api/tng/batch-fetch",
+            post(tng_api::tng_batch_fetch_handler),
+        )
         .route(
             "/api/simulation/cast-survey",
             post(simulation_cast_survey_handler),
@@ -763,6 +780,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(xrism_sz_api::xrism_benchmarks_handler),
         )
         .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
+        .route("/api/gw/analyze", post(gw_smbh_api::gw_analyze_handler))
+        .route("/api/gw/benchmarks", get(gw_smbh_api::gw_benchmarks_handler))
+        .route("/api/gw/export", post(gw_smbh_api::gw_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
@@ -787,6 +807,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
         .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
+        .route("/api/spectra/blind-find", post(blind_finder_api::blind_find_handler))
+        .route("/api/spectra/auto-deblend", post(blind_finder_api::auto_deblend_handler))
+        .route("/api/spectra/finder-presets", get(blind_finder_api::finder_presets_handler))
+        .route("/api/spectra/finder-export", post(blind_finder_api::finder_export_handler))
         .route("/api/vo/votable", post(vo_api::vo_votable_handler))
         .route("/api/export/votable", post(vo_api::vo_votable_handler))
         .route("/api/vo/votable/parse", post(vo_api::vo_votable_parse_handler))
@@ -1002,10 +1026,24 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         )
         .route("/api/archive/ingest", post(tap_archive_api::archive_ingest_handler))
         .route(
+            "/api/notebook/status",
+            get(jupyter_bridge::notebook_status_handler),
+        )
+        .route(
+            "/api/notebook/execute",
+            post(jupyter_bridge::notebook_execute_handler),
+        )
+        .route(
+            "/api/notebook/snippets",
+            get(jupyter_bridge::notebook_snippets_handler),
+        )
+        .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
         )
         .route("/api/volume/voxelize", post(volume_voxelize_handler))
+        .route("/api/volume/svo-manifest", post(svo_api::svo_manifest_handler))
+        .route("/api/volume/svo-bricks", post(svo_api::svo_bricks_handler))
         .route("/api/volume/compare", post(volume_compare_handler))
         .route("/api/compare/multisim", post(compare_api::multisim_compare_handler))
         .route("/api/compare/multi-sim", post(compare_api::multisim_compare_handler))
@@ -8308,6 +8346,7 @@ fn guess_content_type(path: &str) -> &'static str {
 
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    state.notebook.set_bind_addr(bind_addr);
     prewarm_bridge_inspect_daemon();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
