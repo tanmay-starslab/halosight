@@ -480,6 +480,30 @@ impl GasSnapshot {
                 *ne = (*ne * nh_scale).max(1e-12);
             }
         }
+        if let Some(stars) = &mut snap.stars {
+            let has_kin = stars.has_kinematics();
+            for i in 0..stars.len() {
+                let x0 = stars.x_kpc[i];
+                let y0 = stars.y_kpc[i];
+                let z0 = stars.z_kpc[i];
+                let y1 = y0 * ci - z0 * si;
+                let z1 = y0 * si + z0 * ci;
+                stars.x_kpc[i] = (x0 * cp - y1 * sp) * s_f32;
+                stars.y_kpc[i] = (x0 * sp + y1 * cp) * s_f32;
+                stars.z_kpc[i] = z1 * s_f32;
+                stars.hsml_kpc[i] = (stars.hsml_kpc[i] * s_f32).max(1e-5);
+                if has_kin {
+                    let vx0 = stars.vx_kms[i];
+                    let vy0 = stars.vy_kms[i];
+                    let vz0 = stars.vz_kms[i];
+                    let vy1 = vy0 * ci - vz0 * si;
+                    let vz1 = vy0 * si + vz0 * ci;
+                    stars.vx_kms[i] = (vx0 * cp - vy1 * sp) * vel_scale;
+                    stars.vy_kms[i] = (vx0 * sp + vy1 * cp) * vel_scale;
+                    stars.vz_kms[i] = vz1 * vel_scale;
+                }
+            }
+        }
         if let Some(bhs) = &mut snap.black_holes {
             for i in 0..bhs.len() {
                 let x0 = bhs.x_kpc[i];
@@ -1222,6 +1246,16 @@ impl GasSnapshot {
             eddington_ratio: vec![2.7e-3],
         });
 
+        let demo_star_count = (num_cells / 8).clamp(500, 6_000);
+        let stars = Some(crate::galaxy_props::synthesize_demo_disk_bulge_stars(
+            demo_star_count,
+            3.6,
+            210.0,
+            0.76,
+            5.0e10,
+            seed ^ 0x57A4_530B,
+        ));
+
         Self {
             meta: SnapshotMeta {
                 name: "demo-cgm (TNG50-like Milky Way Halo)".into(),
@@ -1255,7 +1289,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun,
-            stars: None,
+            stars,
             black_holes,
         }
     }
@@ -1442,6 +1476,16 @@ impl GasSnapshot {
             dust_msun.push(dust as f32);
         }
 
+        let ism_star_count = (num_cells / 12).clamp(256, 2_000);
+        let stars = Some(crate::galaxy_props::synthesize_demo_disk_bulge_stars(
+            ism_star_count,
+            0.16,
+            115.0,
+            0.85,
+            2.5e8,
+            seed ^ 0x15A1_530B,
+        ));
+
         Self {
             meta: SnapshotMeta {
                 name: "demo-ism (1 kpc Multiphase Turbulent ISM)".into(),
@@ -1475,7 +1519,7 @@ impl GasSnapshot {
             ne_cm3,
             sfr_msun_yr,
             dust_msun,
-            stars: None,
+            stars,
             black_holes: None,
         }
     }

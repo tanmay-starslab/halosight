@@ -29,11 +29,14 @@ pub mod compare;
 pub mod diagnostics;
 pub mod emissivity;
 pub mod environment;
+pub mod galaxy_props;
+pub mod hih2;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
 pub mod morphology;
+pub mod profiles;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
@@ -75,6 +78,19 @@ pub use environment::{
     eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
     EnvironmentAnalysisResponse, TWebGridResult,
 };
+pub use galaxy_props::{
+    compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
+    nfw_enclosed_mass, orthonormal_disk_basis, symmetric_3x3_eigenvalues,
+    synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
+    GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
+    G_KPC_KMS2_PER_MSUN,
+};
+pub use hih2::{
+    cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
+    cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
+    f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
+    KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
+};
 pub use morphology::{
     analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,
     is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
@@ -107,6 +123,13 @@ pub use merger_tree::{
     planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
+};
+pub use profiles::{
+    classify_cool_core, compute_radial_profiles, compute_virial_reference_profile,
+    electron_density_cm3, infer_m200c_from_r200c, infer_r200c_from_m200c, nfw_concentration_c200,
+    nfw_enclosed_fraction, rho_crit_msun_kpc3, CoolCoreScorecard, HaloReferenceMeta,
+    RadialProfileRequest, RadialProfileResult, RadialProfileSector, RadialShellBin,
+    DEFAULT_PROFILE_BINS, MAX_PROFILE_BINS, MIN_PROFILE_BINS,
 };
 pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,

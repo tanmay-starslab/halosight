@@ -13,6 +13,7 @@ import {
   type AskStudioContext,
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
+import { DiskIsmModal } from './components/DiskIsmModal';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
@@ -853,6 +854,7 @@ function bootstrap(): void {
   let toggleAskDrawer = (): void => {};
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
+  let openDiskIsmLab = (): void => {};
   let openMergerHistory = (): void => {};
   let openMorphEnv = (): void => {};
 
@@ -878,6 +880,7 @@ function bootstrap(): void {
     onToggleAsk: () => toggleAskDrawer(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
+    onOpenDiskIsm: () => openDiskIsmLab(),
     onOpenMergerHistory: () => openMergerHistory(),
     onOpenMorphEnv: () => openMorphEnv(),
   });
@@ -1241,6 +1244,18 @@ function bootstrap(): void {
       showToast(msg, sub);
     },
   });
+
+  const diskIsmModal = new DiskIsmModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+  openDiskIsmLab = () => {
+    store.closeAllModals();
+    scalingExplorerModal.close({ silent: true });
+    morphEnvModal.close({ silent: true });
+    diskIsmModal.open();
+  };
 
   const handleAskNavigate = (action: AskNavigateAction): void => {
     if (action.scale) {
@@ -1608,6 +1623,7 @@ function bootstrap(): void {
       header.setAskOpen(false);
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
@@ -2137,6 +2153,7 @@ function bootstrap(): void {
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
+      onOpenDiskIsm: () => openDiskIsmLab(),
       onOpenMergerHistory: () => openMergerHistory(),
       onOpenMorphEnv: () => openMorphEnv(),
       onToggleSightlineFinder: () => {
@@ -2402,6 +2419,7 @@ function bootstrap(): void {
     shortcutsModal.el,
     explainerModal.el,
     scalingExplorerModal.el,
+    diskIsmModal.el,
     mergerHistoryModal.el,
     morphEnvModal.el,
     askDrawer.el,
@@ -2726,6 +2744,10 @@ function bootstrap(): void {
         scalingExplorerModal.close();
         return;
       }
+      if (diskIsmModal.isModalOpen()) {
+        diskIsmModal.close();
+        return;
+      }
       if (explainerModal.isOpen()) {
         explainerModal.close();
         return;
@@ -2777,6 +2799,7 @@ function bootstrap(): void {
         exportModal.isOpen() ||
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
+        diskIsmModal.isModalOpen() ||
         mergerHistoryModal.isOpen() ||
         morphEnvModal.isOpen() ||
         askDrawer.isOpen() ||
@@ -2800,6 +2823,7 @@ function bootstrap(): void {
       shortcutsModal.isOpen() ||
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
+      diskIsmModal.isModalOpen() ||
       mergerHistoryModal.isOpen() ||
       morphEnvModal.isOpen() ||
       askDrawer.isOpen() ||

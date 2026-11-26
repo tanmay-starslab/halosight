@@ -36,6 +36,7 @@ export interface TopHeaderActions {
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
+  onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
   onOpenMorphEnv?: () => void;
 }
@@ -209,6 +210,9 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-scaling-explorer">
                 <span>Catalog Scaling Explorer</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-disk-ism">
+                <span>Disk Kinematics &amp; HI/H2 Lab</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
               </button>
@@ -294,6 +298,14 @@ export class TopHeader {
           <button class="segmented-btn" data-layout="3d" title="3D Focus (Alt+2)">3D</button>
           <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (Alt+3)">Spectra</button>
         </div>
+
+        <button
+          type="button"
+          class="header-pill-btn"
+          data-cmd="open-disk-ism"
+          title="Disk Kinematics, Stellar Circularities &amp; HI/H2 Kennicutt-Schmidt Lab"
+          aria-label="Disk and ISM Lab"
+        >Disk/ISM</button>
 
         <button
           type="button"
@@ -694,6 +706,9 @@ export class TopHeader {
         break;
       case 'open-scaling-explorer':
         this.actions.onOpenScalingExplorer?.();
+        break;
+      case 'open-disk-ism':
+        this.actions.onOpenDiskIsm?.();
         break;
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
