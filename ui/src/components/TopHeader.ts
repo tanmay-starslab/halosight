@@ -53,18 +53,23 @@ export interface TopHeaderActions {
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
   onOpenMhdTopology?: () => void;
+  onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenSubstructureLab?: () => void;
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenCosmicRays?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenUniversalImporter?: () => void;
   onOpenIonZoom?: () => void;
+  onOpenLyaMcrt?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -321,6 +326,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
@@ -334,11 +342,20 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmic-rays">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Cosmic Ray Transport &amp; Feedback</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-frb-tomography">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>FRB Tomography &amp; Missing Baryons</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
@@ -367,6 +384,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-substructure-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Substructure &amp; Satellites Lab (SHMF / TBTF)</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-shocks-cavities">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>3D Shocks, RPS &amp; X-Ray Cavities</span></span>
@@ -1045,6 +1065,9 @@ export class TopHeader {
       case 'open-mhd-topology':
         this.actions.onOpenMhdTopology?.();
         break;
+      case 'open-frb-tomography':
+        this.actions.onOpenFrbTomography?.();
+        break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
         break;
@@ -1081,6 +1104,9 @@ export class TopHeader {
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
         break;
+      case 'open-substructure-lab':
+        this.actions.onOpenSubstructureLab?.();
+        break;
       case 'open-dm-halo-lab':
         this.actions.onOpenDmHaloLab?.();
         break;
@@ -1090,11 +1116,20 @@ export class TopHeader {
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
         break;
+      case 'open-cosmic-rays':
+        this.actions.onOpenCosmicRays?.();
+        break;
+      case 'open-chem-evo':
+        this.actions.onOpenChemEvo?.();
+        break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
         break;
       case 'open-universal-importer':
         this.actions.onOpenUniversalImporter?.();
+        break;
+      case 'open-lya-mcrt':
+        this.actions.onOpenLyaMcrt?.();
         break;
       case 'help-docs':
       case 'help-about':

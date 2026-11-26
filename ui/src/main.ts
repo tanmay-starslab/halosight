@@ -24,6 +24,7 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
+import { LyaMcrtModal } from './components/LyaMcrtModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
@@ -33,12 +34,16 @@ import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { MhdTopologyModal } from './components/MhdTopologyModal';
+import { FrbTomographyModal } from './components/FrbTomographyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { CosmicRaysModal } from './components/CosmicRaysModal';
+import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { UniversalImporterModal } from './components/UniversalImporterModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -905,17 +910,22 @@ function bootstrap(): void {
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
   let openMhdTopology = (): void => {};
+  let openFrbTomography = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openSubstructureLab = (): void => {};
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openCosmicRays = (): void => {};
+  let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
   let openUniversalImporter = (_demoId?: string): void => {};
+  let openLyaMcrt = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -961,17 +971,22 @@ function bootstrap(): void {
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
     onOpenMhdTopology: () => openMhdTopology(),
+    onOpenFrbTomography: () => openFrbTomography(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenSubstructureLab: () => openSubstructureLab(),
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenCosmicRays: () => openCosmicRays(),
+    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
+    onOpenLyaMcrt: () => openLyaMcrt(),
   });
 
   const showToast = createToastController(root);
@@ -1011,6 +1026,9 @@ function bootstrap(): void {
   const mhdTopologyModal = new MhdTopologyModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const frbTomographyModal = new FrbTomographyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const multiSimCompareModal = new MultiSimCompareModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1026,7 +1044,13 @@ function bootstrap(): void {
   const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const lyaMcrtModal = new LyaMcrtModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const substructureLabModal = new SubstructureLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const dmHaloLabModal = new DmHaloLabModal({
@@ -1036,6 +1060,12 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const cosmicRaysModal = new CosmicRaysModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const chemEvoModal = new ChemEvoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -1600,6 +1630,9 @@ function bootstrap(): void {
         case 'jwst_alma':
           openJwstAlma();
           return { ok: true, lab, opened: 'JWST & ALMA Nebular / SED Observatory' };
+        case 'cosmic_rays':
+          openCosmicRays();
+          return { ok: true, lab, opened: 'Cosmic Ray Transport & Non-Thermal Feedback Studio' };
         case 'multisim_compare':
           openMultiSimCompare();
           return { ok: true, lab, opened: 'Multi-Simulation Side-by-Side Comparator' };
@@ -2122,6 +2155,12 @@ function bootstrap(): void {
     close: (opts) => mhdTopologyModal.close(opts),
   });
   modalManager.register({
+    id: 'frbTomography',
+    el: frbTomographyModal.el,
+    isOpen: () => frbTomographyModal.isOpen(),
+    close: (opts) => frbTomographyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2158,6 +2197,12 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'substructureLab',
+    el: substructureLabModal.el,
+    isOpen: () => substructureLabModal.isOpen(),
+    close: (opts) => substructureLabModal.close(opts),
+  });
+  modalManager.register({
     id: 'dmHaloLab',
     el: dmHaloLabModal.el,
     isOpen: () => dmHaloLabModal.isOpen(),
@@ -2176,6 +2221,18 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'cosmicRays',
+    el: cosmicRaysModal.el,
+    isOpen: () => cosmicRaysModal.isOpen(),
+    close: (opts) => cosmicRaysModal.close(opts),
+  });
+  modalManager.register({
+    id: 'chemEvo',
+    el: chemEvoModal.el,
+    isOpen: () => chemEvoModal.isOpen(),
+    close: (opts) => chemEvoModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2186,6 +2243,12 @@ function bootstrap(): void {
     el: universalImporterModal.el,
     isOpen: () => universalImporterModal.isOpen(),
     close: (opts) => universalImporterModal.close(opts),
+  });
+  modalManager.register({
+    id: 'lyaMcrt',
+    el: lyaMcrtModal.el,
+    isOpen: () => lyaMcrtModal.isOpen(),
+    close: (opts) => lyaMcrtModal.close(opts),
   });
   modalManager.register({
     id: 'askDrawer',
@@ -2244,12 +2307,20 @@ function bootstrap(): void {
     modalManager.open('mhdTopology', () => mhdTopologyModal.open());
   };
 
+  openFrbTomography = () => {
+    modalManager.open('frbTomography', () => frbTomographyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openSubstructureLab = () => {
+    modalManager.open('substructureLab', () => substructureLabModal.open());
   };
 
   openDmHaloLab = () => {
@@ -2262,6 +2333,14 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openCosmicRays = () => {
+    modalManager.open('cosmicRays', () => cosmicRaysModal.open());
+  };
+
+  openChemEvo = () => {
+    modalManager.open('chemEvo', () => chemEvoModal.open());
   };
 
   openVoigtLab = () => {
@@ -2288,6 +2367,10 @@ function bootstrap(): void {
 
   openUniversalImporter = (demoId?: string) => {
     modalManager.open('universalImporter', () => universalImporterModal.open(demoId));
+  };
+
+  openLyaMcrt = () => {
+    modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2888,16 +2971,21 @@ function bootstrap(): void {
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
       onOpenMhdTopology: () => openMhdTopology(),
+      onOpenFrbTomography: () => openFrbTomography(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenSubstructureLab: () => openSubstructureLab(),
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenCosmicRays: () => openCosmicRays(),
+      onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenUniversalImporter: () => openUniversalImporter(),
+      onOpenLyaMcrt: () => openLyaMcrt(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3185,15 +3273,20 @@ function bootstrap(): void {
     timeSeriesModal.el,
     radioObservatoryModal.el,
     mhdTopologyModal.el,
+    frbTomographyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
+    lyaMcrtModal.el,
     jwstAlmaModal.el,
+    substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    cosmicRaysModal.el,
+    chemEvoModal.el,
     remoteComputeModal.el,
     universalImporterModal.el,
     askDrawer.el,

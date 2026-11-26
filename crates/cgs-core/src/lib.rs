@@ -25,13 +25,16 @@
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod catalog;
+pub mod chem_evo;
 pub mod clipmap;
 pub mod compare;
+pub mod cosmic_rays;
 pub mod derived_cache;
 pub mod diagnostics;
 pub mod dm_halos;
 pub mod emissivity;
 pub mod environment;
+pub mod frb_tomography;
 pub mod galaxy_props;
 pub mod hih2;
 pub mod igm_eor;
@@ -39,6 +42,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
+pub mod lya_mcrt;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod morphology;
@@ -57,6 +61,7 @@ pub mod selection;
 pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
+pub mod substructure;
 pub mod survey;
 pub mod timeseries;
 pub mod universal_import;
@@ -87,11 +92,29 @@ pub use catalog::{
     DossierFamilyGroup, DossierField, JoinMode, JoinedCatalogStore, JoinedCatalogSummary,
     ScatterPoint, ScatterQueryRequest, ScatterQueryResponse, SubhaloDossier,
 };
+pub use chem_evo::{
+    builtin_chem_benchmarks, evolve_chemical_model, extract_snapshot_metal_budget,
+    format_chem_apj_latex, format_chem_csv, maoz_mannucci_dtd, peeples14_benchmark,
+    resolve_chem_params, AlphaKneeSummary, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
+    ChemEvoResult, ChemEvoStep, ChemPresetInfo, JwstNoGalaxyPoint, MetalBudgetResult,
+    Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
+};
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{
     compare_cubes, compare_cubes_with_units, estimate_subpixel_shift_2d, filter_foreground_voxels,
     foreground_zscale_bounds, locked_joint_bounds, locked_joint_foreground_bounds, CompareMode,
     CompareResult, CompareUnitFamily, SubpixelShift2D,
+};
+pub use cosmic_rays::{
+    alfven_speed_kms, analytical_pure_diffusion_ecr, analyze_cosmic_rays, builtin_cr_benchmarks,
+    builtin_cr_presets, builtin_fermi_lat_galaxies, compute_gamma_calorimetry,
+    coulomb_loss_rate_cgs, disk_calorimetric_fraction, effective_sound_speed_kms,
+    format_cosmic_rays_apj_latex, format_cosmic_rays_csv, get_cr_preset, hadronic_loss_rate_cgs,
+    sn_cr_injection_erg_s, solve_spherical_cr_profile, thermal_sound_speed_kms, CosmicRaySummary,
+    CosmicRayTransportRequest, CosmicRayTransportResult, CrBenchmarksBundle, CrHaloPresetId,
+    CrHaloPresetSpec, CrRadialShell, CrSpectrumPoint, CrTransportMode, CtaSensitivityPoint,
+    FermiGalaxyBenchmark, GammaCalorimetryRequest, GammaCalorimetryResult, IonRadialShiftBin,
+    IonShiftSummary,
 };
 pub use derived_cache::{
     sha256_hex, DerivedCacheKey, DerivedCacheStats, DerivedDiskCache, DEFAULT_DERIVED_CACHE_MAX_MB,
@@ -128,6 +151,18 @@ pub use environment::{
     analyze_environment, classify_tweb_from_grid, compute_delta_n, deposit_snapshot_cic,
     eigenvalues_sym3x3, tidal_shear_qr, CosmicWebClass, CosmicWebFractions, DisperseCompass,
     EnvironmentAnalysisResponse, TWebGridResult,
+};
+pub use frb_tomography::{
+    analytical_halo_ne_cm3, builtin_frb_catalog, compute_analytical_halo_curve,
+    compute_halo_profile_analysis, compute_macquart_analysis, emission_measure_to_sm,
+    format_frb_apj_latex, format_frb_csv, frb_bibtex_entries, integrate_macquart_pdf,
+    integrate_spherical_los, macquart_mean_dm_cosmic, macquart_pdf_eval, macquart_quantiles,
+    raytrace_single_chord, raytrace_snapshot_halo_profile, scattering_timescale_ms,
+    solve_macquart_pdf, synthesize_demo_frb_cgm_snapshot, BaryonPartitionPosterior,
+    ChordFrbIntegral, FeedbackRegime, ForegroundHaloExcessPoint, HaloImpactBin, HaloProfileCurve,
+    HaloProfileRequest, HaloProfileResult, LocalizedFrbEntry, MacquartAnalysisResult,
+    MacquartCurvePoint, MacquartPdfParams, MacquartQuantiles, MacquartRequest, PdfSamplePoint,
+    ReferenceConstraintBox,
 };
 pub use galaxy_props::{
     compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,
@@ -209,6 +244,14 @@ pub use lensing::{
     LensedArcResult, LensingAnalysisRequest, LensingCosmology, LensingFitsLayer,
     LensingMapsResult, MockSourceParams, ARCSEC_PER_RAD, C_LIGHT_KMS, G_KPC_KMS2_MSUN,
     PLANCK18_H0_KMS_MPC, PLANCK18_OMEGA_L, PLANCK18_OMEGA_M,
+};
+pub use lya_mcrt::{
+    builtin_lya_benchmarks, classify_lyc_regime, compute_core_skip_xcrit,
+    format_lya_mcrt_apj_latex, format_lya_mcrt_csv, izotov18_fesc_lyc, lya_sigma0_cm2,
+    run_lya_shell_mcrt, run_lya_snapshot_mcrt, thermal_velocity_kms, voigt_damping_a,
+    LyaBenchmarksBundle, LyaMcrtResult, LyaShellRequest, LyaSnapshotRequest,
+    LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
+    RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
 };
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
@@ -317,6 +360,19 @@ pub use stretch::{
     apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
     minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
     sqrt_stretch, zscale_limits, StretchMode,
+};
+pub use substructure::{
+    analyze_substructure, classical_mw_dsphs, compute_plane_of_satellites, compute_radial_bins,
+    compute_satellite_lf, compute_shmf, compute_tbtf, compute_toi_plane, enrich_custom_subhalos,
+    fit_shmf_powerlaw_mle, format_substructure_apj_latex, format_substructure_csv,
+    generate_synthetic_subhalos, get_substructure_benchmarks, is_tbtf_massive_failure,
+    jacobi_eigen_sym3x3, mstar_to_mv, shmr_behroozi19_mstar, shmr_moster13_mstar, subhalo_vc_kms,
+    BenchmarkCurvePoint, ClassicalDsphPoint, McHistBin, PhysicsMode, PlaneOfSatellitesResult,
+    RadialSubstructureBin, SatLfPoint, SatMvPoint, SatelliteLfResult, SatellitePlanePoint,
+    ShmfBin, ShmfResult, ShmrPoint, SubhaloInput, SubhaloRecord, SubhaloVcCurve,
+    SubstructureAnalysisResult, SubstructureBenchmarks, SubstructurePreset, SubstructureRequest,
+    TbtfResult, VmaxFuncPoint, DEFAULT_MC_REALIZATIONS, MAX_MC_REALIZATIONS,
+    TBTF_VMAX_THRESHOLD_KMS,
 };
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
