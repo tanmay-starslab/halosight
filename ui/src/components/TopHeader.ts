@@ -53,12 +53,15 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenDmHaloLab?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
@@ -314,7 +317,7 @@ export class TopHeader {
               class="menu-trigger"
               data-menu="window"
               data-tip-title="Labs &amp; Window Menu"
-              data-tip="Launch all 18 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
+              data-tip="Launch all 19 astrophysics labs by category, switch cosmic scales, and change workspace layouts."
               aria-label="Labs and Window Menu"
               aria-haspopup="menu"
               aria-expanded="false"
@@ -368,6 +371,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-ifu-viewer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('ifu-cube', 13)}</span><span>3D FITS IFU Viewer</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
@@ -383,6 +389,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-mhd-topology">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('mhd-field', 13)}</span><span>3D MHD Topology, LIC &amp; RM Synthesis</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
@@ -406,6 +415,9 @@ export class TopHeader {
                 <div class="menu-labs-col">
                   <div class="menu-cat-group" role="group" aria-label="Dynamics, Clusters and Lensing">
                     <div class="menu-cat-head">Dynamics, Clusters &amp; Lensing</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-dm-halo-lab">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Dark Matter Halo &amp; SPARC Lab</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lensing-phase-space">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('hex', 13)}</span><span>Gravitational Lensing &amp; Phase-Space Infall</span></span>
                     </button>
@@ -1100,6 +1112,9 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-mhd-topology':
+        this.actions.onOpenMhdTopology?.();
+        break;
       case 'open-multisim-compare':
         this.actions.onOpenMultiSimCompare?.();
         break;
@@ -1135,6 +1150,12 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-dm-halo-lab':
+        this.actions.onOpenDmHaloLab?.();
+        break;
+      case 'open-igm-eor':
+        this.actions.onOpenIgmEor?.();
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();

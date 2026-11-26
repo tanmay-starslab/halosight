@@ -36,9 +36,12 @@ import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { MultiSimCompareModal } from './components/MultiSimCompareModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
+import { MhdTopologyModal } from './components/MhdTopologyModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { DmHaloLabModal } from './components/DmHaloLabModal';
+import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -905,12 +908,15 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openMhdTopology = (): void => {};
   let openMultiSimCompare = (): void => {};
   let openVoigtLab = (): void => {};
   let openBayesianLab = (_presetId?: string): void => {};
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openDmHaloLab = (): void => {};
+  let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
@@ -959,12 +965,15 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenMhdTopology: () => openMhdTopology(),
     onOpenMultiSimCompare: () => openMultiSimCompare(),
     onOpenVoigtLab: () => openVoigtLab(),
     onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenDmHaloLab: () => openDmHaloLab(),
+    onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
@@ -1004,6 +1013,9 @@ function bootstrap(): void {
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const mhdTopologyModal = new MhdTopologyModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const multiSimCompareModal = new MultiSimCompareModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1020,6 +1032,12 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const dmHaloLabModal = new DmHaloLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const igmEorModal = new IgmEorModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
@@ -2174,6 +2192,12 @@ function bootstrap(): void {
     close: (opts) => radioObservatoryModal.close(opts),
   });
   modalManager.register({
+    id: 'mhdTopology',
+    el: mhdTopologyModal.el,
+    isOpen: () => mhdTopologyModal.isOpen(),
+    close: (opts) => mhdTopologyModal.close(opts),
+  });
+  modalManager.register({
     id: 'multiSimCompare',
     el: multiSimCompareModal.el,
     isOpen: () => multiSimCompareModal.isOpen(),
@@ -2208,6 +2232,18 @@ function bootstrap(): void {
     el: jwstAlmaModal.el,
     isOpen: () => jwstAlmaModal.isOpen(),
     close: (opts) => jwstAlmaModal.close(opts),
+  });
+  modalManager.register({
+    id: 'dmHaloLab',
+    el: dmHaloLabModal.el,
+    isOpen: () => dmHaloLabModal.isOpen(),
+    close: (opts) => dmHaloLabModal.close(opts),
+  });
+  modalManager.register({
+    id: 'igmEor',
+    el: igmEorModal.el,
+    isOpen: () => igmEorModal.isOpen(),
+    close: (opts) => igmEorModal.close(opts),
   });
   modalManager.register({
     id: 'outflowsLab',
@@ -2280,12 +2316,24 @@ function bootstrap(): void {
     modalManager.open('radioObservatory', () => radioObservatoryModal.open());
   };
 
+  openMhdTopology = () => {
+    modalManager.open('mhdTopology', () => mhdTopologyModal.open());
+  };
+
   openMultiSimCompare = () => {
     modalManager.open('multiSimCompare', () => multiSimCompareModal.open());
   };
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openDmHaloLab = () => {
+    modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
+  };
+
+  openIgmEor = () => {
+    modalManager.open('igmEor', () => igmEorModal.open());
   };
 
   openOutflowsLab = () => {
@@ -2980,11 +3028,14 @@ function bootstrap(): void {
       onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenMhdTopology: () => openMhdTopology(),
       onOpenMultiSimCompare: () => openMultiSimCompare(),
       onOpenVoigtLab: () => openVoigtLab(),
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenDmHaloLab: () => openDmHaloLab(),
+      onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
@@ -3275,12 +3326,15 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    mhdTopologyModal.el,
     multiSimCompareModal.el,
     voigtLabModal.el,
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    dmHaloLabModal.el,
+    igmEorModal.el,
     outflowsLabModal.el,
     remoteComputeModal.el,
     macroRecorderModal.el,
