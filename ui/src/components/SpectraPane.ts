@@ -149,6 +149,7 @@ export type SpectraLayoutMode = 'grid' | 'stack';
 
 export interface SpectraPaneOptions {
   onIonFocusChange?: (ionId: string) => void;
+  onOpenExplainer?: () => void;
 }
 
 interface GridLayout {
@@ -1461,6 +1462,7 @@ function ensureObservatoryStyles(): void {
 export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
+  onOpenExplainer?: () => void;
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private canvasWrap!: HTMLElement;
@@ -1560,6 +1562,7 @@ export class SpectraPane {
   constructor(opts?: SpectraPaneOptions) {
     ensureObservatoryStyles();
     this.onIonFocusChange = opts?.onIonFocusChange;
+    this.onOpenExplainer = opts?.onOpenExplainer;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.zoomModal = new IonZoomModal();
@@ -2477,6 +2480,15 @@ export class SpectraPane {
           <span class="v-sep" aria-hidden="true"></span>
           <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading hosted sightline…</span>
         </div>
+        <button
+          type="button"
+          class="spectra-explainer-link"
+          data-action="open-explainer"
+          title="How Was This Spectrum Made? (Interactive 5-Case Explainer)"
+          aria-label="How Was This Spectrum Made?"
+        >
+          <span>How it's made</span>
+        </button>
       </div>
     `;
 
@@ -3201,6 +3213,10 @@ export class SpectraPane {
     });
     this.spectraObsRedshiftInput.addEventListener('input', () => {
       setObservedRedshift(Number(this.spectraObsRedshiftInput.value));
+    });
+
+    this.el.querySelector<HTMLButtonElement>('[data-action="open-explainer"]')?.addEventListener('click', () => {
+      this.onOpenExplainer?.();
     });
 
     this.rUvInput.addEventListener('input', () => {

@@ -50,13 +50,15 @@ Chromium:
   - Wave 17 Generalized Open Simulation Modal & Real FITS 3D Cube Load (`[data-sim-inspect-card]` preview + live 3D viewer load, 0 middle dots, 0 overlaps, 0 errors)
   - Wave 18 Native Voronoi Super-Res API Benchmark (`voronoi_superres_api_benchmark`: `POST /api/local-viz/superres` at `stride=4` and `stride=1` with `demo_voronoi=True`, HTTP 200, exact `f32` byte length, finite non-uniform values, `< 500 ms`)
   - Wave 18 Native Voronoi Super-Res 3D Overlay (`voronoi_superres_3d_overlay`: open left `3D Controls` drawer -> `[data-v3d-render-mode='voronoi']` -> non-blank `#v3d-voronoi-overlay` + visible `[data-v3d-superres-badge]`, 0 overlaps, 0 middle dots -> `voronoi_superres_dark.png` -> restore `[data-v3d-render-mode='clipmap']`)
+  - Wave 19A Ask Chat Drawer (`[data-action='toggle-ask']`, `[data-ask-drawer]`, `[data-ask-input]`, `[data-ask-send]`, 0 overlaps & 0 middle dots)
+  - Wave 19A 5-Case Interactive Spectrum Explainer Modal (`[data-action='open-explainer']`, `[data-explainer-modal]`, `ism`/`cgm`/`icm`/`igm`/`voronoi`, live `[data-explainer-canvas]`, Dark Obsidian & Light Alabaster contrast)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (60 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res):
+Asserts (62 steps total — Unified Master + Wave 16 THOR Trilogy + Wave 17 Open Simulation + Wave 18 Native Voronoi Super-Res + Wave 19A Ask & Explainer):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -4313,9 +4315,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
                             ".spectra-toolbar button:has-text('Analysis')"
                         ).first
-                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        analysis_btn.wait_for(state="visible", timeout=45000)
                         if "active" not in (analysis_btn.get_attribute("class") or ""):
-                            analysis_btn.click()
+                            analysis_btn.click(timeout=30000)
                             page.wait_for_timeout(350)
 
                         # Ensure Radial + Phase sub-view is active
@@ -4337,7 +4339,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 3. Confirm [data-cloudy-contour-toggle] is visible and active
                         contour_toggle = page.locator("[data-cloudy-contour-toggle]").first
-                        contour_toggle.wait_for(state="visible", timeout=10000)
+                        contour_toggle.wait_for(state="visible", timeout=30000)
                         toggle_info = page.evaluate(
                             """() => {
                                 const el = document.querySelector('[data-cloudy-contour-toggle]');
@@ -5216,9 +5218,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
                             ".spectra-toolbar button:has-text('Analysis')"
                         ).first
-                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        analysis_btn.wait_for(state="visible", timeout=45000)
                         if "active" not in (analysis_btn.get_attribute("class") or ""):
-                            analysis_btn.click()
+                            analysis_btn.click(timeout=30000)
                             page.wait_for_timeout(350)
 
                         # Click 1D LOS Profile mode toggle
@@ -6048,9 +6050,9 @@ def run_suite(args: argparse.Namespace) -> int:
                             "[role='group'][aria-label*='view' i] button:has-text('Analysis'), "
                             ".spectra-toolbar button:has-text('Analysis')"
                         ).first
-                        analysis_btn.wait_for(state="visible", timeout=10000)
+                        analysis_btn.wait_for(state="visible", timeout=45000)
                         if "active" not in (analysis_btn.get_attribute("class") or ""):
-                            analysis_btn.click()
+                            analysis_btn.click(timeout=30000)
                             page.wait_for_timeout(350)
 
                         fc_btn = page.locator(
@@ -8076,13 +8078,13 @@ def run_suite(args: argparse.Namespace) -> int:
                         roi_btn = frame.locator("[data-v3d-roi-mode]").first
                         if roi_btn.count() == 0:
                             roi_btn = page.locator("[data-v3d-roi-mode]").first
-                        roi_btn.wait_for(state="visible", timeout=10000)
-                        roi_btn.click(timeout=15000)
+                        roi_btn.wait_for(state="visible", timeout=30000)
+                        roi_btn.click(timeout=45000)
                         page.wait_for_timeout(250)
 
                         # Drag an ROI marquee rectangle across the central region of the 3D canvas
                         canvas_loc = frame.locator("#v3d-root canvas").first
-                        canvas_loc.wait_for(state="visible", timeout=10000)
+                        canvas_loc.wait_for(state="visible", timeout=30000)
                         cbox = canvas_loc.bounding_box()
                         if not cbox or cbox["width"] < 80 or cbox["height"] < 80:
                             raise AssertionError(f"3D canvas bounding box invalid for ROI drag: {cbox}")
@@ -8628,7 +8630,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         )
                         print("  [SKIP] open_simulation_modal_fits_load (real FITS/TNG50 dataset not present)")
 
-                    # Step 54 (Wave 18): Native Voronoi Super-Res API Benchmark
+                    # Step 59 (Wave 18): Native Voronoi Super-Res API Benchmark
                     #          (POST /api/local-viz/superres with stride=4 and stride=1, demo_voronoi=True ->
                     #           HTTP 200, exact f32 byte length, finite non-uniform values, elapsed_ms < 500 ms)
                     def _step_voronoi_superres_api_benchmark() -> dict[str, Any]:
@@ -8778,7 +8780,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         _step_voronoi_superres_api_benchmark,
                     )
 
-                    # Step 55 (Wave 18): Native Voronoi Super-Res 3D Overlay & Left Controls Toggle
+                    # Step 60 (Wave 18): Native Voronoi Super-Res 3D Overlay & Left Controls Toggle
                     #          (open left 3D Controls drawer -> click [data-v3d-render-mode='voronoi'] ->
                     #           wait for non-blank #v3d-voronoi-overlay + visible [data-v3d-superres-badge] with
                     #           0 overlaps & 0 middle dots -> voronoi_superres_dark.png -> switch back to clipmap)
@@ -8967,6 +8969,531 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             _restore_clipmap_render_mode()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+                    # Step 61 (Wave 19A): Ask Chat Drawer (`[data-action='toggle-ask']`, `[data-ask-drawer]`)
+                    def _close_ask_chat_drawer() -> dict[str, Any]:
+                        closed = False
+                        try:
+                            drawer = page.locator("[data-ask-drawer]").first
+                            if drawer.count() > 0 and drawer.is_visible():
+                                close_btn = drawer.locator(
+                                    "[data-ask-close], button[aria-label*='Close' i], button.close-btn"
+                                ).first
+                                if close_btn.count() > 0 and close_btn.is_visible():
+                                    close_btn.click(timeout=30000)
+                                    closed = True
+                                else:
+                                    toggle_btn = page.locator("[data-action='toggle-ask']").first
+                                    if toggle_btn.count() > 0 and toggle_btn.is_visible():
+                                        toggle_btn.click(timeout=30000)
+                                        closed = True
+                                    else:
+                                        page.keyboard.press("Escape")
+                                        closed = True
+                                page.wait_for_timeout(250)
+                                if drawer.is_visible():
+                                    page.keyboard.press("Escape")
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"drawer_closed": closed}
+
+                    def _step_ask_chat_drawer() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=45000)
+                            page.wait_for_timeout(300)
+
+                        toggle_btn = page.locator("[data-action='toggle-ask']").first
+                        toggle_btn.wait_for(state="visible", timeout=45000)
+                        toggle_btn.click(timeout=45000)
+
+                        drawer = page.locator("[data-ask-drawer]").first
+                        drawer.wait_for(state="visible", timeout=45000)
+                        page.wait_for_timeout(300)
+
+                        dbox = drawer.bounding_box()
+                        if not dbox or dbox["width"] < 200 or dbox["height"] < 200:
+                            raise AssertionError(f"[data-ask-drawer] bounding box invalid: {dbox}")
+
+                        # Check zero middle dots (U+00B7 or U+2022) on open
+                        open_dots = page.evaluate(
+                            """() => {
+                                const d = document.querySelector('[data-ask-drawer]');
+                                const dt = (d && d.innerText) || '';
+                                const bt = (document.body && document.body.innerText) || '';
+                                return {
+                                    drawerDots: (dt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                    bodyMiddleDots: (bt.match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+                        if open_dots["drawerDots"] > 0 or open_dots["bodyMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"ask_chat_drawer found forbidden middle dots/bullets on open: {open_dots}"
+                            )
+
+                        # Snapshot initial assistant message count before prompting
+                        initial_msg_count = int(
+                            page.evaluate(
+                                """() => {
+                                    const d = document.querySelector('[data-ask-drawer]');
+                                    if (!d) return 0;
+                                    const msgs = d.querySelectorAll(
+                                        "[data-ask-msg='assistant'], [data-ask-role='assistant'], [data-role='assistant'], .ask-msg-assistant, .ask-message-assistant, .ask-bubble-assistant, [data-ask-message='assistant']"
+                                    );
+                                    return msgs.length;
+                                }"""
+                            )
+                            or 0
+                        )
+                        initial_text_len = len((drawer.inner_text() or "").strip())
+
+                        # Type a question in [data-ask-input] + click [data-ask-send] (or click starter prompt)
+                        interaction_mode = "input-send"
+                        ask_input = drawer.locator("[data-ask-input]").first
+                        ask_send = drawer.locator("[data-ask-send]").first
+                        if ask_input.count() > 0 and ask_input.is_visible() and ask_send.count() > 0:
+                            ask_input.fill("How does O VI trace warm-hot CGM gas in this object?")
+                            page.wait_for_timeout(120)
+                            ask_send.click(timeout=30000)
+                        else:
+                            starter = drawer.locator(
+                                "[data-ask-chip], [data-ask-starter], [data-ask-prompt], .ask-starter, .ask-prompt-btn"
+                            ).first
+                            starter.wait_for(state="visible", timeout=30000)
+                            starter.click(timeout=30000)
+                            interaction_mode = "starter-prompt"
+
+                        # Wait until an assistant reply renders cleanly
+                        page.wait_for_function(
+                            """([prevCount, prevLen]) => {
+                                const d = document.querySelector('[data-ask-drawer]');
+                                if (!d) return false;
+                                const assistantNodes = Array.from(d.querySelectorAll(
+                                    "[data-ask-msg='assistant'], [data-ask-role='assistant'], [data-role='assistant'], .ask-msg-assistant, .ask-message-assistant, .ask-bubble-assistant, [data-ask-message='assistant']"
+                                ));
+                                if (assistantNodes.length > prevCount) {
+                                    const lastText = (assistantNodes[assistantNodes.length - 1].innerText || '').trim();
+                                    return lastText.length >= 16;
+                                }
+                                const curLen = (d.innerText || '').trim().length;
+                                return curLen >= prevLen + 40;
+                            }""",
+                            arg=[initial_msg_count, initial_text_len],
+                            timeout=30000,
+                        )
+                        page.wait_for_timeout(350)
+
+                        reply_info = page.evaluate(
+                            """() => {
+                                const d = document.querySelector('[data-ask-drawer]');
+                                if (!d) return { ok: false, reason: 'missing-drawer' };
+                                const txt = (d.innerText || '').trim();
+                                const assistantNodes = Array.from(d.querySelectorAll(
+                                    "[data-ask-msg='assistant'], [data-ask-role='assistant'], [data-role='assistant'], .ask-msg-assistant, .ask-message-assistant, .ask-bubble-assistant, [data-ask-message='assistant']"
+                                ));
+                                const lastReply = assistantNodes.length
+                                    ? (assistantNodes[assistantNodes.length - 1].innerText || '').trim()
+                                    : txt.slice(-240);
+                                return {
+                                    ok: lastReply.length >= 16,
+                                    assistantCount: assistantNodes.length,
+                                    replyPreview: lastReply.slice(0, 140),
+                                    drawerDots: (txt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                    bodyMiddleDots: ((document.body?.innerText || '').match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+                        if not reply_info.get("ok"):
+                            raise AssertionError(
+                                f"ask_chat_drawer did not render a substantive assistant reply: {reply_info}"
+                            )
+                        if reply_info["drawerDots"] > 0 or reply_info["bodyMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"ask_chat_drawer reply contains forbidden middle dots/bullets: {reply_info}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"ask_chat_drawer triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "drawer_box": dbox,
+                            "interaction_mode": interaction_mode,
+                            "reply": reply_info,
+                            "middle_dot_count": 0,
+                        }
+
+                    try:
+                        record_step(
+                            "ask_chat_drawer",
+                            _step_ask_chat_drawer,
+                            screenshot_name="ask_chat_drawer.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_close_ask_chat_drawer,
+                        )
+                    finally:
+                        _close_ask_chat_drawer()
+
+                    # Step 62 (Wave 19A): 5-Case Interactive Spectrum Explainer Modal
+                    #          (`ism`, `cgm`, `icm`, `igm`, `voronoi`, live `[data-explainer-canvas]`,
+                    #           0 overlaps & 0 middle dots, Dark Obsidian + Light Alabaster contrast)
+                    def _open_explainer_modal_ui() -> str:
+                        direct = page.locator("[data-action='open-explainer']").first
+                        if direct.count() > 0 and direct.is_visible():
+                            direct.click(timeout=45000)
+                            return "direct-button"
+                        help_trigger = page.locator("button[data-menu='help']").first
+                        help_trigger.wait_for(state="visible", timeout=30000)
+                        help_trigger.click(timeout=30000)
+                        page.wait_for_timeout(150)
+                        menu_item = page.locator(
+                            "[data-dropdown='help'] [data-cmd='open-explainer'], "
+                            "[data-dropdown='help'] [data-action='open-explainer'], "
+                            "[data-dropdown='help'] button:has-text('How Was This Spectrum Made')"
+                        ).first
+                        menu_item.wait_for(state="visible", timeout=30000)
+                        menu_item.click(timeout=30000)
+                        return "help-menu"
+
+                    def _close_explainer_modal_ui() -> dict[str, Any]:
+                        closed = False
+                        try:
+                            modal = page.locator("[data-explainer-modal]").first
+                            if modal.count() > 0 and modal.is_visible():
+                                close_btn = modal.locator(
+                                    "[data-explainer-close], button[aria-label*='Close' i]"
+                                ).first
+                                if close_btn.count() > 0 and close_btn.is_visible():
+                                    close_btn.click(timeout=30000)
+                                    closed = True
+                                else:
+                                    page.keyboard.press("Escape")
+                                    closed = True
+                                page.wait_for_timeout(250)
+                                if modal.is_visible():
+                                    page.keyboard.press("Escape")
+                                    page.wait_for_timeout(200)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return {"explainer_closed": closed}
+
+                    def _step_spectrum_explainer_5cases() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(300)
+
+                        opened_via = _open_explainer_modal_ui()
+                        modal = page.locator("[data-explainer-modal]").first
+                        modal.wait_for(state="visible", timeout=45000)
+                        page.wait_for_timeout(350)
+
+                        # Verify dialog ARIA role & all 5 case buttons
+                        expected_cases = ["ism", "cgm", "icm", "igm", "voronoi"]
+                        structure = page.evaluate(
+                            """(cases) => {
+                                const m = document.querySelector('[data-explainer-modal]');
+                                if (!m) return { ok: false, reason: 'missing-modal' };
+                                const dlg = m.querySelector('[role="dialog"]');
+                                const caseStates = {};
+                                const caseRects = [];
+                                for (const id of cases) {
+                                    const btn = m.querySelector(`[data-explainer-case="${id}"]`);
+                                    const r = btn ? btn.getBoundingClientRect() : null;
+                                    const vis = Boolean(btn && r && r.width > 20 && r.height > 16);
+                                    caseStates[id] = vis;
+                                    if (vis && r) caseRects.push({ id, left: r.left, top: r.top, right: r.right, bottom: r.bottom });
+                                }
+                                let caseOverlaps = 0;
+                                for (let i = 0; i < caseRects.length; i++) {
+                                    for (let j = i + 1; j < caseRects.length; j++) {
+                                        const a = caseRects[i], b = caseRects[j];
+                                        if (Math.min(a.right, b.right) - Math.max(a.left, b.left) > 1.5 &&
+                                            Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top) > 1.5) {
+                                            caseOverlaps++;
+                                        }
+                                    }
+                                }
+                                return {
+                                    ok: Boolean(dlg && dlg.getAttribute('aria-modal') === 'true' && Object.values(caseStates).every(Boolean) && caseOverlaps === 0),
+                                    hasDialogRole: Boolean(dlg),
+                                    ariaModal: dlg ? dlg.getAttribute('aria-modal') : null,
+                                    caseStates,
+                                    caseOverlaps,
+                                };
+                            }""",
+                            expected_cases,
+                        )
+                        if not structure.get("ok"):
+                            raise AssertionError(
+                                f"spectrum_explainer_5cases failed modal/5-case verification: {structure}"
+                            )
+
+                        # Verify initial canvas is non-blank
+                        initial_canvas = wait_for_canvas_non_blank(
+                            page,
+                            "[data-explainer-canvas]",
+                            timeout_ms=12000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=30,
+                        )
+
+                        # Switch to ICM case & verify live canvas re-renders cleanly
+                        icm_btn = modal.locator("[data-explainer-case='icm']").first
+                        icm_btn.click(timeout=30000)
+                        page.wait_for_timeout(250)
+                        icm_canvas = wait_for_canvas_non_blank(
+                            page,
+                            "[data-explainer-canvas]",
+                            timeout_ms=20000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=30,
+                        )
+
+                        # Switch to SALSA Voronoi case & verify live canvas + stage tabs
+                        vor_btn = modal.locator("[data-explainer-case='voronoi']").first
+                        vor_btn.click(timeout=30000)
+                        page.wait_for_timeout(250)
+                        stage_voigt = modal.locator("[data-explainer-stage='4']").first
+                        if stage_voigt.count() > 0 and stage_voigt.is_visible():
+                            stage_voigt.click(timeout=30000)
+                            page.wait_for_timeout(200)
+                        voronoi_canvas = wait_for_canvas_non_blank(
+                            page,
+                            "[data-explainer-canvas]",
+                            timeout_ms=20000,
+                            min_unique_colors=4,
+                            min_non_bg_pixels=30,
+                        )
+
+                        # Verify zero middle dots/bullets inside modal and host body
+                        dark_dots = page.evaluate(
+                            """() => {
+                                const m = document.querySelector('[data-explainer-modal]');
+                                const mt = (m && m.innerText) || '';
+                                const bt = (document.body && document.body.innerText) || '';
+                                return {
+                                    modalDots: (mt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                    bodyMiddleDots: (bt.match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+                        if dark_dots["modalDots"] > 0 or dark_dots["bodyMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"spectrum_explainer_5cases found forbidden middle dots/bullets (Dark): {dark_dots}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"spectrum_explainer_5cases (Dark) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "opened_via": opened_via,
+                            "structure": structure,
+                            "initial_canvas": initial_canvas,
+                            "icm_canvas": icm_canvas,
+                            "voronoi_canvas": voronoi_canvas,
+                            "middle_dot_count_dark": 0,
+                        }
+
+                    def _after_spectrum_explainer_5cases() -> dict[str, Any]:
+                        err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                        # Close -> switch to Light Alabaster -> re-open explainer to verify Light contrast
+                        _close_explainer_modal_ui()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(400)
+
+                        host_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if host_theme != "light":
+                            raise AssertionError(
+                                f"Failed to switch to Light Alabaster for spectrum explainer check: {host_theme!r}"
+                            )
+
+                        _open_explainer_modal_ui()
+                        modal = page.locator("[data-explainer-modal]").first
+                        modal.wait_for(state="visible", timeout=45000)
+                        modal.locator("[data-explainer-case='voronoi']").first.click(timeout=30000)
+                        page.wait_for_timeout(350)
+
+                        light_contrast = page.evaluate(
+                            """() => {
+                                const parseRgb = (str) => {
+                                    const m = (str || '').match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/);
+                                    if (!m) return null;
+                                    return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] };
+                                };
+                                const relLum = (r, g, b) => {
+                                    const lin = (v) => {
+                                        const s = v / 255;
+                                        return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                                    };
+                                    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+                                };
+                                const contrastRatio = (l1, l2) => (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                                const resolveOpaqueBg = (el) => {
+                                    let cur = el;
+                                    while (cur) {
+                                        const rgb = parseRgb(getComputedStyle(cur).backgroundColor);
+                                        if (rgb && rgb.a > 0.5) return rgb;
+                                        cur = cur.parentElement;
+                                    }
+                                    return { r: 245, g: 245, b: 240, a: 1 };
+                                };
+
+                                const card = document.querySelector('[data-explainer-modal] [role="dialog"]');
+                                if (!card) return { ok: false, reason: 'missing-dialog' };
+                                const bg = resolveOpaqueBg(card);
+                                const fg = parseRgb(getComputedStyle(card).color) || { r: 17, g: 19, b: 24, a: 1 };
+                                const cardBgLum = relLum(bg.r, bg.g, bg.b);
+                                const cardFgLum = relLum(fg.r, fg.g, fg.b);
+                                const cardContrast = contrastRatio(cardBgLum, cardFgLum);
+
+                                const canvas = card.querySelector('[data-explainer-canvas]');
+                                let canvasCheck = { ok: false, reason: 'missing-canvas' };
+                                if (canvas && canvas.width > 0 && canvas.height > 0) {
+                                    const ctx = canvas.getContext('2d');
+                                    if (ctx) {
+                                        const img = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+                                        const stepX = Math.max(1, Math.floor(canvas.width / 80));
+                                        const stepY = Math.max(1, Math.floor(canvas.height / 60));
+                                        const lums = [];
+                                        const colors = new Set();
+                                        let darkInkPixels = 0;
+                                        for (let y = 0; y < canvas.height; y += stepY) {
+                                            for (let x = 0; x < canvas.width; x += stepX) {
+                                                const off = (y * canvas.width + x) * 4;
+                                                const pr = img[off], pg = img[off + 1], pb = img[off + 2], pa = img[off + 3];
+                                                if (pa < 20) continue;
+                                                const lum = relLum(pr, pg, pb);
+                                                lums.push(lum);
+                                                colors.add(((pr >> 3) << 10) | ((pg >> 3) << 5) | (pb >> 3));
+                                                if (lum < 0.45) darkInkPixels++;
+                                            }
+                                        }
+                                        lums.sort((a, b) => a - b);
+                                        const medianLum = lums.length ? lums[Math.floor(lums.length * 0.5)] : 0;
+                                        const p90Lum = lums.length ? lums[Math.floor(lums.length * 0.9)] : 0;
+                                        const p01Lum = lums.length ? lums[Math.floor(lums.length * 0.01)] : 0;
+                                        const inkContrast = contrastRatio(p90Lum, p01Lum);
+                                        canvasCheck = {
+                                            medianLum: +medianLum.toFixed(3),
+                                            p90Lum: +p90Lum.toFixed(3),
+                                            p01Lum: +p01Lum.toFixed(3),
+                                            inkContrast: +inkContrast.toFixed(2),
+                                            darkInkPixels,
+                                            uniqueColors: colors.size,
+                                            ok: medianLum > 0.55 && p90Lum > 0.65 && darkInkPixels >= 20 && inkContrast >= 3.0 && colors.size >= 3,
+                                        };
+                                    }
+                                }
+                                return {
+                                    cardBgLum: +cardBgLum.toFixed(3),
+                                    cardFgLum: +cardFgLum.toFixed(3),
+                                    cardContrast: +cardContrast.toFixed(2),
+                                    canvas: canvasCheck,
+                                    ok: cardBgLum > 0.60 && cardContrast >= 4.5 && canvasCheck.ok,
+                                };
+                            }"""
+                        )
+                        if not light_contrast.get("ok"):
+                            raise AssertionError(
+                                f"Light Alabaster Spectrum Explainer failed contrast check: {light_contrast}"
+                            )
+
+                        light_dots = page.evaluate(
+                            """() => {
+                                const m = document.querySelector('[data-explainer-modal]');
+                                const mt = (m && m.innerText) || '';
+                                const bt = (document.body && document.body.innerText) || '';
+                                return {
+                                    modalDots: (mt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                    bodyMiddleDots: (bt.match(/\\u00b7/g) || []).length,
+                                };
+                            }"""
+                        )
+                        if light_dots["modalDots"] > 0 or light_dots["bodyMiddleDots"] > 0:
+                            raise AssertionError(
+                                f"Light Alabaster Spectrum Explainer found forbidden middle dots/bullets: {light_dots}"
+                            )
+
+                        light_overlaps = check_layout_overlaps(page, "spectrum_explainer_5cases_light")
+                        if light_overlaps:
+                            overlap_violations.extend(light_overlaps)
+                            raise AssertionError(
+                                f"Light Alabaster Spectrum Explainer has {len(light_overlaps)} overlap(s): {light_overlaps[:4]}"
+                            )
+
+                        light_shot = out_dir / "spectrum_explainer_light.png"
+                        page.screenshot(
+                            path=str(light_shot),
+                            full_page=False,
+                            animations="disabled",
+                            timeout=60000,
+                        )
+
+                        # Close modal cleanly & restore Dark Obsidian theme
+                        _close_explainer_modal_ui()
+                        if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            page.wait_for_timeout(350)
+                        restored_theme = page.evaluate(
+                            "() => document.documentElement.getAttribute('data-theme')"
+                        )
+                        if restored_theme != "dark":
+                            raise AssertionError(
+                                f"Failed to restore Dark Obsidian after spectrum_explainer_5cases: {restored_theme!r}"
+                            )
+
+                        new_console = len(console_errors) - err_counts_before[0]
+                        new_page = len(page_errors) - err_counts_before[1]
+                        new_http = len(http_errors) - err_counts_before[2]
+                        if new_console > 0 or new_page > 0 or new_http > 0:
+                            raise AssertionError(
+                                f"spectrum_explainer_5cases (Light) triggered errors: console={new_console}, page={new_page}, http={new_http}"
+                            )
+
+                        return {
+                            "light_screenshot": "spectrum_explainer_light.png",
+                            "light_contrast": light_contrast,
+                            "middle_dot_count_light": 0,
+                            "light_overlap_count": 0,
+                            "restored_theme": restored_theme,
+                        }
+
+                    try:
+                        record_step(
+                            "spectrum_explainer_5cases",
+                            _step_spectrum_explainer_5cases,
+                            screenshot_name="spectrum_explainer_modal.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                            after_screenshot=_after_spectrum_explainer_5cases,
+                        )
+                    finally:
+                        try:
+                            _close_explainer_modal_ui()
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
                 finally:

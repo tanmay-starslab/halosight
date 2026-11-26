@@ -143,6 +143,9 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 - **Split-Ratio Persistence & Compact `1024 × 700` Layout:**
   - Dragging the vertical split divider between the 3D Stage and Spectra/Analysis pane clamps cleanly to `30%–72%` and persists automatically in `localStorage` (`cgs_split_ratio_v1`, synced across tabs); double-clicking the divider (or pressing `Home`/`0`/`Enter` while focused) resets to `50/50`, and `ArrowLeft`/`ArrowRight` adjusts in `2%` keyboard steps.
   - Responsive header, rail, colorbar, and floating-pill geometry stays overlap-free with zero horizontal overflow down to compact **`1024 × 700`** MacBook screens.
+- **Ask Cosmic Gas Studio Chat Drawer & 5-Case Interactive Spectrum Explainer (Wave 19A):**
+  - **Ask Cosmic Gas Studio (`#ask-chat-drawer`, `[data-action='toggle-ask']`, shortcut `A`, `⌘K`, `Help → Ask Cosmic Gas Studio`):** Slide-over frosted-glass assistant grounded in the active scale, halo, impact parameter $b$, redshift $z$, and top detected ions. Runs 100% locally offline across the full astrophysics corpus (ISM/CGM/ICM/IGM, CLOUDY c17.03 CIE/PIE, SALSA Voronoi ray-tracing, Voigt profiles, Curve of Growth, covering fractions, and observatory detectability) and optionally connects to a configured live portal `/api/chat` backend with graceful local fallback.
+  - **How Was This Spectrum Made? (`#spectrum-explainer-modal`, `[data-action='open-explainer']`, Spectra footer `How it's made`, `⌘K`, `Help → How Was This Spectrum Made?`):** Interactive 5-case (`ISM (pc–500 pc)`, `CGM (10–300 kpc)`, `ICM (0.1–3 Mpc)`, `IGM (10–300 Mpc)`, and `Local Sim (SALSA Voronoi)`) radiative-transfer lab stepping through Geometry, CLOUDY c17.03 ionization, Optical Depth $\tau(v)$, Telescope LSF & Noise, and Voigt Fit & Kinematics with live `Impact b`, `Resolving Power R`, and `S/N` sliders, real-time Tepper-Garcia Voigt synthesis, optional on-demand portal walkthrough embed, and Dark Obsidian + Light Alabaster contrast parity.
 
 ---
 
@@ -157,9 +160,9 @@ Open local simulations, multi-file snapshot directories, cutouts, FITS 3D cubes,
 
 ---
 
-## 8. 60-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 62-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 60-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 62-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -217,17 +220,20 @@ Optional flags:
     - `canvas_focus_shortcut_forward`: Clicks the 3D WebGL `<canvas>` inside the iframe, verifies `v` toggles Stack/Grid and `?` opens `[data-shortcuts-modal]` (`canvas_shortcut_forward.png`), then closes cleanly via `Escape`.
     - `velocity_caliper_latex_ratios`: In Stack mode with an active velocity caliper drag, verifies `[data-caliper-latex]` and `[data-caliper-ratios]` are visible with `0` overlaps & `0` middle dots, clicks `[data-caliper-latex]` and confirms `Copied` feedback (`velocity_caliper_ratios_dark.png`).
     - `milestone_50_full_regression_audit`: Verifies Light Alabaster Stack caliper ratios (`velocity_caliper_ratios_light.png`), verifies all 6 core Rust API endpoints (`/api/health`, `/api/stats`, `/api/telemetry`, `/api/cloudy/ion-locus?ion=OVI&z=0`, `/api/cloudy/ion-ratio?ion_num=OVI&ion_den=HI&z=0`, `/api/kinematics/cog?ion=HI&b=10,25,50`) return HTTP 200 JSON, confirms `0` middle dots across host + 3D iframe and `0` console/page/HTTP errors, and restores Dark Obsidian Grid cleanly.
-14. Exercises **Wave 16 THOR Live Display Trilogy (Steps 54–56)**:
+14. Exercises **Wave 16 THOR Live Display Trilogy**:
     - `thor_depth_ortho_autorange`: Opens `#v3d-controls-drawer`, switches to `[data-v3d-proj='ortho']`, adjusts `[data-v3d-depth-near]`, clicks `[data-v3d-range-sigmaclip]`, asserts `0` middle dots & `0` overlaps (`thor_depth_ortho_controls.png`), and restores perspective & full depth slab.
     - `thor_roi_16ion_bundle`: Activates `[data-v3d-roi-mode]`, drags a 3D ROI marquee on the WebGL2 canvas, verifies `[data-roi-panel]` opens with non-blank canvases across `2D Pixels`, `3D Cells`, and `n×n Bundle (16 Ions)`, toggles `τ(v)`, asserts `← Toward Observer` / `Away →` labels, `0` middle dots & `0` overlaps (`thor_roi_bundle_panel.png`), and closes cleanly.
     - `live_rpc_ws_bridge`: Drives `/ws/live` via `scripts/cgs_live_client.py` verifying `get_state` capabilities, `set_projection_bounds`, stale-sequence `Superseded` rejection, `set_camera`, `get_frame` (`value` + `weight` float32 decode), `POST /api/roi/histogram`, and `POST /api/ray/bundle`.
-15. Exercises **Wave 17 Generalized Open Simulation Live Inspector & Real FITS 3D Cube Load (Steps 57–58)**:
+15. Exercises **Wave 17 Generalized Open Simulation Live Inspector & Real FITS 3D Cube Load**:
     - `open_simulation_inspect_real`: Calls `POST /api/simulation/inspect` on real Sol datasets when present (`/scratch/tsingh65/FIRE/snapdir_600` 8-shard FIRE-2, `/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5` shard-0 auto-stitch, `/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5` TNG50-1 cutout, and `/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits` FITS 3D cube), asserting HTTP 200, `shard_count == 8` from both dir and shard-0, `PartType0/1/4 > 0`, and `< 500 ms` inspect latency.
     - `open_simulation_modal_fits_load`: Opens the `Open Simulation` modal, inspects a real FITS 3D cube or TNG50 cutout in `[data-sim-inspect-card]` with `0` overlaps & `0` middle dots (`open_simulation_inspect.png`), and loads the real FITS 3D cube into the live 3D viewer (`open_simulation_fits_3d.png`) with `0` console/page/HTTP errors.
-16. Exercises **Wave 18 Native Voronoi Super-Resolution (Steps 59–60)**:
+16. Exercises **Wave 18 Native Voronoi Super-Resolution**:
     - `voronoi_superres_api_benchmark`: Benchmarks `POST /api/local-viz/superres` at `stride=4` and `stride=1` (`demo_voronoi=True`), asserting HTTP 200, exact `f32` byte length, finite non-uniform values, and `elapsed_ms < 500 ms`.
     - `voronoi_superres_3d_overlay`: Opens the left-docked `3D Controls` drawer, activates `[data-v3d-render-mode='voronoi']`, waits for non-blank `#v3d-voronoi-overlay` Voronoi cells + visible `[data-v3d-superres-badge]` with `0` overlaps & `0` middle dots (`voronoi_superres_dark.png`), and switches cleanly back to `[data-v3d-render-mode='clipmap']`.
-17. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **60 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+17. Exercises **Wave 19A Ask Chat Drawer & 5-Case Interactive Spectrum Explainer**:
+    - `ask_chat_drawer`: Opens `#ask-chat-drawer` via `[data-action='toggle-ask']`, verifies `0` overlaps & `0` middle dots, submits a live astrophysics question via `[data-ask-input]` + `[data-ask-send]`, verifies grounded assistant reply (`ask_chat_drawer.png`), and closes cleanly.
+    - `spectrum_explainer_5cases`: Opens `#spectrum-explainer-modal` via `[data-action='open-explainer']`, verifies `role="dialog"`, `aria-modal="true"`, all 5 cases (`ism`, `cgm`, `icm`, `igm`, `voronoi`), non-blank live `[data-explainer-canvas]`, switches through `icm` and `voronoi` (`spectrum_explainer_modal.png`), verifies Light Alabaster WCAG card & canvas contrast (`spectrum_explainer_light.png`) with `0` overlaps & `0` middle dots, and restores Dark Obsidian cleanly.
+18. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **62 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
@@ -250,6 +256,7 @@ Press **`?`** anywhere (outside text inputs — including while focused inside t
 | `H` | Toggle Hands-Free Webcam Head & Hand Tracking |
 | `Space` | Re-cast 16-Ion Sightline Ray |
 | `T` | Toggle Dark / Light Theme |
+| `A` | Toggle Ask Cosmic Gas Studio Chat Drawer |
 | `Esc` | Close Open Modal / Drawer |
 
 ---

@@ -94,6 +94,8 @@ export interface CommandPaletteActions {
   onHistoryForward?: () => void;
   onSelectObservatoryPreset?: (presetId: string, zObs: number) => void;
   onToggleVoronoiSuperres?: () => void;
+  onToggleAsk?: () => void;
+  onOpenExplainer?: () => void;
 }
 
 export class CommandPalette {
@@ -222,6 +224,24 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Ask Cosmic Gas Studio (Chat)',
+      'A — Context-aware astrophysics assistant (ISM/CGM/ICM/IGM & CLOUDY)',
+      'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
+      29,
+      () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'How Was This Spectrum Made? (5-Case Explainer)',
+      'Interactive ISM, CGM, ICM, IGM & SALSA Voronoi radiative-transfer lab',
+      'how spectrum made explainer synthetic spectra voigt salsa voronoi cloudy tutorial walkthrough',
+      29,
+      () => this.extraActions.onOpenExplainer?.(),
+    );
     this.pushItem(
       items,
       'Actions',
