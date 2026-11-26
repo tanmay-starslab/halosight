@@ -129,7 +129,9 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenLyaMcrt?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -454,11 +456,29 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Chemical Evolution & Nucleosynthesis Lab',
+      '[alpha/Fe] vs [Fe/H] APOGEE knee, [N/O] & [C/O] vs JWST GN-z11, Peeples+14 CGM metal budget & CCSN/SN Ia/AGB yields',
+      'chemical evolution nucleosynthesis yields alpha/fe fe/h apogee dr17 knee snia dtd maoz mannucci ccsn agb vms n/o c/o jwst gn-z11 ceers-1019 glass-z12 sdss peeples14 cgm metal budget missing metals closed box rk4',
+      31,
+      () => this.extraActions.onOpenChemEvo?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Remote SSH & HPC Cluster Compute',
       'Connect to Slurm / PBS / LSF / Direct SSH compute nodes with CPU, RAM, GPU sliders & auto-tunnel',
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Lyα Resonant-Line MCRT & Extended CGM Halo Studio',
+      'Monte Carlo Lyα scattering (RASCAS/COLT), double peaks (B/R, Δv_peak), LyC leakage (Izotov+18) & MUSE/KCWI halos',
+      'lya lyman alpha mcrt monte carlo radiative transfer resonant scattering rascas colt tlac neufeld verhamme izotov lzlcs lyc leakage escape fraction muse leclercq wisotzki kcwi halo double peak',
+      31,
+      () => this.extraActions.onOpenLyaMcrt?.(),
     );
     this.pushItem(
       items,

@@ -24,6 +24,7 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
+import { LyaMcrtModal } from './components/LyaMcrtModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
@@ -40,6 +41,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -915,7 +917,9 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openChemEvo = (): void => {};
   let openRemoteCompute = (): void => {};
+  let openLyaMcrt = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -971,7 +975,9 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenLyaMcrt: () => openLyaMcrt(),
   });
 
   const showToast = createToastController(root);
@@ -1026,6 +1032,9 @@ function bootstrap(): void {
   const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const lyaMcrtModal = new LyaMcrtModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
@@ -1039,6 +1048,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const chemEvoModal = new ChemEvoModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -2179,10 +2191,22 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'chemEvo',
+    el: chemEvoModal.el,
+    isOpen: () => chemEvoModal.isOpen(),
+    close: (opts) => chemEvoModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
     close: (opts) => remoteComputeModal.close(opts),
+  });
+  modalManager.register({
+    id: 'lyaMcrt',
+    el: lyaMcrtModal.el,
+    isOpen: () => lyaMcrtModal.isOpen(),
+    close: (opts) => lyaMcrtModal.close(opts),
   });
   modalManager.register({
     id: 'askDrawer',
@@ -2265,6 +2289,10 @@ function bootstrap(): void {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
   };
 
+  openChemEvo = () => {
+    modalManager.open('chemEvo', () => chemEvoModal.open());
+  };
+
   openVoigtLab = () => {
     modalManager.open('voigtLab', () => voigtLabModal.open('demo_cos_ovi'));
   };
@@ -2285,6 +2313,10 @@ function bootstrap(): void {
 
   openRemoteCompute = () => {
     modalManager.open('remoteCompute', () => remoteComputeModal.open());
+  };
+
+  openLyaMcrt = () => {
+    modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2894,7 +2926,9 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onOpenLyaMcrt: () => openLyaMcrt(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3187,11 +3221,13 @@ function bootstrap(): void {
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
+    lyaMcrtModal.el,
     jwstAlmaModal.el,
     substructureLabModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    chemEvoModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,

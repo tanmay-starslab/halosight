@@ -63,8 +63,10 @@ export interface TopHeaderActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
   onOpenIonZoom?: () => void;
+  onOpenLyaMcrt?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -318,6 +320,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-igm-eor">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-lya-mcrt">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>${formatMathHtml('Lyα Resonant MCRT & CGM Halo Studio')}</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="ISM, Disks and Multi-Messenger">
@@ -330,6 +335,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-outflows-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>Galactic Outflows &amp; Winds Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-chem-evo">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Chemical Evolution &amp; Nucleosynthesis Lab</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-radio-observatory">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('radio-dish', 13)}</span><span>Radio Synchrotron &amp; HI 21 cm</span></span>
@@ -1090,8 +1098,14 @@ export class TopHeader {
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
         break;
+      case 'open-chem-evo':
+        this.actions.onOpenChemEvo?.();
+        break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-lya-mcrt':
+        this.actions.onOpenLyaMcrt?.();
         break;
       case 'help-docs':
       case 'help-about':
