@@ -24,6 +24,7 @@ import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
 import { IfuViewerModal } from './components/IfuViewerModal';
 import { LensingPhaseSpaceModal } from './components/LensingPhaseSpaceModal';
+import { LyaMcrtModal } from './components/LyaMcrtModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { MorphEnvModal } from './components/MorphEnvModal';
 import { ShocksCavitiesModal } from './components/ShocksCavitiesModal';
@@ -914,6 +915,7 @@ function bootstrap(): void {
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
+  let openLyaMcrt = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -969,6 +971,7 @@ function bootstrap(): void {
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
+    onOpenLyaMcrt: () => openLyaMcrt(),
   });
 
   const showToast = createToastController(root);
@@ -1021,6 +1024,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const lensingPhaseSpaceModal = new LensingPhaseSpaceModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const lyaMcrtModal = new LyaMcrtModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
@@ -2173,6 +2179,12 @@ function bootstrap(): void {
     close: (opts) => remoteComputeModal.close(opts),
   });
   modalManager.register({
+    id: 'lyaMcrt',
+    el: lyaMcrtModal.el,
+    isOpen: () => lyaMcrtModal.isOpen(),
+    close: (opts) => lyaMcrtModal.close(opts),
+  });
+  modalManager.register({
     id: 'askDrawer',
     el: askDrawer.el,
     isOpen: () => askDrawer.isOpen(),
@@ -2269,6 +2281,10 @@ function bootstrap(): void {
 
   openRemoteCompute = () => {
     modalManager.open('remoteCompute', () => remoteComputeModal.open());
+  };
+
+  openLyaMcrt = () => {
+    modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2878,6 +2894,7 @@ function bootstrap(): void {
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
+      onOpenLyaMcrt: () => openLyaMcrt(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3170,6 +3187,7 @@ function bootstrap(): void {
     bayesianAbsorberModal.el,
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
+    lyaMcrtModal.el,
     jwstAlmaModal.el,
     dmHaloLabModal.el,
     igmEorModal.el,
