@@ -670,6 +670,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/simulation/inspect", post(simulation_inspect_handler))
         .route("/api/simulation/open", post(simulation_open_handler))
         .route("/api/tng/simulations", get(tng_api::tng_simulations_handler))
+        .route(
+            "/api/tng/search-fields",
+            get(tng_api::tng_search_fields_handler),
+        )
         .route("/api/tng/verify-key", post(tng_api::tng_verify_key_handler))
         .route("/api/tng/search", post(tng_api::tng_search_handler))
         .route(
