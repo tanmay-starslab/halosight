@@ -40,6 +40,7 @@ pub mod profiles;
 pub mod projections;
 pub mod raycast;
 pub mod roi;
+pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
 pub mod survey;
@@ -141,6 +142,15 @@ pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
+};
+pub use shocks::{
+    analyze_rps, analyze_shocks, build_demo_cgm_outflow_snapshot, build_demo_icm_merger_snapshot,
+    build_demo_jellyfish_snapshot, detect_demo_cluster_cavities, detect_xray_cavities_from_map,
+    detect_xray_cavities_from_snapshot, kang07_cr_efficiency, kang07_thermal_efficiency,
+    rankine_hugoniot_mach_from_pressure_ratio, synthesize_beta_cluster_cavity_map, BetaModelFit,
+    DetectedXrayCavity, RpsAnalysisRequest, RpsAnalysisResult, RpsRadialBin, ShockAnalysisRequest,
+    ShockAnalysisResult, ShockSpectrumBin, SyntheticCavitySpec, XrayCavityRequest,
+    XrayCavityResult,
 };
 pub use io::{
     filter_snapshot_subvolume, format_spectrum_ascii, load_hdf5_subvolume,
