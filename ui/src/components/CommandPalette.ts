@@ -104,6 +104,7 @@ export interface CommandPaletteActions {
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenMultiMessenger?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -248,6 +249,15 @@ export class CommandPalette {
       'disk ism lab kinematics circularity kappa rot axis ratio triaxiality hih2 h2 br06 k13 gk11 kennicutt schmidt sfr rotation curve',
       29,
       () => this.extraActions.onOpenDiskIsm?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Multi-Messenger Maps & X-Ray Microcalorimeter',
+      '2x2 X-Ray SB, Compton-y, FRB DM, Faraday RM & XRISM/X-IFU/LEM Studio',
+      'multi messenger maps xray x-ray microcalorimeter xrism resolve athena xifu lem erosita chandra acis compton y sz ksz frb dm faraday rm fits mazzotta tsl',
+      30,
+      () => this.extraActions.onOpenMultiMessenger?.(),
     );
     this.pushItem(
       items,
