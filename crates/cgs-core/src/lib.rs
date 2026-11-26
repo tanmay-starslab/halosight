@@ -39,6 +39,7 @@ pub mod morphology;
 pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
+pub mod radio;
 pub mod raycast;
 pub mod roi;
 pub mod shocks;
@@ -166,6 +167,13 @@ pub use io::{
 pub use projections::{
     export_projected_map_fits, project_multi_messenger_maps, ProjectedMap, ProjectionBundleResult,
     ProjectionCamera, ProjectionConfig, ProjectionMapKind,
+};
+pub use radio::{
+    compute_hi21cm_profile, compute_synchrotron_maps, export_radio_map_fits, format_hi21cm_csv,
+    format_radio_apj_latex, generate_demo_radio_disk, generate_demo_radio_icm,
+    sparc_reference_points, synchrotron_prefactor_cgs, BFieldQuiver, BtfrResult, CreModel,
+    Hi21cmProfileResult, Hi21cmRequest, RadioBand, RadioFitsLayer, SparcGalaxyPoint,
+    SynchrotronMapResult, SynchrotronRequest, BTFR_INTERCEPT, BTFR_SCATTER_DEX, BTFR_SLOPE,
 };
 pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
