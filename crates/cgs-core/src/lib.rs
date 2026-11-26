@@ -25,6 +25,7 @@
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod catalog;
+pub mod chem_evo;
 pub mod clipmap;
 pub mod compare;
 pub mod derived_cache;
@@ -39,6 +40,7 @@ pub mod io;
 pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
+pub mod lya_mcrt;
 pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
@@ -86,6 +88,13 @@ pub use catalog::{
     CatalogColumnMeta, CatalogColumnsOverview, CatalogFamily, CatalogTable, ColumnFilter,
     DossierFamilyGroup, DossierField, JoinMode, JoinedCatalogStore, JoinedCatalogSummary,
     ScatterPoint, ScatterQueryRequest, ScatterQueryResponse, SubhaloDossier,
+};
+pub use chem_evo::{
+    builtin_chem_benchmarks, evolve_chemical_model, extract_snapshot_metal_budget,
+    format_chem_apj_latex, format_chem_csv, maoz_mannucci_dtd, peeples14_benchmark,
+    resolve_chem_params, AlphaKneeSummary, ChemBenchmarksBundle, ChemEvoPreset, ChemEvoRequest,
+    ChemEvoResult, ChemEvoStep, ChemPresetInfo, JwstNoGalaxyPoint, MetalBudgetResult,
+    Peeples14Benchmark, ResolvedChemParams, SequenceBandPoint, SnapshotAbundancePoint,
 };
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
 pub use compare::{
@@ -209,6 +218,14 @@ pub use lensing::{
     LensedArcResult, LensingAnalysisRequest, LensingCosmology, LensingFitsLayer,
     LensingMapsResult, MockSourceParams, ARCSEC_PER_RAD, C_LIGHT_KMS, G_KPC_KMS2_MSUN,
     PLANCK18_H0_KMS_MPC, PLANCK18_OMEGA_L, PLANCK18_OMEGA_M,
+};
+pub use lya_mcrt::{
+    builtin_lya_benchmarks, classify_lyc_regime, compute_core_skip_xcrit,
+    format_lya_mcrt_apj_latex, format_lya_mcrt_csv, izotov18_fesc_lyc, lya_sigma0_cm2,
+    run_lya_shell_mcrt, run_lya_snapshot_mcrt, thermal_velocity_kms, voigt_damping_a,
+    LyaBenchmarksBundle, LyaMcrtResult, LyaShellRequest, LyaSnapshotRequest,
+    LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
+    RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
 };
 pub use macro_recorder::{
     build_demo_cgm_pipeline, compile_batch_plan, compile_ipynb, compile_python,

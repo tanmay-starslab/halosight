@@ -4,6 +4,7 @@ pub mod bayesian_api;
 pub mod cache;
 pub mod catalog_api;
 pub mod chat;
+pub mod chem_evo_api;
 pub mod compare_api;
 pub mod dm_halos_api;
 pub mod galaxy_props_api;
@@ -13,6 +14,7 @@ pub mod interop_api;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod mhd_api;
 pub mod morph_env_api;
@@ -785,6 +787,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
         .route(
+            "/api/lya-mcrt/run-shell",
+            post(lya_mcrt_api::lya_mcrt_run_shell_handler),
+        )
+        .route(
+            "/api/lya-mcrt/run-snapshot",
+            post(lya_mcrt_api::lya_mcrt_run_snapshot_handler),
+        )
+        .route(
+            "/api/lya-mcrt/benchmarks",
+            get(lya_mcrt_api::lya_mcrt_benchmarks_handler),
+        )
+        .route(
+            "/api/lya-mcrt/export",
+            post(lya_mcrt_api::lya_mcrt_export_handler),
+        )
+        .route(
             "/api/nebular-sed/analyze",
             post(nebular_sed_api::nebular_sed_analyze_handler),
         )
@@ -848,6 +866,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/outflows/benchmarks",
             get(outflows_api::outflows_benchmarks_handler),
         )
+        .route("/api/chem/evolve", post(chem_evo_api::chem_evolve_handler))
+        .route(
+            "/api/chem/metal-budget",
+            post(chem_evo_api::chem_metal_budget_handler),
+        )
+        .route(
+            "/api/chem/benchmarks",
+            get(chem_evo_api::chem_benchmarks_handler),
+        )
+        .route("/api/chem/export", post(chem_evo_api::chem_export_handler))
         .route(
             "/api/dm-halos/analyze",
             post(dm_halos_api::dm_halos_analyze_handler),
