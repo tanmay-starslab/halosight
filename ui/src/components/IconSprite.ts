@@ -32,6 +32,7 @@ export type IconName =
   | 'shield-check'
   | 'compare'
   | 'explainer'
+  | 'scatter'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -136,6 +137,14 @@ const SPRITE_MARKUP = `
     </symbol>
     <symbol id="cgs-explainer" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.8 11.2h2.2l1.6-6.2 2 8.2 2-5.4 1.6 3.4h3"/>
+    </symbol>
+    <symbol id="cgs-scatter" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 2.5v11h11"/>
+      <circle cx="5.6" cy="10.2" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="8.2" cy="8.1" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="10.4" cy="6.4" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="12.5" cy="4.2" r="1.15" fill="currentColor" stroke="none"/>
+      <circle cx="6.8" cy="6.2" r="0.95" fill="currentColor" stroke="none" opacity="0.65"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

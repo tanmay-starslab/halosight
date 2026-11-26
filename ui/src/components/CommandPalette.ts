@@ -100,6 +100,7 @@ export interface CommandPaletteActions {
   onToggleVoronoiSuperres?: () => void;
   onToggleAsk?: () => void;
   onOpenExplainer?: () => void;
+  onOpenScalingExplorer?: () => void;
 }
 
 export class CommandPalette {
@@ -233,6 +234,15 @@ export class CommandPalette {
       'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
       29,
       () => this.extraActions.onToggleAsk?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Open Catalog Scaling Explorer (901 objects)',
+      'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
+      'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
+      29,
+      () => this.extraActions.onOpenScalingExplorer?.(),
     );
     this.pushItem(
       items,
