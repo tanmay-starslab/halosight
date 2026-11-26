@@ -1,0 +1,3078 @@
+//! Wave 41D — Remote SSH & HPC Cluster Compute Connector (`Slurm` / `PBS` / `LSF` / `Direct SSH`).
+//!
+//! Security invariants (C5):
+//! - NEVER accepts, stores, echoes, or logs SSH passwords or private key contents.
+//!   Authentication relies strictly on the user's `~/.ssh/config`, `IdentityFile`, and `ssh-agent`
+//!   with `-o BatchMode=yes`.
+//! - Every user-supplied identifier (SSH host/alias, username, port, partition, account, GPU type,
+//!   walltime, remote binary/cache paths, job IDs, compute node hostnames) is validated against
+//!   strict allowlists rejecting shell metacharacters (`;`, `|`, `&`, `$`, backticks, quotes,
+//!   newlines, control chars, `..`, leading `-`).
+//! - Local `ssh` processes are executed strictly via `tokio::process::Command::new("ssh")` with
+//!   explicit argv arrays — zero local shell interpolation.
+
+use crate::AppState;
+use axum::{
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use sysinfo::System;
+use tokio::io::AsyncWriteExt;
+use tokio::process::{Child, Command};
+
+const PROFILES_FILENAME: &str = "remote_profiles.json";
+const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
+const PROBE_COMMAND_TIMEOUT_SECS: u64 = 20;
+const SUBMIT_COMMAND_TIMEOUT_SECS: u64 = 30;
+const CANCEL_COMMAND_TIMEOUT_SECS: u64 = 15;
+const HEALTH_POLL_ATTEMPTS: usize = 24;
+const HEALTH_POLL_INTERVAL_MS: u64 = 250;
+const RENDEZVOUS_POLL_ATTEMPTS: usize = 40;
+const RENDEZVOUS_POLL_INTERVAL_MS: u64 = 500;
+
+/// Supported HPC workload schedulers and Direct SSH mode.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SchedulerKind {
+    #[default]
+    Auto,
+    Direct,
+    Slurm,
+    Pbs,
+    Lsf,
+}
+
+impl SchedulerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SchedulerKind::Auto => "auto",
+            SchedulerKind::Direct => "direct",
+            SchedulerKind::Slurm => "slurm",
+            SchedulerKind::Pbs => "pbs",
+            SchedulerKind::Lsf => "lsf",
+        }
+    }
+}
+
+fn default_cpus() -> u16 {
+    8
+}
+
+fn default_ram_gb() -> u32 {
+    32
+}
+
+fn default_walltime() -> String {
+    "02:00:00".to_string()
+}
+
+fn default_remote_binary() -> String {
+    "cgs-server".to_string()
+}
+
+/// Non-secret saved HPC / remote SSH cluster profile persisted in `<cache_dir>/remote_profiles.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteClusterProfile {
+    pub id: String,
+    pub name: String,
+    pub ssh_host: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub scheduler: SchedulerKind,
+    #[serde(default = "default_cpus")]
+    pub cpus: u16,
+    #[serde(default = "default_ram_gb")]
+    pub ram_gb: u32,
+    #[serde(default)]
+    pub gpus: u8,
+    #[serde(default)]
+    pub gpu_type: Option<String>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default = "default_walltime")]
+    pub walltime: String,
+    #[serde(default = "default_remote_binary")]
+    pub remote_binary: String,
+    #[serde(default)]
+    pub remote_cache_dir: Option<String>,
+}
+
+/// Request body for creating/updating a saved cluster profile.
+/// Uses `deny_unknown_fields` so secret keys (`password`, `private_key`, `passphrase`) are rejected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpsertProfileRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub ssh_host: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub scheduler: SchedulerKind,
+    #[serde(default = "default_cpus")]
+    pub cpus: u16,
+    #[serde(default = "default_ram_gb")]
+    pub ram_gb: u32,
+    #[serde(default)]
+    pub gpus: u8,
+    #[serde(default)]
+    pub gpu_type: Option<String>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default = "default_walltime")]
+    pub walltime: String,
+    #[serde(default = "default_remote_binary")]
+    pub remote_binary: String,
+    #[serde(default)]
+    pub remote_cache_dir: Option<String>,
+}
+
+/// Auto-discovered non-wildcard `Host` entry from `~/.ssh/config`.
+/// Only stores metadata paths — never reads or exposes key file contents.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshConfigHost {
+    pub alias: String,
+    pub hostname: Option<String>,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub proxy_jump: Option<String>,
+}
+
+/// GPU device description returned by `nvidia-smi`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GpuInfo {
+    pub name: String,
+    pub memory_mb: Option<u64>,
+}
+
+/// Hardware summary of the local workstation running `cgs-server`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalHardwareSummary {
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub cpus: usize,
+    pub ram_gb: u64,
+    pub gpus: Vec<GpuInfo>,
+}
+
+/// Response for `GET /api/remote/profiles`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfilesListResponse {
+    pub profiles: Vec<RemoteClusterProfile>,
+    pub discovered_hosts: Vec<SshConfigHost>,
+    pub local_hardware: LocalHardwareSummary,
+    pub ssh_config_path: Option<String>,
+}
+
+/// Request body for `POST /api/remote/probe`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProbeRequest {
+    pub ssh_host: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub remote_binary: Option<String>,
+}
+
+/// Slurm/cluster partition specification parsed from `sinfo --noheader -o "%P|%c|%m|%G|%l"`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionInfo {
+    pub name: String,
+    pub is_default: bool,
+    pub cpus: u32,
+    pub mem_mb: u64,
+    pub gres: String,
+    pub max_time: String,
+}
+
+/// Structured response for `POST /api/remote/probe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeResponse {
+    pub reachable: bool,
+    pub hostname: String,
+    pub os: String,
+    pub cpus: u32,
+    pub ram_gb: u64,
+    pub gpus: Vec<GpuInfo>,
+    pub scheduler: SchedulerKind,
+    pub detected_schedulers: Vec<SchedulerKind>,
+    pub partitions: Vec<PartitionInfo>,
+    pub remote_cgs_found: bool,
+    pub remote_cgs_path: Option<String>,
+    pub probe_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request body for `POST /api/remote/preview-script` and `POST /api/remote/connect`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchConfigRequest {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    pub ssh_host: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub scheduler: SchedulerKind,
+    #[serde(default = "default_cpus")]
+    pub cpus: u16,
+    #[serde(default = "default_ram_gb")]
+    pub ram_gb: u32,
+    #[serde(default)]
+    pub gpus: u8,
+    #[serde(default)]
+    pub gpu_type: Option<String>,
+    #[serde(default)]
+    pub partition: Option<String>,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default = "default_walltime")]
+    pub walltime: String,
+    #[serde(default = "default_remote_binary")]
+    pub remote_binary: String,
+    #[serde(default)]
+    pub remote_cache_dir: Option<String>,
+    #[serde(default)]
+    pub local_port: Option<u16>,
+    #[serde(default)]
+    pub remote_port: Option<u16>,
+}
+
+/// Deterministic preview returned by `POST /api/remote/preview-script`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScriptPreviewResponse {
+    pub resolved_scheduler: SchedulerKind,
+    pub submit_command: String,
+    pub script: String,
+    pub tunnel_command: String,
+    pub cancel_command: Option<String>,
+    pub rayon_num_threads: u16,
+    pub cache_max_mb: u64,
+    pub enforcement_summary: String,
+}
+
+/// Connection lifecycle state reported by `GET /api/remote/status`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionStateKind {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+}
+
+/// Response for `GET /api/remote/status` and `POST /api/remote/connect`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteStatusResponse {
+    pub mode: String, // "local" | "remote"
+    pub state: ConnectionStateKind,
+    pub scheduler: Option<SchedulerKind>,
+    pub profile: Option<RemoteClusterProfile>,
+    pub local_endpoint: Option<String>,
+    pub remote_node: Option<String>,
+    pub remote_port: Option<u16>,
+    pub local_port: Option<u16>,
+    pub job_id: Option<String>,
+    pub tunnel_pid: Option<u32>,
+    pub allocated_cpus: Option<u16>,
+    pub allocated_ram_gb: Option<u32>,
+    pub allocated_gpus: Option<u8>,
+    pub connected_since: Option<u64>,
+    pub error: Option<String>,
+    pub local_hardware: LocalHardwareSummary,
+}
+
+/// Response for `POST /api/remote/disconnect`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DisconnectResponse {
+    pub ok: bool,
+    pub mode: String,
+    pub cancelled_job_id: Option<String>,
+    pub terminated_tunnel_pid: Option<u32>,
+    pub message: String,
+}
+
+/// Validated SSH connection target (strictly non-secret).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshTarget {
+    pub host: String,
+    pub user: Option<String>,
+    pub port: Option<u16>,
+}
+
+impl SshTarget {
+    /// Build explicit `ssh` argv flags (always non-interactive `BatchMode=yes`, never shell-interpolated).
+    pub fn base_ssh_args(&self, exit_on_forward_failure: bool) -> Vec<String> {
+        let mut args = vec![
+            "-o".to_string(),
+            "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
+            "-o".to_string(),
+            "ServerAliveInterval=30".to_string(),
+            "-o".to_string(),
+            "ServerAliveCountMax=3".to_string(),
+        ];
+        if exit_on_forward_failure {
+            args.push("-o".to_string());
+            args.push("ExitOnForwardFailure=yes".to_string());
+        }
+        if let Some(ref user) = self.user {
+            args.push("-l".to_string());
+            args.push(user.clone());
+        }
+        if let Some(port) = self.port {
+            args.push("-p".to_string());
+            args.push(port.to_string());
+        }
+        args
+    }
+}
+
+// ============================================================================
+// Strict C5 Allowlist Validation (Zero Command Injection)
+// ============================================================================
+
+fn contains_forbidden_metachar(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                ';' | '|'
+                    | '&'
+                    | '$'
+                    | '`'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '\\'
+                    | '\''
+                    | '"'
+                    | '*'
+                    | '?'
+                    | '!'
+                    | '~'
+                    | '\0'
+            )
+    })
+}
+
+pub fn validate_ssh_host(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 128 {
+        return Err("ssh_host must be 1..=128 characters".into());
+    }
+    if s.starts_with('-') {
+        return Err("ssh_host cannot start with '-'".into());
+    }
+    if s.contains("..") || contains_forbidden_metachar(s) {
+        return Err("ssh_host contains forbidden characters or '..'".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err("ssh_host may only contain ASCII letters, digits, '.', '-', '_', ':'".into());
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_optional_username(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let s = r.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 64 || s.starts_with('-') || s.contains("..") || contains_forbidden_metachar(s) {
+        return Err("user contains invalid characters".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("user may only contain ASCII letters, digits, '.', '-', '_'".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub fn validate_optional_port(port: Option<u16>) -> Result<Option<u16>, String> {
+    match port {
+        None => Ok(None),
+        Some(0) => Err("port must be between 1 and 65535".into()),
+        Some(p) => Ok(Some(p)),
+    }
+}
+
+pub fn validate_optional_partition(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let s = r.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 64 || s.starts_with('-') || s.contains("..") || contains_forbidden_metachar(s) {
+        return Err("partition contains invalid characters".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ','))
+    {
+        return Err("partition may only contain ASCII letters, digits, '.', '-', '_', ','".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub fn validate_optional_account(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let s = r.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 64 || s.starts_with('-') || s.contains("..") || contains_forbidden_metachar(s) {
+        return Err("account contains invalid characters".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err("account may only contain ASCII letters, digits, '.', '-', '_', ':'".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub fn validate_optional_gpu_type(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let s = r.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 48 || s.starts_with('-') || s.contains("..") || contains_forbidden_metachar(s) {
+        return Err("gpu_type contains invalid characters".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+    {
+        return Err("gpu_type may only contain ASCII letters, digits, '.', '-', '_', ':'".into());
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub fn validate_walltime(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if contains_forbidden_metachar(s) {
+        return Err("walltime contains forbidden characters".into());
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return Err("walltime must use HH:MM:SS format (e.g. 02:00:00)".into());
+    }
+    if parts[0].is_empty() || parts[0].len() > 3 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return Err("walltime must use HH:MM:SS format (e.g. 02:00:00)".into());
+    }
+    let hours: u32 = parts[0]
+        .parse()
+        .map_err(|_| "walltime hours must be numeric".to_string())?;
+    let mins: u32 = parts[1]
+        .parse()
+        .map_err(|_| "walltime minutes must be numeric".to_string())?;
+    let secs: u32 = parts[2]
+        .parse()
+        .map_err(|_| "walltime seconds must be numeric".to_string())?;
+    if hours > 720 || mins >= 60 || secs >= 60 {
+        return Err("walltime out of range (max 720:59:59)".into());
+    }
+    if hours == 0 && mins == 0 && secs == 0 {
+        return Err("walltime must be greater than 00:00:00".into());
+    }
+    Ok(format!("{hours:02}:{mins:02}:{secs:02}"))
+}
+
+pub fn validate_remote_path(raw: &str, field_name: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 256 {
+        return Err(format!("{field_name} must be 1..=256 characters"));
+    }
+    if s.starts_with('-') {
+        return Err(format!("{field_name} cannot start with '-'"));
+    }
+    if s.contains("..") || contains_forbidden_metachar(s) {
+        return Err(format!("{field_name} contains forbidden characters or '..'"));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+    {
+        return Err(format!(
+            "{field_name} may only contain ASCII letters, digits, '.', '-', '_', '/'"
+        ));
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_optional_remote_path(
+    raw: Option<&str>,
+    field_name: &str,
+) -> Result<Option<String>, String> {
+    let Some(r) = raw else {
+        return Ok(None);
+    };
+    let s = r.trim();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    validate_remote_path(s, field_name).map(Some)
+}
+
+pub fn validate_profile_id(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 || s.starts_with('-') {
+        return Err("profile id must be 1..=64 safe characters".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err("profile id may only contain ASCII letters, digits, '-', '_'".into());
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_profile_name(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 80 {
+        return Err("profile name must be 1..=80 characters".into());
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return Err("profile name cannot contain control characters".into());
+    }
+    Ok(s.to_string())
+}
+
+pub fn validate_resources(cpus: u16, ram_gb: u32, gpus: u8) -> Result<(), String> {
+    if cpus == 0 || cpus > 1024 {
+        return Err("cpus must be between 1 and 1024".into());
+    }
+    if ram_gb == 0 || ram_gb > 8192 {
+        return Err("ram_gb must be between 1 and 8192".into());
+    }
+    if gpus > 16 {
+        return Err("gpus must be between 0 and 16".into());
+    }
+    Ok(())
+}
+
+pub fn validate_job_id(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.len() > 64 || s.starts_with('-') || contains_forbidden_metachar(s) {
+        return Err("invalid remote job id".into());
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']'))
+    {
+        return Err("remote job id contains unexpected characters".into());
+    }
+    Ok(s.to_string())
+}
+
+fn slugify_profile_id(name: &str, ssh_host: &str) -> String {
+    let base = if !name.trim().is_empty() {
+        name.trim()
+    } else {
+        ssh_host.trim()
+    };
+    let mut out = String::with_capacity(32);
+    let mut prev_dash = false;
+    for c in base.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!("cluster-{ts}")
+    } else {
+        trimmed
+    }
+}
+
+pub fn validate_profile(profile: &RemoteClusterProfile) -> Result<RemoteClusterProfile, String> {
+    let id = validate_profile_id(&profile.id)?;
+    let name = validate_profile_name(&profile.name)?;
+    let ssh_host = validate_ssh_host(&profile.ssh_host)?;
+    let user = validate_optional_username(profile.user.as_deref())?;
+    let port = validate_optional_port(profile.port)?;
+    validate_resources(profile.cpus, profile.ram_gb, profile.gpus)?;
+    let gpu_type = validate_optional_gpu_type(profile.gpu_type.as_deref())?;
+    let partition = validate_optional_partition(profile.partition.as_deref())?;
+    let account = validate_optional_account(profile.account.as_deref())?;
+    let walltime = validate_walltime(&profile.walltime)?;
+    let remote_binary = validate_remote_path(&profile.remote_binary, "remote_binary")?;
+    let remote_cache_dir =
+        validate_optional_remote_path(profile.remote_cache_dir.as_deref(), "remote_cache_dir")?;
+
+    Ok(RemoteClusterProfile {
+        id,
+        name,
+        ssh_host,
+        user,
+        port,
+        scheduler: profile.scheduler,
+        cpus: profile.cpus,
+        ram_gb: profile.ram_gb,
+        gpus: profile.gpus,
+        gpu_type,
+        partition,
+        account,
+        walltime,
+        remote_binary,
+        remote_cache_dir,
+    })
+}
+
+fn validate_launch_config(req: &LaunchConfigRequest) -> Result<RemoteClusterProfile, String> {
+    let ssh_host = validate_ssh_host(&req.ssh_host)?;
+    let name = req
+        .profile_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&ssh_host)
+        .to_string();
+    let id = match req.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => validate_profile_id(raw)?,
+        None => slugify_profile_id(&name, &ssh_host),
+    };
+    let raw_profile = RemoteClusterProfile {
+        id,
+        name,
+        ssh_host,
+        user: req.user.clone(),
+        port: req.port,
+        scheduler: req.scheduler,
+        cpus: req.cpus,
+        ram_gb: req.ram_gb,
+        gpus: req.gpus,
+        gpu_type: req.gpu_type.clone(),
+        partition: req.partition.clone(),
+        account: req.account.clone(),
+        walltime: req.walltime.clone(),
+        remote_binary: req.remote_binary.clone(),
+        remote_cache_dir: req.remote_cache_dir.clone(),
+    };
+    validate_profile(&raw_profile)
+}
+
+// ============================================================================
+// `~/.ssh/config` Auto-Discovery Parser (Non-Secret Metadata Only)
+// ============================================================================
+
+/// Default `~/.ssh/config` path if `HOME` (or `USERPROFILE` on Windows) is set.
+pub fn default_ssh_config_path() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".ssh").join("config"));
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join(".ssh").join("config"));
+        }
+    }
+    None
+}
+
+fn strip_ssh_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    for (idx, ch) in line.char_indices() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == '#' && !in_quotes {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn split_ssh_key_value(line: &str) -> Option<(String, String)> {
+    let trimmed = strip_ssh_comment(line).trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Support both `Key Value` and `Key=Value`
+    let mut split_idx = None;
+    for (i, ch) in trimmed.char_indices() {
+        if ch.is_whitespace() || ch == '=' {
+            split_idx = Some(i);
+            break;
+        }
+    }
+    let idx = split_idx?;
+    let key = trimmed[..idx].trim().to_ascii_lowercase();
+    let rest = trimmed[idx..]
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+        .trim();
+    if key.is_empty() || rest.is_empty() {
+        return None;
+    }
+    let unquoted = rest.trim_matches('"').to_string();
+    Some((key, unquoted))
+}
+
+/// Parse `~/.ssh/config` content into selectable non-wildcard `Host` aliases.
+/// Ignores wildcard patterns (`*`, `?`, negated `!pattern`) and never reads any key file.
+pub fn parse_ssh_config(content: &str) -> Vec<SshConfigHost> {
+    let mut result: Vec<SshConfigHost> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut current_indices: Vec<usize> = Vec::new();
+    let mut in_match_block = false;
+
+    for raw_line in content.lines() {
+        let Some((key, value)) = split_ssh_key_value(raw_line) else {
+            continue;
+        };
+        if key == "match" {
+            in_match_block = true;
+            current_indices.clear();
+            continue;
+        }
+        if key == "host" {
+            in_match_block = false;
+            current_indices.clear();
+            for token in value.split_whitespace() {
+                let alias = token.trim_matches('"');
+                if alias.is_empty()
+                    || alias.contains('*')
+                    || alias.contains('?')
+                    || alias.starts_with('!')
+                {
+                    continue;
+                }
+                if validate_ssh_host(alias).is_err() {
+                    continue;
+                }
+                if seen.insert(alias.to_string()) {
+                    let idx = result.len();
+                    result.push(SshConfigHost {
+                        alias: alias.to_string(),
+                        hostname: None,
+                        user: None,
+                        port: None,
+                        identity_file: None,
+                        proxy_jump: None,
+                    });
+                    current_indices.push(idx);
+                } else if let Some(idx) = result.iter().position(|h| h.alias == alias) {
+                    current_indices.push(idx);
+                }
+            }
+            continue;
+        }
+        if in_match_block || current_indices.is_empty() {
+            continue;
+        }
+        for &idx in &current_indices {
+            let entry = &mut result[idx];
+            match key.as_str() {
+                "hostname" if entry.hostname.is_none() && validate_ssh_host(&value).is_ok() => {
+                    entry.hostname = Some(value.clone());
+                }
+                "user"
+                    if entry.user.is_none()
+                        && validate_optional_username(Some(&value))
+                            .ok()
+                            .flatten()
+                            .is_some() =>
+                {
+                    entry.user = Some(value.clone());
+                }
+                "port" if entry.port.is_none() => {
+                    if let Ok(p) = value.parse::<u16>() {
+                        if p > 0 {
+                            entry.port = Some(p);
+                        }
+                    }
+                }
+                "identityfile"
+                    if entry.identity_file.is_none() && !value.chars().any(|c| c.is_control()) =>
+                {
+                    entry.identity_file = Some(value.clone());
+                }
+                "proxyjump"
+                    if entry.proxy_jump.is_none() && !contains_forbidden_metachar(&value) =>
+                {
+                    entry.proxy_jump = Some(value.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    result
+}
+
+pub fn discover_ssh_config_hosts(path: Option<&Path>) -> (Vec<SshConfigHost>, Option<String>) {
+    let resolved = path
+        .map(PathBuf::from)
+        .or_else(default_ssh_config_path);
+    let Some(cfg_path) = resolved else {
+        return (Vec::new(), None);
+    };
+    let display = cfg_path.to_string_lossy().into_owned();
+    match std::fs::read_to_string(&cfg_path) {
+        Ok(content) => (parse_ssh_config(&content), Some(display)),
+        Err(_) => (Vec::new(), Some(display)),
+    }
+}
+
+// ============================================================================
+// Local Hardware Summary (Cached Fast Telemetry)
+// ============================================================================
+
+fn parse_nvidia_smi_csv(raw: &str) -> Vec<GpuInfo> {
+    let mut gpus = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, ',');
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mem_mb = parts.next().and_then(|m| {
+            let digits = m
+                .trim()
+                .trim_end_matches("MiB")
+                .trim_end_matches("MB")
+                .trim();
+            digits.parse::<u64>().ok()
+        });
+        gpus.push(GpuInfo {
+            name: name.to_string(),
+            memory_mb: mem_mb,
+        });
+    }
+    gpus
+}
+
+fn detect_local_gpus_once() -> Vec<GpuInfo> {
+    static LOCAL_GPUS: OnceLock<Vec<GpuInfo>> = OnceLock::new();
+    LOCAL_GPUS
+        .get_or_init(|| {
+            let output = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output();
+            match output {
+                Ok(out) if out.status.success() => {
+                    parse_nvidia_smi_csv(&String::from_utf8_lossy(&out.stdout))
+                }
+                _ => Vec::new(),
+            }
+        })
+        .clone()
+}
+
+pub fn collect_local_hardware() -> LocalHardwareSummary {
+    let mut sys = System::new();
+    sys.refresh_memory();
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let ram_gb = (sys.total_memory() as f64 / (1024.0 * 1024.0 * 1024.0)).round() as u64;
+    let hostname = System::host_name().unwrap_or_else(|| "localhost".to_string());
+    let os = format!(
+        "{} {}",
+        std::env::consts::OS,
+        System::os_version().unwrap_or_default()
+    )
+    .trim()
+    .to_string();
+    LocalHardwareSummary {
+        hostname,
+        os,
+        arch: std::env::consts::ARCH.to_string(),
+        cpus,
+        ram_gb: ram_gb.max(1),
+        gpus: detect_local_gpus_once(),
+    }
+}
+
+// ============================================================================
+// Probe Command & Output Parser
+// ============================================================================
+
+/// Build the single read-only SSH probe command.
+pub fn build_probe_remote_command(custom_binary: Option<&str>) -> String {
+    let bin_check = match custom_binary {
+        Some(bin) if !bin.is_empty() => format!(
+            "if [ -x '{bin}' ]; then printf '%s' '{bin}'; else command -v '{bin}' 2>/dev/null || command -v cgs-server 2>/dev/null || true; fi"
+        ),
+        _ => "command -v cgs-server 2>/dev/null || true".to_string(),
+    };
+    format!(
+        "printf '===CGS_PROBE_START===\\n'; \
+         printf 'OS:%s\\n' \"$(uname -sm 2>/dev/null || echo unknown)\"; \
+         printf 'HOST:%s\\n' \"$(hostname -f 2>/dev/null || hostname 2>/dev/null || echo unknown)\"; \
+         printf 'CPUS:%s\\n' \"$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 0)\"; \
+         printf 'RAM_GB:%s\\n' \"$(free -g 2>/dev/null | awk '/^Mem:/{{print $2}}' || awk '/MemTotal/{{printf \"%d\", $2/1048576}}' /proc/meminfo 2>/dev/null || echo 0)\"; \
+         printf 'SCHED_SLURM:%s\\n' \"$(command -v sbatch 2>/dev/null || true)\"; \
+         printf 'SCHED_PBS:%s\\n' \"$(command -v qsub 2>/dev/null || true)\"; \
+         printf 'SCHED_LSF:%s\\n' \"$(command -v bsub 2>/dev/null || true)\"; \
+         printf 'CGS_BIN:%s\\n' \"$({bin_check})\"; \
+         printf '===CGS_GPUS===\\n'; \
+         nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>/dev/null || true; \
+         printf '===CGS_PARTITIONS===\\n'; \
+         sinfo --noheader -o '%P|%c|%m|%G|%l' 2>/dev/null | head -n 16 || true; \
+         printf '===CGS_PROBE_END===\\n'"
+    )
+}
+
+fn parse_first_uint(raw: &str) -> u64 {
+    let trimmed = raw.trim().trim_end_matches('+');
+    trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse::<u64>()
+        .unwrap_or(0)
+}
+
+/// Parse the marker-delimited stdout from `build_probe_remote_command`.
+pub fn parse_probe_output(stdout: &str, probe_ms: u64) -> ProbeResponse {
+    let mut started = false;
+    let mut section = "meta";
+    let mut os = "unknown".to_string();
+    let mut hostname = "unknown".to_string();
+    let mut cpus: u32 = 0;
+    let mut ram_gb: u64 = 0;
+    let mut has_slurm = false;
+    let mut has_pbs = false;
+    let mut has_lsf = false;
+    let mut remote_cgs_path: Option<String> = None;
+    let mut gpu_lines = String::new();
+    let mut partitions: Vec<PartitionInfo> = Vec::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line == "===CGS_PROBE_START===" {
+            started = true;
+            section = "meta";
+            continue;
+        }
+        if !started {
+            continue;
+        }
+        if line == "===CGS_GPUS===" {
+            section = "gpus";
+            continue;
+        }
+        if line == "===CGS_PARTITIONS===" {
+            section = "partitions";
+            continue;
+        }
+        if line == "===CGS_PROBE_END===" {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+
+        match section {
+            "meta" => {
+                if let Some((k, v)) = line.split_once(':') {
+                    let val = v.trim();
+                    match k {
+                        "OS" if !val.is_empty() => os = val.to_string(),
+                        "HOST" if !val.is_empty() => hostname = val.to_string(),
+                        "CPUS" => cpus = parse_first_uint(val) as u32,
+                        "RAM_GB" => ram_gb = parse_first_uint(val),
+                        "SCHED_SLURM" if !val.is_empty() => has_slurm = true,
+                        "SCHED_PBS" if !val.is_empty() => has_pbs = true,
+                        "SCHED_LSF" if !val.is_empty() => has_lsf = true,
+                        "CGS_BIN" if !val.is_empty() => remote_cgs_path = Some(val.to_string()),
+                        _ => {}
+                    }
+                }
+            }
+            "gpus" => {
+                gpu_lines.push_str(line);
+                gpu_lines.push('\n');
+            }
+            "partitions" => {
+                let cols: Vec<&str> = line.split('|').collect();
+                if cols.len() >= 5 {
+                    let raw_name = cols[0].trim();
+                    let is_default = raw_name.ends_with('*');
+                    let name = raw_name.trim_end_matches('*').to_string();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let p_cpus = parse_first_uint(cols[1]) as u32;
+                    let p_mem = parse_first_uint(cols[2]);
+                    let gres = cols[3].trim().to_string();
+                    let max_time = cols[4].trim().to_string();
+
+                    if let Some(existing) = partitions.iter_mut().find(|p| p.name == name) {
+                        existing.cpus = existing.cpus.max(p_cpus);
+                        existing.mem_mb = existing.mem_mb.max(p_mem);
+                        existing.is_default = existing.is_default || is_default;
+                        if (existing.gres.is_empty() || existing.gres == "(null)")
+                            && !gres.is_empty()
+                            && gres != "(null)"
+                        {
+                            existing.gres = gres;
+                        }
+                    } else {
+                        partitions.push(PartitionInfo {
+                            name,
+                            is_default,
+                            cpus: p_cpus,
+                            mem_mb: p_mem,
+                            gres,
+                            max_time,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut detected_schedulers = Vec::new();
+    if has_slurm {
+        detected_schedulers.push(SchedulerKind::Slurm);
+    }
+    if has_pbs {
+        detected_schedulers.push(SchedulerKind::Pbs);
+    }
+    if has_lsf {
+        detected_schedulers.push(SchedulerKind::Lsf);
+    }
+    detected_schedulers.push(SchedulerKind::Direct);
+
+    let scheduler = if has_slurm {
+        SchedulerKind::Slurm
+    } else if has_pbs {
+        SchedulerKind::Pbs
+    } else if has_lsf {
+        SchedulerKind::Lsf
+    } else {
+        SchedulerKind::Direct
+    };
+
+    ProbeResponse {
+        reachable: started,
+        hostname,
+        os,
+        cpus,
+        ram_gb,
+        gpus: parse_nvidia_smi_csv(&gpu_lines),
+        scheduler,
+        detected_schedulers,
+        partitions,
+        remote_cgs_found: remote_cgs_path.is_some(),
+        remote_cgs_path,
+        probe_ms,
+        error: if started {
+            None
+        } else {
+            Some("Remote probe did not emit expected CGS marker output".into())
+        },
+    }
+}
+
+// ============================================================================
+// Deterministic Slurm / PBS / LSF / Direct SSH Script & Tunnel Preview
+// ============================================================================
+
+pub fn compute_cache_max_mb(ram_gb: u32) -> u64 {
+    ((ram_gb as u64) * 1024 * 80 / 100).max(512)
+}
+
+fn walltime_to_lsf_hhmm(walltime: &str) -> String {
+    let parts: Vec<u32> = walltime
+        .split(':')
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    if parts.len() != 3 {
+        return "02:00".to_string();
+    }
+    let mut total_mins = parts[0] * 60 + parts[1];
+    if parts[2] > 0 {
+        total_mins += 1;
+    }
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    format!("{h:02}:{m:02}")
+}
+
+fn format_ssh_tunnel_preview(
+    target: &SshTarget,
+    local_port: u16,
+    remote_bind_host: &str,
+    remote_port: u16,
+) -> String {
+    let mut parts = vec![
+        "ssh".to_string(),
+        "-N".to_string(),
+        "-L".to_string(),
+        format!("127.0.0.1:{local_port}:{remote_bind_host}:{remote_port}"),
+    ];
+    parts.extend(target.base_ssh_args(true));
+    parts.push(target.host.clone());
+    parts.join(" ")
+}
+
+/// Generate a deterministic script + tunnel preview for the validated profile.
+pub fn generate_launch_preview(
+    profile: &RemoteClusterProfile,
+    resolved_scheduler: SchedulerKind,
+    local_port: u16,
+    remote_port: u16,
+    rendezvous_file: &str,
+) -> ScriptPreviewResponse {
+    let effective = match resolved_scheduler {
+        SchedulerKind::Auto => SchedulerKind::Slurm,
+        other => other,
+    };
+    let target = SshTarget {
+        host: profile.ssh_host.clone(),
+        user: profile.user.clone(),
+        port: profile.port,
+    };
+    let cache_max_mb = compute_cache_max_mb(profile.ram_gb);
+    let cache_dir_export = profile
+        .remote_cache_dir
+        .as_deref()
+        .map(|d| format!("export CGS_CACHE_DIR='{d}'\n"))
+        .unwrap_or_default();
+
+    match effective {
+        SchedulerKind::Direct | SchedulerKind::Auto => {
+            let mut env_parts = vec![
+                format!("RAYON_NUM_THREADS={}", profile.cpus),
+                format!("CGS_CACHE_MAX_MB={cache_max_mb}"),
+                format!("CGS_BIND=127.0.0.1:{remote_port}"),
+            ];
+            if let Some(ref cache_dir) = profile.remote_cache_dir {
+                env_parts.push(format!("CGS_CACHE_DIR='{cache_dir}'"));
+            }
+            let script = format!(
+                "{} {}",
+                env_parts.join(" "),
+                profile.remote_binary
+            );
+            let mut ssh_exec = vec!["ssh".to_string()];
+            ssh_exec.extend(target.base_ssh_args(false));
+            ssh_exec.push(target.host.clone());
+            ssh_exec.push(format!("\"{script}\""));
+
+            let tunnel_command =
+                format_ssh_tunnel_preview(&target, local_port, "127.0.0.1", remote_port);
+
+            ScriptPreviewResponse {
+                resolved_scheduler: SchedulerKind::Direct,
+                submit_command: ssh_exec.join(" "),
+                script,
+                tunnel_command,
+                cancel_command: Some("kill <remote_pid>".to_string()),
+                rayon_num_threads: profile.cpus,
+                cache_max_mb,
+                enforcement_summary: format!(
+                    "Direct SSH process limits: RAYON_NUM_THREADS={} and CGS_CACHE_MAX_MB={} MB on loopback 127.0.0.1:{} (no batch queue cgroup isolation).",
+                    profile.cpus, cache_max_mb, remote_port
+                ),
+            }
+        }
+        SchedulerKind::Slurm => {
+            let mut headers = vec![
+                "#!/usr/bin/env bash".to_string(),
+                "#SBATCH --job-name=cgs-server".to_string(),
+                "#SBATCH --nodes=1".to_string(),
+                "#SBATCH --ntasks=1".to_string(),
+                format!("#SBATCH --cpus-per-task={}", profile.cpus),
+                format!("#SBATCH --mem={}G", profile.ram_gb),
+                format!("#SBATCH --time={}", profile.walltime),
+            ];
+            if let Some(ref part) = profile.partition {
+                headers.push(format!("#SBATCH --partition={part}"));
+            }
+            if let Some(ref acct) = profile.account {
+                headers.push(format!("#SBATCH --account={acct}"));
+            }
+            if profile.gpus > 0 {
+                let gres = match profile.gpu_type.as_deref() {
+                    Some(gt) => format!("gpu:{gt}:{}", profile.gpus),
+                    None => format!("gpu:{}", profile.gpus),
+                };
+                headers.push(format!("#SBATCH --gres={gres}"));
+            }
+            headers.push("#SBATCH --output=/tmp/cgs-slurm-%j.log".to_string());
+
+            let script = format!(
+                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > '{}'\nexec '{}'\n",
+                headers.join("\n"),
+                profile.cpus,
+                cache_max_mb,
+                cache_dir_export,
+                remote_port,
+                remote_port,
+                rendezvous_file,
+                profile.remote_binary,
+            );
+            let tunnel_command =
+                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+            ScriptPreviewResponse {
+                resolved_scheduler: SchedulerKind::Slurm,
+                submit_command: format!(
+                    "ssh {} {} \"sbatch --parsable\"",
+                    target.base_ssh_args(false).join(" "),
+                    target.host
+                ),
+                script,
+                tunnel_command,
+                cancel_command: Some("scancel <job_id>".to_string()),
+                rayon_num_threads: profile.cpus,
+                cache_max_mb,
+                enforcement_summary: format!(
+                    "Slurm cgroup allocation: {} CPU cores, {} GB RAM{}, walltime {}, plus RAYON_NUM_THREADS={} and CGS_CACHE_MAX_MB={} MB.",
+                    profile.cpus,
+                    profile.ram_gb,
+                    if profile.gpus > 0 {
+                        format!(", {} GPU(s)", profile.gpus)
+                    } else {
+                        String::new()
+                    },
+                    profile.walltime,
+                    profile.cpus,
+                    cache_max_mb
+                ),
+            }
+        }
+        SchedulerKind::Pbs => {
+            let gpu_suffix = if profile.gpus > 0 {
+                format!(":ngpus={}", profile.gpus)
+            } else {
+                String::new()
+            };
+            let mut headers = vec![
+                "#!/usr/bin/env bash".to_string(),
+                "#PBS -N cgs-server".to_string(),
+                format!(
+                    "#PBS -l select=1:ncpus={}:mem={}gb{}",
+                    profile.cpus, profile.ram_gb, gpu_suffix
+                ),
+                format!("#PBS -l walltime={}", profile.walltime),
+            ];
+            if let Some(ref part) = profile.partition {
+                headers.push(format!("#PBS -q {part}"));
+            }
+            if let Some(ref acct) = profile.account {
+                headers.push(format!("#PBS -A {acct}"));
+            }
+            headers.push("#PBS -j oe".to_string());
+            headers.push("#PBS -o /tmp/cgs-pbs.log".to_string());
+
+            let script = format!(
+                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > '{}'\nexec '{}'\n",
+                headers.join("\n"),
+                profile.cpus,
+                cache_max_mb,
+                cache_dir_export,
+                remote_port,
+                remote_port,
+                rendezvous_file,
+                profile.remote_binary,
+            );
+            let tunnel_command =
+                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+            ScriptPreviewResponse {
+                resolved_scheduler: SchedulerKind::Pbs,
+                submit_command: format!(
+                    "ssh {} {} \"qsub\"",
+                    target.base_ssh_args(false).join(" "),
+                    target.host
+                ),
+                script,
+                tunnel_command,
+                cancel_command: Some("qdel <job_id>".to_string()),
+                rayon_num_threads: profile.cpus,
+                cache_max_mb,
+                enforcement_summary: format!(
+                    "PBS / OpenPBS allocation: select=1:ncpus={}:mem={}gb{}, walltime {}, plus RAYON_NUM_THREADS={} and CGS_CACHE_MAX_MB={} MB.",
+                    profile.cpus, profile.ram_gb, gpu_suffix, profile.walltime, profile.cpus, cache_max_mb
+                ),
+            }
+        }
+        SchedulerKind::Lsf => {
+            let mem_mb = (profile.ram_gb as u64) * 1024;
+            let wall_hhmm = walltime_to_lsf_hhmm(&profile.walltime);
+            let mut headers = vec![
+                "#!/usr/bin/env bash".to_string(),
+                "#BSUB -J cgs-server".to_string(),
+                format!("#BSUB -n {}", profile.cpus),
+                format!("#BSUB -R \"span[hosts=1] rusage[mem={mem_mb}]\""),
+                format!("#BSUB -W {wall_hhmm}"),
+            ];
+            if let Some(ref part) = profile.partition {
+                headers.push(format!("#BSUB -q {part}"));
+            }
+            if let Some(ref acct) = profile.account {
+                headers.push(format!("#BSUB -P {acct}"));
+            }
+            if profile.gpus > 0 {
+                headers.push(format!(
+                    "#BSUB -gpu \"num={}:mode=exclusive_process\"",
+                    profile.gpus
+                ));
+            }
+            headers.push("#BSUB -oo /tmp/cgs-lsf-%J.log".to_string());
+
+            let script = format!(
+                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > '{}'\nexec '{}'\n",
+                headers.join("\n"),
+                profile.cpus,
+                cache_max_mb,
+                cache_dir_export,
+                remote_port,
+                remote_port,
+                rendezvous_file,
+                profile.remote_binary,
+            );
+            let tunnel_command =
+                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+            ScriptPreviewResponse {
+                resolved_scheduler: SchedulerKind::Lsf,
+                submit_command: format!(
+                    "ssh {} {} \"bsub\"",
+                    target.base_ssh_args(false).join(" "),
+                    target.host
+                ),
+                script,
+                tunnel_command,
+                cancel_command: Some("bkill <job_id>".to_string()),
+                rayon_num_threads: profile.cpus,
+                cache_max_mb,
+                enforcement_summary: format!(
+                    "IBM Spectrum LSF allocation: -n {}, rusage[mem={} MB], -W {}, plus RAYON_NUM_THREADS={} and CGS_CACHE_MAX_MB={} MB.",
+                    profile.cpus, mem_mb, wall_hhmm, profile.cpus, cache_max_mb
+                ),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Job ID & Rendezvous Parsers
+// ============================================================================
+
+pub fn parse_submitted_job_id(scheduler: SchedulerKind, stdout: &str) -> Result<String, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("scheduler returned empty job id output".into());
+    }
+    let raw_id = match scheduler {
+        SchedulerKind::Slurm => trimmed
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim(),
+        SchedulerKind::Pbs => trimmed.lines().last().unwrap_or("").trim(),
+        SchedulerKind::Lsf => {
+            // Typical output: "Job <123456> is submitted to queue <normal>."
+            if let Some(start) = trimmed.find('<') {
+                if let Some(end) = trimmed[start + 1..].find('>') {
+                    &trimmed[start + 1..start + 1 + end]
+                } else {
+                    trimmed
+                }
+            } else {
+                trimmed
+            }
+        }
+        SchedulerKind::Direct | SchedulerKind::Auto => trimmed,
+    };
+    validate_job_id(raw_id)
+}
+
+pub fn parse_rendezvous_endpoint(raw: &str) -> Option<(String, u16)> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (host_raw, port_raw) = line.rsplit_once(':')?;
+    let host = validate_ssh_host(host_raw).ok()?;
+    let port: u16 = port_raw.trim().parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((host, port))
+}
+
+// ============================================================================
+// SshRunner Trait (Real OpenSSH Child Execution + Deterministic Test Mock)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct SshCommandOutput {
+    pub status_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait ManagedTunnel: Send + Sync {
+    fn pid(&self) -> Option<u32>;
+    fn is_alive(&mut self) -> bool;
+    fn terminate(&mut self);
+}
+
+struct ChildManagedTunnel {
+    child: Option<Child>,
+    pid: Option<u32>,
+}
+
+impl ChildManagedTunnel {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+}
+
+impl ManagedTunnel for ChildManagedTunnel {
+    fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    fn is_alive(&mut self) -> bool {
+        let Some(ref mut child) = self.child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) => true,
+            Ok(Some(_)) | Err(_) => false,
+        }
+    }
+
+    fn terminate(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+impl Drop for ChildManagedTunnel {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+pub type BoxedTunnel = Box<dyn ManagedTunnel>;
+
+pub trait SshRunner: Send + Sync {
+    fn run_remote_command<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        remote_cmd: &'a str,
+        stdin_payload: Option<&'a str>,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<SshCommandOutput, String>>;
+
+    fn spawn_tunnel<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        local_port: u16,
+        remote_host: &'a str,
+        remote_port: u16,
+    ) -> BoxFuture<'a, Result<BoxedTunnel, String>>;
+
+    fn check_health<'a>(&'a self, local_port: u16) -> BoxFuture<'a, Result<bool, String>>;
+
+    fn poll_interval(&self) -> Duration {
+        Duration::from_millis(HEALTH_POLL_INTERVAL_MS)
+    }
+
+    fn rendezvous_interval(&self) -> Duration {
+        Duration::from_millis(RENDEZVOUS_POLL_INTERVAL_MS)
+    }
+}
+
+pub struct RealSshRunner {
+    http_client: reqwest::Client,
+}
+
+impl RealSshRunner {
+    pub fn new(http_client: reqwest::Client) -> Self {
+        Self { http_client }
+    }
+}
+
+impl SshRunner for RealSshRunner {
+    fn run_remote_command<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        remote_cmd: &'a str,
+        stdin_payload: Option<&'a str>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<SshCommandOutput, String>> + Send + 'a>> {
+        let args = target.base_ssh_args(false);
+        let host = target.host.clone();
+        let cmd_str = remote_cmd.to_string();
+        let stdin_owned = stdin_payload.map(|s| s.to_string());
+
+        Box::pin(async move {
+            let mut cmd = Command::new("ssh");
+            cmd.args(&args)
+                .arg("--")
+                .arg(&host)
+                .arg(&cmd_str)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            if stdin_owned.is_some() {
+                cmd.stdin(Stdio::piped());
+            } else {
+                cmd.stdin(Stdio::null());
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("failed to spawn ssh binary: {e}"))?;
+
+            if let Some(payload) = stdin_owned {
+                if let Some(mut stdin) = child.stdin.take() {
+                    stdin
+                        .write_all(payload.as_bytes())
+                        .await
+                        .map_err(|e| format!("failed writing stdin to ssh: {e}"))?;
+                    let _ = stdin.shutdown().await;
+                }
+            }
+
+            let output = tokio::time::timeout(timeout, child.wait_with_output())
+                .await
+                .map_err(|_| {
+                    format!(
+                        "ssh command to '{host}' timed out after {}s",
+                        timeout.as_secs()
+                    )
+                })?
+                .map_err(|e| format!("ssh process error: {e}"))?;
+
+            Ok(SshCommandOutput {
+                status_code: output.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            })
+        })
+    }
+
+    fn spawn_tunnel<'a>(
+        &'a self,
+        target: &'a SshTarget,
+        local_port: u16,
+        remote_host: &'a str,
+        remote_port: u16,
+    ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+        let args = target.base_ssh_args(true);
+        let host = target.host.clone();
+        let forward_spec = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
+
+        Box::pin(async move {
+            let child = Command::new("ssh")
+                .arg("-N")
+                .arg("-L")
+                .arg(&forward_spec)
+                .args(&args)
+                .arg("--")
+                .arg(&host)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("failed to spawn ssh tunnel: {e}"))?;
+
+            Ok(Box::new(ChildManagedTunnel::new(child)) as Box<dyn ManagedTunnel>)
+        })
+    }
+
+    fn check_health<'a>(
+        &'a self,
+        local_port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+        let client = self.http_client.clone();
+        let url = format!("http://127.0.0.1:{local_port}/api/health");
+        Box::pin(async move {
+            match tokio::time::timeout(Duration::from_secs(2), client.get(&url).send()).await {
+                Ok(Ok(resp)) => Ok(resp.status().is_success()),
+                Ok(Err(_)) | Err(_) => Ok(false),
+            }
+        })
+    }
+}
+
+// ============================================================================
+// Persistent Profile Store & Active Session Manager
+// ============================================================================
+
+struct ActiveRemoteSession {
+    state: ConnectionStateKind,
+    scheduler: SchedulerKind,
+    profile: RemoteClusterProfile,
+    local_port: u16,
+    remote_node: String,
+    remote_port: u16,
+    job_id: Option<String>,
+    remote_pid: Option<u32>,
+    rendezvous_file: Option<String>,
+    tunnel: Option<Box<dyn ManagedTunnel>>,
+    connected_since: u64,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct RemoteSshManager {
+    profiles_path: PathBuf,
+    ssh_config_override: Option<PathBuf>,
+    runner: Arc<dyn SshRunner>,
+    session: Arc<Mutex<Option<ActiveRemoteSession>>>,
+    profiles_lock: Arc<Mutex<()>>,
+}
+
+impl RemoteSshManager {
+    pub fn new(cache_dir: PathBuf, http_client: reqwest::Client) -> Self {
+        Self {
+            profiles_path: cache_dir.join(PROFILES_FILENAME),
+            ssh_config_override: None,
+            runner: Arc::new(RealSshRunner::new(http_client)),
+            session: Arc::new(Mutex::new(None)),
+            profiles_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub fn with_runner(mut self, runner: Arc<dyn SshRunner>) -> Self {
+        self.runner = runner;
+        self
+    }
+
+    pub fn with_ssh_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ssh_config_override = Some(path.into());
+        self
+    }
+
+    pub fn load_profiles(&self) -> Vec<RemoteClusterProfile> {
+        let _guard = self.profiles_lock.lock().ok();
+        let Ok(raw) = std::fs::read_to_string(&self.profiles_path) else {
+            return Vec::new();
+        };
+        serde_json::from_str::<Vec<RemoteClusterProfile>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|p| validate_profile(&p).ok())
+            .collect()
+    }
+
+    fn save_profiles_locked(&self, profiles: &[RemoteClusterProfile]) -> Result<(), String> {
+        if let Some(parent) = self.profiles_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed creating cache dir: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(profiles)
+            .map_err(|e| format!("failed serializing profiles: {e}"))?;
+        let tmp_path = self.profiles_path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, json)
+            .map_err(|e| format!("failed writing temp profiles file: {e}"))?;
+        std::fs::rename(&tmp_path, &self.profiles_path)
+            .map_err(|e| format!("failed committing profiles file: {e}"))?;
+        Ok(())
+    }
+
+    pub fn upsert_profile(&self, req: UpsertProfileRequest) -> Result<RemoteClusterProfile, String> {
+        let id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(existing) => validate_profile_id(existing)?,
+            None => slugify_profile_id(&req.name, &req.ssh_host),
+        };
+        let candidate = RemoteClusterProfile {
+            id,
+            name: req.name,
+            ssh_host: req.ssh_host,
+            user: req.user,
+            port: req.port,
+            scheduler: req.scheduler,
+            cpus: req.cpus,
+            ram_gb: req.ram_gb,
+            gpus: req.gpus,
+            gpu_type: req.gpu_type,
+            partition: req.partition,
+            account: req.account,
+            walltime: req.walltime,
+            remote_binary: req.remote_binary,
+            remote_cache_dir: req.remote_cache_dir,
+        };
+        let validated = validate_profile(&candidate)?;
+
+        let _guard = self
+            .profiles_lock
+            .lock()
+            .map_err(|_| "profiles lock poisoned".to_string())?;
+        let mut list: Vec<RemoteClusterProfile> = std::fs::read_to_string(&self.profiles_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        if let Some(pos) = list.iter().position(|p| p.id == validated.id) {
+            list[pos] = validated.clone();
+        } else {
+            list.push(validated.clone());
+        }
+        self.save_profiles_locked(&list)?;
+        Ok(validated)
+    }
+
+    pub fn delete_profile(&self, raw_id: &str) -> Result<bool, String> {
+        let id = validate_profile_id(raw_id)?;
+        let _guard = self
+            .profiles_lock
+            .lock()
+            .map_err(|_| "profiles lock poisoned".to_string())?;
+        let mut list: Vec<RemoteClusterProfile> = std::fs::read_to_string(&self.profiles_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let before = list.len();
+        list.retain(|p| p.id != id);
+        let removed = list.len() != before;
+        if removed {
+            self.save_profiles_locked(&list)?;
+        }
+        Ok(removed)
+    }
+
+    pub fn list_profiles_response(&self) -> ProfilesListResponse {
+        let profiles = self.load_profiles();
+        let (discovered_hosts, ssh_config_path) =
+            discover_ssh_config_hosts(self.ssh_config_override.as_deref());
+        let local_hardware = collect_local_hardware();
+        ProfilesListResponse {
+            profiles,
+            discovered_hosts,
+            local_hardware,
+            ssh_config_path,
+        }
+    }
+
+    pub fn current_status(&self) -> RemoteStatusResponse {
+        let local_hardware = collect_local_hardware();
+        let mut guard = match self.session.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return RemoteStatusResponse {
+                    mode: "local".into(),
+                    state: ConnectionStateKind::Disconnected,
+                    scheduler: None,
+                    profile: None,
+                    local_endpoint: None,
+                    remote_node: None,
+                    remote_port: None,
+                    local_port: None,
+                    job_id: None,
+                    tunnel_pid: None,
+                    allocated_cpus: None,
+                    allocated_ram_gb: None,
+                    allocated_gpus: None,
+                    connected_since: None,
+                    error: None,
+                    local_hardware,
+                };
+            }
+        };
+
+        if let Some(ref mut sess) = *guard {
+            let tunnel_alive = sess
+                .tunnel
+                .as_mut()
+                .map(|t| t.is_alive())
+                .unwrap_or(false);
+            if sess.state == ConnectionStateKind::Connected && !tunnel_alive {
+                sess.state = ConnectionStateKind::Error;
+                sess.error = Some("SSH tunnel exited unexpectedly".into());
+            }
+            let tunnel_pid = sess.tunnel.as_ref().and_then(|t| t.pid());
+            let is_remote = sess.state == ConnectionStateKind::Connected;
+            return RemoteStatusResponse {
+                mode: if is_remote {
+                    "remote".into()
+                } else {
+                    "local".into()
+                },
+                state: sess.state,
+                scheduler: Some(sess.scheduler),
+                profile: Some(sess.profile.clone()),
+                local_endpoint: Some(format!("http://127.0.0.1:{}", sess.local_port)),
+                remote_node: Some(sess.remote_node.clone()),
+                remote_port: Some(sess.remote_port),
+                local_port: Some(sess.local_port),
+                job_id: sess.job_id.clone(),
+                tunnel_pid,
+                allocated_cpus: Some(sess.profile.cpus),
+                allocated_ram_gb: Some(sess.profile.ram_gb),
+                allocated_gpus: Some(sess.profile.gpus),
+                connected_since: Some(sess.connected_since),
+                error: sess.error.clone(),
+                local_hardware,
+            };
+        }
+
+        RemoteStatusResponse {
+            mode: "local".into(),
+            state: ConnectionStateKind::Disconnected,
+            scheduler: None,
+            profile: None,
+            local_endpoint: None,
+            remote_node: None,
+            remote_port: None,
+            local_port: None,
+            job_id: None,
+            tunnel_pid: None,
+            allocated_cpus: None,
+            allocated_ram_gb: None,
+            allocated_gpus: None,
+            connected_since: None,
+            error: None,
+            local_hardware,
+        }
+    }
+
+    pub async fn probe_host(&self, req: ProbeRequest) -> Result<ProbeResponse, String> {
+        let host = validate_ssh_host(&req.ssh_host)?;
+        let user = validate_optional_username(req.user.as_deref())?;
+        let port = validate_optional_port(req.port)?;
+        let custom_bin =
+            validate_optional_remote_path(req.remote_binary.as_deref(), "remote_binary")?;
+
+        let target = SshTarget { host, user, port };
+        let remote_cmd = build_probe_remote_command(custom_bin.as_deref());
+        let started = Instant::now();
+        let out = self
+            .runner
+            .run_remote_command(
+                &target,
+                &remote_cmd,
+                None,
+                Duration::from_secs(PROBE_COMMAND_TIMEOUT_SECS),
+            )
+            .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+
+        match out {
+            Ok(cmd_out) => {
+                if cmd_out.status_code != 0 && !cmd_out.stdout.contains("===CGS_PROBE_START===") {
+                    let stderr_clean = cmd_out.stderr.trim();
+                    return Ok(ProbeResponse {
+                        reachable: false,
+                        hostname: target.host,
+                        os: "unknown".into(),
+                        cpus: 0,
+                        ram_gb: 0,
+                        gpus: Vec::new(),
+                        scheduler: SchedulerKind::Direct,
+                        detected_schedulers: Vec::new(),
+                        partitions: Vec::new(),
+                        remote_cgs_found: false,
+                        remote_cgs_path: None,
+                        probe_ms: elapsed_ms,
+                        error: Some(if stderr_clean.is_empty() {
+                            format!("SSH probe exited with status {}", cmd_out.status_code)
+                        } else {
+                            stderr_clean.to_string()
+                        }),
+                    });
+                }
+                Ok(parse_probe_output(&cmd_out.stdout, elapsed_ms))
+            }
+            Err(err) => Ok(ProbeResponse {
+                reachable: false,
+                hostname: target.host,
+                os: "unknown".into(),
+                cpus: 0,
+                ram_gb: 0,
+                gpus: Vec::new(),
+                scheduler: SchedulerKind::Direct,
+                detected_schedulers: Vec::new(),
+                partitions: Vec::new(),
+                remote_cgs_found: false,
+                remote_cgs_path: None,
+                probe_ms: elapsed_ms,
+                error: Some(err),
+            }),
+        }
+    }
+
+    pub async fn connect(&self, req: LaunchConfigRequest) -> Result<RemoteStatusResponse, String> {
+        let profile = validate_launch_config(&req)?;
+        let target = SshTarget {
+            host: profile.ssh_host.clone(),
+            user: profile.user.clone(),
+            port: profile.port,
+        };
+
+        // Disconnect any prior active session cleanly first
+        let _ = self.disconnect().await;
+
+        let local_port = match req.local_port {
+            Some(p) if p > 0 => p,
+            _ => allocate_free_local_port()?,
+        };
+        let session_tag = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() % 100_000_000)
+            .unwrap_or(1001);
+        let remote_port = match req.remote_port {
+            Some(p) if p >= 1024 => p,
+            _ => 18800 + (session_tag % 8000) as u16,
+        };
+
+        // Resolve `Auto` scheduler via quick probe
+        let resolved_scheduler = if profile.scheduler == SchedulerKind::Auto {
+            let probe = self
+                .probe_host(ProbeRequest {
+                    ssh_host: profile.ssh_host.clone(),
+                    user: profile.user.clone(),
+                    port: profile.port,
+                    remote_binary: Some(profile.remote_binary.clone()),
+                })
+                .await?;
+            if !probe.reachable {
+                return Err(probe
+                    .error
+                    .unwrap_or_else(|| format!("Host '{}' is unreachable via SSH", profile.ssh_host)));
+            }
+            probe.scheduler
+        } else {
+            profile.scheduler
+        };
+
+        let (remote_node, active_remote_port, job_id, remote_pid, rendezvous_file) =
+            match resolved_scheduler {
+                SchedulerKind::Direct | SchedulerKind::Auto => {
+                    let cache_max_mb = compute_cache_max_mb(profile.ram_gb);
+                    let mut env_prefix = format!(
+                        "RAYON_NUM_THREADS={} CGS_CACHE_MAX_MB={} CGS_BIND=127.0.0.1:{}",
+                        profile.cpus, cache_max_mb, remote_port
+                    );
+                    if let Some(ref cdir) = profile.remote_cache_dir {
+                        env_prefix.push_str(&format!(" CGS_CACHE_DIR='{cdir}'"));
+                    }
+                    let launch_cmd = format!(
+                        "nohup env {env_prefix} '{}' >/tmp/cgs-direct-{remote_port}.log 2>&1 </dev/null & echo $!",
+                        profile.remote_binary
+                    );
+                    let out = self
+                        .runner
+                        .run_remote_command(
+                            &target,
+                            &launch_cmd,
+                            None,
+                            Duration::from_secs(SUBMIT_COMMAND_TIMEOUT_SECS),
+                        )
+                        .await?;
+                    if out.status_code != 0 {
+                        return Err(format!(
+                            "Failed to start remote cgs-server via Direct SSH: {}",
+                            out.stderr.trim()
+                        ));
+                    }
+                    let pid = out
+                        .stdout
+                        .lines()
+                        .last()
+                        .and_then(|l| l.trim().parse::<u32>().ok());
+                    ("127.0.0.1".to_string(), remote_port, None, pid, None)
+                }
+                SchedulerKind::Slurm | SchedulerKind::Pbs | SchedulerKind::Lsf => {
+                    let rdv_path = format!("/tmp/cgs-rendezvous-{session_tag}.txt");
+                    let preview = generate_launch_preview(
+                        &profile,
+                        resolved_scheduler,
+                        local_port,
+                        remote_port,
+                        &rdv_path,
+                    );
+                    let submit_bin = match resolved_scheduler {
+                        SchedulerKind::Slurm => "sbatch --parsable",
+                        SchedulerKind::Pbs => "qsub",
+                        SchedulerKind::Lsf => "bsub",
+                        _ => unreachable!(),
+                    };
+                    let submit_out = self
+                        .runner
+                        .run_remote_command(
+                            &target,
+                            submit_bin,
+                            Some(&preview.script),
+                            Duration::from_secs(SUBMIT_COMMAND_TIMEOUT_SECS),
+                        )
+                        .await?;
+                    if submit_out.status_code != 0 {
+                        return Err(format!(
+                            "Job submission ({submit_bin}) failed: {}",
+                            submit_out.stderr.trim()
+                        ));
+                    }
+                    let jid = parse_submitted_job_id(resolved_scheduler, &submit_out.stdout)?;
+
+                    // Poll rendezvous file until the compute node writes `<compute_node>:<remote_port>`
+                    let poll_cmd = format!("cat '{rdv_path}' 2>/dev/null || true");
+                    let mut allocated: Option<(String, u16)> = None;
+                    for _ in 0..RENDEZVOUS_POLL_ATTEMPTS {
+                        let poll_out = self
+                            .runner
+                            .run_remote_command(
+                                &target,
+                                &poll_cmd,
+                                None,
+                                Duration::from_secs(10),
+                            )
+                            .await?;
+                        if let Some(ep) = parse_rendezvous_endpoint(&poll_out.stdout) {
+                            allocated = Some(ep);
+                            break;
+                        }
+                        tokio::time::sleep(self.runner.rendezvous_interval()).await;
+                    }
+
+                    let Some((node, node_port)) = allocated else {
+                        let _ = self
+                            .cancel_remote_job(&target, resolved_scheduler, &jid, Some(&rdv_path))
+                            .await;
+                        return Err(format!(
+                            "Timed out waiting for {} job {} to start on compute node; job cancelled",
+                            resolved_scheduler.as_str(),
+                            jid
+                        ));
+                    };
+
+                    (node, node_port, Some(jid), None, Some(rdv_path))
+                }
+            };
+
+        // Open SSH local port forward tunnel
+        let mut tunnel = match self
+            .runner
+            .spawn_tunnel(&target, local_port, &remote_node, active_remote_port)
+            .await
+        {
+            Ok(t) => t,
+            Err(err) => {
+                if let Some(ref jid) = job_id {
+                    let _ = self
+                        .cancel_remote_job(
+                            &target,
+                            resolved_scheduler,
+                            jid,
+                            rendezvous_file.as_deref(),
+                        )
+                        .await;
+                }
+                return Err(err);
+            }
+        };
+
+        // Wait for tunneled `/api/health` to become ready
+        let mut healthy = false;
+        for _ in 0..HEALTH_POLL_ATTEMPTS {
+            if !tunnel.is_alive() {
+                break;
+            }
+            if self.runner.check_health(local_port).await.unwrap_or(false) {
+                healthy = true;
+                break;
+            }
+            tokio::time::sleep(self.runner.poll_interval()).await;
+        }
+
+        if !healthy {
+            tunnel.terminate();
+            if let Some(ref jid) = job_id {
+                let _ = self
+                    .cancel_remote_job(
+                        &target,
+                        resolved_scheduler,
+                        jid,
+                        rendezvous_file.as_deref(),
+                    )
+                    .await;
+            } else if let Some(pid) = remote_pid {
+                let _ = self
+                    .runner
+                    .run_remote_command(
+                        &target,
+                        &format!("kill {pid} 2>/dev/null || true"),
+                        None,
+                        Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+                    )
+                    .await;
+            }
+            return Err(format!(
+                "SSH tunnel to {}:{} did not pass /api/health readiness check on local port {}",
+                remote_node, active_remote_port, local_port
+            ));
+        }
+
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let display_node = if remote_node == "127.0.0.1" {
+            profile.ssh_host.clone()
+        } else {
+            remote_node
+        };
+
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = Some(ActiveRemoteSession {
+                state: ConnectionStateKind::Connected,
+                scheduler: resolved_scheduler,
+                profile,
+                local_port,
+                remote_node: display_node,
+                remote_port: active_remote_port,
+                job_id,
+                remote_pid,
+                rendezvous_file,
+                tunnel: Some(tunnel),
+                connected_since: now_epoch,
+                error: None,
+            });
+        }
+
+        Ok(self.current_status())
+    }
+
+    async fn cancel_remote_job(
+        &self,
+        target: &SshTarget,
+        scheduler: SchedulerKind,
+        job_id: &str,
+        rendezvous_file: Option<&str>,
+    ) -> Result<(), String> {
+        let jid = validate_job_id(job_id)?;
+        let cancel_bin = match scheduler {
+            SchedulerKind::Slurm => "scancel",
+            SchedulerKind::Pbs => "qdel",
+            SchedulerKind::Lsf => "bkill",
+            SchedulerKind::Direct | SchedulerKind::Auto => return Ok(()),
+        };
+        let mut cmd = format!("{cancel_bin} '{jid}'");
+        if let Some(rdv) = rendezvous_file {
+            if validate_remote_path(rdv, "rendezvous").is_ok() {
+                cmd.push_str(&format!("; rm -f '{rdv}'"));
+            }
+        }
+        let _ = self
+            .runner
+            .run_remote_command(
+                target,
+                &cmd,
+                None,
+                Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn disconnect(&self) -> Result<DisconnectResponse, String> {
+        let taken = self
+            .session
+            .lock()
+            .map_err(|_| "session lock poisoned".to_string())?
+            .take();
+
+        let Some(mut sess) = taken else {
+            return Ok(DisconnectResponse {
+                ok: true,
+                mode: "local".into(),
+                cancelled_job_id: None,
+                terminated_tunnel_pid: None,
+                message: "Already using local workstation compute".into(),
+            });
+        };
+
+        let terminated_tunnel_pid = sess.tunnel.as_ref().and_then(|t| t.pid());
+        if let Some(mut tunnel) = sess.tunnel.take() {
+            tunnel.terminate();
+        }
+
+        let target = SshTarget {
+            host: sess.profile.ssh_host.clone(),
+            user: sess.profile.user.clone(),
+            port: sess.profile.port,
+        };
+
+        let cancelled_job_id = sess.job_id.clone();
+        if let Some(ref jid) = cancelled_job_id {
+            let _ = self
+                .cancel_remote_job(
+                    &target,
+                    sess.scheduler,
+                    jid,
+                    sess.rendezvous_file.as_deref(),
+                )
+                .await;
+        } else if let Some(pid) = sess.remote_pid {
+            let _ = self
+                .runner
+                .run_remote_command(
+                    &target,
+                    &format!("kill {pid} 2>/dev/null || true"),
+                    None,
+                    Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+                )
+                .await;
+        }
+
+        Ok(DisconnectResponse {
+            ok: true,
+            mode: "local".into(),
+            cancelled_job_id: cancelled_job_id.clone(),
+            terminated_tunnel_pid,
+            message: match cancelled_job_id {
+                Some(jid) => format!(
+                    "Disconnected SSH tunnel and cancelled {} job {}",
+                    sess.scheduler.as_str(),
+                    jid
+                ),
+                None => format!(
+                    "Disconnected SSH tunnel from {}",
+                    sess.profile.ssh_host
+                ),
+            },
+        })
+    }
+}
+
+fn allocate_free_local_port() -> Result<u16, String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate ephemeral local port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed reading local port: {e}"))?
+        .port();
+    Ok(port)
+}
+
+// ============================================================================
+// Axum HTTP Route Handlers
+// ============================================================================
+
+fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
+    (status, Json(serde_json::json!({ "error": msg.into() }))).into_response()
+}
+
+pub async fn profiles_get_handler(State(state): State<AppState>) -> Response {
+    let manager = state.remote_ssh.clone();
+    match tokio::task::spawn_blocking(move || manager.list_profiles_response()).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed collecting remote profiles: {e}"),
+        ),
+    }
+}
+
+pub async fn profiles_upsert_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UpsertProfileRequest>,
+) -> Response {
+    match state.remote_ssh.upsert_profile(req) {
+        Ok(profile) => (StatusCode::OK, Json(profile)).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+pub async fn profiles_delete_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    match state.remote_ssh.delete_profile(&id) {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "deleted_id": id })),
+        )
+            .into_response(),
+        Ok(false) => json_error(StatusCode::NOT_FOUND, format!("profile '{id}' not found")),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+pub async fn probe_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ProbeRequest>,
+) -> Response {
+    match state.remote_ssh.probe_host(req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+pub async fn preview_script_handler(Json(req): Json<LaunchConfigRequest>) -> Response {
+    let profile = match validate_launch_config(&req) {
+        Ok(p) => p,
+        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
+    };
+    let local_port = req.local_port.unwrap_or(18790);
+    let remote_port = req.remote_port.unwrap_or(18890);
+    let resolved = match profile.scheduler {
+        SchedulerKind::Auto => SchedulerKind::Slurm,
+        other => other,
+    };
+    let preview = generate_launch_preview(
+        &profile,
+        resolved,
+        local_port,
+        remote_port,
+        "/tmp/cgs-rendezvous-<session>.txt",
+    );
+    (StatusCode::OK, Json(preview)).into_response()
+}
+
+pub async fn connect_handler(
+    State(state): State<AppState>,
+    Json(req): Json<LaunchConfigRequest>,
+) -> Response {
+    match state.remote_ssh.connect(req).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => json_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+pub async fn disconnect_handler(State(state): State<AppState>) -> Response {
+    match state.remote_ssh.disconnect().await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+pub async fn status_handler(State(state): State<AppState>) -> Response {
+    let manager = state.remote_ssh.clone();
+    match tokio::task::spawn_blocking(move || manager.current_status()).await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed reading remote status: {e}"),
+        ),
+    }
+}
+
+// ============================================================================
+// Comprehensive Unit & Integration Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use tower::ServiceExt;
+
+    struct MockTunnel {
+        pid: u32,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl ManagedTunnel for MockTunnel {
+        fn pid(&self) -> Option<u32> {
+            Some(self.pid)
+        }
+
+        fn is_alive(&mut self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn terminate(&mut self) {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    struct MockSshRunner {
+        probe_stdout: String,
+        submit_stdout: String,
+        rendezvous_stdout: String,
+        commands_seen: Arc<Mutex<Vec<String>>>,
+        next_pid: AtomicU32,
+        healthy: bool,
+    }
+
+    impl MockSshRunner {
+        fn slurm_cluster() -> Self {
+            Self {
+                probe_stdout: "\
+Welcome to ASU Sol Supercomputer!
+===CGS_PROBE_START===
+OS:Linux x86_64
+HOST:sol-login01.asu.edu
+CPUS:64
+RAM_GB:512
+SCHED_SLURM:/usr/bin/sbatch
+SCHED_PBS:
+SCHED_LSF:
+CGS_BIN:/home/user/.cargo/bin/cgs-server
+===CGS_GPUS===
+NVIDIA A100-SXM4-80GB, 81920
+NVIDIA A100-SXM4-80GB, 81920
+===CGS_PARTITIONS===
+general*|128|515000|(null)|7-00:00:00
+htc|64|256000|(null)|4:00:00
+publicgpu|64|515000|gpu:a100:4|2-00:00:00
+===CGS_PROBE_END===
+"
+                .to_string(),
+                submit_stdout: "9876543;sol\n".to_string(),
+                rendezvous_stdout: "c042.sol.asu.edu:18890\n".to_string(),
+                commands_seen: Arc::new(Mutex::new(Vec::new())),
+                next_pid: AtomicU32::new(42001),
+                healthy: true,
+            }
+        }
+
+        fn direct_workstation() -> Self {
+            Self {
+                probe_stdout: "\
+===CGS_PROBE_START===
+OS:Linux x86_64
+HOST:astro-gpu01.local
+CPUS:32
+RAM_GB:128
+SCHED_SLURM:
+SCHED_PBS:
+SCHED_LSF:
+CGS_BIN:/usr/local/bin/cgs-server
+===CGS_GPUS===
+NVIDIA RTX 4090, 24564
+===CGS_PARTITIONS===
+===CGS_PROBE_END===
+"
+                .to_string(),
+                submit_stdout: "55123\n".to_string(),
+                rendezvous_stdout: String::new(),
+                commands_seen: Arc::new(Mutex::new(Vec::new())),
+                next_pid: AtomicU32::new(43001),
+                healthy: true,
+            }
+        }
+    }
+
+    impl SshRunner for MockSshRunner {
+        fn run_remote_command<'a>(
+            &'a self,
+            _target: &'a SshTarget,
+            remote_cmd: &'a str,
+            _stdin_payload: Option<&'a str>,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<SshCommandOutput, String>> + Send + 'a>> {
+            let cmd = remote_cmd.to_string();
+            if let Ok(mut seen) = self.commands_seen.lock() {
+                seen.push(cmd.clone());
+            }
+            let stdout = if cmd.contains("===CGS_PROBE_START===") {
+                self.probe_stdout.clone()
+            } else if cmd.starts_with("sbatch") || cmd == "qsub" || cmd == "bsub" {
+                self.submit_stdout.clone()
+            } else if cmd.starts_with("cat '/tmp/cgs-rendezvous-") {
+                self.rendezvous_stdout.clone()
+            } else if cmd.starts_with("nohup env ") {
+                "77412\n".to_string()
+            } else {
+                String::new()
+            };
+            Box::pin(async move {
+                Ok(SshCommandOutput {
+                    status_code: 0,
+                    stdout,
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn spawn_tunnel<'a>(
+            &'a self,
+            _target: &'a SshTarget,
+            _local_port: u16,
+            _remote_host: &'a str,
+            _remote_port: u16,
+        ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+            let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(Box::new(MockTunnel {
+                    pid,
+                    alive: Arc::new(AtomicBool::new(true)),
+                }) as Box<dyn ManagedTunnel>)
+            })
+        }
+
+        fn check_health<'a>(
+            &'a self,
+            _local_port: u16,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+            let ok = self.healthy;
+            Box::pin(async move { Ok(ok) })
+        }
+
+        fn poll_interval(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+
+        fn rendezvous_interval(&self) -> Duration {
+            Duration::from_millis(1)
+        }
+    }
+
+    #[test]
+    fn test_ssh_config_parser_extracts_named_hosts_and_skips_wildcards() {
+        let cfg = r#"
+# Global defaults (should be ignored)
+Host *
+    ServerAliveInterval 60
+    IdentityFile ~/.ssh/id_ed25519
+
+Host sol
+    HostName sol.asu.edu
+    User tsingh65
+    Port 2222
+    IdentityFile ~/.ssh/id_sol
+
+Host bridges2 perlmutter
+    User astrouser
+    ProxyJump bastion.nersc.gov
+
+Host *.internal !badhost
+    User nobody
+
+Host raven
+    HostName=raven.mpcdf.mpg.de
+    User=mpcdf_user
+"#;
+        let hosts = parse_ssh_config(cfg);
+        assert_eq!(hosts.len(), 4);
+        assert_eq!(hosts[0].alias, "sol");
+        assert_eq!(hosts[0].hostname.as_deref(), Some("sol.asu.edu"));
+        assert_eq!(hosts[0].user.as_deref(), Some("tsingh65"));
+        assert_eq!(hosts[0].port, Some(2222));
+        assert_eq!(hosts[0].identity_file.as_deref(), Some("~/.ssh/id_sol"));
+
+        assert_eq!(hosts[1].alias, "bridges2");
+        assert_eq!(hosts[1].proxy_jump.as_deref(), Some("bastion.nersc.gov"));
+        assert_eq!(hosts[2].alias, "perlmutter");
+        assert_eq!(hosts[2].user.as_deref(), Some("astrouser"));
+
+        assert_eq!(hosts[3].alias, "raven");
+        assert_eq!(hosts[3].hostname.as_deref(), Some("raven.mpcdf.mpg.de"));
+        assert_eq!(hosts[3].user.as_deref(), Some("mpcdf_user"));
+    }
+
+    #[test]
+    fn test_c5_validator_rejects_shell_injections_and_traversal() {
+        // Host injection attempts
+        assert!(validate_ssh_host("sol; rm -rf /").is_err());
+        assert!(validate_ssh_host("sol | cat /etc/passwd").is_err());
+        assert!(validate_ssh_host("$(whoami).cluster.edu").is_err());
+        assert!(validate_ssh_host("`id`.cluster.edu").is_err());
+        assert!(validate_ssh_host("-oProxyCommand=evil").is_err());
+        assert!(validate_ssh_host("sol\nmalicious").is_err());
+        assert!(validate_ssh_host("sol..edu").is_err());
+        assert!(validate_ssh_host("sol.asu.edu").is_ok());
+
+        // Partition / account / path traversal attempts
+        assert!(validate_optional_partition(Some("general;scancel")).is_err());
+        assert!(validate_optional_account(Some("grp$(id)")).is_err());
+        assert!(validate_remote_path("/usr/bin/../../etc/shadow", "remote_binary").is_err());
+        assert!(validate_remote_path("-rf", "remote_binary").is_err());
+        assert!(validate_remote_path("/scratch/user/bin/cgs-server", "remote_binary").is_ok());
+
+        // Walltime validation
+        assert!(validate_walltime("02:00:00").is_ok());
+        assert!(validate_walltime("00:00:00").is_err());
+        assert!(validate_walltime("02:60:00").is_err());
+        assert!(validate_walltime("02:00:00;id").is_err());
+
+        // Reject secret fields in deserialization (C5 deny_unknown_fields)
+        let bad_json = serde_json::json!({
+            "name": "Sol",
+            "ssh_host": "sol",
+            "password": "super-secret-password"
+        });
+        assert!(serde_json::from_value::<UpsertProfileRequest>(bad_json).is_err());
+    }
+
+    #[test]
+    fn test_script_generators_slurm_pbs_lsf_direct() {
+        let profile = RemoteClusterProfile {
+            id: "sol-gpu".into(),
+            name: "ASU Sol GPU".into(),
+            ssh_host: "sol".into(),
+            user: Some("tsingh65".into()),
+            port: Some(22),
+            scheduler: SchedulerKind::Slurm,
+            cpus: 16,
+            ram_gb: 64,
+            gpus: 1,
+            gpu_type: Some("a100".into()),
+            partition: Some("publicgpu".into()),
+            account: Some("grp_sborthak".into()),
+            walltime: "04:00:00".into(),
+            remote_binary: "/home/tsingh65/.cargo/bin/cgs-server".into(),
+            remote_cache_dir: Some("/scratch/tsingh65/cgs-cache".into()),
+        };
+
+        let slurm = generate_launch_preview(
+            &profile,
+            SchedulerKind::Slurm,
+            18790,
+            18890,
+            "/tmp/cgs-rendezvous-1.txt",
+        );
+        assert!(slurm.script.contains("#SBATCH --cpus-per-task=16"));
+        assert!(slurm.script.contains("#SBATCH --mem=64G"));
+        assert!(slurm.script.contains("#SBATCH --gres=gpu:a100:1"));
+        assert!(slurm.script.contains("#SBATCH --partition=publicgpu"));
+        assert!(slurm.script.contains("#SBATCH --account=grp_sborthak"));
+        assert!(slurm.script.contains("RAYON_NUM_THREADS=16"));
+        assert!(slurm.tunnel_command.contains("ExitOnForwardFailure=yes"));
+        assert!(slurm.tunnel_command.contains("BatchMode=yes"));
+        assert_eq!(slurm.cancel_command.as_deref(), Some("scancel <job_id>"));
+
+        let pbs = generate_launch_preview(
+            &profile,
+            SchedulerKind::Pbs,
+            18790,
+            18890,
+            "/tmp/cgs-rendezvous-1.txt",
+        );
+        assert!(pbs.script.contains("#PBS -l select=1:ncpus=16:mem=64gb:ngpus=1"));
+        assert!(pbs.script.contains("#PBS -l walltime=04:00:00"));
+        assert!(pbs.script.contains("#PBS -q publicgpu"));
+        assert_eq!(pbs.cancel_command.as_deref(), Some("qdel <job_id>"));
+
+        let lsf = generate_launch_preview(
+            &profile,
+            SchedulerKind::Lsf,
+            18790,
+            18890,
+            "/tmp/cgs-rendezvous-1.txt",
+        );
+        assert!(lsf.script.contains("#BSUB -n 16"));
+        assert!(lsf.script.contains("#BSUB -W 04:00"));
+        assert!(lsf.script.contains("#BSUB -gpu \"num=1:mode=exclusive_process\""));
+        assert_eq!(lsf.cancel_command.as_deref(), Some("bkill <job_id>"));
+
+        let direct = generate_launch_preview(
+            &profile,
+            SchedulerKind::Direct,
+            18790,
+            18890,
+            "/tmp/cgs-rendezvous-1.txt",
+        );
+        assert!(direct.script.contains("CGS_BIND=127.0.0.1:18890"));
+        assert!(direct.script.contains("RAYON_NUM_THREADS=16"));
+        assert!(direct.tunnel_command.contains("127.0.0.1:18790:127.0.0.1:18890"));
+    }
+
+    #[test]
+    fn test_probe_output_parser_handles_motd_gpus_and_partitions() {
+        let runner = MockSshRunner::slurm_cluster();
+        let parsed = parse_probe_output(&runner.probe_stdout, 142);
+        assert!(parsed.reachable);
+        assert_eq!(parsed.hostname, "sol-login01.asu.edu");
+        assert_eq!(parsed.os, "Linux x86_64");
+        assert_eq!(parsed.cpus, 64);
+        assert_eq!(parsed.ram_gb, 512);
+        assert_eq!(parsed.scheduler, SchedulerKind::Slurm);
+        assert_eq!(parsed.gpus.len(), 2);
+        assert_eq!(parsed.gpus[0].name, "NVIDIA A100-SXM4-80GB");
+        assert_eq!(parsed.gpus[0].memory_mb, Some(81920));
+        assert_eq!(parsed.partitions.len(), 3);
+        assert_eq!(parsed.partitions[0].name, "general");
+        assert!(parsed.partitions[0].is_default);
+        assert_eq!(parsed.partitions[0].cpus, 128);
+        assert!(parsed.remote_cgs_found);
+        assert_eq!(
+            parsed.remote_cgs_path.as_deref(),
+            Some("/home/user/.cargo/bin/cgs-server")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_mock_slurm_and_direct_connect_disconnect_lifecycle() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-ssh-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mock = Arc::new(MockSshRunner::slurm_cluster());
+        let commands = mock.commands_seen.clone();
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock);
+
+        // 1. Probe
+        let probe = mgr
+            .probe_host(ProbeRequest {
+                ssh_host: "sol".into(),
+                user: Some("tsingh65".into()),
+                port: None,
+                remote_binary: None,
+            })
+            .await
+            .unwrap();
+        assert!(probe.reachable);
+        assert_eq!(probe.scheduler, SchedulerKind::Slurm);
+
+        // 2. Connect (Auto resolves to Slurm -> sbatch -> rendezvous -> tunnel -> health)
+        let status = mgr
+            .connect(LaunchConfigRequest {
+                profile_id: Some("sol".into()),
+                profile_name: Some("ASU Sol".into()),
+                ssh_host: "sol".into(),
+                user: Some("tsingh65".into()),
+                port: None,
+                scheduler: SchedulerKind::Auto,
+                cpus: 16,
+                ram_gb: 64,
+                gpus: 1,
+                gpu_type: Some("a100".into()),
+                partition: Some("publicgpu".into()),
+                account: Some("grp_sborthak".into()),
+                walltime: "02:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                local_port: Some(19101),
+                remote_port: Some(18890),
+            })
+            .await
+            .unwrap();
+        assert_eq!(status.mode, "remote");
+        assert_eq!(status.state, ConnectionStateKind::Connected);
+        assert_eq!(status.scheduler, Some(SchedulerKind::Slurm));
+        assert_eq!(status.job_id.as_deref(), Some("9876543"));
+        assert_eq!(status.remote_node.as_deref(), Some("c042.sol.asu.edu"));
+        assert_eq!(status.local_endpoint.as_deref(), Some("http://127.0.0.1:19101"));
+        assert_eq!(status.allocated_cpus, Some(16));
+        assert_eq!(status.allocated_ram_gb, Some(64));
+        assert_eq!(status.allocated_gpus, Some(1));
+
+        // 3. Disconnect cancels Slurm job & terminates tunnel
+        let disc = mgr.disconnect().await.unwrap();
+        assert!(disc.ok);
+        assert_eq!(disc.cancelled_job_id.as_deref(), Some("9876543"));
+        assert!(disc.terminated_tunnel_pid.is_some());
+        let seen = commands.lock().unwrap().clone();
+        assert!(seen.iter().any(|c| c.contains("scancel '9876543'")));
+
+        let after = mgr.current_status();
+        assert_eq!(after.mode, "local");
+        assert_eq!(after.state, ConnectionStateKind::Disconnected);
+
+        // 4. Direct SSH workstation lifecycle
+        let direct_mock = Arc::new(MockSshRunner::direct_workstation());
+        let direct_cmds = direct_mock.commands_seen.clone();
+        let mgr_direct =
+            RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(direct_mock);
+        let st2 = mgr_direct
+            .connect(LaunchConfigRequest {
+                profile_id: None,
+                profile_name: Some("Astro GPU Box".into()),
+                ssh_host: "astro-gpu01".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Direct,
+                cpus: 12,
+                ram_gb: 48,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "01:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                local_port: Some(19102),
+                remote_port: Some(18891),
+            })
+            .await
+            .unwrap();
+        assert_eq!(st2.mode, "remote");
+        assert_eq!(st2.scheduler, Some(SchedulerKind::Direct));
+        assert_eq!(st2.job_id, None);
+        let d2 = mgr_direct.disconnect().await.unwrap();
+        assert!(d2.ok);
+        assert!(direct_cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("kill 77412")));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_http_api_routes_profiles_preview_probe_connect_disconnect() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-http-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ssh_cfg = tmp_dir.join("ssh_config");
+        std::fs::write(
+            &ssh_cfg,
+            "Host sol\n  HostName sol.asu.edu\n  User tsingh65\n\nHost *\n  ForwardAgent no\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone())
+            .with_remote_ssh_manager(
+                RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new())
+                    .with_runner(Arc::new(MockSshRunner::slurm_cluster()))
+                    .with_ssh_config_path(&ssh_cfg),
+            );
+        let app = crate::build_router(state);
+
+        // GET /api/remote/profiles
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/remote/profiles")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let list: ProfilesListResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(list.discovered_hosts.len(), 1);
+        assert_eq!(list.discovered_hosts[0].alias, "sol");
+        assert!(list.local_hardware.cpus >= 1);
+
+        // POST /api/remote/profiles
+        let create_payload = serde_json::json!({
+            "name": "ASU Sol Cluster",
+            "ssh_host": "sol",
+            "user": "tsingh65",
+            "scheduler": "slurm",
+            "cpus": 32,
+            "ram_gb": 128,
+            "gpus": 1,
+            "gpu_type": "a100",
+            "partition": "publicgpu",
+            "account": "grp_sborthak",
+            "walltime": "04:00:00",
+            "remote_binary": "cgs-server"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/profiles")
+                    .header("content-type", "application/json")
+                    .body(Body::from(create_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved: RemoteClusterProfile =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(saved.id, "asu-sol-cluster");
+
+        // POST /api/remote/preview-script
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/preview-script")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ssh_host": "sol",
+                            "scheduler": "slurm",
+                            "cpus": 32,
+                            "ram_gb": 128,
+                            "gpus": 1,
+                            "walltime": "04:00:00",
+                            "remote_binary": "cgs-server"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let preview: ScriptPreviewResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(preview.script.contains("#SBATCH --cpus-per-task=32"));
+
+        // POST /api/remote/probe rejects injection
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/probe")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "ssh_host": "sol;whoami" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // POST /api/remote/connect -> GET /api/remote/status -> POST /api/remote/disconnect
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/connect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "ssh_host": "sol",
+                            "scheduler": "slurm",
+                            "cpus": 16,
+                            "ram_gb": 64,
+                            "gpus": 1,
+                            "walltime": "02:00:00",
+                            "remote_binary": "cgs-server",
+                            "local_port": 19105
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let conn: RemoteStatusResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(conn.mode, "remote");
+        assert_eq!(conn.job_id.as_deref(), Some("9876543"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/remote/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/disconnect")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // DELETE /api/remote/profiles/{id}
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/remote/profiles/asu-sol-cluster")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

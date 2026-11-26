@@ -14,10 +14,12 @@ pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod regions_api;
+pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
 
@@ -28,7 +30,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use cgs_core::{
@@ -248,6 +250,7 @@ pub struct AppState {
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_timeseries: Arc<RwLock<Option<cgs_core::timeseries::TimeSeriesSession>>>,
     pub custom_obs_surveys: Arc<RwLock<Vec<cgs_core::obs_benchmarks::ObsSurvey>>>,
+    pub vo_staged: Arc<RwLock<vo_api::VoStagedStore>>,
     pub cache: Arc<DiskCache>,
     pub derived_cache: Arc<DerivedDiskCache>,
     pub circuit_breaker: cache::CircuitBreakerRegistry,
@@ -255,6 +258,7 @@ pub struct AppState {
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
+    pub remote_ssh: remote_ssh::RemoteSshManager,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -267,6 +271,8 @@ impl AppState {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+
+        let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
@@ -290,6 +296,7 @@ impl AppState {
             active_ifu: Arc::new(RwLock::new(None)),
             active_timeseries: Arc::new(RwLock::new(None)),
             custom_obs_surveys: Arc::new(RwLock::new(Vec::new())),
+            vo_staged: Arc::new(RwLock::new(vo_api::VoStagedStore::default())),
             cache: Arc::new(DiskCache::new(cache_dir_buf.clone())),
             derived_cache: Arc::new(DerivedDiskCache::new(cache_dir_buf)),
             circuit_breaker: cache::CircuitBreakerRegistry::default(),
@@ -297,6 +304,7 @@ impl AppState {
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
+            remote_ssh,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -360,6 +368,12 @@ impl AppState {
     /// Override the IllustrisTNG Web API configuration (useful for mock-server tests).
     pub fn with_tng_api_config(mut self, cfg: tng_api::TngApiConfig) -> Self {
         self.tng_api = cfg;
+        self
+    }
+
+    /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
+    pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
+        self.remote_ssh = manager;
         self
     }
 
@@ -723,10 +737,46 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
         .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
         .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
+        .route("/api/vo/votable", post(vo_api::vo_votable_handler))
+        .route("/api/export/votable", post(vo_api::vo_votable_handler))
+        .route("/api/vo/votable/parse", post(vo_api::vo_votable_parse_handler))
+        .route("/api/vo/samp/status", get(vo_api::vo_samp_status_handler))
+        .route("/api/samp/status", get(vo_api::vo_samp_status_handler))
+        .route("/api/vo/samp/broadcast", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/vo/samp/send", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/samp/broadcast", post(vo_api::vo_samp_broadcast_handler))
+        .route("/api/vo/samp/staged/{id}", get(vo_api::vo_samp_staged_handler))
+        .route("/api/vo/temp/{id}", get(vo_api::vo_samp_staged_handler))
+        .route("/api/vo/session/export", post(vo_api::vo_session_export_handler))
+        .route("/api/session/export", post(vo_api::vo_session_export_handler))
+        .route("/api/session/bundle", post(vo_api::vo_session_export_handler))
+        .route("/api/vo/session/validate", post(vo_api::vo_session_validate_handler))
+        .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
+        .route("/api/vo/citations", post(vo_api::vo_citations_handler))
+        .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
+        .route(
+            "/api/remote/profiles",
+            get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
+        )
+        .route(
+            "/api/remote/profiles/{id}",
+            delete(remote_ssh::profiles_delete_handler),
+        )
+        .route("/api/remote/probe", post(remote_ssh::probe_handler))
+        .route(
+            "/api/remote/preview-script",
+            post(remote_ssh::preview_script_handler),
+        )
+        .route("/api/remote/connect", post(remote_ssh::connect_handler))
+        .route(
+            "/api/remote/disconnect",
+            post(remote_ssh::disconnect_handler),
+        )
+        .route("/api/remote/status", get(remote_ssh::status_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
