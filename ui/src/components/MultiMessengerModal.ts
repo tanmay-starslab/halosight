@@ -3,6 +3,13 @@ import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
+import {
+  evalStretchValue,
+  Observatory2DInspector,
+  prepareStretchContext,
+  type InspectorStretchMode,
+  type Map2DDescriptor,
+} from './Observatory2DInspector';
 
 export type ProjectionMapId =
   | 'xray_soft'
@@ -224,46 +231,6 @@ function formatSignedVel(val: number): string {
   return `${sign}${val.toFixed(1)} km/s`;
 }
 
-function normalizeMapValue(
-  val: number,
-  lo: number,
-  hi: number,
-  diverging: boolean,
-  stretch: MapStretchId,
-  highDynamicRange = false,
-): number {
-  if (!Number.isFinite(val)) return diverging ? 0.5 : 0;
-  if (diverging) {
-    const vmax = Math.max(Math.abs(lo), Math.abs(hi), 1e-38);
-    const u = Math.max(-1, Math.min(1, val / vmax));
-    if (stretch === 'asinh') {
-      const s = 0.14;
-      const mapped = Math.asinh(u / s) / Math.asinh(1 / s);
-      return 0.5 + 0.5 * Math.max(-1, Math.min(1, mapped));
-    }
-    if (stretch === 'log') {
-      const s = 0.04;
-      const mapped = Math.sign(u) * (Math.log10(1 + Math.abs(u) / s) / Math.log10(1 + 1 / s));
-      return 0.5 + 0.5 * Math.max(-1, Math.min(1, mapped));
-    }
-    return 0.5 + 0.5 * u;
-  }
-
-  const span = Math.max(hi - lo, 1e-38);
-  if (stretch === 'log') {
-    const posHi = Math.max(hi, 1e-38);
-    const posLo = Math.max(lo > 0 ? lo : posHi * 1e-4, posHi * 1e-5);
-    const clamped = Math.max(posLo, Math.min(posHi, val));
-    return (Math.log10(clamped) - Math.log10(posLo)) / Math.max(1e-9, Math.log10(posHi) - Math.log10(posLo));
-  }
-  const u = Math.max(0, Math.min(1, (val - lo) / span));
-  if (stretch === 'asinh') {
-    const s = highDynamicRange ? 0.004 : 0.08;
-    return Math.asinh(u / s) / Math.asinh(1 / s);
-  }
-  return u;
-}
-
 export class MultiMessengerModal {
   readonly el: HTMLElement;
   private readonly opts: MultiMessengerModalOptions;
@@ -315,6 +282,8 @@ export class MultiMessengerModal {
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private inspector!: Observatory2DInspector;
+  private detachCanvases: Array<() => void> = [];
 
   constructor(opts: MultiMessengerModalOptions = {}) {
     this.opts = opts;
@@ -324,7 +293,22 @@ export class MultiMessengerModal {
     this.el.setAttribute('data-multimessenger-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
 
+    this.inspector = new Observatory2DInspector({
+      scopeId: 'mm',
+      initialStretch: 'asinh',
+      enablePvSlit: false,
+      isHostOpen: () => this.openState,
+      getActiveMap: () => this.getActiveMapDescriptor(),
+      onRedraw: () => {
+        this.cachedMapCanvases = [null, null, null, null];
+        this.syncHeaderButtons();
+        this.redrawAllMaps();
+      },
+      onNotify: this.opts.onNotify,
+    });
+
     this.render();
+    this.mountInspector();
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
@@ -332,8 +316,43 @@ export class MultiMessengerModal {
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.redrawAllMaps();
         this.drawSpectrum();
+        this.inspector.redrawInspectorCanvases();
       }
     });
+  }
+
+  private mountInspector(): void {
+    const card = this.el.querySelector<HTMLElement>('.mm-studio-card');
+    const header = this.el.querySelector<HTMLElement>('.mm-header');
+    const leftCol = this.el.querySelector<HTMLElement>('.mm-left-col');
+    if (card) {
+      card.style.position = 'relative';
+      if (header) {
+        header.insertAdjacentElement('afterend', this.inspector.toolbarEl);
+      }
+      card.appendChild(this.inspector.ds9OverlayEl);
+    }
+    if (leftCol) {
+      leftCol.appendChild(this.inspector.drawerEl);
+    }
+  }
+
+  private getActiveMapDescriptor(): Map2DDescriptor | null {
+    const b = this.bundle;
+    const m = b?.maps[this.activePanelIdx];
+    if (!b || !m) return null;
+    const spec = MAP_CATALOG.find((c) => c.id === m.kind);
+    return {
+      width: m.width,
+      height: m.height,
+      values: m.values,
+      yUp: true,
+      unit: spec?.shortUnit ?? m.unit,
+      label: m.label,
+      halfExtentKpc: b.half_extent_kpc,
+      redshift: b.redshift > 1e-4 ? b.redshift : 0.05,
+      diverging: m.diverging,
+    };
   }
 
   private render(): void {
@@ -546,9 +565,11 @@ export class MultiMessengerModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-stretch]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.mmStretch as MapStretchId;
-        if (next === this.stretch) return;
+        if (next === this.stretch && this.inspector.getStretch() === next) return;
         uisfx.play('click');
         this.stretch = next;
+        this.inspector.setStretch(next as InspectorStretchMode, true);
+        this.cachedMapCanvases = [null, null, null, null];
         this.syncHeaderButtons();
         this.redrawAllMaps();
       });
@@ -598,6 +619,9 @@ export class MultiMessengerModal {
           }
           return;
         }
+        if (this.activePanelIdx !== idx) {
+          this.setActivePanel(idx);
+        }
         this.hoverNorm = norm;
         this.redrawAllMaps();
         this.updatePanelReadouts();
@@ -611,22 +635,33 @@ export class MultiMessengerModal {
         }
       });
 
-      canvas.addEventListener('click', (ev) => {
-        const norm = this.canvasEventToMapNorm(canvas, ev);
-        this.setActivePanel(idx);
-        if (!norm || !this.bundle) return;
-        uisfx.play('ray');
-        const half = this.bundle.half_extent_kpc;
-        this.beamX = (norm.nx * 2 - 1) * half;
-        this.beamY = (1 - norm.ny * 2) * half;
-        this.redrawAllMaps();
-        this.updatePanelReadouts();
-        void this.fetchMicrocalorimeter();
-      });
+      const detach = this.inspector.attachCanvas(
+        canvas,
+        (cw, ch) => {
+          const r = this.getMapDrawRect(cw, ch);
+          return { x: r.imgX, y: r.imgY, w: r.imgSize, h: r.imgSize };
+        },
+        (norm) => {
+          this.setActivePanel(idx);
+          if (!this.bundle) return;
+          uisfx.play('ray');
+          const half = this.bundle.half_extent_kpc;
+          this.beamX = (norm.nx * 2 - 1) * half;
+          this.beamY = (1 - norm.ny * 2) * half;
+          this.redrawAllMaps();
+          this.updatePanelReadouts();
+          void this.fetchMicrocalorimeter();
+        },
+        () => {
+          this.setActivePanel(idx);
+        },
+      );
+      this.detachCanvases.push(detach);
     });
 
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.openState) {
+        if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
         e.preventDefault();
         e.stopPropagation();
         this.close();
@@ -637,6 +672,7 @@ export class MultiMessengerModal {
       if (!this.openState) return;
       this.redrawAllMaps();
       this.drawSpectrum();
+      this.inspector.redrawInspectorCanvases();
     });
     const dialog = this.el.querySelector<HTMLElement>('[data-multimessenger-dialog]');
     if (dialog) this.ro.observe(dialog);
@@ -651,10 +687,14 @@ export class MultiMessengerModal {
   }
 
   private setActivePanel(idx: number): void {
+    const changed = this.activePanelIdx !== idx;
     this.activePanelIdx = idx;
     this.panelCards.forEach((card, i) => {
       card.classList.toggle('focused', i === idx);
     });
+    if (changed) {
+      this.inspector.onMapDataUpdated();
+    }
   }
 
   private syncHeaderButtons(): void {
@@ -668,8 +708,9 @@ export class MultiMessengerModal {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
+    const curStretch = this.inspector.getStretch();
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-stretch]').forEach((btn) => {
-      const active = btn.dataset.mmStretch === this.stretch;
+      const active = btn.dataset.mmStretch === curStretch;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
@@ -752,6 +793,7 @@ export class MultiMessengerModal {
       this.redrawAllMaps();
       this.updatePanelReadouts();
       this.renderMetrics();
+      this.inspector.onMapDataUpdated();
     } catch (err) {
       if (controller.signal.aborted || seq !== this.mapReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -927,12 +969,13 @@ export class MultiMessengerModal {
           ? CMAP_MAGMA
           : CMAP_VIRIDIS;
 
-    // Cache rendered 2D sky image per (kind, size, stretch, cvd) so hover crosshair & beam clicks are 60 FPS
+    // Cache rendered 2D sky image per (kind, size, stretch/contrast/bias, cvd) so hover crosshair & beam clicks are 60 FPS
     const isHdr =
       mapData.kind === 'xray_soft' ||
       mapData.kind === 'xray_hard' ||
       mapData.kind === 'hi_column';
-    const cacheKey = `${mapData.kind}|${mapData.width}|${this.stretch}|${isCvd ? 1 : 0}|${mapData.min}|${mapData.max}`;
+    const stretchMode = this.inspector.getStretch();
+    const cacheKey = `${mapData.kind}|${mapData.width}|${this.inspector.getStretchCacheKey()}|${isCvd ? 1 : 0}|${mapData.min}|${mapData.max}`;
     let cached = this.cachedMapCanvases[idx];
     if (!cached || cached.key !== cacheKey) {
       const gw = mapData.width;
@@ -946,8 +989,18 @@ export class MultiMessengerModal {
       const loPos = isHdr
         ? Math.max(mapData.min, mapData.p5, hiPos * 1e-5)
         : Math.max(mapData.min, mapData.p5 * 0.25);
-      const lo = mapData.diverging ? -vmaxDiv : loPos;
-      const hi = mapData.diverging ? vmaxDiv : Math.max(hiPos, loPos * 1.001 + 1e-38);
+      const baseLo = mapData.diverging ? -vmaxDiv : loPos;
+      const baseHi = mapData.diverging ? vmaxDiv : Math.max(hiPos, loPos * 1.001 + 1e-38);
+      const sctx = prepareStretchContext(
+        mapData.values,
+        baseLo,
+        baseHi,
+        stretchMode,
+        mapData.diverging,
+        isHdr,
+        this.inspector.getContrast(),
+        this.inspector.getBias(),
+      );
 
       if (offCtx) {
         const imgData = offCtx.createImageData(gw, gh);
@@ -957,7 +1010,7 @@ export class MultiMessengerModal {
           const dstRow = py * gw;
           for (let pxIdx = 0; pxIdx < gw; pxIdx++) {
             const val = mapData.values[srcRow + pxIdx];
-            const t = normalizeMapValue(val, lo, hi, mapData.diverging, this.stretch, isHdr);
+            const t = evalStretchValue(sctx, val);
             const [r, g, b] = sampleRgb(stops, t);
             const o = (dstRow + pxIdx) * 4;
             px[o] = r;
@@ -968,7 +1021,7 @@ export class MultiMessengerModal {
         }
         offCtx.putImageData(imgData, 0, 0);
       }
-      cached = { key: cacheKey, canvas: off, lo, hi };
+      cached = { key: cacheKey, canvas: off, lo: sctx.lo, hi: sctx.hi };
       this.cachedMapCanvases[idx] = cached;
     }
 
@@ -1047,24 +1100,43 @@ export class MultiMessengerModal {
     }
     ctx.restore();
 
-    // Scalebar in bottom-left corner of map
-    const barKpc = halfExt >= 500 ? 500 : halfExt >= 100 ? 100 : halfExt >= 20 ? 20 : 5;
-    const barPx = Math.max(16, Math.min(imgSize * 0.45, (barKpc / (2 * halfExt)) * imgSize));
-    const sbX = imgX + 8;
-    const sbY = imgY + imgSize - 10;
-    ctx.fillStyle = 'rgba(8, 10, 16, 0.65)';
-    ctx.fillRect(sbX - 3, sbY - 14, barPx + 22, 18);
-    ctx.strokeStyle = '#f8fafc';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(sbX, sbY);
-    ctx.lineTo(sbX + barPx, sbY);
-    ctx.stroke();
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = `600 9.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(`${barKpc} kpc`, sbX, sbY - 2);
+    // Shared CARTA & DS9 Inspector overlay (WCS Grid, Planck18 scalebar, N/E compass, regions, frozen crosshair)
+    this.inspector.drawMapOverlays(
+      ctx,
+      { x: imgX, y: imgY, w: imgSize, h: imgSize },
+      {
+        width: mapData.width,
+        height: mapData.height,
+        values: mapData.values,
+        yUp: true,
+        unit: spec?.shortUnit ?? mapData.unit,
+        label: mapData.label,
+        halfExtentKpc: this.bundle.half_extent_kpc,
+        redshift: this.bundle.redshift > 1e-4 ? this.bundle.redshift : 0.05,
+        diverging: mapData.diverging,
+      },
+    );
+
+    // Scalebar in bottom-left corner of map (hidden when Planck18 WCS Grid dual scalebar is active)
+    if (!this.inspector.isWcsGridVisible()) {
+      const barKpc = halfExt >= 500 ? 500 : halfExt >= 100 ? 100 : halfExt >= 20 ? 20 : 5;
+      const barPx = Math.max(16, Math.min(imgSize * 0.45, (barKpc / (2 * halfExt)) * imgSize));
+      const sbX = imgX + 8;
+      const sbY = imgY + imgSize - 10;
+      ctx.fillStyle = 'rgba(8, 10, 16, 0.65)';
+      ctx.fillRect(sbX - 3, sbY - 14, barPx + 22, 18);
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(sbX, sbY);
+      ctx.lineTo(sbX + barPx, sbY);
+      ctx.stroke();
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = `600 9.5px ${UI_MONO}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`${barKpc} kpc`, sbX, sbY - 2);
+    }
 
     // Vertical colorbar on the right
     for (let cy = 0; cy < imgSize; cy++) {
@@ -1407,6 +1479,9 @@ export class MultiMessengerModal {
   }
 
   destroy(): void {
+    this.detachCanvases.forEach((fn) => fn());
+    this.detachCanvases = [];
+    this.inspector.destroy();
     this.ro?.disconnect();
     this.unsubStore?.();
   }

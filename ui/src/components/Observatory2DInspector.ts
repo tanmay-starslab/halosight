@@ -1,0 +1,2395 @@
+import { API_BASE } from '../api/client';
+import { store } from '../state/store';
+import { uisfx } from '../utils/uisfx';
+
+export type InspectorStretchMode =
+  | 'linear'
+  | 'log'
+  | 'sqrt'
+  | 'asinh'
+  | 'zscale'
+  | 'hist_eq';
+
+export type InspectorToolMode =
+  | 'cursor'
+  | 'circle'
+  | 'annulus'
+  | 'box'
+  | 'polygon'
+  | 'slit';
+
+export type Region2D =
+  | { kind: 'circle'; cx: number; cy: number; r: number }
+  | { kind: 'annulus'; cx: number; cy: number; r_inner: number; r_outer: number }
+  | { kind: 'box'; cx: number; cy: number; width: number; height: number; angle_deg: number }
+  | { kind: 'polygon'; vertices: Array<[number, number]> }
+  | { kind: 'slit'; x0: number; y0: number; x1: number; y1: number; width_px: number };
+
+export interface RadialProfilePoint {
+  r_px: number;
+  mean: number;
+  median: number;
+  std: number;
+  count: number;
+}
+
+export interface RegionStatsPayload {
+  pixel_count: number;
+  finite_count: number;
+  sum: number;
+  mean: number;
+  median: number;
+  std_dev: number;
+  mad_rms: number;
+  min: number;
+  max: number;
+  peak_xy: [number, number];
+  min_xy: [number, number];
+  snr: number;
+  histogram_64: number[];
+  hist_edges: [number, number];
+  radial_profile: RadialProfilePoint[];
+}
+
+export interface PvSlicePayload {
+  n_pos: number;
+  n_vel: number;
+  offset_px: number[];
+  offset_kpc: number[];
+  offset_arcsec: number[];
+  velocity_kms: number[];
+  values: number[];
+  v_centroid_kms: Array<number | null>;
+  vmin: number;
+  vmax: number;
+  slit_length_px: number;
+  slit_length_kpc: number;
+  slit_pa_deg: number;
+  width_px: number;
+}
+
+export interface MapRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface Map2DDescriptor {
+  width: number;
+  height: number;
+  values: ArrayLike<number | null>;
+  /** True when data index `iy * width + ix` has `iy = 0` at the bottom of the canvas (North up). */
+  yUp: boolean;
+  unit: string;
+  label: string;
+  halfExtentKpc: number;
+  redshift: number;
+  distanceMpc?: number;
+  raDeg?: number;
+  decDeg?: number;
+  diverging?: boolean;
+  chMin?: number;
+  chMax?: number;
+}
+
+export interface StretchContext {
+  mode: InspectorStretchMode;
+  lo: number;
+  hi: number;
+  diverging: boolean;
+  highDynamicRange: boolean;
+  contrast: number;
+  bias: number;
+  histCdf: Float64Array | null;
+}
+
+export interface Observatory2DInspectorOptions {
+  /** Unique prefix for DOM data attributes (e.g. "mm", "ro", "ifu"). */
+  scopeId: string;
+  /** Initial stretch mode (default "asinh"). */
+  initialStretch?: InspectorStretchMode;
+  /** Enable Position-Velocity (PV) slit extraction against 3D IFU cube. */
+  enablePvSlit?: boolean;
+  /** Returns true when the host modal is open (used for keyboard `F` freeze). */
+  isHostOpen: () => boolean;
+  /** Returns the currently active 2D map payload for X/Y profiling, region stats, and WCS. */
+  getActiveMap: () => Map2DDescriptor | null;
+  /** Called whenever stretch, contrast, bias, WCS grid, regions, or cursor overlay changes. */
+  onRedraw: () => void;
+  /** Called when a PV diagram is extracted or cleared (primarily used by IfuViewerModal). */
+  onPvChange?: (pv: PvSlicePayload | null, cubeName?: string, fluxUnit?: string) => void;
+  /** Optional toast/notification callback. */
+  onNotify?: (message: string, sub?: string) => void;
+}
+
+const UI_SANS =
+  "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
+const UI_MONO = "ui-monospace, 'SF Mono', Menlo, Consolas, monospace";
+
+// Exact Planck 2018 flat-LCDM constants matching crates/cgs-core/src/regions.rs
+const C_KMS = 299792.458;
+const ARCSEC_PER_RAD = 206264.80624709636;
+const PLANCK18_H0 = 67.66;
+const PLANCK18_OM = 0.3111;
+const PLANCK18_OL = 0.6889;
+
+const GL16_NODES = [
+  -0.9894009349916499, -0.9445750230732326, -0.8656312023878318, -0.755404408355003,
+  -0.6178762444026438, -0.4580167776572274, -0.2816035507792589, -0.09501250983763744,
+  0.09501250983763744, 0.2816035507792589, 0.4580167776572274, 0.6178762444026438,
+  0.755404408355003, 0.8656312023878318, 0.9445750230732326, 0.9894009349916499,
+];
+const GL16_WEIGHTS = [
+  0.027152459411754095, 0.06225352393864789, 0.09515851168249279, 0.12462897125553387,
+  0.14959598881657673, 0.16915651939500254, 0.18260341504492359, 0.1894506104550685,
+  0.1894506104550685, 0.18260341504492359, 0.16915651939500254, 0.14959598881657673,
+  0.12462897125553387, 0.09515851168249279, 0.06225352393864789, 0.027152459411754095,
+];
+
+export function planck18AngularDiameterDistanceMpc(z: number): number {
+  if (!Number.isFinite(z) || z <= 0) return 0;
+  const half = 0.5 * z;
+  let acc = 0;
+  for (let i = 0; i < 16; i++) {
+    const zp = half * (GL16_NODES[i] + 1);
+    const opz = 1 + zp;
+    const ez = Math.sqrt(PLANCK18_OM * opz * opz * opz + PLANCK18_OL);
+    acc += GL16_WEIGHTS[i] / ez;
+  }
+  return ((C_KMS / PLANCK18_H0) * half * acc) / (1 + z);
+}
+
+export function planck18KpcPerArcsec(z: number, fallbackDistanceMpc = 20): number {
+  if (Number.isFinite(z) && z > 1e-4) {
+    return (planck18AngularDiameterDistanceMpc(z) * 1000) / ARCSEC_PER_RAD;
+  }
+  const dMpc = Number.isFinite(fallbackDistanceMpc) && fallbackDistanceMpc > 0 ? fallbackDistanceMpc : 20;
+  return (dMpc * 1000) / ARCSEC_PER_RAD;
+}
+
+function fmtCompact(val: number, digits = 2): string {
+  if (!Number.isFinite(val)) return 'N/A';
+  const abs = Math.abs(val);
+  if (abs === 0) return '0';
+  if (abs >= 1e4 || abs < 1e-2) return val.toExponential(Math.max(1, digits - 1));
+  if (abs >= 100) return val.toFixed(1);
+  if (abs >= 10) return val.toFixed(2);
+  return val.toFixed(digits);
+}
+
+function formatAngularSpan(arcsec: number): string {
+  const abs = Math.abs(arcsec);
+  if (abs >= 3600) return `${(arcsec / 3600).toFixed(2)}°`;
+  if (abs >= 120) return `${(arcsec / 60).toFixed(1)}'`;
+  if (abs >= 10) return `${arcsec.toFixed(0)}"`;
+  return `${arcsec.toFixed(1)}"`;
+}
+
+/** Fast client-side IRAF/DS9 ZScale bounds estimator over finite pixel values. */
+export function computeClientZScale(
+  values: ArrayLike<number | null>,
+  fallbackLo: number,
+  fallbackHi: number,
+): [number, number] {
+  const n = values.length;
+  if (n < 16) return [fallbackLo, fallbackHi];
+  const maxSamples = 1000;
+  const step = Math.max(1, Math.floor(n / maxSamples));
+  const samples: number[] = [];
+  for (let i = 0; i < n; i += step) {
+    const v = values[i];
+    if (v !== null && Number.isFinite(v)) samples.push(v);
+  }
+  if (samples.length < 16) return [fallbackLo, fallbackHi];
+  samples.sort((a, b) => a - b);
+  const npix = samples.length;
+  const zmin = samples[0];
+  const zmax = samples[npix - 1];
+  if (Math.abs(zmax - zmin) < 1e-30) return [fallbackLo, fallbackHi];
+
+  const mid = Math.floor(npix / 2);
+  const median = npix % 2 === 1 ? samples[mid] : 0.5 * (samples[mid - 1] + samples[mid]);
+  const active = new Uint8Array(npix).fill(1);
+  let slope = 0;
+  let ok = false;
+
+  for (let iter = 0; iter < 5; iter++) {
+    let count = 0;
+    let sx = 0;
+    let sy = 0;
+    for (let i = 0; i < npix; i++) {
+      if (!active[i]) continue;
+      sx += i - mid;
+      sy += samples[i];
+      count++;
+    }
+    if (count < Math.max(5, Math.floor(npix * 0.5))) {
+      ok = false;
+      break;
+    }
+    const mx = sx / count;
+    const my = sy / count;
+    let sxx = 0;
+    let sxy = 0;
+    for (let i = 0; i < npix; i++) {
+      if (!active[i]) continue;
+      const dx = i - mid - mx;
+      const dy = samples[i] - my;
+      sxx += dx * dx;
+      sxy += dx * dy;
+    }
+    if (sxx <= 1e-12) {
+      ok = false;
+      break;
+    }
+    slope = sxy / sxx;
+    const intercept = my - slope * mx;
+    ok = true;
+    let rss = 0;
+    for (let i = 0; i < npix; i++) {
+      if (!active[i]) continue;
+      const r = samples[i] - (intercept + slope * (i - mid));
+      rss += r * r;
+    }
+    const sigma = Math.sqrt(rss / count);
+    if (!Number.isFinite(sigma) || sigma <= 1e-30) break;
+    const cut = 2.5 * sigma;
+    let rej = 0;
+    for (let i = 0; i < npix; i++) {
+      if (!active[i]) continue;
+      if (Math.abs(samples[i] - (intercept + slope * (i - mid))) > cut) {
+        active[i] = 0;
+        rej++;
+      }
+    }
+    if (rej === 0) break;
+  }
+
+  if (!ok || !Number.isFinite(slope) || slope <= 0) return [zmin, zmax];
+  const adjSlope = slope / 0.25;
+  const z1 = Math.max(zmin, median - adjSlope * mid);
+  const z2 = Math.min(zmax, median + adjSlope * (npix - 1 - mid));
+  return z2 > z1 + 1e-30 ? [z1, z2] : [zmin, zmax];
+}
+
+/** Build a reusable 60 FPS stretch context for rasterizing a 2D map array. */
+export function prepareStretchContext(
+  values: ArrayLike<number | null>,
+  baseLo: number,
+  baseHi: number,
+  mode: InspectorStretchMode,
+  diverging: boolean,
+  highDynamicRange: boolean,
+  contrast: number,
+  bias: number,
+): StretchContext {
+  let lo = baseLo;
+  let hi = baseHi;
+  if (mode === 'zscale' && !diverging) {
+    const [z1, z2] = computeClientZScale(values, baseLo, baseHi);
+    lo = z1;
+    hi = z2;
+  }
+
+  let histCdf: Float64Array | null = null;
+  if (mode === 'hist_eq') {
+    const NBINS = 512;
+    const counts = new Uint32Array(NBINS);
+    const span = Math.max(hi - lo, 1e-38);
+    let total = 0;
+    for (let i = 0; i < values.length; i++) {
+      const v = values[i];
+      if (v === null || !Number.isFinite(v)) continue;
+      const u = Math.max(0, Math.min(1, (v - lo) / span));
+      const b = Math.min(NBINS - 1, Math.floor(u * NBINS));
+      counts[b]++;
+      total++;
+    }
+    histCdf = new Float64Array(NBINS);
+    if (total > 0) {
+      let acc = 0;
+      let minC = -1;
+      for (let b = 0; b < NBINS; b++) {
+        acc += counts[b];
+        if (counts[b] > 0 && minC < 0) minC = acc;
+        histCdf[b] = acc;
+      }
+      const denom = Math.max(1, total - Math.max(0, minC));
+      const baseC = Math.max(0, minC);
+      for (let b = 0; b < NBINS; b++) {
+        histCdf[b] = Math.max(0, Math.min(1, (histCdf[b] - baseC) / denom));
+      }
+    }
+  }
+
+  return {
+    mode,
+    lo,
+    hi,
+    diverging,
+    highDynamicRange,
+    contrast,
+    bias,
+    histCdf,
+  };
+}
+
+/** Evaluate a single pixel value through the active stretch curve + DS9 contrast/bias transfer. */
+export function evalStretchValue(ctx: StretchContext, val: number): number {
+  if (!Number.isFinite(val)) return ctx.diverging ? 0.5 : 0;
+
+  let base = 0;
+  if (ctx.mode === 'hist_eq' && ctx.histCdf) {
+    const span = Math.max(ctx.hi - ctx.lo, 1e-38);
+    const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
+    const b = Math.min(ctx.histCdf.length - 1, Math.floor(u * ctx.histCdf.length));
+    base = ctx.histCdf[b];
+  } else if (ctx.diverging) {
+    const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
+    const u = Math.max(-1, Math.min(1, val / vmax));
+    if (ctx.mode === 'asinh') {
+      const s = 0.14;
+      base = 0.5 + 0.5 * (Math.asinh(u / s) / Math.asinh(1 / s));
+    } else if (ctx.mode === 'log') {
+      const s = 0.04;
+      base = 0.5 + 0.5 * Math.sign(u) * (Math.log10(1 + Math.abs(u) / s) / Math.log10(1 + 1 / s));
+    } else if (ctx.mode === 'sqrt') {
+      base = 0.5 + 0.5 * Math.sign(u) * Math.sqrt(Math.abs(u));
+    } else {
+      base = 0.5 + 0.5 * u;
+    }
+  } else {
+    const span = Math.max(ctx.hi - ctx.lo, 1e-38);
+    const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
+    if (ctx.mode === 'log') {
+      if (ctx.highDynamicRange && ctx.hi > 0) {
+        const posHi = Math.max(ctx.hi, 1e-38);
+        const posLo = Math.max(ctx.lo > 0 ? ctx.lo : posHi * 1e-4, posHi * 1e-5);
+        const clamped = Math.max(posLo, Math.min(posHi, val));
+        base =
+          (Math.log10(clamped) - Math.log10(posLo)) /
+          Math.max(1e-9, Math.log10(posHi) - Math.log10(posLo));
+      } else {
+        base = Math.log10(1 + 1000 * u) / Math.log10(1001);
+      }
+    } else if (ctx.mode === 'sqrt') {
+      base = Math.sqrt(u);
+    } else if (ctx.mode === 'asinh') {
+      const s = ctx.highDynamicRange ? 0.004 : 0.08;
+      base = Math.asinh(u / s) / Math.asinh(1 / s);
+    } else {
+      base = u;
+    }
+  }
+
+  // DS9 Contrast & Bias transfer function
+  const t = (base - ctx.bias) * ctx.contrast + 0.5;
+  return Math.max(0, Math.min(1, t));
+}
+
+const PV_CMAP_MAGMA: ReadonlyArray<readonly [number, number, number]> = [
+  [8, 6, 22],
+  [54, 16, 104],
+  [132, 34, 129],
+  [208, 64, 111],
+  [250, 134, 96],
+  [253, 212, 148],
+  [252, 253, 191],
+];
+
+const PV_CMAP_CIVIDIS: ReadonlyArray<readonly [number, number, number]> = [
+  [0, 34, 78],
+  [56, 78, 110],
+  [122, 122, 120],
+  [189, 173, 102],
+  [253, 231, 55],
+];
+
+function sampleCmap(
+  stops: ReadonlyArray<readonly [number, number, number]>,
+  tRaw: number,
+): [number, number, number] {
+  const t = Math.max(0, Math.min(1, Number.isFinite(tRaw) ? tRaw : 0));
+  const scaled = t * (stops.length - 1);
+  const idx = Math.min(stops.length - 2, Math.floor(scaled));
+  const f = scaled - idx;
+  const a = stops[idx];
+  const b = stops[idx + 1];
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * f),
+    Math.round(a[1] + (b[1] - a[1]) * f),
+    Math.round(a[2] + (b[2] - a[2]) * f),
+  ];
+}
+
+const INSPECTOR_STYLE_ID = 'cgs-obs2d-inspector-styles';
+function ensureInspectorStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(INSPECTOR_STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = INSPECTOR_STYLE_ID;
+  style.textContent = `
+    .obs2d-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface-2) 72%, transparent);
+      flex-shrink: 0;
+      flex-wrap: wrap;
+      font-family: ${UI_SANS};
+    }
+    [data-theme='light'] .obs2d-toolbar {
+      background: #f3f1eb;
+      border-bottom-color: rgba(17, 19, 24, 0.12);
+    }
+    .obs2d-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex-wrap: wrap;
+    }
+    .obs2d-seg {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline);
+      gap: 2px;
+    }
+    [data-theme='light'] .obs2d-seg {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.16);
+    }
+    .obs2d-btn {
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 2px 7px;
+      border-radius: 5px;
+      cursor: pointer;
+      line-height: 1.3;
+      white-space: nowrap;
+      transition: background 110ms ease, color 110ms ease;
+    }
+    .obs2d-btn:hover {
+      color: var(--text-primary);
+      background: var(--bg-hover);
+    }
+    .obs2d-btn.active {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+    .obs2d-chip-btn {
+      height: 23px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      color: var(--text-secondary);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    [data-theme='light'] .obs2d-chip-btn {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.18);
+      color: #27303f;
+    }
+    .obs2d-chip-btn:hover {
+      color: var(--text-primary);
+      border-color: var(--border-strong);
+    }
+    .obs2d-chip-btn.active {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-weight: 600;
+    }
+    .obs2d-chip-btn.frozen {
+      border-color: #d97706;
+      background: rgba(245, 184, 65, 0.18);
+      color: #f5b841;
+      font-weight: 600;
+    }
+    [data-theme='light'] .obs2d-chip-btn.frozen {
+      background: #fef3c7;
+      border-color: #b45309;
+      color: #92400e;
+    }
+    .obs2d-select {
+      height: 23px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-size: 10.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    [data-theme='light'] .obs2d-select {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.2);
+      color: #111318;
+    }
+    .obs2d-slider-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 10px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+    .obs2d-slider {
+      width: 58px;
+      height: 14px;
+      accent-color: var(--gold, #f5b841);
+      cursor: pointer;
+    }
+    .obs2d-drawer {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.15fr);
+      gap: 8px;
+      padding: 6px 8px;
+      border-top: 1px solid var(--border-hairline);
+      background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+      flex-shrink: 0;
+      height: 118px;
+      min-height: 118px;
+      overflow: hidden;
+      font-family: ${UI_SANS};
+    }
+    [data-theme='light'] .obs2d-drawer {
+      background: #f7f5f0;
+      border-top-color: rgba(17, 19, 24, 0.12);
+    }
+    .obs2d-drawer.collapsed {
+      display: none;
+    }
+    .obs2d-card {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 7px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      overflow: hidden;
+    }
+    [data-theme='light'] .obs2d-card {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.14);
+    }
+    .obs2d-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 3px 7px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      flex-shrink: 0;
+      font-size: 10px;
+    }
+    [data-theme='light'] .obs2d-card-head {
+      background: #f1efe9;
+      border-bottom-color: rgba(17, 19, 24, 0.1);
+    }
+    .obs2d-card-title {
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+    }
+    .obs2d-card-meta {
+      font-family: ${UI_MONO};
+      font-size: 9.5px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .obs2d-profiler-body {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: minmax(0, 1fr);
+      gap: 4px;
+      padding: 4px;
+      overflow: hidden;
+    }
+    .obs2d-spark-canvas {
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
+      display: block;
+      border-radius: 4px;
+    }
+    .obs2d-stats-body {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr);
+      grid-template-rows: minmax(0, 1fr);
+      gap: 6px;
+      padding: 4px 6px;
+      align-items: stretch;
+      overflow: hidden;
+    }
+    .obs2d-kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 4px 8px;
+      align-content: center;
+      font-family: ${UI_MONO};
+      font-size: 9.5px;
+      line-height: 1.2;
+      overflow: hidden;
+    }
+    .obs2d-kpi-item {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+      line-height: 1.2;
+    }
+    .obs2d-kpi-lbl {
+      font-size: 8.5px;
+      line-height: 1.1;
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .obs2d-kpi-val {
+      font-size: 10px;
+      line-height: 1.2;
+      font-weight: 600;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .obs2d-hist-canvas {
+      width: 100%;
+      height: 100%;
+      min-height: 0;
+      max-height: 100%;
+      display: block;
+      border-radius: 4px;
+    }
+    .obs2d-pv-panel {
+      display: none;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      overflow: hidden;
+    }
+    .obs2d-pv-panel.visible {
+      display: flex;
+    }
+    [data-theme='light'] .obs2d-pv-panel {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.14);
+    }
+    .obs2d-pv-canvas-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .obs2d-pv-canvas {
+      position: absolute;
+      inset: 4px 6px 4px 6px;
+      width: calc(100% - 12px);
+      height: calc(100% - 8px);
+      display: block;
+    }
+    .obs2d-ds9-overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(6, 9, 15, 0.62);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 40;
+      padding: 16px;
+    }
+    .obs2d-ds9-overlay.open {
+      display: flex;
+    }
+    .obs2d-ds9-dialog {
+      width: min(520px, 94%);
+      background: var(--bg-surface);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--text-primary);
+    }
+    [data-theme='light'] .obs2d-ds9-dialog {
+      background: #ffffff;
+      border-color: rgba(17, 19, 24, 0.22);
+      color: #111318;
+    }
+    .obs2d-ds9-textarea {
+      width: 100%;
+      height: 180px;
+      padding: 10px;
+      border: none;
+      border-top: 1px solid var(--border-hairline);
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: ${UI_MONO};
+      font-size: 11px;
+      resize: vertical;
+      box-sizing: border-box;
+    }
+    [data-theme='light'] .obs2d-ds9-textarea {
+      background: #faf9f5;
+      color: #111318;
+    }
+    .obs2d-ds9-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+    }
+    @media (max-width: 1060px) {
+      .obs2d-drawer {
+        height: 112px;
+        min-height: 112px;
+      }
+      .obs2d-slider {
+        width: 44px;
+      }
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+/**
+ * Reusable CARTA & DS9-Grade 2D Observatory Inspector mounted across
+ * MultiMessengerModal, RadioObservatoryModal, and IfuViewerModal.
+ */
+export class Observatory2DInspector {
+  readonly toolbarEl: HTMLElement;
+  readonly drawerEl: HTMLElement;
+  readonly pvPanelEl: HTMLElement;
+  readonly ds9OverlayEl: HTMLElement;
+
+  private readonly opts: Observatory2DInspectorOptions;
+
+  private tool: InspectorToolMode = 'cursor';
+  private stretch: InspectorStretchMode;
+  private contrast = 1.0;
+  private bias = 0.5;
+  private showWcsGrid = false;
+  private drawerCollapsed = false;
+
+  private regions: Region2D[] = [];
+  private activeRegionIdx = -1;
+  private draftRegion: Region2D | null = null;
+  private polyDraftVerts: Array<[number, number]> = [];
+
+  private hoverPix: { ix: number; iy: number; nx: number; ny: number } | null = null;
+  private frozen = false;
+  private frozenPix: { ix: number; iy: number; nx: number; ny: number } | null = null;
+  private frozenXProfile: number[] | null = null;
+  private frozenYProfile: number[] | null = null;
+
+  private lastStats: RegionStatsPayload | null = null;
+  private lastPv: PvSlicePayload | null = null;
+  private lastPvCubeName = '';
+  private lastPvUnit = '';
+
+  private statsReqSeq = 0;
+  private pvReqSeq = 0;
+  private statsAbort: AbortController | null = null;
+  private pvAbort: AbortController | null = null;
+
+  private stretchSelectEl!: HTMLSelectElement;
+  private contrastInputEl!: HTMLInputElement;
+  private contrastValEl!: HTMLElement;
+  private biasInputEl!: HTMLInputElement;
+  private biasValEl!: HTMLElement;
+  private wcsBtnEl!: HTMLButtonElement;
+  private freezeBtnEl!: HTMLButtonElement;
+  private profMetaEl!: HTMLElement;
+  private xSparkCanvas!: HTMLCanvasElement;
+  private ySparkCanvas!: HTMLCanvasElement;
+  private statsMetaEl!: HTMLElement;
+  private statsKpiEl!: HTMLElement;
+  private histCanvas!: HTMLCanvasElement;
+  private pvCanvas!: HTMLCanvasElement;
+  private pvMetaEl!: HTMLElement;
+  private ds9Textarea!: HTMLTextAreaElement;
+  private ds9StatusEl!: HTMLElement;
+
+  private keydownHandler: (e: KeyboardEvent) => void;
+  private unsubStore: (() => void) | null = null;
+
+  constructor(opts: Observatory2DInspectorOptions) {
+    this.opts = opts;
+    this.stretch = opts.initialStretch ?? 'asinh';
+    ensureInspectorStyles();
+
+    this.toolbarEl = this.buildToolbar();
+    this.drawerEl = this.buildDrawer();
+    this.pvPanelEl = this.buildPvPanel();
+    this.ds9OverlayEl = this.buildDs9Overlay();
+
+    this.bindToolbarEvents();
+
+    this.keydownHandler = (e: KeyboardEvent) => {
+      if (!this.opts.isHostOpen()) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.key === 'f' || e.key === 'F') {
+        if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          this.toggleFreeze();
+        }
+      } else if (e.key === 'Enter' && this.tool === 'polygon' && this.polyDraftVerts.length >= 3) {
+        e.preventDefault();
+        this.commitPolygonDraft();
+      } else if (e.key === 'Escape' && this.ds9OverlayEl.classList.contains('open')) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.closeDs9Dialog();
+      }
+    };
+    window.addEventListener('keydown', this.keydownHandler);
+
+    this.unsubStore = store.subscribe((_st, changed) => {
+      if (!this.opts.isHostOpen()) return;
+      if (changed.has('theme') || changed.has('colorblindSafe')) {
+        this.redrawInspectorCanvases();
+      }
+    });
+  }
+
+  getTool(): InspectorToolMode {
+    return this.tool;
+  }
+
+  getStretch(): InspectorStretchMode {
+    return this.stretch;
+  }
+
+  getContrast(): number {
+    return this.contrast;
+  }
+
+  getBias(): number {
+    return this.bias;
+  }
+
+  isWcsGridVisible(): boolean {
+    return this.showWcsGrid;
+  }
+
+  isFrozen(): boolean {
+    return this.frozen;
+  }
+
+  getRegions(): readonly Region2D[] {
+    return this.regions;
+  }
+
+  getLastPv(): PvSlicePayload | null {
+    return this.lastPv;
+  }
+
+  getStretchCacheKey(): string {
+    return `${this.stretch}|${this.contrast.toFixed(2)}|${this.bias.toFixed(2)}`;
+  }
+
+  setStretch(mode: InspectorStretchMode, silent = false): void {
+    this.stretch = mode;
+    this.stretchSelectEl.value = mode;
+    if (!silent) this.opts.onRedraw();
+  }
+
+  setTool(next: InspectorToolMode): void {
+    if (this.tool === next) return;
+    this.tool = next;
+    this.draftRegion = null;
+    this.polyDraftVerts = [];
+    this.syncToolbarButtons();
+    this.opts.onRedraw();
+  }
+
+  setWcsGrid(enabled: boolean): void {
+    this.showWcsGrid = enabled;
+    this.syncToolbarButtons();
+    this.opts.onRedraw();
+  }
+
+  toggleFreeze(): void {
+    if (this.frozen) {
+      this.frozen = false;
+      this.frozenPix = null;
+      this.frozenXProfile = null;
+      this.frozenYProfile = null;
+      uisfx.play('toggle-off');
+    } else {
+      const map = this.opts.getActiveMap();
+      if (map) {
+        const target = this.hoverPix ?? {
+          ix: Math.floor(map.width * 0.5),
+          iy: Math.floor(map.height * 0.5),
+          nx: 0.5,
+          ny: 0.5,
+        };
+        this.frozenPix = { ...target };
+        const { xProf, yProf } = this.sampleCrossSections(map, target.ix, target.iy);
+        this.frozenXProfile = xProf;
+        this.frozenYProfile = yProf;
+      }
+      this.frozen = true;
+      uisfx.play('toggle-on');
+    }
+    this.syncToolbarButtons();
+    this.redrawProfiler();
+    this.opts.onRedraw();
+  }
+
+  /** Programmatically add a region (useful for DS9 import, demos, or QA automation). */
+  addRegion(region: Region2D): void {
+    this.regions.push(region);
+    this.activeRegionIdx = this.regions.length - 1;
+    this.opts.onRedraw();
+    void this.fetchRegionStats(region);
+    if (region.kind === 'slit' && this.opts.enablePvSlit) {
+      void this.fetchPvSlice(region);
+    }
+  }
+
+  clearRegions(): void {
+    this.regions = [];
+    this.activeRegionIdx = -1;
+    this.draftRegion = null;
+    this.polyDraftVerts = [];
+    this.lastStats = null;
+    this.lastPv = null;
+    this.pvPanelEl.classList.remove('visible');
+    this.opts.onPvChange?.(null);
+    this.renderStatsPanel();
+    this.opts.onRedraw();
+  }
+
+  /** Notify inspector when the underlying map changes (e.g., new band/source/slab). */
+  onMapDataUpdated(): void {
+    this.redrawProfiler();
+    if (this.activeRegionIdx >= 0 && this.regions[this.activeRegionIdx]) {
+      const active = this.regions[this.activeRegionIdx];
+      void this.fetchRegionStats(active);
+      if (active.kind === 'slit' && this.opts.enablePvSlit) {
+        void this.fetchPvSlice(active);
+      }
+    } else {
+      this.renderStatsPanel();
+    }
+  }
+
+  redrawInspectorCanvases(): void {
+    this.redrawProfiler();
+    this.renderStatsPanel();
+    if (this.lastPv) {
+      this.drawPvDiagram();
+    }
+  }
+
+  /** Update live cursor hover position from normalized `[0, 1]` canvas coordinates. */
+  setHoverNorm(norm: { nx: number; ny: number } | null): void {
+    const map = this.opts.getActiveMap();
+    if (!norm || !map) {
+      this.hoverPix = null;
+      this.redrawProfiler();
+      return;
+    }
+    const ix = Math.max(0, Math.min(map.width - 1, Math.floor(norm.nx * map.width)));
+    const iy = map.yUp
+      ? Math.max(0, Math.min(map.height - 1, Math.floor((1 - norm.ny) * map.height)))
+      : Math.max(0, Math.min(map.height - 1, Math.floor(norm.ny * map.height)));
+    this.hoverPix = { ix, iy, nx: norm.nx, ny: norm.ny };
+    this.redrawProfiler();
+  }
+
+  /**
+   * Attach pointer handlers to a 2D map canvas so users can hover-profile at 60 FPS
+   * and draw Circle / Annulus / Box / Polygon / PV Slit regions directly on the map.
+   */
+  attachCanvas(
+    canvas: HTMLCanvasElement,
+    getMapRect: (cssW: number, cssH: number) => MapRect,
+    onCursorClick?: (norm: { nx: number; ny: number }) => void,
+    onCanvasFocus?: () => void,
+  ): () => void {
+    let dragging = false;
+    let startPix: [number, number] | null = null;
+
+    const toNormAndPix = (ev: MouseEvent): { nx: number; ny: number; px: number; py: number } | null => {
+      const map = this.opts.getActiveMap();
+      if (!map) return null;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      const m = getMapRect(rect.width, rect.height);
+      if (mx < m.x || mx > m.x + m.w || my < m.y || my > m.y + m.h) return null;
+      const nx = Math.max(0, Math.min(1, (mx - m.x) / m.w));
+      const ny = Math.max(0, Math.min(1, (my - m.y) / m.h));
+      const px = nx * map.width;
+      const py = map.yUp ? (1 - ny) * map.height : ny * map.height;
+      return { nx, ny, px, py };
+    };
+
+    const onPointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0) return;
+      onCanvasFocus?.();
+      const pt = toNormAndPix(ev);
+      if (!pt) return;
+
+      if (this.tool === 'cursor') {
+        onCursorClick?.({ nx: pt.nx, ny: pt.ny });
+        return;
+      }
+
+      ev.preventDefault();
+      if (this.tool === 'polygon') {
+        if (this.polyDraftVerts.length >= 3) {
+          const [fx, fy] = this.polyDraftVerts[0];
+          if (Math.hypot(pt.px - fx, pt.py - fy) < 4.5) {
+            this.commitPolygonDraft();
+            return;
+          }
+        }
+        this.polyDraftVerts.push([pt.px, pt.py]);
+        this.draftRegion = { kind: 'polygon', vertices: [...this.polyDraftVerts] };
+        uisfx.play('click');
+        this.opts.onRedraw();
+        return;
+      }
+
+      dragging = true;
+      startPix = [pt.px, pt.py];
+      canvas.setPointerCapture?.(ev.pointerId);
+      this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
+      this.opts.onRedraw();
+    };
+
+    const onPointerMove = (ev: PointerEvent) => {
+      const pt = toNormAndPix(ev);
+      if (pt) {
+        this.setHoverNorm({ nx: pt.nx, ny: pt.ny });
+      }
+      if (dragging && startPix && pt) {
+        this.draftRegion = this.buildDragRegion(startPix, [pt.px, pt.py]);
+        this.opts.onRedraw();
+      } else if (this.tool === 'polygon' && this.polyDraftVerts.length > 0 && pt) {
+        this.draftRegion = { kind: 'polygon', vertices: [...this.polyDraftVerts, [pt.px, pt.py]] };
+        this.opts.onRedraw();
+      }
+    };
+
+    const finishDrag = (ev: PointerEvent) => {
+      if (!dragging || !startPix) return;
+      dragging = false;
+      const pt = toNormAndPix(ev);
+      const endPix: [number, number] = pt ? [pt.px, pt.py] : startPix;
+      const dist = Math.hypot(endPix[0] - startPix[0], endPix[1] - startPix[1]);
+      const finalReg =
+        dist >= 2.0 ? this.buildDragRegion(startPix, endPix) : this.buildDefaultClickRegion(startPix);
+      startPix = null;
+      this.draftRegion = null;
+      if (finalReg) {
+        uisfx.play('select');
+        this.addRegion(finalReg);
+      } else {
+        this.opts.onRedraw();
+      }
+    };
+
+    const onPointerLeave = () => {
+      if (!dragging) {
+        this.hoverPix = null;
+        this.redrawProfiler();
+      }
+    };
+
+    const onDblClick = (ev: MouseEvent) => {
+      if (this.tool === 'polygon' && this.polyDraftVerts.length >= 3) {
+        ev.preventDefault();
+        this.commitPolygonDraft();
+      }
+    };
+
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    canvas.addEventListener('pointerup', finishDrag);
+    canvas.addEventListener('pointercancel', finishDrag);
+    canvas.addEventListener('pointerleave', onPointerLeave);
+    canvas.addEventListener('dblclick', onDblClick);
+
+    return () => {
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerup', finishDrag);
+      canvas.removeEventListener('pointercancel', finishDrag);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
+      canvas.removeEventListener('dblclick', onDblClick);
+    };
+  }
+
+  /** Draw WCS coordinate grid, Planck18 scalebar, N/E compass, frozen/live cursor, and regions onto any map canvas. */
+  drawMapOverlays(
+    ctx: CanvasRenderingContext2D,
+    mapRect: MapRect,
+    map: Map2DDescriptor,
+  ): void {
+    const { x, y, w, h } = mapRect;
+    const isLight = store.get().theme === 'light';
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+
+    if (this.showWcsGrid) {
+      this.drawWcsGridOverlay(ctx, mapRect, map);
+    }
+
+    // Frozen reference crosshair in gold
+    if (this.frozen && this.frozenPix) {
+      const fx = x + this.frozenPix.nx * w;
+      const fy = y + this.frozenPix.ny * h;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(245, 184, 65, 0.85)';
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(x, fy);
+      ctx.lineTo(x + w, fy);
+      ctx.moveTo(fx, y);
+      ctx.lineTo(fx, y + h);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f5b841';
+      ctx.font = `700 9px ${UI_MONO}`;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText('F', fx + 3, fy - 2);
+      ctx.restore();
+    }
+
+    // Draw saved regions + draft region
+    const toCanvas = (px: number, py: number): [number, number] => {
+      const cx = x + (px / Math.max(1, map.width)) * w;
+      const cy = map.yUp
+        ? y + (1 - py / Math.max(1, map.height)) * h
+        : y + (py / Math.max(1, map.height)) * h;
+      return [cx, cy];
+    };
+    const scaleX = w / Math.max(1, map.width);
+    const scaleY = h / Math.max(1, map.height);
+
+    this.regions.forEach((reg, idx) => {
+      const isActive = idx === this.activeRegionIdx;
+      this.strokeRegion(ctx, reg, toCanvas, scaleX, scaleY, isActive ? '#34d399' : '#60a5fa', false, isLight);
+    });
+    if (this.draftRegion) {
+      this.strokeRegion(ctx, this.draftRegion, toCanvas, scaleX, scaleY, '#f5b841', true, isLight);
+    }
+
+    ctx.restore();
+  }
+
+  private drawWcsGridOverlay(
+    ctx: CanvasRenderingContext2D,
+    mapRect: MapRect,
+    map: Map2DDescriptor,
+  ): void {
+    const { x, y, w, h } = mapRect;
+    const halfKpc = Math.max(1e-3, map.halfExtentKpc);
+    const kpcPerArcsec = planck18KpcPerArcsec(map.redshift, map.distanceMpc ?? 20);
+    const halfArcsec = halfKpc / Math.max(1e-6, kpcPerArcsec);
+
+    // 4x4 astronomical coordinate grid
+    ctx.save();
+    ctx.strokeStyle = 'rgba(226, 232, 240, 0.32)';
+    ctx.setLineDash([2, 3]);
+    ctx.lineWidth = 0.9;
+    const fracs = [0.2, 0.4, 0.6, 0.8];
+    for (const f of fracs) {
+      const gx = x + f * w;
+      const gy = y + f * h;
+      ctx.beginPath();
+      ctx.moveTo(gx, y);
+      ctx.lineTo(gx, y + h);
+      ctx.moveTo(x, gy);
+      ctx.lineTo(x + w, gy);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+
+    // Coordinate tick labels inside top & left borders (Delta RA increases East = left)
+    ctx.font = `600 8.5px ${UI_MONO}`;
+    const drawBadgeText = (txt: string, tx: number, ty: number, align: CanvasTextAlign, base: CanvasTextBaseline) => {
+      const m = ctx.measureText(txt);
+      const padX = 2.5;
+      const bx = align === 'center' ? tx - m.width * 0.5 - padX : align === 'right' ? tx - m.width - padX : tx - padX;
+      const by = base === 'top' ? ty : base === 'middle' ? ty - 5 : ty - 10;
+      ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+      ctx.fillRect(bx, by, m.width + padX * 2, 11);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = align;
+      ctx.textBaseline = base;
+      ctx.fillText(txt, tx, ty);
+    };
+
+    for (const f of [0.2, 0.5, 0.8]) {
+      // Sky East is left (+Delta RA on left)
+      const dRaArcsec = (0.5 - f) * 2 * halfArcsec;
+      const signRa = dRaArcsec >= 0 ? '+' : '';
+      drawBadgeText(`${signRa}${formatAngularSpan(dRaArcsec)}`, x + f * w, y + 3, 'center', 'top');
+    }
+    for (const f of [0.2, 0.5, 0.8]) {
+      const dDecArcsec = (0.5 - f) * 2 * halfArcsec;
+      const signDec = dDecArcsec >= 0 ? '+' : '';
+      drawBadgeText(`${signDec}${formatAngularSpan(dDecArcsec)}`, x + 3, y + f * h, 'left', 'middle');
+    }
+
+    // Crisp N / E astronomical compass in top-right corner
+    const compX = x + w - 16;
+    const compY = y + 30;
+    const arm = 12;
+    ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+    ctx.beginPath();
+    ctx.roundRect(compX - arm - 10, compY - arm - 10, arm + 18, arm + 18, 4);
+    ctx.fill();
+
+    ctx.strokeStyle = '#f8fafc';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    // North (up)
+    ctx.moveTo(compX, compY);
+    ctx.lineTo(compX, compY - arm);
+    // East (left, IAU standard)
+    ctx.moveTo(compX, compY);
+    ctx.lineTo(compX - arm, compY);
+    ctx.stroke();
+
+    ctx.fillStyle = '#f5b841';
+    ctx.font = `700 8.5px ${UI_MONO}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText('N', compX, compY - arm - 1);
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('E', compX - arm - 2, compY);
+
+    // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with existing bottom-left beam/scalebar)
+    const fovKpc = 2 * halfKpc;
+    const targetKpc = fovKpc * 0.25;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1e-3, targetKpc))));
+    const normStep = targetKpc / mag;
+    const niceStep = normStep >= 5 ? 5 * mag : normStep >= 2 ? 2 * mag : mag;
+    const barPx = Math.max(24, Math.min(w * 0.38, (niceStep / fovKpc) * w));
+    const barArcsec = niceStep / Math.max(1e-6, kpcPerArcsec);
+    const label = `${niceStep >= 1 ? niceStep.toFixed(0) : niceStep.toFixed(1)} kpc | ${formatAngularSpan(barArcsec)}`;
+    const zTag = map.redshift > 1e-4 ? `z=${map.redshift.toFixed(2)}` : `D=${(map.distanceMpc ?? 20).toFixed(0)}Mpc`;
+
+    ctx.font = `600 8.5px ${UI_MONO}`;
+    const txtW = Math.max(barPx, ctx.measureText(label).width, ctx.measureText(zTag).width);
+    const boxW = txtW + 10;
+    const boxH = 26;
+    const bx = x + w - boxW - 6;
+    const by = y + h - boxH - 6;
+    ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 4);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(245, 184, 65, 0.45)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+
+    const barX0 = bx + boxW - 5 - barPx;
+    const barY = by + boxH - 5;
+    ctx.strokeStyle = '#f5b841';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(barX0, barY);
+    ctx.lineTo(barX0 + barPx, barY);
+    ctx.moveTo(barX0, barY - 2.5);
+    ctx.lineTo(barX0, barY + 2.5);
+    ctx.moveTo(barX0 + barPx, barY - 2.5);
+    ctx.lineTo(barX0 + barPx, barY + 2.5);
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(label, bx + boxW - 5, barY - 3);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `500 7.5px ${UI_MONO}`;
+    ctx.textBaseline = 'top';
+    ctx.fillText(`Planck18 ${zTag}`, bx + boxW - 5, by + 2);
+
+    ctx.restore();
+  }
+
+  private strokeRegion(
+    ctx: CanvasRenderingContext2D,
+    reg: Region2D,
+    toCanvas: (px: number, py: number) => [number, number],
+    scaleX: number,
+    scaleY: number,
+    color: string,
+    dashed: boolean,
+    _isLight: boolean,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = `${color}22`;
+    ctx.lineWidth = dashed ? 1.5 : 1.8;
+    if (dashed) ctx.setLineDash([4, 3]);
+
+    if (reg.kind === 'circle') {
+      const [cx, cy] = toCanvas(reg.cx, reg.cy);
+      const rx = Math.max(2, reg.r * scaleX);
+      const ry = Math.max(2, reg.r * scaleY);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      this.drawCenterCross(ctx, cx, cy, color);
+    } else if (reg.kind === 'annulus') {
+      const [cx, cy] = toCanvas(reg.cx, reg.cy);
+      const rinX = Math.max(1, reg.r_inner * scaleX);
+      const rinY = Math.max(1, reg.r_inner * scaleY);
+      const routX = Math.max(2, reg.r_outer * scaleX);
+      const routY = Math.max(2, reg.r_outer * scaleY);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, routX, routY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rinX, rinY, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      this.drawCenterCross(ctx, cx, cy, color);
+    } else if (reg.kind === 'box') {
+      const [cx, cy] = toCanvas(reg.cx, reg.cy);
+      const bw = Math.max(3, reg.width * scaleX);
+      const bh = Math.max(3, reg.height * scaleY);
+      ctx.translate(cx, cy);
+      ctx.rotate((-reg.angle_deg * Math.PI) / 180);
+      ctx.fillRect(-bw * 0.5, -bh * 0.5, bw, bh);
+      ctx.strokeRect(-bw * 0.5, -bh * 0.5, bw, bh);
+    } else if (reg.kind === 'polygon') {
+      if (reg.vertices.length >= 2) {
+        ctx.beginPath();
+        reg.vertices.forEach(([vx, vy], i) => {
+          const [cx, cy] = toCanvas(vx, vy);
+          if (i === 0) ctx.moveTo(cx, cy);
+          else ctx.lineTo(cx, cy);
+        });
+        if (!dashed && reg.vertices.length >= 3) {
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = color;
+        for (const [vx, vy] of reg.vertices) {
+          const [cx, cy] = toCanvas(vx, vy);
+          ctx.beginPath();
+          ctx.arc(cx, cy, 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    } else if (reg.kind === 'slit') {
+      const [x0, y0] = toCanvas(reg.x0, reg.y0);
+      const [x1, y1] = toCanvas(reg.x1, reg.y1);
+      const dx = x1 - x0;
+      const dy = y1 - y0;
+      const len = Math.hypot(dx, dy);
+      if (len > 1) {
+        const nx = (-dy / len) * (reg.width_px * 0.5 * ((scaleX + scaleY) * 0.5));
+        const ny = (dx / len) * (reg.width_px * 0.5 * ((scaleX + scaleY) * 0.5));
+        // Semi-transparent slit width ribbon
+        ctx.beginPath();
+        ctx.moveTo(x0 + nx, y0 + ny);
+        ctx.lineTo(x1 + nx, y1 + ny);
+        ctx.lineTo(x1 - nx, y1 - ny);
+        ctx.lineTo(x0 - nx, y0 - ny);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+
+        // Crisp centerline + direction arrow
+        ctx.setLineDash([]);
+        ctx.strokeStyle = '#fef08a';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+
+        const ang = Math.atan2(dy, dx);
+        const head = 7;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x1 - head * Math.cos(ang - 0.45), y1 - head * Math.sin(ang - 0.45));
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x1 - head * Math.cos(ang + 0.45), y1 - head * Math.sin(ang + 0.45));
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(7, 10, 17, 0.78)';
+        ctx.fillRect(x1 + 3, y1 - 11, 20, 11);
+        ctx.fillStyle = '#fef08a';
+        ctx.font = `700 8.5px ${UI_MONO}`;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('PV', x1 + 5, y1 - 5.5);
+      }
+    }
+    ctx.restore();
+  }
+
+  private drawCenterCross(ctx: CanvasRenderingContext2D, cx: number, cy: number, color: string): void {
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    ctx.moveTo(cx - 3.5, cy);
+    ctx.lineTo(cx + 3.5, cy);
+    ctx.moveTo(cx, cy - 3.5);
+    ctx.lineTo(cx, cy + 3.5);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private buildDragRegion(start: [number, number], end: [number, number]): Region2D | null {
+    const [x0, y0] = start;
+    const [x1, y1] = end;
+    const dist = Math.hypot(x1 - x0, y1 - y0);
+    if (this.tool === 'circle') {
+      return { kind: 'circle', cx: x0, cy: y0, r: Math.max(2, dist) };
+    }
+    if (this.tool === 'annulus') {
+      const rOut = Math.max(4, dist);
+      return { kind: 'annulus', cx: x0, cy: y0, r_inner: rOut * 0.5, r_outer: rOut };
+    }
+    if (this.tool === 'box') {
+      return {
+        kind: 'box',
+        cx: 0.5 * (x0 + x1),
+        cy: 0.5 * (y0 + y1),
+        width: Math.max(3, Math.abs(x1 - x0)),
+        height: Math.max(3, Math.abs(y1 - y0)),
+        angle_deg: 0,
+      };
+    }
+    if (this.tool === 'slit') {
+      return { kind: 'slit', x0, y0, x1, y1, width_px: 3.0 };
+    }
+    return null;
+  }
+
+  private buildDefaultClickRegion(pt: [number, number]): Region2D | null {
+    const map = this.opts.getActiveMap();
+    const r = Math.max(6, Math.round((map?.width ?? 64) * 0.14));
+    const [cx, cy] = pt;
+    if (this.tool === 'circle') return { kind: 'circle', cx, cy, r };
+    if (this.tool === 'annulus') return { kind: 'annulus', cx, cy, r_inner: r * 0.55, r_outer: r };
+    if (this.tool === 'box') return { kind: 'box', cx, cy, width: r * 1.8, height: r * 1.4, angle_deg: 0 };
+    if (this.tool === 'slit') {
+      const half = Math.max(12, Math.round((map?.width ?? 64) * 0.34));
+      return { kind: 'slit', x0: cx - half, y0: cy, x1: cx + half, y1: cy, width_px: 3.0 };
+    }
+    return null;
+  }
+
+  private commitPolygonDraft(): void {
+    if (this.polyDraftVerts.length < 3) return;
+    const reg: Region2D = { kind: 'polygon', vertices: [...this.polyDraftVerts] };
+    this.polyDraftVerts = [];
+    this.draftRegion = null;
+    uisfx.play('select');
+    this.addRegion(reg);
+  }
+
+  private buildToolbar(): HTMLElement {
+    const s = this.opts.scopeId;
+    const slitLabel = this.opts.enablePvSlit ? 'PV Slit' : 'Slit';
+    const bar = document.createElement('div');
+    bar.className = 'obs2d-toolbar';
+    bar.dataset.obs2dToolbar = s;
+    bar.innerHTML = `
+      <div class="obs2d-group">
+        <div class="obs2d-seg" role="group" aria-label="2D region drawing tool">
+          <button type="button" class="obs2d-btn active" data-obs2d-tool="cursor" aria-pressed="true">Cursor</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="circle" aria-pressed="false">Circle</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="annulus" aria-pressed="false">Annulus</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="box" aria-pressed="false">Box</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="polygon" aria-pressed="false">Polygon</button>
+          <button type="button" class="obs2d-btn" data-obs2d-tool="slit" aria-pressed="false">${slitLabel}</button>
+        </div>
+
+        <button type="button" class="obs2d-chip-btn" data-obs2d-wcs aria-pressed="false" title="Toggle Planck18 physical WCS grid, kpc/arcsec scalebar, and N/E compass">WCS Grid</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-freeze aria-pressed="false" title="Freeze X/Y cursor profile as gold reference (hotkey F)">Freeze (F)</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-ds9 title="Import or Export SAOImage DS9 v4.1 .reg region files">DS9 .reg</button>
+        <button type="button" class="obs2d-chip-btn" data-obs2d-clear title="Clear drawn regions">Clear</button>
+      </div>
+
+      <div class="obs2d-group">
+        <select class="obs2d-select" data-obs2d-stretch aria-label="2D intensity stretch transfer curve">
+          <option value="linear">Linear</option>
+          <option value="log">Log</option>
+          <option value="sqrt">Sqrt</option>
+          <option value="asinh">Asinh</option>
+          <option value="zscale">ZScale</option>
+          <option value="hist_eq">Hist-Eq</option>
+        </select>
+
+        <label class="obs2d-slider-wrap" title="DS9 Contrast transfer slope (double-click to reset)">
+          <span>Contrast</span>
+          <input type="range" class="obs2d-slider" data-obs2d-contrast min="0.2" max="4.0" step="0.05" value="1.0" aria-label="Stretch contrast" />
+          <span class="mono" data-obs2d-contrast-val>1.00</span>
+        </label>
+
+        <label class="obs2d-slider-wrap" title="DS9 Bias midpoint shift (double-click to reset)">
+          <span>Bias</span>
+          <input type="range" class="obs2d-slider" data-obs2d-bias min="0.05" max="0.95" step="0.02" value="0.50" aria-label="Stretch bias" />
+          <span class="mono" data-obs2d-bias-val>0.50</span>
+        </label>
+
+        <button type="button" class="obs2d-chip-btn active" data-obs2d-toggle-drawer aria-pressed="true" title="Show or hide CARTA X/Y cursor profiler and region stats drawer">Profiler</button>
+      </div>
+    `;
+
+    this.stretchSelectEl = bar.querySelector('[data-obs2d-stretch]')!;
+    this.stretchSelectEl.value = this.stretch;
+    this.contrastInputEl = bar.querySelector('[data-obs2d-contrast]')!;
+    this.contrastValEl = bar.querySelector('[data-obs2d-contrast-val]')!;
+    this.biasInputEl = bar.querySelector('[data-obs2d-bias]')!;
+    this.biasValEl = bar.querySelector('[data-obs2d-bias-val]')!;
+    this.wcsBtnEl = bar.querySelector('[data-obs2d-wcs]')!;
+    this.freezeBtnEl = bar.querySelector('[data-obs2d-freeze]')!;
+    return bar;
+  }
+
+  private buildDrawer(): HTMLElement {
+    const s = this.opts.scopeId;
+    const drawer = document.createElement('div');
+    drawer.className = 'obs2d-drawer';
+    drawer.dataset.obs2dDrawer = s;
+    drawer.innerHTML = `
+      <div class="obs2d-card">
+        <div class="obs2d-card-head">
+          <span class="obs2d-card-title">CARTA X/Y Cursor Profiler</span>
+          <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
+        </div>
+        <div class="obs2d-profiler-body">
+          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
+          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
+        </div>
+      </div>
+
+      <div class="obs2d-card">
+        <div class="obs2d-card-head">
+          <span class="obs2d-card-title">Region Stats &amp; 64-Bin Histogram</span>
+          <span class="obs2d-card-meta" data-obs2d-stats-meta>Select Circle / Box / Annulus / Poly</span>
+        </div>
+        <div class="obs2d-stats-body">
+          <div class="obs2d-kpi-grid" data-obs2d-stats-kpi>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Pixels</span><span class="obs2d-kpi-val">--</span></div>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Sum</span><span class="obs2d-kpi-val">--</span></div>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Mean</span><span class="obs2d-kpi-val">--</span></div>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Median</span><span class="obs2d-kpi-val">--</span></div>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
+            <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
+          </div>
+          <canvas class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
+        </div>
+      </div>
+    `;
+
+    this.profMetaEl = drawer.querySelector('[data-obs2d-prof-meta]')!;
+    this.xSparkCanvas = drawer.querySelector('[data-obs2d-x-spark]')!;
+    this.ySparkCanvas = drawer.querySelector('[data-obs2d-y-spark]')!;
+    this.statsMetaEl = drawer.querySelector('[data-obs2d-stats-meta]')!;
+    this.statsKpiEl = drawer.querySelector('[data-obs2d-stats-kpi]')!;
+    this.histCanvas = drawer.querySelector('[data-obs2d-hist]')!;
+    return drawer;
+  }
+
+  private buildPvPanel(): HTMLElement {
+    const panel = document.createElement('div');
+    panel.className = 'obs2d-pv-panel';
+    panel.dataset.obs2dPvPanel = this.opts.scopeId;
+    panel.innerHTML = `
+      <div class="obs2d-card-head">
+        <span class="obs2d-card-title">Position-Velocity (PV) Diagram</span>
+        <div style="display:inline-flex;align-items:center;gap:6px;min-width:0;">
+          <span class="obs2d-card-meta" data-obs2d-pv-meta>Draw PV Slit across rotating disk</span>
+          <button type="button" class="obs2d-btn" data-obs2d-pv-close title="Close PV diagram">Close</button>
+        </div>
+      </div>
+      <div class="obs2d-pv-canvas-wrap">
+        <canvas class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
+      </div>
+    `;
+    this.pvCanvas = panel.querySelector('[data-obs2d-pv-canvas]')!;
+    this.pvMetaEl = panel.querySelector('[data-obs2d-pv-meta]')!;
+    panel.querySelector('[data-obs2d-pv-close]')?.addEventListener('click', () => {
+      this.lastPv = null;
+      panel.classList.remove('visible');
+      this.opts.onPvChange?.(null);
+    });
+    return panel;
+  }
+
+  private buildDs9Overlay(): HTMLElement {
+    const ov = document.createElement('div');
+    ov.className = 'obs2d-ds9-overlay';
+    ov.dataset.obs2dDs9Overlay = this.opts.scopeId;
+    ov.innerHTML = `
+      <div class="obs2d-ds9-dialog" role="dialog" aria-label="DS9 Region File Import and Export">
+        <div class="obs2d-card-head" style="padding:8px 12px;">
+          <span class="obs2d-card-title" style="font-size:12px;">DS9 v4.1 Region File (.reg) Import / Export</span>
+          <button type="button" class="obs2d-btn" data-obs2d-ds9-close>Close</button>
+        </div>
+        <textarea class="obs2d-ds9-textarea" data-obs2d-ds9-text spellcheck="false" aria-label="DS9 region file text"></textarea>
+        <div class="obs2d-ds9-footer">
+          <span class="obs2d-card-meta" data-obs2d-ds9-status>image coordinates (DS9 v4.1)</span>
+          <div class="obs2d-group">
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-copy>Copy</button>
+            <button type="button" class="obs2d-chip-btn" data-obs2d-ds9-download>Download .reg</button>
+            <button type="button" class="obs2d-chip-btn active" data-obs2d-ds9-import>Import .reg</button>
+          </div>
+        </div>
+      </div>
+    `;
+    this.ds9Textarea = ov.querySelector('[data-obs2d-ds9-text]')!;
+    this.ds9StatusEl = ov.querySelector('[data-obs2d-ds9-status]')!;
+
+    ov.addEventListener('click', (e) => {
+      if (e.target === ov) this.closeDs9Dialog();
+    });
+    ov.querySelector('[data-obs2d-ds9-close]')?.addEventListener('click', () => this.closeDs9Dialog());
+    ov.querySelector('[data-obs2d-ds9-copy]')?.addEventListener('click', () => {
+      void navigator.clipboard?.writeText(this.ds9Textarea.value);
+      this.ds9StatusEl.textContent = 'Copied DS9 .reg to clipboard';
+      this.opts.onNotify?.('Copied DS9 .reg', `${this.regions.length} regions`);
+    });
+    ov.querySelector('[data-obs2d-ds9-download]')?.addEventListener('click', () => {
+      const blob = new Blob([this.ds9Textarea.value], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cgs_${this.opts.scopeId}_regions.reg`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 3000);
+      this.ds9StatusEl.textContent = 'Downloaded .reg file';
+    });
+    ov.querySelector('[data-obs2d-ds9-import]')?.addEventListener('click', () => {
+      void this.importDs9FromTextarea();
+    });
+    return ov;
+  }
+
+  private bindToolbarEvents(): void {
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-obs2d-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.obs2dTool as InspectorToolMode;
+        uisfx.play('select');
+        this.setTool(next);
+      });
+    });
+
+    this.wcsBtnEl.addEventListener('click', () => {
+      this.showWcsGrid = !this.showWcsGrid;
+      uisfx.play(this.showWcsGrid ? 'toggle-on' : 'toggle-off');
+      this.syncToolbarButtons();
+      this.opts.onRedraw();
+    });
+
+    this.freezeBtnEl.addEventListener('click', () => {
+      this.toggleFreeze();
+    });
+
+    this.toolbarEl.querySelector('[data-obs2d-ds9]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.openDs9Dialog();
+    });
+
+    this.toolbarEl.querySelector('[data-obs2d-clear]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.clearRegions();
+    });
+
+    this.stretchSelectEl.addEventListener('change', () => {
+      this.stretch = this.stretchSelectEl.value as InspectorStretchMode;
+      uisfx.play('select');
+      this.opts.onRedraw();
+    });
+
+    this.contrastInputEl.addEventListener('input', () => {
+      this.contrast = Number(this.contrastInputEl.value);
+      this.contrastValEl.textContent = this.contrast.toFixed(2);
+      this.opts.onRedraw();
+    });
+    this.contrastInputEl.addEventListener('dblclick', () => {
+      this.contrast = 1.0;
+      this.contrastInputEl.value = '1.0';
+      this.contrastValEl.textContent = '1.00';
+      this.opts.onRedraw();
+    });
+
+    this.biasInputEl.addEventListener('input', () => {
+      this.bias = Number(this.biasInputEl.value);
+      this.biasValEl.textContent = this.bias.toFixed(2);
+      this.opts.onRedraw();
+    });
+    this.biasInputEl.addEventListener('dblclick', () => {
+      this.bias = 0.5;
+      this.biasInputEl.value = '0.50';
+      this.biasValEl.textContent = '0.50';
+      this.opts.onRedraw();
+    });
+
+    const drawerToggle = this.toolbarEl.querySelector<HTMLButtonElement>('[data-obs2d-toggle-drawer]');
+    drawerToggle?.addEventListener('click', () => {
+      this.drawerCollapsed = !this.drawerCollapsed;
+      this.drawerEl.classList.toggle('collapsed', this.drawerCollapsed);
+      drawerToggle.classList.toggle('active', !this.drawerCollapsed);
+      drawerToggle.setAttribute('aria-pressed', String(!this.drawerCollapsed));
+      uisfx.play('click');
+      this.opts.onRedraw();
+      if (!this.drawerCollapsed) {
+        requestAnimationFrame(() => this.redrawInspectorCanvases());
+      }
+    });
+  }
+
+  private syncToolbarButtons(): void {
+    this.toolbarEl.querySelectorAll<HTMLButtonElement>('[data-obs2d-tool]').forEach((btn) => {
+      const active = btn.dataset.obs2dTool === this.tool;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    this.wcsBtnEl.classList.toggle('active', this.showWcsGrid);
+    this.wcsBtnEl.setAttribute('aria-pressed', String(this.showWcsGrid));
+    this.freezeBtnEl.classList.toggle('frozen', this.frozen);
+    this.freezeBtnEl.setAttribute('aria-pressed', String(this.frozen));
+    this.freezeBtnEl.textContent = this.frozen ? 'Frozen (F)' : 'Freeze (F)';
+  }
+
+  private sampleCrossSections(
+    map: Map2DDescriptor,
+    ix: number,
+    iy: number,
+  ): { xProf: number[]; yProf: number[] } {
+    const w = map.width;
+    const h = map.height;
+    const xProf = new Array<number>(w);
+    const rowOff = iy * w;
+    for (let x = 0; x < w; x++) {
+      const v = map.values[rowOff + x];
+      xProf[x] = v !== null && Number.isFinite(v) ? v : Number.NaN;
+    }
+    const yProf = new Array<number>(h);
+    for (let y = 0; y < h; y++) {
+      const v = map.values[y * w + ix];
+      yProf[y] = v !== null && Number.isFinite(v) ? v : Number.NaN;
+    }
+    return { xProf, yProf };
+  }
+
+  private redrawProfiler(): void {
+    if (this.drawerCollapsed) return;
+    const map = this.opts.getActiveMap();
+    if (!map) return;
+
+    const target = this.hoverPix ?? this.frozenPix ?? {
+      ix: Math.floor(map.width * 0.5),
+      iy: Math.floor(map.height * 0.5),
+      nx: 0.5,
+      ny: 0.5,
+    };
+    const { xProf, yProf } = this.sampleCrossSections(map, target.ix, target.iy);
+    const curVal = map.values[target.iy * map.width + target.ix];
+    const valStr = curVal !== null && Number.isFinite(curVal) ? fmtCompact(curVal, 2) : 'masked';
+    const freezeTag = this.frozen ? ' | Ref Frozen [F]' : '';
+    this.profMetaEl.textContent = `(${target.ix}, ${target.iy}) = ${valStr}${freezeTag}`;
+
+    this.drawSparkline(this.xSparkCanvas, xProf, this.frozen ? this.frozenXProfile : null, target.ix, 'X Cut');
+    this.drawSparkline(this.ySparkCanvas, yProf, this.frozen ? this.frozenYProfile : null, target.iy, 'Y Cut');
+  }
+
+  private drawSparkline(
+    canvas: HTMLCanvasElement,
+    live: number[],
+    ref: number[] | null,
+    cursorIdx: number,
+    axisLabel: string,
+  ): void {
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 16 || rect.height < 16) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(rect.width);
+    const h = Math.floor(rect.height);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const isLight = store.get().theme === 'light';
+    ctx.fillStyle = isLight ? '#faf9f5' : '#0b0e15';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
+
+    let lo = Infinity;
+    let hi = -Infinity;
+    for (const v of live) {
+      if (Number.isFinite(v)) {
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    }
+    if (ref) {
+      for (const v of ref) {
+        if (Number.isFinite(v)) {
+          if (v < lo) lo = v;
+          if (v > hi) hi = v;
+        }
+      }
+    }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) return;
+    if (Math.abs(hi - lo) < 1e-30) {
+      lo -= 0.5;
+      hi += 0.5;
+    }
+
+    const padX = 4;
+    const padT = 13;
+    const padB = 4;
+    const pw = Math.max(8, w - padX * 2);
+    const ph = Math.max(8, h - padT - padB);
+    // Use log-asinh vertical scaling for high-dynamic-range positive maps (e.g. X-ray SB spanning 5 decades)
+    const useHdrScale = lo >= 0 && hi > 0 && hi / Math.max(lo, hi * 1e-6) > 80;
+    const mapY = (v: number): number => {
+      if (useHdrScale) {
+        const floor = Math.max(lo, hi * 1e-5);
+        const clamped = Math.max(floor, v);
+        const num = Math.log10(clamped) - Math.log10(floor);
+        const den = Math.max(1e-9, Math.log10(hi) - Math.log10(floor));
+        return Math.max(0, Math.min(1, num / den));
+      }
+      return Math.max(0, Math.min(1, (v - lo) / (hi - lo)));
+    };
+
+    const plotCurve = (arr: number[], color: string, dashed: boolean, lineW: number) => {
+      const n = Math.max(1, arr.length - 1);
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineW;
+      if (dashed) ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < arr.length; i++) {
+        const v = arr[i];
+        if (!Number.isFinite(v)) {
+          started = false;
+          continue;
+        }
+        const px = padX + (i / n) * pw;
+        const py = padT + (1 - mapY(v)) * ph;
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+      ctx.restore();
+    };
+
+    // Frozen reference profile in dashed gold
+    if (ref && ref.length > 1) {
+      plotCurve(ref, isLight ? '#b45309' : '#f5b841', true, 1.45);
+    }
+
+    // Live cursor profile in crisp cyan/blue
+    plotCurve(live, isLight ? '#0369a1' : '#38bdf8', false, 1.5);
+
+    // Cursor position marker
+    if (live.length > 1) {
+      const cx = padX + (cursorIdx / (live.length - 1)) * pw;
+      ctx.strokeStyle = isLight ? 'rgba(3, 105, 161, 0.45)' : 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx, padT);
+      ctx.lineTo(cx, padT + ph);
+      ctx.stroke();
+    }
+
+    // Compact corner label + peak range
+    ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
+    ctx.font = `600 8.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText(axisLabel, 5, 2.5);
+    ctx.textAlign = 'right';
+    ctx.fillText(`${fmtCompact(lo, 1)}..${fmtCompact(hi, 1)}`, w - 4, 2.5);
+  }
+
+  private async fetchRegionStats(region: Region2D): Promise<void> {
+    const map = this.opts.getActiveMap();
+    if (!map) return;
+    const seq = ++this.statsReqSeq;
+    this.statsAbort?.abort();
+    const controller = new AbortController();
+    this.statsAbort = controller;
+
+    this.statsMetaEl.textContent = `Computing ${region.kind} stats...`;
+    try {
+      const payloadData = new Array<number | null>(map.values.length);
+      for (let i = 0; i < map.values.length; i++) {
+        const v = map.values[i];
+        payloadData[i] = v !== null && Number.isFinite(v) ? v : null;
+      }
+      const res = await fetch(`${API_BASE}/api/regions/stats`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          region,
+          data: payloadData,
+          width: map.width,
+          height: map.height,
+          redshift: map.redshift,
+          distance_mpc: map.distanceMpc,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as { stats: RegionStatsPayload; elapsed_ms: number };
+      if (seq !== this.statsReqSeq) return;
+      this.lastStats = json.stats;
+      this.statsMetaEl.textContent = `${region.kind.toUpperCase()} | ${json.stats.finite_count} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.renderStatsPanel();
+    } catch (err) {
+      if (controller.signal.aborted || seq !== this.statsReqSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statsMetaEl.textContent = `Stats error: ${msg}`;
+    }
+  }
+
+  private renderStatsPanel(): void {
+    const st = this.lastStats;
+    if (!st) {
+      this.statsKpiEl.innerHTML = `
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Pixels</span><span class="obs2d-kpi-val">--</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Sum</span><span class="obs2d-kpi-val">--</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Mean</span><span class="obs2d-kpi-val">--</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Median</span><span class="obs2d-kpi-val">--</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
+        <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
+      `;
+      this.drawHistogram(null);
+      return;
+    }
+
+    this.statsKpiEl.innerHTML = `
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Pixels</span><span class="obs2d-kpi-val">${st.finite_count}</span></div>
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Sum</span><span class="obs2d-kpi-val">${fmtCompact(st.sum, 2)}</span></div>
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Mean</span><span class="obs2d-kpi-val">${fmtCompact(st.mean, 2)}</span></div>
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Median</span><span class="obs2d-kpi-val">${fmtCompact(st.median, 2)}</span></div>
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">${fmtCompact(st.mad_rms, 2)}</span></div>
+      <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">${fmtCompact(st.max, 1)} (${st.snr.toFixed(1)}σ)</span></div>
+    `;
+    this.drawHistogram(st);
+  }
+
+  private drawHistogram(st: RegionStatsPayload | null): void {
+    const canvas = this.histCanvas;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 16 || rect.height < 16) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.floor(rect.width);
+    const h = Math.floor(rect.height);
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const isLight = store.get().theme === 'light';
+    ctx.fillStyle = isLight ? '#faf9f5' : '#0b0e15';
+    ctx.fillRect(0, 0, w, h);
+    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.14)' : 'rgba(255, 255, 255, 0.12)';
+    ctx.strokeRect(0.5, 0.5, w - 1, h - 1);
+
+    if (!st || !st.histogram_64.length) {
+      ctx.fillStyle = isLight ? '#64748b' : '#64748b';
+      ctx.font = `500 9px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('Draw region for histogram', w * 0.5, h * 0.5);
+      return;
+    }
+
+    const bins = st.histogram_64;
+    let maxBin = 1;
+    for (const c of bins) if (c > maxBin) maxBin = c;
+    const padX = 4;
+    const padT = 12;
+    const padB = 4;
+    const pw = Math.max(8, w - padX * 2);
+    const ph = Math.max(8, h - padT - padB);
+    const bw = pw / bins.length;
+
+    const logDenom = Math.log1p(maxBin);
+    ctx.fillStyle = isLight ? '#059669' : '#34d399';
+    for (let i = 0; i < bins.length; i++) {
+      if (bins[i] <= 0) continue;
+      const frac = logDenom > 0 ? Math.log1p(bins[i]) / logDenom : bins[i] / maxBin;
+      const bh = Math.max(1.5, frac * ph);
+      ctx.fillRect(padX + i * bw, padT + ph - bh, Math.max(1.2, bw - 0.35), bh);
+    }
+
+    ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
+    ctx.font = `600 8px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillText('Hist', 4, 2);
+    ctx.textAlign = 'right';
+    ctx.fillText(`${fmtCompact(st.hist_edges[0], 1)}..${fmtCompact(st.hist_edges[1], 1)}`, w - 4, 2);
+  }
+
+  private async fetchPvSlice(slit: Extract<Region2D, { kind: 'slit' }>): Promise<void> {
+    const map = this.opts.getActiveMap();
+    const seq = ++this.pvReqSeq;
+    this.pvAbort?.abort();
+    const controller = new AbortController();
+    this.pvAbort = controller;
+
+    this.pvPanelEl.classList.add('visible');
+    this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
+
+    try {
+      const res = await fetch(`${API_BASE}/api/regions/pv-slice`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          slit: {
+            x0: slit.x0,
+            y0: slit.y0,
+            x1: slit.x1,
+            y1: slit.y1,
+            width_px: slit.width_px,
+          },
+          use_demo_if_unloaded: true,
+          redshift: map?.redshift ?? 0.05,
+          ch_min: map?.chMin,
+          ch_max: map?.chMax,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        cube_name: string;
+        flux_unit: string;
+        pv: PvSlicePayload;
+        elapsed_ms: number;
+      };
+      if (seq !== this.pvReqSeq) return;
+      this.lastPv = json.pv;
+      this.lastPvCubeName = json.cube_name;
+      this.lastPvUnit = json.flux_unit;
+      this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${json.pv.width_px.toFixed(0)} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      this.opts.onPvChange?.(json.pv, json.cube_name, json.flux_unit);
+      requestAnimationFrame(() => this.drawPvDiagram());
+    } catch (err) {
+      if (controller.signal.aborted || seq !== this.pvReqSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.pvMetaEl.textContent = `PV error: ${msg}`;
+    }
+  }
+
+  drawPvDiagram(): void {
+    const pv = this.lastPv;
+    const canvas = this.pvCanvas;
+    if (!pv || !canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 40 || rect.height < 40) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const W = Math.floor(rect.width);
+    const H = Math.floor(rect.height);
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {
+      canvas.width = Math.round(W * dpr);
+      canvas.height = Math.round(H * dpr);
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const st = store.get();
+    const isLight = st.theme === 'light';
+    const isCvd = st.colorblindSafe;
+    const stops = isCvd ? PV_CMAP_CIVIDIS : PV_CMAP_MAGMA;
+
+    ctx.fillStyle = isLight ? '#ffffff' : '#0a0d14';
+    ctx.fillRect(0, 0, W, H);
+
+    const padL = 52;
+    const padR = 14;
+    const padT = 12;
+    const padB = 30;
+    const plotW = Math.max(30, W - padL - padR);
+    const plotH = Math.max(30, H - padT - padB);
+
+    // Rasterize PV 2D array to offscreen canvas
+    const off = document.createElement('canvas');
+    off.width = pv.n_pos;
+    off.height = pv.n_vel;
+    const octx = off.getContext('2d');
+    if (octx) {
+      const img = octx.createImageData(pv.n_pos, pv.n_vel);
+      const sctx = prepareStretchContext(
+        pv.values,
+        Math.max(0, pv.vmin),
+        Math.max(pv.vmax, pv.vmin + 1e-6),
+        this.stretch,
+        false,
+        false,
+        this.contrast,
+        this.bias,
+      );
+      for (let iv = 0; iv < pv.n_vel; iv++) {
+        // Higher velocity at top of PV diagram
+        const drawY = pv.n_vel - 1 - iv;
+        for (let ip = 0; ip < pv.n_pos; ip++) {
+          const val = pv.values[iv * pv.n_pos + ip];
+          const t = evalStretchValue(sctx, val);
+          const [r, g, b] = sampleCmap(stops, t);
+          const p = (drawY * pv.n_pos + ip) * 4;
+          img.data[p] = r;
+          img.data[p + 1] = g;
+          img.data[p + 2] = b;
+          img.data[p + 3] = 255;
+        }
+      }
+      octx.putImageData(img, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(off, padL, padT, plotW, plotH);
+    }
+
+    const xMin = pv.offset_kpc[0] ?? -1;
+    const xMax = pv.offset_kpc[pv.offset_kpc.length - 1] ?? 1;
+    const xSpan = Math.max(xMax - xMin, 1e-6);
+    const vMin = Math.min(...pv.velocity_kms);
+    const vMax = Math.max(...pv.velocity_kms);
+    const vSpan = Math.max(vMax - vMin, 1e-6);
+
+    const xOf = (kpc: number) => padL + ((kpc - xMin) / xSpan) * plotW;
+    const yOf = (vel: number) => padT + (1 - (vel - vMin) / vSpan) * plotH;
+
+    // Zero offset and zero velocity dashed crosshairs
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.32)';
+    ctx.setLineDash([3, 3]);
+    ctx.lineWidth = 1;
+    if (xMin < 0 && xMax > 0) {
+      const x0 = xOf(0);
+      ctx.beginPath();
+      ctx.moveTo(x0, padT);
+      ctx.lineTo(x0, padT + plotH);
+      ctx.stroke();
+    }
+    if (vMin < 0 && vMax > 0) {
+      const y0 = yOf(0);
+      ctx.beginPath();
+      ctx.moveTo(padL, y0);
+      ctx.lineTo(padL + plotW, y0);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Overlaid rotation-curve velocity centroid trace
+    ctx.save();
+    ctx.strokeStyle = isCvd ? '#7ee8fa' : '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    let started = false;
+    for (let ip = 0; ip < pv.n_pos; ip++) {
+      const vc = pv.v_centroid_kms[ip];
+      if (vc === null || !Number.isFinite(vc)) {
+        started = false;
+        continue;
+      }
+      const px = xOf(pv.offset_kpc[ip]);
+      const py = yOf(vc);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    // Border & ticks
+    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.35)' : 'rgba(255, 255, 255, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padL + 0.5, padT + 0.5, plotW - 1, plotH - 1);
+
+    ctx.fillStyle = isLight ? '#2c313c' : '#cbd5e1';
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    for (let i = 0; i <= 4; i++) {
+      const val = xMin + (xSpan * i) / 4;
+      ctx.fillText(val.toFixed(1), padL + (plotW * i) / 4, padT + plotH + 3);
+    }
+    ctx.font = `600 9.5px ${UI_SANS}`;
+    ctx.fillText('Slit Offset [kpc]', padL + plotW * 0.5, padT + plotH + 15);
+
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    for (let i = 0; i <= 4; i++) {
+      const val = vMax - (vSpan * i) / 4;
+      ctx.fillText(val.toFixed(0), padL - 5, padT + (plotH * i) / 4);
+    }
+
+    ctx.save();
+    ctx.translate(12, padT + plotH * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `600 9.5px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('Velocity [km/s]', 0, 0);
+    ctx.restore();
+
+    // Legend badge
+    ctx.fillStyle = 'rgba(7, 10, 17, 0.72)';
+    ctx.fillRect(padL + 6, padT + 5, 118, 15);
+    ctx.fillStyle = isCvd ? '#7ee8fa' : '#38bdf8';
+    ctx.font = `600 8.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(`v_rot centroid (${this.lastPvUnit || 'flux'})`, padL + 10, padT + 12.5);
+    void this.lastPvCubeName;
+  }
+
+  private async openDs9Dialog(): Promise<void> {
+    this.ds9OverlayEl.classList.add('open');
+    this.ds9StatusEl.textContent = 'Serializing regions via /api/regions/ds9-io...';
+    try {
+      const res = await fetch(`${API_BASE}/api/regions/ds9-io`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'export',
+          coord_frame: 'image',
+          regions: this.regions,
+        }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as { ds9_text: string };
+      this.ds9Textarea.value = json.ds9_text;
+      this.ds9StatusEl.textContent = `${this.regions.length} region(s) exported in DS9 v4.1 format`;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ds9StatusEl.textContent = `Export error: ${msg}`;
+    }
+  }
+
+  private closeDs9Dialog(): void {
+    this.ds9Textarea.blur();
+    this.ds9OverlayEl.classList.remove('open');
+  }
+
+  private async importDs9FromTextarea(): Promise<void> {
+    const raw = this.ds9Textarea.value.trim();
+    if (!raw) {
+      this.ds9StatusEl.textContent = 'Paste DS9 .reg text above before importing';
+      return;
+    }
+    this.ds9StatusEl.textContent = 'Parsing DS9 .reg...';
+    try {
+      const res = await fetch(`${API_BASE}/api/regions/ds9-io`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'parse',
+          ds9_text: raw,
+        }),
+      });
+      const json = (await res.json()) as { regions?: Region2D[]; error?: string };
+      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+      const imported = json.regions ?? [];
+      this.regions = imported;
+      this.activeRegionIdx = imported.length - 1;
+      this.closeDs9Dialog();
+      this.opts.onRedraw();
+      if (this.activeRegionIdx >= 0) {
+        const active = this.regions[this.activeRegionIdx];
+        void this.fetchRegionStats(active);
+        if (active.kind === 'slit' && this.opts.enablePvSlit) {
+          void this.fetchPvSlice(active);
+        }
+      }
+      this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s)`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.ds9StatusEl.textContent = `Parse error: ${msg}`;
+    }
+  }
+
+  destroy(): void {
+    window.removeEventListener('keydown', this.keydownHandler);
+    this.unsubStore?.();
+    this.statsAbort?.abort();
+    this.pvAbort?.abort();
+  }
+}

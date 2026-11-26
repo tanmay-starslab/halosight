@@ -41,6 +41,7 @@ export type IconName =
   | 'radio-dish'
   | 'fullscreen'
   | 'exit-fullscreen'
+  | 'settings'
   | 'eye'
   | 'eye-off';
 
@@ -200,6 +201,10 @@ const SPRITE_MARKUP = `
     </symbol>
     <symbol id="cgs-exit-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/>
+    </symbol>
+    <symbol id="cgs-settings" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+      <circle cx="8" cy="8" r="2.35"/>
+      <path d="M8 1.75v1.45M8 12.8v1.45M1.75 8h1.45M12.8 8h1.45M3.58 3.58l1.03 1.03M11.39 11.39l1.03 1.03M12.42 3.58l-1.03 1.03M4.61 11.39l-1.03 1.03"/>
     </symbol>
     <symbol id="cgs-eye" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.6 8s2.4-4 6.4-4 6.4 4 6.4 4-2.4 4-6.4 4-6.4-4-6.4-4z"/>

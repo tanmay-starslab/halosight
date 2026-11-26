@@ -12,9 +12,11 @@ pub mod local_viz;
 pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
+pub mod regions_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
+pub mod voigt_api;
 pub mod xray_maps_api;
 
 use axum::{
@@ -705,6 +707,13 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/regions/stats", post(regions_api::regions_stats_handler))
+        .route("/api/regions/pv-slice", post(regions_api::regions_pv_slice_handler))
+        .route("/api/regions/ds9-io", post(regions_api::regions_ds9_io_handler))
+        .route("/api/voigt/fit", post(voigt_api::voigt_fit_handler))
+        .route("/api/voigt/aod", post(voigt_api::voigt_aod_handler))
+        .route("/api/voigt/parse-spectrum", post(voigt_api::voigt_parse_spectrum_handler))
+        .route("/api/voigt/line-catalog", get(voigt_api::voigt_line_catalog_handler))
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))

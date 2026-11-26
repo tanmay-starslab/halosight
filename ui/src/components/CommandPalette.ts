@@ -7,6 +7,7 @@ import {
   SCALE_ORDER,
   SCALES,
 } from '../data/catalog';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { listWorkspacePresets } from '../state/workspacePresets';
 import { uisfx } from '../utils/uisfx';
@@ -116,9 +117,11 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenVoigtLab?: () => void;
   onOpenLensingPhaseSpace?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
+  onOpenSettings?: () => void;
 }
 
 export class CommandPalette {
@@ -247,6 +250,28 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Studio Settings & Preferences…',
+      '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
+      'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
+      30,
+      () => this.extraActions.onOpenSettings?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Tooltips Across Studio (On / Off)',
+      'Master switch for floating scientific tooltips & 3D stage tooltips',
+      'tooltips toggle on off disable enable hover guidance help',
+      28,
+      () => {
+        const next = !settingsStore.get().tooltipsEnabled;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ tooltipsEnabled: next });
+      },
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Ask Cosmic Gas Studio (Chat)',
       'A — Context-aware astrophysics assistant (ISM/CGM/ICM/IGM & CLOUDY)',
       'ask chat assistant ai help sightline cloudy ovi cie pie drawer',
@@ -297,6 +322,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Interactive Voigt & AOD Fitting Lab',
+      'Damped LM joint multiplet fitter, 1-sigma Jacobian errors, AIC/BIC, Savage & Sembach N_a(v), 1D FITS/CSV upload',
+      'voigt lab specviz jdaviz lm levenberg marquardt joint doublet ovi mgii civ aod savage sembach saturation continuum spline fits csv line id catalog',
+      31,
+      () => this.extraActions.onOpenVoigtLab?.(),
     );
     this.pushItem(
       items,

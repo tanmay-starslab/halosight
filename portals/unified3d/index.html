@@ -1822,6 +1822,110 @@
   .v3d-cvd-pill[hidden] {
     display: none !important;
   }
+  /* Wave 38C: Universal Rich Tooltip System inside 3D Iframe (synced via cgs-settings-sync) */
+  [data-reduced-motion="true"] *,
+  [data-reduced-motion="true"] *::before,
+  [data-reduced-motion="true"] *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+  }
+  .cgs-v3d-tooltip {
+    position: fixed;
+    top: -9999px;
+    left: -9999px;
+    z-index: 9800;
+    max-width: 280px;
+    min-width: 100px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: rgba(15, 17, 23, 0.96);
+    color: #f4f5f7;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+    backdrop-filter: blur(16px) saturate(160%);
+    -webkit-backdrop-filter: blur(16px) saturate(160%);
+    pointer-events: none;
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+    transition: opacity 110ms ease, transform 110ms ease;
+    font-family: var(--sans);
+    font-size: 12px;
+    line-height: 1.4;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .cgs-v3d-tooltip.visible {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  .cgs-v3d-tooltip.is-measuring {
+    visibility: hidden;
+    opacity: 0;
+    transition: none;
+  }
+  [data-theme="light"] .cgs-v3d-tooltip {
+    background: rgba(254, 254, 251, 0.98);
+    color: #111318;
+    border-color: rgba(17, 19, 24, 0.22);
+    box-shadow: 0 14px 34px rgba(15, 18, 26, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+  }
+  .cgs-v3d-tip-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cgs-v3d-tip-head[hidden] { display: none !important; }
+  .cgs-v3d-tip-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #ffffff;
+  }
+  [data-theme="light"] .cgs-v3d-tip-title { color: #090a0d; }
+  .cgs-v3d-tip-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 19px;
+    height: 17px;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #f2cf80;
+    background: rgba(217, 164, 65, 0.18);
+    border: 1px solid rgba(217, 164, 65, 0.44);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  [data-theme="light"] .cgs-v3d-tip-kbd {
+    color: #5c3b00;
+    background: rgba(154, 101, 8, 0.13);
+    border-color: rgba(154, 101, 8, 0.44);
+  }
+  .cgs-v3d-tip-body {
+    font-size: 11.8px;
+    color: #d4d8e2;
+    line-height: 1.38;
+  }
+  [data-theme="light"] .cgs-v3d-tip-body { color: #272b34; }
+  .cgs-v3d-tip-physics {
+    margin-top: 2px;
+    padding-top: 4px;
+    border-top: 1px solid rgba(255, 255, 255, 0.12);
+    font-family: 'STIX Two Math', 'Cambria Math', Georgia, serif;
+    font-size: 11.2px;
+    color: #f2cf80;
+  }
+  [data-theme="light"] .cgs-v3d-tip-physics {
+    border-top-color: rgba(17, 19, 24, 0.14);
+    color: #6b4500;
+  }
+  [data-math-mode="plain"] .cgs-v3d-tip-physics {
+    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  }
 </style>
 <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"},"integrity":{"https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js":"sha384-eCdgjbMm+jekI8fyaeCZ4Pnyg5k4Jn45w2qs3lfnAd5ES5IO4hKOXNisVBTyUzDO","https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/controls/OrbitControls.js":"sha384-aJoe4qqS/DgF2jh9njAuvA6QIveJYoCuYOfYjdFY8P3eawzmc9bEQ40jq2TvOyuP"}}</script>
 </head>
@@ -1888,9 +1992,9 @@
         <span class="v3d-superres-hint" id="v3d-superres-hint">60 FPS</span>
       </div>
       <div class="v3d-render-seg" role="group" aria-label="Adaptive Clipmap or Exact Voronoi render mode">
-        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" title="60 FPS adaptive multi-level WebGL2 clipmap">60 FPS Clipmap</button>
-        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" title="Exact Rust SALSA Voronoi cell bisector projection on camera settle">Exact Voronoi</button>
-        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" title="Exact Rust Voronoi focal-plane cross-section slice on camera settle">Voronoi Slice</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-render-mode="clipmap" aria-pressed="true" data-tip-title="60 FPS Adaptive Clipmap" data-tip="Real-time WebGL2 multi-level 256³ volume raymarcher for smooth 60 FPS orbiting." data-tip-physics="5-level nested clipmap  |  GPU raymarching">60 FPS Clipmap</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="voronoi" aria-pressed="false" data-tip-title="Exact Voronoi Inspector" data-tip="Progressive Rust SALSA Voronoi cell bisector projection rendered automatically when camera settles." data-tip-physics="Exact ungridded AREPO Voronoi polyhedra">Exact Voronoi</button>
+        <button type="button" class="v3d-render-btn" data-v3d-render-mode="slice" aria-pressed="false" data-tip-title="Exact Voronoi Slice" data-tip="Zero-blur focal-plane cross-section through the native unstructured Voronoi mesh." data-tip-physics="Exact cell-by-cell midplane slice">Voronoi Slice</button>
       </div>
       <div class="v3d-superres-opacity-row" id="v3d-superres-opacity-row" hidden>
         <label for="v3d-superres-opacity">Overlay</label>
@@ -1904,10 +2008,10 @@
         <span class="v3d-superres-hint" id="v3d-cmp-bounds-hint">Live 256³ GPU</span>
       </div>
       <div class="v3d-render-seg" role="group" aria-label="3D field comparison mode">
-        <button type="button" class="v3d-render-btn active" data-v3d-cmp-mode="off" aria-pressed="true">Off</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="swipe" aria-pressed="false" title="Live 256³ vertical split curtain comparing Field A and Field B">Swipe</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="blink" aria-pressed="false" title="Manual-first instant blink between Field A and Field B (Space to swap)">Blink</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" title="Full-resolution diverging signed difference map (B − A)">Δ Diff</button>
+        <button type="button" class="v3d-render-btn active" data-v3d-cmp-mode="off" aria-pressed="true" data-tip-title="Field Comparator Off" data-tip="Display only the primary active gas, ion, or emission field.">Off</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="swipe" aria-pressed="false" data-tip-title="Live Split Curtain (Swipe)" data-tip="Drag the vertical split divider to compare Field A vs Field B live at 256³ GPU resolution.">Swipe</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="blink" aria-pressed="false" data-tip-title="Instant Field Blink" data-tip="Flip between Field A and Field B to inspect spatial co-location of phases." data-tip-shortcut="Space">Blink</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" data-tip-title="Signed Field Difference (Δ Diff)" data-tip="Render a diverging signed difference map between Field B and Field A." data-tip-physics="Δ = Field B − Field A">Δ Diff</button>
       </div>
       <div class="v3d-compare-row">
         <select id="v3d-cmp-field-b" class="v3d-compare-select" aria-label="Comparison Field B">
@@ -1918,7 +2022,7 @@
           <option value="T">Compare vs T (log K)</option>
           <option value="Z">Compare vs Z (Zsun)</option>
         </select>
-        <button type="button" class="v3d-render-btn" id="v3d-cmp-swap" style="flex:0 0 auto;padding:0 8px;" title="Toggle Blink A/B frame (Space)">Swap</button>
+        <button type="button" class="v3d-render-btn" id="v3d-cmp-swap" style="flex:0 0 auto;padding:0 8px;" data-tip-title="Swap Active Blink Frame" data-tip="Toggle immediately between Field A and Field B." data-tip-shortcut="Space">Swap</button>
       </div>
       <div class="v3d-compare-row" id="v3d-cmp-split-row" hidden>
         <input type="range" id="v3d-cmp-split" min="5" max="95" value="50" style="flex:1;" aria-label="Swipe curtain split percentage" />
@@ -1944,7 +2048,7 @@
 
   <!-- Minimal Liquid-Glass Vertical Left Tool Rail -->
   <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
-    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" title="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Layers, Transfer Functions, Emission Lines, Colormaps &amp; Camera)" data-tip-title="3D Volume Controls" data-tip="Open layers, 2D transfer function editor, CLOUDY emission lines, colormaps, FOV/Ortho, and Depth Slab." data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <path d="M2 4h12M2 8h12M2 12h12"/>
         <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
@@ -1954,14 +2058,14 @@
       <span>Controls</span>
     </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" title="Hands-Free Head &amp; Hand Tracking (H)">
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
       </svg>
       <span>Hands-Free</span>
     </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" title="Re-center 3D Camera (R)">
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" data-tip-title="Pick Ray / Re-center Camera" data-tip="Click to re-center 3D camera, or Shift+Click anywhere on the volume to aim a new sightline ray." data-tip-physics="Shift+Click aims (b [kpc], PA°)" data-tip-shortcut="R" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <circle cx="8" cy="8" r="4.5"/>
         <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
@@ -1969,7 +2073,7 @@
       <span>Re-center</span>
     </button>
     <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" title="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)">
+    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" data-tip-title="3D ROI Probe &amp; Ray Bundle" data-tip="Drag a region on the 3D canvas (or Alt+Drag) for pixel histograms and an n×n 16-ion covering fraction bundle." data-tip-shortcut="B" data-tip-placement="right">
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
         <path d="M8 5.5v5M5.5 8h5"/>
@@ -1990,6 +2094,237 @@ const loadId = Number(qs.get("load_id") || 0) || 0;
 const themeParam = qs.get("theme");
 if (themeParam === "light" || themeParam === "dark") {
   document.documentElement.dataset.theme = themeParam;
+}
+
+/* ===== Wave 38C: Synced 3D Iframe Rich Tooltip Controller & Settings Bridge ===== */
+const v3dSettings = {
+  tooltipsEnabled: qs.get("tooltips") !== "0",
+  tooltipDelayMs: 350,
+  tooltipShowShortcuts: true,
+  tooltipShowPhysics: true,
+  reducedMotion: false,
+  mathTypography: "latex",
+};
+try {
+  const savedRaw = localStorage.getItem("cgs_studio_settings_v1");
+  if (savedRaw) {
+    const saved = JSON.parse(savedRaw);
+    if (saved && typeof saved === "object") {
+      if (typeof saved.tooltipsEnabled === "boolean") v3dSettings.tooltipsEnabled = saved.tooltipsEnabled;
+      if (typeof saved.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = saved.tooltipDelayMs;
+      if (typeof saved.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = saved.tooltipShowShortcuts;
+      if (typeof saved.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = saved.tooltipShowPhysics;
+      if (typeof saved.reducedMotion === "boolean") v3dSettings.reducedMotion = saved.reducedMotion;
+      if (saved.mathTypography === "plain" || saved.mathTypography === "latex") {
+        v3dSettings.mathTypography = saved.mathTypography;
+      }
+    }
+  }
+} catch {}
+
+function applyV3dSettingsDom() {
+  document.documentElement.dataset.tooltipsEnabled = String(v3dSettings.tooltipsEnabled);
+  document.documentElement.dataset.reducedMotion = String(v3dSettings.reducedMotion);
+  document.documentElement.dataset.mathMode = v3dSettings.mathTypography;
+  if (document.body) {
+    document.body.dataset.tooltipsEnabled = String(v3dSettings.tooltipsEnabled);
+    document.body.dataset.reducedMotion = String(v3dSettings.reducedMotion);
+    document.body.dataset.mathMode = v3dSettings.mathTypography;
+  }
+}
+applyV3dSettingsDom();
+
+const v3dTipEl = document.createElement("div");
+v3dTipEl.className = "cgs-v3d-tooltip";
+v3dTipEl.setAttribute("data-cgs-tooltip", "");
+v3dTipEl.setAttribute("role", "tooltip");
+v3dTipEl.setAttribute("aria-hidden", "true");
+v3dTipEl.innerHTML = `
+  <div class="cgs-v3d-tip-head" data-s="head">
+    <span class="cgs-v3d-tip-title" data-s="title"></span>
+    <kbd class="cgs-v3d-tip-kbd" data-s="kbd" hidden></kbd>
+  </div>
+  <div class="cgs-v3d-tip-body" data-s="body" hidden></div>
+  <div class="cgs-v3d-tip-physics" data-s="phys" hidden></div>
+`;
+document.body.appendChild(v3dTipEl);
+const v3dTipHead = v3dTipEl.querySelector('[data-s="head"]');
+const v3dTipTitle = v3dTipEl.querySelector('[data-s="title"]');
+const v3dTipKbd = v3dTipEl.querySelector('[data-s="kbd"]');
+const v3dTipBody = v3dTipEl.querySelector('[data-s="body"]');
+const v3dTipPhys = v3dTipEl.querySelector('[data-s="phys"]');
+
+let v3dTipAnchor = null;
+let v3dTipTimer = null;
+let v3dTipVisible = false;
+
+function stashV3dTitle(el) {
+  if (!(el instanceof HTMLElement)) return;
+  if (!el.hasAttribute("title")) return;
+  const raw = el.getAttribute("title");
+  if (raw && raw.trim()) el.dataset.nativeTitle = raw.trim();
+  el.removeAttribute("title");
+}
+function stashV3dSubtree(node) {
+  if (node instanceof HTMLElement) stashV3dTitle(node);
+  if (node && typeof node.querySelectorAll === "function") {
+    node.querySelectorAll("[title]").forEach(stashV3dTitle);
+  }
+}
+stashV3dSubtree(document.body);
+
+const v3dTitleObserver = new MutationObserver((recs) => {
+  for (const r of recs) {
+    if (r.type === "attributes" && r.attributeName === "title") {
+      stashV3dTitle(r.target);
+    } else if (r.type === "childList") {
+      r.addedNodes.forEach((n) => stashV3dSubtree(n));
+    }
+  }
+});
+v3dTitleObserver.observe(document.body, {
+  subtree: true,
+  childList: true,
+  attributes: true,
+  attributeFilter: ["title"],
+});
+
+function hideV3dTooltip() {
+  if (v3dTipTimer !== null) {
+    clearTimeout(v3dTipTimer);
+    v3dTipTimer = null;
+  }
+  v3dTipAnchor = null;
+  if (v3dTipVisible) {
+    v3dTipEl.classList.remove("visible");
+    v3dTipEl.setAttribute("aria-hidden", "true");
+    v3dTipVisible = false;
+  }
+}
+
+function showV3dTooltipFor(anchor) {
+  if (!v3dSettings.tooltipsEnabled || !anchor || !anchor.isConnected) {
+    hideV3dTooltip();
+    return;
+  }
+  stashV3dTitle(anchor);
+  const title = (anchor.dataset.tipTitle || "").trim();
+  const body = (anchor.dataset.tip || "").trim();
+  const phys = (anchor.dataset.tipPhysics || "").trim();
+  const kbd = (anchor.dataset.tipShortcut || "").trim();
+  const nativeT = (anchor.dataset.nativeTitle || "").trim();
+
+  const finalTitle = title || (!body && nativeT.length <= 52 ? nativeT : "");
+  const finalBody = body || (!title && nativeT.length > 52 ? nativeT : "");
+  const showKbd = v3dSettings.tooltipShowShortcuts && kbd.length > 0;
+  const showPhys = v3dSettings.tooltipShowPhysics && phys.length > 0;
+  if (!finalTitle && !finalBody && !showPhys) {
+    hideV3dTooltip();
+    return;
+  }
+
+  v3dTipTitle.textContent = finalTitle;
+  v3dTipTitle.hidden = !finalTitle;
+  v3dTipKbd.textContent = kbd;
+  v3dTipKbd.hidden = !showKbd;
+  v3dTipHead.hidden = !finalTitle && !showKbd;
+  v3dTipBody.textContent = finalBody;
+  v3dTipBody.hidden = !finalBody;
+  v3dTipPhys.textContent = phys;
+  v3dTipPhys.hidden = !showPhys;
+
+  v3dTipEl.style.left = "-9999px";
+  v3dTipEl.style.top = "-9999px";
+  v3dTipEl.classList.add("is-measuring");
+  const w = v3dTipEl.offsetWidth || 200;
+  const h = v3dTipEl.offsetHeight || 44;
+  v3dTipEl.classList.remove("is-measuring");
+
+  const r = anchor.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const pref = anchor.dataset.tipPlacement || "bottom";
+  let left = pref === "right" ? r.right + 8 : r.left + r.width / 2 - w / 2;
+  let top = pref === "right" ? r.top + r.height / 2 - h / 2 : r.bottom + 8;
+  if (top + h > vh - 10) top = r.top - h - 8;
+  if (left + w > vw - 10) left = vw - w - 10;
+  if (left < 10) left = 10;
+  if (top < 10) top = 10;
+
+  v3dTipEl.style.left = `${Math.round(left)}px`;
+  v3dTipEl.style.top = `${Math.round(top)}px`;
+  v3dTipEl.setAttribute("aria-hidden", "false");
+  v3dTipEl.classList.add("visible");
+  v3dTipVisible = true;
+}
+
+document.addEventListener("pointerover", (e) => {
+  if (e.pointerType === "touch") return;
+  const anchor = e.target instanceof Element
+    ? e.target.closest("[data-tip], [data-tip-title], [data-native-title], [title]")
+    : null;
+  if (!anchor) return;
+  stashV3dTitle(anchor);
+  if (!v3dSettings.tooltipsEnabled) {
+    hideV3dTooltip();
+    return;
+  }
+  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) return;
+  if (v3dTipTimer !== null) clearTimeout(v3dTipTimer);
+  v3dTipAnchor = anchor;
+  if (v3dTipVisible) {
+    showV3dTooltipFor(anchor);
+  } else {
+    v3dTipTimer = setTimeout(() => {
+      v3dTipTimer = null;
+      if (v3dTipAnchor === anchor) showV3dTooltipFor(anchor);
+    }, Math.max(0, v3dSettings.tooltipDelayMs));
+  }
+}, true);
+document.addEventListener("pointerout", (e) => {
+  if (!v3dTipAnchor) return;
+  if (e.relatedTarget instanceof Node && v3dTipAnchor.contains(e.relatedTarget)) return;
+  hideV3dTooltip();
+}, true);
+document.addEventListener("pointerdown", hideV3dTooltip, true);
+window.addEventListener("scroll", hideV3dTooltip, true);
+window.addEventListener("blur", hideV3dTooltip);
+
+function applySyncedStudioSettings(msg) {
+  if (typeof msg.tooltipsEnabled === "boolean") v3dSettings.tooltipsEnabled = msg.tooltipsEnabled;
+  if (typeof msg.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = msg.tooltipDelayMs;
+  if (typeof msg.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = msg.tooltipShowShortcuts;
+  if (typeof msg.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = msg.tooltipShowPhysics;
+  if (typeof msg.reducedMotion === "boolean") v3dSettings.reducedMotion = msg.reducedMotion;
+  if (msg.mathTypography === "plain" || msg.mathTypography === "latex") {
+    v3dSettings.mathTypography = msg.mathTypography;
+  }
+  applyV3dSettingsDom();
+  if (!v3dSettings.tooltipsEnabled) {
+    hideV3dTooltip();
+  } else if (v3dTipVisible && v3dTipAnchor) {
+    showV3dTooltipFor(v3dTipAnchor);
+  }
+}
+
+function enrichMounted3dTooltips() {
+  const setTip = (selector, title, body, shortcut, physics) => {
+    const el = document.querySelector(selector);
+    if (!el) return;
+    el.dataset.tipTitle = title;
+    el.dataset.tip = body;
+    if (shortcut) el.dataset.tipShortcut = shortcut;
+    if (physics) el.dataset.tipPhysics = physics;
+    el.removeAttribute("title");
+  };
+  setTip("#v3-orbit", "Auto-Orbit 3D Volume", "Smoothly rotate the 3D halo or cluster around its vertical axis.", "O");
+  setTip(".v3d-pv", "Save 3D View (PNG)", "Capture a high-resolution snapshot of the current 3D rendering.", "");
+  setTip(".v3d-fsb", "Toggle 3D Fullscreen", "Expand the WebGL2 3D volume canvas to fill your display.", "");
+  setTip("#v3-fov", "Camera Field of View (FOV)", "Adjust perspective lens opening angle from telephoto (15°) to wide (90°).", "", "FOV θ_cam [deg]");
+  setTip('[data-proj="ortho"]', "Orthographic Projection", "Zero-parallax parallel projection ideal for exact scale & impact parameter comparisons.", "");
+  setTip('[data-proj="persp"]', "Perspective Projection", "Natural 3D depth foreshortening with adjustable camera FOV.", "");
+  setTip("#v3-depth-near, #v3-slab-near", "3D Depth Slab Bounds", "Slice along the line-of-sight axis to isolate foreground, midplane, or background gas.", "", "s / L_box ∈ [0.00, 1.00]");
+  stashV3dSubtree(document.body);
 }
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
@@ -6604,7 +6939,7 @@ window.addEventListener("keydown", (e) => {
   const code = typeof e.code === "string" ? e.code : "";
   const isCmdOrCtrl = (e.metaKey || e.ctrlKey) && !e.altKey;
 
-  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b")) {
+  if (!typing && isCmdOrCtrl && !e.shiftKey && (lower === "k" || lower === "b" || lower === "j" || key === "," || code === "Comma")) {
     e.preventDefault();
     e.stopPropagation();
     forwardKeyToParent(e);
@@ -7117,6 +7452,7 @@ app.loadHostedCatalog().finally(() => {
     if (colorblindSafeMode) {
       applyColorblindSafeMode(true);
     }
+    enrichMounted3dTooltips();
     postToParent({
       type: "cgs-unified3d-ready",
       mode,
@@ -7167,6 +7503,8 @@ window.addEventListener("message", (ev) => {
         render3dCompareOverlay();
       }
     });
+  } else if (msg.type === "cgs-settings-sync") {
+    applySyncedStudioSettings(msg);
   } else if (msg.type === "cgs:set-parttype-layer") {
     if (msg.layer === "dm" || msg.layer === "smbh") {
       setPartTypeLayer(msg.layer, Boolean(msg.enabled), { silent: Boolean(msg.silent) });

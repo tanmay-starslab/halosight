@@ -14,6 +14,7 @@ const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
 const UPDATE_ICON_SVG = iconSvg('refresh', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
+const SETTINGS_ICON_SVG = iconSvg('settings', 14);
 const HELP_ICON_SVG = iconSvg('help', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
 
@@ -35,6 +36,7 @@ export interface TopHeaderActions {
   onSavePng: () => void;
   onToggleHandsFree: () => void;
   onToggleAsk?: () => void;
+  onOpenSettings?: () => void;
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenDiskIsm?: () => void;
@@ -50,6 +52,7 @@ export interface TopHeaderActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenVoigtLab?: () => void;
   onOpenLensingPhaseSpace?: () => void;
 }
 
@@ -108,18 +111,37 @@ export class TopHeader {
   private render(): void {
     this.el.innerHTML = `
       <div class="header-left">
-        <button class="icon-btn-flat" data-action="toggle-rail" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
+        <button
+          class="icon-btn-flat"
+          data-action="toggle-rail"
+          data-tip-title="Toggle Object Sidebar"
+          data-tip="Show or collapse the 901-object Cosmic Atlas & simulation rail."
+          data-tip-shortcut="⌘B"
+          aria-label="Toggle Object Sidebar"
+        >
           ${SIDEBAR_ICON_SVG}
         </button>
 
-        <div class="brand-mark">
+        <div
+          class="brand-mark"
+          data-tip-title="Cosmic Gas Studio"
+          data-tip="Unified 3D volume raymarcher & synthetic absorption/emission spectroscopy across ISM, CGM, ICM, and IGM."
+          data-tip-physics="1 pc to 100 Mpc  |  SALSA Voronoi + CLOUDY c17.03 / c23.01"
+        >
           <span class="brand-logo">${COSMIC_LOGO_SVG}</span>
           <span class="brand-title">Cosmic Gas Studio</span>
         </div>
 
         <nav class="menu-bar" aria-label="Application menu">
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="file" aria-haspopup="menu" aria-expanded="false">File</button>
+            <button
+              class="menu-trigger"
+              data-menu="file"
+              data-tip-title="File Menu"
+              data-tip="Open local simulations, export spectra/figures, save sessions, or open Settings."
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >File</button>
             <div class="menu-dropdown" data-dropdown="file" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Simulation / Snapshot…</span>
@@ -135,6 +157,10 @@ export class TopHeader {
                 <span>Publication Figure Composer…</span>
               </button>
               <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="open-settings">
+                <span>Settings…</span>
+                <span class="menu-kbd">⌘,</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="check-updates">
                 <span>Check for Updates…</span>
               </button>
@@ -142,13 +168,20 @@ export class TopHeader {
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="view" aria-haspopup="menu" aria-expanded="false">View</button>
+            <button
+              class="menu-trigger"
+              data-menu="view"
+              data-tip-title="View Menu"
+              data-tip="Control 3D layers, camera recentering, colorblind-safe palette, theme, audio, and Settings."
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >View</button>
             <div class="menu-dropdown" data-dropdown="view" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="toggle-rail">
                 <span>Toggle Object Sidebar</span>
                 <span class="menu-kbd">\\ / ⌘B</span>
               </button>
-              <button class="menu-option" role="menuitem" data-cmd="recenter" title="3D Camera Presets: 1 Face-on, 2 Edge-on, 3 Iso, 0 Reset">
+              <button class="menu-option" role="menuitem" data-cmd="recenter" data-tip-title="Re-center 3D Camera" data-tip="Restore home camera framing (1 Face-on, 2 Edge-on, 3 Iso, 0 Reset)." data-tip-shortcut="R">
                 <span>Re-center 3D Camera</span>
                 <span class="menu-kbd">0 / R</span>
               </button>
@@ -196,11 +229,23 @@ export class TopHeader {
                 <span data-label="theme-mode">Switch to Light Alabaster</span>
                 <span class="menu-kbd">T</span>
               </button>
+              <div class="menu-divider"></div>
+              <button class="menu-option" role="menuitem" data-cmd="open-settings">
+                <span>Studio Settings…</span>
+                <span class="menu-kbd">⌘,</span>
+              </button>
             </div>
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="window" aria-haspopup="menu" aria-expanded="false">Window</button>
+            <button
+              class="menu-trigger"
+              data-menu="window"
+              data-tip-title="Window Menu"
+              data-tip="Jump across cosmic scales, open specialized astrophysics labs, and switch workspace layouts."
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >Window</button>
             <div class="menu-dropdown" data-dropdown="window" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="scale-ism">
                 <span>Jump to ISM (6)</span>
@@ -248,6 +293,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
                 <span>Radio &amp; HI 21 cm Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-voigt-lab">
+                <span>Voigt &amp; AOD Fitting Lab</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
                 <span>Gravitational Lensing &amp; Phase-Space Lab</span>
@@ -315,7 +363,14 @@ export class TopHeader {
           </div>
 
           <div class="menu-item-wrap">
-            <button class="menu-trigger" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
+            <button
+              class="menu-trigger"
+              data-menu="help"
+              data-tip-title="Help Menu"
+              data-tip="Documentation, keyboard shortcuts, radiative-transfer explainer, and BibTeX citations."
+              aria-haspopup="menu"
+              aria-expanded="false"
+            >Help</button>
             <div class="menu-dropdown" data-dropdown="help" role="menu">
               <button class="menu-option" role="menuitem" data-cmd="toggle-ask">
                 <span>Ask Cosmic Gas Studio</span>
@@ -353,22 +408,44 @@ export class TopHeader {
         class="header-breadcrumb"
         data-slot="breadcrumb"
         data-action="open-palette"
-        title="Search 901 Objects, Scales, Fields &amp; Commands (⌘K)"
+        data-tip-title="Command Palette &amp; Fuzzy Search"
+        data-tip="Jump across all 901 galaxies/clusters, TEMET fields, CLOUDY emission lines, and studio commands."
+        data-tip-shortcut="⌘K"
         aria-label="Open Command Palette"
       ></button>
 
       <div class="header-right">
         <div class="segmented" role="group" aria-label="Workspace layout">
-          <button class="segmented-btn" data-layout="split" title="Split 3D + Spectra (Alt+1)">Split</button>
-          <button class="segmented-btn" data-layout="3d" title="3D Focus (Alt+2)">3D</button>
-          <button class="segmented-btn" data-layout="spectra" title="Spectra Focus (Alt+3)">Spectra</button>
+          <button
+            class="segmented-btn"
+            data-layout="split"
+            data-tip-title="Split Workspace"
+            data-tip="View the interactive 3D gas volume side-by-side with live synthetic spectra and analysis."
+            data-tip-shortcut="Alt+1"
+          >Split</button>
+          <button
+            class="segmented-btn"
+            data-layout="3d"
+            data-tip-title="3D Volume Focus"
+            data-tip="Expand the WebGL2 multi-level 3D renderer and Voronoi inspector to full width."
+            data-tip-shortcut="Alt+2"
+          >3D</button>
+          <button
+            class="segmented-btn"
+            data-layout="spectra"
+            data-tip-title="Spectra &amp; Analysis Focus"
+            data-tip="Expand multi-ion absorption spectra, detectability curves, and phase diagnostics to full width."
+            data-tip-shortcut="Alt+3"
+          >Spectra</button>
         </div>
 
         <button
           type="button"
           class="header-pill-btn"
           data-cmd="open-disk-ism"
-          title="Disk Kinematics, Stellar Circularities &amp; HI/H2 Kennicutt-Schmidt Lab"
+          data-tip-title="Disk Kinematics &amp; HI/H₂ Lab"
+          data-tip="Inspect stellar circularities, rotation curves, and resolved Kennicutt-Schmidt star formation."
+          data-tip-physics="ε = Jz / J(E)  |  κ_rot  |  BR06 / K13 / GK11 HI/H₂"
           aria-label="Disk and ISM Lab"
         >Disk/ISM</button>
 
@@ -376,7 +453,10 @@ export class TopHeader {
           type="button"
           class="header-pill-btn"
           data-cmd="open-hdf5"
-          title="Open Simulation, Snapshot, Multi-File Snapdir, or FITS 3D Cube (⌘O)"
+          data-tip-title="Open Simulation or Snapshot"
+          data-tip="Load local HDF5/snapdir simulations, FITS 3D cubes, NPZ volumes, or query the IllustrisTNG Web API."
+          data-tip-shortcut="⌘O"
+          data-tip-physics="AREPO / TNG  |  FIRE-2  |  SIMBA  |  EAGLE  |  SWIFT"
           aria-label="Open Simulation"
         >Open Sim</button>
 
@@ -384,7 +464,10 @@ export class TopHeader {
           type="button"
           class="header-pill-btn header-ask-btn"
           data-action="toggle-ask"
-          title="Ask Cosmic Gas Studio (A)"
+          data-tip-title="Ask Cosmic Gas Studio (Claude AI)"
+          data-tip="Context-aware astrophysics assistant that inspects your active halo, sightline ions, and CLOUDY physics."
+          data-tip-shortcut="A"
+          data-tip-physics="Tool-grounded on active sightline log N, b [kpc] &amp; R/SNR"
           aria-label="Ask Cosmic Gas Studio"
           aria-expanded="false"
         >
@@ -392,16 +475,47 @@ export class TopHeader {
           <span class="header-ask-label">Ask</span>
         </button>
 
-        <button class="icon-btn" data-action="open-update" title="Check for Updates" aria-label="Check for Updates">
+        <button
+          class="icon-btn"
+          data-action="open-update"
+          data-tip-title="Check for Updates"
+          data-tip="Query GitHub Releases for newer Cosmic Gas Studio desktop &amp; CLI builds."
+          aria-label="Check for Updates"
+        >
           ${UPDATE_ICON_SVG}
         </button>
 
-        <button class="icon-btn" data-action="toggle-theme" title="Switch Dark / Light Theme (T)" aria-label="Switch Dark / Light Theme">
+        <button
+          class="icon-btn"
+          data-action="toggle-theme"
+          data-tip-title="Switch Workspace Theme"
+          data-tip="Toggle between Dark Obsidian and Light Alabaster liquid-glass themes."
+          data-tip-shortcut="T"
+          aria-label="Switch Dark / Light Theme"
+        >
           ${THEME_SUN_SVG}
         </button>
 
-        <button class="icon-btn" data-action="toggle-sound" title="Toggle Subtle UI Sounds" aria-label="Toggle Subtle UI Sounds" aria-pressed="true">
+        <button
+          class="icon-btn"
+          data-action="toggle-sound"
+          data-tip-title="UI Sound Effects"
+          data-tip="Toggle subtle Web Audio tactile micro-clicks across the studio."
+          aria-label="Toggle Subtle UI Sounds"
+          aria-pressed="true"
+        >
           ${SOUND_ON_SVG}
+        </button>
+
+        <button
+          class="icon-btn"
+          data-action="open-settings"
+          data-tip-title="Studio Settings"
+          data-tip="Configure tooltips on/off, hover delay, typography, accessibility, audio, and API diagnostics."
+          data-tip-shortcut="⌘,"
+          aria-label="Studio Settings"
+        >
+          ${SETTINGS_ICON_SVG}
         </button>
 
         <a
@@ -409,13 +523,20 @@ export class TopHeader {
           href="${GITHUB_REPO_URL}"
           target="_blank"
           rel="noopener noreferrer"
-          title="GitHub Repository, Issues &amp; Releases"
+          data-tip-title="GitHub Repository"
+          data-tip="Open source code, release notes, and issue tracker on GitHub."
           aria-label="GitHub Repository"
         >
           ${GITHUB_ICON_SVG}
         </a>
 
-        <button class="icon-btn" data-action="open-help" title="Documentation &amp; Help" aria-label="Documentation &amp; Help">
+        <button
+          class="icon-btn"
+          data-action="open-help"
+          data-tip-title="Documentation &amp; Citations"
+          data-tip="Browse the 9-tab User Guide, CLOUDY methodology, keyboard shortcuts, and BibTeX credits."
+          aria-label="Documentation &amp; Help"
+        >
           ${HELP_ICON_SVG}
         </button>
       </div>
@@ -464,6 +585,10 @@ export class TopHeader {
     this.el.querySelector('[data-action="open-help"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.openHelp('quickstart');
+    });
+
+    this.el.querySelector('[data-action="open-settings"]')?.addEventListener('click', () => {
+      this.actions.onOpenSettings?.();
     });
 
     this.askBtn?.addEventListener('click', () => {
@@ -651,7 +776,10 @@ export class TopHeader {
       this.soundBtn.innerHTML = enabled ? SOUND_ON_SVG : SOUND_OFF_SVG;
       this.soundBtn.setAttribute('aria-pressed', String(enabled));
       this.soundBtn.classList.toggle('muted', !enabled);
-      this.soundBtn.title = enabled ? 'UI Sounds: On (click to mute)' : 'UI Sounds: Muted (click to enable)';
+      this.soundBtn.dataset.tipTitle = enabled ? 'UI Sound Effects: On' : 'UI Sound Effects: Muted';
+      this.soundBtn.dataset.tip = enabled
+        ? 'Click to mute subtle Web Audio feedback across the studio.'
+        : 'Click to re-enable subtle Web Audio feedback.';
     }
     const check = this.el.querySelector('[data-check="sound"]');
     if (check) check.textContent = enabled ? '✓' : '';
@@ -686,6 +814,9 @@ export class TopHeader {
       case 'check-updates':
         uisfx.play('popover-open');
         store.openUpdateModal();
+        break;
+      case 'open-settings':
+        this.actions.onOpenSettings?.();
         break;
       case 'toggle-rail':
         uisfx.play('click');
@@ -820,6 +951,9 @@ export class TopHeader {
       case 'open-radio-observatory':
         this.actions.onOpenRadioObservatory?.();
         break;
+      case 'open-voigt-lab':
+        this.actions.onOpenVoigtLab?.();
+        break;
       case 'open-lensing-phase-space':
         this.actions.onOpenLensingPhaseSpace?.();
         break;
@@ -868,10 +1002,12 @@ export class TopHeader {
 
     if (this.themeBtn) {
       const nextLabel =
-        state.theme === 'dark' ? 'Switch to Light Alabaster Glass (T)' : 'Switch to Dark Obsidian Glass (T)';
+        state.theme === 'dark' ? 'Switch to Light Alabaster Glass' : 'Switch to Dark Obsidian Glass';
       this.themeBtn.innerHTML = state.theme === 'dark' ? THEME_SUN_SVG : THEME_MOON_SVG;
-      this.themeBtn.title = nextLabel;
-      this.themeBtn.setAttribute('aria-label', nextLabel);
+      this.themeBtn.dataset.tipTitle = nextLabel;
+      this.themeBtn.dataset.tip = 'Toggle high-contrast Obsidian Dark and Alabaster Light workspace surfaces.';
+      this.themeBtn.dataset.tipShortcut = 'T';
+      this.themeBtn.setAttribute('aria-label', `${nextLabel} (T)`);
     }
 
     const themeMenuLabel = this.el.querySelector('[data-label="theme-mode"]');
