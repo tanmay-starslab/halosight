@@ -1,0 +1,2636 @@
+//! Wave 41A: JWST NIRSpec/MIRI & ALMA Nebular/Dust Observatory Engine.
+//!
+//! Pure-Rust, zero-external-C-dependency astrophysics engine computing:
+//! 1. Spatially resolved optical/NIR nebular emission-line maps
+//!    ($\mathrm{H}\alpha\ 6563$, $\mathrm{H}\beta\ 4861$, $[\mathrm{O\,III}]\ 5007$,
+//!    $[\mathrm{N\,II}]\ 6584$, $[\mathrm{S\,II}]\ 6717+6731$, $[\mathrm{O\,II}]\ 3727$,
+//!    $[\mathrm{O\,I}]\ 6300$) from `PartType0` SFR/$n_{\rm H}$/$T$/$Z$, `PartType5` SMBH
+//!    AGN radiation field ($\lambda_{\rm Edd}$, $r^{-2}$ ionization parameter), and fast
+//!    radiative shocks, with Case B recombination ($\mathrm{H}\alpha/\mathrm{H}\beta = 2.86$)
+//!    and Calzetti et al. (2000) / Cardelli et al. (1989) dust attenuation.
+//! 2. Exact Baldwin-Phillips-Terlevich (BPT) spaxel classification using Kewley et al. (2001),
+//!    Kauffmann et al. (2003), Schawinski et al. (2007), and Kewley et al. (2006) demarcations,
+//!    plus Cid Fernandes et al. (2011) WHAN ($\mathrm{EW}(\mathrm{H}\alpha)$ vs $[\mathrm{N\,II}]/\mathrm{H}\alpha$).
+//! 3. Balmer decrement $E(B-V)$ and $A_V$ inversion + azimuthally averaged radial gas-phase
+//!    metallicity gradients $12+\log(\mathrm{O/H})(R)$ comparing true simulation metallicity
+//!    against Pettini & Pagel (2004) `N2`, `O3N2`, Marino et al. (2013), and `R23` calibrators.
+//! 4. Energy-balanced panchromatic UV–Optical–MIR–Submm ($0.0912\,\mu\mathrm{m}\text{–}3\,\mathrm{mm}$)
+//!    broadband SED synthesizer combining `PartType4`/SFR SSP stellar continuum, nebular emission,
+//!    Calzetti/Charlot-Fall dust attenuation, Draine & Li (2007) PAH + warm dust MIR re-emission,
+//!    and cold modified blackbody FIR/ALMA emission, convolved with GALEX, SDSS, JWST NIRCam/MIRI,
+//!    Herschel, and ALMA Band 3/6/7/8 filter throughput curves with Planck18 $D_L(z)$ shifting.
+
+use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
+use crate::snapshot::{BlackHoleParticles, GasSnapshot, SimFormat, SnapshotMeta, StarParticles};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::PI;
+use std::time::Instant;
+
+// Physical constants (CGS)
+const C_CGS: f64 = 2.997_924_58e10; // cm/s
+const H_PLANCK_CGS: f64 = 6.626_070_15e-27; // erg s
+const K_BOLTZ_CGS: f64 = 1.380_649e-16; // erg/K
+const L_SUN_CGS: f64 = 3.828e33; // erg/s
+const MPC_CM: f64 = 3.085_677_581e24; // cm/Mpc
+const KPC_CM: f64 = 3.085_677_581e21; // cm/kpc
+const MJY_CGS: f64 = 1.0e-26; // erg s^-1 cm^-2 Hz^-1
+const AB_ZP_ERG_S_CM2_HZ: f64 = 3.631e-20; // 3631 Jy in CGS
+
+/// Intrinsic Case B Balmer decrement at $T_e = 10^4\,\mathrm{K}, n_e = 10^2\,\mathrm{cm}^{-3}$
+/// (Osterbrock & Ferland 2006).
+pub const CASE_B_HA_HB_RATIO: f64 = 2.86;
+
+/// Solar oxygen abundance $12 + \log_{10}(\mathrm{O/H})_\odot$ (Asplund et al. 2009).
+pub const SOLAR_OH: f64 = 8.69;
+
+/// Kennicutt (1998) / Chabrier IMF Hα–SFR calibration: $L(\mathrm{H}\alpha) / \mathrm{SFR}$
+/// in $\mathrm{erg\,s^{-1}} / (M_\odot\,\mathrm{yr}^{-1})$.
+pub const L_HA_PER_SFR_CGS: f64 = 1.862e41; // 1 / 5.37e-42
+
+// Rest-frame nebular wavelengths [Angstrom]
+pub const LAMBDA_OII_A: f64 = 3727.0;
+pub const LAMBDA_HB_A: f64 = 4861.33;
+pub const LAMBDA_OIII_A: f64 = 5006.84;
+pub const LAMBDA_OI_A: f64 = 6300.30;
+pub const LAMBDA_HA_A: f64 = 6562.80;
+pub const LAMBDA_NII_A: f64 = 6583.45;
+pub const LAMBDA_SII_A: f64 = 6724.0; // doublet mean 6716.4 + 6730.8
+
+/// Dust attenuation / extinction curve law.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DustLaw {
+    /// Calzetti et al. (2000) starburst attenuation law ($R_V = 4.05$).
+    Calzetti2000,
+    /// Cardelli, Clayton & Mathis (1989) Milky Way extinction law ($R_V = 3.1$).
+    Cardelli1989,
+}
+
+impl DustLaw {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "calzetti" | "calzetti2000" | "calzetti_2000" | "sb" => Some(Self::Calzetti2000),
+            "cardelli" | "cardelli1989" | "cardelli_1989" | "ccm89" | "mw" => {
+                Some(Self::Cardelli1989)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Calzetti2000 => "calzetti2000",
+            Self::Cardelli1989 => "cardelli1989",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Calzetti2000 => "Calzetti+00 (R_V = 4.05)",
+            Self::Cardelli1989 => "Cardelli+89 CCM (R_V = 3.10)",
+        }
+    }
+
+    pub fn r_v(self) -> f64 {
+        match self {
+            Self::Calzetti2000 => 4.05,
+            Self::Cardelli1989 => 3.10,
+        }
+    }
+
+    /// Evaluate dust attenuation curve $k(\lambda) = A(\lambda) / E(B-V)$ at wavelength
+    /// `lambda_um` [$\mu\mathrm{m}$].
+    pub fn k_lambda(self, lambda_um: f64) -> f64 {
+        let lam = lambda_um.clamp(0.0912, 100.0);
+        match self {
+            Self::Calzetti2000 => calzetti2000_k(lam),
+            Self::Cardelli1989 => cardelli1989_k(lam, 3.10),
+        }
+    }
+}
+
+/// Calzetti et al. (2000), ApJ 533, 682, Eq. (4) attenuation curve $k(\lambda)$ ($R_V = 4.05$),
+/// smoothly extrapolated into the far-UV ($0.0912\text{–}0.12\,\mu\mathrm{m}$) and NIR/MIR ($>2.2\,\mu\mathrm{m}$).
+pub fn calzetti2000_k(lambda_um: f64) -> f64 {
+    let rv = 4.05;
+    if lambda_um < 0.12 {
+        // Smooth power-law extension shortward of 0.12 um
+        let k012 = calzetti2000_k(0.12);
+        k012 * (0.12 / lambda_um).powf(0.85)
+    } else if lambda_um <= 0.63 {
+        let inv = 1.0 / lambda_um;
+        2.659 * (-2.156 + 1.509 * inv - 0.198 * inv * inv + 0.011 * inv * inv * inv) + rv
+    } else if lambda_um <= 2.20 {
+        let inv = 1.0 / lambda_um;
+        (2.659 * (-1.857 + 1.040 * inv) + rv).max(0.0)
+    } else {
+        // Power-law NIR/MIR dust opacity tail ($\propto \lambda^{-1.7}$) continuous at 2.20 um
+        let k22 = (2.659 * (-1.857 + 1.040 / 2.20) + rv).max(0.05);
+        k22 * (2.20 / lambda_um).powf(1.7)
+    }
+}
+
+/// Cardelli, Clayton & Mathis (1989), ApJ 345, 245 Milky Way extinction curve $k(\lambda) = R_V A(\lambda)/A_V$.
+pub fn cardelli1989_k(lambda_um: f64, r_v: f64) -> f64 {
+    let x = 1.0 / lambda_um.max(0.0912); // um^-1
+    let (a, b) = if x < 0.3 {
+        // Far-IR power-law tail continuous with x = 0.3 um^-1
+        let a03 = 0.574 * 0.3_f64.powf(1.61);
+        let b03 = -0.527 * 0.3_f64.powf(1.61);
+        let scale = (x / 0.3).powf(1.61);
+        (a03 * scale, b03 * scale)
+    } else if x < 1.1 {
+        // Infrared: 0.3 <= x < 1.1 um^-1
+        let p = x.powf(1.61);
+        (0.574 * p, -0.527 * p)
+    } else if x <= 3.3 {
+        // Optical / NIR: 1.1 <= x <= 3.3 um^-1
+        let y = x - 1.82;
+        let a = 1.0
+            + 0.17699 * y
+            - 0.50447 * y.powi(2)
+            - 0.02427 * y.powi(3)
+            + 0.72085 * y.powi(4)
+            + 0.01979 * y.powi(5)
+            - 0.77530 * y.powi(6)
+            + 0.32999 * y.powi(7);
+        let b = 1.41338 * y
+            + 2.28305 * y.powi(2)
+            + 1.07233 * y.powi(3)
+            - 5.38434 * y.powi(4)
+            - 0.62251 * y.powi(5)
+            + 5.30260 * y.powi(6)
+            - 2.09002 * y.powi(7);
+        (a, b)
+    } else if x <= 8.0 {
+        // UV: 3.3 < x <= 8.0 um^-1 (with 2175 A bump)
+        let (fa, fb) = if x >= 5.9 {
+            let d = x - 5.9;
+            (
+                -0.04473 * d.powi(2) - 0.009779 * d.powi(3),
+                0.2130 * d.powi(2) + 0.1207 * d.powi(3),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let denom = (x - 4.67).powi(2) + 0.341;
+        let a = 1.752 - 0.316 * x - 0.104 / denom + fa;
+        let denom_b = (x - 4.62).powi(2) + 0.263;
+        let b = -3.090 + 1.825 * x + 1.206 / denom_b + fb;
+        (a, b)
+    } else {
+        // Far-UV: x > 8.0 um^-1
+        let d = (x - 8.0).min(3.5);
+        let a = -1.073 - 0.628 * d + 0.137 * d.powi(2) - 0.070 * d.powi(3);
+        let b = 13.670 + 4.257 * d - 0.420 * d.powi(2) + 0.374 * d.powi(3);
+        (a, b)
+    };
+    (r_v * (a + b / r_v)).max(0.0)
+}
+
+/// Invert observed Balmer decrement $(\mathrm{H}\alpha/\mathrm{H}\beta)_{\rm obs}$ to color excess $E(B-V)$ [mag].
+#[inline]
+pub fn balmer_decrement_to_ebv(ha_hb_obs: f64, dust_law: DustLaw) -> f64 {
+    if !ha_hb_obs.is_finite() || ha_hb_obs <= CASE_B_HA_HB_RATIO {
+        return 0.0;
+    }
+    let k_hb = dust_law.k_lambda(LAMBDA_HB_A * 1e-4);
+    let k_ha = dust_law.k_lambda(LAMBDA_HA_A * 1e-4);
+    let dk = (k_hb - k_ha).max(1e-6);
+    (2.5 / dk) * (ha_hb_obs / CASE_B_HA_HB_RATIO).log10()
+}
+
+/// BPT / WHAN spaxel ionization classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BptClass {
+    NoEmission = 0,
+    StarForming = 1,
+    Composite = 2,
+    Seyfert = 3,
+    Liner = 4,
+    Retired = 5,
+}
+
+impl BptClass {
+    pub fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoEmission => "No Emission",
+            Self::StarForming => "Star-Forming",
+            Self::Composite => "Composite",
+            Self::Seyfert => "Seyfert / AGN",
+            Self::Liner => "LINER / Shock",
+            Self::Retired => "Retired",
+        }
+    }
+}
+
+/// Kauffmann et al. (2003), MNRAS 346, 1055 pure star-forming upper envelope on `[N II]/Hα`.
+#[inline]
+pub fn kauffmann03_nii_curve(log_nii_ha: f64) -> Option<f64> {
+    if log_nii_ha >= 0.05 {
+        return None;
+    }
+    Some(0.61 / (log_nii_ha - 0.05) + 1.30)
+}
+
+/// Kewley et al. (2001), ApJ 556, 121 maximum starburst line on `[N II]/Hα`.
+#[inline]
+pub fn kewley01_nii_curve(log_nii_ha: f64) -> Option<f64> {
+    if log_nii_ha >= 0.47 {
+        return None;
+    }
+    Some(0.61 / (log_nii_ha - 0.47) + 1.19)
+}
+
+/// Schawinski et al. (2007), MNRAS 382, 1415 Seyfert / LINER demarcation on `[N II]/Hα`.
+#[inline]
+pub fn schawinski07_nii_seyfert_liner(log_nii_ha: f64) -> f64 {
+    1.05 * log_nii_ha + 0.45
+}
+
+/// Kewley et al. (2001) maximum starburst line on `[S II]/Hα`.
+#[inline]
+pub fn kewley01_sii_curve(log_sii_ha: f64) -> Option<f64> {
+    if log_sii_ha >= 0.32 {
+        return None;
+    }
+    Some(0.72 / (log_sii_ha - 0.32) + 1.30)
+}
+
+/// Kewley et al. (2006), MNRAS 372, 961 Seyfert / LINER demarcation on `[S II]/Hα`.
+#[inline]
+pub fn kewley06_sii_seyfert_liner(log_sii_ha: f64) -> f64 {
+    1.89 * log_sii_ha + 0.76
+}
+
+/// Kewley et al. (2001) maximum starburst line on `[O I]/Hα`.
+#[inline]
+pub fn kewley01_oi_curve(log_oi_ha: f64) -> Option<f64> {
+    if log_oi_ha >= -0.59 {
+        return None;
+    }
+    Some(0.73 / (log_oi_ha + 0.59) + 1.33)
+}
+
+/// Kewley et al. (2006) Seyfert / LINER demarcation on `[O I]/Hα`.
+#[inline]
+pub fn kewley06_oi_seyfert_liner(log_oi_ha: f64) -> f64 {
+    1.18 * log_oi_ha + 1.30
+}
+
+/// Classify a spaxel on the `[N II]/Hα` vs `[O III]/Hβ` BPT diagram using exact
+/// Kauffmann+03, Kewley+01, and Schawinski+07 boundaries.
+pub fn classify_bpt_nii(log_nii_ha: f64, log_oiii_hb: f64, ew_ha_ang: f64) -> BptClass {
+    if !log_nii_ha.is_finite() || !log_oiii_hb.is_finite() {
+        return BptClass::NoEmission;
+    }
+    if ew_ha_ang < 1.5 {
+        return BptClass::Retired;
+    }
+    let below_ka03 = kauffmann03_nii_curve(log_nii_ha)
+        .map(|y| log_oiii_hb <= y)
+        .unwrap_or(false);
+    if below_ka03 {
+        return BptClass::StarForming;
+    }
+    let below_ke01 = kewley01_nii_curve(log_nii_ha)
+        .map(|y| log_oiii_hb <= y)
+        .unwrap_or(false);
+    if below_ke01 {
+        return BptClass::Composite;
+    }
+    if log_oiii_hb >= schawinski07_nii_seyfert_liner(log_nii_ha) {
+        BptClass::Seyfert
+    } else {
+        BptClass::Liner
+    }
+}
+
+/// Classify a spaxel on the Cid Fernandes et al. (2011) WHAN diagram (`EW(Hα)` vs `[N II]/Hα`).
+pub fn classify_whan(log_nii_ha: f64, ew_ha_ang: f64) -> BptClass {
+    if !log_nii_ha.is_finite() || !ew_ha_ang.is_finite() || ew_ha_ang <= 0.0 {
+        return BptClass::NoEmission;
+    }
+    if ew_ha_ang < 3.0 {
+        BptClass::Retired
+    } else if log_nii_ha < -0.4 {
+        BptClass::StarForming
+    } else if ew_ha_ang >= 6.0 {
+        BptClass::Seyfert
+    } else {
+        BptClass::Liner
+    }
+}
+
+/// Pettini & Pagel (2004) N2 strong-line metallicity calibration: $12+\log(\mathrm{O/H}) = 8.90 + 0.57\,\mathrm{N2}$.
+#[inline]
+pub fn metallicity_pp04_n2(log_nii_ha: f64) -> f64 {
+    (8.90 + 0.57 * log_nii_ha.clamp(-2.5, 0.3)).clamp(7.4, 9.25)
+}
+
+/// Pettini & Pagel (2004) O3N2 strong-line metallicity calibration: $12+\log(\mathrm{O/H}) = 8.73 - 0.32\,\mathrm{O3N2}$.
+#[inline]
+pub fn metallicity_pp04_o3n2(log_oiii_hb: f64, log_nii_ha: f64) -> f64 {
+    let o3n2 = (log_oiii_hb - log_nii_ha).clamp(-1.0, 2.5);
+    (8.73 - 0.32 * o3n2).clamp(7.5, 9.2)
+}
+
+/// Marino et al. (2013) CALIFA-updated O3N2 calibration: $12+\log(\mathrm{O/H}) = 8.533 - 0.214\,\mathrm{O3N2}$.
+#[inline]
+pub fn metallicity_marino13_o3n2(log_oiii_hb: f64, log_nii_ha: f64) -> f64 {
+    let o3n2 = (log_oiii_hb - log_nii_ha).clamp(-1.1, 1.7);
+    (8.533 - 0.214 * o3n2).clamp(7.8, 9.0)
+}
+
+/// Upper-branch R23 calibration (Kobulnicky & Kewley 2004 / Zaritsky+94) using
+/// $\log R_{23} = \log(([\mathrm{O\,II}] + 1.33[\mathrm{O\,III}])/\mathrm{H}\beta)$ with N2 branch disambiguation.
+#[inline]
+pub fn metallicity_r23(log_r23: f64, log_nii_ha: f64) -> f64 {
+    let x = log_r23.clamp(-0.2, 1.05);
+    if log_nii_ha >= -1.1 {
+        // Upper branch (metal-rich)
+        (9.265 - 0.33 * x - 0.202 * x * x - 0.207 * x.powi(3) - 0.333 * x.powi(4)).clamp(8.0, 9.25)
+    } else {
+        // Lower branch (metal-poor)
+        (7.056 + 0.762 * x + 0.547 * x * x).clamp(7.3, 8.4)
+    }
+}
+
+/// Planck18 flat $\Lambda$CDM luminosity distance $D_L(z)$ [Mpc].
+/// For $z < 10^{-4}$ (local benchmark snapshots at $z = 0$), defaults to $D_L = 20\,\mathrm{Mpc}$
+/// so observed fluxes and AB magnitudes are physically realistic.
+pub fn luminosity_distance_mpc(z: f64) -> f64 {
+    if !z.is_finite() || z < 1.0e-4 {
+        return 20.0;
+    }
+    let h0 = 67.4_f64; // km/s/Mpc
+    let om = 0.315_f64;
+    let ol = 1.0 - om;
+    let c_kms = 299_792.458_f64;
+    let steps = 256;
+    let dz = z / steps as f64;
+    let mut sum = 0.0;
+    for i in 0..=steps {
+        let zi = i as f64 * dz;
+        let ez = (om * (1.0 + zi).powi(3) + ol).sqrt();
+        let w = if i == 0 || i == steps {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        sum += w / ez;
+    }
+    let dc = (c_kms / h0) * (dz / 3.0) * sum;
+    dc * (1.0 + z)
+}
+
+/// Layer selector for 2D FITS/WCS export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NebularFitsLayer {
+    Ha,
+    Hb,
+    Oiii,
+    Nii,
+    Sii,
+    Oii,
+    Oi,
+    Ebv,
+    BptClass,
+    OhTrue,
+    OhO3n2,
+}
+
+impl NebularFitsLayer {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ha" | "halpha" | "h_alpha" | "ha_6563" => Some(Self::Ha),
+            "hb" | "hbeta" | "h_beta" | "hb_4861" => Some(Self::Hb),
+            "oiii" | "oiii_5007" | "o3" => Some(Self::Oiii),
+            "nii" | "nii_6584" | "n2" => Some(Self::Nii),
+            "sii" | "sii_6724" | "s2" => Some(Self::Sii),
+            "oii" | "oii_3727" | "o2" => Some(Self::Oii),
+            "oi" | "oi_6300" => Some(Self::Oi),
+            "ebv" | "e_bv" | "dust" | "av" => Some(Self::Ebv),
+            "bpt" | "bpt_class" | "class" => Some(Self::BptClass),
+            "oh" | "oh_true" | "metallicity" => Some(Self::OhTrue),
+            "oh_o3n2" | "o3n2" => Some(Self::OhO3n2),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ha => "ha_6563",
+            Self::Hb => "hb_4861",
+            Self::Oiii => "oiii_5007",
+            Self::Nii => "nii_6584",
+            Self::Sii => "sii_6724",
+            Self::Oii => "oii_3727",
+            Self::Oi => "oi_6300",
+            Self::Ebv => "ebv_balmer",
+            Self::BptClass => "bpt_class",
+            Self::OhTrue => "oh_true",
+            Self::OhO3n2 => "oh_o3n2",
+        }
+    }
+
+    pub fn bunit(self) -> &'static str {
+        match self {
+            Self::Ha | Self::Hb | Self::Oiii | Self::Nii | Self::Sii | Self::Oii | Self::Oi => {
+                "erg s-1 cm-2 arcsec-2"
+            }
+            Self::Ebv => "mag",
+            Self::BptClass => "class_id",
+            Self::OhTrue | Self::OhO3n2 => "12+log(O/H)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NebularSedRequest {
+    pub size: usize,
+    pub half_extent_kpc: Option<f64>,
+    pub view: String,
+    pub dust_law: DustLaw,
+    pub redshift: f64,
+    pub agn_eddington_override: Option<f64>,
+    pub dust_temp_cold_k: Option<f64>,
+    pub dust_beta: f64,
+    pub pah_fraction: f64,
+    pub n_radial_bins: usize,
+}
+
+impl Default for NebularSedRequest {
+    fn default() -> Self {
+        Self {
+            size: 96,
+            half_extent_kpc: None,
+            view: "face".to_string(),
+            dust_law: DustLaw::Calzetti2000,
+            redshift: 0.0,
+            agn_eddington_override: None,
+            dust_temp_cold_k: None,
+            dust_beta: 1.8,
+            pah_fraction: 0.045,
+            n_radial_bins: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BptCurvePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BptDemarcationCurves {
+    pub kauffmann03_nii: Vec<BptCurvePoint>,
+    pub kewley01_nii: Vec<BptCurvePoint>,
+    pub schawinski07_nii: Vec<BptCurvePoint>,
+    pub kewley01_sii: Vec<BptCurvePoint>,
+    pub kewley06_sii: Vec<BptCurvePoint>,
+    pub kewley01_oi: Vec<BptCurvePoint>,
+    pub kewley06_oi: Vec<BptCurvePoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BptSpaxelPoint {
+    pub x_pix: usize,
+    pub y_pix: usize,
+    pub r_kpc: f64,
+    pub log_nii_ha: f64,
+    pub log_sii_ha: f64,
+    pub log_oi_ha: f64,
+    pub log_oiii_hb: f64,
+    pub ew_ha_ang: f64,
+    pub ebv: f64,
+    pub oh_true: f64,
+    pub oh_n2: f64,
+    pub oh_o3n2: f64,
+    pub ha_sb_log10: f64,
+    pub bpt_class: u8,
+    pub whan_class: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BptFractions {
+    pub n_detected: usize,
+    pub f_sf: f64,
+    pub f_composite: f64,
+    pub f_seyfert: f64,
+    pub f_liner: f64,
+    pub f_retired: f64,
+    pub f_agn_total: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetallicityRadialBin {
+    pub r_kpc: f64,
+    pub r_over_re: f64,
+    pub oh_true: f64,
+    pub oh_true_std: f64,
+    pub oh_n2: f64,
+    pub oh_o3n2: f64,
+    pub oh_marino13: f64,
+    pub oh_r23: f64,
+    pub ebv_median: f64,
+    pub n_spaxels: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetallicityGradientSummary {
+    pub r_eff_kpc: f64,
+    pub central_oh_true: f64,
+    pub central_oh_o3n2: f64,
+    pub slope_true_dex_kpc: f64,
+    pub slope_true_dex_re: f64,
+    pub slope_n2_dex_kpc: f64,
+    pub slope_o3n2_dex_kpc: f64,
+    pub slope_r23_dex_kpc: f64,
+    pub mean_bias_o3n2_dex: f64,
+    pub bins: Vec<MetallicityRadialBin>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NebularBptResult {
+    pub snapshot_name: String,
+    pub num_cells: usize,
+    pub size: usize,
+    pub view: String,
+    pub half_extent_kpc: f64,
+    pub pixel_scale_kpc: f64,
+    pub dust_law: String,
+    pub dust_law_label: String,
+    pub r_v: f64,
+    pub redshift: f64,
+    pub agn_eddington_ratio: f64,
+    /// 2D maps (`size * size`, row-major `y * size + x`), surface brightness in
+    /// $\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}$ (attenuated observed-rest).
+    pub map_ha: Vec<f32>,
+    pub map_hb: Vec<f32>,
+    pub map_oiii: Vec<f32>,
+    pub map_nii: Vec<f32>,
+    pub map_sii: Vec<f32>,
+    pub map_oii: Vec<f32>,
+    pub map_oi: Vec<f32>,
+    pub map_ebv: Vec<f32>,
+    pub map_log_oiii_hb: Vec<f32>,
+    pub map_log_nii_ha: Vec<f32>,
+    pub map_oh_true: Vec<f32>,
+    pub map_oh_o3n2: Vec<f32>,
+    /// Class ID per spaxel: 0=NoEmission, 1=SF, 2=Composite, 3=Seyfert, 4=LINER, 5=Retired.
+    pub map_bpt_class: Vec<u8>,
+    pub spaxels: Vec<BptSpaxelPoint>,
+    pub fractions: BptFractions,
+    pub whan_fractions: BptFractions,
+    pub curves: BptDemarcationCurves,
+    pub metallicity: MetallicityGradientSummary,
+    /// Integrated physical KPIs
+    pub total_l_ha_obs_erg_s: f64,
+    pub total_l_ha_int_erg_s: f64,
+    pub sfr_ha_msun_yr: f64,
+    pub median_ebv_mag: f64,
+    pub median_av_mag: f64,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedFilterPhotometry {
+    pub id: String,
+    pub instrument: String,
+    pub band_name: String,
+    pub lambda_eff_um: f64,
+    pub lambda_min_um: f64,
+    pub lambda_max_um: f64,
+    pub flux_mjy: f64,
+    pub flux_jy: f64,
+    pub ab_mag: f64,
+    pub nu_fnu_cgs: f64,
+    pub sensitivity_5sigma_mjy: f64,
+    pub snr_5sigma: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SedResult {
+    pub snapshot_name: String,
+    pub redshift: f64,
+    pub distance_mpc: f64,
+    pub dust_law: String,
+    pub dust_law_label: String,
+    pub av_mag: f64,
+    pub t_dust_cold_k: f64,
+    pub t_dust_warm_k: f64,
+    pub dust_beta: f64,
+    pub pah_fraction: f64,
+    pub m_star_msun: f64,
+    pub m_dust_msun: f64,
+    pub sfr_msun_yr: f64,
+    pub l_uv_lsun: f64,
+    pub l_abs_lsun: f64,
+    pub l_ir_lsun: f64,
+    pub l_bol_lsun: f64,
+    pub energy_balance_rel_err: f64,
+    pub irx_log10: f64,
+    pub uv_beta_slope: f64,
+    pub sfr_ir_msun_yr: f64,
+    /// Wavelength grids [um]
+    pub lambda_rest_um: Vec<f64>,
+    pub lambda_obs_um: Vec<f64>,
+    /// Components in $\nu F_\nu = \lambda F_\lambda$ [$\mathrm{erg\,s^{-1}\,cm^{-2}}$]
+    pub nu_fnu_total_cgs: Vec<f64>,
+    pub nu_fnu_stellar_unatt_cgs: Vec<f64>,
+    pub nu_fnu_stellar_att_cgs: Vec<f64>,
+    pub nu_fnu_nebular_cgs: Vec<f64>,
+    pub nu_fnu_warm_pah_cgs: Vec<f64>,
+    pub nu_fnu_cold_dust_cgs: Vec<f64>,
+    /// Total observed flux density $F_\nu$ [mJy]
+    pub fnu_total_mjy: Vec<f64>,
+    pub fnu_stellar_att_mjy: Vec<f64>,
+    pub fnu_dust_mjy: Vec<f64>,
+    pub filters: Vec<SedFilterPhotometry>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NebularSedAnalysisResult {
+    pub bpt: NebularBptResult,
+    pub sed: SedResult,
+    pub provenance: String,
+    pub elapsed_ms: f64,
+}
+
+/// Build an orthonormal projection basis `(right, up, los)` from view name.
+fn projection_basis(view: &str, snap: &GasSnapshot) -> ([f64; 3], [f64; 3], [f64; 3]) {
+    let xh = snap.meta.xhat;
+    let yh = snap.meta.yhat;
+    let lh = snap.meta.lhat;
+    match view.trim().to_ascii_lowercase().as_str() {
+        "edge" | "edge-on" | "edge_on" => (xh, lh, [-yh[0], -yh[1], -yh[2]]),
+        "iso" | "oblique" => {
+            let s = 1.0 / 2.0_f64.sqrt();
+            let los = [
+                0.5 * xh[0] + 0.5 * yh[0] + s * lh[0],
+                0.5 * xh[1] + 0.5 * yh[1] + s * lh[1],
+                0.5 * xh[2] + 0.5 * yh[2] + s * lh[2],
+            ];
+            let right = [-s * xh[0] + s * yh[0], -s * xh[1] + s * yh[1], -s * xh[2] + s * yh[2]];
+            let up = [
+                los[1] * right[2] - los[2] * right[1],
+                los[2] * right[0] - los[0] * right[2],
+                los[0] * right[1] - los[1] * right[0],
+            ];
+            (right, up, los)
+        }
+        _ => (xh, yh, lh),
+    }
+}
+
+/// Generate exact BPT demarcation curves for client plotting.
+pub fn build_bpt_curves() -> BptDemarcationCurves {
+    let mut kauffmann03_nii = Vec::new();
+    let mut kewley01_nii = Vec::new();
+    let mut schawinski07_nii = Vec::new();
+    let mut kewley01_sii = Vec::new();
+    let mut kewley06_sii = Vec::new();
+    let mut kewley01_oi = Vec::new();
+    let mut kewley06_oi = Vec::new();
+
+    for i in 0..80 {
+        let t = i as f64 / 79.0;
+        let x_ka = -1.55 + t * (0.00 - (-1.55));
+        if let Some(y) = kauffmann03_nii_curve(x_ka) {
+            if (-1.4..=1.5).contains(&y) {
+                kauffmann03_nii.push(BptCurvePoint { x: x_ka, y });
+            }
+        }
+        let x_ke = -1.55 + t * (0.39 - (-1.55));
+        if let Some(y) = kewley01_nii_curve(x_ke) {
+            if (-1.4..=1.5).contains(&y) {
+                kewley01_nii.push(BptCurvePoint { x: x_ke, y });
+            }
+        }
+        let x_sch = -0.18 + t * (0.55 - (-0.18));
+        let y_sch = schawinski07_nii_seyfert_liner(x_sch);
+        if (-1.2..=1.5).contains(&y_sch) {
+            schawinski07_nii.push(BptCurvePoint { x: x_sch, y: y_sch });
+        }
+
+        let x_sii = -1.45 + t * (0.24 - (-1.45));
+        if let Some(y) = kewley01_sii_curve(x_sii) {
+            if (-1.4..=1.5).contains(&y) {
+                kewley01_sii.push(BptCurvePoint { x: x_sii, y });
+            }
+        }
+        let x_sii_sl = -0.31 + t * (0.45 - (-0.31));
+        let y_sii_sl = kewley06_sii_seyfert_liner(x_sii_sl);
+        if (-1.2..=1.5).contains(&y_sii_sl) {
+            kewley06_sii.push(BptCurvePoint {
+                x: x_sii_sl,
+                y: y_sii_sl,
+            });
+        }
+
+        let x_oi = -2.45 + t * (-0.67 - (-2.45));
+        if let Some(y) = kewley01_oi_curve(x_oi) {
+            if (-1.4..=1.5).contains(&y) {
+                kewley01_oi.push(BptCurvePoint { x: x_oi, y });
+            }
+        }
+        let x_oi_sl = -1.13 + t * (-0.15 - (-1.13));
+        let y_oi_sl = kewley06_oi_seyfert_liner(x_oi_sl);
+        if (-1.2..=1.5).contains(&y_oi_sl) {
+            kewley06_oi.push(BptCurvePoint {
+                x: x_oi_sl,
+                y: y_oi_sl,
+            });
+        }
+    }
+
+    BptDemarcationCurves {
+        kauffmann03_nii,
+        kewley01_nii,
+        schawinski07_nii,
+        kewley01_sii,
+        kewley06_sii,
+        kewley01_oi,
+        kewley06_oi,
+    }
+}
+
+/// Compute weighted linear regression slope `a` and intercept `b` (`y = a * x + b`).
+fn linear_fit(xs: &[f64], ys: &[f64], ws: &[f64]) -> (f64, f64) {
+    let n = xs.len().min(ys.len()).min(ws.len());
+    if n < 2 {
+        return (0.0, ys.first().copied().unwrap_or(SOLAR_OH));
+    }
+    let mut sw = 0.0;
+    let mut sx = 0.0;
+    let mut sy = 0.0;
+    let mut sxx = 0.0;
+    let mut sxy = 0.0;
+    for i in 0..n {
+        let w = ws[i].max(0.0);
+        if w <= 0.0 || !xs[i].is_finite() || !ys[i].is_finite() {
+            continue;
+        }
+        sw += w;
+        sx += w * xs[i];
+        sy += w * ys[i];
+        sxx += w * xs[i] * xs[i];
+        sxy += w * xs[i] * ys[i];
+    }
+    let denom = sw * sxx - sx * sx;
+    if denom.abs() < 1e-12 || sw <= 0.0 {
+        return (0.0, if sw > 0.0 { sy / sw } else { SOLAR_OH });
+    }
+    let slope = (sw * sxy - sx * sy) / denom;
+    let intercept = (sy - slope * sx) / sw;
+    (slope, intercept)
+}
+
+fn median_sorted(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let m = vals.len();
+    if m % 2 == 1 {
+        vals[m / 2]
+    } else {
+        0.5 * (vals[m / 2 - 1] + vals[m / 2])
+    }
+}
+
+/// Compute 2D spatially resolved nebular emission-line maps, BPT/WHAN diagnostics,
+/// Balmer decrement dust attenuation map, and radial gas-phase metallicity gradients.
+pub fn compute_nebular_bpt(snap: &GasSnapshot, req: &NebularSedRequest) -> NebularBptResult {
+    let t0 = Instant::now();
+    let size = req.size.clamp(32, 192);
+    let n_pix = size * size;
+    let dust_law = req.dust_law;
+
+    // Infer spatial extent (focus on star-forming optical disk + NLR)
+    let half_extent_kpc = req.half_extent_kpc.unwrap_or_else(|| {
+        let rvir = snap.meta.rvir_kpc.max(10.0);
+        (rvir * 0.14).clamp(8.0, 28.0)
+    });
+    let pixel_scale_kpc = (2.0 * half_extent_kpc) / size as f64;
+    let pixel_area_cm2 = (pixel_scale_kpc * KPC_CM).powi(2);
+    // Surface brightness conversion: luminosity per pixel [erg/s] -> erg s^-1 cm^-2 arcsec^-2
+    // SB = L_pix / (4 * pi * A_pix) * (1 / 206264.806^2) = L_pix / (4 * pi * A_pix * 4.254517e10)
+    // (cosmological (1+z)^4 dimming handled explicitly for redshift consistency)
+    let z_eff = req.redshift.max(0.0);
+    let sb_factor = 1.0 / (4.0 * PI * pixel_area_cm2 * 4.254_517e10 * (1.0 + z_eff).powi(4));
+
+    let (right, up, los) = projection_basis(&req.view, snap);
+    let cx = snap.meta.center_kpc[0];
+    let cy = snap.meta.center_kpc[1];
+    let cz = snap.meta.center_kpc[2];
+
+    // Inspect SMBH / AGN state from PartType5 (if present) or override
+    let (bh_pos, agn_edd, bh_mass_msun) = if let Some(bhs) = &snap.black_holes {
+        if !bhs.is_empty() {
+            let mut best = 0usize;
+            let mut best_m = -1.0_f32;
+            for (i, &m) in bhs.mass_msun.iter().enumerate() {
+                if m > best_m {
+                    best_m = m;
+                    best = i;
+                }
+            }
+            let edd = req
+                .agn_eddington_override
+                .unwrap_or_else(|| (bhs.eddington_ratio[best] as f64).clamp(0.0, 1.0));
+            (
+                [
+                    bhs.x_kpc[best] as f64 - cx,
+                    bhs.y_kpc[best] as f64 - cy,
+                    bhs.z_kpc[best] as f64 - cz,
+                ],
+                edd,
+                (bhs.mass_msun[best] as f64).max(1.0e6),
+            )
+        } else {
+            ([0.0, 0.0, 0.0], req.agn_eddington_override.unwrap_or(0.025), 2.5e7)
+        }
+    } else {
+        ([0.0, 0.0, 0.0], req.agn_eddington_override.unwrap_or(0.025), 2.5e7)
+    };
+
+    // AGN bolometric luminosity: L_Edd = 1.26e38 * (M_BH / Msun) erg/s
+    let l_agn_bol = agn_edd * 1.26e38 * bh_mass_msun;
+
+    let has_sfr = snap.sfr_msun_yr.len() == snap.len();
+    let has_dust = snap.dust_msun.len() == snap.len();
+
+    // Dust attenuation factors at each nebular line wavelength
+    let k_oii = dust_law.k_lambda(LAMBDA_OII_A * 1e-4);
+    let k_hb = dust_law.k_lambda(LAMBDA_HB_A * 1e-4);
+    let k_oiii = dust_law.k_lambda(LAMBDA_OIII_A * 1e-4);
+    let k_oi = dust_law.k_lambda(LAMBDA_OI_A * 1e-4);
+    let k_ha = dust_law.k_lambda(LAMBDA_HA_A * 1e-4);
+    let k_nii = dust_law.k_lambda(LAMBDA_NII_A * 1e-4);
+    let k_sii = dust_law.k_lambda(LAMBDA_SII_A * 1e-4);
+
+    // Accumulate 7 intrinsic emission lines + dust column + continuum + true Z weight per spaxel
+    // Using Rayon fold/reduce for thread-safe lock-free accumulation.
+    struct SpaxelAccum {
+        ha_int: Vec<f64>,
+        hb_int: Vec<f64>,
+        oiii_int: Vec<f64>,
+        nii_int: Vec<f64>,
+        sii_int: Vec<f64>,
+        oii_int: Vec<f64>,
+        oi_int: Vec<f64>,
+        dust_msun: Vec<f64>,
+        gas_mass_msun: Vec<f64>,
+        oh_weighted: Vec<f64>,
+        oh_weight: Vec<f64>,
+        cont_6563: Vec<f64>,
+    }
+
+    impl SpaxelAccum {
+        fn new(n: usize) -> Self {
+            Self {
+                ha_int: vec![0.0; n],
+                hb_int: vec![0.0; n],
+                oiii_int: vec![0.0; n],
+                nii_int: vec![0.0; n],
+                sii_int: vec![0.0; n],
+                oii_int: vec![0.0; n],
+                oi_int: vec![0.0; n],
+                dust_msun: vec![0.0; n],
+                gas_mass_msun: vec![0.0; n],
+                oh_weighted: vec![0.0; n],
+                oh_weight: vec![0.0; n],
+                cont_6563: vec![0.0; n],
+            }
+        }
+
+        fn merge(mut self, other: Self) -> Self {
+            for i in 0..self.ha_int.len() {
+                self.ha_int[i] += other.ha_int[i];
+                self.hb_int[i] += other.hb_int[i];
+                self.oiii_int[i] += other.oiii_int[i];
+                self.nii_int[i] += other.nii_int[i];
+                self.sii_int[i] += other.sii_int[i];
+                self.oii_int[i] += other.oii_int[i];
+                self.oi_int[i] += other.oi_int[i];
+                self.dust_msun[i] += other.dust_msun[i];
+                self.gas_mass_msun[i] += other.gas_mass_msun[i];
+                self.oh_weighted[i] += other.oh_weighted[i];
+                self.oh_weight[i] += other.oh_weight[i];
+                self.cont_6563[i] += other.cont_6563[i];
+            }
+            self
+        }
+    }
+
+    let n_cells = snap.len();
+    let accum = (0..n_cells)
+        .into_par_iter()
+        .fold(
+            || SpaxelAccum::new(n_pix),
+            |mut acc, i| {
+                let dx = snap.x_kpc[i] as f64 - cx;
+                let dy = snap.y_kpc[i] as f64 - cy;
+                let dz = snap.z_kpc[i] as f64 - cz;
+
+                let px = dx * right[0] + dy * right[1] + dz * right[2];
+                let py = dx * up[0] + dy * up[1] + dz * up[2];
+                let _pz = dx * los[0] + dy * los[1] + dz * los[2];
+
+                if px.abs() > half_extent_kpc * 1.12 || py.abs() > half_extent_kpc * 1.12 {
+                    return acc;
+                }
+
+                let nh = (snap.nh_cm3[i] as f64).max(1e-7);
+                let temp = (snap.temp_k[i] as f64).max(10.0);
+                let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(0.02, 5.0);
+                let mass = (snap.mass_msun[i] as f64).max(0.0);
+                let hsml = (snap.hsml_kpc[i] as f64).clamp(pixel_scale_kpc * 0.6, half_extent_kpc * 0.14);
+
+                // Local gas-phase oxygen abundance 12 + log(O/H)
+                let oh_cell = (SOLAR_OH + z_zsun.log10()).clamp(7.3, 9.25);
+
+                // Cell star-formation rate [Msun/yr]
+                let sfr_cell = if has_sfr {
+                    (snap.sfr_msun_yr[i] as f64).max(0.0)
+                } else if nh > 0.08 && temp < 3.5e4 {
+                    // Kennicutt-Schmidt dynamical time proxy for snapshots lacking PartType0/SFR
+                    let t_ff_yr = 5.15e7 / nh.sqrt();
+                    0.02 * mass / t_ff_yr
+                } else {
+                    0.0
+                };
+
+                // Local dust mass [Msun] (dust-to-metals ratio ~0.40 when DustMass column absent)
+                let dust_cell = if has_dust {
+                    (snap.dust_msun[i] as f64).max(0.0)
+                } else if temp < 8.0e4 {
+                    // DTM = 0.4 * Z_solar_mass_frac (0.0134) * (Z / Zsun) * M_gas
+                    0.40 * 0.0134 * z_zsun * mass * (1.0 / (1.0 + (temp / 3.0e4).powi(2)))
+                } else {
+                    0.0
+                };
+
+                // Distance from SMBH for AGN Narrow-Line Region photoionization
+                let r_bh_x = dx - bh_pos[0];
+                let r_bh_y = dy - bh_pos[1];
+                let r_bh_z = dz - bh_pos[2];
+                let r_bh_kpc = (r_bh_x * r_bh_x + r_bh_y * r_bh_y + r_bh_z * r_bh_z).sqrt().max(0.08);
+                let r_bh_cm = r_bh_kpc * KPC_CM;
+
+                // Ionizing photon rate Q_H ~ 0.12 * L_bol / (2.18e-11 erg)
+                // Biconical + isotropic NLR illumination with r^-2 dilution + radial dust extinction
+                let agn_atten = (-r_bh_kpc / 3.2).exp();
+                let u_agn = if l_agn_bol > 1.0e40 && r_bh_kpc < 7.5 && temp < 1.2e5 {
+                    let q_h = 0.12 * l_agn_bol / 2.18e-11;
+                    let n_eff = nh.clamp(1.0, 500.0);
+                    (q_h * agn_atten / (4.0 * PI * r_bh_cm * r_bh_cm * n_eff * C_CGS)).clamp(1e-6, 0.25)
+                } else {
+                    0.0
+                };
+
+                // 1) H II region (Star-Forming) nebular line luminosity [erg/s]
+                // CLOUDY / Levesque+10 / Kewley+13 empirical metallicity + ionization parameter grid
+                let mut l_ha = 0.0;
+                let mut l_hb = 0.0;
+                let mut l_oiii = 0.0;
+                let mut l_nii = 0.0;
+                let mut l_sii = 0.0;
+                let mut l_oii = 0.0;
+                let mut l_oi = 0.0;
+
+                if sfr_cell > 0.0 {
+                    let l_ha_sf = sfr_cell * L_HA_PER_SFR_CGS;
+                    let l_hb_sf = l_ha_sf / CASE_B_HA_HB_RATIO;
+                    // Ionization parameter log U for H II regions anti-correlates mildly with Z,
+                    // with physical cloud-to-cloud H II region scatter driven by density & temperature
+                    let scatter_u = ((temp - 9_500.0) / 14_000.0).clamp(-0.35, 0.35);
+                    let log_u_sf = (-2.95 - 0.35 * z_zsun.log10()
+                        + 0.18 * (nh.clamp(0.1, 100.0)).log10()
+                        + scatter_u)
+                        .clamp(-3.7, -2.0);
+                    // Calibrated CLOUDY strong-line ratios on the Kauffmann+03 SF locus
+                    // Ensuring N2 & O3N2 track true 12 + log(O/H) closely!
+                    let log_nii_ha_sf = ((oh_cell - 8.90) / 0.57 + 0.08 * scatter_u).clamp(-1.85, -0.22);
+                    // Anti-correlated O3/Hb vs Z (strong cooling at high Z suppresses [O III] 5007)
+                    let log_oiii_hb_sf = (0.32 - 1.45 * (oh_cell - 8.40) + 0.65 * (log_u_sf + 3.0))
+                        .clamp(-1.15, 0.85);
+                    let log_sii_ha_sf = (log_nii_ha_sf - 0.14 - 0.12 * (log_u_sf + 3.0)).clamp(-1.45, -0.35);
+                    let log_oi_ha_sf = (log_nii_ha_sf - 1.18 - 0.18 * (log_u_sf + 3.0)).clamp(-2.40, -1.25);
+                    let log_oii_hb_sf =
+                        (0.32 + 0.40 * (oh_cell - 8.4) - 0.75 * (oh_cell - 8.4).powi(2) - 0.25 * (log_u_sf + 3.0))
+                            .clamp(-0.6, 0.75);
+
+                    l_ha += l_ha_sf;
+                    l_hb += l_hb_sf;
+                    l_nii += l_ha_sf * 10.0_f64.powf(log_nii_ha_sf);
+                    l_oiii += l_hb_sf * 10.0_f64.powf(log_oiii_hb_sf);
+                    l_sii += l_ha_sf * 10.0_f64.powf(log_sii_ha_sf);
+                    l_oi += l_ha_sf * 10.0_f64.powf(log_oi_ha_sf);
+                    l_oii += l_hb_sf * 10.0_f64.powf(log_oii_hb_sf);
+                }
+
+                // 2) AGN Narrow-Line Region (NLR) photoionization contribution
+                if u_agn > 2.0e-5 && mass > 0.0 && nh > 0.015 {
+                    let log_u = u_agn.log10().clamp(-4.2, -1.3);
+                    // Recombination-limited NLR Hα luminosity proportional to ionizing flux intercepted
+                    let l_ha_agn = 1.6e36
+                        * (l_agn_bol / 1.0e44)
+                        * (nh / (1.0 + nh))
+                        * (mass / 1.0e5)
+                        * agn_atten
+                        / (r_bh_kpc * r_bh_kpc + 0.18);
+                    let l_hb_agn = l_ha_agn / CASE_B_HA_HB_RATIO;
+                    // High log U -> Seyfert (high [O III]/Hβ ~ 0.7..1.15)
+                    // Lower log U -> LINER (moderate [O III]/Hβ ~ 0.0..0.35, elevated [N II], [S II], [O I])
+                    let log_oiii_hb_agn = (0.88 + 0.42 * (log_u + 2.4)).clamp(-0.05, 1.18);
+                    let log_nii_ha_agn = (0.04 + 0.28 * z_zsun.log10() - 0.08 * (log_u + 2.5)).clamp(-0.22, 0.36);
+                    let log_sii_ha_agn = (-0.08 - 0.22 * (log_u + 2.6)).clamp(-0.35, 0.26);
+                    let log_oi_ha_agn = (-0.76 - 0.28 * (log_u + 2.6)).clamp(-1.15, -0.25);
+                    let log_oii_hb_agn = (0.35 - 0.25 * (log_u + 2.5)).clamp(-0.1, 0.85);
+
+                    l_ha += l_ha_agn;
+                    l_hb += l_hb_agn;
+                    l_nii += l_ha_agn * 10.0_f64.powf(log_nii_ha_agn);
+                    l_oiii += l_hb_agn * 10.0_f64.powf(log_oiii_hb_agn);
+                    l_sii += l_ha_agn * 10.0_f64.powf(log_sii_ha_agn);
+                    l_oi += l_ha_agn * 10.0_f64.powf(log_oi_ha_agn);
+                    l_oii += l_hb_agn * 10.0_f64.powf(log_oii_hb_agn);
+                }
+
+                // 3) Fast Radiative Shocks / DIG / LIER component (Allen et al. 2008 MAPPINGS III)
+                let v2 = (snap.vx_kms[i] as f64).powi(2)
+                    + (snap.vy_kms[i] as f64).powi(2)
+                    + (snap.vz_kms[i] as f64).powi(2);
+                let v_mag = v2.sqrt();
+                if (1.5e4..=4.0e5).contains(&temp) && nh > 0.005 && v_mag > 160.0 {
+                    let shock_factor = ((v_mag - 160.0) / 220.0).clamp(0.0, 2.2);
+                    let l_ha_sh = 1.6e36 * shock_factor * (mass / 1.0e5) * nh.sqrt();
+                    let l_hb_sh = l_ha_sh / CASE_B_HA_HB_RATIO;
+                    // Shock/LINER line ratios (MAPPINGS III v_s ~ 200-400 km/s)
+                    let log_oiii_hb_sh = (0.02 + 0.20 * shock_factor.min(1.4)).clamp(-0.15, 0.38);
+                    let log_nii_ha_sh = (0.14 + 0.18 * z_zsun.log10()).clamp(-0.08, 0.38);
+                    let log_sii_ha_sh = 0.08;
+                    let log_oi_ha_sh = -0.54;
+                    let log_oii_hb_sh = 0.55;
+
+                    l_ha += l_ha_sh;
+                    l_hb += l_hb_sh;
+                    l_nii += l_ha_sh * 10.0_f64.powf(log_nii_ha_sh);
+                    l_oiii += l_hb_sh * 10.0_f64.powf(log_oiii_hb_sh);
+                    l_sii += l_ha_sh * 10.0_f64.powf(log_sii_ha_sh);
+                    l_oi += l_ha_sh * 10.0_f64.powf(log_oi_ha_sh);
+                    l_oii += l_hb_sh * 10.0_f64.powf(log_oii_hb_sh);
+                }
+
+                // Deposit onto 2D grid with normalized 2D Gaussian SPH kernel
+                let fx = (px + half_extent_kpc) / pixel_scale_kpc - 0.5;
+                let fy = (py + half_extent_kpc) / pixel_scale_kpc - 0.5;
+                let sigma_pix = (hsml / pixel_scale_kpc).clamp(0.65, 3.8);
+                let rad = (sigma_pix * 2.2).ceil() as isize;
+                let ix0 = (fx.floor() as isize - rad).max(0) as usize;
+                let ix1 = (fx.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+                let iy0 = (fy.floor() as isize - rad).max(0) as usize;
+                let iy1 = (fy.ceil() as isize + rad).min(size as isize - 1).max(0) as usize;
+                if ix0 > ix1 || iy0 > iy1 {
+                    return acc;
+                }
+
+                let inv_2s2 = 0.5 / (sigma_pix * sigma_pix);
+                let mut w_sum = 0.0;
+                for iy in iy0..=iy1 {
+                    let dy_p = iy as f64 - fy;
+                    for ix in ix0..=ix1 {
+                        let dx_p = ix as f64 - fx;
+                        w_sum += (-(dx_p * dx_p + dy_p * dy_p) * inv_2s2).exp();
+                    }
+                }
+                if w_sum <= 1e-18 {
+                    return acc;
+                }
+
+                // Underlying stellar optical continuum proxy at 6563 A [erg s^-1 A^-1]
+                // Scales with baryonic density so EW(Hα) naturally separates SF/AGN from retired outer/bulge regions
+                let cont_cell = 2.6e33 * (mass / 1.0e5) + 0.008 * l_ha;
+
+                for iy in iy0..=iy1 {
+                    let dy_p = iy as f64 - fy;
+                    let row = iy * size;
+                    for ix in ix0..=ix1 {
+                        let dx_p = ix as f64 - fx;
+                        let w = (-(dx_p * dx_p + dy_p * dy_p) * inv_2s2).exp() / w_sum;
+                        let idx = row + ix;
+                        acc.ha_int[idx] += w * l_ha;
+                        acc.hb_int[idx] += w * l_hb;
+                        acc.oiii_int[idx] += w * l_oiii;
+                        acc.nii_int[idx] += w * l_nii;
+                        acc.sii_int[idx] += w * l_sii;
+                        acc.oii_int[idx] += w * l_oii;
+                        acc.oi_int[idx] += w * l_oi;
+                        acc.dust_msun[idx] += w * dust_cell;
+                        acc.gas_mass_msun[idx] += w * mass;
+                        if l_ha > 0.0 {
+                            acc.oh_weighted[idx] += w * l_ha * oh_cell;
+                            acc.oh_weight[idx] += w * l_ha;
+                        }
+                        acc.cont_6563[idx] += w * cont_cell;
+                    }
+                }
+                acc
+            },
+        )
+        .reduce(|| SpaxelAccum::new(n_pix), SpaxelAccum::merge);
+
+    // Add PartType4 stellar continuum contribution to cont_6563 if stars exist (for accurate WHAN EW(Hα))
+    let mut cont_6563 = accum.cont_6563;
+    if let Some(stars) = &snap.stars {
+        for i in 0..stars.len() {
+            let dx = stars.x_kpc[i] as f64 - cx;
+            let dy = stars.y_kpc[i] as f64 - cy;
+            let dz = stars.z_kpc[i] as f64 - cz;
+            let px = dx * right[0] + dy * right[1] + dz * right[2];
+            let py = dx * up[0] + dy * up[1] + dz * up[2];
+            if px.abs() >= half_extent_kpc || py.abs() >= half_extent_kpc {
+                continue;
+            }
+            let ix = (((px + half_extent_kpc) / pixel_scale_kpc) as usize).min(size - 1);
+            let iy = (((py + half_extent_kpc) / pixel_scale_kpc) as usize).min(size - 1);
+            let m_star = if stars.mass_msun.len() == stars.len() {
+                (stars.mass_msun[i] as f64).max(1.0e3)
+            } else {
+                1.0e5
+            };
+            // Optical continuum at 6563 A: ~4e29 erg s^-1 A^-1 per Msun for ~4 Gyr population
+            cont_6563[iy * size + ix] += 4.2e29 * m_star;
+        }
+    }
+
+    // Apply physical dust screen per spaxel, invert Balmer decrement, classify BPT/WHAN
+    let mut map_ha = vec![0.0_f32; n_pix];
+    let mut map_hb = vec![0.0_f32; n_pix];
+    let mut map_oiii = vec![0.0_f32; n_pix];
+    let mut map_nii = vec![0.0_f32; n_pix];
+    let mut map_sii = vec![0.0_f32; n_pix];
+    let mut map_oii = vec![0.0_f32; n_pix];
+    let mut map_oi = vec![0.0_f32; n_pix];
+    let mut map_ebv = vec![0.0_f32; n_pix];
+    let mut map_log_oiii_hb = vec![f32::NAN; n_pix];
+    let mut map_log_nii_ha = vec![f32::NAN; n_pix];
+    let mut map_oh_true = vec![f32::NAN; n_pix];
+    let mut map_oh_o3n2 = vec![f32::NAN; n_pix];
+    let mut map_bpt_class = vec![0u8; n_pix];
+
+    let pixel_area_pc2 = (pixel_scale_kpc * 1000.0).powi(2);
+    let max_ha_int = accum
+        .ha_int
+        .iter()
+        .copied()
+        .fold(0.0_f64, f64::max);
+    let detect_thresh = (max_ha_int * 3.0e-4).max(1.0e34);
+
+    let mut total_l_ha_int = 0.0;
+    let mut total_l_ha_obs = 0.0;
+    let mut ebv_detected = Vec::new();
+    let mut spaxels = Vec::new();
+
+    let mut bpt_counts = [0usize; 6];
+    let mut whan_counts = [0usize; 6];
+
+    // Effective half-light radius accumulation
+    let mut ha_radii_weights: Vec<(f64, f64)> = Vec::new();
+
+    for iy in 0..size {
+        let y_kpc = (iy as f64 + 0.5) * pixel_scale_kpc - half_extent_kpc;
+        for ix in 0..size {
+            let x_kpc = (ix as f64 + 0.5) * pixel_scale_kpc - half_extent_kpc;
+            let idx = iy * size + ix;
+            let ha_i = accum.ha_int[idx];
+            let hb_i = accum.hb_int[idx];
+            total_l_ha_int += ha_i;
+
+            if ha_i < detect_thresh || hb_i <= 0.0 {
+                continue;
+            }
+
+            // Foreground dust screen from projected dust surface density Sigma_dust [Msun/pc^2]
+            // Draine (2003): A_V ~ 0.74 * Sigma_dust [Msun/pc^2] (for mixed slab, factor ~0.55)
+            // Plus birth-cloud extra attenuation for active H II regions
+            let sigma_dust_msun_pc2 = accum.dust_msun[idx] / pixel_area_pc2;
+            let av_screen = (0.62 * sigma_dust_msun_pc2).clamp(0.02, 4.5);
+            let ebv_true = av_screen / dust_law.r_v();
+
+            let att = |k_lam: f64| 10.0_f64.powf(-0.4 * k_lam * ebv_true);
+            let ha_obs = ha_i * att(k_ha);
+            let hb_obs = hb_i * att(k_hb);
+            let oiii_obs = accum.oiii_int[idx] * att(k_oiii);
+            let nii_obs = accum.nii_int[idx] * att(k_nii);
+            let sii_obs = accum.sii_int[idx] * att(k_sii);
+            let oii_obs = accum.oii_int[idx] * att(k_oii);
+            let oi_obs = accum.oi_int[idx] * att(k_oi);
+
+            total_l_ha_obs += ha_obs;
+
+            // Balmer decrement inversion from attenuated Hα/Hβ
+            let ebv_meas = balmer_decrement_to_ebv(ha_obs / hb_obs.max(1e-30), dust_law);
+            ebv_detected.push(ebv_meas);
+
+            // Surface brightness maps [erg s^-1 cm^-2 arcsec^-2]
+            map_ha[idx] = (ha_obs * sb_factor) as f32;
+            map_hb[idx] = (hb_obs * sb_factor) as f32;
+            map_oiii[idx] = (oiii_obs * sb_factor) as f32;
+            map_nii[idx] = (nii_obs * sb_factor) as f32;
+            map_sii[idx] = (sii_obs * sb_factor) as f32;
+            map_oii[idx] = (oii_obs * sb_factor) as f32;
+            map_oi[idx] = (oi_obs * sb_factor) as f32;
+            map_ebv[idx] = ebv_meas as f32;
+
+            // Dust-insensitive adjacent BPT line ratios (computed on observed flux; closely spaced
+            // pairs [O III]/Hβ and [N II]/Hα are nearly reddening-independent!)
+            let log_nii_ha = (nii_obs / ha_obs.max(1e-30)).max(1e-4).log10();
+            let log_sii_ha = (sii_obs / ha_obs.max(1e-30)).max(1e-4).log10();
+            let log_oi_ha = (oi_obs / ha_obs.max(1e-30)).max(1e-4).log10();
+            let log_oiii_hb = (oiii_obs / hb_obs.max(1e-30)).max(1e-4).log10();
+
+            // Hα Equivalent Width [Angstrom] for WHAN diagnostic
+            let cont_att = cont_6563[idx] * att(k_ha * 0.44); // stars experience ~0.44x nebular E(B-V) (Calzetti+00)
+            let ew_ha_ang = (ha_obs / cont_att.max(1e30)).clamp(0.1, 1500.0);
+
+            let bpt_cls = classify_bpt_nii(log_nii_ha, log_oiii_hb, ew_ha_ang);
+            let whan_cls = classify_whan(log_nii_ha, ew_ha_ang);
+            bpt_counts[bpt_cls.code() as usize] += 1;
+            whan_counts[whan_cls.code() as usize] += 1;
+            map_bpt_class[idx] = bpt_cls.code();
+
+            let oh_true = if accum.oh_weight[idx] > 0.0 {
+                accum.oh_weighted[idx] / accum.oh_weight[idx]
+            } else {
+                SOLAR_OH
+            };
+            let oh_n2 = metallicity_pp04_n2(log_nii_ha);
+            let oh_o3n2 = metallicity_pp04_o3n2(log_oiii_hb, log_nii_ha);
+
+            map_log_oiii_hb[idx] = log_oiii_hb as f32;
+            map_log_nii_ha[idx] = log_nii_ha as f32;
+            map_oh_true[idx] = oh_true as f32;
+            map_oh_o3n2[idx] = oh_o3n2 as f32;
+
+            let r_kpc = (x_kpc * x_kpc + y_kpc * y_kpc).sqrt();
+            ha_radii_weights.push((r_kpc, ha_obs));
+
+            spaxels.push(BptSpaxelPoint {
+                x_pix: ix,
+                y_pix: iy,
+                r_kpc,
+                log_nii_ha,
+                log_sii_ha,
+                log_oi_ha,
+                log_oiii_hb,
+                ew_ha_ang,
+                ebv: ebv_meas,
+                oh_true,
+                oh_n2,
+                oh_o3n2,
+                ha_sb_log10: (ha_obs * sb_factor).max(1e-24).log10(),
+                bpt_class: bpt_cls.code(),
+                whan_class: whan_cls.code(),
+            });
+        }
+    }
+
+    // Half-light radius R_e from cumulative Hα flux
+    ha_radii_weights.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let half_flux = 0.5 * total_l_ha_obs;
+    let mut cum = 0.0;
+    let mut r_eff_kpc = half_extent_kpc * 0.35;
+    for &(r, f) in &ha_radii_weights {
+        cum += f;
+        if cum >= half_flux {
+            r_eff_kpc = r.max(0.8);
+            break;
+        }
+    }
+
+    // Azimuthally averaged radial gas-phase metallicity gradients
+    let n_bins = req.n_radial_bins.clamp(6, 24);
+    let r_max_grad = (half_extent_kpc * 0.92).max(2.0);
+    let dr = r_max_grad / n_bins as f64;
+    let mut bin_true: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_n2: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_o3n2: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_m13: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_r23: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+    let mut bin_ebv: Vec<Vec<f64>> = vec![Vec::new(); n_bins];
+
+    for sp in &spaxels {
+        // Compute reddening-corrected R23 per spaxel
+        let idx = sp.y_pix * size + sp.x_pix;
+        let b = ((sp.r_kpc / dr) as usize).min(n_bins - 1);
+        let de_att = |k_lam: f64| 10.0_f64.powf(0.4 * k_lam * sp.ebv);
+        let oii_dered = (map_oii[idx] as f64) * de_att(k_oii);
+        let oiii_dered = (map_oiii[idx] as f64) * de_att(k_oiii);
+        let hb_dered = (map_hb[idx] as f64) * de_att(k_hb);
+        let r23_val = ((oii_dered + 1.33 * oiii_dered) / hb_dered.max(1e-30)).max(0.1).log10();
+        let oh_r23 = metallicity_r23(r23_val, sp.log_nii_ha);
+        let oh_m13 = metallicity_marino13_o3n2(sp.log_oiii_hb, sp.log_nii_ha);
+
+        bin_true[b].push(sp.oh_true);
+        bin_n2[b].push(sp.oh_n2);
+        bin_o3n2[b].push(sp.oh_o3n2);
+        bin_m13[b].push(oh_m13);
+        bin_r23[b].push(oh_r23);
+        bin_ebv[b].push(sp.ebv);
+    }
+
+    let mut bins = Vec::new();
+    let mut fit_r = Vec::new();
+    let mut fit_true = Vec::new();
+    let mut fit_n2 = Vec::new();
+    let mut fit_o3n2 = Vec::new();
+    let mut fit_r23 = Vec::new();
+    let mut fit_w = Vec::new();
+    let mut bias_sum = 0.0;
+    let mut bias_cnt = 0usize;
+
+    for b in 0..n_bins {
+        let count = bin_true[b].len();
+        if count == 0 {
+            continue;
+        }
+        let r_mid = (b as f64 + 0.5) * dr;
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+        let m_true = mean(&bin_true[b]);
+        let var_true = bin_true[b]
+            .iter()
+            .map(|&v| (v - m_true).powi(2))
+            .sum::<f64>()
+            / count as f64;
+        let m_n2 = mean(&bin_n2[b]);
+        let m_o3n2 = mean(&bin_o3n2[b]);
+        let m_m13 = mean(&bin_m13[b]);
+        let m_r23 = mean(&bin_r23[b]);
+        let ebv_med = median_sorted(&mut bin_ebv[b]);
+
+        bias_sum += m_o3n2 - m_true;
+        bias_cnt += 1;
+
+        fit_r.push(r_mid);
+        fit_true.push(m_true);
+        fit_n2.push(m_n2);
+        fit_o3n2.push(m_o3n2);
+        fit_r23.push(m_r23);
+        fit_w.push(count as f64);
+
+        bins.push(MetallicityRadialBin {
+            r_kpc: r_mid,
+            r_over_re: r_mid / r_eff_kpc,
+            oh_true: m_true,
+            oh_true_std: var_true.sqrt(),
+            oh_n2: m_n2,
+            oh_o3n2: m_o3n2,
+            oh_marino13: m_m13,
+            oh_r23: m_r23,
+            ebv_median: ebv_med,
+            n_spaxels: count,
+        });
+    }
+
+    let (slope_true_dex_kpc, central_oh_true) = linear_fit(&fit_r, &fit_true, &fit_w);
+    let (slope_n2_dex_kpc, _) = linear_fit(&fit_r, &fit_n2, &fit_w);
+    let (slope_o3n2_dex_kpc, central_oh_o3n2) = linear_fit(&fit_r, &fit_o3n2, &fit_w);
+    let (slope_r23_dex_kpc, _) = linear_fit(&fit_r, &fit_r23, &fit_w);
+
+    let make_fracs = |counts: [usize; 6]| -> BptFractions {
+        let det: usize = counts[1..].iter().sum();
+        let inv = if det > 0 { 1.0 / det as f64 } else { 0.0 };
+        BptFractions {
+            n_detected: det,
+            f_sf: counts[1] as f64 * inv,
+            f_composite: counts[2] as f64 * inv,
+            f_seyfert: counts[3] as f64 * inv,
+            f_liner: counts[4] as f64 * inv,
+            f_retired: counts[5] as f64 * inv,
+            f_agn_total: (counts[3] + counts[4]) as f64 * inv,
+        }
+    };
+
+    let median_ebv_mag = median_sorted(&mut ebv_detected);
+    let median_av_mag = median_ebv_mag * dust_law.r_v();
+    let sfr_ha_msun_yr = total_l_ha_int / L_HA_PER_SFR_CGS;
+
+    // Downsample spaxel scatter list only if > 2400 points (preserving all spatial/BPT regions deterministically)
+    let spaxels_out = if spaxels.len() > 2400 {
+        let stride = (spaxels.len() as f64 / 2400.0).ceil() as usize;
+        spaxels.into_iter().step_by(stride.max(1)).collect()
+    } else {
+        spaxels
+    };
+
+    NebularBptResult {
+        snapshot_name: snap.meta.name.clone(),
+        num_cells: snap.len(),
+        size,
+        view: req.view.clone(),
+        half_extent_kpc,
+        pixel_scale_kpc,
+        dust_law: dust_law.id().to_string(),
+        dust_law_label: dust_law.label().to_string(),
+        r_v: dust_law.r_v(),
+        redshift: z_eff,
+        agn_eddington_ratio: agn_edd,
+        map_ha,
+        map_hb,
+        map_oiii,
+        map_nii,
+        map_sii,
+        map_oii,
+        map_oi,
+        map_ebv,
+        map_log_oiii_hb,
+        map_log_nii_ha,
+        map_oh_true,
+        map_oh_o3n2,
+        map_bpt_class,
+        spaxels: spaxels_out,
+        fractions: make_fracs(bpt_counts),
+        whan_fractions: make_fracs(whan_counts),
+        curves: build_bpt_curves(),
+        metallicity: MetallicityGradientSummary {
+            r_eff_kpc,
+            central_oh_true,
+            central_oh_o3n2,
+            slope_true_dex_kpc,
+            slope_true_dex_re: slope_true_dex_kpc * r_eff_kpc,
+            slope_n2_dex_kpc,
+            slope_o3n2_dex_kpc,
+            slope_r23_dex_kpc,
+            mean_bias_o3n2_dex: if bias_cnt > 0 {
+                bias_sum / bias_cnt as f64
+            } else {
+                0.0
+            },
+            bins,
+        },
+        total_l_ha_obs_erg_s: total_l_ha_obs,
+        total_l_ha_int_erg_s: total_l_ha_int,
+        sfr_ha_msun_yr,
+        median_ebv_mag,
+        median_av_mag,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Planck blackbody specific intensity $B_\nu(T)$ [$\mathrm{erg\,s^{-1}\,cm^{-2}\,Hz^{-1}\,sr^{-1}}$].
+#[inline]
+fn planck_b_nu(nu_hz: f64, temp_k: f64) -> f64 {
+    let t = temp_k.max(2.725);
+    let x = (H_PLANCK_CGS * nu_hz) / (K_BOLTZ_CGS * t);
+    if x > 500.0 {
+        return 0.0;
+    }
+    let denom = if x < 1e-4 {
+        x + 0.5 * x * x
+    } else {
+        x.exp() - 1.0
+    };
+    (2.0 * H_PLANCK_CGS * nu_hz.powi(3) / (C_CGS * C_CGS)) / denom
+}
+
+/// Analytic BC03/FSPS-calibrated Simple Stellar Population (SSP) specific luminosity $L_\lambda$
+/// [$\mathrm{erg\,s^{-1}\,\mu m^{-1}\,M_\odot^{-1}}$] as a function of rest wavelength `lam_um`,
+/// stellar age `age_gyr`, and metallicity `z_zsun`.
+fn ssp_l_lambda_per_msun(lam_um: f64, age_gyr: f64, z_zsun: f64) -> f64 {
+    if lam_um < 0.0912 {
+        return 0.0; // Lyman continuum cutoff
+    }
+    let age = age_gyr.clamp(0.003, 13.5);
+    let z_fac = z_zsun.clamp(0.05, 3.0);
+
+    // Young hot O/B/A component (dominates FUV-NUV for age < 0.3 Gyr)
+    let w_young = (-age / 0.045).exp() + 0.14 * (-age / 0.35).exp();
+    let t_young = (26_000.0 / (1.0 + (age / 0.015).powf(0.42))).clamp(8_500.0, 32_000.0);
+
+    // Intermediate F/G turnoff component (0.3 - 3 Gyr)
+    let w_mid = (age / 0.25).powf(0.6) * (-age / 2.4).exp();
+    let t_mid = (7_200.0 / (1.0 + 0.18 * z_fac.ln().max(-1.0))).clamp(5_200.0, 8_200.0);
+
+    // Old RGB/AGB K/M giant component (dominates optical/NIR 1.6 um bump for age > 1 Gyr)
+    let w_old = (1.0 - (-age / 0.6).exp()) * (1.0 + age / 4.0).powf(-0.85);
+    let t_old = (3_950.0 / (1.0 + 0.10 * z_fac.ln().max(-0.8))).clamp(3_200.0, 4_500.0);
+
+    let nu = C_CGS / (lam_um * 1.0e-4);
+    let dnu_dlam_um = C_CGS / (lam_um * lam_um * 1.0e-4); // Hz / um
+
+    // Convert normalized Planck B_lambda shapes to bolometric-calibrated SSP L_lambda [erg s^-1 um^-1 Msun^-1]
+    // Bolometric M/L scales roughly as (age / 1 Gyr)^0.75 (BC03 Chabrier IMF)
+    let norm_bb = |t_k: f64| -> f64 {
+        let sigma_sb = 5.670_374e-5; // erg s^-1 cm^-2 K^-4
+        let flux_tot = sigma_sb * t_k.powi(4); // integral pi * B_nu dnu
+        (PI * planck_b_nu(nu, t_k) * dnu_dlam_um) / flux_tot.max(1e-30)
+    };
+
+    // Bolometric luminosity per Msun [erg/s/Msun]
+    let l_bol_young = 320.0 * L_SUN_CGS * w_young;
+    let l_bol_mid = 6.5 * L_SUN_CGS * w_mid;
+    let l_bol_old = 1.05 * L_SUN_CGS * w_old;
+
+    let mut l_lam = l_bol_young * norm_bb(t_young)
+        + l_bol_mid * norm_bb(t_mid)
+        + l_bol_old * norm_bb(t_old);
+
+    // Balmer / 4000 A break (D_n(4000) grows with age and metallicity)
+    if lam_um < 0.40 {
+        let break_strength = (1.0 + 0.55 * (age / 0.5).clamp(0.0, 3.0).powf(0.45) * z_fac.powf(0.15)).clamp(1.0, 2.4);
+        let transition = 1.0 / (1.0 + ((lam_um - 0.385) / 0.015).exp());
+        l_lam /= 1.0 + (break_strength - 1.0) * transition;
+    }
+
+    // 1.6 um H- opacity minimum stellar bump
+    let bump_16 = 1.0 + 0.24 * (-((lam_um - 1.62) / 0.35).powi(2)).exp();
+    l_lam * bump_16
+}
+
+/// Draine & Li (2007) PAH mid-infrared Drude emission profile (dimensionless unnormalized shape).
+fn draine_li_pah_profile(lam_um: f64) -> f64 {
+    // Major PAH vibrational modes: (center_um, fwhm_gamma, relative_power)
+    const PAH_MODES: &[(f64, f64, f64)] = &[
+        (3.30, 0.012, 0.18),
+        (6.22, 0.030, 0.85),
+        (7.70, 0.055, 2.40),
+        (8.61, 0.039, 0.72),
+        (11.30, 0.032, 1.35),
+        (12.69, 0.042, 0.68),
+        (16.45, 0.025, 0.22),
+        (17.04, 0.065, 0.55),
+    ];
+    let mut sum = 0.0;
+    for &(lam0, gamma, amp) in PAH_MODES {
+        let x = lam_um / lam0;
+        let drude = (gamma * gamma) / ((x - 1.0 / x).powi(2) + gamma * gamma);
+        sum += amp * drude / lam0;
+    }
+    sum
+}
+
+/// Standard broadband filter definition (GALEX, SDSS, JWST NIRCam/MIRI, Herschel, ALMA).
+struct FilterSpec {
+    id: &'static str,
+    instrument: &'static str,
+    band_name: &'static str,
+    lambda_eff_um: f64,
+    lambda_min_um: f64,
+    lambda_max_um: f64,
+    /// Representative 5-sigma point-source sensitivity [mJy] (~1 hr integration).
+    sensitivity_5sigma_mjy: f64,
+}
+
+const OBSERVATORY_FILTERS: &[FilterSpec] = &[
+    FilterSpec { id: "galex_fuv", instrument: "GALEX", band_name: "FUV", lambda_eff_um: 0.153, lambda_min_um: 0.134, lambda_max_um: 0.179, sensitivity_5sigma_mjy: 0.0036 },
+    FilterSpec { id: "galex_nuv", instrument: "GALEX", band_name: "NUV", lambda_eff_um: 0.227, lambda_min_um: 0.177, lambda_max_um: 0.283, sensitivity_5sigma_mjy: 0.0023 },
+    FilterSpec { id: "sdss_u", instrument: "SDSS", band_name: "u", lambda_eff_um: 0.355, lambda_min_um: 0.305, lambda_max_um: 0.400, sensitivity_5sigma_mjy: 0.0058 },
+    FilterSpec { id: "sdss_g", instrument: "SDSS", band_name: "g", lambda_eff_um: 0.469, lambda_min_um: 0.400, lambda_max_um: 0.545, sensitivity_5sigma_mjy: 0.0025 },
+    FilterSpec { id: "sdss_r", instrument: "SDSS", band_name: "r", lambda_eff_um: 0.617, lambda_min_um: 0.555, lambda_max_um: 0.695, sensitivity_5sigma_mjy: 0.0029 },
+    FilterSpec { id: "sdss_i", instrument: "SDSS", band_name: "i", lambda_eff_um: 0.748, lambda_min_um: 0.690, lambda_max_um: 0.835, sensitivity_5sigma_mjy: 0.0044 },
+    FilterSpec { id: "sdss_z", instrument: "SDSS", band_name: "z", lambda_eff_um: 0.893, lambda_min_um: 0.820, lambda_max_um: 0.990, sensitivity_5sigma_mjy: 0.0150 },
+    FilterSpec { id: "jwst_f115w", instrument: "JWST NIRCam", band_name: "F115W", lambda_eff_um: 1.154, lambda_min_um: 1.013, lambda_max_um: 1.282, sensitivity_5sigma_mjy: 0.000018 },
+    FilterSpec { id: "jwst_f150w", instrument: "JWST NIRCam", band_name: "F150W", lambda_eff_um: 1.501, lambda_min_um: 1.331, lambda_max_um: 1.668, sensitivity_5sigma_mjy: 0.000015 },
+    FilterSpec { id: "jwst_f200w", instrument: "JWST NIRCam", band_name: "F200W", lambda_eff_um: 1.989, lambda_min_um: 1.755, lambda_max_um: 2.226, sensitivity_5sigma_mjy: 0.000014 },
+    FilterSpec { id: "jwst_f277w", instrument: "JWST NIRCam", band_name: "F277W", lambda_eff_um: 2.762, lambda_min_um: 2.416, lambda_max_um: 3.127, sensitivity_5sigma_mjy: 0.000016 },
+    FilterSpec { id: "jwst_f356w", instrument: "JWST NIRCam", band_name: "F356W", lambda_eff_um: 3.568, lambda_min_um: 3.135, lambda_max_um: 3.981, sensitivity_5sigma_mjy: 0.000017 },
+    FilterSpec { id: "jwst_f444w", instrument: "JWST NIRCam", band_name: "F444W", lambda_eff_um: 4.421, lambda_min_um: 3.880, lambda_max_um: 4.986, sensitivity_5sigma_mjy: 0.000024 },
+    FilterSpec { id: "jwst_f770w", instrument: "JWST MIRI", band_name: "F770W", lambda_eff_um: 7.639, lambda_min_um: 6.581, lambda_max_um: 8.687, sensitivity_5sigma_mjy: 0.00025 },
+    FilterSpec { id: "jwst_f1000w", instrument: "JWST MIRI", band_name: "F1000W", lambda_eff_um: 9.954, lambda_min_um: 9.023, lambda_max_um: 10.891, sensitivity_5sigma_mjy: 0.00055 },
+    FilterSpec { id: "jwst_f1500w", instrument: "JWST MIRI", band_name: "F1500W", lambda_eff_um: 15.064, lambda_min_um: 13.527, lambda_max_um: 16.640, sensitivity_5sigma_mjy: 0.00140 },
+    FilterSpec { id: "jwst_f2100w", instrument: "JWST MIRI", band_name: "F2100W", lambda_eff_um: 20.795, lambda_min_um: 18.477, lambda_max_um: 23.164, sensitivity_5sigma_mjy: 0.00420 },
+    FilterSpec { id: "herschel_70", instrument: "Herschel PACS", band_name: "70 μm", lambda_eff_um: 70.0, lambda_min_um: 60.0, lambda_max_um: 85.0, sensitivity_5sigma_mjy: 3.5 },
+    FilterSpec { id: "herschel_160", instrument: "Herschel PACS", band_name: "160 μm", lambda_eff_um: 160.0, lambda_min_um: 130.0, lambda_max_um: 210.0, sensitivity_5sigma_mjy: 7.5 },
+    FilterSpec { id: "herschel_250", instrument: "Herschel SPIRE", band_name: "250 μm", lambda_eff_um: 250.0, lambda_min_um: 210.0, lambda_max_um: 295.0, sensitivity_5sigma_mjy: 9.0 },
+    FilterSpec { id: "alma_b8", instrument: "ALMA", band_name: "Band 8 (650 μm)", lambda_eff_um: 650.0, lambda_min_um: 600.0, lambda_max_um: 780.0, sensitivity_5sigma_mjy: 0.18 },
+    FilterSpec { id: "alma_b7", instrument: "ALMA", band_name: "Band 7 (870 μm)", lambda_eff_um: 870.0, lambda_min_um: 800.0, lambda_max_um: 1090.0, sensitivity_5sigma_mjy: 0.075 },
+    FilterSpec { id: "alma_b6", instrument: "ALMA", band_name: "Band 6 (1.25 mm)", lambda_eff_um: 1250.0, lambda_min_um: 1100.0, lambda_max_um: 1420.0, sensitivity_5sigma_mjy: 0.032 },
+    FilterSpec { id: "alma_b3", instrument: "ALMA", band_name: "Band 3 (3.0 mm)", lambda_eff_um: 3000.0, lambda_min_um: 2600.0, lambda_max_um: 3500.0, sensitivity_5sigma_mjy: 0.015 },
+];
+
+/// Smooth super-Gaussian filter transmission curve $T(\lambda) \in [0, 1]$.
+#[inline]
+fn filter_throughput(lam_um: f64, f: &FilterSpec) -> f64 {
+    let center = 0.5 * (f.lambda_min_um + f.lambda_max_um);
+    let half_w = 0.5 * (f.lambda_max_um - f.lambda_min_um).max(1e-4);
+    let u = ((lam_um - center) / half_w).abs();
+    if u > 1.45 {
+        0.0
+    } else {
+        (-u.powi(6)).exp()
+    }
+}
+
+/// Trapezoidal integral $\int y(x)\,dx$.
+fn trapz(x: &[f64], y: &[f64]) -> f64 {
+    let n = x.len().min(y.len());
+    if n < 2 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..(n - 1) {
+        sum += 0.5 * (y[i] + y[i + 1]) * (x[i + 1] - x[i]);
+    }
+    sum
+}
+
+/// Build the high-resolution log-spaced rest-frame wavelength grid (0.0912 um to 3600 um)
+/// with refined sampling around the 4000 A break, optical emission lines, and PAH MIR features.
+fn build_rest_wavelength_grid() -> Vec<f64> {
+    let mut grid = Vec::with_capacity(320);
+    // Log-spaced backbone: 0.0912 -> 3600 um
+    let n_base = 220;
+    let l0 = 0.0912_f64.ln();
+    let l1 = 3600.0_f64.ln();
+    for i in 0..n_base {
+        let t = i as f64 / (n_base - 1) as f64;
+        grid.push((l0 + t * (l1 - l0)).exp());
+    }
+    // Extra anchor points around Balmer break, Hβ/[OIII]/Hα, and PAH features
+    let anchors = [
+        0.1216, 0.150, 0.220, 0.3646, 0.3727, 0.395, 0.405, 0.4861, 0.5007, 0.6563, 0.6584,
+        1.60, 3.25, 3.30, 3.35, 6.10, 6.22, 6.35, 7.45, 7.70, 7.95, 8.45, 8.61, 8.78, 11.1,
+        11.30, 11.5, 12.5, 12.69, 12.9, 16.45, 17.04, 24.0, 70.0, 100.0, 160.0, 250.0, 500.0,
+        870.0, 1250.0, 3000.0,
+    ];
+    grid.extend_from_slice(&anchors);
+    grid.sort_by(|a, b| a.total_cmp(b));
+    grid.dedup_by(|a, b| (*a - *b).abs() / (*a + *b) < 1e-4);
+    grid
+}
+
+/// Synthesize an energy-balanced panchromatic UV–Optical–MIR–Submm broadband SED
+/// (`0.0912 um` to `3000 um`) with JWST NIRCam/MIRI & ALMA Band 3/6/7/8 filter photometry.
+pub fn compute_broadband_sed(
+    snap: &GasSnapshot,
+    req: &NebularSedRequest,
+    bpt_opt: Option<&NebularBptResult>,
+) -> SedResult {
+    let t0 = Instant::now();
+    let dust_law = req.dust_law;
+    let z = req.redshift.clamp(0.0, 12.0);
+    let d_l_mpc = luminosity_distance_mpc(z);
+    let d_l_cm = d_l_mpc * MPC_CM;
+
+    // 1) Aggregate stellar population age/metallicity bins, gas SFR, and dust mass
+    let has_sfr = snap.sfr_msun_yr.len() == snap.len();
+    let has_dust = snap.dust_msun.len() == snap.len();
+
+    let mut total_sfr = 0.0;
+    let mut total_dust_msun = 0.0;
+    let mut total_gas_z_w = 0.0;
+    let mut total_gas_w = 0.0;
+
+    for i in 0..snap.len() {
+        let nh = (snap.nh_cm3[i] as f64).max(1e-7);
+        let temp = (snap.temp_k[i] as f64).max(10.0);
+        let z_zsun = (snap.metallicity_zsun[i] as f64).clamp(0.02, 5.0);
+        let mass = (snap.mass_msun[i] as f64).max(0.0);
+        let sfr_c = if has_sfr {
+            (snap.sfr_msun_yr[i] as f64).max(0.0)
+        } else if nh > 0.08 && temp < 3.5e4 {
+            let t_ff_yr = 5.15e7 / nh.sqrt();
+            0.02 * mass / t_ff_yr
+        } else {
+            0.0
+        };
+        total_sfr += sfr_c;
+        let dust_c = if has_dust {
+            (snap.dust_msun[i] as f64).max(0.0)
+        } else if temp < 8.0e4 {
+            0.40 * 0.0134 * z_zsun * mass / (1.0 + (temp / 3.0e4).powi(2))
+        } else {
+            0.0
+        };
+        total_dust_msun += dust_c;
+        if temp < 5.0e4 {
+            total_gas_z_w += z_zsun * mass;
+            total_gas_w += mass;
+        }
+    }
+
+    let mean_z_zsun = if total_gas_w > 0.0 {
+        (total_gas_z_w / total_gas_w).clamp(0.08, 3.0)
+    } else {
+        1.0
+    };
+    let sfr_eff = if let Some(b) = bpt_opt {
+        b.sfr_ha_msun_yr.max(total_sfr).max(0.15)
+    } else {
+        total_sfr.max(0.15)
+    };
+    let m_dust_eff = total_dust_msun.max(1.0e6 * sfr_eff.sqrt());
+
+    // Build stellar age-bin distribution from PartType4 or composite SFR-calibrated population
+    // Bins: (mass_msun, age_gyr, z_zsun)
+    let mut stellar_bins: Vec<(f64, f64, f64)> = Vec::new();
+    let mut total_m_star = 0.0;
+
+    if let Some(stars) = &snap.stars {
+        if stars.has_kinematics() && !stars.is_empty() {
+            // Bin into 8 logarithmic age buckets for exact & fast SSP synthesis
+            const AGE_EDGES: [f64; 9] = [0.0, 0.015, 0.05, 0.15, 0.4, 1.0, 2.5, 5.5, 14.0];
+            let mut m_b = [0.0_f64; 8];
+            let mut a_b = [0.0_f64; 8];
+            let mut z_b = [0.0_f64; 8];
+            for i in 0..stars.len() {
+                let m = (stars.mass_msun[i] as f64).max(0.0);
+                let age = (stars.age_gyr[i] as f64).clamp(0.005, 13.5);
+                let zz = (stars.metallicity_zsun[i] as f64).clamp(0.05, 3.0);
+                let mut bi = 7;
+                for k in 0..8 {
+                    if age < AGE_EDGES[k + 1] {
+                        bi = k;
+                        break;
+                    }
+                }
+                m_b[bi] += m;
+                a_b[bi] += m * age;
+                z_b[bi] += m * zz;
+                total_m_star += m;
+            }
+            for k in 0..8 {
+                if m_b[k] > 0.0 {
+                    stellar_bins.push((m_b[k], a_b[k] / m_b[k], z_b[k] / m_b[k]));
+                }
+            }
+        }
+    }
+
+    if stellar_bins.is_empty() || total_m_star < 1.0e6 {
+        // Composite main-sequence stellar population anchored to snapshot SFR & halo scale
+        let m_star_est = (1.8e10 * (sfr_eff / 2.5).powf(0.85)).clamp(3.0e8, 3.0e11);
+        total_m_star = m_star_est;
+        let m_young = (sfr_eff * 3.0e7).min(0.15 * m_star_est);
+        let m_mid = (sfr_eff * 4.0e8).min(0.30 * m_star_est);
+        let m_old = (m_star_est - m_young - m_mid).max(0.3 * m_star_est);
+        stellar_bins.push((m_young, 0.012, mean_z_zsun));
+        stellar_bins.push((m_mid, 0.35, mean_z_zsun * 0.9));
+        stellar_bins.push((m_old, 4.8, mean_z_zsun * 0.75));
+    } else {
+        // Ensure active recent star formation (< 15 Myr) is represented in UV continuum
+        let m_recent = sfr_eff * 1.2e7;
+        let has_very_young = stellar_bins.iter().any(|b| b.1 < 0.025 && b.0 > 0.2 * m_recent);
+        if !has_very_young && m_recent > 0.0 {
+            stellar_bins.push((m_recent, 0.010, mean_z_zsun));
+        }
+    }
+
+    // Visual attenuation A_V (stellar continuum experiences ~0.55-0.75x nebular A_V per Calzetti+00/Charlot+00)
+    let av_neb = bpt_opt
+        .map(|b| b.median_av_mag)
+        .unwrap_or_else(|| {
+            // Dust-mass-to-stellar-mass optical depth scaling
+            (1.15 * (m_dust_eff / (total_m_star * 0.002 + 1e7)).powf(0.55)).clamp(0.15, 3.2)
+        });
+    let av_stellar = (av_neb * 0.62).clamp(0.08, 3.8);
+    let ebv_stellar = av_stellar / dust_law.r_v();
+    let ebv_young = (av_neb * 1.05) / dust_law.r_v(); // Charlot & Fall (2000) birth-cloud extra attenuation for < 30 Myr stars
+
+    let lambda_rest_um = build_rest_wavelength_grid();
+    let n_lam = lambda_rest_um.len();
+
+    // 2) Evaluate unattenuated & attenuated stellar continuum + nebular emission [erg s^-1 um^-1]
+    let mut l_lam_st_unatt = vec![0.0_f64; n_lam];
+    let mut l_lam_st_att = vec![0.0_f64; n_lam];
+    let mut l_lam_neb = vec![0.0_f64; n_lam];
+
+    let l_ha_tot = bpt_opt
+        .map(|b| b.total_l_ha_int_erg_s)
+        .unwrap_or_else(|| sfr_eff * L_HA_PER_SFR_CGS);
+
+    // Major rest-frame nebular emission lines (lambda_um, relative_to_Ha)
+    let neb_lines: &[(f64, f64)] = &[
+        (0.3727, 0.55),
+        (0.4861, 1.0 / CASE_B_HA_HB_RATIO),
+        (0.5007, 0.65),
+        (0.6563, 1.00),
+        (0.6584, 0.38),
+        (1.8751, 0.118), // Paα
+    ];
+
+    for (i, &lam) in lambda_rest_um.iter().enumerate() {
+        let k_lam = dust_law.k_lambda(lam);
+        let att_diff = 10.0_f64.powf(-0.4 * k_lam * ebv_stellar);
+        let att_bc = 10.0_f64.powf(-0.4 * k_lam * ebv_young);
+
+        let mut u_sum = 0.0;
+        let mut a_sum = 0.0;
+        for &(m_bin, age_gyr, z_bin) in &stellar_bins {
+            let l_bin = m_bin * ssp_l_lambda_per_msun(lam, age_gyr, z_bin);
+            u_sum += l_bin;
+            // Charlot & Fall (2000): young stars (< 30 Myr) inside birth clouds suffer extra attenuation
+            let att = if age_gyr < 0.03 { att_bc } else { att_diff };
+            a_sum += l_bin * att;
+        }
+        l_lam_st_unatt[i] = u_sum;
+        l_lam_st_att[i] = a_sum;
+
+        // Nebular continuum (free-free + free-bound) + broadened emission line features
+        let mut neb_i = 0.0;
+        if (0.12..=5.0).contains(&lam) {
+            // Weak flat nebular continuum scaled to ionizing luminosity
+            neb_i += 0.06 * l_ha_tot * (0.5 / lam).powf(1.4) * (-lam / 4.0).exp();
+        }
+        for &(l0, rel) in neb_lines {
+            let sig = l0 * 0.008; // ~R=125 resolution in broadband SED grid
+            let du = (lam - l0) / sig;
+            if du.abs() < 4.5 {
+                let gauss = (-0.5 * du * du).exp() / (sig * (2.0 * PI).sqrt());
+                neb_i += l_ha_tot * rel * gauss;
+            }
+        }
+        l_lam_neb[i] = neb_i * att_bc;
+    }
+
+    // 3) Strict Dust Energy Balance: integrate total absorbed UV/optical/NIR luminosity L_abs
+    let l_lam_absorbed: Vec<f64> = (0..n_lam)
+        .map(|i| {
+            if lambda_rest_um[i] <= 12.0 {
+                (l_lam_st_unatt[i] - l_lam_st_att[i]).max(0.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let l_abs_erg_s = trapz(&lambda_rest_um, &l_lam_absorbed).max(1.0e38);
+
+    // Self-consistent dust temperature (scales gently with L_IR / M_dust per modified BB: L ~ M_d T^(4+beta))
+    let beta = req.dust_beta.clamp(1.0, 2.5);
+    let t_dust_cold_k = req.dust_temp_cold_k.unwrap_or_else(|| {
+        let l_over_m = (l_abs_erg_s / L_SUN_CGS) / m_dust_eff.max(1.0e5); // Lsun / Msun
+        // Milky Way L_IR/M_dust ~ 200 Lsun/Msun -> T ~ 23 K; ULIRG ~ 5000 -> T ~ 39 K
+        (22.5 * (l_over_m / 180.0).clamp(0.15, 40.0).powf(1.0 / (4.0 + beta))).clamp(18.0, 52.0)
+    });
+    let t_dust_warm_k = (t_dust_cold_k * 4.8).clamp(95.0, 220.0);
+    let q_pah = req.pah_fraction.clamp(0.005, 0.12);
+
+    // Construct unnormalized Cold MBB and Warm+PAH MIR templates [per um]
+    let mut raw_cold = vec![0.0_f64; n_lam];
+    let mut raw_warm_pah = vec![0.0_f64; n_lam];
+    let nu_ref = C_CGS / (100.0 * 1.0e-4); // 100 um reference
+
+    for (i, &lam) in lambda_rest_um.iter().enumerate() {
+        if lam < 2.2 {
+            continue;
+        }
+        let nu = C_CGS / (lam * 1.0e-4);
+        let dnu_dlam_um = C_CGS / (lam * lam * 1.0e-4);
+
+        // Cold modified blackbody: L_nu ~ nu^beta * B_nu(T_cold)
+        let mbb_cold = (nu / nu_ref).powf(beta) * planck_b_nu(nu, t_dust_cold_k) * dnu_dlam_um;
+        raw_cold[i] = mbb_cold;
+
+        // Warm stochastic VSG dust + Draine & Li (2007) PAH MIR emission
+        let mbb_warm = (nu / nu_ref).powf(1.5) * planck_b_nu(nu, t_dust_warm_k) * dnu_dlam_um;
+        raw_warm_pah[i] = mbb_warm;
+    }
+
+    let int_cold = trapz(&lambda_rest_um, &raw_cold).max(1e-30);
+    let int_warm = trapz(&lambda_rest_um, &raw_warm_pah).max(1e-30);
+
+    // PAH band template normalized separately so q_PAH controls exact PAH energy fraction
+    let raw_pah: Vec<f64> = lambda_rest_um
+        .iter()
+        .map(|&lam| if (2.5..=25.0).contains(&lam) { draine_li_pah_profile(lam) } else { 0.0 })
+        .collect();
+    let int_pah = trapz(&lambda_rest_um, &raw_pah).max(1e-30);
+
+    // Energy budget partition: Cold MBB ~ (1 - f_warm - f_pah), Warm VSG ~ 0.14, PAH ~ 2.2 * q_PAH
+    let f_pah = (2.2 * q_pah).clamp(0.015, 0.22);
+    let f_warm = 0.14;
+    let f_cold = (1.0 - f_warm - f_pah).max(0.55);
+
+    let mut l_lam_cold = vec![0.0_f64; n_lam];
+    let mut l_lam_warm_pah = vec![0.0_f64; n_lam];
+    let mut l_lam_dust_tot = vec![0.0_f64; n_lam];
+
+    for i in 0..n_lam {
+        l_lam_cold[i] = (l_abs_erg_s * f_cold) * (raw_cold[i] / int_cold);
+        l_lam_warm_pah[i] = (l_abs_erg_s * f_warm) * (raw_warm_pah[i] / int_warm)
+            + (l_abs_erg_s * f_pah) * (raw_pah[i] / int_pah);
+        l_lam_dust_tot[i] = l_lam_cold[i] + l_lam_warm_pah[i];
+    }
+
+    let l_ir_erg_s = trapz(&lambda_rest_um, &l_lam_dust_tot);
+    let energy_balance_rel_err = ((l_ir_erg_s - l_abs_erg_s) / l_abs_erg_s).abs();
+
+    // UV luminosity L_UV = nu * L_nu at 1600 A (0.16 um) attenuated, and UV slope beta (Calzetti+94)
+    let interp_at = |target_um: f64, arr: &[f64]| -> f64 {
+        let pos = lambda_rest_um.partition_point(|&x| x < target_um);
+        if pos == 0 {
+            return arr[0];
+        }
+        if pos >= n_lam {
+            return arr[n_lam - 1];
+        }
+        let x0 = lambda_rest_um[pos - 1];
+        let x1 = lambda_rest_um[pos];
+        let t = ((target_um - x0) / (x1 - x0).max(1e-12)).clamp(0.0, 1.0);
+        arr[pos - 1] + t * (arr[pos] - arr[pos - 1])
+    };
+    let l_1600 = interp_at(0.160, &l_lam_st_att);
+    let l_2500 = interp_at(0.250, &l_lam_st_att);
+    let l_uv_erg_s = (0.160 * l_1600).max(1.0e35); // lambda * L_lambda = nu * L_nu at 1600 A
+    let uv_beta_slope = if l_1600 > 0.0 && l_2500 > 0.0 {
+        (l_2500 / l_1600).ln() / (0.250_f64 / 0.160).ln()
+    } else {
+        -1.5
+    };
+    let irx_log10 = (l_ir_erg_s / l_uv_erg_s).max(1e-4).log10();
+
+    // 4) Shift to observed frame at redshift z:
+    //    lambda_obs = (1 + z) * lambda_rest
+    //    nu * F_nu = lambda_obs * F_lambda_obs = (lambda_rest * L_lambda_rest) / (4 * pi * D_L^2)
+    //    F_nu [mJy] = (nu * F_nu) / nu_obs / MJY_CGS
+    let inv_4pi_dl2 = 1.0 / (4.0 * PI * d_l_cm * d_l_cm);
+    let mut lambda_obs_um = Vec::with_capacity(n_lam);
+    let mut nu_fnu_total_cgs = Vec::with_capacity(n_lam);
+    let mut nu_fnu_stellar_unatt_cgs = Vec::with_capacity(n_lam);
+    let mut nu_fnu_stellar_att_cgs = Vec::with_capacity(n_lam);
+    let mut nu_fnu_nebular_cgs = Vec::with_capacity(n_lam);
+    let mut nu_fnu_warm_pah_cgs = Vec::with_capacity(n_lam);
+    let mut nu_fnu_cold_dust_cgs = Vec::with_capacity(n_lam);
+    let mut fnu_total_mjy = Vec::with_capacity(n_lam);
+    let mut fnu_stellar_att_mjy = Vec::with_capacity(n_lam);
+    let mut fnu_dust_mjy = Vec::with_capacity(n_lam);
+
+    for i in 0..n_lam {
+        let lam_r = lambda_rest_um[i];
+        let lam_o = lam_r * (1.0 + z);
+        let nu_o = C_CGS / (lam_o * 1.0e-4);
+
+        let nf_unatt = lam_r * l_lam_st_unatt[i] * inv_4pi_dl2;
+        let nf_att = lam_r * l_lam_st_att[i] * inv_4pi_dl2;
+        let nf_neb = lam_r * l_lam_neb[i] * inv_4pi_dl2;
+        let nf_wp = lam_r * l_lam_warm_pah[i] * inv_4pi_dl2;
+        let nf_cd = lam_r * l_lam_cold[i] * inv_4pi_dl2;
+        let nf_tot = nf_att + nf_neb + nf_wp + nf_cd;
+
+        lambda_obs_um.push(lam_o);
+        nu_fnu_stellar_unatt_cgs.push(nf_unatt);
+        nu_fnu_stellar_att_cgs.push(nf_att);
+        nu_fnu_nebular_cgs.push(nf_neb);
+        nu_fnu_warm_pah_cgs.push(nf_wp);
+        nu_fnu_cold_dust_cgs.push(nf_cd);
+        nu_fnu_total_cgs.push(nf_tot);
+
+        fnu_total_mjy.push((nf_tot / nu_o) / MJY_CGS);
+        fnu_stellar_att_mjy.push((nf_att / nu_o) / MJY_CGS);
+        fnu_dust_mjy.push(((nf_wp + nf_cd) / nu_o) / MJY_CGS);
+    }
+
+    // 5) Convolve with GALEX, SDSS, JWST NIRCam/MIRI, Herschel, and ALMA filter passbands
+    let interp_fnu_mjy = |lam_o_um: f64| -> f64 {
+        let pos = lambda_obs_um.partition_point(|&x| x < lam_o_um);
+        if pos == 0 {
+            return fnu_total_mjy[0];
+        }
+        if pos >= n_lam {
+            return fnu_total_mjy[n_lam - 1];
+        }
+        let x0 = lambda_obs_um[pos - 1];
+        let x1 = lambda_obs_um[pos];
+        let t = ((lam_o_um - x0) / (x1 - x0).max(1e-12)).clamp(0.0, 1.0);
+        fnu_total_mjy[pos - 1] + t * (fnu_total_mjy[pos] - fnu_total_mjy[pos - 1])
+    };
+
+    let mut filters = Vec::with_capacity(OBSERVATORY_FILTERS.len());
+    for f in OBSERVATORY_FILTERS {
+        // Photon-counting bandpass integral: <F_nu> = int F_nu(lam) T(lam) dlam/lam / int T(lam) dlam/lam
+        let n_sub = 32;
+        let l_lo = f.lambda_min_um * 0.85;
+        let l_hi = f.lambda_max_um * 1.15;
+        let dl = (l_hi - l_lo) / n_sub as f64;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for s in 0..=n_sub {
+            let lam = l_lo + s as f64 * dl;
+            let tr = filter_throughput(lam, f);
+            if tr <= 1e-6 {
+                continue;
+            }
+            let w = if s == 0 || s == n_sub { 0.5 } else { 1.0 };
+            let fnu = interp_fnu_mjy(lam);
+            num += w * fnu * tr / lam;
+            den += w * tr / lam;
+        }
+        let flux_mjy = if den > 0.0 { (num / den).max(0.0) } else { 0.0 };
+        let flux_jy = flux_mjy * 1.0e-3;
+        let fnu_cgs = flux_mjy * MJY_CGS;
+        let ab_mag = if fnu_cgs > 1.0e-40 {
+            -2.5 * (fnu_cgs / AB_ZP_ERG_S_CM2_HZ).log10()
+        } else {
+            99.0
+        };
+        let nu_eff = C_CGS / (f.lambda_eff_um * 1.0e-4);
+        let nu_fnu_cgs = nu_eff * fnu_cgs;
+        let snr_5sigma = 5.0 * (flux_mjy / f.sensitivity_5sigma_mjy.max(1e-12));
+
+        filters.push(SedFilterPhotometry {
+            id: f.id.to_string(),
+            instrument: f.instrument.to_string(),
+            band_name: f.band_name.to_string(),
+            lambda_eff_um: f.lambda_eff_um,
+            lambda_min_um: f.lambda_min_um,
+            lambda_max_um: f.lambda_max_um,
+            flux_mjy,
+            flux_jy,
+            ab_mag,
+            nu_fnu_cgs,
+            sensitivity_5sigma_mjy: f.sensitivity_5sigma_mjy,
+            snr_5sigma,
+        });
+    }
+
+    let l_bol_erg_s = trapz(&lambda_rest_um, &l_lam_st_att) + l_ir_erg_s;
+    // Kennicutt & Evans (2012) / Chabrier IMF IR SFR: SFR_IR = 1.49e-10 * L_IR [Lsun]
+    let sfr_ir_msun_yr = 1.49e-10 * (l_ir_erg_s / L_SUN_CGS);
+
+    SedResult {
+        snapshot_name: snap.meta.name.clone(),
+        redshift: z,
+        distance_mpc: d_l_mpc,
+        dust_law: dust_law.id().to_string(),
+        dust_law_label: dust_law.label().to_string(),
+        av_mag: av_stellar,
+        t_dust_cold_k,
+        t_dust_warm_k,
+        dust_beta: beta,
+        pah_fraction: q_pah,
+        m_star_msun: total_m_star,
+        m_dust_msun: m_dust_eff,
+        sfr_msun_yr: sfr_eff,
+        l_uv_lsun: l_uv_erg_s / L_SUN_CGS,
+        l_abs_lsun: l_abs_erg_s / L_SUN_CGS,
+        l_ir_lsun: l_ir_erg_s / L_SUN_CGS,
+        l_bol_lsun: l_bol_erg_s / L_SUN_CGS,
+        energy_balance_rel_err,
+        irx_log10,
+        uv_beta_slope,
+        sfr_ir_msun_yr,
+        lambda_rest_um,
+        lambda_obs_um,
+        nu_fnu_total_cgs,
+        nu_fnu_stellar_unatt_cgs,
+        nu_fnu_stellar_att_cgs,
+        nu_fnu_nebular_cgs,
+        nu_fnu_warm_pah_cgs,
+        nu_fnu_cold_dust_cgs,
+        fnu_total_mjy,
+        fnu_stellar_att_mjy,
+        fnu_dust_mjy,
+        filters,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Full combined Wave 41A JWST/ALMA Nebular + Broadband SED Observatory analysis.
+pub fn analyze_nebular_and_sed(
+    snap: &GasSnapshot,
+    req: &NebularSedRequest,
+) -> NebularSedAnalysisResult {
+    let t0 = Instant::now();
+    let bpt = compute_nebular_bpt(snap, req);
+    let sed = compute_broadband_sed(snap, req, Some(&bpt));
+    NebularSedAnalysisResult {
+        bpt,
+        sed,
+        provenance: "Kewley+01 / Kauffmann+03 / Schawinski+07 BPT; Cid Fernandes+11 WHAN; Calzetti+00 / CCM89 dust; Pettini & Pagel+04 & Marino+13 O/H; Draine & Li+07 PAH + MBB energy-balanced SED".to_string(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// Export any 2D nebular emission-line, Balmer $E(B-V)$, BPT-class, or metallicity map as FITS/WCS.
+pub fn export_nebular_map_fits(res: &NebularBptResult, layer: NebularFitsLayer) -> Vec<u8> {
+    let bpt_f32: Vec<f32>;
+    let data: &[f32] = match layer {
+        NebularFitsLayer::Ha => &res.map_ha,
+        NebularFitsLayer::Hb => &res.map_hb,
+        NebularFitsLayer::Oiii => &res.map_oiii,
+        NebularFitsLayer::Nii => &res.map_nii,
+        NebularFitsLayer::Sii => &res.map_sii,
+        NebularFitsLayer::Oii => &res.map_oii,
+        NebularFitsLayer::Oi => &res.map_oi,
+        NebularFitsLayer::Ebv => &res.map_ebv,
+        NebularFitsLayer::BptClass => {
+            bpt_f32 = res.map_bpt_class.iter().map(|&c| c as f32).collect();
+            &bpt_f32
+        }
+        NebularFitsLayer::OhTrue => &res.map_oh_true,
+        NebularFitsLayer::OhO3n2 => &res.map_oh_o3n2,
+    };
+
+    let meta = ImageFitsMeta {
+        object: res.snapshot_name.clone(),
+        bunit: layer.bunit().to_string(),
+        ctype1: "OFFSET-X".to_string(),
+        ctype2: "OFFSET-Y".to_string(),
+        cunit1: "kpc".to_string(),
+        cunit2: "kpc".to_string(),
+        crpix1: (res.size as f64 + 1.0) * 0.5,
+        crpix2: (res.size as f64 + 1.0) * 0.5,
+        crval1: 0.0,
+        crval2: 0.0,
+        cdelt1: res.pixel_scale_kpc,
+        cdelt2: res.pixel_scale_kpc,
+        redshift: res.redshift,
+        map_kind: format!("nebular_{}", layer.id()),
+        view: res.view.clone(),
+    };
+    write_image_fits_2d(data, res.size, res.size, &meta)
+}
+
+/// Export radial metallicity gradient + JWST/ALMA filter photometry as a clean CSV table.
+pub fn format_nebular_csv(res: &NebularSedAnalysisResult) -> String {
+    let mut out = String::from(
+        "# Section 1: Radial Gas-Phase Metallicity Gradient\n\
+         r_kpc,r_over_re,oh_true,oh_true_std,oh_pp04_n2,oh_pp04_o3n2,oh_marino13,oh_r23,ebv_median_mag,n_spaxels\n",
+    );
+    for b in &res.bpt.metallicity.bins {
+        out.push_str(&format!(
+            "{:.3},{:.3},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{}\n",
+            b.r_kpc,
+            b.r_over_re,
+            b.oh_true,
+            b.oh_true_std,
+            b.oh_n2,
+            b.oh_o3n2,
+            b.oh_marino13,
+            b.oh_r23,
+            b.ebv_median,
+            b.n_spaxels
+        ));
+    }
+    out.push_str(
+        "\n# Section 2: Broadband JWST/ALMA/GALEX/SDSS Filter Photometry\n\
+         filter_id,instrument,band,lambda_eff_um,flux_mjy,flux_jy,ab_mag,nu_fnu_cgs,snr_5sigma\n",
+    );
+    for f in &res.sed.filters {
+        out.push_str(&format!(
+            "{},{},{},{:.4},{:.6e},{:.6e},{:.3},{:.6e},{:.2}\n",
+            f.id,
+            f.instrument,
+            f.band_name,
+            f.lambda_eff_um,
+            f.flux_mjy,
+            f.flux_jy,
+            f.ab_mag,
+            f.nu_fnu_cgs,
+            f.snr_5sigma
+        ));
+    }
+    out
+}
+
+/// Export publication-ready AAS/ApJ LaTeX deluxetable summarizing nebular & dust SED diagnostics.
+pub fn format_nebular_apj_latex(res: &NebularSedAnalysisResult) -> String {
+    let b = &res.bpt;
+    let s = &res.sed;
+    format!(
+        "\\begin{{deluxetable*}}{{lrr}}\n\
+         \\tablecaption{{JWST/ALMA Nebular Emission, BPT Classification, Metallicity Gradient \\& UV--Submm SED Summary ({name})}}\n\
+         \\tablehead{{\\colhead{{Diagnostic}} & \\colhead{{Value}} & \\colhead{{Units / Notes}}}}\n\
+         \\startdata\n\
+         Redshift $z$ / $D_L$ & {z:.3} / {dl:.1} & Mpc (Planck18) \\\\\n\
+         $\\mathrm{{SFR}}_{{\\mathrm{{H}}\\alpha}}$ / $\\mathrm{{SFR}}_{{\\mathrm{{IR}}}}$ & {sfr_ha:.2} / {sfr_ir:.2} & $M_\\odot\\,\\mathrm{{yr}}^{{-1}}$ \\\\\n\
+         Balmer $E(B-V)$ / $A_V$ & {ebv:.3} / {av:.2} & mag ({law}) \\\\\n\
+         BPT Fractions (SF / Comp / Seyfert / LINER) & {sf:.1}\\% / {comp:.1}\\% / {sey:.1}\\% / {lin:.1}\\% & {ndet} spaxels \\\\\n\
+         Central $12+\\log(\\mathrm{{O/H}})$ & {oh0:.3} & Asplund+09 ($R_e = {re:.2}$ kpc) \\\\\n\
+         $\\nabla_R Z$ (True / PP04 O3N2 / N2) & {gt:+.4} / {go3:+.4} / {gn2:+.4} & $\\mathrm{{dex\\,kpc}}^{{-1}}$ \\\\\n\
+         $\\log(L_{{\\mathrm{{IR}}}}/L_\\odot)$ / $\\log(L_{{\\mathrm{{UV}}}}/L_\\odot)$ & {lir:.2} / {luv:.2} & $\\mathrm{{IRX}}={irx:+.2}$, $\\beta_{{\\mathrm{{UV}}}}={beta:+.2}$ \\\\\n\
+         Cold Dust $T_{{\\mathrm{{dust}}}}$ / $\\beta$ / $M_{{\\mathrm{{dust}}}}$ & {td:.1} / {db:.2} / {md:.2e} & K / index / $M_\\odot$ \\\\\n\
+         Energy Balance $|L_{{\\mathrm{{IR}}}}-L_{{\\mathrm{{abs}}}}|/L_{{\\mathrm{{abs}}}}$ & {eb:.3}\\% & Calzetti/DL07/MBB \\\\\n\
+         \\enddata\n\
+         \\end{{deluxetable*}}",
+        name = b.snapshot_name,
+        z = s.redshift,
+        dl = s.distance_mpc,
+        sfr_ha = b.sfr_ha_msun_yr,
+        sfr_ir = s.sfr_ir_msun_yr,
+        ebv = b.median_ebv_mag,
+        av = b.median_av_mag,
+        law = b.dust_law_label,
+        sf = b.fractions.f_sf * 100.0,
+        comp = b.fractions.f_composite * 100.0,
+        sey = b.fractions.f_seyfert * 100.0,
+        lin = b.fractions.f_liner * 100.0,
+        ndet = b.fractions.n_detected,
+        oh0 = b.metallicity.central_oh_true,
+        re = b.metallicity.r_eff_kpc,
+        gt = b.metallicity.slope_true_dex_kpc,
+        go3 = b.metallicity.slope_o3n2_dex_kpc,
+        gn2 = b.metallicity.slope_n2_dex_kpc,
+        lir = s.l_ir_lsun.max(1.0).log10(),
+        luv = s.l_uv_lsun.max(1.0).log10(),
+        irx = s.irx_log10,
+        beta = s.uv_beta_slope,
+        td = s.t_dust_cold_k,
+        db = s.dust_beta,
+        md = s.m_dust_msun,
+        eb = s.energy_balance_rel_err * 100.0,
+    )
+}
+
+/// Deterministic fast PRNG (xorshift64*) for reproducible synthetic galaxy benchmarks.
+struct SplitRng(u64);
+impl SplitRng {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    #[inline]
+    fn uniform(&mut self) -> f64 {
+        (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+    }
+    #[inline]
+    fn gauss(&mut self) -> f64 {
+        let u1 = self.uniform().clamp(1e-12, 1.0 - 1e-12);
+        let u2 = self.uniform();
+        (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+    }
+}
+
+/// Generate a physically rich synthetic star-forming spiral galaxy with a central Seyfert/LINER AGN,
+/// negative gas-phase metallicity gradient ($-0.045\,\mathrm{dex\,kpc}^{-1}$), spiral dust lanes,
+/// shock-heated outflow cone, and `PartType4` stars + `PartType5` SMBH.
+pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
+    let n = num_cells.clamp(2_000, 64_000);
+    let mut rng = SplitRng::new(41_000_160);
+
+    let mut x_kpc = Vec::with_capacity(n);
+    let mut y_kpc = Vec::with_capacity(n);
+    let mut z_kpc = Vec::with_capacity(n);
+    let mut vx_kms = Vec::with_capacity(n);
+    let mut vy_kms = Vec::with_capacity(n);
+    let mut vz_kms = Vec::with_capacity(n);
+    let mut nh_cm3 = Vec::with_capacity(n);
+    let mut temp_k = Vec::with_capacity(n);
+    let mut metallicity_zsun = Vec::with_capacity(n);
+    let mut hsml_kpc = Vec::with_capacity(n);
+    let mut mass_msun = Vec::with_capacity(n);
+    let mut x_hi = Vec::with_capacity(n);
+    let mut sfr_msun_yr = Vec::with_capacity(n);
+    let mut dust_msun = Vec::with_capacity(n);
+
+    let r_d = 4.4_f64; // disk scale length [kpc]
+    let n_disk = (n as f64 * 0.86) as usize;
+
+    for i in 0..n {
+        if i < n_disk {
+            // Exponential star-forming spiral disk
+            let u = rng.uniform().clamp(1e-5, 0.996);
+            let r = (-r_d * (1.0 - u).ln()).min(16.5);
+            let phi = rng.uniform() * 2.0 * PI;
+            // 2-arm logarithmic spiral enhancement
+            let arm_phase = 2.0 * phi - 3.6 * (r / 2.2 + 0.35).ln();
+            let arm_boost = 0.5 + 0.5 * arm_phase.cos();
+            let arm_sharp = arm_boost.powf(2.2);
+
+            let hz = 0.25 + 0.03 * r;
+            let z = rng.gauss() * hz;
+            let x = r * phi.cos();
+            let y = r * phi.sin();
+
+            // Flat rotation curve (~215 km/s)
+            let v_rot = 215.0 * (1.0 - (-r / 1.8).exp());
+            let vx = -v_rot * phi.sin() + rng.gauss() * 14.0;
+            let vy = v_rot * phi.cos() + rng.gauss() * 14.0;
+            let vz = rng.gauss() * 12.0;
+
+            // Negative radial metallicity gradient: 12 + log(O/H) = 8.90 - 0.045 * R
+            let oh_local = 8.90 - 0.045 * r + rng.gauss() * 0.04;
+            let z_sun = 10.0_f64.powf(oh_local - SOLAR_OH).clamp(0.12, 2.8);
+
+            let nh = ((6.5 * (-r / 3.8).exp() * (0.45 + 1.8 * arm_sharp))
+                * 10.0_f64.powf(rng.gauss() * 0.18))
+                .clamp(0.02, 120.0);
+            let temp = (8_500.0 + 4_000.0 * (1.0 - arm_boost) + rng.gauss().abs() * 2_000.0)
+                .clamp(2_000.0, 2.8e4);
+            let cell_mass = (3.5e5 * (0.6 + 0.9 * arm_sharp) * (24_000.0 / n as f64)).max(5.0e4);
+            let cell_sfr = if nh > 0.12 && r > 0.25 {
+                let s_base = 3.2e-4 * (nh / 2.0).powf(1.25) * (0.35 + 1.65 * arm_sharp) * (24_000.0 / n as f64);
+                s_base.max(0.0)
+            } else {
+                0.0
+            };
+            // Dust-to-metals ~ 0.42 + spiral dust lane concentration (typical M_dust ~ 6e7 Msun, A_V ~ 0.7-1.6 mag)
+            let cell_dust = 0.42 * 0.0134 * z_sun * cell_mass * (0.8 + 1.1 * arm_sharp) * 18.0;
+
+            x_kpc.push(x as f32);
+            y_kpc.push(y as f32);
+            z_kpc.push(z as f32);
+            vx_kms.push(vx as f32);
+            vy_kms.push(vy as f32);
+            vz_kms.push(vz as f32);
+            nh_cm3.push(nh as f32);
+            temp_k.push(temp as f32);
+            metallicity_zsun.push(z_sun as f32);
+            hsml_kpc.push((0.32 + 0.03 * r) as f32);
+            mass_msun.push(cell_mass as f32);
+            x_hi.push((0.55 * (1.0 - arm_sharp * 0.3)).clamp(0.05, 0.95) as f32);
+            sfr_msun_yr.push(cell_sfr as f32);
+            dust_msun.push(cell_dust as f32);
+        } else {
+            // Shocked biconical galactic outflow + warm LINER/AGN-illuminated inner halo
+            let r = 0.4 + rng.uniform().powf(0.8) * 9.5;
+            let phi = rng.uniform() * 2.0 * PI;
+            let cos_th = (rng.uniform() * 2.0 - 1.0) * 0.85;
+            let sin_th = (1.0 - cos_th * cos_th).sqrt();
+            let x = r * sin_th * phi.cos();
+            let y = r * sin_th * phi.sin();
+            let z = r * cos_th;
+
+            let v_out = 260.0 + rng.uniform() * 220.0;
+            let vx = v_out * (x / r) + rng.gauss() * 35.0;
+            let vy = v_out * (y / r) + rng.gauss() * 35.0;
+            let vz = v_out * (z / r) + rng.gauss() * 35.0;
+
+            let nh = (0.35 * (-r / 3.0).exp() + 0.02).clamp(0.01, 2.0);
+            let temp = (4.5e4 + rng.uniform() * 1.4e5) as f32;
+            let z_sun = (1.15 * (-r / 12.0).exp()).clamp(0.25, 1.8);
+            let cell_mass = (1.8e5 * (24_000.0 / n as f64)).max(3.0e4);
+
+            x_kpc.push(x as f32);
+            y_kpc.push(y as f32);
+            z_kpc.push(z as f32);
+            vx_kms.push(vx as f32);
+            vy_kms.push(vy as f32);
+            vz_kms.push(vz as f32);
+            nh_cm3.push(nh as f32);
+            temp_k.push(temp);
+            metallicity_zsun.push(z_sun as f32);
+            hsml_kpc.push((0.45 + 0.05 * r) as f32);
+            mass_msun.push(cell_mass as f32);
+            x_hi.push(0.05);
+            sfr_msun_yr.push(0.0);
+            dust_msun.push((0.15 * 0.0134 * z_sun * cell_mass) as f32);
+        }
+    }
+
+    // PartType4 stars (young spiral disk + old central bulge)
+    let n_stars = 4_000;
+    let mut stars = StarParticles {
+        x_kpc: Vec::with_capacity(n_stars),
+        y_kpc: Vec::with_capacity(n_stars),
+        z_kpc: Vec::with_capacity(n_stars),
+        hsml_kpc: Vec::with_capacity(n_stars),
+        lum_g: Vec::with_capacity(n_stars),
+        lum_r: Vec::with_capacity(n_stars),
+        lum_i: Vec::with_capacity(n_stars),
+        vx_kms: Vec::with_capacity(n_stars),
+        vy_kms: Vec::with_capacity(n_stars),
+        vz_kms: Vec::with_capacity(n_stars),
+        mass_msun: Vec::with_capacity(n_stars),
+        age_gyr: Vec::with_capacity(n_stars),
+        metallicity_zsun: Vec::with_capacity(n_stars),
+    };
+    for i in 0..n_stars {
+        let is_bulge = i < n_stars / 4;
+        let (r, z, age, m_star) = if is_bulge {
+            let r = (-1.1 * (1.0 - rng.uniform().clamp(1e-4, 0.99)).ln()).min(4.0);
+            (r, rng.gauss() * 0.8, 6.5 + rng.uniform() * 4.5, 1.4e7)
+        } else {
+            let r = (-4.0 * (1.0 - rng.uniform().clamp(1e-4, 0.995)).ln()).min(15.0);
+            let age = if rng.uniform() < 0.14 {
+                0.008 + rng.uniform() * 0.04
+            } else {
+                0.3 + rng.uniform() * 5.5
+            };
+            (r, rng.gauss() * 0.35, age, 9.0e6)
+        };
+        let phi = rng.uniform() * 2.0 * PI;
+        stars.x_kpc.push((r * phi.cos()) as f32);
+        stars.y_kpc.push((r * phi.sin()) as f32);
+        stars.z_kpc.push(z as f32);
+        stars.hsml_kpc.push(0.25);
+        stars.lum_g.push(1.0e6);
+        stars.lum_r.push(1.2e6);
+        stars.lum_i.push(1.3e6);
+        stars.vx_kms.push(0.0);
+        stars.vy_kms.push(0.0);
+        stars.vz_kms.push(0.0);
+        stars.mass_msun.push(m_star as f32);
+        stars.age_gyr.push(age as f32);
+        stars.metallicity_zsun.push((1.4 * (-r / 10.0).exp()).clamp(0.2, 2.2) as f32);
+    }
+
+    // PartType5 central SMBH driving Seyfert/Composite NLR
+    let bhs = BlackHoleParticles {
+        x_kpc: vec![0.0],
+        y_kpc: vec![0.0],
+        z_kpc: vec![0.0],
+        vx_kms: vec![0.0],
+        vy_kms: vec![0.0],
+        vz_kms: vec![0.0],
+        mass_msun: vec![3.2e7],
+        mdot_msun_yr: vec![0.045],
+        cum_egy_therm: vec![18.0],
+        cum_egy_kin: vec![2.5],
+        eddington_ratio: vec![0.065],
+    };
+
+    GasSnapshot {
+        meta: SnapshotMeta {
+            name: "TNG50-like Spiral + Seyfert AGN (Demo)".to_string(),
+            format: SimFormat::Synthetic,
+            num_cells: n,
+            redshift: 0.0,
+            box_size_kpc: 60.0,
+            center_kpc: [0.0, 0.0, 0.0],
+            rvir_kpc: 115.0,
+            eeos_reconstructed_cells: 0,
+            eeos_cold_fraction: 0.0,
+            xhat: [1.0, 0.0, 0.0],
+            yhat: [0.0, 1.0, 0.0],
+            lhat: [0.0, 0.0, 1.0],
+        },
+        x_kpc,
+        y_kpc,
+        z_kpc,
+        vx_kms,
+        vy_kms,
+        vz_kms,
+        nh_cm3,
+        temp_k,
+        metallicity_zsun,
+        hsml_kpc,
+        mass_msun,
+        x_hi,
+        bx_ug: Vec::new(),
+        by_ug: Vec::new(),
+        bz_ug: Vec::new(),
+        ne_cm3: Vec::new(),
+        sfr_msun_yr,
+        dust_msun,
+        stars: Some(stars),
+        black_holes: Some(bhs),
+    }
+}
+
+/// Generate a high-SFR dusty starburst / ULIRG benchmark galaxy with strong Balmer attenuation,
+/// intense FIR/ALMA submm dust emission, and shock-driven superwind.
+pub fn generate_demo_starburst_ulirg(num_cells: usize) -> GasSnapshot {
+    let mut snap = generate_demo_nebular_disk(num_cells);
+    snap.meta.name = "Dusty Starburst / ULIRG (Demo)".to_string();
+    snap.meta.redshift = 0.0;
+    for i in 0..snap.len() {
+        snap.sfr_msun_yr[i] *= 8.5;
+        snap.dust_msun[i] *= 3.4;
+        snap.metallicity_zsun[i] = (snap.metallicity_zsun[i] * 1.15).clamp(0.15, 3.2);
+    }
+    if let Some(bhs) = &mut snap.black_holes {
+        bhs.eddington_ratio.fill(0.14);
+    }
+    snap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_bpt_exact_kauffmann03_kewley01_schawinski07_boundaries() {
+        // Pure star-forming point well below Kauffmann+03
+        assert_eq!(classify_bpt_nii(-0.60, -0.30, 35.0), BptClass::StarForming);
+
+        // Composite point strictly between Kauffmann+03 and Kewley+01 at log([N II]/Hα) = -0.10
+        let y_ka = kauffmann03_nii_curve(-0.10).unwrap();
+        let y_ke = kewley01_nii_curve(-0.10).unwrap();
+        assert!(y_ke > y_ka);
+        let y_mid = 0.5 * (y_ka + y_ke);
+        assert_eq!(classify_bpt_nii(-0.10, y_mid, 25.0), BptClass::Composite);
+
+        // Seyfert point above Kewley+01 and above Schawinski+07
+        let y_sch = schawinski07_nii_seyfert_liner(0.05);
+        assert_eq!(classify_bpt_nii(0.05, y_sch + 0.35, 30.0), BptClass::Seyfert);
+
+        // LINER point above Kewley+01 (x >= 0.47 or y > ke01) and below Schawinski+07
+        let y_sch_lin = schawinski07_nii_seyfert_liner(0.20);
+        let y_ke_lin = kewley01_nii_curve(0.20).unwrap();
+        assert!(y_sch_lin > y_ke_lin);
+        let y_liner = 0.5 * (y_ke_lin + y_sch_lin);
+        assert_eq!(classify_bpt_nii(0.20, y_liner, 12.0), BptClass::Liner);
+
+        // Retired spaxel (EW(Hα) < 1.5 A)
+        assert_eq!(classify_bpt_nii(0.10, 0.20, 0.8), BptClass::Retired);
+
+        // WHAN diagnostics (Cid Fernandes+11)
+        assert_eq!(classify_whan(-0.6, 20.0), BptClass::StarForming);
+        assert_eq!(classify_whan(-0.1, 12.0), BptClass::Seyfert);
+        assert_eq!(classify_whan(-0.1, 4.5), BptClass::Liner);
+        assert_eq!(classify_whan(-0.1, 1.8), BptClass::Retired);
+    }
+
+    #[test]
+    fn test_case_b_balmer_decrement_ebv_inversion_exact() {
+        for dust_law in [DustLaw::Calzetti2000, DustLaw::Cardelli1989] {
+            let ebv_true = 0.42;
+            let k_ha = dust_law.k_lambda(LAMBDA_HA_A * 1e-4);
+            let k_hb = dust_law.k_lambda(LAMBDA_HB_A * 1e-4);
+            assert!(k_hb > k_ha, "k(Hbeta) must exceed k(Halpha)");
+            let ha_obs = CASE_B_HA_HB_RATIO * 10.0_f64.powf(-0.4 * k_ha * ebv_true);
+            let hb_obs = 1.0 * 10.0_f64.powf(-0.4 * k_hb * ebv_true);
+            let ebv_inv = balmer_decrement_to_ebv(ha_obs / hb_obs, dust_law);
+            assert!(
+                (ebv_inv - ebv_true).abs() < 1.0e-9,
+                "Expected E(B-V)={ebv_true}, got {ebv_inv} for {dust_law:?}"
+            );
+            // Unreddened Case B -> E(B-V) = 0
+            assert_eq!(balmer_decrement_to_ebv(CASE_B_HA_HB_RATIO, dust_law), 0.0);
+        }
+    }
+
+    #[test]
+    fn test_demo_nebular_bpt_gradient_and_fits_export() {
+        let snap = generate_demo_nebular_disk(8_000);
+        let req = NebularSedRequest {
+            size: 64,
+            ..Default::default()
+        };
+        let res = compute_nebular_bpt(&snap, &req);
+        assert_eq!(res.map_ha.len(), 64 * 64);
+        assert!(res.fractions.n_detected > 200, "Should detect rich disk emission");
+        assert!(res.fractions.f_sf > 0.25, "Disk must contain star-forming spaxels");
+        assert!(
+            res.fractions.f_agn_total + res.fractions.f_composite > 0.03,
+            "Central SMBH must drive Composite/AGN spaxels"
+        );
+        assert!(res.median_ebv_mag > 0.02 && res.median_ebv_mag < 2.0);
+        assert!(
+            res.metallicity.slope_true_dex_kpc < -0.015,
+            "Expected negative radial metallicity gradient, got {}",
+            res.metallicity.slope_true_dex_kpc
+        );
+        assert!(
+            res.metallicity.slope_o3n2_dex_kpc < -0.005,
+            "O3N2 should also recover negative radial gradient, got {}",
+            res.metallicity.slope_o3n2_dex_kpc
+        );
+
+        let fits = export_nebular_map_fits(&res, NebularFitsLayer::Ha);
+        assert_eq!(fits.len() % 2880, 0);
+        assert!(fits.starts_with(b"SIMPLE  ="));
+    }
+
+    #[test]
+    fn test_broadband_sed_energy_balance_and_jwst_alma_photometry() {
+        let snap = generate_demo_nebular_disk(6_000);
+        let req = NebularSedRequest {
+            size: 48,
+            redshift: 2.0,
+            ..Default::default()
+        };
+        let full = analyze_nebular_and_sed(&snap, &req);
+        let sed = &full.sed;
+
+        // Acceptance criterion: strict energy balance |L_IR - L_abs| / L_abs < 1%
+        assert!(
+            sed.energy_balance_rel_err < 0.005,
+            "Energy balance error {} exceeded 0.5%",
+            sed.energy_balance_rel_err
+        );
+        assert!(sed.l_ir_lsun > 1.0e8);
+        assert!(sed.l_uv_lsun > 1.0e8);
+        assert!(sed.distance_mpc > 12_000.0 && sed.distance_mpc < 20_000.0);
+
+        // Verify JWST NIRCam, MIRI, and ALMA filters have valid AB magnitudes & positive fluxes
+        let jwst_f444w = sed.filters.iter().find(|f| f.id == "jwst_f444w").unwrap();
+        let alma_b6 = sed.filters.iter().find(|f| f.id == "alma_b6").unwrap();
+        assert!(jwst_f444w.flux_mjy > 0.0 && jwst_f444w.ab_mag < 35.0);
+        assert!(alma_b6.flux_mjy > 0.0 && alma_b6.ab_mag < 35.0);
+
+        // Verify exact AB magnitude formula: m_AB = -2.5 log10(F_nu / 3631 Jy)
+        let expected_ab = -2.5 * (jwst_f444w.flux_jy / 3631.0).log10();
+        assert!((jwst_f444w.ab_mag - expected_ab).abs() < 1e-3);
+
+        // Verify CSV & ApJ LaTeX formatters emit non-empty structured output
+        let csv = format_nebular_csv(&full);
+        assert!(csv.contains("jwst_f444w") && csv.contains("alma_b6"));
+        let tex = format_nebular_apj_latex(&full);
+        assert!(tex.contains("\\begin{deluxetable*}") && tex.contains("Energy Balance"));
+    }
+}

@@ -121,6 +121,7 @@ export interface CommandPaletteActions {
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
+  onOpenJwstAlma?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -379,6 +380,15 @@ export class CommandPalette {
       'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
       30,
       () => this.extraActions.onOpenLensingPhaseSpace?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'JWST & ALMA Nebular / SED Observatory',
+      'BPT/WHAN emission-line diagnostics, Balmer E(B-V), 12+log(O/H) gradients & UV-to-ALMA broadband SED',
+      'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
+      30,
+      () => this.extraActions.onOpenJwstAlma?.(),
     );
     this.pushItem(
       items,

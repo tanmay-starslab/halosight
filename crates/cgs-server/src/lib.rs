@@ -11,6 +11,7 @@ pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
+pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod regions_api;
@@ -754,6 +755,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
+        .route(
+            "/api/nebular-sed/analyze",
+            post(nebular_sed_api::nebular_sed_analyze_handler),
+        )
+        .route("/api/nebular/bpt", post(nebular_sed_api::nebular_bpt_handler))
+        .route(
+            "/api/nebular/sed",
+            post(nebular_sed_api::nebular_sed_only_handler),
+        )
+        .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),

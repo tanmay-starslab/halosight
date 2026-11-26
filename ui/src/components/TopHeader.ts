@@ -56,6 +56,7 @@ export interface TopHeaderActions {
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
+  onOpenJwstAlma?: () => void;
   onOpenRemoteCompute?: () => void;
 }
 
@@ -316,6 +317,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-lensing-phase-space">
                 <span>Gravitational Lensing &amp; Phase-Space Lab</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-jwst-alma">
+                <span>JWST &amp; ALMA Nebular / SED Observatory</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster Compute…</span>
@@ -996,6 +1000,9 @@ export class TopHeader {
         break;
       case 'open-lensing-phase-space':
         this.actions.onOpenLensingPhaseSpace?.();
+        break;
+      case 'open-jwst-alma':
+        this.actions.onOpenJwstAlma?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();

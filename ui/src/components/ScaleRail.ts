@@ -55,6 +55,7 @@ export interface ScaleRailActions {
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenJwstAlma?: () => void;
 }
 
 function escapeHtml(value: string): string {
@@ -231,6 +232,13 @@ export class ScaleRail {
               title="Radio Synchrotron, Stokes Q/U &amp; HI 21 cm Observatory"
               aria-label="Open Radio Synchrotron and HI 21 cm Observatory"
             >${iconSvg('radio-dish', 13)}</button>
+            <button
+              type="button"
+              class="rail-explorer-btn"
+              data-open-jwst-alma
+              title="JWST NIRSpec/MIRI &amp; ALMA Nebular BPT, Metallicity &amp; Broadband SED Observatory"
+              aria-label="Open JWST and ALMA Nebular and SED Observatory"
+            >${iconSvg('jwst-prism', 13)}</button>
           </div>
         </div>
         <button
@@ -400,6 +408,10 @@ export class ScaleRail {
 
     this.el.querySelector('[data-open-radio-observatory]')?.addEventListener('click', () => {
       this.actions.onOpenRadioObservatory?.();
+    });
+
+    this.el.querySelector('[data-open-jwst-alma]')?.addEventListener('click', () => {
+      this.actions.onOpenJwstAlma?.();
     });
   }
 
