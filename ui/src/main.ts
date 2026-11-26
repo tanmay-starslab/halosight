@@ -34,6 +34,7 @@ import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -903,6 +904,7 @@ function bootstrap(): void {
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -953,6 +955,7 @@ function bootstrap(): void {
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -1001,6 +1004,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const outflowsLabModal = new OutflowsLabModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -2105,6 +2111,12 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'outflowsLab',
+    el: outflowsLabModal.el,
+    isOpen: () => outflowsLabModal.isOpen(),
+    close: (opts) => outflowsLabModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2169,6 +2181,10 @@ function bootstrap(): void {
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openOutflowsLab = () => {
+    modalManager.open('outflowsLab', () => outflowsLabModal.open());
   };
 
   openVoigtLab = () => {
@@ -2789,6 +2805,7 @@ function bootstrap(): void {
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3081,6 +3098,7 @@ function bootstrap(): void {
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    outflowsLabModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,

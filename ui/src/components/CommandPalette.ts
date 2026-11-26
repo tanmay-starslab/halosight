@@ -123,6 +123,7 @@ export interface CommandPaletteActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -390,6 +391,15 @@ export class CommandPalette {
       'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
       30,
       () => this.extraActions.onOpenJwstAlma?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Galactic Outflows & Winds Lab',
+      'Multiphase loading factors (eta_M, eta_E, eta_Z), Bernoulli escape vs fountain & down-the-barrel P-Cygni spectroscopy',
+      'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
+      31,
+      () => this.extraActions.onOpenOutflowsLab?.(),
     );
     this.pushItem(
       items,

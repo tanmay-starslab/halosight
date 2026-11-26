@@ -13,6 +13,7 @@ pub mod local_viz;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
 pub mod obs_api;
+pub mod outflows_api;
 pub mod radio_api;
 pub mod regions_api;
 pub mod remote_ssh;
@@ -770,6 +771,26 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route(
+            "/api/outflows/analyze",
+            post(outflows_api::outflows_analyze_handler),
+        )
+        .route(
+            "/api/outflows/loading",
+            post(outflows_api::outflows_loading_handler),
+        )
+        .route(
+            "/api/outflows/bernoulli",
+            post(outflows_api::outflows_bernoulli_handler),
+        )
+        .route(
+            "/api/outflows/down-the-barrel",
+            post(outflows_api::outflows_dtb_handler),
+        )
+        .route(
+            "/api/outflows/benchmarks",
+            get(outflows_api::outflows_benchmarks_handler),
+        )
         .route(
             "/api/remote/profiles",
             get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
