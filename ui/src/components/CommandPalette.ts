@@ -121,9 +121,11 @@ export interface CommandPaletteActions {
   onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -359,6 +361,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'Bayesian Photoionization & MCMC Absorber Inference Lab',
+      'CLOUDY c17.03/c23.01 affine-invariant MCMC corner plots, censored upper/lower limits & Skilling nested-sampling Bayes factor',
+      'bayesian mcmc cloudy photoionization absorber inference corner triangle plot nested sampling skilling emcee anesthetic fumagalli prochaska cos-halos ccc upper lower limit bayes factor evidence',
+      32,
+      () => this.extraActions.onOpenBayesianLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Virtual Observatory: IVOA VOTable 1.4 & SAMP Hub Bridge',
       'Export VOTable 1.4 XML (UCD1+/VOUnits) and 1-click SAMP broadcast to TOPCAT, Aladin & DS9',
       'virtual observatory vo ivoa votable 1.4 xml samp hub topcat aladin ds9 saoimageds9 broadcast fits table ucd vounit',
@@ -400,6 +411,15 @@ export class CommandPalette {
       'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
       30,
       () => this.extraActions.onOpenJwstAlma?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Galactic Outflows & Winds Lab',
+      'Multiphase loading factors (eta_M, eta_E, eta_Z), Bernoulli escape vs fountain & down-the-barrel P-Cygni spectroscopy',
+      'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
+      31,
+      () => this.extraActions.onOpenOutflowsLab?.(),
     );
     this.pushItem(
       items,
