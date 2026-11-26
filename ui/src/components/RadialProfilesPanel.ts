@@ -566,24 +566,71 @@ export class RadialProfilesPanel {
       <div class="rp-header" data-rp-header>
         <div class="rp-header-group">
           <div class="rp-seg" role="group" aria-label="Spherical or azimuthal sector">
-            <button type="button" class="rp-seg-btn active" data-rp-sector="all_sky" title="Full 4pi spherical shells">All</button>
-            <button type="button" class="rp-seg-btn" data-rp-sector="major_disk" title="Disk / major-axis sector (|Phi| < 30 deg)">Disk</button>
-            <button type="button" class="rp-seg-btn" data-rp-sector="minor_outflow" title="Biconical outflow / minor-axis sector (|Phi| > 60 deg)">Outflow</button>
+            <button
+              type="button"
+              class="rp-seg-btn active"
+              data-rp-sector="all_sky"
+              data-tip-title="All-Sky Spherical Shells"
+              data-tip="Average gas thermodynamics over full 4π solid-angle concentric radial shells."
+              data-tip-physics="Full 4π spherical average"
+            >All</button>
+            <button
+              type="button"
+              class="rp-seg-btn"
+              data-rp-sector="major_disk"
+              data-tip-title="Major-Axis Disk Sector"
+              data-tip="Restrict radial profiles to the equatorial disk plane to isolate co-rotating accretion."
+              data-tip-physics="|Φ| < 30° from galaxy major axis"
+            >Disk</button>
+            <button
+              type="button"
+              class="rp-seg-btn"
+              data-rp-sector="minor_outflow"
+              data-tip-title="Minor-Axis Outflow Cone"
+              data-tip="Restrict radial profiles to the biconical polar region driven by stellar or AGN winds."
+              data-tip-physics="|Φ| > 60° along polar minor axis"
+            >Outflow</button>
           </div>
           <div class="rp-seg" role="group" aria-label="Radial X-axis units">
-            <button type="button" class="rp-seg-btn active" data-rp-xaxis="r200" title="Normalize radius by virial radius R200c">r / R200c</button>
-            <button type="button" class="rp-seg-btn" data-rp-xaxis="kpc" title="Physical galactocentric radius in kpc">r [kpc]</button>
+            <button
+              type="button"
+              class="rp-seg-btn active"
+              data-rp-xaxis="r200"
+              data-tip-title="Virial-Normalized Radius"
+              data-tip="Scale galactocentric radius by R₂₀₀c for self-similar halo &amp; cluster comparisons."
+              data-tip-physics="x = r / R₂₀₀c"
+            >r / R200c</button>
+            <button
+              type="button"
+              class="rp-seg-btn"
+              data-rp-xaxis="kpc"
+              data-tip-title="Physical Radius [kpc]"
+              data-tip="Display proper galactocentric distance in kiloparsecs."
+              data-tip-physics="x = r [kpc]"
+            >r [kpc]</button>
           </div>
           <span data-rp-obs-slot style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
         </div>
         <div class="rp-header-group is-right">
-          <span class="rp-cc-pill" data-rp-cc-pill title="Hudson+10 / Lehle+24 Cool-Core classification">Computing profile...</span>
-          <span class="rp-source-tag" data-rp-source-tag title="Profile data source and Rust compute latency">--</span>
-          <button type="button" class="rp-export-btn" data-rp-export="csv" title="Download RFC-4180 CSV radial profile table">
+          <span class="rp-cc-pill" data-rp-cc-pill data-tip-title="Cool-Core Classification" data-tip="Hudson+10 &amp; Lehle+24 cool-core diagnostic from central entropy K₀ and cooling time t_cool,0.">Computing profile...</span>
+          <span class="rp-source-tag" data-rp-source-tag data-tip-title="Profile Provenance" data-tip="Backend engine source and Rust radial binning compute latency.">--</span>
+          <button
+            type="button"
+            class="rp-export-btn"
+            data-rp-export="csv"
+            data-tip-title="Export Radial Profile (CSV)"
+            data-tip="Download all radial shells (n_e, T_sl, K, t_cool/t_ff, Ṁ) as an RFC-4180 CSV table."
+          >
             ${iconSvg('download', 11)}
             <span>CSV</span>
           </button>
-          <button type="button" class="rp-export-btn" data-rp-export="latex" title="Download ApJ/MNRAS deluxetable LaTeX table">
+          <button
+            type="button"
+            class="rp-export-btn"
+            data-rp-export="latex"
+            data-tip-title="Export Radial Profile (LaTeX)"
+            data-tip="Download a formatted ApJ/MNRAS deluxetable ready for manuscript inclusion."
+          >
             ${iconSvg('download', 11)}
             <span>LaTeX</span>
           </button>

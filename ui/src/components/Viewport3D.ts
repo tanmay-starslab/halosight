@@ -1,4 +1,5 @@
 import { API_BASE, type HostedSightlineEntry } from '../api/client';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { CosmicObject, StudioState } from '../types';
 
@@ -329,6 +330,7 @@ export class Viewport3D {
   private onDopplerProfileEventBound: (ev: Event) => void;
   private onBrushParcelEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
+  private unsubSettings: () => void;
 
   constructor() {
     ensureCameraPresetStyles();
@@ -477,6 +479,19 @@ export class Viewport3D {
         }
       }
     });
+
+    this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      if (
+        changed.has('tooltipsEnabled') ||
+        changed.has('tooltipDelayMs') ||
+        changed.has('tooltipShowShortcuts') ||
+        changed.has('tooltipShowPhysics') ||
+        changed.has('reducedMotion') ||
+        changed.has('mathTypography')
+      ) {
+        this.post(settingsStore.getIframeSyncPayload());
+      }
+    });
   }
 
   private objectReloadKey(obj: CosmicObject): string {
@@ -536,6 +551,9 @@ export class Viewport3D {
     if (state.colorblindSafe) {
       params.set('cvd', '1');
     }
+    if (!settingsStore.get().tooltipsEnabled) {
+      params.set('tooltips', '0');
+    }
     params.set('impactB', String(state.ray.impactB));
     params.set('azimuthDeg', String(state.ray.azimuthDeg));
     params.set('inclinationDeg', String(state.ray.inclinationDeg));
@@ -577,11 +595,46 @@ export class Viewport3D {
     pill.setAttribute('aria-label', '3D camera presets');
     pill.setAttribute('data-camera-preset-pill', '');
 
-    const specs: Array<{ preset: CameraPreset; label: string; title: string; sepBefore?: boolean }> = [
-      { preset: 'face-on', label: 'Face', title: 'Face-on view (1)' },
-      { preset: 'edge-on', label: 'Edge', title: 'Edge-on view (2)' },
-      { preset: 'iso', label: 'Iso', title: 'Isometric view (3)' },
-      { preset: 'reset', label: 'Reset', title: 'Reset default home view (0 or R)', sepBefore: true },
+    const specs: Array<{
+      preset: CameraPreset;
+      label: string;
+      tipTitle: string;
+      tipBody: string;
+      tipPhysics?: string;
+      tipShortcut: string;
+      sepBefore?: boolean;
+    }> = [
+      {
+        preset: 'face-on',
+        label: 'Face',
+        tipTitle: 'Face-On Camera',
+        tipBody: 'Align 3D view along the galaxy angular momentum axis to inspect spiral structure and azimuthal CGM.',
+        tipPhysics: 'Inclination i = 0° (along L̂)',
+        tipShortcut: '1',
+      },
+      {
+        preset: 'edge-on',
+        label: 'Edge',
+        tipTitle: 'Edge-On Camera',
+        tipBody: 'View the stellar disk edge-on to inspect biconical minor-axis outflows and extraplanar gas.',
+        tipPhysics: 'Inclination i = 90° (perpendicular to L̂)',
+        tipShortcut: '2',
+      },
+      {
+        preset: 'iso',
+        label: 'Iso',
+        tipTitle: 'Isometric 3D View',
+        tipBody: 'Balanced 35°/45° three-quarter framing highlighting 3D depth and virial shell geometry.',
+        tipShortcut: '3',
+      },
+      {
+        preset: 'reset',
+        label: 'Reset',
+        tipTitle: 'Reset Home View',
+        tipBody: 'Restore scale-calibrated default framing, zoom distance, and target center.',
+        tipShortcut: '0 / R',
+        sepBefore: true,
+      },
     ];
 
     for (const spec of specs) {
@@ -595,7 +648,11 @@ export class Viewport3D {
       btn.type = 'button';
       btn.className = 'cgs-cam-preset-btn';
       btn.dataset.cameraPreset = spec.preset;
-      btn.title = spec.title;
+      btn.dataset.tipTitle = spec.tipTitle;
+      btn.dataset.tip = spec.tipBody;
+      if (spec.tipPhysics) btn.dataset.tipPhysics = spec.tipPhysics;
+      btn.dataset.tipShortcut = spec.tipShortcut;
+      btn.dataset.tipPlacement = 'right';
       btn.textContent = spec.label;
       btn.setAttribute('aria-pressed', 'false');
       btn.addEventListener('click', (ev) => {
@@ -746,6 +803,7 @@ export class Viewport3D {
     const state = store.get();
     this.post({ type: 'cgs-set-theme', theme: state.theme });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
+    this.post(settingsStore.getIframeSyncPayload());
     this.post({
       type: 'cgs-sync-ray',
       impactB: state.ray.impactB,
@@ -1306,6 +1364,7 @@ export class Viewport3D {
     this.loadingChipEl?.remove();
     this.loadingChipEl = null;
     this.unsubscribe();
+    this.unsubSettings();
     this.iframe?.remove();
     this.iframe = null;
   }

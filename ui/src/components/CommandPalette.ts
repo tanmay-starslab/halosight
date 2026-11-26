@@ -7,6 +7,7 @@ import {
   SCALE_ORDER,
   SCALES,
 } from '../data/catalog';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -110,6 +111,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
+  onOpenSettings?: () => void;
 }
 
 export class CommandPalette {
@@ -235,6 +237,28 @@ export class CommandPalette {
   private rebuildCatalogItems(): void {
     const items: PaletteItem[] = [];
 
+    this.pushItem(
+      items,
+      'Actions',
+      'Studio Settings & Preferences…',
+      '⌘, — Tooltips on/off, hover delay, typography, accessibility, audio & API status',
+      'settings preferences tooltips toggle disable enable delay math latex density audio api cache diagnostics',
+      30,
+      () => this.extraActions.onOpenSettings?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Tooltips Across Studio (On / Off)',
+      'Master switch for floating scientific tooltips & 3D stage tooltips',
+      'tooltips toggle on off disable enable hover guidance help',
+      28,
+      () => {
+        const next = !settingsStore.get().tooltipsEnabled;
+        uisfx.play(next ? 'toggle-on' : 'toggle-off');
+        settingsStore.update({ tooltipsEnabled: next });
+      },
+    );
     this.pushItem(
       items,
       'Actions',

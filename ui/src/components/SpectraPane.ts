@@ -3088,9 +3088,27 @@ export class SpectraPane {
       <div class="spectra-toolbar">
         <div class="spectra-row-primary">
           <div class="segmented spectra-view-tabs" role="group" aria-label="Spectra view mode">
-            <button class="segmented-btn pane-tab active" data-view="spectra">Spectra</button>
-            <button class="segmented-btn pane-tab" data-view="detectability">Detectability</button>
-            <button class="segmented-btn pane-tab" data-view="analysis">Analysis</button>
+            <button
+              class="segmented-btn pane-tab active"
+              data-view="spectra"
+              data-tip-title="Synthetic Absorption Spectra"
+              data-tip="16-ion Voigt absorption profiles convolved with instrument LSF and photon noise."
+              data-tip-physics="τ(v) = N σ₀ f λ₀ H(a, u)  |  Click any ion for high-res zoom"
+            >Spectra</button>
+            <button
+              class="segmented-btn pane-tab"
+              data-view="detectability"
+              data-tip-title="Facility Detectability &amp; Sensitivity"
+              data-tip="Compare sightline EW significance against HST/COS, HWO, XRISM, Athena X-IFU, and LEM."
+              data-tip-physics="S/N_min(R) for 3σ &amp; 5σ detections across redshifted z_obs"
+            >Detectability</button>
+            <button
+              class="segmented-btn pane-tab"
+              data-view="analysis"
+              data-tip-title="CGM / ICM Statistical Analysis"
+              data-tip="Radial N_ion(b), T–n_H phase diagram, covering fractions, LOS profiles, and azimuthal bimodality."
+              data-tip-physics="CLOUDY c17.03 / c23.01  |  Wilson 68% CI  |  Obs Crossmatch"
+            >Analysis</button>
           </div>
 
           <div class="spectra-scrubber-group">
@@ -3104,7 +3122,9 @@ export class SpectraPane {
               <button
                 type="button"
                 data-action="prev-sightline"
-                title="Previous hosted sightline (←)"
+                data-tip-title="Previous Sightline"
+                data-tip="Step backward through the catalog sightlines for this object."
+                data-tip-shortcut="["
                 aria-label="Previous hosted sightline"
               >←</button>
               <button
@@ -3114,12 +3134,17 @@ export class SpectraPane {
                 data-action="toggle-sightline-finder"
                 aria-haspopup="dialog"
                 aria-expanded="false"
-                title="Smart Sightline Finder &amp; Scientific Filter (⌘J / Ctrl+J)"
+                data-tip-title="Smart Sightline Finder"
+                data-tip="Query and rank sightlines by Strong O VI, LLS/DLA, Multiphase, Outflow, or Disk geometry."
+                data-tip-physics="Filter by ion log N [cm⁻²], impact b [kpc], &amp; azimuth Φ"
+                data-tip-shortcut="⌘J"
               >Ray 1 / 1</button>
               <button
                 type="button"
                 data-action="next-sightline"
-                title="Next hosted sightline (→)"
+                data-tip-title="Next Sightline"
+                data-tip="Step forward through the catalog sightlines for this object."
+                data-tip-shortcut="]"
                 aria-label="Next hosted sightline"
               >→</button>
               <span class="v-sep" aria-hidden="true"></span>
@@ -3135,7 +3160,9 @@ export class SpectraPane {
                 class="mini-pill-btn local-survey-btn"
                 data-action="cast-local-survey"
                 data-slot="local-survey-btn"
-                title="Cast Rayon-parallel exact SALSA sightline survey on this local simulation"
+                data-tip-title="Cast Local SALSA Sightline Survey"
+                data-tip="Trace Rayon-parallel exact Voronoi rays across the loaded HDF5 snapshot for radial &amp; azimuthal statistics."
+                data-tip-physics="36 / 64 / 100 exact SALSA Voronoi rays  |  16 ions"
               ><span data-slot="local-survey-label">Survey 64</span></button>
               <button
                 type="button"
@@ -3145,7 +3172,8 @@ export class SpectraPane {
                 aria-haspopup="menu"
                 aria-expanded="false"
                 aria-label="Choose local survey ray count"
-                title="Choose survey ray count (36, 64, or 100 rays)"
+                data-tip-title="Survey Ray Count"
+                data-tip="Choose 36 (Fast), 64 (Standard), or 100 (Dense) sightline rays."
               >▾</button>
               <div class="local-survey-menu" data-slot="local-survey-menu" role="menu" hidden>
                 <button type="button" class="local-survey-opt" role="menuitem" data-survey-rays="36">36 rays <span class="mono">Fast</span></button>
@@ -3283,15 +3311,56 @@ export class SpectraPane {
         <div class="spectra-row-context" data-slot="spectra-context-row">
           <div class="spectra-context-left">
             <div class="segmented" role="group" aria-label="Spectral band filter" data-slot="band-filter-group">
-              <button class="segmented-btn" data-band="ALL" data-slot="all-band-btn">All 12</button>
-              <button class="segmented-btn" data-band="UV">UV</button>
-              <button class="segmented-btn" data-band="EUV">EUV</button>
-              <button class="segmented-btn" data-band="X-ray">X-ray</button>
+              <button
+                class="segmented-btn"
+                data-band="ALL"
+                data-slot="all-band-btn"
+                data-tip-title="All Spectral Bands"
+                data-tip="Show all 12–16 ion transitions spanning cool UV, warm-hot EUV, and hot X-ray regimes."
+              >All 12</button>
+              <button
+                class="segmented-btn"
+                data-band="UV"
+                data-tip-title="Rest-Frame UV Ions"
+                data-tip="Filter to cool &amp; warm FUV/NUV absorption lines (H I, Mg II, Si II–IV, C II–IV, N V, O VI)."
+                data-tip-physics="λ₀ ≈ 977–2796 Å  |  T ~ 10⁴–10⁵.⁵ K"
+              >UV</button>
+              <button
+                class="segmented-btn"
+                data-band="EUV"
+                data-tip-title="Extreme-UV Transition Ions"
+                data-tip="Filter to warm-hot EUV coronal transitions such as Ne VIII 770 Å and Mg X 610 Å."
+                data-tip-physics="λ₀ ≈ 610–780 Å  |  T ~ 10⁵.⁸–10⁶.¹ K"
+              >EUV</button>
+              <button
+                class="segmented-btn"
+                data-band="X-ray"
+                data-tip-title="Soft X-Ray Hot Halo Ions"
+                data-tip="Filter to hot CGM/ICM resonant X-ray lines (O VII 21.6 Å, O VIII 18.97 Å, Fe XVII 15.01 Å)."
+                data-tip-physics="λ₀ ≈ 1.85–21.6 Å  |  T ~ 10⁶.³–10⁷.⁵ K"
+              >X-ray</button>
             </div>
 
             <div class="segmented spectra-layout-toggle" role="group" aria-label="Spectra layout mode" data-slot="spectra-layout-group">
-              <button type="button" class="segmented-btn active" data-spectra-view="grid" aria-pressed="true" title="Multi-panel grid view (V)">Grid</button>
-              <button type="button" class="segmented-btn" data-spectra-view="stack" aria-pressed="false" title="Aligned multi-ion velocity stack &amp; drag caliper (V)">Stack</button>
+              <button
+                type="button"
+                class="segmented-btn active"
+                data-spectra-view="grid"
+                aria-pressed="true"
+                data-tip-title="Multi-Ion Spectra Grid"
+                data-tip="Display each ion transition in its own velocity panel with Voigt components and column density."
+                data-tip-shortcut="V"
+              >Grid</button>
+              <button
+                type="button"
+                class="segmented-btn"
+                data-spectra-view="stack"
+                aria-pressed="false"
+                data-tip-title="Aligned Velocity Stack &amp; Caliper"
+                data-tip="Stack ions by ionization energy on a shared velocity axis. Drag to measure windowed EW &amp; ion ratios."
+                data-tip-physics="Ordered low → high IP  |  Interactive [v_min, v_max] caliper"
+                data-tip-shortcut="V"
+              >Stack</button>
             </div>
 
             <div class="spectra-popover-anchor">
@@ -3300,7 +3369,9 @@ export class SpectraPane {
                 class="spectra-telemetry-pill"
                 data-action="toggle-controls"
                 aria-expanded="false"
-                title="Instrument, Display Layers &amp; Sightline Ray Controls"
+                data-tip-title="Instrument LSF, S/N &amp; Ray Controls"
+                data-tip="Adjust resolving power R (UV/EUV/X-ray), signal-to-noise S/N, velocity window, and sightline geometry."
+                data-tip-physics="Δv_LSF = c / R  |  Gaussian photon noise 1/(S/N)"
               >
                 ${iconSvg('sliders', 12)}
                 <span class="mono spectra-telemetry-content" data-slot="telemetry-pill"><span>R 18k</span><span class="v-sep" aria-hidden="true"></span><span>S/N 25</span></span>
@@ -3415,7 +3486,9 @@ export class SpectraPane {
               type="button"
               class="mini-pill-btn"
               data-spectra-compare-pin
-              title="Pin current galaxy &amp; sightline as comparison reference"
+              data-tip-title="Pin Reference Sightline"
+              data-tip="Pin the current galaxy &amp; sightline to overlay, subtract (Δ Diff), or blink against another halo."
+              data-tip-shortcut="P"
             >
               ${iconSvg('pin', 11)}
               <span>Pin Ref</span>
@@ -3425,7 +3498,9 @@ export class SpectraPane {
               class="mini-pill-btn mono"
               data-spectra-compare-clear
               hidden
-              title="Clear pinned comparison reference"
+              data-tip-title="Clear Comparison Reference"
+              data-tip="Remove the pinned reference overlay from Spectra and Analysis."
+              data-tip-shortcut="P"
               style="display:none;max-width:138px;"
             >
               <span data-slot="spectra-compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
@@ -3440,19 +3515,28 @@ export class SpectraPane {
               aria-label="Comparison display mode"
               hidden
             >
-              <button type="button" class="spectra-compare-mode-btn active" data-compare-mode="overlay" aria-pressed="true" title="Overlay active and reference spectra">Overlay</button>
+              <button type="button" class="spectra-compare-mode-btn active" data-compare-mode="overlay" aria-pressed="true" data-tip-title="Overlay Comparison" data-tip="Draw active and reference spectra together on identical velocity axes.">Overlay</button>
               <span class="v-sep" aria-hidden="true"></span>
-              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="diff" aria-pressed="false" title="Differential spectrum (F_active - F_ref) with ±3σ noise band">Δ Diff</button>
+              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="diff" aria-pressed="false" data-tip-title="Differential Flux (Δ Diff)" data-tip="Plot residual F_active − F_ref with ±3σ photon-noise envelope." data-tip-physics="ΔF(v) = F_active(v) − F_ref(v)">Δ Diff</button>
               <span class="v-sep" aria-hidden="true"></span>
-              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="blink" aria-pressed="false" title="Blink between Active and Reference (B / click again to toggle frame)">Blink</button>
+              <button type="button" class="spectra-compare-mode-btn" data-compare-mode="blink" aria-pressed="false" data-tip-title="Blink Comparison" data-tip="Rapidly alternate between Active and Reference spectra." data-tip-shortcut="B">Blink</button>
             </div>
             <button
               type="button"
               class="mini-pill-btn"
               data-spectra-copy-latex
-              title="Copy 12-ion LaTeX kinematics table"
+              data-tip-title="Copy LaTeX Kinematics Table"
+              data-tip="Copy an ApJ/MNRAS-ready 12-ion table with rest equivalent width, Δv₉₀, and apparent optical depth log N."
+              data-tip-physics="W_r [mÅ]  |  Δv₉₀ [km/s]  |  log N_AOD [cm⁻²]"
             >LaTeX</button>
-            <button class="mini-pill-btn" data-action="cast-now" title="Cast sightline ray (Space)">${iconSvg('refresh', 11)}<span>Cast</span></button>
+            <button
+              class="mini-pill-btn"
+              data-action="cast-now"
+              data-tip-title="Cast Sightline Ray"
+              data-tip="Re-integrate the 16-ion Voigt absorption spectrum along the active 3D sightline."
+              data-tip-physics="SALSA Voronoi ray-trace + CLOUDY ion fractions"
+              data-tip-shortcut="Space"
+            >${iconSvg('refresh', 11)}<span>Cast</span></button>
           </div>
         </div>
 
@@ -3603,6 +3687,10 @@ export class SpectraPane {
       <div
         class="spectra-mm-strip mono"
         data-multimessenger-strip
+        data-tip-title="Multi-Messenger LOS Integrals (FRB &amp; SZ)"
+        data-tip="Line-of-sight Dispersion Measure, Faraday Rotation Measure, thermal SZ Compton-y, and kinetic SZ ΔT."
+        data-tip-physics="DM = ∫ n_e dl  |  RM ∝ ∫ n_e B_∥ dl  |  y = (σ_T / m_e c²) ∫ P_e dl"
+        data-tip-placement="top"
         role="region"
         aria-label="Multi-Messenger LOS Integrals (FRB DM, Faraday RM, tSZ, kSZ)"
         hidden
@@ -3619,7 +3707,10 @@ export class SpectraPane {
           type="button"
           class="spectra-explainer-link"
           data-action="open-explainer"
-          title="How Was This Spectrum Made? (Interactive 5-Case Explainer)"
+          data-tip-title="How Was This Spectrum Made?"
+          data-tip="Interactive 5-case radiative-transfer walkthrough covering ISM, CGM, ICM, IGM, and SALSA Voronoi sightlines."
+          data-tip-physics="Voronoi Ray → CLOUDY f_ion → Voigt τ(v) → LSF Convolution"
+          data-tip-placement="top"
           aria-label="How Was This Spectrum Made?"
         >
           <span>How it's made</span>
