@@ -135,6 +135,7 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
@@ -536,6 +537,15 @@ export class CommandPalette {
       'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
       31,
       () => this.extraActions.onOpenRemoteCompute?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Live Python & Jupyter Console Drawer',
+      '⇧⌘J / Ctrl+` — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
+      31,
+      () => this.extraActions.onToggleNotebookConsole?.(),
     );
     this.pushItem(
       items,
