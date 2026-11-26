@@ -17,6 +17,7 @@ import { ExportModal, type ExportContext } from './components/ExportModal';
 import { Hdf5Modal } from './components/Hdf5Modal';
 import { HelpModal } from './components/HelpModal';
 import { mountIconSprite } from './components/IconSprite';
+import { IfuViewerModal } from './components/IfuViewerModal';
 import { MergerHistoryModal } from './components/MergerHistoryModal';
 import { PerfHud } from './components/PerfHud';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -853,10 +854,12 @@ function bootstrap(): void {
   let openSpectrumExplainer = (_initialCase?: ExplainerCaseId): void => {};
   let openScalingExplorer = (_mode?: 'atlas' | 'supplementary'): void => {};
   let openMergerHistory = (): void => {};
+  let openIfuViewer = (_initialPath?: string): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenIfuViewer: () => openIfuViewer(),
   });
   const viewport = new Viewport3D();
 
@@ -876,6 +879,7 @@ function bootstrap(): void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenMergerHistory: () => openMergerHistory(),
+    onOpenIfuViewer: () => openIfuViewer(),
   });
 
   const showToast = createToastController(root);
@@ -945,6 +949,7 @@ function bootstrap(): void {
 
     return {
       scale: st.activeScale,
+      objectId: obj.id,
       galaxyLabel: obj.name,
       suite: obj.suite,
       bKpc,
@@ -952,6 +957,10 @@ function bootstrap(): void {
       redshift: obj.redshift,
       activeTab,
       theme: st.theme,
+      rUV: st.spectraControls.rUV,
+      snr: st.spectraControls.snr,
+      azimuthDeg: st.ray.azimuthDeg,
+      inclinationDeg: st.ray.inclinationDeg,
       capture3dDataUrl: () => viewport.captureFrameDataUrl(2500),
       captureRightCanvases: () => {
         const curTab = getActiveRightTab(spectra.el);
@@ -1227,6 +1236,12 @@ function bootstrap(): void {
   });
 
   const mergerHistoryModal = new MergerHistoryModal({
+    onNotify: (msg, sub) => {
+      showToast(msg, sub);
+    },
+  });
+
+  const ifuViewerModal = new IfuViewerModal({
     onNotify: (msg, sub) => {
       showToast(msg, sub);
     },
@@ -1612,10 +1627,25 @@ function bootstrap(): void {
     }
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
     mergerHistoryModal.open();
+  };
+
+  openIfuViewer = (initialPath?: string) => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    store.closeAllModals();
+    ifuViewerModal.open(initialPath);
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2106,6 +2136,7 @@ function bootstrap(): void {
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
       onOpenMergerHistory: () => openMergerHistory(),
+      onOpenIfuViewer: () => openIfuViewer(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2370,6 +2401,7 @@ function bootstrap(): void {
     explainerModal.el,
     scalingExplorerModal.el,
     mergerHistoryModal.el,
+    ifuViewerModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -2490,6 +2522,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2606,6 +2639,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2622,6 +2656,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2662,6 +2697,7 @@ function bootstrap(): void {
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+      if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
       if (askDrawer.isOpen()) {
         askDrawer.close();
         header.setAskOpen(false);
@@ -2686,6 +2722,10 @@ function bootstrap(): void {
       }
       if (explainerModal.isOpen()) {
         explainerModal.close();
+        return;
+      }
+      if (ifuViewerModal.isOpen()) {
+        ifuViewerModal.close();
         return;
       }
       if (askDrawer.isOpen()) {
@@ -2736,6 +2776,7 @@ function bootstrap(): void {
         explainerModal.isOpen() ||
         scalingExplorerModal.isOpen() ||
         mergerHistoryModal.isOpen() ||
+        ifuViewerModal.isOpen() ||
         askDrawer.isOpen() ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.el);
       if (shortcutsModal.isOpen() || !otherModalOpen) {

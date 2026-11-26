@@ -34,6 +34,7 @@ export type IconName =
   | 'explainer'
   | 'scatter'
   | 'history-tree'
+  | 'ifu-cube'
   | 'fullscreen'
   | 'exit-fullscreen';
 
@@ -155,6 +156,11 @@ const SPRITE_MARKUP = `
       <circle cx="8" cy="3.1" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="3.9" cy="5.1" r="1.15" fill="currentColor" stroke="none"/>
       <circle cx="12.3" cy="3.4" r="1.15" fill="currentColor" stroke="none"/>
+    </symbol>
+    <symbol id="cgs-ifu-cube" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M8 1.8L13.6 4.8v6.4L8 14.2 2.4 11.2V4.8z"/>
+      <path d="M8 7.8v6.4M2.4 4.8L8 7.8l5.6-3"/>
+      <path d="M4.6 9.3L8 11.1l3.4-1.8" opacity="0.72"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

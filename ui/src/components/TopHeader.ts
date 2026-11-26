@@ -37,6 +37,7 @@ export interface TopHeaderActions {
   onOpenExplainer?: () => void;
   onOpenScalingExplorer?: () => void;
   onOpenMergerHistory?: () => void;
+  onOpenIfuViewer?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -210,6 +211,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-merger-history">
                 <span>Cosmic History &amp; Merger Tree</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-ifu-viewer">
+                <span>3D FITS IFU Moment-Map Viewer</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -693,6 +697,9 @@ export class TopHeader {
         break;
       case 'open-merger-history':
         this.actions.onOpenMergerHistory?.();
+        break;
+      case 'open-ifu-viewer':
+        this.actions.onOpenIfuViewer?.();
         break;
       case 'help-docs':
       case 'help-about':
