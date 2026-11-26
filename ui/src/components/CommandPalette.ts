@@ -118,6 +118,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenMhdTopology?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
   onOpenBayesianLab?: () => void;
@@ -331,6 +332,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      '3D MHD Topology, LIC & Faraday RM Synthesis Studio',
+      'Cabral & Leedom LIC magnetic drapery, 3D RK4 streamlines, E_K(k)/E_B(k) Helmholtz turbulence & RM-CLEAN',
+      'mhd magnetic field topology lic line integral convolution drapery rk4 streamlines helicity turbulence power spectrum kolmogorov burgers helmholtz solenoidal compressive faraday rm synthesis rm-clean rmtf rmsf brentjens de bruyn burn slab vla meerkat lofar ska plasma beta alfven mach',
+      31,
+      () => this.extraActions.onOpenMhdTopology?.(),
     );
     this.pushItem(
       items,

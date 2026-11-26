@@ -40,6 +40,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
 pub mod merger_tree;
+pub mod mhd_topology;
 pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
@@ -214,6 +215,17 @@ pub use merger_tree::{
     planck15_lookback_time_gyr, tng_snap_to_redshift, weinberger17_chi_threshold, AssemblyHistory,
     AssemblyMeta, MergerClass, MergerEvent, MpbPoint, RawSublinkNode, RawSublinkPayload, TreeEdge,
     TreeNode, TNG_SNAP_REDSHIFTS,
+};
+pub use mhd_topology::{
+    analyze_mhd_topology, compute_lic_2d, compute_mhd_lic_slice, compute_mhd_turbulence,
+    deposit_mhd_grid, format_mhd_apj_latex, format_mhd_csv, generate_demo_mhd_cluster,
+    generate_demo_mhd_dynamo, helmholtz_hodge_fractions, run_rm_synthesis,
+    synthesize_burn_slab_channels, synthesize_faraday_thin_channels,
+    synthesize_sightline_rm_channels, trace_3d_streamlines, trace_rk4_streamline_fn,
+    FaradayComplexity, LicOverlayMode, LicSliceResult, MagneticStreamline, MhdAnalysisRequest,
+    MhdAnalysisResult, MhdCube3D, RadialMhdBin, RmChannelInput, RmCleanComponent, RmRadioBand,
+    RmSynthesisResult, SliceAxis, StreamlineVertex, StreamlinesResult, TurbulenceResult,
+    TurbulenceSpectrumBin, RM_PREFACTOR,
 };
 pub use obs_benchmarks::{
     builtin_obs_surveys, crossmatch_observations, crossmatch_observations_with_meta,
