@@ -1,0 +1,3445 @@
+//! Wave 43B (GitHub Issue #179): Bayesian Photoionization & MCMC / Nested-Sampling
+//! Absorber Inference Engine (`bayesian_absorber.rs`).
+//!
+//! Pure-Rust, zero-C-dependency, `rayon`-parallelized Bayesian inverse-modeling engine
+//! operating directly on Cosmic Gas Studio's embedded 4D CLOUDY `c17.03 / FG11` and
+//! `c23.01 / FG20` ionization grids (`crate::ionization`).
+//!
+//! Implements:
+//! 1. **Censored Observational Log-Likelihood** (Fumagalli, O'Meara & Prochaska 2016,
+//!    MNRAS 455, 4100; Prochaska et al. 2017, ApJ 837, 169) handling detections,
+//!    non-detection upper limits, and saturated lower limits with an asymptotic
+//!    `ln(0.5 * erfc(u))` tail expansion (zero `NaN` or `-inf` overflows).
+//! 2. **Goodman & Weare (2010) Affine-Invariant Ensemble MCMC** (`emcee`-equivalent)
+//!    with red-black parallel half-ensemble stretch moves, deterministic seeded PRNG,
+//!    split Gelman-Rubin $\hat{R}$, acceptance fraction, integrated autocorrelation time
+//!    $\tau_{\rm int}$, and effective sample size (ESS).
+//! 3. **Skilling (2004) Nested Sampling** computing marginal likelihood
+//!    $\ln \mathcal{Z} \pm \sigma_{\ln \mathcal{Z}}$, Kullback-Leibler information $H$,
+//!    and Jeffreys-scale Bayes factors $\Delta \ln \mathcal{Z}$ comparing:
+//!    - Single-Phase PIE (`CLOUDY c17.03 / FG11` vs `c23.01 / FG20`),
+//!    - Two-Phase Multiphase (Cool PIE + Warm CIE/PIE in thermal pressure balance),
+//!    - Pure Collisional Ionization Equilibrium (CIE).
+//! 4. **Derived Physical Posteriors & Corner-Plot Statistics**: ionization parameter
+//!    $\log U$, cloud thickness $\log(L/\mathrm{kpc})$, thermal pressure $\log(P/k_B)$,
+//!    1D smooth KDE marginals, 2D 68%/95% HPD credible contour levels, posterior
+//!    predictive column densities, and ApJ LaTeX / CSV exporters.
+
+use crate::ionization::{
+    log10_ion_fraction_with_model, IonId, IonizationModel, LOGF_MIN, NH_MAX, NH_MIN, T_MAX, T_MIN,
+    Z_MAX, Z_MIN,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{LN_2, PI, SQRT_2};
+
+/// Speed of light in cm s^-1.
+pub const C_LIGHT_CGS: f64 = 2.99792458e10;
+/// Centimeters per kiloparsec.
+pub const CM_PER_KPC: f64 = 3.085677581491367e21;
+/// Log10(c [cm/s]).
+const LOG10_C_CGS: f64 = 10.476820702927927;
+/// Log10(cm / kpc).
+const LOG10_CM_PER_KPC: f64 = 21.48935052651783;
+/// Stretch-move scale parameter `a` (Goodman & Weare 2010 standard default).
+const STRETCH_A: f64 = 2.0;
+
+/// Measurement censoring flag for an observed ionic column density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObsCensorFlag {
+    /// Gaussian detection $\log_{10} N_{\rm obs} \pm \sigma$.
+    #[default]
+    #[serde(alias = "det", alias = "detected")]
+    Detection,
+    /// Non-detection upper limit $\log_{10} N < \log_{10} N_{\rm lim}$ (1-sigma width $\sigma$).
+    #[serde(alias = "upper", alias = "ul", alias = "ulim", alias = "<")]
+    UpperLimit,
+    /// Saturated lower limit $\log_{10} N > \log_{10} N_{\rm lim}$ (1-sigma width $\sigma$).
+    #[serde(alias = "lower", alias = "ll", alias = "llim", alias = ">", alias = "saturated")]
+    LowerLimit,
+}
+
+impl ObsCensorFlag {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Detection => "=",
+            Self::UpperLimit => "<",
+            Self::LowerLimit => ">",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Detection => "Detection",
+            Self::UpperLimit => "Upper Limit (<)",
+            Self::LowerLimit => "Lower Limit (> sat)",
+        }
+    }
+}
+
+/// A single observed ionic column-density constraint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonConstraint {
+    /// Ion name (e.g. `"HI"`, `"MgII"`, `"SiII"`, `"SiIII"`, `"CIII"`, `"CIV"`, `"OVI"`).
+    pub ion: String,
+    /// Measured or limit $\log_{10}(N / \mathrm{cm}^{-2})$.
+    pub log_n: f64,
+    /// $1\sigma$ measurement uncertainty (or limit softness) in dex.
+    #[serde(default = "default_sigma_dex")]
+    pub sigma: f64,
+    /// Censoring flag (`detection`, `upper_limit`, `lower_limit`).
+    #[serde(default)]
+    pub flag: ObsCensorFlag,
+}
+
+fn default_sigma_dex() -> f64 {
+    0.10
+}
+
+/// Physical ionization model family for Bayesian inference & nested-sampling comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AbsorberModelKind {
+    /// Single-phase photoionization + collisional equilibrium slab on the CLOUDY grid.
+    #[default]
+    #[serde(alias = "single", alias = "single_phase", alias = "pie")]
+    SinglePhasePie,
+    /// Two-phase absorber: cool PIE cloud + warm CIE/PIE corona in pressure balance.
+    #[serde(alias = "two_phase", alias = "multiphase", alias = "two_phase_pie")]
+    TwoPhasePieCie,
+    /// Pure collisional ionization equilibrium (high-density UVB-free limit).
+    #[serde(alias = "cie", alias = "collisional")]
+    PureCie,
+}
+
+impl AbsorberModelKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::SinglePhasePie => "single_phase_pie",
+            Self::TwoPhasePieCie => "two_phase_pie_cie",
+            Self::PureCie => "pure_cie",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SinglePhasePie => "Single-Phase PIE",
+            Self::TwoPhasePieCie => "Two-Phase (Cool PIE + Warm CIE/PIE)",
+            Self::PureCie => "Pure CIE",
+        }
+    }
+}
+
+/// Uniform prior box bounds for physical model parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriorBounds {
+    #[serde(default = "default_nh_range")]
+    pub log_nh: [f64; 2],
+    #[serde(default = "default_z_range")]
+    pub log_z: [f64; 2],
+    #[serde(default = "default_t_range")]
+    pub log_t: [f64; 2],
+    #[serde(default = "default_nhi_range")]
+    pub log_n_hi: [f64; 2],
+    #[serde(default = "default_c_alpha_range")]
+    pub c_alpha_dex: [f64; 2],
+    #[serde(default = "default_t_warm_range")]
+    pub log_t_warm: [f64; 2],
+    #[serde(default = "default_nh_col_warm_range")]
+    pub log_nh_col_warm: [f64; 2],
+    #[serde(default = "default_nh_col_cie_range")]
+    pub log_nh_col_cie: [f64; 2],
+}
+
+fn default_nh_range() -> [f64; 2] {
+    [-5.5, 0.0]
+}
+fn default_z_range() -> [f64; 2] {
+    [-3.0, 0.8]
+}
+fn default_t_range() -> [f64; 2] {
+    [3.6, 5.2]
+}
+fn default_nhi_range() -> [f64; 2] {
+    [13.0, 20.5]
+}
+fn default_c_alpha_range() -> [f64; 2] {
+    [-0.8, 0.8]
+}
+fn default_t_warm_range() -> [f64; 2] {
+    [4.9, 6.2]
+}
+fn default_nh_col_warm_range() -> [f64; 2] {
+    [17.2, 21.2]
+}
+fn default_nh_col_cie_range() -> [f64; 2] {
+    [16.0, 21.8]
+}
+
+impl Default for PriorBounds {
+    fn default() -> Self {
+        Self {
+            log_nh: default_nh_range(),
+            log_z: default_z_range(),
+            log_t: default_t_range(),
+            log_n_hi: default_nhi_range(),
+            c_alpha_dex: default_c_alpha_range(),
+            log_t_warm: default_t_warm_range(),
+            log_nh_col_warm: default_nh_col_warm_range(),
+            log_nh_col_cie: default_nh_col_cie_range(),
+        }
+    }
+}
+
+/// Request payload for `POST /api/bayesian/infer` (and `/api/bayes/infer-absorber`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BayesianInferRequest {
+    /// Multi-ion observational column-density constraints.
+    pub observations: Vec<IonConstraint>,
+    /// Absorber redshift $z \in [0, 3]$.
+    #[serde(default = "default_redshift")]
+    pub redshift: f64,
+    /// CLOUDY grid identifier (`"c17-fg11"` or `"c23-fg20"`).
+    #[serde(default = "default_cloudy_model")]
+    pub cloudy_model: String,
+    /// Physical model family (`single_phase_pie`, `two_phase_pie_cie`, `pure_cie`).
+    #[serde(default)]
+    pub model_kind: AbsorberModelKind,
+    /// Optional non-solar $[\mathrm{C}/\alpha]$ abundance free parameter.
+    #[serde(default)]
+    pub fit_c_alpha: bool,
+    /// Optional prior bounds override.
+    #[serde(default)]
+    pub priors: PriorBounds,
+    /// Number of Goodman-Weare ensemble walkers (clamped to even integer in `[16, 128]`).
+    #[serde(default = "default_n_walkers")]
+    pub n_walkers: usize,
+    /// Burn-in steps per walker (clamped to `[40, 2000]`).
+    #[serde(default = "default_n_burn")]
+    pub n_burn: usize,
+    /// Production steps per walker (clamped to `[80, 4000]`).
+    #[serde(default = "default_n_steps")]
+    pub n_steps: usize,
+    /// Deterministic PRNG seed.
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    /// Whether to compute inline Skilling nested-sampling evidence for 1-phase vs 2-phase Bayes Factor.
+    #[serde(default = "default_true")]
+    pub compute_evidence: bool,
+    /// Number of nested sampling live points when `compute_evidence` is true (clamped `[48, 400]`).
+    #[serde(default = "default_n_live")]
+    pub n_live: usize,
+    /// Optional system label for table/export provenance.
+    #[serde(default)]
+    pub system_name: Option<String>,
+}
+
+fn default_redshift() -> f64 {
+    0.20
+}
+fn default_cloudy_model() -> String {
+    IonizationModel::Cloudy23Fg20.id().to_string()
+}
+fn default_n_walkers() -> usize {
+    48
+}
+fn default_n_burn() -> usize {
+    240
+}
+fn default_n_steps() -> usize {
+    420
+}
+fn default_seed() -> u64 {
+    42_043
+}
+fn default_true() -> bool {
+    true
+}
+fn default_n_live() -> usize {
+    120
+}
+
+/// Request payload for `POST /api/bayes/model-compare`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelCompareRequest {
+    pub observations: Vec<IonConstraint>,
+    #[serde(default = "default_redshift")]
+    pub redshift: f64,
+    #[serde(default)]
+    pub priors: PriorBounds,
+    #[serde(default)]
+    pub fit_c_alpha: bool,
+    #[serde(default = "default_n_live_compare")]
+    pub n_live: usize,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    #[serde(default)]
+    pub system_name: Option<String>,
+}
+
+fn default_n_live_compare() -> usize {
+    140
+}
+
+/// 1D marginalized posterior summary + KDE/histogram data for a single parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParameterPosterior {
+    pub key: String,
+    pub label: String,
+    pub latex_label: String,
+    pub unit: String,
+    pub is_derived: bool,
+    pub median: f64,
+    pub mean: f64,
+    pub std: f64,
+    pub p16: f64,
+    pub p84: f64,
+    pub p025: f64,
+    pub p975: f64,
+    pub map_value: f64,
+    pub r_hat: f64,
+    pub ess: f64,
+    pub tau_int: f64,
+    /// Smooth 1D KDE evaluation coordinates (length 48).
+    pub kde_x: Vec<f64>,
+    /// Normalized 1D KDE density (peak = 1.0, length 48).
+    pub kde_y: Vec<f64>,
+    /// 28-bin histogram edges (length 29).
+    pub hist_edges: Vec<f64>,
+    /// Normalized 28-bin histogram heights (peak = 1.0, length 28).
+    pub hist_counts: Vec<f64>,
+}
+
+/// 2D marginalized KDE grid + 68%/95% HPD contour levels for a corner-plot cell `(row_idx > col_idx)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CornerPair2D {
+    /// Row parameter index (Y axis, `row_idx > col_idx`).
+    pub row_idx: usize,
+    /// Column parameter index (X axis).
+    pub col_idx: usize,
+    pub x_key: String,
+    pub y_key: String,
+    pub nx: usize,
+    pub ny: usize,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    /// Flattened `ny * nx` row-major normalized KDE density in `[0, 1]`.
+    pub density: Vec<f64>,
+    /// Normalized density threshold enclosing 68.27% of posterior probability mass.
+    pub level_68: f64,
+    /// Normalized density threshold enclosing 95.45% of posterior probability mass.
+    pub level_95: f64,
+    /// Pearson correlation coefficient between X and Y across posterior samples.
+    pub corr_r: f64,
+}
+
+/// Posterior predictive column-density check for a single observed ion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonPredictiveCheck {
+    pub ion: String,
+    pub label: String,
+    pub obs_log_n: f64,
+    pub obs_sigma: f64,
+    pub flag: ObsCensorFlag,
+    pub pred_median: f64,
+    pub pred_p16: f64,
+    pub pred_p84: f64,
+    pub pred_p025: f64,
+    pub pred_p975: f64,
+    pub pred_map: f64,
+    /// Signed residual `(pred_median - obs_log_n) / obs_sigma` for detections;
+    /// violation residual (`>= 0` when violating limit, `0` when satisfied) for upper/lower limits.
+    pub residual_sigma: f64,
+    pub satisfied: bool,
+    /// Cool-phase median $\log N_i$ (populated for two-phase models).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase1_median: Option<f64>,
+    /// Warm-phase median $\log N_i$ (populated for two-phase models).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase2_median: Option<f64>,
+}
+
+/// MCMC convergence diagnostics summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McmcDiagnostics {
+    pub n_walkers: usize,
+    pub n_burn: usize,
+    pub n_steps: usize,
+    pub n_samples_total: usize,
+    pub acceptance_fraction: f64,
+    pub max_r_hat: f64,
+    pub min_ess: f64,
+    pub max_tau_int: f64,
+    pub converged: bool,
+    pub log_likelihood_map: f64,
+    pub chi2_detections_map: f64,
+    pub n_detections: usize,
+    pub n_upper_limits: usize,
+    pub n_lower_limits: usize,
+}
+
+/// Thinned walker trace series for a single sampled parameter.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParameterTrace {
+    pub key: String,
+    pub label: String,
+    pub step_indices: Vec<usize>,
+    /// `chains[walker_subset][step_idx]` (up to 16 walkers × up to 140 steps).
+    pub chains: Vec<Vec<f64>>,
+}
+
+/// Skilling (2004) nested-sampling marginal likelihood result for one model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NestedEvidenceResult {
+    pub model_id: String,
+    pub model_label: String,
+    pub cloudy_model: String,
+    pub model_kind: AbsorberModelKind,
+    pub n_params: usize,
+    pub n_live: usize,
+    pub n_iterations: usize,
+    pub ln_z: f64,
+    pub ln_z_err: f64,
+    pub information_h: f64,
+    pub log_l_max: f64,
+    pub delta_ln_z: f64,
+    pub posterior_prob: f64,
+    pub jeffreys_verdict: String,
+}
+
+/// Bayes-factor comparison summary across competing models.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelComparisonResult {
+    pub system_name: String,
+    pub redshift: f64,
+    pub reference_model_id: String,
+    pub best_model_id: String,
+    pub best_model_label: String,
+    /// $\Delta \ln \mathcal{Z} = \ln \mathcal{Z}_{\rm 2phase} - \ln \mathcal{Z}_{\rm 1phase}$ (when both present).
+    pub delta_ln_z_two_vs_one: Option<f64>,
+    pub delta_ln_z_two_vs_one_err: Option<f64>,
+    pub verdict_summary: String,
+    pub models: Vec<NestedEvidenceResult>,
+    pub elapsed_ms: f64,
+}
+
+/// Full output payload from `infer_absorber`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BayesianInferResult {
+    pub system_name: String,
+    pub redshift: f64,
+    pub cloudy_model: String,
+    pub cloudy_model_label: String,
+    pub cloudy_provenance: String,
+    pub model_kind: AbsorberModelKind,
+    pub model_label: String,
+    pub fit_c_alpha: bool,
+    pub seed: u64,
+    /// Ordered list of parameters shown in the Corner Plot (sampled + derived).
+    pub parameters: Vec<ParameterPosterior>,
+    /// Additional derived physical scalars (e.g., thermal pressure $\log(P/k_B)$, total $\log N_{\rm H}$).
+    pub extra_derived: Vec<ParameterPosterior>,
+    /// Lower-triangle 2D KDE contour cells for `parameters`.
+    pub corner_pairs: Vec<CornerPair2D>,
+    /// Thinned posterior scatter points `[sample_idx][param_idx]` aligned with `parameters` (up to 400).
+    pub scatter_samples: Vec<Vec<f64>>,
+    /// Thinned walker traces for sampled parameters.
+    pub traces: Vec<ParameterTrace>,
+    /// Posterior predictive check per observed ion.
+    pub predictive_checks: Vec<IonPredictiveCheck>,
+    /// Convergence diagnostics.
+    pub diagnostics: McmcDiagnostics,
+    /// Optional inline single-phase vs two-phase nested-sampling evidence comparison.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence_summary: Option<ModelComparisonResult>,
+    /// Ready-to-paste ApJ `deluxetable*` LaTeX output.
+    pub apj_latex: String,
+    /// Exportable CSV of posterior summary & thinned chain samples.
+    pub csv: String,
+    pub elapsed_ms: f64,
+}
+
+/// Built-in benchmark absorber preset metadata + observations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AbsorberPreset {
+    pub id: String,
+    pub name: String,
+    pub short_label: String,
+    pub category: String,
+    pub description: String,
+    pub literature_ref: String,
+    pub redshift: f64,
+    pub cloudy_model: String,
+    pub recommended_model: AbsorberModelKind,
+    pub observations: Vec<IonConstraint>,
+}
+
+// ============================================================================
+// Deterministic PRNG (SplitMix64 + Xoshiro256**)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct Rng64 {
+    s: [u64; 4],
+    spare_norm: Option<f64>,
+}
+
+impl Rng64 {
+    fn from_seed(mut seed: u64) -> Self {
+        let mut next_sm = || {
+            seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        Self {
+            s: [next_sm(), next_sm(), next_sm(), next_sm()],
+            spare_norm: None,
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = (self.s[1].wrapping_mul(5)).rotate_left(7).wrapping_mul(9);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform float in `(0, 1)` strictly away from 0 and 1.
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        let bits = self.next_u64() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Standard normal $\mathcal{N}(0, 1)$ via Box-Muller transform.
+    #[inline]
+    fn next_normal(&mut self) -> f64 {
+        if let Some(z) = self.spare_norm.take() {
+            return z;
+        }
+        let u1 = self.next_f64();
+        let u2 = self.next_f64();
+        let r = (-2.0 * u1.ln()).sqrt();
+        let theta = 2.0 * PI * u2;
+        self.spare_norm = Some(r * theta.sin());
+        r * theta.cos()
+    }
+
+    #[inline]
+    fn next_usize(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper
+    }
+
+    /// Sample $Z \sim g(z) \propto z^{-1/2}$ on $[1/a, a]$ (Goodman & Weare 2010).
+    #[inline]
+    fn next_stretch(&mut self, a: f64) -> f64 {
+        let u = self.next_f64();
+        let root = (a - 1.0) * u + 1.0;
+        (root * root) / a
+    }
+}
+
+// ============================================================================
+// High-Precision Special Functions & Censored Log-Likelihood
+// ============================================================================
+
+/// High-accuracy complementary error function $\mathrm{erfc}(x)$ (max relative error $< 1.5 \times 10^{-7}$
+/// across all real $x$, exact asymptotic tail for large positive $x$).
+#[inline]
+pub fn erfc_approx(x: f64) -> f64 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() { 0.0 } else { 2.0 };
+    }
+    let ax = x.abs();
+    if ax > 27.0 {
+        return if x >= 0.0 { 0.0 } else { 2.0 };
+    }
+    // Press et al. (Numerical Recipes) Chebyshev approximation for erfc(|x|), accuracy ~1.2e-7
+    let t = 1.0 / (1.0 + 0.5 * ax);
+    let poly = t
+        * (-ax * ax - 1.26551223
+            + t * (1.00002368
+                + t * (0.37409196
+                    + t * (0.09678418
+                        + t * (-0.18628806
+                            + t * (0.27886807
+                                + t * (-1.13520398
+                                    + t * (1.48851587
+                                        + t * (-0.82215223 + t * 0.17087277)))))))))
+            .exp();
+    if x >= 0.0 {
+        poly.clamp(0.0, 2.0)
+    } else {
+        (2.0 - poly).clamp(0.0, 2.0)
+    }
+}
+
+/// Numerically stable $\ln\left(\frac{1}{2}\mathrm{erfc}(u)\right)$ for all finite $u \in (-\infty, +\infty)$.
+///
+/// Uses direct evaluation for $u \le 4.0$ and the exact Laplace continued-fraction asymptotic
+/// expansion for $u > 4.0$, guaranteeing smooth monotonicity and zero `NaN`/`-inf` overflows
+/// even at $100\sigma$ limit violations.
+#[inline]
+pub fn ln_half_erfc(u: f64) -> f64 {
+    if !u.is_finite() {
+        return if u.is_sign_positive() { -1.0e12 } else { 0.0 };
+    }
+    if u <= -4.0 {
+        // 0.5 * erfc(u) = 1 - 0.5 * erfc(|u|) -> ln(1 - eps) ~ -eps
+        let eps = 0.5 * erfc_approx(-u);
+        return (-eps).ln_1p();
+    }
+    if u <= 4.0 {
+        let val = (0.5 * erfc_approx(u)).max(1.0e-300);
+        return val.ln();
+    }
+    // Asymptotic expansion for u > 4.0:
+    // erfc(u) = exp(-u^2) / (u * sqrt(pi)) * R(u)
+    // where R(u) via Laplace continued fraction:
+    // R(u) = 1 / (1 + (1/2)/u^2 / (1 + (2/2)/u^2 / (1 + (3/2)/u^2 / ...)))
+    let inv_u2 = 1.0 / (u * u);
+    let mut cf = 1.0;
+    for k in (1..=12).rev() {
+        cf = 1.0 + (0.5 * k as f64 * inv_u2) / cf;
+    }
+    let r_u = (1.0 / cf).max(1.0e-12);
+    // ln(0.5 * erfc(u)) = -u^2 - ln(2 * sqrt(pi)) - ln(u) + ln(R(u))
+    let ln_2_sqrt_pi = LN_2 + 0.5 * PI.ln();
+    -u * u - ln_2_sqrt_pi - u.ln() + r_u.ln()
+}
+
+/// Evaluate censored log-likelihood contribution for a single ion observation
+/// (Fumagalli et al. 2016, MNRAS 455, 4100; Prochaska et al. 2017, ApJ 837, 169).
+#[inline]
+pub fn censored_ion_log_likelihood(
+    log_n_model: f64,
+    log_n_obs: f64,
+    sigma: f64,
+    flag: ObsCensorFlag,
+) -> f64 {
+    let sig = sigma.max(0.01);
+    let model = if log_n_model.is_finite() {
+        log_n_model.clamp(4.0, 26.0)
+    } else {
+        4.0
+    };
+    match flag {
+        ObsCensorFlag::Detection => {
+            let z = (model - log_n_obs) / sig;
+            -0.5 * (z * z + (2.0 * PI * sig * sig).ln())
+        }
+        ObsCensorFlag::UpperLimit => {
+            // P(y_obs < y_lim | model) = Phi((y_lim - model)/sig) = 0.5 * erfc((model - y_lim)/(sqrt(2)*sig))
+            let u = (model - log_n_obs) / (SQRT_2 * sig);
+            ln_half_erfc(u)
+        }
+        ObsCensorFlag::LowerLimit => {
+            // P(y_obs > y_lim | model) = 1 - Phi((y_lim - model)/sig) = 0.5 * erfc((y_lim - model)/(sqrt(2)*sig))
+            let u = (log_n_obs - model) / (SQRT_2 * sig);
+            ln_half_erfc(u)
+        }
+    }
+}
+
+/// Stable $\log_{10}(10^a + 10^b)$.
+#[inline]
+fn log10_add(a: f64, b: f64) -> f64 {
+    if !a.is_finite() {
+        return b;
+    }
+    if !b.is_finite() {
+        return a;
+    }
+    let hi = a.max(b);
+    let lo = a.min(b);
+    let diff = lo - hi;
+    if diff < -30.0 {
+        hi
+    } else {
+        hi + (1.0 + 10.0_f64.powf(diff)).log10()
+    }
+}
+
+/// Stable $\ln(e^a + e^b)$.
+#[inline]
+fn ln_add(a: f64, b: f64) -> f64 {
+    if a == f64::NEG_INFINITY {
+        return b;
+    }
+    if b == f64::NEG_INFINITY {
+        return a;
+    }
+    let hi = a.max(b);
+    let lo = a.min(b);
+    hi + (lo - hi).exp().ln_1p()
+}
+
+// ============================================================================
+// UVB Flux & CLOUDY Forward Model
+// ============================================================================
+
+/// Hydrogen-ionizing photon flux $\log_{10}(\Phi_{\rm H} / [\mathrm{cm}^{-2}\,\mathrm{s}^{-1}])$
+/// as a function of redshift $z$ for FG11 (`c17-fg11`) and FG20 (`c23-fg20`), calibrated to
+/// match the `-0.18 dex` $z = 0$ $\log U$ shift in `ionization.rs`.
+#[inline]
+pub fn log10_uvb_phi_h(redshift: f64, model: IonizationModel) -> f64 {
+    let z = redshift.clamp(0.0, 3.0);
+    const Z_NODES: [f64; 5] = [0.0, 0.5, 1.0, 2.0, 3.0];
+    // Faucher-Giguere (2011) ionizing photon flux [cm^-2 s^-1] across z in [0, 3]
+    const PHI_FG11: [f64; 5] = [4.65, 5.20, 5.65, 6.08, 5.96];
+    // Faucher-Giguere (2020) shift matching ionization.rs DU_BASE = [-0.18, -0.14, -0.10, -0.05, -0.04]
+    const PHI_FG20: [f64; 5] = [4.47, 5.06, 5.55, 6.03, 5.92];
+    let table = match model {
+        IonizationModel::Cloudy17Fg11 => &PHI_FG11,
+        IonizationModel::Cloudy23Fg20 => &PHI_FG20,
+    };
+    for k in 0..4 {
+        if z <= Z_NODES[k + 1] {
+            let t = ((z - Z_NODES[k]) / (Z_NODES[k + 1] - Z_NODES[k])).clamp(0.0, 1.0);
+            return table[k] + (table[k + 1] - table[k]) * t;
+        }
+    }
+    table[4]
+}
+
+/// Ionization parameter $\log_{10} U = \log_{10}(\Phi_{\rm H} / (n_{\rm H} c))$.
+#[inline]
+pub fn log10_ionization_param(log_nh: f64, redshift: f64, model: IonizationModel) -> f64 {
+    log10_uvb_phi_h(redshift, model) - LOG10_C_CGS - log_nh
+}
+
+/// Parsed ion observation ready for inner-loop evaluation.
+#[derive(Debug, Clone, Copy)]
+struct ParsedObs {
+    ion: IonId,
+    log_n: f64,
+    sigma: f64,
+    flag: ObsCensorFlag,
+    log10_solar_abund: f64,
+    scales_with_z: bool,
+    is_carbon: bool,
+}
+
+impl ParsedObs {
+    fn from_constraint(c: &IonConstraint) -> Result<Self, String> {
+        let ion = IonId::from_name(&c.ion)
+            .ok_or_else(|| format!("Unknown ion '{}' in observations", c.ion))?;
+        if !c.log_n.is_finite() {
+            return Err(format!("Non-finite log N for ion '{}'", c.ion));
+        }
+        let sigma = if c.sigma.is_finite() && c.sigma > 0.0 {
+            c.sigma.clamp(0.01, 2.0)
+        } else {
+            0.10
+        };
+        let spec = ion.spec();
+        let is_carbon = matches!(ion, IonId::CII | IonId::CIII | IonId::CIV);
+        Ok(Self {
+            ion,
+            log_n: c.log_n.clamp(6.0, 24.0),
+            sigma,
+            flag: c.flag,
+            log10_solar_abund: spec.solar_abundance.max(1e-12).log10(),
+            scales_with_z: spec.scales_with_z,
+            is_carbon,
+        })
+    }
+}
+
+/// Parameter schema descriptor for a specific model configuration.
+#[derive(Debug, Clone)]
+struct ParamDef {
+    key: &'static str,
+    label: &'static str,
+    latex_label: &'static str,
+    unit: &'static str,
+    lo: f64,
+    hi: f64,
+}
+
+/// Encapsulated forward model + likelihood + prior for MCMC and Nested Sampling.
+#[derive(Debug, Clone)]
+struct ForwardModel {
+    obs: Vec<ParsedObs>,
+    redshift: f64,
+    cloudy_model: IonizationModel,
+    model_kind: AbsorberModelKind,
+    fit_c_alpha: bool,
+    params: Vec<ParamDef>,
+}
+
+impl ForwardModel {
+    fn new(
+        obs: Vec<ParsedObs>,
+        redshift: f64,
+        cloudy_model: IonizationModel,
+        model_kind: AbsorberModelKind,
+        fit_c_alpha: bool,
+        priors: &PriorBounds,
+    ) -> Self {
+        let clamp_pair = |pair: [f64; 2], min_v: f64, max_v: f64| -> (f64, f64) {
+            let a = pair[0].clamp(min_v, max_v);
+            let b = pair[1].clamp(min_v, max_v);
+            if b > a + 0.05 {
+                (a, b)
+            } else {
+                (min_v, max_v)
+            }
+        };
+
+        let (nh_lo, nh_hi) = clamp_pair(priors.log_nh, NH_MIN, NH_MAX);
+        let (z_lo, z_hi) = clamp_pair(priors.log_z, Z_MIN, Z_MAX);
+        let (t_lo, t_hi) = clamp_pair(priors.log_t, T_MIN, T_MAX);
+        let (nhi_lo, nhi_hi) = clamp_pair(priors.log_n_hi, 10.0, 22.5);
+        let (ca_lo, ca_hi) = clamp_pair(priors.c_alpha_dex, -1.5, 1.5);
+        let (tw_lo, tw_hi) = clamp_pair(priors.log_t_warm, 4.5, 6.8);
+        let (nhw_lo, nhw_hi) = clamp_pair(priors.log_nh_col_warm, 15.5, 22.5);
+        let (nhc_lo, nhc_hi) = clamp_pair(priors.log_nh_col_cie, 15.0, 23.0);
+
+        let mut params = Vec::new();
+        match model_kind {
+            AbsorberModelKind::SinglePhasePie => {
+                params.push(ParamDef {
+                    key: "log_nh",
+                    label: "log n_H",
+                    latex_label: "\\log(n_{\\rm H}/\\mathrm{cm}^{-3})",
+                    unit: "cm^-3",
+                    lo: nh_lo,
+                    hi: nh_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_z",
+                    label: "[Z/H]",
+                    latex_label: "[Z/\\mathrm{H}]",
+                    unit: "dex",
+                    lo: z_lo,
+                    hi: z_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_t",
+                    label: "log T",
+                    latex_label: "\\log(T/\\mathrm{K})",
+                    unit: "K",
+                    lo: t_lo,
+                    hi: t_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_n_hi",
+                    label: "log N_HI",
+                    latex_label: "\\log(N_{\\rm HI}/\\mathrm{cm}^{-2})",
+                    unit: "cm^-2",
+                    lo: nhi_lo,
+                    hi: nhi_hi,
+                });
+                if fit_c_alpha {
+                    params.push(ParamDef {
+                        key: "c_alpha",
+                        label: "[C/α]",
+                        latex_label: "[\\mathrm{C}/\\alpha]",
+                        unit: "dex",
+                        lo: ca_lo,
+                        hi: ca_hi,
+                    });
+                }
+            }
+            AbsorberModelKind::TwoPhasePieCie => {
+                params.push(ParamDef {
+                    key: "log_nh",
+                    label: "log n_H",
+                    latex_label: "\\log(n_{\\rm H,1}/\\mathrm{cm}^{-3})",
+                    unit: "cm^-3",
+                    lo: nh_lo,
+                    hi: nh_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_z",
+                    label: "[Z/H]",
+                    latex_label: "[Z/\\mathrm{H}]",
+                    unit: "dex",
+                    lo: z_lo,
+                    hi: z_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_t",
+                    label: "log T_1",
+                    latex_label: "\\log(T_1/\\mathrm{K})",
+                    unit: "K",
+                    lo: t_lo,
+                    hi: t_hi.min(4.85).max(t_lo + 0.3),
+                });
+                params.push(ParamDef {
+                    key: "log_n_hi",
+                    label: "log N_HI,1",
+                    latex_label: "\\log(N_{\\rm HI,1}/\\mathrm{cm}^{-2})",
+                    unit: "cm^-2",
+                    lo: nhi_lo,
+                    hi: nhi_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_t_warm",
+                    label: "log T_2",
+                    latex_label: "\\log(T_2/\\mathrm{K})",
+                    unit: "K",
+                    lo: tw_lo,
+                    hi: tw_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_nh_col_warm",
+                    label: "log N_H,2",
+                    latex_label: "\\log(N_{\\rm H,2}/\\mathrm{cm}^{-2})",
+                    unit: "cm^-2",
+                    lo: nhw_lo,
+                    hi: nhw_hi,
+                });
+                if fit_c_alpha {
+                    params.push(ParamDef {
+                        key: "c_alpha",
+                        label: "[C/α]",
+                        latex_label: "[\\mathrm{C}/\\alpha]",
+                        unit: "dex",
+                        lo: ca_lo,
+                        hi: ca_hi,
+                    });
+                }
+            }
+            AbsorberModelKind::PureCie => {
+                params.push(ParamDef {
+                    key: "log_z",
+                    label: "[Z/H]",
+                    latex_label: "[Z/\\mathrm{H}]",
+                    unit: "dex",
+                    lo: z_lo,
+                    hi: z_hi,
+                });
+                params.push(ParamDef {
+                    key: "log_t",
+                    label: "log T",
+                    latex_label: "\\log(T/\\mathrm{K})",
+                    unit: "K",
+                    lo: t_lo.min(4.0),
+                    hi: t_hi.max(6.4),
+                });
+                params.push(ParamDef {
+                    key: "log_nh_col",
+                    label: "log N_H",
+                    latex_label: "\\log(N_{\\rm H}/\\mathrm{cm}^{-2})",
+                    unit: "cm^-2",
+                    lo: nhc_lo,
+                    hi: nhc_hi,
+                });
+                if fit_c_alpha {
+                    params.push(ParamDef {
+                        key: "c_alpha",
+                        label: "[C/α]",
+                        latex_label: "[\\mathrm{C}/\\alpha]",
+                        unit: "dex",
+                        lo: ca_lo,
+                        hi: ca_hi,
+                    });
+                }
+            }
+        }
+
+        Self {
+            obs,
+            redshift: redshift.clamp(0.0, 3.0),
+            cloudy_model,
+            model_kind,
+            fit_c_alpha,
+            params,
+        }
+    }
+
+    #[inline]
+    fn dim(&self) -> usize {
+        self.params.len()
+    }
+
+    #[inline]
+    fn in_prior(&self, theta: &[f64]) -> bool {
+        if theta.len() != self.params.len() {
+            return false;
+        }
+        for (x, p) in theta.iter().zip(self.params.iter()) {
+            if !x.is_finite() || *x < p.lo || *x > p.hi {
+                return false;
+            }
+        }
+        if self.model_kind == AbsorberModelKind::TwoPhasePieCie && theta[4] <= theta[2] + 0.25 {
+            // Enforce label-switching break: warm phase strictly hotter than cool phase
+            return false;
+        }
+        true
+    }
+
+    /// Evaluate modeled `log10 N(ion)` and optional `(phase1_log_n, phase2_log_n)` for one ion.
+    #[inline]
+    fn predict_ion_components(&self, theta: &[f64], o: &ParsedObs) -> (f64, Option<f64>, Option<f64>) {
+        let logf_safe = |ion: IonId, lnh: f64, lz: f64, lt: f64| -> f64 {
+            let lf = log10_ion_fraction_with_model(ion, lnh, lz, lt, self.redshift, self.cloudy_model);
+            if lf.is_finite() {
+                lf.max(LOGF_MIN)
+            } else {
+                LOGF_MIN
+            }
+        };
+
+        match self.model_kind {
+            AbsorberModelKind::SinglePhasePie => {
+                let log_nh = theta[0];
+                let log_z = theta[1];
+                let log_t = theta[2];
+                let log_n_hi = theta[3];
+                let c_alpha = if self.fit_c_alpha { theta[4] } else { 0.0 };
+
+                if o.ion == IonId::HI {
+                    return (log_n_hi, None, None);
+                }
+                let log_f_hi = logf_safe(IonId::HI, log_nh, log_z, log_t);
+                let log_n_h = log_n_hi - log_f_hi;
+                let log_f_ion = logf_safe(o.ion, log_nh, log_z, log_t);
+                let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                let log_n = log_n_h
+                    + o.log10_solar_abund
+                    + if o.scales_with_z { log_z } else { 0.0 }
+                    + ca_shift
+                    + log_f_ion;
+                (log_n, None, None)
+            }
+            AbsorberModelKind::TwoPhasePieCie => {
+                let log_nh_1 = theta[0];
+                let log_z = theta[1];
+                let log_t_1 = theta[2];
+                let log_n_hi_1 = theta[3];
+                let log_t_2 = theta[4];
+                let log_n_h_2 = theta[5];
+                let c_alpha = if self.fit_c_alpha { theta[6] } else { 0.0 };
+
+                // Phase 1 (Cool PIE)
+                let log_f_hi_1 = logf_safe(IonId::HI, log_nh_1, log_z, log_t_1);
+                let log_n_h_1 = log_n_hi_1 - log_f_hi_1;
+                let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                let log_n_1 = if o.ion == IonId::HI {
+                    log_n_hi_1
+                } else {
+                    let log_f_1 = logf_safe(o.ion, log_nh_1, log_z, log_t_1);
+                    log_n_h_1
+                        + o.log10_solar_abund
+                        + if o.scales_with_z { log_z } else { 0.0 }
+                        + ca_shift
+                        + log_f_1
+                };
+
+                // Phase 2 (Warm CIE/PIE in approximate thermal pressure equilibrium: n_H,2 = n_H,1 * T_1 / T_2)
+                let log_nh_2 = (log_nh_1 + log_t_1 - log_t_2).clamp(-6.0, -1.0);
+                let log_f_2 = logf_safe(o.ion, log_nh_2, log_z, log_t_2);
+                let log_n_2 = log_n_h_2
+                    + o.log10_solar_abund
+                    + if o.scales_with_z { log_z } else { 0.0 }
+                    + ca_shift
+                    + log_f_2;
+
+                (log10_add(log_n_1, log_n_2), Some(log_n_1), Some(log_n_2))
+            }
+            AbsorberModelKind::PureCie => {
+                let log_z = theta[0];
+                let log_t = theta[1];
+                let log_n_h = theta[2];
+                let c_alpha = if self.fit_c_alpha { theta[3] } else { 0.0 };
+                // Evaluate at high density (log n_H = 0.0) where photoionization is negligible -> pure CIE
+                let log_f_ion = logf_safe(o.ion, 0.0, log_z, log_t);
+                let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
+                let log_n = log_n_h
+                    + o.log10_solar_abund
+                    + if o.scales_with_z { log_z } else { 0.0 }
+                    + ca_shift
+                    + log_f_ion;
+                (log_n, None, None)
+            }
+        }
+    }
+
+    #[inline]
+    fn log_likelihood(&self, theta: &[f64]) -> f64 {
+        let mut ll = 0.0_f64;
+        for o in &self.obs {
+            let (pred, _, _) = self.predict_ion_components(theta, o);
+            ll += censored_ion_log_likelihood(pred, o.log_n, o.sigma, o.flag);
+        }
+        ll
+    }
+
+    #[inline]
+    fn log_posterior(&self, theta: &[f64]) -> f64 {
+        if !self.in_prior(theta) {
+            return f64::NEG_INFINITY;
+        }
+        self.log_likelihood(theta)
+    }
+
+    /// Compute derived physical quantities `(log_u, log_l_kpc, log_p_kb, log_n_h_total)` from `theta`.
+    fn derived_physics(&self, theta: &[f64]) -> (f64, f64, f64, f64) {
+        let logf_hi = |lnh: f64, lz: f64, lt: f64| -> f64 {
+            let lf = log10_ion_fraction_with_model(
+                IonId::HI,
+                lnh,
+                lz,
+                lt,
+                self.redshift,
+                self.cloudy_model,
+            );
+            if lf.is_finite() {
+                lf.max(LOGF_MIN)
+            } else {
+                LOGF_MIN
+            }
+        };
+
+        match self.model_kind {
+            AbsorberModelKind::SinglePhasePie | AbsorberModelKind::TwoPhasePieCie => {
+                let log_nh = theta[0];
+                let log_z = theta[1];
+                let log_t = theta[2];
+                let log_n_hi = theta[3];
+                let lf_hi = logf_hi(log_nh, log_z, log_t);
+                let f_hi = 10.0_f64.powf(lf_hi).clamp(0.0, 1.0);
+                let log_n_h = log_n_hi - lf_hi;
+                let log_u = log10_ionization_param(log_nh, self.redshift, self.cloudy_model);
+                let log_l_kpc = log_n_h - log_nh - LOG10_CM_PER_KPC;
+                let n_tot_factor = 1.1 + 1.2 * (1.0 - f_hi);
+                let log_p_kb = n_tot_factor.log10() + log_nh + log_t;
+                (log_u, log_l_kpc, log_p_kb, log_n_h)
+            }
+            AbsorberModelKind::PureCie => {
+                let log_z = theta[0];
+                let log_t = theta[1];
+                let log_n_h = theta[2];
+                let lf_hi = logf_hi(0.0, log_z, log_t);
+                let log_n_hi = log_n_h + lf_hi;
+                // Reference diffuse CGM density log n_H = -4.0 for nominal scale estimate
+                let nominal_lnh = -4.0;
+                let log_u = log10_ionization_param(nominal_lnh, self.redshift, self.cloudy_model);
+                let log_l_kpc = log_n_h - nominal_lnh - LOG10_CM_PER_KPC;
+                let log_p_kb = 2.3_f64.log10() + nominal_lnh + log_t;
+                (log_u, log_l_kpc, log_p_kb, log_n_hi)
+            }
+        }
+    }
+
+    /// Sample a valid point uniformly from the prior hypercube.
+    fn sample_prior(&self, rng: &mut Rng64) -> Vec<f64> {
+        let d = self.dim();
+        let mut x = vec![0.0; d];
+        for _ in 0..64 {
+            for (j, p) in self.params.iter().enumerate() {
+                x[j] = p.lo + (p.hi - p.lo) * rng.next_f64();
+            }
+            if self.in_prior(&x) {
+                return x;
+            }
+        }
+        // Guaranteed fallback for two-phase ordering
+        if self.model_kind == AbsorberModelKind::TwoPhasePieCie && x[4] <= x[2] + 0.25 {
+            x[4] = (x[2] + 0.35).min(self.params[4].hi);
+        }
+        x
+    }
+
+    /// Fast multi-start global + coordinate refinement to locate a strong initial MAP mode
+    /// before launching Goodman-Weare ensemble walkers.
+    fn find_initial_map(&self, seed: u64) -> Vec<f64> {
+        let d = self.dim();
+        let n_starts = 384usize;
+        // Deterministic parallel exploration across the prior
+        let candidates: Vec<(f64, Vec<f64>)> = (0..n_starts)
+            .into_par_iter()
+            .map(|i| {
+                let mut rng = Rng64::from_seed(seed ^ ((i as u64).wrapping_mul(0x517c_c1b7_2722_0a95)));
+                let mut x = self.sample_prior(&mut rng);
+                // Anchor log_n_hi near observed HI detection if present for faster convergence
+                if matches!(
+                    self.model_kind,
+                    AbsorberModelKind::SinglePhasePie | AbsorberModelKind::TwoPhasePieCie
+                ) && i % 2 == 0
+                {
+                    if let Some(hi) = self
+                        .obs
+                        .iter()
+                        .find(|o| o.ion == IonId::HI && o.flag == ObsCensorFlag::Detection)
+                    {
+                        x[3] = (hi.log_n + rng.next_normal() * hi.sigma.max(0.15))
+                            .clamp(self.params[3].lo, self.params[3].hi);
+                    }
+                }
+                let lp = self.log_posterior(&x);
+                (lp, x)
+            })
+            .collect();
+
+        // Take top 6 distinct candidates and run quick pattern-search local refinement
+        let mut sorted = candidates;
+        sorted.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut best_lp = f64::NEG_INFINITY;
+        let mut best_x = self.sample_prior(&mut Rng64::from_seed(seed));
+
+        for (init_lp, init_x) in sorted.into_iter().take(6) {
+            let mut x = init_x;
+            let mut lp = init_lp;
+            let mut step_frac = 0.10_f64;
+            for _iter in 0..32 {
+                let mut improved = false;
+                for j in 0..d {
+                    let delta = (self.params[j].hi - self.params[j].lo) * step_frac;
+                    let orig = x[j];
+                    for &sgn in &[-1.0, 1.0] {
+                        x[j] = orig + sgn * delta;
+                        let cand = self.log_posterior(&x);
+                        if cand > lp {
+                            lp = cand;
+                            improved = true;
+                            break;
+                        }
+                    }
+                    if !improved {
+                        x[j] = orig;
+                    }
+                }
+                if !improved {
+                    step_frac *= 0.5;
+                    if step_frac < 1e-4 {
+                        break;
+                    }
+                }
+            }
+            if lp > best_lp {
+                best_lp = lp;
+                best_x = x;
+            }
+        }
+        best_x
+    }
+}
+
+// ============================================================================
+// Goodman & Weare (2010) Affine-Invariant Ensemble MCMC
+// ============================================================================
+
+struct EnsembleResult {
+    /// Post-burn-in flattened samples `[sample][dim]`.
+    flat_samples: Vec<Vec<f64>>,
+    /// Per-walker post-burn-in chains `[walker][step][dim]`.
+    chains: Vec<Vec<Vec<f64>>>,
+    /// MAP parameter vector observed during sampling.
+    map_theta: Vec<f64>,
+    /// MAP log-posterior.
+    map_logp: f64,
+    /// Overall production acceptance fraction.
+    acceptance_fraction: f64,
+}
+
+fn run_goodman_weare(
+    model: &ForwardModel,
+    n_walkers: usize,
+    n_burn: usize,
+    n_steps: usize,
+    seed: u64,
+) -> EnsembleResult {
+    let d = model.dim();
+    let nw = (n_walkers.clamp(16, 128) / 2) * 2;
+    let half = nw / 2;
+
+    let map_init = model.find_initial_map(seed);
+    let mut init_rng = Rng64::from_seed(seed ^ 0xa24b_aed4_963e_e407);
+
+    // Initialize ensemble: tight ball around MAP + 15% wider spread for multi-mode safety
+    let mut walkers: Vec<Vec<f64>> = Vec::with_capacity(nw);
+    let mut logp: Vec<f64> = Vec::with_capacity(nw);
+    for w in 0..nw {
+        let spread = if w < (nw * 85) / 100 { 0.04 } else { 0.14 };
+        let mut x = map_init.clone();
+        for _attempt in 0..64 {
+            for j in 0..d {
+                let width = (model.params[j].hi - model.params[j].lo) * spread;
+                x[j] = (map_init[j] + init_rng.next_normal() * width)
+                    .clamp(model.params[j].lo + 1e-6, model.params[j].hi - 1e-6);
+            }
+            if model.in_prior(&x) {
+                break;
+            }
+        }
+        let lp = model.log_posterior(&x);
+        walkers.push(x);
+        logp.push(lp);
+    }
+
+    // Per-walker deterministic RNG streams
+    let mut walker_rngs: Vec<Rng64> = (0..nw)
+        .map(|w| Rng64::from_seed(seed.wrapping_add((w as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15))))
+        .collect();
+
+    let total_steps = n_burn + n_steps;
+    let mut chains: Vec<Vec<Vec<f64>>> = (0..nw).map(|_| Vec::with_capacity(n_steps)).collect();
+    let mut flat_samples: Vec<Vec<f64>> = Vec::with_capacity(nw * n_steps);
+
+    let mut map_theta = map_init;
+    let mut map_logp = model.log_posterior(&map_theta);
+    for (x, &lp) in walkers.iter().zip(logp.iter()) {
+        if lp > map_logp {
+            map_logp = lp;
+            map_theta = x.clone();
+        }
+    }
+
+    let mut prod_accepts = 0usize;
+    let mut prod_proposals = 0usize;
+
+    for step in 0..total_steps {
+        let is_prod = step >= n_burn;
+        // Red-black half-ensemble stretch updates (Goodman & Weare 2010, eq. 9)
+        for group in 0..2 {
+            let (active_start, comp_start) = if group == 0 { (0, half) } else { (half, 0) };
+            let comp_slice: Vec<Vec<f64>> = walkers[comp_start..comp_start + half].to_vec();
+
+            let updates: Vec<(Vec<f64>, f64, bool, Rng64)> = (0..half)
+                .into_par_iter()
+                .map(|local_i| {
+                    let wi = active_start + local_i;
+                    let mut rng = walker_rngs[wi].clone();
+                    let partner_idx = rng.next_usize(half);
+                    let partner = &comp_slice[partner_idx];
+                    let current = &walkers[wi];
+                    let cur_lp = logp[wi];
+
+                    let z = rng.next_stretch(STRETCH_A);
+                    let mut proposal = vec![0.0; d];
+                    for j in 0..d {
+                        proposal[j] = partner[j] + z * (current[j] - partner[j]);
+                    }
+                    let prop_lp = model.log_posterior(&proposal);
+                    let accepted = if prop_lp.is_finite() {
+                        let log_alpha = (d as f64 - 1.0) * z.ln() + (prop_lp - cur_lp);
+                        log_alpha >= 0.0 || rng.next_f64().ln() < log_alpha
+                    } else {
+                        false
+                    };
+                    if accepted {
+                        (proposal, prop_lp, true, rng)
+                    } else {
+                        (current.clone(), cur_lp, false, rng)
+                    }
+                })
+                .collect();
+
+            for (local_i, (new_x, new_lp, acc, new_rng)) in updates.into_iter().enumerate() {
+                let wi = active_start + local_i;
+                walkers[wi] = new_x;
+                logp[wi] = new_lp;
+                walker_rngs[wi] = new_rng;
+                if is_prod {
+                    prod_proposals += 1;
+                    if acc {
+                        prod_accepts += 1;
+                    }
+                }
+                if new_lp > map_logp {
+                    map_logp = new_lp;
+                    map_theta = walkers[wi].clone();
+                }
+            }
+        }
+
+        if is_prod {
+            for w in 0..nw {
+                chains[w].push(walkers[w].clone());
+                flat_samples.push(walkers[w].clone());
+            }
+        }
+    }
+
+    let acceptance_fraction = if prod_proposals > 0 {
+        prod_accepts as f64 / prod_proposals as f64
+    } else {
+        0.0
+    };
+
+    EnsembleResult {
+        flat_samples,
+        chains,
+        map_theta,
+        map_logp,
+        acceptance_fraction,
+    }
+}
+
+// ============================================================================
+// Skilling (2004) Nested Sampling Engine
+// ============================================================================
+
+/// Generic Skilling (2004) Nested Sampling output.
+#[derive(Debug, Clone)]
+pub struct GenericNestedOutput {
+    pub ln_z: f64,
+    pub ln_z_err: f64,
+    pub information_h: f64,
+    pub log_l_max: f64,
+    pub n_iterations: usize,
+}
+
+/// Run Skilling (2004) nested sampling on an arbitrary prior box `[lo, hi]^d` and log-likelihood
+/// function `log_l`. Exposed as `pub` so unit tests can directly validate analytical Gaussian
+/// marginal likelihood recovery $\ln \mathcal{Z}$!
+pub fn nested_sample_box<F>(
+    bounds: &[(f64, f64)],
+    in_domain: impl Fn(&[f64]) -> bool + Sync,
+    log_l: F,
+    n_live: usize,
+    max_iter: usize,
+    tol_remaining: f64,
+    seed: u64,
+) -> GenericNestedOutput
+where
+    F: Fn(&[f64]) -> f64 + Sync,
+{
+    let d = bounds.len();
+    let nl = n_live.clamp(32, 600);
+    let mut rng = Rng64::from_seed(seed);
+
+    // Draw initial live points uniformly from prior box
+    let mut live_x: Vec<Vec<f64>> = Vec::with_capacity(nl);
+    for _ in 0..nl {
+        let mut x = vec![0.0; d];
+        for _attempt in 0..64 {
+            for j in 0..d {
+                x[j] = bounds[j].0 + (bounds[j].1 - bounds[j].0) * rng.next_f64();
+            }
+            if in_domain(&x) {
+                break;
+            }
+        }
+        live_x.push(x);
+    }
+
+    let mut live_l: Vec<f64> = live_x.par_iter().map(|x| log_l(x)).collect();
+
+    let mut ln_z = f64::NEG_INFINITY;
+    let mut h_info = 0.0_f64;
+    let mut log_x_prev = 0.0_f64; // X_0 = 1
+    let mut log_l_max = live_l.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+    let mut n_iter = 0usize;
+    let step_decay = -(1.0 / (nl as f64)); // ln(X_k / X_{k-1}) = -1 / N_live
+    let mut scale_factor = 0.85_f64;
+
+    for iter in 1..=max_iter {
+        n_iter = iter;
+        // Find worst live point
+        let mut worst_idx = 0usize;
+        let mut worst_l = live_l[0];
+        for (i, &lv) in live_l.iter().enumerate().skip(1) {
+            if lv < worst_l {
+                worst_l = lv;
+                worst_idx = i;
+            }
+        }
+
+        // Prior volume element: log(Delta X_k) = log(X_{k-1} - X_k)
+        let log_x_curr = (iter as f64) * step_decay;
+        let log_dx = log_x_prev + (1.0 - (log_x_curr - log_x_prev).exp()).max(1e-15).ln();
+        let log_w_l = log_dx + worst_l;
+
+        let ln_z_new = ln_add(ln_z, log_w_l);
+        if ln_z_new.is_finite() {
+            let term1 = if ln_z.is_finite() && worst_l.is_finite() {
+                (log_w_l - ln_z_new).exp() * worst_l
+            } else {
+                0.0
+            };
+            let term2 = if ln_z.is_finite() {
+                (ln_z - ln_z_new).exp() * (h_info + ln_z)
+            } else {
+                0.0
+            };
+            let h_next = term1 + term2 - ln_z_new;
+            if h_next.is_finite() {
+                h_info = h_next.max(0.0);
+            }
+        }
+        ln_z = ln_z_new;
+        log_x_prev = log_x_curr;
+
+        // Compute live-point coordinate standard deviations for affine-scaled MCMC replenishment
+        let mut mean = vec![0.0; d];
+        for x in &live_x {
+            for j in 0..d {
+                mean[j] += x[j];
+            }
+        }
+        for m in &mut mean {
+            *m /= nl as f64;
+        }
+        let mut std_dev = vec![0.0; d];
+        for x in &live_x {
+            for j in 0..d {
+                let diff = x[j] - mean[j];
+                std_dev[j] += diff * diff;
+            }
+        }
+        for j in 0..d {
+            let box_w = bounds[j].1 - bounds[j].0;
+            std_dev[j] = (std_dev[j] / (nl as f64)).sqrt().max(box_w * 1e-4);
+        }
+
+        // Replace worst live point with a new point strictly satisfying L(theta) > worst_l
+        // using Differential-Evolution + coordinate-scaled Metropolis random walk seeded from a survivor
+        let mut copy_idx = rng.next_usize(nl);
+        if copy_idx == worst_idx {
+            copy_idx = (copy_idx + 1) % nl;
+        }
+        let mut cur_x = live_x[copy_idx].clone();
+        let mut cur_l = live_l[copy_idx];
+
+        let mcmc_steps = (18 + 3 * d).min(40);
+        let mut accepted = 0usize;
+        let mut cand = vec![0.0; d];
+        for m in 0..mcmc_steps {
+            if m % 2 == 0 && nl >= 4 {
+                // Differential Evolution move along difference of two random live points (handles correlated ridges!)
+                let a_idx = rng.next_usize(nl);
+                let mut b_idx = rng.next_usize(nl);
+                if b_idx == a_idx {
+                    b_idx = (b_idx + 1) % nl;
+                }
+                let gamma = (2.38 / ((2.0 * d as f64).sqrt())) * scale_factor * (0.5 + rng.next_f64());
+                for j in 0..d {
+                    cand[j] = cur_x[j] + gamma * (live_x[a_idx][j] - live_x[b_idx][j]);
+                }
+            } else {
+                // Axis-aligned scaled Gaussian step
+                let step_s = scale_factor * (2.38 / (d as f64).sqrt()) * 0.65;
+                for j in 0..d {
+                    cand[j] = cur_x[j] + rng.next_normal() * std_dev[j] * step_s;
+                }
+            }
+
+            let mut inside = true;
+            for j in 0..d {
+                if !cand[j].is_finite() || cand[j] < bounds[j].0 || cand[j] > bounds[j].1 {
+                    inside = false;
+                    break;
+                }
+            }
+            if inside && in_domain(&cand) {
+                let cl = log_l(&cand);
+                if cl > worst_l {
+                    cur_x.copy_from_slice(&cand);
+                    cur_l = cl;
+                    accepted += 1;
+                }
+            }
+        }
+
+        // Adapt step scale toward ~35% acceptance
+        let acc_rate = accepted as f64 / mcmc_steps as f64;
+        if acc_rate > 0.45 {
+            scale_factor = (scale_factor * 1.08).min(2.5);
+        } else if acc_rate < 0.20 {
+            scale_factor = (scale_factor * 0.88).max(0.05);
+        }
+
+        live_x[worst_idx] = cur_x;
+        live_l[worst_idx] = cur_l;
+        if cur_l > log_l_max {
+            log_l_max = cur_l;
+        }
+
+        // Stopping criterion: remaining evidence fraction < tol_remaining
+        let log_z_rem = log_l_max + log_x_curr;
+        if iter > nl && (log_z_rem - ln_z) < tol_remaining.ln() {
+            break;
+        }
+    }
+
+    // Add final contribution of remaining live points: (X_final / N_live) * sum(L_i)
+    let log_w_final = log_x_prev - (nl as f64).ln();
+    for &lv in &live_l {
+        if lv.is_finite() {
+            let log_w_l = log_w_final + lv;
+            let ln_z_new = ln_add(ln_z, log_w_l);
+            if ln_z_new.is_finite() && ln_z.is_finite() {
+                let h_next = (log_w_l - ln_z_new).exp() * lv
+                    + (ln_z - ln_z_new).exp() * (h_info + ln_z)
+                    - ln_z_new;
+                if h_next.is_finite() {
+                    h_info = h_next.max(0.0);
+                }
+            }
+            ln_z = ln_z_new;
+        }
+    }
+
+    let ln_z_err = (h_info.max(0.05) / (nl as f64)).sqrt();
+
+    GenericNestedOutput {
+        ln_z,
+        ln_z_err,
+        information_h: h_info,
+        log_l_max,
+        n_iterations: n_iter,
+    }
+}
+
+/// Interpret Bayes factor $|\Delta \ln \mathcal{Z}|$ on the Kass & Raftery (1995) / Trotta (2008)
+/// Jeffreys scale.
+pub fn jeffreys_scale_label(abs_delta_ln_z: f64) -> &'static str {
+    if !abs_delta_ln_z.is_finite() || abs_delta_ln_z < 1.0 {
+        "Inconclusive"
+    } else if abs_delta_ln_z < 2.5 {
+        "Weak"
+    } else if abs_delta_ln_z < 5.0 {
+        "Moderate"
+    } else if abs_delta_ln_z < 10.0 {
+        "Strong"
+    } else {
+        "Decisive"
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_nested_model(
+    model_id: &str,
+    model_label: &str,
+    obs: &[ParsedObs],
+    redshift: f64,
+    cloudy_model: IonizationModel,
+    model_kind: AbsorberModelKind,
+    fit_c_alpha: bool,
+    priors: &PriorBounds,
+    n_live: usize,
+    seed: u64,
+) -> NestedEvidenceResult {
+    let fwd = ForwardModel::new(
+        obs.to_vec(),
+        redshift,
+        cloudy_model,
+        model_kind,
+        fit_c_alpha,
+        priors,
+    );
+    let bounds: Vec<(f64, f64)> = fwd.params.iter().map(|p| (p.lo, p.hi)).collect();
+    let max_iter = (n_live * 28).clamp(800, 7500);
+    let out = nested_sample_box(
+        &bounds,
+        |theta| fwd.in_prior(theta),
+        |theta| fwd.log_likelihood(theta),
+        n_live,
+        max_iter,
+        0.02,
+        seed,
+    );
+    NestedEvidenceResult {
+        model_id: model_id.to_string(),
+        model_label: model_label.to_string(),
+        cloudy_model: cloudy_model.id().to_string(),
+        model_kind,
+        n_params: fwd.dim(),
+        n_live,
+        n_iterations: out.n_iterations,
+        ln_z: out.ln_z,
+        ln_z_err: out.ln_z_err,
+        information_h: out.information_h,
+        log_l_max: out.log_l_max,
+        delta_ln_z: 0.0,
+        posterior_prob: 0.0,
+        jeffreys_verdict: String::new(),
+    }
+}
+
+// ============================================================================
+// Convergence Diagnostics, KDE & 2D HPD Contours
+// ============================================================================
+
+fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    if sorted.len() == 1 {
+        return sorted[0];
+    }
+    let pos = q.clamp(0.0, 1.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(sorted.len() - 1);
+    let f = pos - lo as f64;
+    sorted[lo] * (1.0 - f) + sorted[hi] * f
+}
+
+/// Split Gelman-Rubin $\hat{R}$ across walkers (splitting each walker chain in half).
+fn split_gelman_rubin(walker_series: &[Vec<f64>]) -> f64 {
+    let mut split_chains: Vec<&[f64]> = Vec::with_capacity(walker_series.len() * 2);
+    for ch in walker_series {
+        if ch.len() >= 8 {
+            let mid = ch.len() / 2;
+            split_chains.push(&ch[..mid]);
+            split_chains.push(&ch[mid..mid * 2]);
+        }
+    }
+    let m = split_chains.len();
+    if m < 4 {
+        return 1.0;
+    }
+    let n = split_chains[0].len() as f64;
+    let mut means = Vec::with_capacity(m);
+    let mut vars = Vec::with_capacity(m);
+    for ch in &split_chains {
+        let mu = ch.iter().sum::<f64>() / n;
+        let var = ch.iter().map(|v| (v - mu) * (v - mu)).sum::<f64>() / (n - 1.0).max(1.0);
+        means.push(mu);
+        vars.push(var);
+    }
+    let grand_mean = means.iter().sum::<f64>() / (m as f64);
+    let b = (n / ((m - 1) as f64))
+        * means
+            .iter()
+            .map(|&mu| (mu - grand_mean) * (mu - grand_mean))
+            .sum::<f64>();
+    let w = vars.iter().sum::<f64>() / (m as f64);
+    if w <= 1e-15 {
+        return 1.0;
+    }
+    let var_hat = ((n - 1.0) / n) * w + (1.0 / n) * b;
+    (var_hat / w).max(1.0).sqrt()
+}
+
+/// Estimate integrated autocorrelation time $\tau_{\rm int}$ via Sokal windowing on the
+/// ensemble-averaged autocorrelation function across walkers.
+fn integrated_autocorr_time(walker_series: &[Vec<f64>]) -> f64 {
+    if walker_series.is_empty() || walker_series[0].len() < 16 {
+        return 1.0;
+    }
+    let n = walker_series[0].len();
+    let max_lag = (n / 3).min(80);
+    let mut avg_rho = vec![0.0_f64; max_lag + 1];
+    let mut valid_chains = 0usize;
+
+    for ch in walker_series {
+        let mu = ch.iter().sum::<f64>() / (n as f64);
+        let var = ch.iter().map(|&v| (v - mu) * (v - mu)).sum::<f64>() / (n as f64);
+        if var <= 1e-15 {
+            continue;
+        }
+        valid_chains += 1;
+        for lag in 0..=max_lag {
+            let mut cov = 0.0;
+            for t in 0..(n - lag) {
+                cov += (ch[t] - mu) * (ch[t + lag] - mu);
+            }
+            cov /= (n - lag) as f64;
+            avg_rho[lag] += cov / var;
+        }
+    }
+    if valid_chains == 0 {
+        return 1.0;
+    }
+    for r in &mut avg_rho {
+        *r /= valid_chains as f64;
+    }
+    let mut tau = 1.0_f64;
+    for (lag, &rho) in avg_rho.iter().enumerate().skip(1) {
+        if rho <= 0.0 {
+            break;
+        }
+        tau += 2.0 * rho;
+        if (lag as f64) >= 5.0 * tau {
+            break;
+        }
+    }
+    tau.max(1.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_parameter_posterior(
+    key: &str,
+    label: &str,
+    latex_label: &str,
+    unit: &str,
+    is_derived: bool,
+    samples: &[f64],
+    walker_series: &[Vec<f64>],
+    map_value: f64,
+) -> ParameterPosterior {
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let n = sorted.len().max(1);
+    let mean = sorted.iter().sum::<f64>() / (n as f64);
+    let var = sorted.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>() / (n as f64);
+    let std = var.sqrt();
+    let median = quantile_sorted(&sorted, 0.50);
+    let p16 = quantile_sorted(&sorted, 0.15865);
+    let p84 = quantile_sorted(&sorted, 0.84135);
+    let p025 = quantile_sorted(&sorted, 0.02275);
+    let p975 = quantile_sorted(&sorted, 0.97725);
+
+    let r_hat = split_gelman_rubin(walker_series);
+    let tau_int = integrated_autocorr_time(walker_series);
+    let ess = ((samples.len() as f64) / tau_int).clamp(1.0, samples.len() as f64);
+
+    // Plotting range: robust 0.5th-99.5th percentile padded slightly
+    let q_lo = quantile_sorted(&sorted, 0.005);
+    let q_hi = quantile_sorted(&sorted, 0.995);
+    let span = (q_hi - q_lo).max(std * 2.0).max(0.06);
+    let x_min = q_lo - 0.12 * span;
+    let x_max = q_hi + 0.12 * span;
+
+    // 28-bin histogram
+    const N_BINS: usize = 28;
+    let mut hist_edges = Vec::with_capacity(N_BINS + 1);
+    for i in 0..=N_BINS {
+        hist_edges.push(x_min + (x_max - x_min) * (i as f64) / (N_BINS as f64));
+    }
+    let mut hist_counts = vec![0.0_f64; N_BINS];
+    let inv_w = (N_BINS as f64) / (x_max - x_min).max(1e-9);
+    for &v in samples {
+        if v >= x_min && v <= x_max {
+            let idx = (((v - x_min) * inv_w).floor() as usize).min(N_BINS - 1);
+            hist_counts[idx] += 1.0;
+        }
+    }
+    let max_c = hist_counts.iter().copied().fold(0.0_f64, f64::max).max(1.0);
+    for c in &mut hist_counts {
+        *c /= max_c;
+    }
+
+    // 48-point smooth 1D Gaussian KDE (Silverman bandwidth on binned samples for O(N_grid^2) speed)
+    const N_KDE: usize = 48;
+    let iqr = (quantile_sorted(&sorted, 0.75) - quantile_sorted(&sorted, 0.25)).max(1e-6);
+    let sigma_rob = std.min(iqr / 1.349).max(span * 0.03);
+    let bw = (1.06 * sigma_rob * (n as f64).powf(-0.2)).max((x_max - x_min) / 28.0);
+    let kde_x: Vec<f64> = (0..N_KDE)
+        .map(|i| x_min + (x_max - x_min) * (i as f64) / ((N_KDE - 1) as f64))
+        .collect();
+    // Bin onto 96 fine cells then convolve with exact Gaussian kernel
+    const N_FINE: usize = 96;
+    let mut fine = vec![0.0_f64; N_FINE];
+    let inv_fine = (N_FINE as f64) / (x_max - x_min).max(1e-9);
+    for &v in samples {
+        if v >= x_min && v <= x_max {
+            let idx = (((v - x_min) * inv_fine).floor() as usize).min(N_FINE - 1);
+            fine[idx] += 1.0;
+        }
+    }
+    let fine_dx = (x_max - x_min) / (N_FINE as f64);
+    let mut kde_y = vec![0.0_f64; N_KDE];
+    let inv_2bw2 = 0.5 / (bw * bw);
+    for (gi, &gx) in kde_x.iter().enumerate() {
+        let mut acc = 0.0;
+        for (fi, &cnt) in fine.iter().enumerate() {
+            if cnt == 0.0 {
+                continue;
+            }
+            let fx = x_min + (fi as f64 + 0.5) * fine_dx;
+            let dx = gx - fx;
+            acc += cnt * (-dx * dx * inv_2bw2).exp();
+        }
+        kde_y[gi] = acc;
+    }
+    let max_k = kde_y.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+    for y in &mut kde_y {
+        *y /= max_k;
+    }
+
+    ParameterPosterior {
+        key: key.to_string(),
+        label: label.to_string(),
+        latex_label: latex_label.to_string(),
+        unit: unit.to_string(),
+        is_derived,
+        median,
+        mean,
+        std,
+        p16,
+        p84,
+        p025,
+        p975,
+        map_value,
+        r_hat,
+        ess,
+        tau_int,
+        kde_x,
+        kde_y,
+        hist_edges,
+        hist_counts,
+    }
+}
+
+/// Build a smooth 36×36 2D Gaussian-KDE density grid + exact 68.27% / 95.45% HPD contour thresholds.
+fn build_corner_pair_2d(
+    row_idx: usize,
+    col_idx: usize,
+    x_param: &ParameterPosterior,
+    y_param: &ParameterPosterior,
+    xs: &[f64],
+    ys: &[f64],
+) -> CornerPair2D {
+    const NX: usize = 36;
+    const NY: usize = 36;
+    let x_min = *x_param.hist_edges.first().unwrap_or(&0.0);
+    let x_max = *x_param.hist_edges.last().unwrap_or(&1.0);
+    let y_min = *y_param.hist_edges.first().unwrap_or(&0.0);
+    let y_max = *y_param.hist_edges.last().unwrap_or(&1.0);
+
+    // 2D histogram on NX × NY
+    let mut hist = vec![0.0_f64; NX * NY];
+    let inv_wx = (NX as f64) / (x_max - x_min).max(1e-9);
+    let inv_wy = (NY as f64) / (y_max - y_min).max(1e-9);
+
+    let mut sum_x = 0.0;
+    let mut sum_y = 0.0;
+    let n = xs.len().min(ys.len()).max(1);
+    for i in 0..n {
+        let x = xs[i];
+        let y = ys[i];
+        sum_x += x;
+        sum_y += y;
+        if x >= x_min && x <= x_max && y >= y_min && y <= y_max {
+            let ix = (((x - x_min) * inv_wx).floor() as usize).min(NX - 1);
+            let iy = (((y - y_min) * inv_wy).floor() as usize).min(NY - 1);
+            hist[iy * NX + ix] += 1.0;
+        }
+    }
+    let mx = sum_x / (n as f64);
+    let my = sum_y / (n as f64);
+    let mut cov = 0.0;
+    let mut vx = 0.0;
+    let mut vy = 0.0;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        cov += dx * dy;
+        vx += dx * dx;
+        vy += dy * dy;
+    }
+    let corr_r = if vx > 1e-15 && vy > 1e-15 {
+        (cov / (vx * vy).sqrt()).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+
+    // Separable Gaussian smoothing (sigma = 1.35 bins) -> crisp publication contours
+    let sigma_bin = 1.35_f64;
+    let radius = 4isize;
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut ksum = 0.0;
+    for k in -radius..=radius {
+        let w = (-0.5 * (k as f64 / sigma_bin).powi(2)).exp();
+        kernel.push(w);
+        ksum += w;
+    }
+    for w in &mut kernel {
+        *w /= ksum;
+    }
+
+    let mut tmp = vec![0.0_f64; NX * NY];
+    for iy in 0..NY {
+        for ix in 0..NX {
+            let mut acc = 0.0;
+            for k in -radius..=radius {
+                let jx = (ix as isize + k).clamp(0, (NX - 1) as isize) as usize;
+                acc += hist[iy * NX + jx] * kernel[(k + radius) as usize];
+            }
+            tmp[iy * NX + ix] = acc;
+        }
+    }
+    let mut density = vec![0.0_f64; NX * NY];
+    for iy in 0..NY {
+        for ix in 0..NX {
+            let mut acc = 0.0;
+            for k in -radius..=radius {
+                let jy = (iy as isize + k).clamp(0, (NY - 1) as isize) as usize;
+                acc += tmp[jy * NX + ix] * kernel[(k + radius) as usize];
+            }
+            density[iy * NX + ix] = acc;
+        }
+    }
+
+    let max_d = density.iter().copied().fold(0.0_f64, f64::max).max(1e-12);
+    for d in &mut density {
+        *d /= max_d;
+    }
+
+    // Compute exact HPD density thresholds enclosing 68.27% and 95.45% of total mass
+    let mut sorted_d = density.clone();
+    sorted_d.sort_by(|a, b| b.total_cmp(a));
+    let total_mass = sorted_d.iter().sum::<f64>().max(1e-12);
+    let mut cum = 0.0;
+    let mut level_68 = 0.35;
+    let mut level_95 = 0.08;
+    let mut found_68 = false;
+    for &val in &sorted_d {
+        cum += val / total_mass;
+        if !found_68 && cum >= 0.6827 {
+            level_68 = val;
+            found_68 = true;
+        }
+        if cum >= 0.9545 {
+            level_95 = val;
+            break;
+        }
+    }
+    if level_95 >= level_68 {
+        level_95 = level_68 * 0.35;
+    }
+
+    CornerPair2D {
+        row_idx,
+        col_idx,
+        x_key: x_param.key.clone(),
+        y_key: y_param.key.clone(),
+        nx: NX,
+        ny: NY,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        density,
+        level_68,
+        level_95,
+        corr_r,
+    }
+}
+
+// ============================================================================
+// High-Level Public API: Inference, Model Comparison, Presets, Exporters
+// ============================================================================
+
+/// Run Goodman-Weare affine-invariant ensemble MCMC on multi-ion absorber column densities,
+/// compute 1D/2D corner-plot posteriors, derived physical quantities, posterior predictive
+/// checks, optional inline Bayes Factor ($\Delta \ln \mathcal{Z}$), and ApJ LaTeX + CSV exports.
+pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult, String> {
+    let t0 = std::time::Instant::now();
+    if req.observations.is_empty() {
+        return Err("At least one ion column-density constraint is required".into());
+    }
+    let parsed_obs: Vec<ParsedObs> = req
+        .observations
+        .iter()
+        .map(ParsedObs::from_constraint)
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let cloudy_model =
+        IonizationModel::from_name(&req.cloudy_model).unwrap_or(IonizationModel::Cloudy23Fg20);
+    let redshift = if req.redshift.is_finite() {
+        req.redshift.clamp(0.0, 3.0)
+    } else {
+        0.2
+    };
+    let n_walkers = (req.n_walkers.clamp(16, 128) / 2) * 2;
+    let n_burn = req.n_burn.clamp(40, 2000);
+    let n_steps = req.n_steps.clamp(80, 4000);
+    let system_name = req
+        .system_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CGM Absorber System")
+        .to_string();
+
+    let fwd = ForwardModel::new(
+        parsed_obs.clone(),
+        redshift,
+        cloudy_model,
+        req.model_kind,
+        req.fit_c_alpha,
+        &req.priors,
+    );
+
+    let ens = run_goodman_weare(&fwd, n_walkers, n_burn, n_steps, req.seed);
+    let n_samples = ens.flat_samples.len();
+    let d = fwd.dim();
+
+    // Assemble sampled + derived parameter columns for Corner Plot
+    // Always include all sampled parameters + derived (log U, log L_cloud) for PIE models
+    let mut corner_cols: Vec<Vec<f64>> = (0..d)
+        .map(|j| ens.flat_samples.iter().map(|s| s[j]).collect())
+        .collect();
+    let mut corner_walker_series: Vec<Vec<Vec<f64>>> = (0..d)
+        .map(|j| {
+            ens.chains
+                .iter()
+                .map(|w| w.iter().map(|s| s[j]).collect())
+                .collect()
+        })
+        .collect();
+
+    // Derived vectors
+    let derived_flat: Vec<(f64, f64, f64, f64)> = ens
+        .flat_samples
+        .par_iter()
+        .map(|s| fwd.derived_physics(s))
+        .collect();
+    let derived_chains: Vec<Vec<(f64, f64, f64, f64)>> = ens
+        .chains
+        .par_iter()
+        .map(|w| w.iter().map(|s| fwd.derived_physics(s)).collect())
+        .collect();
+    let map_derived = fwd.derived_physics(&ens.map_theta);
+
+    let log_u_flat: Vec<f64> = derived_flat.iter().map(|v| v.0).collect();
+    let log_l_flat: Vec<f64> = derived_flat.iter().map(|v| v.1).collect();
+    let log_p_flat: Vec<f64> = derived_flat.iter().map(|v| v.2).collect();
+    let log_nh_or_hi_flat: Vec<f64> = derived_flat.iter().map(|v| v.3).collect();
+
+    let log_u_chains: Vec<Vec<f64>> = derived_chains
+        .iter()
+        .map(|w| w.iter().map(|v| v.0).collect())
+        .collect();
+    let log_l_chains: Vec<Vec<f64>> = derived_chains
+        .iter()
+        .map(|w| w.iter().map(|v| v.1).collect())
+        .collect();
+    let log_p_chains: Vec<Vec<f64>> = derived_chains
+        .iter()
+        .map(|w| w.iter().map(|v| v.2).collect())
+        .collect();
+    let log_nh_or_hi_chains: Vec<Vec<f64>> = derived_chains
+        .iter()
+        .map(|w| w.iter().map(|v| v.3).collect())
+        .collect();
+
+    let mut parameters: Vec<ParameterPosterior> = Vec::new();
+    for j in 0..d {
+        let p = &fwd.params[j];
+        parameters.push(build_parameter_posterior(
+            p.key,
+            p.label,
+            p.latex_label,
+            p.unit,
+            false,
+            &corner_cols[j],
+            &corner_walker_series[j],
+            ens.map_theta[j],
+        ));
+    }
+
+    let mut extra_derived: Vec<ParameterPosterior> = Vec::new();
+    match req.model_kind {
+        AbsorberModelKind::SinglePhasePie => {
+            // Put log U and log L_cloud directly in the 6x6 Corner Plot!
+            corner_cols.push(log_u_flat.clone());
+            corner_walker_series.push(log_u_chains.clone());
+            parameters.push(build_parameter_posterior(
+                "log_u",
+                "log U",
+                "\\log U",
+                "",
+                true,
+                &log_u_flat,
+                &log_u_chains,
+                map_derived.0,
+            ));
+
+            corner_cols.push(log_l_flat.clone());
+            corner_walker_series.push(log_l_chains.clone());
+            parameters.push(build_parameter_posterior(
+                "log_l_kpc",
+                "log L_cloud",
+                "\\log(L_{\\rm cloud}/\\mathrm{kpc})",
+                "kpc",
+                true,
+                &log_l_flat,
+                &log_l_chains,
+                map_derived.1,
+            ));
+
+            extra_derived.push(build_parameter_posterior(
+                "log_p_kb",
+                "log (P/k_B)",
+                "\\log(P/k_{\\rm B})",
+                "K cm^-3",
+                true,
+                &log_p_flat,
+                &log_p_chains,
+                map_derived.2,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_n_h_total",
+                "log N_H",
+                "\\log(N_{\\rm H}/\\mathrm{cm}^{-2})",
+                "cm^-2",
+                true,
+                &log_nh_or_hi_flat,
+                &log_nh_or_hi_chains,
+                map_derived.3,
+            ));
+        }
+        AbsorberModelKind::TwoPhasePieCie => {
+            // 6 sampled params already fill the 6x6 corner cleanly; put log U, log L, log P/kB, log N_H,1 in extra_derived
+            extra_derived.push(build_parameter_posterior(
+                "log_u",
+                "log U_1",
+                "\\log U_1",
+                "",
+                true,
+                &log_u_flat,
+                &log_u_chains,
+                map_derived.0,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_l_kpc",
+                "log L_1",
+                "\\log(L_1/\\mathrm{kpc})",
+                "kpc",
+                true,
+                &log_l_flat,
+                &log_l_chains,
+                map_derived.1,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_p_kb",
+                "log (P/k_B)",
+                "\\log(P/k_{\\rm B})",
+                "K cm^-3",
+                true,
+                &log_p_flat,
+                &log_p_chains,
+                map_derived.2,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_n_h_total",
+                "log N_H,1",
+                "\\log(N_{\\rm H,1}/\\mathrm{cm}^{-2})",
+                "cm^-2",
+                true,
+                &log_nh_or_hi_flat,
+                &log_nh_or_hi_chains,
+                map_derived.3,
+            ));
+        }
+        AbsorberModelKind::PureCie => {
+            // Add derived log N_HI into the 4x4 Corner Plot
+            corner_cols.push(log_nh_or_hi_flat.clone());
+            corner_walker_series.push(log_nh_or_hi_chains.clone());
+            parameters.push(build_parameter_posterior(
+                "log_n_hi",
+                "log N_HI",
+                "\\log(N_{\\rm HI}/\\mathrm{cm}^{-2})",
+                "cm^-2",
+                true,
+                &log_nh_or_hi_flat,
+                &log_nh_or_hi_chains,
+                map_derived.3,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_l_kpc",
+                "log L_nom",
+                "\\log(L_{\\rm nom}/\\mathrm{kpc})",
+                "kpc",
+                true,
+                &log_l_flat,
+                &log_l_chains,
+                map_derived.1,
+            ));
+            extra_derived.push(build_parameter_posterior(
+                "log_p_kb",
+                "log (P/k_B)",
+                "\\log(P/k_{\\rm B})",
+                "K cm^-3",
+                true,
+                &log_p_flat,
+                &log_p_chains,
+                map_derived.2,
+            ));
+        }
+    }
+
+    // Build all lower-triangle 2D KDE contour cells in parallel
+    let n_corner = parameters.len();
+    let mut pair_indices = Vec::new();
+    for row in 1..n_corner {
+        for col in 0..row {
+            pair_indices.push((row, col));
+        }
+    }
+    let corner_pairs: Vec<CornerPair2D> = pair_indices
+        .into_par_iter()
+        .map(|(row, col)| {
+            build_corner_pair_2d(
+                row,
+                col,
+                &parameters[col],
+                &parameters[row],
+                &corner_cols[col],
+                &corner_cols[row],
+            )
+        })
+        .collect();
+
+    // Thinned scatter samples (up to 400 evenly spaced points)
+    let max_scatter = 400usize;
+    let scatter_stride = (n_samples / max_scatter).max(1);
+    let mut scatter_samples = Vec::with_capacity(max_scatter);
+    let mut idx = 0usize;
+    while idx < n_samples && scatter_samples.len() < max_scatter {
+        let mut pt = Vec::with_capacity(n_corner);
+        for col in &corner_cols {
+            pt.push((col[idx] * 10_000.0).round() / 10_000.0);
+        }
+        scatter_samples.push(pt);
+        idx += scatter_stride;
+    }
+
+    // Thinned walker traces (up to 16 walkers × up to 140 steps)
+    let trace_walkers = n_walkers.min(16);
+    let trace_stride = (n_steps / 140).max(1);
+    let step_indices: Vec<usize> = (0..n_steps).step_by(trace_stride).collect();
+    let traces: Vec<ParameterTrace> = (0..d)
+        .map(|j| {
+            let chains = (0..trace_walkers)
+                .map(|w| {
+                    step_indices
+                        .iter()
+                        .map(|&s| (ens.chains[w][s][j] * 10_000.0).round() / 10_000.0)
+                        .collect()
+                })
+                .collect();
+            ParameterTrace {
+                key: fwd.params[j].key.to_string(),
+                label: fwd.params[j].label.to_string(),
+                step_indices: step_indices.clone(),
+                chains,
+            }
+        })
+        .collect();
+
+    // Posterior predictive checks across a thinned draw of up to 500 samples
+    let pp_stride = (n_samples / 500).max(1);
+    let pp_indices: Vec<usize> = (0..n_samples).step_by(pp_stride).collect();
+    let mut chi2_det = 0.0_f64;
+    let mut n_det = 0usize;
+    let mut n_ul = 0usize;
+    let mut n_ll = 0usize;
+
+    let predictive_checks: Vec<IonPredictiveCheck> = parsed_obs
+        .iter()
+        .map(|o| {
+            let mut preds = Vec::with_capacity(pp_indices.len());
+            let mut p1s = Vec::new();
+            let mut p2s = Vec::new();
+            for &si in &pp_indices {
+                let (pred, p1, p2) = fwd.predict_ion_components(&ens.flat_samples[si], o);
+                preds.push(pred);
+                if let Some(v1) = p1 {
+                    p1s.push(v1);
+                }
+                if let Some(v2) = p2 {
+                    p2s.push(v2);
+                }
+            }
+            preds.sort_by(|a, b| a.total_cmp(b));
+            let (pred_map, _, _) = fwd.predict_ion_components(&ens.map_theta, o);
+            let pred_median = quantile_sorted(&preds, 0.50);
+            let pred_p16 = quantile_sorted(&preds, 0.15865);
+            let pred_p84 = quantile_sorted(&preds, 0.84135);
+            let pred_p025 = quantile_sorted(&preds, 0.02275);
+            let pred_p975 = quantile_sorted(&preds, 0.97725);
+
+            let (residual_sigma, satisfied) = match o.flag {
+                ObsCensorFlag::Detection => {
+                    n_det += 1;
+                    let r_map = (pred_map - o.log_n) / o.sigma;
+                    chi2_det += r_map * r_map;
+                    let r = (pred_median - o.log_n) / o.sigma;
+                    (r, r.abs() <= 2.0)
+                }
+                ObsCensorFlag::UpperLimit => {
+                    n_ul += 1;
+                    let excess = (pred_median - o.log_n) / o.sigma;
+                    (excess.max(0.0), pred_median <= o.log_n + o.sigma)
+                }
+                ObsCensorFlag::LowerLimit => {
+                    n_ll += 1;
+                    let deficit = (o.log_n - pred_median) / o.sigma;
+                    (-deficit.max(0.0), pred_median >= o.log_n - o.sigma)
+                }
+            };
+
+            let phase1_median = if !p1s.is_empty() {
+                p1s.sort_by(|a, b| a.total_cmp(b));
+                Some(quantile_sorted(&p1s, 0.50))
+            } else {
+                None
+            };
+            let phase2_median = if !p2s.is_empty() {
+                p2s.sort_by(|a, b| a.total_cmp(b));
+                Some(quantile_sorted(&p2s, 0.50))
+            } else {
+                None
+            };
+
+            IonPredictiveCheck {
+                ion: o.ion.spec().name.to_string(),
+                label: o.ion.spec().label.to_string(),
+                obs_log_n: o.log_n,
+                obs_sigma: o.sigma,
+                flag: o.flag,
+                pred_median,
+                pred_p16,
+                pred_p84,
+                pred_p025,
+                pred_p975,
+                pred_map,
+                residual_sigma,
+                satisfied,
+                phase1_median,
+                phase2_median,
+            }
+        })
+        .collect();
+
+    // Convergence metrics over sampled parameters
+    let max_r_hat = parameters
+        .iter()
+        .filter(|p| !p.is_derived)
+        .map(|p| p.r_hat)
+        .fold(1.0_f64, f64::max);
+    let min_ess = parameters
+        .iter()
+        .filter(|p| !p.is_derived)
+        .map(|p| p.ess)
+        .fold(f64::INFINITY, f64::min);
+    let max_tau_int = parameters
+        .iter()
+        .filter(|p| !p.is_derived)
+        .map(|p| p.tau_int)
+        .fold(1.0_f64, f64::max);
+
+    let diagnostics = McmcDiagnostics {
+        n_walkers,
+        n_burn,
+        n_steps,
+        n_samples_total: n_samples,
+        acceptance_fraction: ens.acceptance_fraction,
+        max_r_hat,
+        min_ess: if min_ess.is_finite() { min_ess } else { 1.0 },
+        max_tau_int,
+        converged: max_r_hat < 1.15 && ens.acceptance_fraction > 0.08,
+        log_likelihood_map: ens.map_logp,
+        chi2_detections_map: chi2_det,
+        n_detections: n_det,
+        n_upper_limits: n_ul,
+        n_lower_limits: n_ll,
+    };
+
+    // Optional inline nested-sampling Bayes factor (1-phase PIE vs 2-phase PIE+CIE)
+    let evidence_summary = if req.compute_evidence {
+        let nl = req.n_live.clamp(48, 240);
+        let (m1, m2) = rayon::join(
+            || {
+                evaluate_nested_model(
+                    "single_phase_pie",
+                    &format!("Single-Phase PIE ({})", cloudy_model.label()),
+                    &parsed_obs,
+                    redshift,
+                    cloudy_model,
+                    AbsorberModelKind::SinglePhasePie,
+                    req.fit_c_alpha,
+                    &req.priors,
+                    nl,
+                    req.seed ^ 0x1111_2222_3333_4444,
+                )
+            },
+            || {
+                evaluate_nested_model(
+                    "two_phase_pie_cie",
+                    &format!("Two-Phase PIE+CIE ({})", cloudy_model.label()),
+                    &parsed_obs,
+                    redshift,
+                    cloudy_model,
+                    AbsorberModelKind::TwoPhasePieCie,
+                    req.fit_c_alpha,
+                    &req.priors,
+                    nl,
+                    req.seed ^ 0x5555_6666_7777_8888,
+                )
+            },
+        );
+        Some(finalize_model_comparison(
+            &system_name,
+            redshift,
+            vec![m1, m2],
+            t0.elapsed().as_secs_f64() * 1000.0,
+        ))
+    } else {
+        None
+    };
+
+    let mut result = BayesianInferResult {
+        system_name,
+        redshift,
+        cloudy_model: cloudy_model.id().to_string(),
+        cloudy_model_label: cloudy_model.label().to_string(),
+        cloudy_provenance: cloudy_model.provenance().to_string(),
+        model_kind: req.model_kind,
+        model_label: req.model_kind.label().to_string(),
+        fit_c_alpha: req.fit_c_alpha,
+        seed: req.seed,
+        parameters,
+        extra_derived,
+        corner_pairs,
+        scatter_samples,
+        traces,
+        predictive_checks,
+        diagnostics,
+        evidence_summary,
+        apj_latex: String::new(),
+        csv: String::new(),
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    };
+
+    result.apj_latex = format_bayesian_apj_latex(&result);
+    result.csv = format_bayesian_csv(&result);
+    Ok(result)
+}
+
+/// Run full 4-model Skilling (2004) Nested Sampling comparison across:
+/// 1. Single-Phase PIE (`CLOUDY c17.03 / FG11`),
+/// 2. Single-Phase PIE (`CLOUDY c23.01 / FG20`),
+/// 3. Two-Phase Multiphase (`Cool PIE + Warm CIE/PIE`, `c23.01 / FG20`),
+/// 4. Pure Collisional Ionization Equilibrium (`CIE`).
+pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelComparisonResult, String> {
+    let t0 = std::time::Instant::now();
+    if req.observations.is_empty() {
+        return Err("At least one ion column-density constraint is required".into());
+    }
+    let parsed_obs: Vec<ParsedObs> = req
+        .observations
+        .iter()
+        .map(ParsedObs::from_constraint)
+        .collect::<Result<Vec<_>, _>>()?;
+    let redshift = if req.redshift.is_finite() {
+        req.redshift.clamp(0.0, 3.0)
+    } else {
+        0.2
+    };
+    let n_live = req.n_live.clamp(48, 400);
+    let system_name = req
+        .system_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("CGM Absorber System")
+        .to_string();
+
+    let specs = [
+        (
+            "pie_c17_fg11",
+            "Single-Phase PIE (c17.03 / FG11)",
+            IonizationModel::Cloudy17Fg11,
+            AbsorberModelKind::SinglePhasePie,
+            req.seed ^ 0x1010_1010,
+        ),
+        (
+            "pie_c23_fg20",
+            "Single-Phase PIE (c23.01 / FG20)",
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::SinglePhasePie,
+            req.seed ^ 0x2020_2020,
+        ),
+        (
+            "two_phase_pie_cie",
+            "Two-Phase (Cool PIE + Warm CIE/PIE)",
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::TwoPhasePieCie,
+            req.seed ^ 0x3030_3030,
+        ),
+        (
+            "pure_cie",
+            "Pure Collisional (CIE)",
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::PureCie,
+            req.seed ^ 0x4040_4040,
+        ),
+    ];
+
+    let models: Vec<NestedEvidenceResult> = specs
+        .into_par_iter()
+        .map(|(id, label, cm, mk, sd)| {
+            evaluate_nested_model(
+                id,
+                label,
+                &parsed_obs,
+                redshift,
+                cm,
+                mk,
+                req.fit_c_alpha,
+                &req.priors,
+                n_live,
+                sd,
+            )
+        })
+        .collect();
+
+    Ok(finalize_model_comparison(
+        &system_name,
+        redshift,
+        models,
+        t0.elapsed().as_secs_f64() * 1000.0,
+    ))
+}
+
+fn finalize_model_comparison(
+    system_name: &str,
+    redshift: f64,
+    mut models: Vec<NestedEvidenceResult>,
+    elapsed_ms: f64,
+) -> ModelComparisonResult {
+    // Reference = primary single-phase PIE model (prefer FG20 or first model)
+    let ref_idx = models
+        .iter()
+        .position(|m| m.model_id == "pie_c23_fg20" || m.model_id == "single_phase_pie")
+        .unwrap_or(0);
+    let ref_ln_z = models[ref_idx].ln_z;
+    let ref_id = models[ref_idx].model_id.clone();
+
+    // Posterior model probabilities under equal model prior
+    let mut log_norm = f64::NEG_INFINITY;
+    for m in &models {
+        log_norm = ln_add(log_norm, m.ln_z);
+    }
+
+    let n_models = models.len().max(1);
+    let mut best_idx = 0usize;
+    let mut best_ln_z = f64::NEG_INFINITY;
+    for (i, m) in models.iter_mut().enumerate() {
+        m.delta_ln_z = m.ln_z - ref_ln_z;
+        m.posterior_prob = if log_norm.is_finite() {
+            (m.ln_z - log_norm).exp().clamp(0.0, 1.0)
+        } else {
+            1.0 / (n_models as f64)
+        };
+        m.jeffreys_verdict = jeffreys_scale_label(m.delta_ln_z.abs()).to_string();
+        if m.ln_z > best_ln_z {
+            best_ln_z = m.ln_z;
+            best_idx = i;
+        }
+    }
+
+    let two_opt = models
+        .iter()
+        .find(|m| m.model_kind == AbsorberModelKind::TwoPhasePieCie);
+    let one_opt = models.get(ref_idx);
+
+    let (delta_two_vs_one, delta_two_vs_one_err, verdict_summary) =
+        if let (Some(two), Some(one)) = (two_opt, one_opt) {
+            let dz = two.ln_z - one.ln_z;
+            let err = (two.ln_z_err * two.ln_z_err + one.ln_z_err * one.ln_z_err).sqrt();
+            let scale = jeffreys_scale_label(dz.abs());
+            let dir = if dz >= 1.0 {
+                format!("{scale} evidence for 2-phase absorber (Δln Z = {dz:+.2} ± {err:.2})")
+            } else if dz <= -1.0 {
+                format!("{scale} evidence favoring 1-phase PIE (Δln Z = {dz:+.2} ± {err:.2})")
+            } else {
+                format!("Inconclusive between 1-phase and 2-phase (Δln Z = {dz:+.2} ± {err:.2})")
+            };
+            (Some(dz), Some(err), dir)
+        } else {
+            (
+                None,
+                None,
+                format!("Preferred model: {}", models[best_idx].model_label),
+            )
+        };
+
+    ModelComparisonResult {
+        system_name: system_name.to_string(),
+        redshift,
+        reference_model_id: ref_id,
+        best_model_id: models[best_idx].model_id.clone(),
+        best_model_label: models[best_idx].model_label.clone(),
+        delta_ln_z_two_vs_one: delta_two_vs_one,
+        delta_ln_z_two_vs_one_err: delta_two_vs_one_err,
+        verdict_summary,
+        models,
+        elapsed_ms,
+    }
+}
+
+/// Generate synthetic noise-free CLOUDY column densities for a 1-phase PIE absorber (useful for
+/// presets and synthetic recovery unit tests).
+pub fn synthesize_single_phase_columns(
+    ions: &[IonId],
+    log_nh: f64,
+    log_z: f64,
+    log_t: f64,
+    log_n_hi: f64,
+    redshift: f64,
+    cloudy_model: IonizationModel,
+) -> Vec<(IonId, f64)> {
+    let lf_hi = log10_ion_fraction_with_model(IonId::HI, log_nh, log_z, log_t, redshift, cloudy_model)
+        .max(LOGF_MIN);
+    let log_n_h = log_n_hi - lf_hi;
+    ions.iter()
+        .map(|&ion| {
+            if ion == IonId::HI {
+                (ion, log_n_hi)
+            } else {
+                let spec = ion.spec();
+                let lf = log10_ion_fraction_with_model(ion, log_nh, log_z, log_t, redshift, cloudy_model)
+                    .max(LOGF_MIN);
+                let val = log_n_h
+                    + spec.solar_abundance.log10()
+                    + if spec.scales_with_z { log_z } else { 0.0 }
+                    + lf;
+                (ion, val)
+            }
+        })
+        .collect()
+}
+
+/// Generate synthetic noise-free CLOUDY column densities for a 2-phase (Cool PIE + Warm CIE/PIE) absorber.
+#[allow(clippy::too_many_arguments)]
+pub fn synthesize_two_phase_columns(
+    ions: &[IonId],
+    log_nh_1: f64,
+    log_z: f64,
+    log_t_1: f64,
+    log_n_hi_1: f64,
+    log_t_2: f64,
+    log_n_h_2: f64,
+    redshift: f64,
+    cloudy_model: IonizationModel,
+) -> Vec<(IonId, f64)> {
+    let lf_hi_1 = log10_ion_fraction_with_model(
+        IonId::HI,
+        log_nh_1,
+        log_z,
+        log_t_1,
+        redshift,
+        cloudy_model,
+    )
+    .max(LOGF_MIN);
+    let log_n_h_1 = log_n_hi_1 - lf_hi_1;
+    let log_nh_2 = (log_nh_1 + log_t_1 - log_t_2).clamp(-6.0, -1.0);
+    ions.iter()
+        .map(|&ion| {
+            let spec = ion.spec();
+            let log_n_1 = if ion == IonId::HI {
+                log_n_hi_1
+            } else {
+                let lf1 = log10_ion_fraction_with_model(
+                    ion,
+                    log_nh_1,
+                    log_z,
+                    log_t_1,
+                    redshift,
+                    cloudy_model,
+                )
+                .max(LOGF_MIN);
+                log_n_h_1
+                    + spec.solar_abundance.log10()
+                    + if spec.scales_with_z { log_z } else { 0.0 }
+                    + lf1
+            };
+            let lf2 = log10_ion_fraction_with_model(
+                ion,
+                log_nh_2,
+                log_z,
+                log_t_2,
+                redshift,
+                cloudy_model,
+            )
+            .max(LOGF_MIN);
+            let log_n_2 = log_n_h_2
+                + spec.solar_abundance.log10()
+                + if spec.scales_with_z { log_z } else { 0.0 }
+                + lf2;
+            (ion, log10_add(log_n_1, log_n_2))
+        })
+        .collect()
+}
+
+/// Built-in benchmark CGM/IGM absorber presets calibrated against CGS's CLOUDY grids.
+pub fn builtin_absorber_presets() -> Vec<AbsorberPreset> {
+    let round2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    // 1. COS-Halos Cool LLS (z = 0.22): single-phase PIE with saturated CIII & upper limits on OI/OVI
+    let lls_ions = [
+        IonId::HI,
+        IonId::OI,
+        IonId::MgII,
+        IonId::SiII,
+        IonId::CII,
+        IonId::SiIII,
+        IonId::CIII,
+        IonId::SiIV,
+        IonId::CIV,
+        IonId::OVI,
+    ];
+    let lls_cols = synthesize_single_phase_columns(
+        &lls_ions,
+        -2.65,
+        -0.65,
+        4.10,
+        17.35,
+        0.22,
+        IonizationModel::Cloudy23Fg20,
+    );
+    let lls_obs: Vec<IonConstraint> = lls_cols
+        .into_iter()
+        .map(|(ion, val)| match ion {
+            IonId::OI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2((val + 0.55).max(13.40)),
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonId::OVI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2((val + 0.65).max(13.50)),
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonId::CIII => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val - 0.35),
+                sigma: 0.12,
+                flag: ObsCensorFlag::LowerLimit,
+            },
+            IonId::HI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.08,
+                flag: ObsCensorFlag::Detection,
+            },
+            _ => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.10,
+                flag: ObsCensorFlag::Detection,
+            },
+        })
+        .collect();
+
+    // 2. COS-Halos Warm-Hot Multiphase O VI CGM (z = 0.20): Cool PIE + Warm CIE/PIE
+    let ovi_ions = [
+        IonId::HI,
+        IonId::MgII,
+        IonId::SiII,
+        IonId::CII,
+        IonId::SiIII,
+        IonId::CIII,
+        IonId::SiIV,
+        IonId::CIV,
+        IonId::NV,
+        IonId::OVI,
+    ];
+    let ovi_cols = synthesize_two_phase_columns(
+        &ovi_ions,
+        -2.45,
+        -0.45,
+        4.08,
+        16.40,
+        5.48,
+        19.65,
+        0.20,
+        IonizationModel::Cloudy23Fg20,
+    );
+    let ovi_obs: Vec<IonConstraint> = ovi_cols
+        .into_iter()
+        .map(|(ion, val)| match ion {
+            IonId::NV => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val + 0.35),
+                sigma: 0.14,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonId::CIII => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val - 0.30),
+                sigma: 0.12,
+                flag: ObsCensorFlag::LowerLimit,
+            },
+            IonId::HI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.08,
+                flag: ObsCensorFlag::Detection,
+            },
+            _ => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.09,
+                flag: ObsCensorFlag::Detection,
+            },
+        })
+        .collect();
+
+    // 3. Metal-Poor High-z pLLS (z = 1.80, CCC / KODIAQ): low metallicity [Z/H] ~ -1.80
+    let plls_ions = [
+        IonId::HI,
+        IonId::OI,
+        IonId::MgII,
+        IonId::SiII,
+        IonId::SiIII,
+        IonId::CIII,
+        IonId::SiIV,
+        IonId::CIV,
+    ];
+    let plls_cols = synthesize_single_phase_columns(
+        &plls_ions,
+        -2.75,
+        -1.75,
+        4.22,
+        16.65,
+        1.80,
+        IonizationModel::Cloudy23Fg20,
+    );
+    let plls_obs: Vec<IonConstraint> = plls_cols
+        .into_iter()
+        .map(|(ion, val)| match ion {
+            IonId::OI | IonId::MgII => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2((val + 0.55).max(12.20)),
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonId::HI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.07,
+                flag: ObsCensorFlag::Detection,
+            },
+            _ => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.10,
+                flag: ObsCensorFlag::Detection,
+            },
+        })
+        .collect();
+
+    // 4. High-z KODIAQ Dense Metal System (z = 2.40): saturated low ions + high-ion constraints
+    let kodiaq_ions = [
+        IonId::HI,
+        IonId::OI,
+        IonId::MgII,
+        IonId::FeII,
+        IonId::SiII,
+        IonId::CII,
+        IonId::SiIV,
+        IonId::CIV,
+        IonId::OVI,
+    ];
+    let kodiaq_cols = synthesize_single_phase_columns(
+        &kodiaq_ions,
+        -1.95,
+        -0.55,
+        4.05,
+        18.10,
+        2.40,
+        IonizationModel::Cloudy17Fg11,
+    );
+    let kodiaq_obs: Vec<IonConstraint> = kodiaq_cols
+        .into_iter()
+        .map(|(ion, val)| match ion {
+            IonId::CII => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val - 0.35),
+                sigma: 0.12,
+                flag: ObsCensorFlag::LowerLimit,
+            },
+            IonId::OVI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2((val + 0.60).max(13.40)),
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            },
+            IonId::HI => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.08,
+                flag: ObsCensorFlag::Detection,
+            },
+            _ => IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: round2(val),
+                sigma: 0.10,
+                flag: ObsCensorFlag::Detection,
+            },
+        })
+        .collect();
+
+    vec![
+        AbsorberPreset {
+            id: "cos_halos_lls".into(),
+            name: "COS-Halos Cool LLS (z = 0.22)".into(),
+            short_label: "COS-Halos LLS".into(),
+            category: "Low-z CGM".into(),
+            description: "Cool photoionized Lyman Limit System (log N_HI = 17.35) with saturated C III lower limit and non-detection upper limits on O I and O VI.".into(),
+            literature_ref: "Prochaska et al. (2017), ApJ 837, 169".into(),
+            redshift: 0.22,
+            cloudy_model: IonizationModel::Cloudy23Fg20.id().into(),
+            recommended_model: AbsorberModelKind::SinglePhasePie,
+            observations: lls_obs,
+        },
+        AbsorberPreset {
+            id: "cos_halos_ovi_multiphase".into(),
+            name: "Warm-Hot O VI CGM (z = 0.20)".into(),
+            short_label: "Warm-Hot O VI CGM".into(),
+            category: "Multiphase CGM".into(),
+            description: "Co-spatial cool photoionized cloud (Mg II, Si II, Si III) and warm collisionally ionized corona (T ~ 3e5 K, strong O VI + C IV) decisively favoring a two-phase model.".into(),
+            literature_ref: "Werk et al. (2016), ApJ 833, 54; Tumlinson et al. (2011)".into(),
+            redshift: 0.20,
+            cloudy_model: IonizationModel::Cloudy23Fg20.id().into(),
+            recommended_model: AbsorberModelKind::TwoPhasePieCie,
+            observations: ovi_obs,
+        },
+        AbsorberPreset {
+            id: "ccc_metal_poor_plls".into(),
+            name: "Metal-Poor High-z pLLS (z = 1.80)".into(),
+            short_label: "Metal-Poor High-z pLLS".into(),
+            category: "High-z CGM / IGM".into(),
+            description: "Pristine metal-poor partial Lyman Limit System ([Z/H] ~ -1.75) constrained by intermediate/high-ion detections and informative O I / Mg II upper limits.".into(),
+            literature_ref: "Lehner et al. (2019), ApJ 887, 5 (CCC); Fumagalli et al. (2016)".into(),
+            redshift: 1.80,
+            cloudy_model: IonizationModel::Cloudy23Fg20.id().into(),
+            recommended_model: AbsorberModelKind::SinglePhasePie,
+            observations: plls_obs,
+        },
+        AbsorberPreset {
+            id: "highz_kodiaq_metal".into(),
+            name: "High-z KODIAQ Metal LLS (z = 2.40)".into(),
+            short_label: "High-z KODIAQ".into(),
+            category: "High-z LLS".into(),
+            description: "Dense enriched high-redshift LLS with saturated C II lower limit, low-ion O I / Fe II / Mg II detections, and hard-UVB C IV / Si IV diagnostics.".into(),
+            literature_ref: "Lehner et al. (2016), ApJ 833, 283 (KODIAQ)".into(),
+            redshift: 2.40,
+            cloudy_model: IonizationModel::Cloudy17Fg11.id().into(),
+            recommended_model: AbsorberModelKind::SinglePhasePie,
+            observations: kodiaq_obs,
+        },
+    ]
+}
+
+/// Format publication-ready ApJ `deluxetable*` LaTeX summary of Bayesian absorber inference.
+pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("% Cosmic Gas Studio — Wave 43B Bayesian Photoionization MCMC Posterior Table\n");
+    out.push_str("\\begin{deluxetable*}{lccccc}\n");
+    out.push_str(&format!(
+        "\\tablecaption{{Bayesian CLOUDY Photoionization Inference for {} ($z = {:.3}$, {})}}\n",
+        res.system_name.replace('_', "\\_"),
+        res.redshift,
+        res.cloudy_model_label
+    ));
+    out.push_str("\\tablehead{\n");
+    out.push_str(
+        "  \\colhead{Parameter} & \\colhead{Median} & \\colhead{$68\\%$ CI} & \\colhead{MAP} & \\colhead{$\\hat{R}$} & \\colhead{ESS}\n",
+    );
+    out.push_str("}\n\\startdata\n");
+
+    for p in res.parameters.iter().chain(res.extra_derived.iter()) {
+        let plus = p.p84 - p.median;
+        let minus = p.median - p.p16;
+        let unit_str = if p.unit.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", p.unit)
+        };
+        out.push_str(&format!(
+            "${}${} & ${:.2}^{{+{:.2}}}_{{-{:.2}}}$ & $[{:.2},\\,{:.2}]$ & ${:.2}$ & {:.3} & {:.0} \\\\\n",
+            p.latex_label,
+            unit_str,
+            p.median,
+            plus,
+            minus,
+            p.p16,
+            p.p84,
+            p.map_value,
+            p.r_hat,
+            p.ess
+        ));
+    }
+
+    if let Some(ref ev) = res.evidence_summary {
+        if let (Some(dz), Some(err)) = (ev.delta_ln_z_two_vs_one, ev.delta_ln_z_two_vs_one_err) {
+            out.push_str("\\hline\n");
+            out.push_str(&format!(
+                "\\multicolumn{{6}}{{l}}{{Skilling Nested Sampling Bayes Factor (2-Phase vs 1-Phase): $\\Delta\\ln\\mathcal{{Z}} = {:+.2} \\pm {:.2}$ ({})}} \\\\\n",
+                dz, err, ev.verdict_summary
+            ));
+        }
+    }
+
+    out.push_str("\\enddata\n");
+    out.push_str(&format!(
+        "\\tablecomments{{Goodman \\& Weare (2010) ensemble MCMC ({} walkers, {} burn-in, {} production steps, acceptance = {:.1}\\%, $\\max\\hat{{R}} = {:.3}$). Censored likelihood per Fumagalli et al. (2016) with {} detections, {} upper limits, and {} lower limits.}}\n",
+        res.diagnostics.n_walkers,
+        res.diagnostics.n_burn,
+        res.diagnostics.n_steps,
+        res.diagnostics.acceptance_fraction * 100.0,
+        res.diagnostics.max_r_hat,
+        res.diagnostics.n_detections,
+        res.diagnostics.n_upper_limits,
+        res.diagnostics.n_lower_limits,
+    ));
+    out.push_str("\\end{deluxetable*}\n");
+    out
+}
+
+/// Format CSV export containing posterior summary metadata + thinned MCMC posterior samples.
+pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(&format!(
+        "# Cosmic Gas Studio Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}\n",
+        res.system_name,
+        res.redshift,
+        res.model_label,
+        res.cloudy_model_label,
+        res.diagnostics.n_walkers,
+        res.diagnostics.n_steps,
+        res.diagnostics.acceptance_fraction,
+        res.diagnostics.max_r_hat
+    ));
+    for p in res.parameters.iter().chain(res.extra_derived.iter()) {
+        out.push_str(&format!(
+            "# summary,{},median={:.4},p16={:.4},p84={:.4},map={:.4},r_hat={:.4},ess={:.1}\n",
+            p.key, p.median, p.p16, p.p84, p.map_value, p.r_hat, p.ess
+        ));
+    }
+    let header: Vec<&str> = res.parameters.iter().map(|p| p.key.as_str()).collect();
+    out.push_str(&header.join(","));
+    out.push('\n');
+    for row in &res.scatter_samples {
+        let cells: Vec<String> = row.iter().map(|v| format!("{v:.5}")).collect();
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_censored_likelihood_monotonicity_and_tail_stability() {
+        let y_lim = 13.5;
+        let sigma = 0.15;
+
+        // Upper limit: model << y_lim -> ln L ~ 0; model >> y_lim -> smoothly decreasing, finite
+        let ll_safe = censored_ion_log_likelihood(11.5, y_lim, sigma, ObsCensorFlag::UpperLimit);
+        let ll_edge = censored_ion_log_likelihood(13.5, y_lim, sigma, ObsCensorFlag::UpperLimit);
+        let ll_viol = censored_ion_log_likelihood(15.0, y_lim, sigma, ObsCensorFlag::UpperLimit);
+        let ll_extreme = censored_ion_log_likelihood(22.0, y_lim, sigma, ObsCensorFlag::UpperLimit);
+
+        assert!(ll_safe.is_finite() && ll_safe > -1e-4);
+        assert!((ll_edge - (0.5_f64).ln()).abs() < 1e-4);
+        assert!(ll_viol < ll_edge && ll_viol.is_finite());
+        assert!(ll_extreme < ll_viol && ll_extreme.is_finite());
+
+        // Lower limit (saturated): model >> y_lim -> ln L ~ 0; model << y_lim -> strongly penalized, finite
+        let lo_safe = censored_ion_log_likelihood(16.0, y_lim, sigma, ObsCensorFlag::LowerLimit);
+        let lo_edge = censored_ion_log_likelihood(13.5, y_lim, sigma, ObsCensorFlag::LowerLimit);
+        let lo_viol = censored_ion_log_likelihood(12.0, y_lim, sigma, ObsCensorFlag::LowerLimit);
+        let lo_extreme = censored_ion_log_likelihood(6.0, y_lim, sigma, ObsCensorFlag::LowerLimit);
+
+        assert!(lo_safe.is_finite() && lo_safe > -1e-4);
+        assert!((lo_edge - (0.5_f64).ln()).abs() < 1e-4);
+        assert!(lo_viol < lo_edge && lo_viol.is_finite());
+        assert!(lo_extreme < lo_viol && lo_extreme.is_finite());
+
+        // Continuity across asymptotic transition u = 4.0
+        let left = ln_half_erfc(3.999);
+        let right = ln_half_erfc(4.001);
+        assert!((left - right).abs() < 0.03, "left={left}, right={right}");
+    }
+
+    #[test]
+    fn test_synthetic_single_phase_parameter_recovery_and_determinism() {
+        let true_nh = -2.55;
+        let true_z = -0.60;
+        let true_t = 4.12;
+        let true_nhi = 17.20;
+        let z_red = 0.25;
+        let ions = [
+            IonId::HI,
+            IonId::OI,
+            IonId::MgII,
+            IonId::SiII,
+            IonId::CII,
+            IonId::SiIII,
+            IonId::CIII,
+            IonId::SiIV,
+            IonId::CIV,
+            IonId::OVI,
+        ];
+        let cols = synthesize_single_phase_columns(
+            &ions,
+            true_nh,
+            true_z,
+            true_t,
+            true_nhi,
+            z_red,
+            IonizationModel::Cloudy23Fg20,
+        );
+        let mut rng = Rng64::from_seed(9001);
+        let obs: Vec<IonConstraint> = cols
+            .into_iter()
+            .map(|(ion, val)| {
+                if ion == IonId::OVI {
+                    IonConstraint {
+                        ion: ion.spec().name.into(),
+                        log_n: (val + 0.5).max(13.4),
+                        sigma: 0.15,
+                        flag: ObsCensorFlag::UpperLimit,
+                    }
+                } else {
+                    let sig = if ion == IonId::HI { 0.06 } else { 0.08 };
+                    let noisy = val + rng.next_normal() * (sig * 0.4);
+                    IonConstraint {
+                        ion: ion.spec().name.into(),
+                        log_n: noisy,
+                        sigma: sig,
+                        flag: ObsCensorFlag::Detection,
+                    }
+                }
+            })
+            .collect();
+
+        let req = BayesianInferRequest {
+            observations: obs,
+            redshift: z_red,
+            cloudy_model: IonizationModel::Cloudy23Fg20.id().into(),
+            model_kind: AbsorberModelKind::SinglePhasePie,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+            n_walkers: 40,
+            n_burn: 220,
+            n_steps: 360,
+            seed: 12345,
+            compute_evidence: false,
+            n_live: 64,
+            system_name: Some("Synthetic Recovery Test".into()),
+        };
+
+        let res1 = infer_absorber(&req).expect("infer should succeed");
+        let res2 = infer_absorber(&req).expect("deterministic re-run should succeed");
+
+        // Exact deterministic seeding check
+        assert_eq!(res1.parameters.len(), res2.parameters.len());
+        for (a, b) in res1.parameters.iter().zip(res2.parameters.iter()) {
+            assert!(
+                (a.median - b.median).abs() < 1e-12,
+                "Non-deterministic median for {}",
+                a.key
+            );
+        }
+
+        // Check recovery within 2 sigma (and tight physical tolerance)
+        let find_p = |k: &str| res1.parameters.iter().find(|p| p.key == k).unwrap();
+        let p_nh = find_p("log_nh");
+        let p_z = find_p("log_z");
+        let p_t = find_p("log_t");
+        let p_nhi = find_p("log_n_hi");
+
+        assert!(
+            (p_nh.median - true_nh).abs() < (2.0 * p_nh.std).max(0.25),
+            "log_nh recovery: median={} std={} true={}",
+            p_nh.median,
+            p_nh.std,
+            true_nh
+        );
+        assert!(
+            (p_z.median - true_z).abs() < (2.0 * p_z.std).max(0.25),
+            "log_z recovery: median={} std={} true={}",
+            p_z.median,
+            p_z.std,
+            true_z
+        );
+        assert!(
+            (p_t.median - true_t).abs() < (2.0 * p_t.std).max(0.25),
+            "log_t recovery: median={} std={} true={}",
+            p_t.median,
+            p_t.std,
+            true_t
+        );
+        assert!(
+            (p_nhi.median - true_nhi).abs() < (2.0 * p_nhi.std).max(0.15),
+            "log_nhi recovery: median={} std={} true={}",
+            p_nhi.median,
+            p_nhi.std,
+            true_nhi
+        );
+        assert!(res1.diagnostics.acceptance_fraction > 0.12);
+        assert!(res1.diagnostics.max_r_hat < 1.25);
+        assert_eq!(res1.corner_pairs.len(), 6 * 5 / 2);
+        assert!(res1.apj_latex.contains("\\begin{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_nested_sampling_recovers_analytical_gaussian_evidence() {
+        // 2D isotropic Gaussian inside [-5, 5]^2 with sigma = 0.5:
+        // Prior density pi = 1 / 100 => ln(pi) = -ln(100)
+        // Integral of N(0, 0.5^2)^2 over [-5, 5]^2 = erf(5 / (0.5*sqrt(2)))^2 ~ 1.0 (to 1e-22)
+        // Exact log-evidence: ln Z = -ln(100) = -4.605170186
+        let sigma = 0.5_f64;
+        let norm_const = -(2.0 * PI * sigma * sigma).ln(); // for 2D: 2 * (-0.5 * ln(2*pi*s^2))
+        let bounds = [(-5.0, 5.0), (-5.0, 5.0)];
+        let out = nested_sample_box(
+            &bounds,
+            |_| true,
+            |x| norm_const - 0.5 * (x[0] * x[0] + x[1] * x[1]) / (sigma * sigma),
+            180,
+            4000,
+            0.005,
+            777,
+        );
+        let exact_ln_z = -(100.0_f64).ln();
+        let err_sigma = (out.ln_z - exact_ln_z).abs() / out.ln_z_err.max(0.05);
+        assert!(
+            err_sigma < 3.0,
+            "Nested sampling Gaussian ln Z mismatch: got {:.3} +- {:.3}, exact {:.3} ({:.2} sigma)",
+            out.ln_z,
+            out.ln_z_err,
+            exact_ln_z,
+            err_sigma
+        );
+    }
+
+    #[test]
+    fn test_two_phase_ovi_model_comparison_favors_two_phase() {
+        // Use the built-in COS-Halos Warm-Hot O VI multiphase preset
+        let presets = builtin_absorber_presets();
+        let ovi_preset = presets
+            .into_iter()
+            .find(|p| p.id == "cos_halos_ovi_multiphase")
+            .unwrap();
+        let cmp = compare_absorber_models(&ModelCompareRequest {
+            observations: ovi_preset.observations.clone(),
+            redshift: ovi_preset.redshift,
+            priors: PriorBounds::default(),
+            fit_c_alpha: false,
+            n_live: 100,
+            seed: 4302,
+            system_name: Some(ovi_preset.name),
+        })
+        .expect("model comparison should succeed");
+
+        let dz = cmp
+            .delta_ln_z_two_vs_one
+            .expect("delta_ln_z_two_vs_one should be populated");
+        assert!(
+            dz > 5.0,
+            "Expected decisive 2-phase preference (Delta ln Z > 5), got {dz:.2} (models: {:?})",
+            cmp.models
+                .iter()
+                .map(|m| (&m.model_id, m.ln_z))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(cmp.best_model_id, "two_phase_pie_cie");
+    }
+
+    #[test]
+    fn test_synthetic_two_phase_parameter_recovery() {
+        let true_nh1 = -2.45;
+        let true_z = -0.45;
+        let true_t1 = 4.08;
+        let true_nhi1 = 16.40;
+        let true_t2 = 5.48;
+        let true_nh2 = 19.65;
+        let z_red = 0.20;
+        let ions = [
+            IonId::HI,
+            IonId::MgII,
+            IonId::SiII,
+            IonId::CII,
+            IonId::SiIII,
+            IonId::CIII,
+            IonId::SiIV,
+            IonId::CIV,
+            IonId::NV,
+            IonId::OVI,
+        ];
+        let cols = synthesize_two_phase_columns(
+            &ions,
+            true_nh1,
+            true_z,
+            true_t1,
+            true_nhi1,
+            true_t2,
+            true_nh2,
+            z_red,
+            IonizationModel::Cloudy23Fg20,
+        );
+        let obs: Vec<IonConstraint> = cols
+            .into_iter()
+            .map(|(ion, val)| IonConstraint {
+                ion: ion.spec().name.into(),
+                log_n: val,
+                sigma: if ion == IonId::HI { 0.06 } else { 0.08 },
+                flag: ObsCensorFlag::Detection,
+            })
+            .collect();
+
+        let req = BayesianInferRequest {
+            observations: obs,
+            redshift: z_red,
+            cloudy_model: IonizationModel::Cloudy23Fg20.id().into(),
+            model_kind: AbsorberModelKind::TwoPhasePieCie,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+            n_walkers: 44,
+            n_burn: 240,
+            n_steps: 360,
+            seed: 54321,
+            compute_evidence: false,
+            n_live: 64,
+            system_name: Some("Synthetic Two-Phase Recovery".into()),
+        };
+
+        let res = infer_absorber(&req).expect("2-phase inference should succeed");
+        let find_p = |k: &str| res.parameters.iter().find(|p| p.key == k).unwrap();
+        let p_nh = find_p("log_nh");
+        let p_z = find_p("log_z");
+        let p_t2 = find_p("log_t_warm");
+        assert!(
+            (p_nh.median - true_nh1).abs() < (2.0 * p_nh.std).max(0.30),
+            "2-phase log_nh recovery: median={} std={} true={}",
+            p_nh.median,
+            p_nh.std,
+            true_nh1
+        );
+        assert!(
+            (p_z.median - true_z).abs() < (2.0 * p_z.std).max(0.30),
+            "2-phase log_z recovery: median={} std={} true={}",
+            p_z.median,
+            p_z.std,
+            true_z
+        );
+        assert!(
+            (p_t2.median - true_t2).abs() < (2.0 * p_t2.std).max(0.25),
+            "2-phase log_t_warm recovery: median={} std={} true={}",
+            p_t2.median,
+            p_t2.std,
+            true_t2
+        );
+    }
+}
