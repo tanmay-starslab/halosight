@@ -39,6 +39,7 @@ import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
@@ -913,6 +914,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openStarforgeGmc = (): void => {};
   let openRemoteCompute = (): void => {};
 
   const rail = new ScaleRail({
@@ -968,6 +970,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
 
@@ -1033,6 +1036,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const starforgeGmcModal = new StarforgeGmcModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const remoteComputeModal = new RemoteComputeModal({
@@ -1625,6 +1631,10 @@ function bootstrap(): void {
         case 'merger_history':
           openMergerHistory();
           return { ok: true, lab, opened: 'Cosmic History & Merger Tree' };
+        case 'starforge':
+        case 'starforge_gmc':
+          openStarforgeGmc();
+          return { ok: true, lab, opened: 'STARFORGE Sub-pc GMC & Star Formation Lab' };
         default:
           return { ok: false, error: `Unknown studio lab '${lab}'` };
       }
@@ -2167,6 +2177,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'starforgeGmc',
+    el: starforgeGmcModal.el,
+    isOpen: () => starforgeGmcModal.isOpen(),
+    close: (opts) => starforgeGmcModal.close(opts),
+  });
+  modalManager.register({
     id: 'remoteCompute',
     el: remoteComputeModal.el,
     isOpen: () => remoteComputeModal.isOpen(),
@@ -2247,6 +2263,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openStarforgeGmc = () => {
+    modalManager.open('starforgeGmc', () => starforgeGmcModal.open());
   };
 
   openVoigtLab = () => {
@@ -2877,6 +2897,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
@@ -3174,6 +3195,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    starforgeGmcModal.el,
     remoteComputeModal.el,
     askDrawer.el,
     perfHud.el,

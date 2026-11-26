@@ -23,6 +23,7 @@ pub mod regions_api;
 pub mod remote_ssh;
 pub mod selection_api;
 pub mod shocks_api;
+pub mod starforge_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod vo_api;
@@ -847,6 +848,18 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/dm/sparc-benchmarks",
             get(dm_halos_api::dm_sparc_benchmarks_handler),
+        )
+        .route(
+            "/api/starforge/presets",
+            get(starforge_api::starforge_presets_handler),
+        )
+        .route(
+            "/api/starforge/analyze",
+            post(starforge_api::starforge_analyze_handler),
+        )
+        .route(
+            "/api/starforge/export",
+            post(starforge_api::starforge_export_handler),
         )
         .route(
             "/api/remote/profiles",

@@ -128,6 +128,7 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenStarforgeGmc?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -440,6 +441,15 @@ export class CommandPalette {
       'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
       31,
       () => this.extraActions.onOpenOutflowsLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'STARFORGE Sub-pc GMC & Star Formation Lab',
+      'Individual PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, N-PDF, alpha_vir, SFE(t) & starforge-tools',
+      'starforge gmc giant molecular cloud sub-pc au protostar parttype5 sink jets bipolar imf chabrier kroupa npdf column density virial alpha_vir sfe feedback hii begrudic grudic guszejnov gizmo',
+      32,
+      () => this.extraActions.onOpenStarforgeGmc?.(),
     );
     this.pushItem(
       items,
