@@ -69,6 +69,7 @@ export interface TopHeaderActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
@@ -475,6 +476,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-gw-smbh">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GW SMBH Binary Merger &amp; Host Studio</span></span>
@@ -1306,6 +1310,9 @@ export class TopHeader {
         break;
       case 'open-outflows-lab':
         this.actions.onOpenOutflowsLab?.();
+        break;
+      case 'open-agn-smbh':
+        this.actions.onOpenAgnSmbh?.();
         break;
       case 'open-starforge-gmc':
         this.actions.onOpenStarforgeGmc?.();

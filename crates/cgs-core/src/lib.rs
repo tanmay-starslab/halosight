@@ -23,6 +23,7 @@
 //!   schema-agnostic field alias table, and 63-bit Morton spatial brick directory (`.cgs-idx`).
 
 pub mod adaptive_svo;
+pub mod agn_smbh;
 pub mod atlas;
 pub mod bayesian_absorber;
 pub mod blind_finder;
@@ -84,6 +85,19 @@ pub use adaptive_svo::{
     GhostApronBrick, RefinementHotspot, RefinementMode, SelectedBrickEntry, SightlineRay,
     SliceBrickBox, SvoLevelStat, SvoMidplaneSlice, SvoNode, SvoRaymarchResult, WireframeBrick3D,
     BRICK_VRAM_BYTES_PER_VOXEL,
+};
+pub use agn_smbh::{
+    bentz13_r_blr_days, bondi_hoyle_accretion, builtin_rm_anchors, compute_agn_scaling_and_feedback,
+    compute_agn_sed, compute_blr_reverberation, compute_iccf, dust_sublimation_radius_pc,
+    eddington_luminosity_erg_s, eddington_mdot_msun_yr as agn_eddington_mdot_msun_yr,
+    format_agn_apj_latex, format_agn_csv, get_agn_benchmarks, gravitational_radius_cm,
+    jwst_highz_overmassive_m_mstar, kerr_r_isco_rg, kerr_radiative_efficiency,
+    kormendy_ho_m_bulge, kormendy_ho_m_sigma, lusso_risaliti_alpha_ox, reines_volonteri_m_mstar,
+    weinberger17_chi_kin, AgnBandPhotometry, AgnBenchmarkObject, AgnBenchmarksBundle,
+    AgnBibtexRef, AgnScalingRequest, AgnScalingResult, AgnSedRequest, AgnSedResult,
+    BentzAnchorPoint, BlrGeometry, FeedbackRegimePoint, IccfPoint, ReverberationRequest,
+    ReverberationResult, ScalingTrackPoint, SpinEfficiencyPoint, TransferFunctionPoint,
+    L_EDD_PER_MSUN_CGS,
 };
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,

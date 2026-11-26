@@ -133,6 +133,7 @@ export interface CommandPaletteActions {
   onOpenDmHaloLab?: () => void;
   onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
+  onOpenAgnSmbh?: () => void;
   onOpenStarforgeGmc?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
@@ -513,6 +514,15 @@ export class CommandPalette {
       'outflows galactic winds loading factors eta_m eta_e eta_z eta_p bernoulli escape fountain down the barrel dtb p-cygni mgii siii civ ovi naid classy tng50 nelson tigress kim heckman biconical',
       31,
       () => this.extraActions.onOpenOutflowsLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'AGN Accretion Disk, Reverberation & SMBH Scaling Studio',
+      'Shakura-Sunyaev + clumpy torus SED, DRW/ICCF BLR reverberation mapping, M_BH-sigma*/M* (JWST LRDs) & Bondi jet quenching',
+      'agn smbh black hole accretion disk shakura sunyaev kerr spin isco radiative efficiency torus miri nircam alpha ox reverberation mapping blr drw iccf lag bentz virial m-sigma kormendy ho reines volonteri jwst little red dots lrd eht m87 sgr a gravity 3c 273 ngc 5548 bondi jet weinberger quenching',
+      32,
+      () => this.extraActions.onOpenAgnSmbh?.(),
     );
     this.pushItem(
       items,

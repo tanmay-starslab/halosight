@@ -52,6 +52,7 @@ import { SubstructureLabModal } from './components/SubstructureLabModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
 import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
+import { AgnSmbhModal } from './components/AgnSmbhModal';
 import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
@@ -936,6 +937,7 @@ function bootstrap(): void {
   let openDmHaloLab = (): void => {};
   let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
+  let openAgnSmbh = (): void => {};
   let openStarforgeGmc = (): void => {};
   let openCosmicRays = (): void => {};
   let openChemEvo = (): void => {};
@@ -1011,6 +1013,7 @@ function bootstrap(): void {
     onOpenDmHaloLab: () => openDmHaloLab(),
     onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
+    onOpenAgnSmbh: () => openAgnSmbh(),
     onOpenStarforgeGmc: () => openStarforgeGmc(),
     onOpenCosmicRays: () => openCosmicRays(),
     onOpenChemEvo: () => openChemEvo(),
@@ -1157,6 +1160,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const agnSmbhModal = new AgnSmbhModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const starforgeGmcModal = new StarforgeGmcModal({
@@ -2442,6 +2448,12 @@ function bootstrap(): void {
     close: (opts) => outflowsLabModal.close(opts),
   });
   modalManager.register({
+    id: 'agnSmbh',
+    el: agnSmbhModal.el,
+    isOpen: () => agnSmbhModal.isOpen(),
+    close: (opts) => agnSmbhModal.close(opts),
+  });
+  modalManager.register({
     id: 'starforgeGmc',
     el: starforgeGmcModal.el,
     isOpen: () => starforgeGmcModal.isOpen(),
@@ -2593,6 +2605,10 @@ function bootstrap(): void {
 
   openOutflowsLab = () => {
     modalManager.open('outflowsLab', () => outflowsLabModal.open());
+  };
+
+  openAgnSmbh = () => {
+    modalManager.open('agnSmbh', () => agnSmbhModal.open());
   };
 
   openStarforgeGmc = () => {
@@ -3353,6 +3369,7 @@ function bootstrap(): void {
       onOpenDmHaloLab: () => openDmHaloLab(),
       onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
+      onOpenAgnSmbh: () => openAgnSmbh(),
       onOpenStarforgeGmc: () => openStarforgeGmc(),
       onOpenCosmicRays: () => openCosmicRays(),
       onOpenChemEvo: () => openChemEvo(),
@@ -3675,6 +3692,7 @@ function bootstrap(): void {
     dmHaloLabModal.el,
     igmEorModal.el,
     outflowsLabModal.el,
+    agnSmbhModal.el,
     starforgeGmcModal.el,
     cosmicRaysModal.el,
     chemEvoModal.el,
