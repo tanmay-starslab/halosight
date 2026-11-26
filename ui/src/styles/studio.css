@@ -5448,11 +5448,12 @@ input[type='range'].studio-range:focus-visible {
   top: 6px;
   left: 8px;
   height: 24px;
+  max-width: calc(100% - 118px);
   padding: 0 3px 0 8px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 11px;
@@ -5461,9 +5462,11 @@ input[type='range'].studio-range:focus-visible {
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
   border: 1px solid rgba(220, 168, 67, 0.56);
+  border-left: 3px solid var(--gold);
   box-shadow: var(--shadow-float);
   color: #f5dfa8;
   white-space: nowrap;
+  overflow: hidden;
   z-index: 8;
 }
 
@@ -5476,29 +5479,93 @@ input[type='range'].studio-range:focus-visible {
 [data-theme='light'] .spectra-caliper-badge {
   background: rgba(255, 253, 247, 0.96);
   border-color: rgba(154, 101, 8, 0.52);
+  border-left: 3px solid #9a6508;
   color: #5c3b00;
   box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
 }
 
-.spectra-caliper-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--gold);
+.spectra-caliper-text {
+  letter-spacing: -0.01em;
   flex-shrink: 0;
 }
 
-.spectra-caliper-text {
-  letter-spacing: -0.01em;
+/* Wave 16: Live Per-Cloud Ion-Ratio Summary & Windowed LaTeX Export */
+[data-caliper-ratios],
+.spectra-caliper-ratios {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 8px;
+  border-left: 1px solid rgba(220, 168, 67, 0.30);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 10.5px;
+  line-height: 1;
+  color: #f5dfa8;
+  min-width: 0;
+  overflow: hidden;
+  flex-shrink: 1;
 }
 
-.spectra-caliper-clear {
+[data-caliper-ratios][hidden],
+.spectra-caliper-ratios[hidden] {
+  display: none !important;
+}
+
+[data-theme='light'] [data-caliper-ratios],
+[data-theme='light'] .spectra-caliper-ratios {
+  border-left-color: rgba(154, 101, 8, 0.30);
+  color: #5c3b00;
+}
+
+.spectra-caliper-ratio {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.spectra-caliper-ratio-k {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  letter-spacing: -0.005em;
+  color: rgba(245, 223, 168, 0.84);
+}
+
+.spectra-caliper-ratio-v {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+[data-theme='light'] .spectra-caliper-ratio-k {
+  color: #6b4405;
+}
+
+[data-theme='light'] .spectra-caliper-ratio-v {
+  color: #111318;
+}
+
+.spectra-caliper-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  margin-left: 1px;
+}
+
+[data-caliper-clear],
+[data-caliper-latex],
+.spectra-caliper-clear,
+.spectra-caliper-latex {
   height: 18px;
   padding: 0 6px;
   border-radius: 5px;
   font-family: var(--font-sans);
   font-size: 10.5px;
   font-weight: 600;
+  letter-spacing: -0.005em;
   background: rgba(220, 168, 67, 0.16);
   border: 1px solid rgba(220, 168, 67, 0.44);
   color: #f8e7bc;
@@ -5506,30 +5573,68 @@ input[type='range'].studio-range:focus-visible {
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
-.spectra-caliper-clear:hover {
+[data-caliper-latex],
+.spectra-caliper-latex {
+  order: 1;
+}
+
+[data-caliper-clear],
+.spectra-caliper-clear {
+  order: 2;
+}
+
+[data-caliper-clear]:hover,
+[data-caliper-latex]:hover,
+.spectra-caliper-clear:hover,
+.spectra-caliper-latex:hover {
   background: var(--gold);
   border-color: var(--gold);
   color: #090a0d;
 }
 
-.spectra-caliper-clear:focus-visible {
+[data-caliper-clear]:focus-visible,
+[data-caliper-latex]:focus-visible,
+.spectra-caliper-clear:focus-visible,
+.spectra-caliper-latex:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
 
-[data-theme='light'] .spectra-caliper-clear {
+[data-caliper-latex].copied,
+.spectra-caliper-latex.copied {
+  background: rgba(74, 222, 128, 0.22);
+  border-color: rgba(74, 222, 128, 0.62);
+  color: #86efac;
+}
+
+[data-theme='light'] [data-caliper-clear],
+[data-theme='light'] [data-caliper-latex],
+[data-theme='light'] .spectra-caliper-clear,
+[data-theme='light'] .spectra-caliper-latex {
   background: rgba(154, 101, 8, 0.12);
   border-color: rgba(154, 101, 8, 0.44);
   color: #5c3b00;
 }
 
-[data-theme='light'] .spectra-caliper-clear:hover {
+[data-theme='light'] [data-caliper-clear]:hover,
+[data-theme='light'] [data-caliper-latex]:hover,
+[data-theme='light'] .spectra-caliper-clear:hover,
+[data-theme='light'] .spectra-caliper-latex:hover {
   background: #9a6508;
   border-color: #9a6508;
   color: #ffffff;
+}
+
+[data-theme='light'] [data-caliper-latex].copied,
+[data-theme='light'] .spectra-caliper-latex.copied {
+  background: rgba(21, 128, 61, 0.14);
+  border-color: rgba(21, 128, 61, 0.52);
+  color: #14532d;
 }
 
 .spectra-hover-readout.caliper-offset {
@@ -5620,6 +5725,31 @@ input[type='range'].studio-range:focus-visible {
     font-size: 9px;
     gap: 1.5px;
   }
+
+  [data-caliper-readout],
+  .spectra-caliper-badge {
+    height: 22px;
+    max-width: calc(100% - 108px);
+    padding: 0 3px 0 6px;
+    gap: 5px;
+    font-size: 10px;
+  }
+
+  [data-caliper-ratios],
+  .spectra-caliper-ratios {
+    gap: 6px;
+    padding-left: 6px;
+    font-size: 9.5px;
+  }
+
+  [data-caliper-clear],
+  [data-caliper-latex],
+  .spectra-caliper-clear,
+  .spectra-caliper-latex {
+    height: 16px;
+    padding: 0 5px;
+    font-size: 9.5px;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -5653,7 +5783,10 @@ input[type='range'].studio-range:focus-visible {
   [data-export-catalog-csv],
   [data-spectra-view],
   [data-caliper-readout],
-  .spectra-caliper-clear {
+  [data-caliper-clear],
+  [data-caliper-latex],
+  .spectra-caliper-clear,
+  .spectra-caliper-latex {
     animation: none !important;
     transition-duration: 1ms !important;
   }

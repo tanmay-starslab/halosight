@@ -1005,8 +1005,10 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    max-width: min(360px, calc(100% - 28px));
-    padding: 5px 11px 5px 9px;
+    width: max-content;
+    max-width: calc(100% - 140px);
+    padding: 5px 12px;
+    box-sizing: border-box;
     border-radius: 999px;
     background: var(--cgs-glass-bg-strong);
     backdrop-filter: blur(22px) saturate(170%);

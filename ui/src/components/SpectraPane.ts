@@ -166,9 +166,33 @@ interface StackLayout {
 
 interface CaliperKinematicsEntry {
   ewMa: number;
+  ewErrMa: number;
+  dv90Kms: number;
+  vCentroidKms: number;
   logNAod: number;
   saturated: boolean;
 }
+
+interface CaliperIonRatioItem {
+  pairLabel: string;
+  valueText: string;
+  tooltip: string;
+}
+
+const CALIPER_RATIO_PAIRS: ReadonlyArray<{ num: string; den: string; label: string }> = [
+  { num: 'OVI', den: 'CIV', label: 'OVI/CIV' },
+  { num: 'CIV', den: 'SiIV', label: 'CIV/SiIV' },
+  { num: 'OVI', den: 'HI', label: 'OVI/HI' },
+  { num: 'SiIV', den: 'SiIII', label: 'SiIV/SiIII' },
+  { num: 'CIII', den: 'CII', label: 'CIII/CII' },
+  { num: 'SiIII', den: 'SiII', label: 'SiIII/SiII' },
+  { num: 'MgII', den: 'HI', label: 'MgII/HI' },
+  { num: 'NeVIII', den: 'OVI', label: 'NeVIII/OVI' },
+  { num: 'OVIII', den: 'OVII', label: 'OVIII/OVII' },
+  { num: 'FeXVII', den: 'OVIII', label: 'FeXVII/OVIII' },
+  { num: 'NV', den: 'CIV', label: 'NV/CIV' },
+  { num: 'MgX', den: 'NeVIII', label: 'MgX/NeVIII' },
+];
 
 interface CaliperDragState {
   pointerId: number;
@@ -295,7 +319,7 @@ function computeWindowedKinematicsForIon(
   const vel = spec.velocity;
   const n = vel.length;
   if (n < 2 || !(vHi > vLo)) {
-    return { ewMa: 0, logNAod: 0, saturated: false };
+    return { ewMa: 0, ewErrMa: 0, dv90Kms: 0, vCentroidKms: 0, logNAod: 0, saturated: false };
   }
 
   const fluxSource =
@@ -305,7 +329,7 @@ function computeWindowedKinematicsForIon(
         ? spec.voigtFit
         : spec.noisy;
   if (fluxSource.length < 2) {
-    return { ewMa: 0, logNAod: 0, saturated: false };
+    return { ewMa: 0, ewErrMa: 0, dv90Kms: 0, vCentroidKms: 0, logNAod: 0, saturated: false };
   }
 
   const ascending = vel[n - 1] >= vel[0];
@@ -314,7 +338,7 @@ function computeWindowedKinematicsForIon(
   const clampLo = Math.max(domainMin, vLo);
   const clampHi = Math.min(domainMax, vHi);
   if (!(clampHi > clampLo)) {
-    return { ewMa: 0, logNAod: 0, saturated: false };
+    return { ewMa: 0, ewErrMa: 0, dv90Kms: 0, vCentroidKms: 0, logNAod: 0, saturated: false };
   }
 
   const vSlice: number[] = [clampLo];
@@ -336,9 +360,142 @@ function computeWindowedKinematicsForIon(
   const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, snr);
   return {
     ewMa: kin.ewMa,
+    ewErrMa: kin.ewErrMa,
+    dv90Kms: kin.dv90Kms,
+    vCentroidKms: kin.vCentroidKms,
     logNAod: kin.logNAod,
     saturated: kin.saturated,
   };
+}
+
+function computeCaliperIonRatios(
+  ordered: ReadonlyArray<IonSpectrum>,
+  vMin: number,
+  vMax: number,
+  snr: number,
+  precomputed?: ReadonlyArray<CaliperKinematicsEntry | null>,
+): CaliperIonRatioItem[] {
+  const bySpecies = new Map<string, CaliperKinematicsEntry>();
+  for (let i = 0; i < ordered.length; i++) {
+    const spec = ordered[i];
+    const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+    const key = atom.ion.toUpperCase();
+    const kin =
+      precomputed && precomputed[i]
+        ? precomputed[i]!
+        : computeWindowedKinematicsForIon(spec, vMin, vMax, snr);
+    if (!Number.isFinite(kin.logNAod) || kin.logNAod <= 0) continue;
+    const existing = bySpecies.get(key);
+    if (!existing || (existing.saturated && !kin.saturated)) {
+      bySpecies.set(key, kin);
+    }
+  }
+
+  const ratios: CaliperIonRatioItem[] = [];
+  for (const pair of CALIPER_RATIO_PAIRS) {
+    const numKin = bySpecies.get(pair.num.toUpperCase());
+    const denKin = bySpecies.get(pair.den.toUpperCase());
+    if (!numKin || !denKin) continue;
+    const diff = numKin.logNAod - denKin.logNAod;
+    if (!Number.isFinite(diff)) continue;
+    const normDiff = Math.abs(diff) < 0.005 ? 0 : diff;
+    const valueText = `${normDiff >= 0 ? '+' : ''}${normDiff.toFixed(2)}`;
+    const numStr = `${numKin.saturated ? '>' : ''}${numKin.logNAod.toFixed(2)}`;
+    const denStr = `${denKin.saturated ? '>' : ''}${denKin.logNAod.toFixed(2)}`;
+    const limitNote =
+      numKin.saturated && !denKin.saturated
+        ? ' (lower limit)'
+        : !numKin.saturated && denKin.saturated
+          ? ' (upper limit)'
+          : numKin.saturated && denKin.saturated
+            ? ' (both saturated)'
+            : '';
+    ratios.push({
+      pairLabel: pair.label,
+      valueText,
+      tooltip: `log10(N_AOD ${pair.num} / ${pair.den}) = ${valueText} dex (${numStr} vs ${denStr})${limitNote}`,
+    });
+    if (ratios.length >= 3) break;
+  }
+  return ratios;
+}
+
+function escapeLatexForCaliper(text: string): string {
+  return text
+    .replace(/\\/g, '\\textbackslash{}')
+    .replace(/([#$%&_{}])/g, '\\$1')
+    .replace(/\^/g, '\\textasciicircum{}')
+    .replace(/~/g, '\\textasciitilde{}');
+}
+
+function formatWindowedCaliperLatexTable(
+  meta: { haloLabel: string; suite: string; bKpc: number; vMin: number; vMax: number },
+  rows: ReadonlyArray<{
+    ion: string;
+    lambda0A: number;
+    ewMa: number;
+    ewErrMa: number;
+    dv90Kms: number;
+    vCentroidKms: number;
+    logNAod: number;
+    saturated: boolean;
+  }>,
+): string {
+  const haloEsc = escapeLatexForCaliper(meta.haloLabel || 'Sightline');
+  const suiteEsc = escapeLatexForCaliper(meta.suite || 'Simulation');
+  const bStr = Number.isFinite(meta.bKpc)
+    ? meta.bKpc < 1
+      ? meta.bKpc.toFixed(2)
+      : meta.bKpc < 100
+        ? meta.bKpc.toFixed(1)
+        : Math.round(meta.bKpc).toString()
+    : '0.0';
+  const vLoStr = formatSignedVelocity(Math.min(meta.vMin, meta.vMax));
+  const vHiStr = formatSignedVelocity(Math.max(meta.vMin, meta.vMax));
+
+  const bodyLines = rows.map((row) => {
+    const ionEsc = escapeLatexForCaliper(row.ion);
+    const lamStr =
+      !Number.isFinite(row.lambda0A) || row.lambda0A <= 0
+        ? '---'
+        : row.lambda0A >= 100
+          ? row.lambda0A.toFixed(2)
+          : row.lambda0A >= 10
+            ? row.lambda0A.toFixed(3)
+            : row.lambda0A.toFixed(4);
+    const ewDec = row.ewMa >= 10 || row.ewErrMa >= 1 ? 1 : 2;
+    const ewStr = Number.isFinite(row.ewMa)
+      ? `$${row.ewMa.toFixed(ewDec)} \\pm ${(Number.isFinite(row.ewErrMa) ? row.ewErrMa : 0).toFixed(ewDec)}$`
+      : '---';
+    const dv90Str =
+      Number.isFinite(row.dv90Kms) && row.dv90Kms > 0 ? `$${row.dv90Kms.toFixed(1)}$` : '---';
+    const vCenStr =
+      Number.isFinite(row.vCentroidKms) && (row.dv90Kms > 0 || row.ewMa > 0)
+        ? `$${row.vCentroidKms >= 0 ? '+' : ''}${row.vCentroidKms.toFixed(1)}$`
+        : '---';
+    const logNAodStr =
+      Number.isFinite(row.logNAod) && row.logNAod > 0
+        ? row.saturated
+          ? `$>${row.logNAod.toFixed(2)}$`
+          : `$${row.logNAod.toFixed(2)}$`
+        : '---';
+    return `    ${ionEsc} & ${lamStr} & ${ewStr} & ${dv90Str} & ${vCenStr} & ${logNAodStr} \\\\`;
+  });
+
+  return [
+    '% Generated by Cosmic Gas Studio — Windowed Velocity Caliper Kinematics',
+    '\\begin{table}[htbp]',
+    '  \\centering',
+    `  \\caption{Windowed absorption-line kinematics for ${haloEsc} (${suiteEsc}) at impact parameter $b = ${bStr}\\,\\mathrm{kpc}$, integrated over $v \\in [${vLoStr}, ${vHiStr}]\\,\\mathrm{km\\,s}^{-1}$.}`,
+    '  \\begin{tabular}{lrrrrr}',
+    '    \\hline\\hline',
+    '    Ion & $\\lambda_0$ [\\AA] & $W_r$ [m\\AA] & $\\Delta v_{90}$ [km\\,s$^{-1}$] & $\\bar{v}$ [km\\,s$^{-1}$] & $\\log_{10} N_{\\mathrm{AOD}}$ [cm$^{-2}$] \\\\',
+    '    \\hline',
+    ...bodyLines,
+    '    \\hline',
+    '  \\end{tabular}',
+    '\\end{table}',
+  ].join('\n');
 }
 
 interface DetectabilityLayout {
@@ -1010,47 +1167,92 @@ function ensureObservatoryStyles(): void {
     .spectra-view-toggle {
       flex-shrink: 0;
     }
-    .spectra-caliper-badge {
+    [data-caliper-readout].spectra-caliper-badge {
       position: absolute;
       top: 6px;
       left: 8px;
       height: 24px;
+      max-width: calc(100% - 118px);
       padding: 0 3px 0 8px;
       border-radius: 7px;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 7px;
       font-size: 11px;
       font-weight: 600;
       background: rgba(20, 18, 13, 0.94);
       backdrop-filter: var(--glass-blur);
       -webkit-backdrop-filter: var(--glass-blur);
       border: 1px solid rgba(220, 168, 67, 0.56);
+      border-left: 3px solid var(--gold);
       box-shadow: var(--shadow-float);
       color: #f5dfa8;
       white-space: nowrap;
+      overflow: hidden;
       z-index: 8;
     }
-    .spectra-caliper-badge[hidden] {
+    [data-caliper-readout].spectra-caliper-badge[hidden] {
       display: none !important;
     }
-    [data-theme='light'] .spectra-caliper-badge {
+    [data-theme='light'] [data-caliper-readout].spectra-caliper-badge {
       background: rgba(255, 253, 247, 0.96);
       border-color: rgba(154, 101, 8, 0.52);
+      border-left: 3px solid #9a6508;
       color: #5c3b00;
       box-shadow: 0 6px 18px rgba(15, 18, 26, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.96);
     }
-    .spectra-caliper-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--gold);
-      flex-shrink: 0;
-    }
     .spectra-caliper-text {
       letter-spacing: -0.01em;
+      flex-shrink: 0;
     }
-    .spectra-caliper-clear {
+    .spectra-caliper-ratios {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding-left: 8px;
+      border-left: 1px solid rgba(220, 168, 67, 0.30);
+      font-size: 10.5px;
+      line-height: 1;
+      min-width: 0;
+      overflow: hidden;
+      flex-shrink: 1;
+    }
+    .spectra-caliper-ratios[hidden] {
+      display: none !important;
+    }
+    [data-theme='light'] .spectra-caliper-ratios {
+      border-left-color: rgba(154, 101, 8, 0.28);
+    }
+    .spectra-caliper-ratio {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 3px;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .spectra-caliper-ratio-k {
+      font-weight: 500;
+      color: rgba(245, 223, 168, 0.78);
+    }
+    .spectra-caliper-ratio-v {
+      font-weight: 600;
+      color: #f8fafc;
+    }
+    [data-theme='light'] .spectra-caliper-ratio-k {
+      color: #7c520a;
+    }
+    [data-theme='light'] .spectra-caliper-ratio-v {
+      color: #111318;
+    }
+    .spectra-caliper-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      flex-shrink: 0;
+      margin-left: 1px;
+    }
+    .spectra-caliper-clear,
+    .spectra-caliper-latex {
       height: 18px;
       padding: 0 6px;
       border-radius: 5px;
@@ -1064,26 +1266,47 @@ function ensureObservatoryStyles(): void {
       align-items: center;
       justify-content: center;
       cursor: pointer;
+      white-space: nowrap;
       transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
     }
-    .spectra-caliper-clear:hover {
+    .spectra-caliper-latex {
+      order: 1;
+    }
+    .spectra-caliper-clear {
+      order: 2;
+    }
+    .spectra-caliper-clear:hover,
+    .spectra-caliper-latex:hover {
       background: var(--gold);
       border-color: var(--gold);
       color: #090a0d;
     }
-    .spectra-caliper-clear:focus-visible {
+    .spectra-caliper-clear:focus-visible,
+    .spectra-caliper-latex:focus-visible {
       outline: 2px solid var(--focus-ring);
       outline-offset: 1px;
     }
-    [data-theme='light'] .spectra-caliper-clear {
+    .spectra-caliper-latex.copied {
+      background: rgba(74, 222, 128, 0.22);
+      border-color: rgba(74, 222, 128, 0.62);
+      color: #86efac;
+    }
+    [data-theme='light'] .spectra-caliper-clear,
+    [data-theme='light'] .spectra-caliper-latex {
       background: rgba(154, 101, 8, 0.12);
       border-color: rgba(154, 101, 8, 0.44);
       color: #5c3b00;
     }
-    [data-theme='light'] .spectra-caliper-clear:hover {
+    [data-theme='light'] .spectra-caliper-clear:hover,
+    [data-theme='light'] .spectra-caliper-latex:hover {
       background: #9a6508;
       border-color: #9a6508;
       color: #ffffff;
+    }
+    [data-theme='light'] .spectra-caliper-latex.copied {
+      background: rgba(21, 128, 61, 0.14);
+      border-color: rgba(21, 128, 61, 0.52);
+      color: #14532d;
     }
     .spectra-hover-readout.caliper-offset {
       top: 36px;
@@ -1237,7 +1460,11 @@ export class SpectraPane {
   private bandFilterGroupEl!: HTMLElement;
   private caliperReadoutEl!: HTMLElement;
   private caliperTextEl!: HTMLElement;
+  private caliperRatiosEl!: HTMLElement;
+  private caliperLatexBtn!: HTMLButtonElement;
   private caliperClearBtn!: HTMLButtonElement;
+  private caliperLatexTimer: number | null = null;
+  private lastCaliperBadgeSig = '';
   private caliperRange: [number, number] | null = null;
   private caliperDrag: CaliperDragState | null = null;
   private lastStackLayout: StackLayout | null = null;
@@ -2083,14 +2310,23 @@ export class SpectraPane {
           role="status"
           aria-live="polite"
         >
-          <span class="spectra-caliper-dot" aria-hidden="true"></span>
           <span class="spectra-caliper-text" data-slot="caliper-text">Caliper [-120, +120] km/s</span>
-          <button
-            type="button"
-            class="spectra-caliper-clear"
-            data-action="clear-caliper"
-            title="Clear velocity integration caliper (Esc or double-click)"
-          >Clear</button>
+          <span class="spectra-caliper-ratios" data-caliper-ratios hidden></span>
+          <span class="spectra-caliper-actions">
+            <button
+              type="button"
+              class="spectra-caliper-clear"
+              data-caliper-clear
+              data-action="clear-caliper"
+              title="Clear velocity integration caliper (Esc or double-click)"
+            >Clear</button>
+            <button
+              type="button"
+              class="spectra-caliper-latex"
+              data-caliper-latex
+              title="Copy windowed [v_min, v_max] LaTeX table"
+            >LaTeX</button>
+          </span>
         </div>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
       </div>
@@ -2110,6 +2346,8 @@ export class SpectraPane {
     this.hoverReadout = this.el.querySelector('[data-slot="hover-readout"]')!;
     this.caliperReadoutEl = this.el.querySelector('[data-caliper-readout]')!;
     this.caliperTextEl = this.el.querySelector('[data-slot="caliper-text"]')!;
+    this.caliperRatiosEl = this.el.querySelector('[data-caliper-ratios]')!;
+    this.caliperLatexBtn = this.el.querySelector('[data-caliper-latex]')!;
     this.caliperClearBtn = this.el.querySelector('[data-action="clear-caliper"]')!;
     this.inspectorEl = this.el.querySelector('[data-slot="ion-inspector"]')!;
     this.sourceBadgeEl = this.el.querySelector('[data-slot="source-badge"]')!;
@@ -2362,6 +2600,15 @@ export class SpectraPane {
     const hadCaliper = this.caliperRange !== null || this.caliperDrag !== null;
     this.caliperRange = null;
     this.caliperDrag = null;
+    this.lastCaliperBadgeSig = '';
+    if (this.caliperLatexTimer !== null) {
+      window.clearTimeout(this.caliperLatexTimer);
+      this.caliperLatexTimer = null;
+    }
+    if (this.caliperLatexBtn) {
+      this.caliperLatexBtn.textContent = 'LaTeX';
+      this.caliperLatexBtn.classList.remove('copied');
+    }
     this.cancelPendingStackClick();
     this.syncCaliperBadge();
     if (hadCaliper) {
@@ -2370,7 +2617,10 @@ export class SpectraPane {
     }
   }
 
-  private syncCaliperBadge(): void {
+  private syncCaliperBadge(
+    orderedSpectra?: ReadonlyArray<IonSpectrum>,
+    precomputedKin?: ReadonlyArray<CaliperKinematicsEntry | null>,
+  ): void {
     if (!this.caliperReadoutEl || !this.caliperTextEl || !this.caliperClearBtn) return;
     const visible =
       this.viewMode === 'spectra' &&
@@ -2378,12 +2628,64 @@ export class SpectraPane {
       this.caliperRange !== null;
     this.caliperReadoutEl.hidden = !visible;
     this.hoverReadout.classList.toggle('caliper-offset', visible);
-    if (visible && this.caliperRange) {
-      const [v1, v2] = this.caliperRange;
-      const s1 = formatSignedVelocity(Math.min(v1, v2));
-      const s2 = formatSignedVelocity(Math.max(v1, v2));
-      this.caliperTextEl.textContent = `Caliper [${s1}, ${s2}] km/s`;
-      this.caliperClearBtn.setAttribute('aria-label', `Clear caliper [${s1}, ${s2}] km/s`);
+    if (!visible || !this.caliperRange) {
+      this.lastCaliperBadgeSig = '';
+      if (this.caliperRatiosEl) {
+        this.caliperRatiosEl.hidden = true;
+        this.caliperRatiosEl.innerHTML = '';
+      }
+      return;
+    }
+
+    const vLo = Math.min(this.caliperRange[0], this.caliperRange[1]);
+    const vHi = Math.max(this.caliperRange[0], this.caliperRange[1]);
+    const s1 = formatSignedVelocity(vLo);
+    const s2 = formatSignedVelocity(vHi);
+    const ordered = orderedSpectra ?? this.getOrderedStackSpectra();
+    const snr = store.get().spectraControls.snr;
+    const ratios = computeCaliperIonRatios(ordered, vLo, vHi, snr, precomputedKin);
+
+    const layoutW = this.lastStackLayout?.w ?? (this.canvasWrap?.clientWidth || 640);
+    // Reserve ~104px on the right for the top-right 'W_r  log N_AOD' canvas column header
+    const availW = Math.max(200, Math.floor(layoutW - 118));
+    const ratioSig = ratios.map((r) => `${r.pairLabel}:${r.valueText}`).join(',');
+    const sig = `${s1}|${s2}|${ratioSig}|${Math.round(availW / 6)}`;
+    if (sig === this.lastCaliperBadgeSig) return;
+    this.lastCaliperBadgeSig = sig;
+
+    this.caliperReadoutEl.style.maxWidth = `${availW}px`;
+    this.caliperTextEl.textContent = `Caliper [${s1}, ${s2}] km/s`;
+    this.caliperClearBtn.setAttribute('aria-label', `Clear caliper [${s1}, ${s2}] km/s`);
+    if (this.caliperLatexBtn) {
+      this.caliperLatexBtn.title = `Copy windowed [${s1}, ${s2}] km/s LaTeX table`;
+      this.caliperLatexBtn.setAttribute('aria-label', `Copy windowed [${s1}, ${s2}] km/s LaTeX table`);
+    }
+
+    if (this.caliperRatiosEl) {
+      if (ratios.length === 0) {
+        this.caliperRatiosEl.innerHTML = '';
+        this.caliperRatiosEl.hidden = true;
+      } else {
+        this.caliperRatiosEl.innerHTML = ratios
+          .map(
+            (r) =>
+              `<span class="spectra-caliper-ratio" data-ratio-pair="${r.pairLabel}" title="${r.tooltip}"><span class="spectra-caliper-ratio-k">${r.pairLabel}</span> <span class="spectra-caliper-ratio-v">${r.valueText}</span></span>`,
+          )
+          .join(' ');
+        this.caliperRatiosEl.hidden = false;
+
+        // Adaptively drop trailing diagnostic ratios if space is tight (reserving 20px headroom for Copied ✓ flash)
+        const budgetW = Math.max(200, availW - 20);
+        while (
+          this.caliperRatiosEl.children.length > 0 &&
+          this.caliperReadoutEl.scrollWidth > budgetW
+        ) {
+          this.caliperRatiosEl.lastElementChild?.remove();
+        }
+        if (this.caliperRatiosEl.children.length === 0) {
+          this.caliperRatiosEl.hidden = true;
+        }
+      }
     }
   }
 
@@ -2820,6 +3122,11 @@ export class SpectraPane {
     this.caliperClearBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       this.clearCaliper();
+    });
+
+    this.caliperLatexBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      void this.copyCaliperLatexTable();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
@@ -3547,6 +3854,62 @@ export class SpectraPane {
     return latex;
   }
 
+  async copyCaliperLatexTable(): Promise<string> {
+    if (!this.caliperRange) return '';
+    const st = store.get();
+    const ordered = this.getOrderedStackSpectra();
+    const vLo = Math.min(this.caliperRange[0], this.caliperRange[1]);
+    const vHi = Math.max(this.caliperRange[0], this.caliperRange[1]);
+    const bounds = getPhysicalRayBounds(st.activeObject);
+    const physB = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
+    const bKpc =
+      this.activeHosted && Number.isFinite(this.activeHosted.bKpc)
+        ? this.activeHosted.bKpc
+        : physB * bounds.toKpc;
+
+    const rows = ordered.map((spec) => {
+      const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
+      const kin = computeWindowedKinematicsForIon(spec, vLo, vHi, st.spectraControls.snr);
+      return {
+        ion: spec.label,
+        lambda0A: atom.lambda0A,
+        ewMa: kin.ewMa,
+        ewErrMa: kin.ewErrMa,
+        dv90Kms: kin.dv90Kms,
+        vCentroidKms: kin.vCentroidKms,
+        logNAod: kin.logNAod,
+        saturated: kin.saturated,
+      };
+    });
+
+    const latex = formatWindowedCaliperLatexTable(
+      {
+        haloLabel: st.activeObject.name,
+        suite: st.activeObject.suite,
+        bKpc,
+        vMin: vLo,
+        vMax: vHi,
+      },
+      rows,
+    );
+
+    uisfx.play('click');
+    await copyTextToClipboard(latex);
+
+    if (this.caliperLatexBtn) {
+      this.caliperLatexBtn.textContent = 'Copied ✓';
+      this.caliperLatexBtn.classList.add('copied');
+      if (this.caliperLatexTimer !== null) window.clearTimeout(this.caliperLatexTimer);
+      this.caliperLatexTimer = window.setTimeout(() => {
+        this.caliperLatexTimer = null;
+        this.caliperLatexBtn.textContent = 'LaTeX';
+        this.caliperLatexBtn.classList.remove('copied');
+      }, 1800);
+    }
+
+    return latex;
+  }
+
   exportCsv(): void {
     const visible = this.getVisibleSpectra();
     if (visible.length === 0) return;
@@ -3970,7 +4333,9 @@ export class SpectraPane {
     const caliperActive = this.caliperRange !== null;
     const layout = this.computeStackLayout(ctx, w, h, ordered, vWin, caliperActive);
     this.lastStackLayout = layout;
-    this.syncCaliperBadge();
+    if (!caliperActive) {
+      this.syncCaliperBadge();
+    }
 
     const { plotX, plotY, plotW, plotH, axisY, strips } = layout;
     const mapX = (v: number) => plotX + ((v + vWin) / (2 * vWin)) * plotW;
@@ -4115,6 +4480,9 @@ export class SpectraPane {
           ),
         )
       : strips.map(() => null);
+    if (caliperActive) {
+      this.syncCaliperBadge(ordered, caliperKinByIdx);
+    }
 
     // Choose consistent right-hand font size so inline caliper readout never clips
     let rightFontPx = caliperActive ? (w >= 540 ? 11.5 : w >= 450 ? 10.5 : 9.5) : 11.5;
