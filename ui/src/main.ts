@@ -1692,6 +1692,12 @@ function bootstrap(): void {
       onToggleAsk: () => toggleAskDrawer(),
       onOpenExplainer: () => openSpectrumExplainer(),
       onOpenScalingExplorer: () => openScalingExplorer(),
+      onToggleSightlineFinder: () => {
+        if (store.get().layoutMode === '3d') {
+          store.patch({ layoutMode: 'split' });
+        }
+        spectra.openSightlineFinder();
+      },
     },
   );
 
@@ -2137,6 +2143,24 @@ function bootstrap(): void {
       return;
     }
 
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'j') {
+      e.preventDefault();
+      exportModal.close({ silent: true });
+      shortcutsModal.close({ silent: true });
+      if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+      if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
+      store.closeAllModals();
+      if (store.get().layoutMode === '3d') {
+        store.patch({ layoutMode: 'split' });
+      }
+      spectra.toggleSightlineFinder();
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && lowerKey === 'b') {
       if (!isInput) {
         e.preventDefault();
@@ -2174,6 +2198,10 @@ function bootstrap(): void {
     }
 
     if (e.key === 'Escape') {
+      if (spectra.isSightlineFinderOpen()) {
+        spectra.closeSightlineFinder();
+        return;
+      }
       if (scalingExplorerModal.isOpen()) {
         scalingExplorerModal.close();
         return;
@@ -2241,6 +2269,7 @@ function bootstrap(): void {
     const hasOpenOverlay = getOpenModalBackdrops().length > 0;
     if (
       isInput ||
+      spectra.isSightlineFinderOpen() ||
       st.paletteOpen ||
       st.hdf5ModalOpen ||
       st.helpModalOpen ||
