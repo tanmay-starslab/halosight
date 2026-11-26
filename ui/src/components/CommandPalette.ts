@@ -125,6 +125,7 @@ export interface CommandPaletteActions {
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
   onOpenDmHaloLab?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenOutflowsLab?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
@@ -411,6 +412,15 @@ export class CommandPalette {
       'dark matter halo nfw einasto corenfw core-nfw read16 burkert sparc rotation curve decomposition rar radial acceleration relation mcgaugh cusp core alpha_in dutton maccio concentration mass bic aic ddo154 ngc3198',
       31,
       () => this.extraActions.onOpenDmHaloLab?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IGM Lyα P_1D(k) & 21 cm EoR Observatory',
+      'Ly-alpha forest P_1D(k) vs DESI/eBOSS, tau_eff(z), T_0-gamma thermal state, 21 cm Delta^2_21(k) wedge & bubbles',
+      'igm lya lyman alpha forest p1d power spectrum desi edr eboss dr14 xqr30 bosman becker tau eff thermal state t0 gamma hui gnedin dark gap heii 21cm eor reionization hera lofar mwa foreground wedge bubble tomography',
+      31,
+      () => this.extraActions.onOpenIgmEor?.(),
     );
     this.pushItem(
       items,

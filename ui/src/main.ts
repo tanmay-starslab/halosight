@@ -36,6 +36,7 @@ import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { DmHaloLabModal } from './components/DmHaloLabModal';
+import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -908,6 +909,7 @@ function bootstrap(): void {
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
   let openDmHaloLab = (): void => {};
+  let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
 
@@ -961,6 +963,7 @@ function bootstrap(): void {
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
     onOpenDmHaloLab: () => openDmHaloLab(),
+    onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
@@ -1018,6 +1021,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const dmHaloLabModal = new DmHaloLabModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const igmEorModal = new IgmEorModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
@@ -2137,6 +2143,12 @@ function bootstrap(): void {
     close: (opts) => dmHaloLabModal.close(opts),
   });
   modalManager.register({
+    id: 'igmEor',
+    el: igmEorModal.el,
+    isOpen: () => igmEorModal.isOpen(),
+    close: (opts) => igmEorModal.close(opts),
+  });
+  modalManager.register({
     id: 'outflowsLab',
     el: outflowsLabModal.el,
     isOpen: () => outflowsLabModal.isOpen(),
@@ -2211,6 +2223,10 @@ function bootstrap(): void {
 
   openDmHaloLab = () => {
     modalManager.open('dmHaloLab', () => dmHaloLabModal.open());
+  };
+
+  openIgmEor = () => {
+    modalManager.open('igmEor', () => igmEorModal.open());
   };
 
   openOutflowsLab = () => {
@@ -2842,6 +2858,7 @@ function bootstrap(): void {
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
       onOpenDmHaloLab: () => openDmHaloLab(),
+      onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
@@ -3137,6 +3154,7 @@ function bootstrap(): void {
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
     dmHaloLabModal.el,
+    igmEorModal.el,
     outflowsLabModal.el,
     remoteComputeModal.el,
     askDrawer.el,
