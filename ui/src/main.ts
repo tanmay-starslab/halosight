@@ -35,6 +35,7 @@ import { RadioObservatoryModal } from './components/RadioObservatoryModal';
 import { VoigtLabModal } from './components/VoigtLabModal';
 import { BayesianAbsorberModal } from './components/BayesianAbsorberModal';
 import { JwstAlmaModal } from './components/JwstAlmaModal';
+import { IgmEorModal } from './components/IgmEorModal';
 import { OutflowsLabModal } from './components/OutflowsLabModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
@@ -906,6 +907,7 @@ function bootstrap(): void {
   let openVoInterop = (_tab?: VoInteropTabId): void => {};
   let openLensingPhaseSpace = (): void => {};
   let openJwstAlma = (): void => {};
+  let openIgmEor = (): void => {};
   let openOutflowsLab = (): void => {};
   let openRemoteCompute = (): void => {};
 
@@ -958,6 +960,7 @@ function bootstrap(): void {
     onOpenVoInterop: (tab) => openVoInterop(tab),
     onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
     onOpenJwstAlma: () => openJwstAlma(),
+    onOpenIgmEor: () => openIgmEor(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenRemoteCompute: () => openRemoteCompute(),
   });
@@ -1012,6 +1015,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const jwstAlmaModal = new JwstAlmaModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const igmEorModal = new IgmEorModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const outflowsLabModal = new OutflowsLabModal({
@@ -2125,6 +2131,12 @@ function bootstrap(): void {
     close: (opts) => jwstAlmaModal.close(opts),
   });
   modalManager.register({
+    id: 'igmEor',
+    el: igmEorModal.el,
+    isOpen: () => igmEorModal.isOpen(),
+    close: (opts) => igmEorModal.close(opts),
+  });
+  modalManager.register({
     id: 'outflowsLab',
     el: outflowsLabModal.el,
     isOpen: () => outflowsLabModal.isOpen(),
@@ -2195,6 +2207,10 @@ function bootstrap(): void {
 
   openJwstAlma = () => {
     modalManager.open('jwstAlma', () => jwstAlmaModal.open());
+  };
+
+  openIgmEor = () => {
+    modalManager.open('igmEor', () => igmEorModal.open());
   };
 
   openOutflowsLab = () => {
@@ -2825,6 +2841,7 @@ function bootstrap(): void {
       onOpenVoInterop: (tab) => openVoInterop(tab),
       onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
       onOpenJwstAlma: () => openJwstAlma(),
+      onOpenIgmEor: () => openIgmEor(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onToggleSightlineFinder: () => {
@@ -3119,6 +3136,7 @@ function bootstrap(): void {
     voInteropModal.el,
     lensingPhaseSpaceModal.el,
     jwstAlmaModal.el,
+    igmEorModal.el,
     outflowsLabModal.el,
     remoteComputeModal.el,
     askDrawer.el,

@@ -7,6 +7,7 @@ pub mod chat;
 pub mod compare_api;
 pub mod galaxy_props_api;
 pub mod history_api;
+pub mod igm_eor_api;
 pub mod interop_api;
 pub mod lensing_api;
 pub mod live_rpc;
@@ -772,6 +773,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(nebular_sed_api::nebular_sed_only_handler),
         )
         .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
+        .route("/api/igm/lya-p1d", post(igm_eor_api::igm_lya_p1d_handler))
+        .route("/api/igm/eor-21cm", post(igm_eor_api::igm_eor_21cm_handler))
+        .route("/api/igm/benchmarks", get(igm_eor_api::igm_benchmarks_handler))
+        .route("/api/igm/export", post(igm_eor_api::igm_export_handler))
+        .route("/api/igm-eor/analyze", post(igm_eor_api::igm_eor_analyze_handler))
         .route("/api/bayesian/infer", post(bayesian_api::bayesian_infer_handler))
         .route(
             "/api/bayes/infer-absorber",
