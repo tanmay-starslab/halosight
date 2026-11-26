@@ -31,7 +31,9 @@ export type IconName =
   | 'alert'
   | 'shield-check'
   | 'compare'
-  | 'explainer';
+  | 'explainer'
+  | 'fullscreen'
+  | 'exit-fullscreen';
 
 const SPRITE_ID = 'cgs-icon-sprite';
 
@@ -134,6 +136,12 @@ const SPRITE_MARKUP = `
     </symbol>
     <symbol id="cgs-explainer" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M1.8 11.2h2.2l1.6-6.2 2 8.2 2-5.4 1.6 3.4h3"/>
+    </symbol>
+    <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>
+    </symbol>
+    <symbol id="cgs-exit-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6 2.5V6H2.5M13.5 6H10V2.5M10 13.5V10h3.5M2.5 10H6v3.5"/>
     </symbol>
   </defs>
 </svg>

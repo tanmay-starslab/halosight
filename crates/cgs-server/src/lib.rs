@@ -5071,22 +5071,50 @@ fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str) -> Option<
     None
 }
 
-/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism|local3d|unified3d}/*`
-/// with transparent `portals/shared/js/*` fallback for deduplicated JS modules and
-/// local-SSD-cached upstream fallback for large optional assets.
+/// Serve bundled production web portals from `/portals/{cgm|icm|igm|ism|local3d|unified3d|learn}/*`
+/// with transparent `portals/shared/js/*` fallback for deduplicated JS modules, root shared asset
+/// aliases (`/portals/{js,fonts,img,data,favicon.ico,site.webmanifest}`) used by relative `../../`
+/// imports from `/portals/learn/how-a-spectrum-is-made/`, and local-SSD-cached upstream fallback
+/// for large optional assets.
 async fn portals_asset_handler(
     State(state): State<AppState>,
+    uri: axum::http::Uri,
     AxumPath(raw_path): AxumPath<String>,
 ) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
+    let query_suffix = uri
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
+
     // Redirect bare `/portals/{portal}` -> `/portals/{portal}/index.html` so relative URLs resolve cleanly
     if matches!(trimmed, "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d") {
         let mut headers = HeaderMap::new();
-        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/index.html")) {
+        if let Ok(loc) =
+            HeaderValue::from_str(&format!("/portals/{trimmed}/index.html{query_suffix}"))
+        {
             headers.insert(header::LOCATION, loc);
         }
         return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
     }
+
+    // Serve root-level shared portal assets resolved via `../../` from `/portals/learn/<story>/`
+    // (e.g. `/portals/js/*`, `/portals/fonts/*`, `/portals/img/*`, `/portals/data/*`,
+    //  `/portals/favicon.ico`, `/portals/site.webmanifest`).
+    if trimmed == "favicon.ico" || trimmed == "site.webmanifest" {
+        if let Some(cgm_path) = safe_join_relative(&state.portals_dir.join("cgm"), trimmed) {
+            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static(guess_content_type(trimmed)),
+                );
+                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+    }
+
     let effective_rel = if trimmed.ends_with('/') {
         format!("{trimmed}index.html")
     } else {
@@ -5096,9 +5124,66 @@ async fn portals_asset_handler(
     let mut parts = effective_rel.splitn(2, '/');
     let portal = parts.next().unwrap_or("");
     let inside = parts.next().unwrap_or("index.html");
+
+    // Root-level shared prefixes resolved by relative `../../` paths inside `/portals/learn/*`
+    if matches!(portal, "js" | "fonts" | "img" | "data") && !inside.is_empty() {
+        let content_type = guess_content_type(&effective_rel);
+        if portal == "js" {
+            let candidates = [
+                (
+                    state.portals_dir.join("learn").join("shared").join("js"),
+                    "bundled-learn-shared",
+                ),
+                (
+                    state.portals_dir.join("shared").join("js"),
+                    "bundled-shared",
+                ),
+                (state.portals_dir.join("cgm").join("js"), "bundled-cgm"),
+            ];
+            for (dir, source_tag) in candidates {
+                if let Some(path) = safe_join_relative(&dir, inside) {
+                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
+            }
+        } else if portal == "data" {
+            let candidates = [
+                (
+                    state.portals_dir.join("learn").join("shared").join("data"),
+                    "bundled-learn-shared",
+                ),
+                (state.portals_dir.join("cgm").join("data"), "bundled-cgm"),
+            ];
+            for (dir, source_tag) in candidates {
+                if let Some(path) = safe_join_relative(&dir, inside) {
+                    if let Ok(bytes) = tokio::fs::read(&path).await {
+                        let mut headers = HeaderMap::new();
+                        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                        headers.insert("x-cgs-portal-source", HeaderValue::from_static(source_tag));
+                        return (StatusCode::OK, headers, bytes).into_response();
+                    }
+                }
+            }
+        } else if let Some(cgm_path) =
+            safe_join_relative(&state.portals_dir.join("cgm").join(portal), inside)
+        {
+            if let Ok(bytes) = tokio::fs::read(&cgm_path).await {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+                headers.insert("x-cgs-portal-source", HeaderValue::from_static("bundled-cgm"));
+                return (StatusCode::OK, headers, bytes).into_response();
+            }
+        }
+        return (StatusCode::NOT_FOUND, "Portal shared asset not found").into_response();
+    }
+
     if !matches!(
         portal,
-        "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d" | "shared"
+        "cgm" | "icm" | "igm" | "ism" | "local3d" | "unified3d" | "shared" | "learn"
     ) {
         return (
             StatusCode::NOT_FOUND,
@@ -5114,6 +5199,16 @@ async fn portals_asset_handler(
         )
             .into_response();
     };
+
+    // Redirect bare subdirectory URLs (e.g. `/portals/learn/how-a-spectrum-is-made` or `.../clean`)
+    // to their trailing-slash URL so `<base href="../">` and relative fetches resolve cleanly.
+    if !trimmed.ends_with('/') && local_path.is_dir() && local_path.join("index.html").is_file() {
+        let mut headers = HeaderMap::new();
+        if let Ok(loc) = HeaderValue::from_str(&format!("/portals/{trimmed}/{query_suffix}")) {
+            headers.insert(header::LOCATION, loc);
+        }
+        return (StatusCode::TEMPORARY_REDIRECT, headers).into_response();
+    }
 
     let content_type = guess_content_type(&effective_rel);
 
@@ -6601,10 +6696,14 @@ fn guess_content_type(path: &str) -> &'static str {
         "font/ttf"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
+    } else if lower.ends_with(".m4a") || lower.ends_with(".mp4") {
+        "audio/mp4"
     } else if lower.ends_with(".wav") {
         "audio/wav"
     } else if lower.ends_with(".ogg") {
         "audio/ogg"
+    } else if lower.ends_with(".vtt") {
+        "text/vtt; charset=utf-8"
     } else if lower.ends_with(".csv") {
         "text/csv"
     } else {
@@ -7947,6 +8046,131 @@ mod tests {
                     "bundled-shared"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_portals_learn_offline_story_serving() {
+        let portals_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("portals");
+        let story_index = portals_root.join("learn/how-a-spectrum-is-made/index.html");
+        if !story_index.exists() {
+            return;
+        }
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-learn-story-test-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache).with_portals_dir(&portals_root);
+        let app = build_router(state);
+
+        // 1. Trailing-slash story root and all 5 original cases serve 200 OK text/html
+        for uri in [
+            "/portals/learn/how-a-spectrum-is-made/",
+            "/portals/learn/how-a-spectrum-is-made/index.html",
+            "/portals/learn/how-a-spectrum-is-made/clean/",
+            "/portals/learn/how-a-spectrum-is-made/damped/",
+            "/portals/learn/how-a-spectrum-is-made/empty/",
+            "/portals/learn/how-a-spectrum-is-made/hot/",
+            "/portals/learn/how-a-spectrum-is-made/multiphase/",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.starts_with("text/html"), "{uri} content-type={ct}");
+        }
+
+        // 2. Bare directory routes redirect to trailing-slash preserving query string
+        for (uri, expected_loc) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/?embed=1",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/clean?embed=1",
+                "/portals/learn/how-a-spectrum-is-made/clean/?embed=1",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::TEMPORARY_REDIRECT,
+                "{uri} should redirect to trailing slash"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::LOCATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                expected_loc
+            );
+        }
+
+        // 3. Local Three.js bundle, ../../ shared JS, fonts, icons, and m4a audio serve 200 OK
+        for (uri, expected_ct_prefix) in [
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.module.min.js",
+                "application/javascript",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/vendor/three/three.core.min.js",
+                "application/javascript",
+            ),
+            ("/portals/js/fit.js", "application/javascript"),
+            ("/portals/js/vizdata.js", "application/javascript"),
+            ("/portals/js/colormaps.js", "application/javascript"),
+            ("/portals/js/state.js", "application/javascript"),
+            ("/portals/js/raymarch.js", "application/javascript"),
+            ("/portals/js/volcore.js", "application/javascript"),
+            ("/portals/js/tf.js", "application/javascript"),
+            ("/portals/js/liquidbg.js", "application/javascript"),
+            ("/portals/fonts/space-grotesk-latin.woff2", "font/woff2"),
+            (
+                "/portals/fonts/newsreader/newsreader-display-latin.woff2",
+                "font/woff2",
+            ),
+            ("/portals/img/icon/icon.svg", "image/svg+xml"),
+            ("/portals/favicon.ico", "image/x-icon"),
+            (
+                "/portals/data/s/rand_b062_a062.bin",
+                "application/octet-stream",
+            ),
+            (
+                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
+                "audio/mp4",
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} should return 200 OK");
+            let ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(
+                ct.starts_with(expected_ct_prefix),
+                "{uri} expected {expected_ct_prefix}, got {ct}"
+            );
         }
     }
 
