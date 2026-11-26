@@ -52,6 +52,7 @@ import { StarforgeGmcModal } from './components/StarforgeGmcModal';
 import { CosmicRaysModal } from './components/CosmicRaysModal';
 import { ChemEvoModal } from './components/ChemEvoModal';
 import { RemoteComputeModal } from './components/RemoteComputeModal';
+import { ArchiveCollectorModal } from './components/ArchiveCollectorModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -935,6 +936,7 @@ function bootstrap(): void {
   let openXrismSz = (): void => {};
   let openRemoteCompute = (): void => {};
   let openLyaMcrt = (): void => {};
+  let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
 
@@ -1002,6 +1004,7 @@ function bootstrap(): void {
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
+    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
     onSetUiMode: (mode) => setUiMode(mode),
   });
@@ -1147,6 +1150,9 @@ function bootstrap(): void {
         jobId: st.job_id,
       });
     },
+  });
+  const archiveCollectorModal = new ArchiveCollectorModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
   const settingsModal = new SettingsModal({
@@ -2400,6 +2406,12 @@ function bootstrap(): void {
     close: (opts) => lyaMcrtModal.close(opts),
   });
   modalManager.register({
+    id: 'archiveCollector',
+    el: archiveCollectorModal.el,
+    isOpen: () => archiveCollectorModal.isOpen(),
+    close: (opts) => archiveCollectorModal.close(opts),
+  });
+  modalManager.register({
     id: 'macroRecorder',
     el: macroRecorderModal.el,
     isOpen: () => macroRecorderModal.isOpen(),
@@ -2530,6 +2542,10 @@ function bootstrap(): void {
 
   openLyaMcrt = () => {
     modalManager.open('lyaMcrt', () => lyaMcrtModal.open());
+  };
+
+  openArchiveCollector = () => {
+    modalManager.open('archiveCollector', () => archiveCollectorModal.open());
   };
 
   openMacroRecorder = (tab?: MacroPreviewTabId) => {
@@ -3220,6 +3236,7 @@ function bootstrap(): void {
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
+      onOpenArchiveCollector: () => openArchiveCollector(),
       onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
       onToggleMacroRecording: () => toggleMacroRecording(),
       onSetUiMode: (mode) => setUiMode(mode),
@@ -3527,6 +3544,7 @@ function bootstrap(): void {
     cosmicRaysModal.el,
     chemEvoModal.el,
     remoteComputeModal.el,
+    archiveCollectorModal.el,
     macroRecorderModal.el,
     askDrawer.el,
     perfHud.el,

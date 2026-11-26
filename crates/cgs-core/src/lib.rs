@@ -65,6 +65,7 @@ pub mod starforge_gmc;
 pub mod stretch;
 pub mod substructure;
 pub mod survey;
+pub mod tap_archive;
 pub mod timeseries;
 pub mod vo_interop;
 pub mod voigt;

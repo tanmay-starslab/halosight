@@ -30,6 +30,7 @@ pub mod selection_api;
 pub mod shocks_api;
 pub mod starforge_api;
 pub mod substructure_api;
+pub mod tap_archive_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod vo_api;
@@ -970,6 +971,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(remote_ssh::disconnect_handler),
         )
         .route("/api/remote/status", get(remote_ssh::status_handler))
+        .route("/api/archive/providers", get(tap_archive_api::archive_providers_handler))
+        .route(
+            "/api/archive/cone-search",
+            post(tap_archive_api::archive_cone_search_handler),
+        )
+        .route("/api/archive/adql", post(tap_archive_api::archive_adql_handler))
+        .route(
+            "/api/archive/crossmatch-pairs",
+            post(tap_archive_api::archive_crossmatch_pairs_handler),
+        )
+        .route("/api/archive/ingest", post(tap_archive_api::archive_ingest_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),
