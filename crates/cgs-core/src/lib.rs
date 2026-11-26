@@ -43,6 +43,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
 pub mod lya_mcrt;
+pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod morphology;
@@ -251,6 +252,15 @@ pub use lya_mcrt::{
     LyaBenchmarksBundle, LyaMcrtResult, LyaShellRequest, LyaSnapshotRequest,
     LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
     RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
+};
+pub use macro_recorder::{
+    build_demo_cgm_pipeline, compile_batch_plan, compile_ipynb, compile_python,
+    compute_pipeline_fingerprint, is_valid_py_ident, lift_parameters, py_float_literal,
+    py_string_literal, py_value_literal, safe_py_ident, stamp_pipeline, validate_pipeline,
+    BatchPlanResult, BatchSweepRequest, CompileOptions, CompiledNotebook, CompiledPython,
+    MacroParam, MacroParamKind, MacroPipeline, MacroStep, MacroStepKind, MacroValidationReport,
+    NotebookCellPreview, MACRO_SCHEMA_VERSION, MAX_BATCH_TARGETS, MAX_MACRO_STEPS,
+    NBFORMAT_MAJOR, NBFORMAT_MINOR,
 };
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,

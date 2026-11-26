@@ -1,0 +1,1650 @@
+/**
+ * Wave 46A — ParaView-Style Python Pipeline Macro Recorder & One-Click Executable
+ * Jupyter Notebook (.ipynb, nbformat 4.5) Studio Modal.
+ *
+ * Left column: Editable step timeline (enable/disable, reorder, delete, Record/Stop,
+ * Load Sample CGM Pipeline, Clear) + editable Lifted Parameters (`PARAMS`) table.
+ * Right column: 4 live compiled preview tabs — Jupyter `.ipynb` Preview (cell-by-cell cards),
+ * Python `.py`, Batch Sweep, and `.cgs-macro.json`.
+ * Footer actions: Download `.ipynb`, Download `.py`, Copy Code, Save/Load `.cgs-macro.json`,
+ * and Step-by-Step Live Replay inside Cosmic Gas Studio.
+ */
+
+import { API_BASE } from '../api/client';
+import { copyTextToClipboard } from '../lib/kinematics';
+import {
+  describeMacroStep,
+  macroStore,
+  stepKindBadge,
+  type MacroParam,
+  type MacroPipeline,
+  type MacroStep,
+  type MacroStoreState,
+} from '../state/macroStore';
+import { store } from '../state/store';
+import { escapeHtml } from '../utils/mathFormat';
+import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
+
+export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
+
+export interface MacroRecorderModalOptions {
+  onReplayStep: (step: MacroStep) => Promise<void> | void;
+  onNotify?: (message: string, sub?: string) => void;
+  onClose?: () => void;
+}
+
+interface NotebookCellPreview {
+  id: string;
+  cell_type: string;
+  title: string;
+  source_text: string;
+}
+
+interface CompiledPythonResponse {
+  filename: string;
+  python_script: string;
+  sha256_fingerprint: string;
+  lifted_params: MacroParam[];
+  referenced_labs: string[];
+  line_count: number;
+}
+
+interface CompiledNotebookResponse {
+  filename: string;
+  nbformat: number;
+  nbformat_minor: number;
+  ipynb_json: string;
+  sha256_fingerprint: string;
+  cell_count: number;
+  cells: NotebookCellPreview[];
+  lifted_params: MacroParam[];
+  referenced_labs: string[];
+}
+
+interface ValidationResponse {
+  valid: boolean;
+  integrity_verified: boolean;
+  computed_sha256: string;
+  declared_sha256?: string | null;
+  total_step_count: number;
+  enabled_step_count: number;
+  lifted_params: MacroParam[];
+  referenced_labs: string[];
+  warnings: string[];
+  errors: string[];
+  normalized_pipeline?: MacroPipeline | null;
+}
+
+interface BatchPlanResponse {
+  sweep_param: string;
+  target_count: number;
+  output_csv: string;
+  python_filename: string;
+  ipynb_filename: string;
+  python_script: string;
+  ipynb_json: string;
+  cells: NotebookCellPreview[];
+  sha256_fingerprint: string;
+}
+
+const STYLE_ID = 'cgs-macro-recorder-modal-styles';
+
+function triggerDownload(content: string, filename: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+}
+
+/** Lightweight safe HTML syntax highlighter for Python code previews (operates strictly on escaped text). */
+function highlightPythonHtml(code: string): string {
+  const escaped = escapeHtml(code);
+  return escaped
+    .split('\n')
+    .map((line) => {
+      const commentIdx = line.indexOf('#');
+      let body = line;
+      let comment = '';
+      if (commentIdx >= 0) {
+        // Avoid splitting inside a double-quoted string
+        const prefix = line.slice(0, commentIdx);
+        const quoteCount = (prefix.match(/&quot;/g) ?? []).length;
+        if (quoteCount % 2 === 0) {
+          body = prefix;
+          comment = `<span class="mrm-tok-comment">${line.slice(commentIdx)}</span>`;
+        }
+      }
+      // Strings (double-quoted escaped entities)
+      body = body.replace(
+        /(&quot;(?:\\.|(?!&quot;).)*&quot;)/g,
+        '<span class="mrm-tok-str">$1</span>',
+      );
+      // Keywords
+      body = body.replace(
+        /\b(from|import|def|return|with|as|for|in|if|else|elif|try|except|None|True|False|and|or|not|next)\b/g,
+        '<span class="mrm-tok-kw">$1</span>',
+      );
+      // Numbers
+      body = body.replace(
+        /(?<![A-Za-z0-9_])(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/gi,
+        '<span class="mrm-tok-num">$1</span>',
+      );
+      return `${body}${comment}`;
+    })
+    .join('\n');
+}
+
+/** Lightweight safe Markdown renderer for Jupyter `.ipynb` markdown preview cards. */
+function renderMarkdownPreviewHtml(md: string): string {
+  const lines = md.split('\n');
+  const out: string[] = [];
+  let inCodeFence = false;
+  let fenceLines: string[] = [];
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('```')) {
+      if (inCodeFence) {
+        out.push(`<pre class="mrm-md-code">${escapeHtml(fenceLines.join('\n'))}</pre>`);
+        fenceLines = [];
+        inCodeFence = false;
+      } else {
+        inCodeFence = true;
+      }
+      continue;
+    }
+    if (inCodeFence) {
+      fenceLines.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('### ')) {
+      out.push(`<h4 class="mrm-md-h3">${escapeHtml(trimmed.slice(4))}</h4>`);
+    } else if (trimmed.startsWith('## ')) {
+      out.push(`<h3 class="mrm-md-h2">${escapeHtml(trimmed.slice(3))}</h3>`);
+    } else if (trimmed.startsWith('# ')) {
+      out.push(`<h2 class="mrm-md-h1">${escapeHtml(trimmed.slice(2))}</h2>`);
+    } else if (trimmed.startsWith('|')) {
+      if (/^\|\s*---/.test(trimmed)) continue;
+      const cells = trimmed
+        .split('|')
+        .slice(1, -1)
+        .map((c) => `<span>${escapeHtml(c.trim().replace(/\*\*/g, '').replace(/`/g, ''))}</span>`)
+        .join('');
+      out.push(`<div class="mrm-md-table-row">${cells}</div>`);
+    } else if (trimmed.length > 0) {
+      const clean = escapeHtml(trimmed)
+        .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+        .replace(/`([^`]+)`/g, '<code class="mrm-inline-code">$1</code>');
+      out.push(`<p class="mrm-md-p">${clean}</p>`);
+    }
+  }
+  if (inCodeFence && fenceLines.length > 0) {
+    out.push(`<pre class="mrm-md-code">${escapeHtml(fenceLines.join('\n'))}</pre>`);
+  }
+  return out.join('');
+}
+
+function parseBatchTargets(raw: string, sweepParam: string): Array<string | number> {
+  const isNumericParam =
+    sweepParam === 'subhalo_id' ||
+    sweepParam === 'snapshot' ||
+    sweepParam === 'impact_kpc' ||
+    sweepParam === 'redshift';
+  return raw
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+    .map((token) => {
+      if (isNumericParam) {
+        const num = Number(token);
+        if (Number.isFinite(num)) {
+          return sweepParam === 'subhalo_id' || sweepParam === 'snapshot' ? Math.round(num) : num;
+        }
+      }
+      return token;
+    });
+}
+
+function ensureMacroRecorderStyles(): void {
+  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = `
+    .mrm-backdrop {
+      z-index: 1210;
+      padding: 16px;
+      align-items: center;
+    }
+    .mrm-card {
+      width: min(1220px, 96vw);
+      height: min(86vh, 820px);
+      display: flex;
+      flex-direction: column;
+      border-radius: 14px;
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-modal);
+      color: var(--text-primary);
+      overflow: hidden;
+    }
+    .mrm-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 16px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border-hairline);
+      flex-wrap: wrap;
+    }
+    .mrm-header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+    .mrm-title-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      flex-wrap: wrap;
+    }
+    .mrm-title {
+      font-size: 14.5px;
+      font-weight: 660;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      margin: 0;
+    }
+    .mrm-subtitle {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+    .mrm-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-weight: 620;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent-text);
+      font-family: var(--font-mono);
+    }
+    .mrm-badge-sha {
+      background: var(--bg-surface-2);
+      border-color: var(--border-hairline);
+      color: var(--text-secondary);
+    }
+    .mrm-header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .mrm-tabs {
+      display: inline-flex;
+      padding: 3px;
+      border-radius: 8px;
+      background: var(--bg-surface-2);
+      border: 1px solid var(--border-hairline);
+      gap: 2px;
+    }
+    .mrm-tab-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 560;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+    }
+    .mrm-tab-btn:hover {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+    .mrm-tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+    .mrm-body {
+      flex: 1 1 auto;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: minmax(340px, 410px) minmax(0, 1fr);
+      overflow: hidden;
+    }
+    @media (max-width: 920px) {
+      .mrm-body {
+        grid-template-columns: 1fr;
+        overflow-y: auto;
+      }
+    }
+    .mrm-left {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      border-right: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      overflow: hidden;
+    }
+    .mrm-left-controls {
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+    }
+    .mrm-title-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-size: 12.5px;
+      font-weight: 550;
+    }
+    .mrm-title-input:focus {
+      outline: 2px solid var(--accent-border);
+      outline-offset: 0;
+    }
+    .mrm-btn-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .mrm-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-size: 11.5px;
+      font-weight: 580;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 130ms ease, border-color 130ms ease, color 130ms ease;
+    }
+    .mrm-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--accent-border);
+    }
+    .mrm-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+    .mrm-btn-primary {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent-text);
+    }
+    .mrm-btn-rec {
+      border-color: rgba(239, 68, 68, 0.48);
+      color: var(--text-primary);
+    }
+    .mrm-btn-rec.recording {
+      background: rgba(220, 38, 38, 0.18);
+      border-color: rgba(239, 68, 68, 0.78);
+      color: #fca5a5;
+    }
+    [data-theme='light'] .mrm-btn-rec.recording {
+      background: rgba(220, 38, 38, 0.12);
+      border-color: rgba(185, 28, 28, 0.7);
+      color: #991b1b;
+    }
+    .mrm-rec-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .mrm-btn-rec.recording .mrm-rec-dot {
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28);
+      animation: mrm-pulse 1.35s ease-in-out infinite;
+    }
+    @keyframes mrm-pulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.32); }
+      50% { box-shadow: 0 0 0 6px rgba(239, 68, 68, 0.06); }
+    }
+    .mrm-left-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mrm-section-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 660;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-secondary);
+    }
+    .mrm-step-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mrm-step-item {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      align-items: start;
+      gap: 8px;
+      padding: 8px 9px;
+      border-radius: 8px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      transition: border-color 140ms ease, background 140ms ease, opacity 140ms ease;
+    }
+    .mrm-step-item.disabled {
+      opacity: 0.56;
+    }
+    .mrm-step-item.replaying {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      box-shadow: 0 0 0 1px var(--accent-border);
+    }
+    .mrm-step-check {
+      margin-top: 2px;
+      accent-color: var(--gold, #d97706);
+      cursor: pointer;
+    }
+    .mrm-step-main {
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .mrm-step-top {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+    }
+    .mrm-step-idx {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .mrm-kind-pill {
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      font-weight: 680;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-strong);
+      color: var(--accent-text);
+      flex-shrink: 0;
+    }
+    .mrm-step-label {
+      font-size: 12px;
+      font-weight: 560;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mrm-step-meta {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-secondary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mrm-step-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .mrm-step-icon-btn {
+      appearance: none;
+      width: 22px;
+      height: 22px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: 11px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .mrm-step-icon-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+      color: var(--text-primary);
+    }
+    .mrm-step-icon-btn:disabled {
+      opacity: 0.3;
+      cursor: not-allowed;
+    }
+    .mrm-empty {
+      padding: 18px 14px;
+      border-radius: 9px;
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-surface-2);
+      color: var(--text-secondary);
+      font-size: 12px;
+      line-height: 1.5;
+      text-align: center;
+    }
+    .mrm-params-box {
+      border-radius: 9px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      padding: 9px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .mrm-param-row {
+      display: grid;
+      grid-template-columns: minmax(90px, 118px) minmax(0, 1fr);
+      align-items: center;
+      gap: 8px;
+    }
+    .mrm-param-name {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mrm-param-unit {
+      font-size: 10px;
+      color: var(--text-muted);
+      margin-left: 4px;
+    }
+    .mrm-param-input {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 4px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .mrm-right {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg-surface-solid);
+      overflow: hidden;
+    }
+    .mrm-preview-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-surface);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+    .mrm-preview-scroll {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .mrm-preview-scroll > * {
+      flex-shrink: 0;
+    }
+    .mrm-nb-cell {
+      flex-shrink: 0;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      overflow: hidden;
+    }
+    .mrm-nb-cell-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 11px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
+      font-size: 11px;
+    }
+    .mrm-nb-cell-head-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .mrm-cell-type-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 680;
+      padding: 1px 6px;
+      border-radius: 4px;
+      text-transform: uppercase;
+    }
+    .mrm-cell-type-badge.code {
+      background: rgba(59, 130, 246, 0.18);
+      border: 1px solid rgba(96, 165, 250, 0.45);
+      color: #93c5fd;
+    }
+    .mrm-cell-type-badge.markdown {
+      background: rgba(16, 185, 129, 0.16);
+      border: 1px solid rgba(52, 211, 153, 0.42);
+      color: #6ee7b7;
+    }
+    [data-theme='light'] .mrm-cell-type-badge.code {
+      background: rgba(37, 99, 235, 0.1);
+      border-color: rgba(37, 99, 235, 0.35);
+      color: #1d4ed8;
+    }
+    [data-theme='light'] .mrm-cell-type-badge.markdown {
+      background: rgba(5, 150, 105, 0.1);
+      border-color: rgba(5, 150, 105, 0.35);
+      color: #047857;
+    }
+    .mrm-cell-title {
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .mrm-cell-id {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+    .mrm-nb-md-body {
+      padding: 10px 13px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-primary);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .mrm-md-h1 {
+      font-size: 14.5px;
+      font-weight: 700;
+      margin: 0;
+      color: var(--text-primary);
+    }
+    .mrm-md-h2 {
+      font-size: 13px;
+      font-weight: 680;
+      margin: 0;
+      color: var(--text-primary);
+    }
+    .mrm-md-h3 {
+      font-size: 12.5px;
+      font-weight: 640;
+      margin: 0;
+      color: var(--text-primary);
+    }
+    .mrm-md-p {
+      margin: 0;
+      color: var(--text-secondary);
+    }
+    .mrm-md-table-row {
+      display: grid;
+      grid-template-columns: 165px minmax(0, 1fr);
+      gap: 10px;
+      font-size: 11.5px;
+      padding: 3px 6px;
+      border-bottom: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+    }
+    .mrm-md-code {
+      margin: 0;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-hairline);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      overflow-x: auto;
+      white-space: pre;
+      color: var(--text-primary);
+    }
+    .mrm-inline-code {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 4px;
+      border-radius: 4px;
+      background: var(--bg-surface-solid);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-primary);
+    }
+    .mrm-code-block {
+      margin: 0;
+      padding: 11px 13px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.52;
+      white-space: pre;
+      overflow-x: auto;
+      color: var(--text-primary);
+      background: var(--bg-surface-solid);
+    }
+    .mrm-code-panel {
+      margin: 0;
+      padding: 13px 15px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.54;
+      white-space: pre;
+      overflow-x: auto;
+      color: var(--text-primary);
+    }
+    .mrm-tok-kw { color: #93c5fd; font-weight: 600; }
+    .mrm-tok-str { color: #86efac; }
+    .mrm-tok-num { color: #fcd34d; }
+    .mrm-tok-comment { color: #94a3b8; font-style: italic; }
+    [data-theme='light'] .mrm-tok-kw { color: #1d4ed8; font-weight: 620; }
+    [data-theme='light'] .mrm-tok-str { color: #047857; }
+    [data-theme='light'] .mrm-tok-num { color: #b45309; }
+    [data-theme='light'] .mrm-tok-comment { color: #475569; }
+    .mrm-batch-bar {
+      display: grid;
+      grid-template-columns: 150px minmax(0, 1fr) 175px auto;
+      gap: 8px;
+      padding: 11px 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--bg-surface-2);
+      align-items: end;
+    }
+    @media (max-width: 1040px) {
+      .mrm-batch-bar {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+    .mrm-field-col {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .mrm-field-label {
+      font-size: 10.5px;
+      font-weight: 620;
+      color: var(--text-secondary);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .mrm-input,
+    .mrm-select {
+      width: 100%;
+      box-sizing: border-box;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-surface-solid);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+    .mrm-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--bg-chrome);
+      flex-wrap: wrap;
+    }
+    .mrm-footer-group {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-wrap: wrap;
+    }
+    .mrm-status-msg {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+export class MacroRecorderModal {
+  readonly el: HTMLElement;
+  private openState = false;
+  private activeTab: MacroPreviewTabId = 'ipynb';
+  private batchFormat: 'python' | 'ipynb' = 'python';
+  private batchSweepParam = 'subhalo_id';
+  private batchTargetsRaw = '472, 1280, 488530, 512041';
+  private batchOutputCsv = 'cgs_batch_summary.csv';
+
+  private compiledPython: CompiledPythonResponse | null = null;
+  private compiledNotebook: CompiledNotebookResponse | null = null;
+  private validationReport: ValidationResponse | null = null;
+  private batchPlan: BatchPlanResponse | null = null;
+  private compileError: string | null = null;
+  private compiling = false;
+  private replaying = false;
+  private compileSeq = 0;
+
+  private titleInput!: HTMLInputElement;
+  private recordBtn!: HTMLButtonElement;
+  private replayBtn!: HTMLButtonElement;
+  private stepCountEl!: HTMLElement;
+  private shaPillEl!: HTMLElement;
+  private stepListEl!: HTMLElement;
+  private paramsBoxEl!: HTMLElement;
+  private previewMetaEl!: HTMLElement;
+  private previewScrollEl!: HTMLElement;
+  private statusEl!: HTMLElement;
+  private fileInput!: HTMLInputElement;
+
+  constructor(private readonly opts: MacroRecorderModalOptions) {
+    ensureMacroRecorderStyles();
+    this.el = document.createElement('div');
+    this.el.className = 'modal-backdrop mrm-backdrop';
+    this.el.setAttribute('data-modal', 'macro-recorder');
+    this.renderShell();
+
+    let lastCompileKey = '';
+    macroStore.subscribe((state) => {
+      this.renderLeftColumn(state);
+      if (this.openState) {
+        const key = JSON.stringify([
+          state.title,
+          state.description,
+          state.activeObjectSummary,
+          state.steps,
+          state.paramOverrides,
+        ]);
+        if (key !== lastCompileKey) {
+          lastCompileKey = key;
+          void this.refreshCompilation();
+        }
+      }
+    });
+  }
+
+  isOpen(): boolean {
+    return this.openState;
+  }
+
+  open(tab?: MacroPreviewTabId): void {
+    if (tab) this.activeTab = tab;
+    this.openState = true;
+    this.el.classList.add('open');
+    this.syncTabs();
+    const activeObj = store.get().activeObject;
+    macroStore.setActiveObjectSummary(`${activeObj.name} (${activeObj.scale})`);
+    this.renderLeftColumn(macroStore.get());
+    void this.refreshCompilation();
+    uisfx.play('popover-open');
+  }
+
+  close(opts?: { silent?: boolean }): void {
+    if (!this.openState) return;
+    this.openState = false;
+    this.el.classList.remove('open');
+    if (!opts?.silent) uisfx.play('popover-close');
+    this.opts.onClose?.();
+  }
+
+  private renderShell(): void {
+    this.el.innerHTML = `
+      <div class="mrm-card" role="dialog" aria-modal="true" aria-label="Python Macro Recorder and Jupyter Notebook Compiler">
+        <div class="mrm-header">
+          <div class="mrm-header-left">
+            <div class="mrm-title-row">
+              <h2 class="mrm-title">Python Macro Recorder &amp; Jupyter Notebook Compiler</h2>
+              <span class="mrm-badge">nbformat 4.5</span>
+              <span class="mrm-badge mrm-badge-sha" data-slot="sha-pill">SHA-256 pending</span>
+            </div>
+            <div class="mrm-subtitle">ParaView-style pipeline trace | Parameter lifting | Standalone .py, executable .ipynb &amp; batch sweeps</div>
+          </div>
+          <div class="mrm-header-right">
+            <div class="mrm-tabs" role="tablist" aria-label="Macro output preview tabs">
+              <button type="button" class="mrm-tab-btn active" role="tab" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
+              <button type="button" class="mrm-tab-btn" role="tab" data-tab="python" aria-selected="false">Python .py</button>
+              <button type="button" class="mrm-tab-btn" role="tab" data-tab="batch" aria-selected="false">Batch Sweep</button>
+              <button type="button" class="mrm-tab-btn" role="tab" data-tab="json" aria-selected="false">.cgs-macro.json</button>
+            </div>
+            <button type="button" class="icon-btn" data-action="close" aria-label="Close Macro Recorder" data-tip-title="Close" data-tip="Dismiss Macro Recorder (Esc).">
+              ${iconSvg('close', 14)}
+            </button>
+          </div>
+        </div>
+
+        <div class="mrm-body">
+          <aside class="mrm-left" aria-label="Recorded Pipeline Steps and Lifted Parameters">
+            <div class="mrm-left-controls">
+              <input
+                type="text"
+                class="mrm-title-input"
+                data-slot="title-input"
+                aria-label="Macro Pipeline Title"
+                placeholder="Pipeline title..."
+              />
+              <div class="mrm-btn-row">
+                <button
+                  type="button"
+                  class="mrm-btn mrm-btn-rec"
+                  data-action="toggle-record"
+                  data-tip-title="Record Live Studio Actions"
+                  data-tip="Toggle ParaView-style live recording of object switches, 3D camera presets, rendering changes, sightlines, and labs."
+                >
+                  <span class="mrm-rec-dot" aria-hidden="true"></span>
+                  <span data-slot="rec-label">Record</span>
+                </button>
+                <button
+                  type="button"
+                  class="mrm-btn mrm-btn-primary"
+                  data-action="load-demo"
+                  data-tip-title="Load Sample CGM Pipeline"
+                  data-tip="Populate a 7-step TNG50-1 O VI circumgalactic spectroscopy, Voigt fit, radial profile, and VOTable workflow."
+                >Load Sample CGM Pipeline</button>
+                <button
+                  type="button"
+                  class="mrm-btn"
+                  data-action="clear"
+                  data-tip-title="Clear Pipeline"
+                  data-tip="Remove all recorded steps and parameter overrides."
+                >Clear</button>
+              </div>
+            </div>
+
+            <div class="mrm-left-scroll">
+              <div class="mrm-section-head">
+                <span>Recorded Pipeline Timeline</span>
+                <span class="mono" data-slot="step-count">0 steps</span>
+              </div>
+              <div class="mrm-step-list" data-slot="step-list"></div>
+
+              <div class="mrm-section-head">
+                <span>Lifted Parameters (PARAMS)</span>
+                <span class="mono">Auto-extracted</span>
+              </div>
+              <div class="mrm-params-box" data-slot="params-box"></div>
+            </div>
+          </aside>
+
+          <section class="mrm-right" aria-label="Compiled Code and Notebook Preview">
+            <div class="mrm-preview-meta" data-slot="preview-meta"></div>
+            <div class="mrm-preview-scroll" data-slot="preview-scroll"></div>
+          </section>
+        </div>
+
+        <div class="mrm-footer">
+          <div class="mrm-footer-group">
+            <button
+              type="button"
+              class="mrm-btn mrm-btn-primary"
+              data-action="download-ipynb"
+              data-tip-title="Download Jupyter Notebook (.ipynb)"
+              data-tip="Save strictly validated nbformat 4.5 .ipynb ready for JupyterLab or VS Code."
+            >Download .ipynb</button>
+            <button
+              type="button"
+              class="mrm-btn"
+              data-action="download-py"
+              data-tip-title="Download Python Script (.py)"
+              data-tip="Save standalone PEP 8 Python script using cgs_client.CgsClient."
+            >Download .py</button>
+            <button
+              type="button"
+              class="mrm-btn"
+              data-action="copy-code"
+              data-tip-title="Copy Current Output"
+              data-tip="Copy the active preview tab content to clipboard."
+            >Copy Code</button>
+            <button
+              type="button"
+              class="mrm-btn"
+              data-action="save-macro"
+              data-tip-title="Save .cgs-macro.json"
+              data-tip="Export deterministic versioned macro bundle with SHA-256 provenance."
+            >Save .cgs-macro.json</button>
+            <button
+              type="button"
+              class="mrm-btn"
+              data-action="load-macro"
+              data-tip-title="Load .cgs-macro.json"
+              data-tip="Import a previously saved .cgs-macro.json pipeline bundle."
+            >Load .cgs-macro.json</button>
+            <input type="file" accept=".json,.cgs-macro.json" hidden data-slot="file-input" />
+          </div>
+
+          <div class="mrm-footer-group">
+            <span class="mrm-status-msg" data-slot="status">Ready</span>
+            <button
+              type="button"
+              class="mrm-btn mrm-btn-primary"
+              data-action="replay"
+              data-tip-title="Replay Pipeline Inside Studio"
+              data-tip="Step through every enabled action live inside Cosmic Gas Studio with visual step highlighting."
+            >Replay Pipeline</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    this.titleInput = this.el.querySelector('[data-slot="title-input"]')!;
+    this.recordBtn = this.el.querySelector('[data-action="toggle-record"]')!;
+    this.replayBtn = this.el.querySelector('[data-action="replay"]')!;
+    this.stepCountEl = this.el.querySelector('[data-slot="step-count"]')!;
+    this.shaPillEl = this.el.querySelector('[data-slot="sha-pill"]')!;
+    this.stepListEl = this.el.querySelector('[data-slot="step-list"]')!;
+    this.paramsBoxEl = this.el.querySelector('[data-slot="params-box"]')!;
+    this.previewMetaEl = this.el.querySelector('[data-slot="preview-meta"]')!;
+    this.previewScrollEl = this.el.querySelector('[data-slot="preview-scroll"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
+    this.fileInput = this.el.querySelector('[data-slot="file-input"]')!;
+
+    // Backdrop click closes
+    this.el.addEventListener('click', (e) => {
+      if (e.target === this.el) {
+        this.close();
+      }
+    });
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      this.close();
+    });
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as MacroPreviewTabId;
+        if (tab === this.activeTab) return;
+        this.activeTab = tab;
+        uisfx.play('select');
+        this.syncTabs();
+        this.renderRightColumn();
+      });
+    });
+
+    this.titleInput.addEventListener('change', () => {
+      macroStore.setTitle(this.titleInput.value);
+    });
+
+    this.recordBtn.addEventListener('click', () => {
+      const obj = store.get().activeObject;
+      const nowRec = macroStore.toggleRecording(`${obj.name} (${obj.scale})`);
+      uisfx.play(nowRec ? 'toggle-on' : 'toggle-off');
+      this.opts.onNotify?.(
+        nowRec ? 'Macro recording started' : 'Macro recording stopped',
+        nowRec ? 'Perform 3D, sightline, or lab actions to record' : `${macroStore.get().steps.length} steps captured`,
+      );
+    });
+
+    this.el.querySelector('[data-action="load-demo"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      macroStore.loadDemoPipeline();
+      this.opts.onNotify?.('Loaded Sample CGM Pipeline', '7 steps ready for .ipynb / .py / Batch Sweep');
+    });
+
+    this.el.querySelector('[data-action="clear"]')?.addEventListener('click', () => {
+      uisfx.play('click');
+      macroStore.clear();
+      this.opts.onNotify?.('Cleared macro pipeline');
+    });
+
+    this.el.querySelector('[data-action="download-ipynb"]')?.addEventListener('click', () => {
+      this.downloadIpynb();
+    });
+
+    this.el.querySelector('[data-action="download-py"]')?.addEventListener('click', () => {
+      this.downloadPython();
+    });
+
+    this.el.querySelector('[data-action="copy-code"]')?.addEventListener('click', () => {
+      void this.copyCurrentOutput();
+    });
+
+    this.el.querySelector('[data-action="save-macro"]')?.addEventListener('click', () => {
+      const jsonText = this.getCanonicalMacroJson();
+      const slug = this.safeSlug(macroStore.get().title);
+      triggerDownload(jsonText, `${slug}.cgs-macro.json`, 'application/json');
+      uisfx.play('select');
+      this.opts.onNotify?.('Saved .cgs-macro.json', `${slug}.cgs-macro.json`);
+    });
+
+    this.el.querySelector('[data-action="load-macro"]')?.addEventListener('click', () => {
+      this.fileInput.value = '';
+      this.fileInput.click();
+    });
+
+    this.fileInput.addEventListener('change', () => {
+      const file = this.fileInput.files?.[0];
+      if (!file) return;
+      void file.text().then((raw) => {
+        const res = macroStore.importBundle(raw);
+        if (res.ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Imported .cgs-macro.json', `${res.stepCount ?? 0} steps loaded`);
+        } else {
+          this.opts.onNotify?.('Import failed', res.error ?? 'Invalid bundle');
+        }
+      });
+    });
+
+    this.replayBtn.addEventListener('click', () => {
+      void this.replayPipeline();
+    });
+  }
+
+  private safeSlug(raw: string): string {
+    const clean = raw
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+    return clean || 'cgs-pipeline';
+  }
+
+  private syncTabs(): void {
+    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
+      const isActive = btn.dataset.tab === this.activeTab;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-selected', String(isActive));
+    });
+  }
+
+  private renderLeftColumn(state: MacroStoreState): void {
+    if (document.activeElement !== this.titleInput) {
+      this.titleInput.value = state.title;
+    }
+
+    this.recordBtn.classList.toggle('recording', state.isRecording);
+    const recLabel = this.recordBtn.querySelector('[data-slot="rec-label"]');
+    if (recLabel) {
+      recLabel.textContent = state.isRecording ? 'Stop Recording' : 'Record';
+    }
+
+    const enabledCount = state.steps.filter((s) => s.enabled).length;
+    this.stepCountEl.textContent = `${enabledCount}/${state.steps.length} enabled`;
+
+    if (state.steps.length === 0) {
+      this.stepListEl.innerHTML = `
+        <div class="mrm-empty">
+          No steps recorded yet.<br />
+          Click <strong>Record</strong> and interact with Cosmic Gas Studio, or click <strong>Load Sample CGM Pipeline</strong> to explore instant <code>.ipynb</code> &amp; <code>.py</code> compilation.
+        </div>
+      `;
+    } else {
+      this.stepListEl.innerHTML = state.steps
+        .map((step, idx) => {
+          const isReplaying = state.replayingStepId === step.id;
+          return `
+            <div class="mrm-step-item ${step.enabled ? '' : 'disabled'} ${isReplaying ? 'replaying' : ''}" data-step-id="${escapeHtml(step.id)}">
+              <input
+                type="checkbox"
+                class="mrm-step-check"
+                data-step-toggle="${escapeHtml(step.id)}"
+                ${step.enabled ? 'checked' : ''}
+                aria-label="Enable step ${idx + 1}: ${escapeHtml(step.label)}"
+              />
+              <div class="mrm-step-main">
+                <div class="mrm-step-top">
+                  <span class="mrm-step-idx">#${idx + 1}</span>
+                  <span class="mrm-kind-pill">${escapeHtml(stepKindBadge(step.kind.type))}</span>
+                  <span class="mrm-step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
+                </div>
+                <div class="mrm-step-meta" title="${escapeHtml(describeMacroStep(step))}">${escapeHtml(describeMacroStep(step))}</div>
+              </div>
+              <div class="mrm-step-actions">
+                <button type="button" class="mrm-step-icon-btn" data-step-up="${escapeHtml(step.id)}" ${idx === 0 ? 'disabled' : ''} aria-label="Move step up" title="Move up">↑</button>
+                <button type="button" class="mrm-step-icon-btn" data-step-down="${escapeHtml(step.id)}" ${idx === state.steps.length - 1 ? 'disabled' : ''} aria-label="Move step down" title="Move down">↓</button>
+                <button type="button" class="mrm-step-icon-btn" data-step-del="${escapeHtml(step.id)}" aria-label="Delete step" title="Delete step">✕</button>
+              </div>
+            </div>
+          `;
+        })
+        .join('');
+
+      this.stepListEl.querySelectorAll<HTMLInputElement>('[data-step-toggle]').forEach((cb) => {
+        cb.addEventListener('change', () => {
+          macroStore.toggleStep(cb.dataset.stepToggle!);
+        });
+      });
+      this.stepListEl.querySelectorAll<HTMLButtonElement>('[data-step-up]').forEach((btn) => {
+        btn.addEventListener('click', () => macroStore.moveStep(btn.dataset.stepUp!, 'up'));
+      });
+      this.stepListEl.querySelectorAll<HTMLButtonElement>('[data-step-down]').forEach((btn) => {
+        btn.addEventListener('click', () => macroStore.moveStep(btn.dataset.stepDown!, 'down'));
+      });
+      this.stepListEl.querySelectorAll<HTMLButtonElement>('[data-step-del]').forEach((btn) => {
+        btn.addEventListener('click', () => macroStore.removeStep(btn.dataset.stepDel!));
+      });
+    }
+
+    this.renderLiftedParams();
+  }
+
+  private renderLiftedParams(): void {
+    const lifted =
+      this.validationReport?.lifted_params ??
+      this.compiledNotebook?.lifted_params ??
+      this.compiledPython?.lifted_params ??
+      [];
+    if (lifted.length === 0) {
+      this.paramsBoxEl.innerHTML = `
+        <div style="font-size:11.5px;color:var(--text-secondary);">
+          Parameters (object_id, sim, snapshot, subhalo_id, ion, impact_kpc, redshift) will lift automatically once steps are recorded.
+        </div>
+      `;
+      return;
+    }
+
+    this.paramsBoxEl.innerHTML = lifted
+      .map((p) => {
+        const valStr = String(p.value ?? '');
+        const unitHtml = p.unit ? `<span class="mrm-param-unit">[${escapeHtml(p.unit)}]</span>` : '';
+        return `
+          <label class="mrm-param-row" title="${escapeHtml(p.description || p.label)}">
+            <span class="mrm-param-name">${escapeHtml(p.name)}${unitHtml}</span>
+            <input
+              type="text"
+              class="mrm-param-input"
+              data-param-name="${escapeHtml(p.name)}"
+              data-param-kind="${escapeHtml(p.kind)}"
+              value="${escapeHtml(valStr)}"
+            />
+          </label>
+        `;
+      })
+      .join('');
+
+    this.paramsBoxEl.querySelectorAll<HTMLInputElement>('[data-param-name]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        const name = inp.dataset.paramName!;
+        const kind = (inp.dataset.paramKind ?? 'string') as MacroParam['kind'];
+        const existing = lifted.find((p) => p.name === name);
+        let parsedVal: string | number | boolean = inp.value;
+        if (kind === 'integer') {
+          const n = Number.parseInt(inp.value, 10);
+          parsedVal = Number.isFinite(n) ? n : 0;
+        } else if (kind === 'float') {
+          const n = Number.parseFloat(inp.value);
+          parsedVal = Number.isFinite(n) ? n : 0;
+        } else if (kind === 'boolean') {
+          parsedVal = inp.value.trim().toLowerCase() === 'true';
+        }
+        macroStore.setParamOverride({
+          name,
+          label: existing?.label ?? name,
+          kind,
+          value: parsedVal,
+          unit: existing?.unit ?? null,
+          description: existing?.description ?? '',
+        });
+      });
+    });
+  }
+
+  private async refreshCompilation(): Promise<void> {
+    const seq = ++this.compileSeq;
+    const payload = macroStore.buildPipelinePayload();
+    this.compiling = true;
+    this.compileError = null;
+    this.statusEl.textContent = 'Compiling via Rust core...';
+
+    const targets = parseBatchTargets(this.batchTargetsRaw, this.batchSweepParam);
+    const safeTargets = targets.length > 0 ? targets : [472, 1280, 488530];
+
+    try {
+      const [valRes, pyRes, nbRes, batchRes] = await Promise.all([
+        fetch(`${API_BASE}/api/macro/validate`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pipeline: payload }),
+        }),
+        fetch(`${API_BASE}/api/macro/compile-python`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pipeline: payload }),
+        }),
+        fetch(`${API_BASE}/api/macro/compile-ipynb`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pipeline: payload }),
+        }),
+        fetch(`${API_BASE}/api/macro/batch-plan`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            pipeline: payload,
+            sweep_param: this.batchSweepParam,
+            targets: safeTargets,
+            output_csv: this.batchOutputCsv || 'cgs_batch_summary.csv',
+          }),
+        }),
+      ]);
+
+      if (seq !== this.compileSeq) return;
+
+      if (!valRes.ok || !pyRes.ok || !nbRes.ok) {
+        const errBody = await pyRes.text();
+        throw new Error(errBody || `HTTP ${pyRes.status}`);
+      }
+
+      this.validationReport = (await valRes.json()) as ValidationResponse;
+      this.compiledPython = (await pyRes.json()) as CompiledPythonResponse;
+      this.compiledNotebook = (await nbRes.json()) as CompiledNotebookResponse;
+      this.batchPlan = batchRes.ok ? ((await batchRes.json()) as BatchPlanResponse) : null;
+
+      const sha = this.validationReport.computed_sha256;
+      macroStore.setLastSha256(sha);
+      this.shaPillEl.textContent = `SHA-256 ${sha.slice(0, 12)}`;
+      this.shaPillEl.title = `Canonical pipeline SHA-256: ${sha}`;
+      this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells | ${this.compiledPython.line_count} py lines`;
+      this.renderLiftedParams();
+    } catch (err) {
+      if (seq !== this.compileSeq) return;
+      this.compileError = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = 'Compiler offline or validation error';
+    } finally {
+      if (seq === this.compileSeq) {
+        this.compiling = false;
+        this.renderRightColumn();
+      }
+    }
+  }
+
+  private renderRightColumn(): void {
+    if (this.compileError) {
+      this.previewMetaEl.innerHTML = `<span>Compiler notice</span>`;
+      this.previewScrollEl.innerHTML = `
+        <div class="mrm-empty">
+          Could not reach Rust macro compiler endpoint: <code>${escapeHtml(this.compileError)}</code>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.activeTab === 'ipynb') {
+      const nb = this.compiledNotebook;
+      if (!nb) {
+        this.previewMetaEl.innerHTML = `<span>Jupyter Notebook (.ipynb)</span>`;
+        this.previewScrollEl.innerHTML = `<div class="mrm-empty">${this.compiling ? 'Compiling nbformat 4.5 notebook...' : 'No notebook compiled yet.'}</div>`;
+        return;
+      }
+      this.previewMetaEl.innerHTML = `
+        <span><strong>${escapeHtml(nb.filename)}</strong> | nbformat ${nb.nbformat}.${nb.nbformat_minor} | ${nb.cell_count} cells</span>
+        <span class="mono">${escapeHtml(nb.referenced_labs.join(' | ') || 'Ready')}</span>
+      `;
+      this.previewScrollEl.innerHTML = nb.cells
+        .map((cell, idx) => {
+          const isCode = cell.cell_type === 'code';
+          const badge = isCode ? `Code [${idx + 1}]` : 'Markdown';
+          const bodyHtml = isCode
+            ? `<pre class="mrm-code-block">${highlightPythonHtml(cell.source_text)}</pre>`
+            : `<div class="mrm-nb-md-body">${renderMarkdownPreviewHtml(cell.source_text)}</div>`;
+          return `
+            <article class="mrm-nb-cell">
+              <div class="mrm-nb-cell-head">
+                <div class="mrm-nb-cell-head-left">
+                  <span class="mrm-cell-type-badge ${isCode ? 'code' : 'markdown'}">${escapeHtml(badge)}</span>
+                  <span class="mrm-cell-title">${escapeHtml(cell.title)}</span>
+                </div>
+                <span class="mrm-cell-id">${escapeHtml(cell.id)}</span>
+              </div>
+              ${bodyHtml}
+            </article>
+          `;
+        })
+        .join('');
+      return;
+    }
+
+    if (this.activeTab === 'python') {
+      const py = this.compiledPython;
+      if (!py) {
+        this.previewMetaEl.innerHTML = `<span>Standalone PEP 8 Python (.py)</span>`;
+        this.previewScrollEl.innerHTML = `<div class="mrm-empty">${this.compiling ? 'Compiling Python script...' : 'No script compiled yet.'}</div>`;
+        return;
+      }
+      this.previewMetaEl.innerHTML = `
+        <span><strong>${escapeHtml(py.filename)}</strong> | ${py.line_count} lines | PEP 8 + CgsClient</span>
+        <span class="mono">${py.lifted_params.length} lifted PARAMS</span>
+      `;
+      this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${highlightPythonHtml(py.python_script)}</pre>`;
+      return;
+    }
+
+    if (this.activeTab === 'batch') {
+      const batch = this.batchPlan;
+      this.previewMetaEl.innerHTML = `
+        <span>Multi-Object Batch Sweep Compiler | CSV Aggregation</span>
+        <span class="mono">${batch ? `${batch.target_count} targets -> ${batch.output_csv}` : 'Configure sweep targets below'}</span>
+      `;
+
+      const sweepOptions = ['subhalo_id', 'object_id', 'snapshot', 'impact_kpc', 'redshift'];
+      const optionsHtml = sweepOptions
+        .map(
+          (k) =>
+            `<option value="${k}" ${k === this.batchSweepParam ? 'selected' : ''}>${k}</option>`,
+        )
+        .join('');
+
+      const batchBodyHtml = batch
+        ? this.batchFormat === 'python'
+          ? `<pre class="mrm-code-panel">${highlightPythonHtml(batch.python_script)}</pre>`
+          : `<pre class="mrm-code-panel">${escapeHtml(batch.ipynb_json)}</pre>`
+        : `<div class="mrm-empty">Enter one or more comma-separated target values above to compile a batch sweep script and notebook.</div>`;
+
+      this.previewScrollEl.innerHTML = `
+        <div class="mrm-batch-bar">
+          <label class="mrm-field-col">
+            <span class="mrm-field-label">Sweep Parameter</span>
+            <select class="mrm-select" data-batch-param>${optionsHtml}</select>
+          </label>
+          <label class="mrm-field-col">
+            <span class="mrm-field-label">Target IDs / Values (comma-separated)</span>
+            <input type="text" class="mrm-input" data-batch-targets value="${escapeHtml(this.batchTargetsRaw)}" placeholder="472, 1280, 488530" />
+          </label>
+          <label class="mrm-field-col">
+            <span class="mrm-field-label">Output CSV</span>
+            <input type="text" class="mrm-input" data-batch-csv value="${escapeHtml(this.batchOutputCsv)}" />
+          </label>
+          <div class="mrm-btn-row">
+            <button type="button" class="mrm-btn ${this.batchFormat === 'python' ? 'mrm-btn-primary' : ''}" data-batch-fmt="python">.py</button>
+            <button type="button" class="mrm-btn ${this.batchFormat === 'ipynb' ? 'mrm-btn-primary' : ''}" data-batch-fmt="ipynb">.ipynb</button>
+            <button type="button" class="mrm-btn mrm-btn-primary" data-batch-apply>Compile Sweep</button>
+          </div>
+        </div>
+        ${batchBodyHtml}
+      `;
+
+      const paramSel = this.previewScrollEl.querySelector<HTMLSelectElement>('[data-batch-param]');
+      const targetsInp = this.previewScrollEl.querySelector<HTMLInputElement>('[data-batch-targets]');
+      const csvInp = this.previewScrollEl.querySelector<HTMLInputElement>('[data-batch-csv]');
+
+      const applyBatch = () => {
+        if (paramSel) this.batchSweepParam = paramSel.value;
+        if (targetsInp) this.batchTargetsRaw = targetsInp.value;
+        if (csvInp) this.batchOutputCsv = csvInp.value.trim() || 'cgs_batch_summary.csv';
+        void this.refreshCompilation();
+      };
+
+      paramSel?.addEventListener('change', applyBatch);
+      targetsInp?.addEventListener('change', applyBatch);
+      csvInp?.addEventListener('change', applyBatch);
+      this.previewScrollEl.querySelector('[data-batch-apply]')?.addEventListener('click', applyBatch);
+      this.previewScrollEl.querySelectorAll<HTMLButtonElement>('[data-batch-fmt]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.batchFormat = btn.dataset.batchFmt as 'python' | 'ipynb';
+          this.renderRightColumn();
+        });
+      });
+      return;
+    }
+
+    // JSON tab (`.cgs-macro.json`)
+    const jsonText = this.getCanonicalMacroJson();
+    const valid = this.validationReport?.valid ?? true;
+    const verified = this.validationReport?.integrity_verified ?? true;
+    this.previewMetaEl.innerHTML = `
+      <span><strong>.cgs-macro.json</strong> | schema v1.0 | ${valid ? 'Schema Valid' : 'Schema Errors'} | ${verified ? 'SHA-256 Verified' : 'Edited'}</span>
+      <span class="mono">${escapeHtml(this.validationReport?.computed_sha256.slice(0, 16) ?? 'pending')}</span>
+    `;
+    this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${escapeHtml(jsonText)}</pre>`;
+  }
+
+  private getCanonicalMacroJson(): string {
+    if (this.validationReport?.normalized_pipeline) {
+      return JSON.stringify(this.validationReport.normalized_pipeline, null, 2);
+    }
+    return macroStore.exportBundle();
+  }
+
+  private downloadIpynb(): void {
+    if (this.activeTab === 'batch' && this.batchPlan) {
+      triggerDownload(
+        this.batchPlan.ipynb_json,
+        this.batchPlan.ipynb_filename,
+        'application/x-ipynb+json',
+      );
+      uisfx.play('select');
+      this.opts.onNotify?.('Downloaded Batch .ipynb', this.batchPlan.ipynb_filename);
+      return;
+    }
+    if (!this.compiledNotebook) {
+      this.opts.onNotify?.('Notebook not ready', 'Add or load steps first');
+      return;
+    }
+    triggerDownload(
+      this.compiledNotebook.ipynb_json,
+      this.compiledNotebook.filename,
+      'application/x-ipynb+json',
+    );
+    uisfx.play('select');
+    this.opts.onNotify?.('Downloaded Jupyter Notebook', this.compiledNotebook.filename);
+  }
+
+  private downloadPython(): void {
+    if (this.activeTab === 'batch' && this.batchPlan) {
+      triggerDownload(
+        this.batchPlan.python_script,
+        this.batchPlan.python_filename,
+        'text/x-python',
+      );
+      uisfx.play('select');
+      this.opts.onNotify?.('Downloaded Batch .py', this.batchPlan.python_filename);
+      return;
+    }
+    if (!this.compiledPython) {
+      this.opts.onNotify?.('Python script not ready', 'Add or load steps first');
+      return;
+    }
+    triggerDownload(
+      this.compiledPython.python_script,
+      this.compiledPython.filename,
+      'text/x-python',
+    );
+    uisfx.play('select');
+    this.opts.onNotify?.('Downloaded Python Script', this.compiledPython.filename);
+  }
+
+  private async copyCurrentOutput(): Promise<void> {
+    let text = '';
+    let label = 'output';
+    if (this.activeTab === 'ipynb' && this.compiledNotebook) {
+      text = this.compiledNotebook.ipynb_json;
+      label = this.compiledNotebook.filename;
+    } else if (this.activeTab === 'python' && this.compiledPython) {
+      text = this.compiledPython.python_script;
+      label = this.compiledPython.filename;
+    } else if (this.activeTab === 'batch' && this.batchPlan) {
+      text =
+        this.batchFormat === 'python'
+          ? this.batchPlan.python_script
+          : this.batchPlan.ipynb_json;
+      label =
+        this.batchFormat === 'python'
+          ? this.batchPlan.python_filename
+          : this.batchPlan.ipynb_filename;
+    } else {
+      text = this.getCanonicalMacroJson();
+      label = '.cgs-macro.json';
+    }
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    uisfx.play(ok ? 'select' : 'click');
+    this.opts.onNotify?.(ok ? 'Copied to clipboard' : 'Copy unavailable', label);
+  }
+
+  private async replayPipeline(): Promise<void> {
+    if (this.replaying) return;
+    const enabledSteps = macroStore.get().steps.filter((s) => s.enabled);
+    if (enabledSteps.length === 0) {
+      this.opts.onNotify?.('Nothing to replay', 'Enable at least one recorded step');
+      return;
+    }
+    this.replaying = true;
+    this.replayBtn.disabled = true;
+    this.replayBtn.textContent = 'Replaying...';
+    const wasRecording = macroStore.get().isRecording;
+    if (wasRecording) macroStore.stop();
+
+    try {
+      for (let i = 0; i < enabledSteps.length; i += 1) {
+        const step = enabledSteps[i];
+        macroStore.setReplayingStepId(step.id);
+        this.statusEl.textContent = `Replaying ${i + 1}/${enabledSteps.length}: ${step.label}`;
+        await this.opts.onReplayStep(step);
+        await new Promise((resolve) => window.setTimeout(resolve, 360));
+      }
+      this.statusEl.textContent = `Replayed ${enabledSteps.length} steps cleanly`;
+      this.opts.onNotify?.('Pipeline replay complete', `${enabledSteps.length} steps applied`);
+    } finally {
+      macroStore.setReplayingStepId(null);
+      if (wasRecording) macroStore.start();
+      this.replaying = false;
+      this.replayBtn.disabled = false;
+      this.replayBtn.textContent = 'Replay Pipeline';
+    }
+  }
+}
