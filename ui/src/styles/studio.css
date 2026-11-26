@@ -6438,8 +6438,203 @@ input[type='range'].studio-range:focus-visible {
   [data-spectra-view],
   [data-caliper-readout],
   [data-caliper-latex],
-  .spectra-caliper-clear {
+  .spectra-caliper-clear,
+  .header-ask-btn,
+  .spectra-explainer-link,
+  #ask-chat-drawer,
+  #spectrum-explainer-modal,
+  #spectrum-explainer-modal .explainer-card {
     animation: none !important;
     transition-duration: 1ms !important;
+  }
+}
+
+/* ===== Wave 19A: Ask Chat Drawer & 5-Case Interactive Spectrum Explainer (3-Tier Apple HIG) ===== */
+.header-ask-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: var(--glass-specular);
+}
+
+.header-ask-btn:hover {
+  border-color: var(--gold);
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--bg-active));
+  color: var(--text-primary);
+}
+
+.header-ask-btn.active {
+  background: var(--gold);
+  border-color: var(--gold);
+  color: #090a0d;
+  box-shadow: 0 2px 10px rgba(220, 168, 67, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+[data-theme='light'] .header-ask-btn {
+  background: rgba(154, 101, 8, 0.11);
+  border-color: rgba(154, 101, 8, 0.44);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .header-ask-btn:hover {
+  background: rgba(154, 101, 8, 0.18);
+  border-color: rgba(154, 101, 8, 0.62);
+  color: #3f2800;
+}
+
+[data-theme='light'] .header-ask-btn.active {
+  background: #9a6508;
+  border-color: #9a6508;
+  color: #ffffff;
+}
+
+.header-ask-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
+}
+
+.spectra-explainer-link {
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface-2) 66%, transparent);
+  color: var(--accent-text);
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  box-shadow: var(--glass-specular);
+}
+
+.spectra-explainer-link:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+[data-theme='light'] .spectra-explainer-link {
+  background: rgba(255, 255, 253, 0.90);
+  border-color: rgba(154, 101, 8, 0.34);
+  color: #5c3b00;
+}
+
+[data-theme='light'] .spectra-explainer-link:hover {
+  background: rgba(154, 101, 8, 0.14);
+  border-color: rgba(154, 101, 8, 0.56);
+  color: #3f2800;
+}
+
+.spectra-explainer-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  box-shadow: 0 0 0 3px var(--focus-ring-soft);
+}
+
+/* Tier-3 Floating Frosted Glass Parity for Ask Drawer & 5-Case Explainer Modal */
+#ask-chat-drawer {
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+[data-theme='light'] #ask-chat-drawer {
+  background: rgba(252, 252, 249, 0.94);
+  border-color: rgba(17, 19, 24, 0.20);
+  color: #111318;
+  box-shadow:
+    0 24px 60px rgba(15, 18, 26, 0.20),
+    0 2px 8px rgba(15, 18, 26, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+#spectrum-explainer-modal .explainer-card {
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-modal), var(--glass-specular);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+}
+
+[data-theme='light'] #spectrum-explainer-modal .explainer-card {
+  background: rgba(252, 252, 249, 0.96);
+  border-color: rgba(17, 19, 24, 0.22);
+  color: #111318;
+  box-shadow:
+    0 26px 68px rgba(15, 18, 26, 0.22),
+    0 2px 8px rgba(15, 18, 26, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] #spectrum-explainer-modal .explainer-case-btn,
+[data-theme='light'] #spectrum-explainer-modal .explainer-metric-pill,
+[data-theme='light'] #spectrum-explainer-modal .explainer-step-card {
+  border-color: rgba(17, 19, 24, 0.14);
+}
+
+[data-theme='light'] #spectrum-explainer-modal .explainer-case-btn.active,
+[data-theme='light'] #spectrum-explainer-modal .explainer-step-card.active {
+  border-color: rgba(154, 101, 8, 0.54);
+}
+
+@media (max-width: 1180px) {
+  .top-header .header-ask-btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    gap: 0;
+  }
+
+  .top-header .header-ask-btn .header-ask-label {
+    display: none;
+  }
+
+  .spectra-explainer-link {
+    height: 17px;
+    padding: 0 5px;
+    font-size: 10px;
+  }
+
+  #ask-chat-drawer {
+    top: 48px;
+    right: 8px;
+    bottom: 34px;
+    width: min(380px, calc(100vw - 16px));
+  }
+
+  #spectrum-explainer-modal .explainer-card {
+    width: min(996px, calc(100vw - 18px));
+    height: min(670px, calc(100vh - 20px));
+    max-height: calc(100vh - 20px);
+  }
+
+  #spectrum-explainer-modal .explainer-main {
+    grid-template-columns: minmax(0, 1.25fr) minmax(268px, 0.85fr);
+    gap: 10px;
+    padding: 10px 12px;
   }
 }

@@ -46,6 +46,13 @@ const UPDATE_ICON_SVG = `
 </svg>
 `;
 
+const ASK_ICON_SVG = `
+<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <path d="M8 1.75 9.65 5.9 14 7.5 9.65 9.1 8 13.25 6.35 9.1 2 7.5 6.35 5.9z"/>
+  <path d="M12.6 2.1v2.2M11.5 3.2h2.2"/>
+</svg>
+`;
+
 export const COSMIC_LOGO_SVG = `
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
   <ellipse cx="12" cy="12" rx="9.5" ry="5.6" transform="rotate(-24 12 12)" stroke="currentColor" stroke-width="1.35" opacity="0.88"/>
@@ -63,6 +70,8 @@ export interface TopHeaderActions {
   onExportCsv: () => void;
   onSavePng: () => void;
   onToggleHandsFree: () => void;
+  onToggleAsk?: () => void;
+  onOpenExplainer?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -101,6 +110,7 @@ export class TopHeader {
   private breadcrumbEl!: HTMLButtonElement;
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
+  private askBtn!: HTMLButtonElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -262,6 +272,13 @@ export class TopHeader {
           <div class="menu-item-wrap">
             <button class="menu-trigger" data-menu="help" aria-haspopup="menu" aria-expanded="false">Help</button>
             <div class="menu-dropdown" data-dropdown="help" role="menu">
+              <button class="menu-option" role="menuitem" data-cmd="toggle-ask">
+                <span>Ask Cosmic Gas Studio</span>
+                <span class="menu-kbd">A</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-explainer">
+                <span>How Was This Spectrum Made?</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="help-docs">
                 <span>Documentation &amp; User Guide</span>
               </button>
@@ -310,6 +327,18 @@ export class TopHeader {
           aria-label="Open Simulation"
         >Open Sim</button>
 
+        <button
+          type="button"
+          class="header-pill-btn header-ask-btn"
+          data-action="toggle-ask"
+          title="Ask Cosmic Gas Studio (A)"
+          aria-label="Ask Cosmic Gas Studio"
+          aria-expanded="false"
+        >
+          ${ASK_ICON_SVG}
+          <span class="header-ask-label">Ask</span>
+        </button>
+
         <button class="icon-btn" data-action="open-update" title="Check for Updates" aria-label="Check for Updates">
           ${UPDATE_ICON_SVG}
         </button>
@@ -342,6 +371,7 @@ export class TopHeader {
     this.breadcrumbEl = this.el.querySelector('[data-slot="breadcrumb"]')!;
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
+    this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
 
     this.breadcrumbEl.addEventListener('click', () => {
       uisfx.play('popover-open');
@@ -381,6 +411,10 @@ export class TopHeader {
     this.el.querySelector('[data-action="open-help"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       store.openHelp('quickstart');
+    });
+
+    this.askBtn?.addEventListener('click', () => {
+      this.actions.onToggleAsk?.();
     });
 
     this.el.querySelector('.github-btn')?.addEventListener('click', () => {
@@ -672,6 +706,12 @@ export class TopHeader {
         store.closeAllModals();
         store.patch({ paletteOpen: true });
         break;
+      case 'toggle-ask':
+        this.actions.onToggleAsk?.();
+        break;
+      case 'open-explainer':
+        this.actions.onOpenExplainer?.();
+        break;
       case 'help-docs':
       case 'help-about':
         uisfx.play('popover-open');
@@ -751,5 +791,11 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-layout-check]').forEach((node) => {
       node.textContent = node.dataset.layoutCheck === state.layoutMode ? '✓' : '';
     });
+  }
+
+  setAskOpen(open: boolean): void {
+    if (!this.askBtn) return;
+    this.askBtn.classList.toggle('active', open);
+    this.askBtn.setAttribute('aria-expanded', String(open));
   }
 }
