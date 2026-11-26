@@ -42,6 +42,7 @@ export interface TopHeaderActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenRadioObservatory?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -230,6 +231,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-shocks-cavities">
                 <span>Shocks, Jellyfish &amp; X-Ray Cavities</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-radio-observatory">
+                <span>Radio &amp; HI 21 cm Observatory</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -736,6 +740,9 @@ export class TopHeader {
         break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
+        break;
+      case 'open-radio-observatory':
+        this.actions.onOpenRadioObservatory?.();
         break;
       case 'help-docs':
       case 'help-about':
