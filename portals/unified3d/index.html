@@ -1641,6 +1641,52 @@
   #v3d-compare-overlay.visible {
     display: block;
   }
+  /* Wave 39A Linked Phase-Space Subset 3D HUD Pill */
+  #v3d-subset-badge {
+    position: absolute;
+    left: 12px;
+    bottom: 94px;
+    z-index: 15;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: calc(100% - 152px);
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(18px) saturate(165%);
+    -webkit-backdrop-filter: blur(18px) saturate(165%);
+    border: 1px solid var(--cgs-glass-border);
+    box-shadow: var(--cgs-glass-hi), 0 8px 22px rgba(0, 0, 0, 0.42);
+    color: var(--cgs-ink);
+    font-family: var(--sans);
+    font-size: 11px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+  }
+  #v3d-subset-badge[hidden] {
+    display: none !important;
+  }
+  #v3d-subset-badge .subset-swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  #v3d-subset-badge .subset-mode-tag {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    font-weight: 600;
+    background: var(--cgs-gold-bg);
+    border: 1px solid var(--cgs-gold-border);
+    color: var(--cgs-gold-ink);
+    flex-shrink: 0;
+  }
   #v3d-swipe-handle {
     position: absolute;
     top: 0;
@@ -1839,6 +1885,7 @@
     <div id="v3d-compare-label-a" class="v3d-compare-side-label" data-v3d-cmp-label="a" hidden aria-hidden="true"></div>
     <div id="v3d-compare-label-b" class="v3d-compare-side-label" data-v3d-cmp-label="b" hidden aria-hidden="true"></div>
     <div id="v3d-compare-badge" data-v3d-compare-badge hidden role="status" aria-live="polite"></div>
+    <div id="v3d-subset-badge" data-v3d-subset-badge hidden role="status" aria-live="polite"></div>
     <div id="v3d-superres-badge" data-v3d-superres-badge role="status" aria-live="polite" hidden>
       <span class="superres-dot" aria-hidden="true"></span>
       <span class="superres-label">Exact Voronoi 1×</span>
@@ -4552,6 +4599,213 @@ function attachPartType3DLayer(v) {
   }
 }
 
+/* ===== Wave 39A Linked Phase-Space Subset 3D Highlight / Dim / Isolate Overlay ===== */
+let subsetOverlayGroup = null;
+let subsetPointsObj = null;
+let subsetBoxObj = null;
+let subsetState = {
+  active: false,
+  mode: "off",
+  color: "#38bdf8",
+  name: "",
+  cellCount: 0,
+  totalCells: 0,
+  massFraction: 0,
+  volumeFraction: 0,
+  halfWidthKpc: 200,
+  bboxKpc: null,
+  previewCloudXyz: [],
+  phaseBounds: null,
+  savedGasMix: null,
+};
+
+function ensureSubsetOverlayGroup(v) {
+  if (!v || !v.THREE || !v.scene) return null;
+  if (!subsetOverlayGroup) {
+    subsetOverlayGroup = new v.THREE.Group();
+    subsetOverlayGroup.name = "cgs-linked-subset-overlay";
+    subsetOverlayGroup.visible = false;
+    v.scene.add(subsetOverlayGroup);
+  }
+  return subsetOverlayGroup;
+}
+
+function clearSubsetGeometry() {
+  if (subsetPointsObj) {
+    subsetOverlayGroup?.remove(subsetPointsObj);
+    subsetPointsObj.geometry?.dispose?.();
+    subsetPointsObj.material?.dispose?.();
+    subsetPointsObj = null;
+  }
+  if (subsetBoxObj) {
+    subsetOverlayGroup?.remove(subsetBoxObj);
+    subsetBoxObj.geometry?.dispose?.();
+    subsetBoxObj.material?.dispose?.();
+    subsetBoxObj = null;
+  }
+}
+
+function syncSubsetBadgeDOM() {
+  const badge = document.getElementById("v3d-subset-badge");
+  if (!badge) return;
+  if (!subsetState.active || subsetState.mode === "off") {
+    badge.hidden = true;
+    badge.innerHTML = "";
+    return;
+  }
+  const fm = `${(subsetState.massFraction * 100).toFixed(1)}%`;
+  const fv = `${(subsetState.volumeFraction * 100).toFixed(1)}%`;
+  const modeLabel = subsetState.mode === "isolate" ? "Isolate" : "Dim Rest";
+  badge.hidden = false;
+  badge.innerHTML = `<span class="subset-swatch" style="background:${subsetState.color};"></span>`
+    + `<span>${subsetState.name || "Subset"}</span>`
+    + `<span>| f_M ${fm} | f_V ${fv}</span>`
+    + `<span class="subset-mode-tag">${modeLabel}</span>`;
+}
+
+function rebuildSubset3DVisuals() {
+  syncSubsetBadgeDOM();
+  if (!viewer || !viewer.THREE || !viewer.scene) return;
+  const grp = ensureSubsetOverlayGroup(viewer);
+  if (!grp) return;
+  clearSubsetGeometry();
+
+  if (!subsetState.active || subsetState.mode === "off") {
+    grp.visible = false;
+    if (subsetState.savedGasMix !== null) {
+      try {
+        viewer.setStars?.({ gasMix: subsetState.savedGasMix });
+      } catch {}
+      subsetState.savedGasMix = null;
+    }
+    viewer.render?.();
+    return;
+  }
+
+  if (subsetState.savedGasMix === null) {
+    subsetState.savedGasMix = 0.85;
+  }
+  try {
+    const targetMix = subsetState.mode === "isolate" ? 0.18 : 0.48;
+    viewer.setStars?.({ gasMix: targetMix });
+  } catch {}
+
+  const T = viewer.THREE;
+  const col = new T.Color(subsetState.color || "#38bdf8");
+  const isIsolate = subsetState.mode === "isolate";
+  const stageHalf = Number(app.halfKpc) > 0 ? Number(app.halfKpc) : 200;
+  const srcHalf = Number(subsetState.halfWidthKpc) > 0 ? Number(subsetState.halfWidthKpc) : stageHalf;
+  const scaleK = stageHalf / srcHalf;
+
+  let pts = Array.isArray(subsetState.previewCloudXyz) ? subsetState.previewCloudXyz : [];
+  if (pts.length === 0) {
+    pts = [];
+    const rMin = stageHalf * 0.14;
+    const rMax = stageHalf * 0.68;
+    for (let i = 0; i < 360; i++) {
+      const u = ((i * 2654435761) >>> 0) / 4294967296;
+      const v = (((i + 17) * 2246822519) >>> 0) / 4294967296;
+      const w = (((i + 53) * 3266489917) >>> 0) / 4294967296;
+      const r = rMin + (rMax - rMin) * Math.cbrt(u);
+      const cosT = 2 * v - 1;
+      const sinT = Math.sqrt(Math.max(0, 1 - cosT * cosT));
+      const phi = w * Math.PI * 2;
+      pts.push([r * sinT * Math.cos(phi) / scaleK, r * sinT * Math.sin(phi) / scaleK, r * cosT / scaleK]);
+    }
+  }
+
+  const posArr = new Float32Array(pts.length * 3);
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    posArr[i * 3] = (Number(p[0]) || 0) * scaleK;
+    posArr[i * 3 + 1] = (Number(p[1]) || 0) * scaleK;
+    posArr[i * 3 + 2] = (Number(p[2]) || 0) * scaleK;
+  }
+
+  const geo = new T.BufferGeometry();
+  geo.setAttribute("position", new T.BufferAttribute(posArr, 3));
+  const pr = viewer.renderer?.getPixelRatio ? viewer.renderer.getPixelRatio() : 1;
+  const mat = new T.ShaderMaterial({
+    uniforms: {
+      uCol: { value: col },
+      uSize: { value: (isIsolate ? 13.5 : 10.5) * pr },
+      uAlpha: { value: isIsolate ? 0.88 : 0.68 },
+    },
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+    blending: T.AdditiveBlending,
+    vertexShader: `uniform float uSize;
+      void main() {
+        vec4 mv = modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp(uSize * (280.0 / max(40.0, -mv.z)), 4.0, 22.0);
+      }`,
+    fragmentShader: `uniform vec3 uCol; uniform float uAlpha; out vec4 o;
+      void main() {
+        vec2 p = gl_PointCoord * 2.0 - 1.0;
+        float r2 = dot(p, p);
+        if (r2 > 1.0) discard;
+        float glow = exp(-r2 * 3.4);
+        float core = smoothstep(0.45, 0.0, sqrt(r2));
+        vec3 c = mix(uCol, vec3(1.0), core * 0.42);
+        o = vec4(c, clamp(glow * uAlpha, 0.0, 0.95));
+      }`,
+    glslVersion: T.GLSL3,
+  });
+  subsetPointsObj = new T.Points(geo, mat);
+  subsetPointsObj.renderOrder = 6;
+  subsetPointsObj.frustumCulled = false;
+  grp.add(subsetPointsObj);
+
+  if (Array.isArray(subsetState.bboxKpc) && subsetState.bboxKpc.length === 6) {
+    const [x0, y0, z0, x1, y1, z1] = subsetState.bboxKpc.map((v) => (Number(v) || 0) * scaleK);
+    const sx = Math.max(1.0, Math.abs(x1 - x0));
+    const sy = Math.max(1.0, Math.abs(y1 - y0));
+    const sz = Math.max(1.0, Math.abs(z1 - z0));
+    const boxGeo = new T.EdgesGeometry(new T.BoxGeometry(sx, sy, sz));
+    const boxMat = new T.LineBasicMaterial({
+      color: col,
+      transparent: true,
+      opacity: isIsolate ? 0.42 : 0.28,
+      depthTest: false,
+      depthWrite: false,
+    });
+    subsetBoxObj = new T.LineSegments(boxGeo, boxMat);
+    subsetBoxObj.position.set(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (z0 + z1));
+    subsetBoxObj.renderOrder = 6;
+    subsetBoxObj.frustumCulled = false;
+    grp.add(subsetBoxObj);
+  }
+
+  grp.visible = true;
+  viewer.render?.();
+}
+
+function applySubsetMask3D(msg) {
+  if (!msg || !msg.active || msg.mode === "off") {
+    subsetState.active = false;
+    subsetState.mode = "off";
+    subsetState.previewCloudXyz = [];
+    subsetState.bboxKpc = null;
+    rebuildSubset3DVisuals();
+    return;
+  }
+  subsetState.active = true;
+  subsetState.mode = msg.mode === "isolate" ? "isolate" : "dim";
+  subsetState.color = typeof msg.color === "string" && msg.color ? msg.color : "#38bdf8";
+  subsetState.name = typeof msg.name === "string" ? msg.name : "Linked Subset";
+  subsetState.cellCount = Number(msg.cellCount) || 0;
+  subsetState.totalCells = Number(msg.totalCells) || 0;
+  subsetState.massFraction = Number(msg.massFraction) || 0;
+  subsetState.volumeFraction = Number(msg.volumeFraction) || 0;
+  subsetState.halfWidthKpc = Number(msg.halfWidthKpc) || Number(app.halfKpc) || 200;
+  subsetState.bboxKpc = Array.isArray(msg.bboxKpc) ? msg.bboxKpc : null;
+  subsetState.previewCloudXyz = Array.isArray(msg.previewCloudXyz) ? msg.previewCloudXyz : [];
+  subsetState.phaseBounds = msg.phaseBounds || null;
+  rebuildSubset3DVisuals();
+}
+
 function attachPartTypeControls() {
   const layersCard = document.querySelector('#v3d-controls section[data-group="layers"]');
   if (!layersCard) return;
@@ -7117,6 +7371,9 @@ app.loadHostedCatalog().finally(() => {
     if (colorblindSafeMode) {
       applyColorblindSafeMode(true);
     }
+    if (subsetState.active) {
+      rebuildSubset3DVisuals();
+    }
     postToParent({
       type: "cgs-unified3d-ready",
       mode,
@@ -7175,6 +7432,8 @@ window.addEventListener("message", (ev) => {
     setDopplerRayEnabled(Boolean(msg.enabled), { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs-set-doppler-ray-profile") {
     setDopplerRayProfile(msg);
+  } else if (msg.type === "cgs-set-subset-mask") {
+    applySubsetMask3D(msg);
   } else if (msg.type === "cgs:set-colorblind-safe") {
     applyColorblindSafeMode(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-mode" || msg.type === "cgs-set-render-mode") {

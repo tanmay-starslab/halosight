@@ -11,6 +11,7 @@ pub mod local_viz;
 pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
+pub mod selection_api;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -704,6 +705,9 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route("/api/selection/evaluate", post(selection_api::selection_evaluate_handler))
+        .route("/api/selection/mask-volume", post(selection_api::selection_mask_volume_handler))
+        .route("/api/selection/export", post(selection_api::selection_export_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

@@ -295,6 +295,7 @@ export class Viewport3D {
   private dopplerRayEnabled = false;
   private pendingDopplerRayEnabled: boolean | null = null;
   private pendingLocalSurvey: { entries: HostedSightlineEntry[]; activeId: string | null } | null = null;
+  private pendingSubsetMask: Record<string, unknown> | null = null;
   private activeCameraPreset: CameraPreset | null = null;
   private pendingRenderMode: RenderMode | null = null;
   private activeRenderMode: RenderMode = 'clipmap';
@@ -328,6 +329,7 @@ export class Viewport3D {
   private onDopplerRayEventBound: (ev: Event) => void;
   private onDopplerProfileEventBound: (ev: Event) => void;
   private onBrushParcelEventBound: (ev: Event) => void;
+  private onSubsetMaskEventBound: (ev: Event) => void;
   private unsubscribe: () => void;
 
   constructor() {
@@ -409,6 +411,12 @@ export class Viewport3D {
       this.highlightVelocity(d);
     };
     window.addEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
+
+    this.onSubsetMaskEventBound = (ev: Event) => {
+      const d = (ev as CustomEvent<Record<string, unknown> | null>).detail ?? null;
+      this.setSubsetMask(d);
+    };
+    window.addEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
 
     this.ensureMounted(store.get());
     this.mountCameraPresetPill();
@@ -814,6 +822,9 @@ export class Viewport3D {
         activeId: this.pendingLocalSurvey.activeId,
       });
     }
+    if (this.pendingSubsetMask) {
+      this.post(this.pendingSubsetMask);
+    }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
     }
@@ -832,6 +843,21 @@ export class Viewport3D {
       entries,
       activeId,
     });
+  }
+
+  /** Broadcast active GlueViz-style linked subset mask/cloud to the 3D viewport. */
+  setSubsetMask(detail: Record<string, unknown> | null): void {
+    if (!detail || !detail.active) {
+      this.pendingSubsetMask = null;
+      this.post({ type: 'cgs-set-subset-mask', active: false, mode: 'off' });
+      return;
+    }
+    const payload: Record<string, unknown> = {
+      type: 'cgs-set-subset-mask',
+      ...detail,
+    };
+    this.pendingSubsetMask = payload;
+    this.post(payload);
   }
 
   private handleVelocityHighlightEvent(ev: Event): void {
@@ -1280,6 +1306,8 @@ export class Viewport3D {
     window.removeEventListener('cgs:set-doppler-ray', this.onDopplerRayEventBound);
     window.removeEventListener('cgs:set-doppler-ray-profile', this.onDopplerProfileEventBound);
     window.removeEventListener('cgs-brush-parcel', this.onBrushParcelEventBound);
+    window.removeEventListener('cgs-set-subset-mask', this.onSubsetMaskEventBound);
+    this.pendingSubsetMask = null;
     this.pendingVelocityHighlight = null;
     this.pendingCameraPreset = null;
     this.pendingDepthBounds = null;

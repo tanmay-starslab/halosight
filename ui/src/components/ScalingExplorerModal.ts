@@ -23,6 +23,13 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { store } from '../state/store';
+import {
+  pointInPolygon2D,
+  selectionStore,
+  type BrushTool,
+  type SelectionState,
+} from '../state/selection';
+import { BrushOverlay, ensureBrushStyles } from './BrushOverlay';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -606,6 +613,12 @@ export class ScalingExplorerModal {
   private clearRefChipEl!: HTMLElement;
   private statsReadoutEl!: HTMLElement;
   private cvdBadgeEl!: HTMLElement;
+  private linkedSubsetEl!: HTMLElement;
+  private brushToolsEl!: HTMLElement;
+  private brushOverlay: BrushOverlay | null = null;
+  private lastPlotBounds: PlotBounds | null = null;
+  private localBrushTool: BrushTool = 'pointer';
+  private unsubSelection: (() => void) | null = null;
   private obsPicker!: ObsOverlayPicker;
   private obsScorecardEl!: HTMLElement;
   private activeObsSurvey: ObsSurvey | null = null;
@@ -684,6 +697,13 @@ export class ScalingExplorerModal {
 
     this.unsubCatalog = subscribeCatalogOverview((overview) => {
       this.applySuppOverview(overview);
+    });
+
+    this.unsubSelection = selectionStore.subscribe((selSt) => {
+      if (this.openState) {
+        this.syncLinkedSubsetUi(selSt);
+        this.drawPlot();
+      }
     });
   }
 
@@ -844,6 +864,12 @@ export class ScalingExplorerModal {
 
         <div class="se-action-bar">
           <div class="se-action-left">
+            <div class="cgs-subset-seg" data-slot="se-brush-tools" role="group" aria-label="Catalog scatter brush tool">
+              <button type="button" class="cgs-subset-seg-btn active" data-se-brush-tool="pointer" aria-pressed="true" title="Pointer click/inspect mode">Pointer</button>
+              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="box" aria-pressed="false" title="Box brush catalog galaxies">Box</button>
+              <button type="button" class="cgs-subset-seg-btn" data-se-brush-tool="lasso" aria-pressed="false" title="Freehand lasso catalog galaxies">Lasso</button>
+            </div>
+            <span class="cgs-subset-chip mono" data-slot="se-linked-subset" hidden></span>
             <span class="se-active-readout mono" data-slot="se-action-summary"></span>
             <button
               type="button"
@@ -900,6 +926,31 @@ export class ScalingExplorerModal {
     this.clearRefChipEl = this.el.querySelector<HTMLElement>('[data-slot="se-ref-chip"]')!;
     this.statsReadoutEl = this.el.querySelector<HTMLElement>('[data-slot="se-stats-readout"]')!;
     this.cvdBadgeEl = this.el.querySelector<HTMLElement>('[data-slot="se-cvd-badge"]')!;
+    this.linkedSubsetEl = this.el.querySelector<HTMLElement>('[data-slot="se-linked-subset"]')!;
+    this.brushToolsEl = this.el.querySelector<HTMLElement>('[data-slot="se-brush-tools"]')!;
+    ensureBrushStyles();
+    this.brushOverlay = new BrushOverlay({
+      hostEl: this.plotWrapEl,
+      xField: 'catalog_x',
+      yField: 'catalog_y',
+      xLabel: 'X',
+      yLabel: 'Y',
+      getTool: () => this.localBrushTool,
+      getPersistedSubsets: () => [],
+      getGeometry: () => {
+        const b = this.lastPlotBounds;
+        if (!b) return null;
+        return {
+          rect: { x: b.left, y: b.top, w: b.width, h: b.height },
+          xMin: b.xMin,
+          xMax: b.xMax,
+          yMin: b.yMin,
+          yMax: b.yMax,
+        };
+      },
+      onCommitBox: (xMin, xMax, yMin, yMax) => this.commitCatalogBrush('box', { xMin, xMax, yMin, yMax }),
+      onCommitLasso: (vertices) => this.commitCatalogBrush('lasso', { vertices }),
+    });
     this.obsScorecardEl = this.el.querySelector<HTMLElement>('[data-slot="se-obs-scorecard"]')!;
     this.obsPicker = new ObsOverlayPicker({
       label: 'Obs Anchor',
@@ -1153,6 +1204,31 @@ export class ScalingExplorerModal {
       this.exportPng();
     });
 
+    this.brushToolsEl.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const nextTool = btn.dataset.seBrushTool as BrushTool;
+        this.localBrushTool = nextTool;
+        uisfx.play('select');
+        this.brushToolsEl.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((b) => {
+          const act = b.dataset.seBrushTool === nextTool;
+          b.classList.toggle('active', act);
+          b.setAttribute('aria-pressed', String(act));
+        });
+        this.brushOverlay?.syncInteractivity();
+      });
+    });
+
+    this.linkedSubsetEl.addEventListener('click', (e) => {
+      const clearBtn = (e.target as HTMLElement | null)?.closest('[data-se-clear-brush]');
+      if (!clearBtn) return;
+      uisfx.play('click');
+      if (selectionStore.get().catalogBrush) {
+        selectionStore.setCatalogBrush(null);
+      } else {
+        selectionStore.clearAll();
+      }
+    });
+
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
         if (this.openState) {
@@ -1192,6 +1268,8 @@ export class ScalingExplorerModal {
     this.syncModeUi();
     this.syncPresetButtons();
     this.syncScaleButtons();
+    this.syncLinkedSubsetUi(selectionStore.get());
+    this.brushOverlay?.syncInteractivity();
     if (this.mode === 'atlas') {
       this.rebuildAll();
     }
@@ -1221,9 +1299,11 @@ export class ScalingExplorerModal {
     this.ro?.disconnect();
     this.obsCrossmatchAbort?.abort();
     this.obsPicker.dispose();
+    this.brushOverlay?.dispose();
     this.unsubStore?.();
     this.unsubPinned?.();
     this.unsubCatalog?.();
+    this.unsubSelection?.();
     this.el.remove();
   }
 
@@ -1875,6 +1955,9 @@ export class ScalingExplorerModal {
     const bounds = this.computeDataBounds(cssW, cssH - topOffset - bottomReserve);
     bounds.top += topOffset;
     bounds.bottom += topOffset;
+    if (!isExport) {
+      this.lastPlotBounds = bounds;
+    }
 
     const toPx = (x: number) =>
       bounds.left + ((x - bounds.xMin) / Math.max(1e-9, bounds.xMax - bounds.xMin)) * bounds.width;
@@ -2008,6 +2091,13 @@ export class ScalingExplorerModal {
     ctx.rect(bounds.left, bounds.top, bounds.width, bounds.height);
     ctx.clip();
 
+    const selSt = selectionStore.get();
+    const catBrush = !isExport && selSt.catalogBrush?.mode === 'atlas' ? selSt.catalogBrush : null;
+    const catBrushIds = catBrush ? new Set(catBrush.matchedIds) : null;
+    const enabledPhaseSubs = !isExport ? selSt.subsets.filter((s) => s.enabled) : [];
+    const linkedPhaseSub = !catBrush && enabledPhaseSubs.length > 0 ? enabledPhaseSubs[enabledPhaseSubs.length - 1] : null;
+    const activeScaleForLink = st.activeObject.scale;
+
     let activePt: PlottedPoint | null = null;
     let pinnedPt: PlottedPoint | null = null;
     const baseRadius = this.plottedPoints.length > 450 ? 3.4 : this.plottedPoints.length > 150 ? 4.0 : 4.6;
@@ -2022,14 +2112,37 @@ export class ScalingExplorerModal {
       if (pt.obj.id === activeId) activePt = pt;
       if (pinnedId && pt.obj.id === pinnedId) pinnedPt = pt;
 
+      const isCatMatched = catBrushIds ? catBrushIds.has(pt.obj.id) : true;
+      const isPhaseLinked = linkedPhaseSub ? pt.obj.scale === activeScaleForLink : false;
+
       const color = this.getSuiteColor(pt.suiteGroup);
       const shape = this.getSuiteShape(pt.suiteGroup);
-      ctx.globalAlpha = isLight ? 0.76 : 0.78;
+      ctx.globalAlpha = catBrushIds
+        ? isCatMatched
+          ? 0.96
+          : 0.14
+        : linkedPhaseSub
+          ? isPhaseLinked
+            ? 0.92
+            : 0.24
+          : isLight
+            ? 0.76
+            : 0.78;
       ctx.fillStyle = color;
-      drawMarkerPath(ctx, shape, px, py, baseRadius);
+      drawMarkerPath(ctx, shape, px, py, catBrushIds && isCatMatched ? baseRadius + 0.9 : baseRadius);
       ctx.fill();
 
-      if (isCvd) {
+      if (catBrushIds && isCatMatched && catBrush) {
+        ctx.globalAlpha = 0.95;
+        ctx.strokeStyle = catBrush.color;
+        ctx.lineWidth = 1.3;
+        ctx.stroke();
+      } else if (linkedPhaseSub && isPhaseLinked) {
+        ctx.globalAlpha = 0.72;
+        ctx.strokeStyle = linkedPhaseSub.color;
+        ctx.lineWidth = 1.05;
+        ctx.stroke();
+      } else if (isCvd) {
         ctx.globalAlpha = 0.85;
         ctx.strokeStyle = isLight ? 'rgba(255,255,255,0.75)' : 'rgba(9,11,16,0.75)';
         ctx.lineWidth = 0.75;
@@ -2305,6 +2418,20 @@ export class ScalingExplorerModal {
     xMax += xPad;
     yMin -= yPad;
     yMax += yPad;
+    if (!isExport) {
+      this.lastPlotBounds = {
+        left,
+        top,
+        right,
+        bottom,
+        width,
+        height,
+        xMin,
+        xMax,
+        yMin,
+        yMax,
+      };
+    }
 
     const toPx = (x: number) => left + ((x - xMin) / Math.max(1e-12, xMax - xMin)) * width;
     const toPy = (y: number) => bottom - ((y - yMin) / Math.max(1e-12, yMax - yMin)) * height;
@@ -2383,6 +2510,10 @@ export class ScalingExplorerModal {
     const defaultDotColor = isLight ? '#1d6ec2' : '#60a5fa';
     let selectedPt: SuppPlottedPoint | null = null;
 
+    const selStSupp = selectionStore.get();
+    const suppBrush = !isExport && selStSupp.catalogBrush?.mode === 'supplementary' ? selStSupp.catalogBrush : null;
+    const suppBrushIds = suppBrush ? new Set(suppBrush.matchedIds) : null;
+
     for (const pt of this.suppPlottedPoints) {
       const px = toPx(pt.raw.x);
       const py = toPy(pt.raw.y);
@@ -2397,11 +2528,23 @@ export class ScalingExplorerModal {
       if (hasColorbar && typeof pt.raw.color === 'number' && Number.isFinite(pt.raw.color)) {
         fill = sampleContinuousColor((pt.raw.color - cMin) / cSpan, isLight, isCvd);
       }
-      ctx.globalAlpha = this.suppPlottedPoints.length > 2500 ? 0.62 : 0.8;
+      const isMatch = suppBrushIds ? suppBrushIds.has(String(pt.raw.id)) : true;
+      ctx.globalAlpha = suppBrushIds
+        ? isMatch
+          ? 0.96
+          : 0.14
+        : this.suppPlottedPoints.length > 2500
+          ? 0.62
+          : 0.8;
       ctx.fillStyle = fill;
       ctx.beginPath();
-      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.arc(px, py, suppBrushIds && isMatch ? radius + 0.8 : radius, 0, Math.PI * 2);
       ctx.fill();
+      if (suppBrushIds && isMatch && suppBrush) {
+        ctx.strokeStyle = suppBrush.color;
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+      }
     }
     ctx.globalAlpha = 1;
 
@@ -2988,5 +3131,89 @@ export class ScalingExplorerModal {
     a.remove();
     uisfx.play('click');
     this.opts.onNotify?.('Saved scaling plot PNG', `${outW * scale}x${outH * scale}px`);
+  }
+
+  private commitCatalogBrush(
+    kind: 'box' | 'lasso',
+    geom: { xMin?: number; xMax?: number; yMin?: number; yMax?: number; vertices?: Array<[number, number]> },
+  ): void {
+    const inside = (x: number, y: number): boolean => {
+      if (kind === 'box') {
+        return (
+          x >= (geom.xMin ?? -Infinity) &&
+          x <= (geom.xMax ?? Infinity) &&
+          y >= (geom.yMin ?? -Infinity) &&
+          y <= (geom.yMax ?? Infinity)
+        );
+      }
+      return Boolean(geom.vertices && pointInPolygon2D(x, y, geom.vertices));
+    };
+
+    if (this.mode === 'supplementary') {
+      const matchedIds = this.suppPlottedPoints
+        .filter((p) => inside(p.raw.x, p.raw.y))
+        .map((p) => String(p.raw.id));
+      selectionStore.setCatalogBrush({
+        kind,
+        mode: 'supplementary',
+        xKey: this.suppXCol,
+        yKey: this.suppYCol,
+        ...geom,
+        matchedIds,
+        totalCount: this.suppPlottedPoints.length,
+        color: '#38bdf8',
+        label: `Catalog Brush (${matchedIds.length} / ${this.suppPlottedPoints.length})`,
+      });
+    } else {
+      const matchedIds = this.plottedPoints
+        .filter((p) => inside(p.xVal, p.yVal))
+        .map((p) => p.obj.id);
+      selectionStore.setCatalogBrush({
+        kind,
+        mode: 'atlas',
+        xKey: this.presetId,
+        yKey: this.presetId,
+        ...geom,
+        matchedIds,
+        totalCount: this.plottedPoints.length,
+        color: '#38bdf8',
+        label: `Catalog Brush (${matchedIds.length} / ${this.plottedPoints.length})`,
+      });
+    }
+  }
+
+  private syncLinkedSubsetUi(selSt: SelectionState): void {
+    if (!this.linkedSubsetEl) return;
+    const catBrush = selSt.catalogBrush;
+    const enabledSubs = selSt.subsets.filter((s) => s.enabled);
+
+    if (catBrush) {
+      this.linkedSubsetEl.hidden = false;
+      this.linkedSubsetEl.innerHTML = `
+        <span class="cgs-subset-chip-swatch" style="background:${catBrush.color};"></span>
+        <span class="cgs-subset-chip-name">${escapeHtml(catBrush.label)}</span>
+        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear catalog brush" title="Clear brush">×</button>
+      `;
+      return;
+    }
+
+    if (enabledSubs.length > 0) {
+      const sub = enabledSubs[enabledSubs.length - 1];
+      const comb = selSt.evaluation?.combined;
+      const kpi = comb
+        ? `| f_M ${(comb.mass_fraction * 100).toFixed(1)}% | f_V ${(comb.volume_fraction * 100).toFixed(1)}%`
+        : '';
+      this.linkedSubsetEl.hidden = false;
+      this.linkedSubsetEl.innerHTML = `
+        <span class="cgs-subset-chip-swatch" style="background:${sub.color};"></span>
+        <span class="cgs-subset-chip-name">Linked: ${escapeHtml(sub.name)}</span>
+        ${kpi ? `<span class="cgs-subset-chip-kpi mono">${kpi}</span>` : ''}
+        <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear linked phase subset" title="Clear linked phase subset">×</button>
+      `;
+      return;
+    }
+
+    this.linkedSubsetEl.hidden = true;
+    this.linkedSubsetEl.innerHTML = '';
   }
 }

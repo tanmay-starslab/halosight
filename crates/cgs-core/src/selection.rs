@@ -1,0 +1,1743 @@
+//! GlueViz-Style Linked Cross-View Brush & Lasso Selection Engine (`selection.rs`).
+//!
+//! Pure-Rust FP64 + `rayon`-parallel subset predicate evaluator, full boolean set algebra
+//! (`Union`, `Intersect`, `Subtract`, `Invert`), exact mass/volume fraction ($f_M, f_V$) &
+//! thermodynamic summary statistics, subset-isolated 16-ion LOS column densities, `64^3`/`128^3`
+//! `u8` GPU 3D occupancy mask voxelizer, and CSV/JSON exporters.
+
+use crate::ionization::{all_16_ion_densities, ion_number_density, IonId, ALL_IONS, NUM_IONS};
+use crate::raycast::RayCellSample;
+use crate::snapshot::GasSnapshot;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
+
+const K_B_KEV: f64 = 8.617333262e-8;
+const K_B_ERG: f64 = 1.380649e-16;
+const PROTON_MASS_G: f64 = 1.67262192369e-24;
+const MSUN_G: f64 = 1.98847e33;
+const KPC_CM: f64 = 3.085677581491367e21;
+const HYDROGEN_MASS_FRAC: f64 = 0.76;
+
+/// Physical gas field supported by composable selection predicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionField {
+    #[serde(alias = "log_nh", alias = "nH", alias = "Log10Nh")]
+    Log10Nh,
+    #[serde(alias = "log_t", alias = "T", alias = "Log10T")]
+    Log10T,
+    #[serde(alias = "log_z", alias = "Z", alias = "Log10Z")]
+    Log10Z,
+    #[serde(alias = "v_r_kms", alias = "vr", alias = "VrKms")]
+    VrKms,
+    #[serde(alias = "v_los_kms", alias = "vlos", alias = "VlosKms")]
+    VlosKms,
+    #[serde(alias = "b_ug", alias = "bmag", alias = "BMagUg")]
+    BMagUg,
+    #[serde(alias = "r_kpc", alias = "radius", alias = "RadiusKpc")]
+    RadiusKpc,
+    #[serde(alias = "log_pth", alias = "pth", alias = "Log10Pth")]
+    Log10Pth,
+    #[serde(alias = "log10_k", alias = "log_k", alias = "entropy", alias = "Log10EntropyK")]
+    Log10EntropyK,
+    #[serde(alias = "Mach")]
+    Mach,
+}
+
+impl SelectionField {
+    /// Evaluate this physical field in FP64 for cell `i` of `snap`.
+    #[inline]
+    pub fn evaluate_cell(self, snap: &GasSnapshot, i: usize) -> f64 {
+        let nh = (snap.nh_cm3[i] as f64).max(1e-12);
+        let t = (snap.temp_k[i] as f64).max(10.0);
+        let z = (snap.metallicity_zsun[i] as f64).max(1e-6);
+        let cx = snap.meta.center_kpc[0];
+        let cy = snap.meta.center_kpc[1];
+        let cz = snap.meta.center_kpc[2];
+        let dx = snap.x_kpc[i] as f64 - cx;
+        let dy = snap.y_kpc[i] as f64 - cy;
+        let dz = snap.z_kpc[i] as f64 - cz;
+        let vx = snap.vx_kms[i] as f64;
+        let vy = snap.vy_kms[i] as f64;
+        let vz = snap.vz_kms[i] as f64;
+
+        match self {
+            Self::Log10Nh => nh.log10(),
+            Self::Log10T => t.log10(),
+            Self::Log10Z => z.log10(),
+            Self::RadiusKpc => (dx * dx + dy * dy + dz * dz).sqrt(),
+            Self::VrKms => {
+                let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                if r > 1e-9 {
+                    (vx * dx + vy * dy + vz * dz) / r
+                } else {
+                    0.0
+                }
+            }
+            Self::VlosKms => vz,
+            Self::BMagUg => snap.b_mag_ug(i),
+            Self::Log10Pth => (nh * t).max(1e-30).log10(),
+            Self::Log10EntropyK => {
+                let ne = snap.electron_density(i).max(1e-12);
+                ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12).log10()
+            }
+            Self::Mach => {
+                let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+                let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+                let v_mag = (vx * vx + vy * vy + vz * vz).sqrt();
+                v_mag / c_s_kms.max(0.1)
+            }
+        }
+    }
+
+    /// Evaluate this physical field in FP64 for a 1D LOS parcel.
+    #[inline]
+    pub fn evaluate_parcel(self, p: &LosParcelInput) -> f64 {
+        let nh = 10.0_f64.powf(p.log_nh).max(1e-12);
+        let t = 10.0_f64.powf(p.log_t).max(10.0);
+        match self {
+            Self::Log10Nh => p.log_nh,
+            Self::Log10T => p.log_t,
+            Self::Log10Z => p.log_z,
+            Self::VrKms => p.v_r_kms,
+            Self::VlosKms => p.v_los_kms,
+            Self::BMagUg => p.b_mag_ug,
+            Self::RadiusKpc => p.radius_kpc,
+            Self::Log10Pth => (nh * t).max(1e-30).log10(),
+            Self::Log10EntropyK => {
+                let x_e = if t > 1.2e4 {
+                    1.16
+                } else {
+                    0.05 + 1.11 * (t / 1.2e4).powi(2)
+                };
+                let ne = (nh * x_e).max(1e-12);
+                ((K_B_KEV * t) / ne.powf(2.0 / 3.0)).max(1e-12).log10()
+            }
+            Self::Mach => {
+                let mu = if t > 1.5e4 { 0.60 } else { 1.22 };
+                let c_s_kms = ((5.0 / 3.0) * K_B_ERG * t / (mu * PROTON_MASS_G)).sqrt() * 1e-5;
+                p.v_los_kms.abs() / c_s_kms.max(0.1)
+            }
+        }
+    }
+}
+
+/// Parse a canonical or display ion name (e.g. `"OVI"`, `"O VI"`, `"OVI_1032"`, `"HI 1216"`) into [`IonId`].
+pub fn parse_ion_id(raw: &str) -> Option<IonId> {
+    let cleaned: String = raw
+        .trim()
+        .split(['_', ' '])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let compact: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+
+    for key in [cleaned.as_str(), compact.as_str()] {
+        match key {
+            "hi" | "lya" | "lyalpha" => return Some(IonId::HI),
+            "oi" => return Some(IonId::OI),
+            "mgii" => return Some(IonId::MgII),
+            "feii" => return Some(IonId::FeII),
+            "siii" => return Some(IonId::SiII),
+            "cii" => return Some(IonId::CII),
+            "siiii" => return Some(IonId::SiIII),
+            "ciii" => return Some(IonId::CIII),
+            "siiv" => return Some(IonId::SiIV),
+            "civ" => return Some(IonId::CIV),
+            "nv" => return Some(IonId::NV),
+            "ovi" => return Some(IonId::OVI),
+            "neviii" => return Some(IonId::NeVIII),
+            "ovii" => return Some(IonId::OVII),
+            "oviii" => return Some(IonId::OVIII),
+            "fexvii" => return Some(IonId::FeXVII),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Composable geometric and physical selection predicate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SelectionPredicate {
+    #[serde(alias = "box2d", alias = "Box2D")]
+    Box2D {
+        x_field: SelectionField,
+        y_field: SelectionField,
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+    },
+    #[serde(alias = "polygon2d", alias = "Polygon2D")]
+    Polygon2D {
+        x_field: SelectionField,
+        y_field: SelectionField,
+        vertices: Vec<[f64; 2]>,
+    },
+    #[serde(alias = "range1d", alias = "Range1D")]
+    Range1D {
+        field: SelectionField,
+        min: f64,
+        max: f64,
+    },
+    #[serde(alias = "ion_threshold", alias = "IonThreshold")]
+    IonThreshold {
+        ion: String,
+        min_log_n: f64,
+    },
+}
+
+/// Boolean algebra operator for stacking GlueViz-style named subsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubsetOp {
+    #[default]
+    #[serde(alias = "Union")]
+    Union,
+    #[serde(alias = "Intersect")]
+    Intersect,
+    #[serde(alias = "Subtract")]
+    Subtract,
+    #[serde(alias = "Invert")]
+    Invert,
+}
+
+fn default_subset_color() -> String {
+    "#38bdf8".to_string()
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// Named, color-coded subset specification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubsetSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_subset_color")]
+    pub color: String,
+    #[serde(default)]
+    pub predicates: Vec<SelectionPredicate>,
+    #[serde(default)]
+    pub combine_op: SubsetOp,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+/// Input LOS gas parcel for subset-isolated column density evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LosParcelInput {
+    pub log_nh: f64,
+    pub log_t: f64,
+    pub log_z: f64,
+    #[serde(default = "default_parcel_dl_kpc")]
+    pub dl_kpc: f64,
+    #[serde(default)]
+    pub v_los_kms: f64,
+    #[serde(default)]
+    pub v_r_kms: f64,
+    #[serde(default)]
+    pub b_mag_ug: f64,
+    #[serde(default)]
+    pub radius_kpc: f64,
+}
+
+fn default_parcel_dl_kpc() -> f64 {
+    2.5
+}
+
+impl LosParcelInput {
+    /// Construct a [`LosParcelInput`] from a ray-cast [`RayCellSample`] (and optional snapshot for B-field / radius).
+    pub fn from_ray_sample(sample: &RayCellSample, snap: Option<&GasSnapshot>) -> Self {
+        let (b_mag_ug, radius_kpc, v_r_kms) = if let Some(s) = snap {
+            if sample.cell_index < s.len() {
+                (
+                    s.b_mag_ug(sample.cell_index),
+                    SelectionField::RadiusKpc.evaluate_cell(s, sample.cell_index),
+                    SelectionField::VrKms.evaluate_cell(s, sample.cell_index),
+                )
+            } else {
+                (0.0, sample.s_kpc.abs(), sample.v_los_kms)
+            }
+        } else {
+            (0.0, sample.s_kpc.abs(), sample.v_los_kms)
+        };
+        Self {
+            log_nh: sample.nh_cm3.max(1e-12).log10(),
+            log_t: sample.temp_k.max(10.0).log10(),
+            log_z: sample.z_zsun.max(1e-6).log10(),
+            dl_kpc: sample.dl_kpc.max(1e-6),
+            v_los_kms: sample.v_los_kms,
+            v_r_kms,
+            b_mag_ug,
+            radius_kpc,
+        }
+    }
+}
+
+/// Thermodynamic & mass/volume summary of a selected cell subset.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SubsetSummary {
+    pub cell_count: usize,
+    pub total_cells: usize,
+    pub cell_fraction: f64,
+    pub mass_fraction: f64,
+    pub volume_fraction: f64,
+    pub total_mass_msun: f64,
+    pub total_volume_kpc3: f64,
+    pub mean_log10_nh: Option<f64>,
+    pub median_log10_nh: Option<f64>,
+    pub mean_log10_t: Option<f64>,
+    pub median_log10_t: Option<f64>,
+    pub mean_log10_z: Option<f64>,
+    pub median_log10_z: Option<f64>,
+    pub mean_b_mag_ug: Option<f64>,
+    pub median_b_mag_ug: Option<f64>,
+    pub mean_v_r_kms: Option<f64>,
+    pub median_v_r_kms: Option<f64>,
+    /// Axis-aligned 3D bounding box `[xmin, ymin, zmin, xmax, ymax, zmax]` relative to halo center [kpc].
+    pub bbox_kpc: Option<[f64; 6]>,
+}
+
+/// Per-subset summary entry in [`SubsetEvalResult`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerSubsetSummary {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub combine_op: SubsetOp,
+    pub enabled: bool,
+    pub summary: SubsetSummary,
+}
+
+/// Subset-isolated column density vs total LOS column density for a single ion.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IonColumnContribution {
+    pub ion: String,
+    pub label: String,
+    pub subset_log_n: f64,
+    pub total_log_n: f64,
+    pub contribution_frac: f64,
+}
+
+/// Full result of evaluating stacked subsets on a [`GasSnapshot`] and optional active LOS.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubsetEvalResult {
+    /// Exact per-cell boolean mask (`len == snap.len()`). Skipped in default JSON API payload for compactness.
+    #[serde(skip_serializing)]
+    pub selected_mask: Vec<bool>,
+    pub combined: SubsetSummary,
+    pub per_subset: Vec<PerSubsetSummary>,
+    pub ion_contributions: Vec<IonColumnContribution>,
+    pub matched_los_indices: Vec<usize>,
+    /// Uniformly subsampled 3D positions `[x, y, z]` [kpc relative to center] of selected cells for rapid 3D overlay.
+    pub preview_cloud_xyz: Vec<[f32; 3]>,
+}
+
+/// Compact 3D `u8` GPU occupancy mask volume (`0..=255` occupancy fraction in x-fastest WebGL2 order).
+#[derive(Debug, Clone)]
+pub struct SubsetMaskVolume {
+    pub dim: usize,
+    pub half_width_kpc: f64,
+    pub center_kpc: [f64; 3],
+    pub selected_voxels: usize,
+    pub data: Vec<u8>,
+}
+
+/// Exact distance-to-segment test for point-on-boundary inclusion.
+#[inline]
+fn point_on_segment_2d(px: f64, py: f64, a: [f64; 2], b: [f64; 2], eps: f64) -> bool {
+    let min_x = a[0].min(b[0]) - eps;
+    let max_x = a[0].max(b[0]) + eps;
+    let min_y = a[1].min(b[1]) - eps;
+    let max_y = a[1].max(b[1]) + eps;
+    if px < min_x || px > max_x || py < min_y || py > max_y {
+        return false;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-24 {
+        return (px - a[0]).hypot(py - a[1]) <= eps;
+    }
+    let cross = ((px - a[0]) * dy - (py - a[1]) * dx).abs();
+    let dist = cross / len2.sqrt();
+    dist <= eps
+}
+
+/// Exact ray-casting point-in-polygon test in 2D with bounding-box fast reject and exact boundary inclusion.
+/// Supports arbitrary convex and concave simple polygons.
+pub fn point_in_polygon_2d(px: f64, py: f64, vertices: &[[f64; 2]]) -> bool {
+    if vertices.len() < 3 || !px.is_finite() || !py.is_finite() {
+        return false;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &[vx, vy] in vertices {
+        if vx < min_x {
+            min_x = vx;
+        }
+        if vx > max_x {
+            max_x = vx;
+        }
+        if vy < min_y {
+            min_y = vy;
+        }
+        if vy > max_y {
+            max_y = vy;
+        }
+    }
+    point_in_polygon_2d_with_bbox(px, py, vertices, [min_x, max_x, min_y, max_y])
+}
+
+#[inline]
+fn point_in_polygon_2d_with_bbox(
+    px: f64,
+    py: f64,
+    vertices: &[[f64; 2]],
+    bbox: [f64; 4],
+) -> bool {
+    const EPS: f64 = 1e-11;
+    if vertices.len() < 3 || !px.is_finite() || !py.is_finite() {
+        return false;
+    }
+    if px < bbox[0] - EPS || px > bbox[1] + EPS || py < bbox[2] - EPS || py > bbox[3] + EPS {
+        return false;
+    }
+
+    let n = vertices.len();
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let a = vertices[i];
+        let b = vertices[j];
+        if point_on_segment_2d(px, py, a, b, EPS) {
+            return true;
+        }
+        let crosses = (a[1] > py) != (b[1] > py);
+        if crosses {
+            let x_int = a[0] + (py - a[1]) * (b[0] - a[0]) / (b[1] - a[1]);
+            if px < x_int {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Precompiled predicate avoiding redundant bounding-box scans & ion-name parsing inside tight loops.
+enum CompiledPredicate<'a> {
+    Box2D {
+        x_field: SelectionField,
+        y_field: SelectionField,
+        x_min: f64,
+        x_max: f64,
+        y_min: f64,
+        y_max: f64,
+    },
+    Polygon2D {
+        x_field: SelectionField,
+        y_field: SelectionField,
+        vertices: &'a [[f64; 2]],
+        bbox: [f64; 4],
+    },
+    Range1D {
+        field: SelectionField,
+        min: f64,
+        max: f64,
+    },
+    IonThreshold {
+        ion: Option<IonId>,
+        min_log_n: f64,
+    },
+}
+
+impl<'a> CompiledPredicate<'a> {
+    fn compile(pred: &'a SelectionPredicate) -> Self {
+        match pred {
+            SelectionPredicate::Box2D {
+                x_field,
+                y_field,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            } => Self::Box2D {
+                x_field: *x_field,
+                y_field: *y_field,
+                x_min: x_min.min(*x_max),
+                x_max: x_min.max(*x_max),
+                y_min: y_min.min(*y_max),
+                y_max: y_min.max(*y_max),
+            },
+            SelectionPredicate::Polygon2D {
+                x_field,
+                y_field,
+                vertices,
+            } => {
+                let mut min_x = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &[vx, vy] in vertices {
+                    if vx < min_x {
+                        min_x = vx;
+                    }
+                    if vx > max_x {
+                        max_x = vx;
+                    }
+                    if vy < min_y {
+                        min_y = vy;
+                    }
+                    if vy > max_y {
+                        max_y = vy;
+                    }
+                }
+                Self::Polygon2D {
+                    x_field: *x_field,
+                    y_field: *y_field,
+                    vertices: vertices.as_slice(),
+                    bbox: [min_x, max_x, min_y, max_y],
+                }
+            }
+            SelectionPredicate::Range1D { field, min, max } => Self::Range1D {
+                field: *field,
+                min: min.min(*max),
+                max: min.max(*max),
+            },
+            SelectionPredicate::IonThreshold { ion, min_log_n } => Self::IonThreshold {
+                ion: parse_ion_id(ion),
+                min_log_n: *min_log_n,
+            },
+        }
+    }
+
+    #[inline]
+    fn matches_cell(&self, snap: &GasSnapshot, i: usize, redshift: f64) -> bool {
+        match self {
+            Self::Box2D {
+                x_field,
+                y_field,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            } => {
+                let x = x_field.evaluate_cell(snap, i);
+                if x < *x_min || x > *x_max {
+                    return false;
+                }
+                let y = y_field.evaluate_cell(snap, i);
+                y >= *y_min && y <= *y_max
+            }
+            Self::Polygon2D {
+                x_field,
+                y_field,
+                vertices,
+                bbox,
+            } => {
+                let x = x_field.evaluate_cell(snap, i);
+                let y = y_field.evaluate_cell(snap, i);
+                point_in_polygon_2d_with_bbox(x, y, vertices, *bbox)
+            }
+            Self::Range1D { field, min, max } => {
+                let v = field.evaluate_cell(snap, i);
+                v >= *min && v <= *max
+            }
+            Self::IonThreshold { ion, min_log_n } => {
+                let Some(ion_id) = *ion else {
+                    return false;
+                };
+                let nh = (snap.nh_cm3[i] as f64).max(1e-12);
+                let t = (snap.temp_k[i] as f64).max(10.0);
+                let z = (snap.metallicity_zsun[i] as f64).max(1e-6);
+                let n_ion = ion_number_density(ion_id, nh, t, z, redshift);
+                let vol_kpc3 = cell_volume_kpc3(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                );
+                let diam_kpc = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
+                let col = n_ion * diam_kpc.max(1e-4) * KPC_CM;
+                col > 0.0 && col.log10() >= *min_log_n
+            }
+        }
+    }
+
+    #[inline]
+    fn matches_parcel(&self, p: &LosParcelInput, redshift: f64) -> bool {
+        match self {
+            Self::Box2D {
+                x_field,
+                y_field,
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            } => {
+                let x = x_field.evaluate_parcel(p);
+                if x < *x_min || x > *x_max {
+                    return false;
+                }
+                let y = y_field.evaluate_parcel(p);
+                y >= *y_min && y <= *y_max
+            }
+            Self::Polygon2D {
+                x_field,
+                y_field,
+                vertices,
+                bbox,
+            } => {
+                let x = x_field.evaluate_parcel(p);
+                let y = y_field.evaluate_parcel(p);
+                point_in_polygon_2d_with_bbox(x, y, vertices, *bbox)
+            }
+            Self::Range1D { field, min, max } => {
+                let v = field.evaluate_parcel(p);
+                v >= *min && v <= *max
+            }
+            Self::IonThreshold { ion, min_log_n } => {
+                let Some(ion_id) = *ion else {
+                    return false;
+                };
+                let nh = 10.0_f64.powf(p.log_nh).max(1e-12);
+                let t = 10.0_f64.powf(p.log_t).max(10.0);
+                let z = 10.0_f64.powf(p.log_z).max(1e-6);
+                let n_ion = ion_number_density(ion_id, nh, t, z, redshift);
+                let col = n_ion * p.dl_kpc.max(1e-4) * KPC_CM;
+                col > 0.0 && col.log10() >= *min_log_n
+            }
+        }
+    }
+}
+
+/// Cell physical volume `V_cell [kpc^3]` from cell mass & hydrogen density, falling back to `(4/3) pi (h/2)^3`.
+#[inline]
+pub fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+    let m = mass_msun as f64;
+    let nh = nh_cm3 as f64;
+    if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
+        let rho_cgs = (nh * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+        let vol_cm3 = (m * MSUN_G) / rho_cgs.max(1e-40);
+        let vol_kpc3 = vol_cm3 / (KPC_CM * KPC_CM * KPC_CM);
+        if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
+            return vol_kpc3;
+        }
+    }
+    let r = (hsml_kpc as f64 * 0.5).max(1e-4);
+    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+}
+
+/// Combine two boolean masks with a GlueViz [`SubsetOp`].
+///
+/// - `Union`: `a || b`
+/// - `Intersect`: `a && b`
+/// - `Subtract`: `a && !b`
+/// - `Invert`: `!b` (unary complement of `b`)
+pub fn combine_masks(a: &[bool], b: &[bool], op: SubsetOp) -> Vec<bool> {
+    let n = a.len().min(b.len());
+    (0..n)
+        .into_par_iter()
+        .map(|i| match op {
+            SubsetOp::Union => a[i] || b[i],
+            SubsetOp::Intersect => a[i] && b[i],
+            SubsetOp::Subtract => a[i] && !b[i],
+            SubsetOp::Invert => !b[i],
+        })
+        .collect()
+}
+
+/// Exact boolean complement `¬m` of a selection mask.
+pub fn invert_mask(mask: &[bool]) -> Vec<bool> {
+    mask.par_iter().map(|&b| !b).collect()
+}
+
+/// Apply one stacked subset mask onto the running accumulator mask.
+///
+/// Semantics:
+/// - For the first enabled subset (`acc` is `None`):
+///   - `Union` / `Intersect` -> `local`
+///   - `Subtract` -> all `false`
+///   - `Invert` -> `!local` (if `predicates` non-empty) else all `true`
+/// - For subsequent enabled subsets (`acc` is `Some(prev)`):
+///   - `Union` -> `prev || local`
+///   - `Intersect` -> `prev && local`
+///   - `Subtract` -> `prev && !local`
+///   - `Invert` -> if `has_predicates` then `prev && !local` else `!prev` (inverts the entire accumulated stack!)
+fn stack_mask(acc: Option<&[bool]>, local: &[bool], op: SubsetOp, has_predicates: bool) -> Vec<bool> {
+    let n = local.len();
+    match acc {
+        None => match op {
+            SubsetOp::Union | SubsetOp::Intersect => local.to_vec(),
+            SubsetOp::Subtract => vec![false; n],
+            SubsetOp::Invert => {
+                if has_predicates {
+                    invert_mask(local)
+                } else {
+                    vec![true; n]
+                }
+            }
+        },
+        Some(prev) => match op {
+            SubsetOp::Union => combine_masks(prev, local, SubsetOp::Union),
+            SubsetOp::Intersect => combine_masks(prev, local, SubsetOp::Intersect),
+            SubsetOp::Subtract => combine_masks(prev, local, SubsetOp::Subtract),
+            SubsetOp::Invert => {
+                if has_predicates {
+                    combine_masks(prev, local, SubsetOp::Subtract)
+                } else {
+                    invert_mask(prev)
+                }
+            }
+        },
+    }
+}
+
+fn evaluate_single_subset_cells(snap: &GasSnapshot, spec: &SubsetSpec) -> Vec<bool> {
+    let n = snap.len();
+    if n == 0 || spec.predicates.is_empty() {
+        return vec![false; n];
+    }
+    let compiled: Vec<CompiledPredicate<'_>> = spec
+        .predicates
+        .iter()
+        .map(CompiledPredicate::compile)
+        .collect();
+    let z_red = snap.meta.redshift;
+    (0..n)
+        .into_par_iter()
+        .map(|i| compiled.iter().all(|p| p.matches_cell(snap, i, z_red)))
+        .collect()
+}
+
+fn evaluate_single_subset_parcels(
+    parcels: &[LosParcelInput],
+    spec: &SubsetSpec,
+    redshift: f64,
+) -> Vec<bool> {
+    let n = parcels.len();
+    if n == 0 || spec.predicates.is_empty() {
+        return vec![false; n];
+    }
+    let compiled: Vec<CompiledPredicate<'_>> = spec
+        .predicates
+        .iter()
+        .map(CompiledPredicate::compile)
+        .collect();
+    (0..n)
+        .map(|i| {
+            let parcel = &parcels[i];
+            compiled.iter().all(|p| p.matches_parcel(parcel, redshift))
+        })
+        .collect()
+}
+
+fn median_sorted(vals: &mut [f64]) -> Option<f64> {
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        Some(vals[mid])
+    } else {
+        Some(0.5 * (vals[mid - 1] + vals[mid]))
+    }
+}
+
+fn summarize_mask(
+    snap: &GasSnapshot,
+    mask: &[bool],
+    total_mass: f64,
+    total_vol: f64,
+) -> SubsetSummary {
+    let n = snap.len();
+    if n == 0 || mask.len() != n {
+        return SubsetSummary {
+            total_cells: n,
+            ..Default::default()
+        };
+    }
+
+    let cx = snap.meta.center_kpc[0];
+    let cy = snap.meta.center_kpc[1];
+    let cz = snap.meta.center_kpc[2];
+
+    let selected_indices: Vec<usize> = (0..n)
+        .into_par_iter()
+        .filter(|&i| mask[i])
+        .collect();
+
+    let cell_count = selected_indices.len();
+    if cell_count == 0 {
+        return SubsetSummary {
+            cell_count: 0,
+            total_cells: n,
+            cell_fraction: 0.0,
+            mass_fraction: 0.0,
+            volume_fraction: 0.0,
+            total_mass_msun: 0.0,
+            total_volume_kpc3: 0.0,
+            ..Default::default()
+        };
+    }
+
+    // Parallel reduction for sums and 3D bounding box
+    struct Acc {
+        mass: f64,
+        vol: f64,
+        sum_nh: f64,
+        sum_t: f64,
+        sum_z: f64,
+        sum_b: f64,
+        sum_vr: f64,
+        xmin: f64,
+        ymin: f64,
+        zmin: f64,
+        xmax: f64,
+        ymax: f64,
+        zmax: f64,
+    }
+
+    let acc = selected_indices
+        .par_iter()
+        .fold(
+            || Acc {
+                mass: 0.0,
+                vol: 0.0,
+                sum_nh: 0.0,
+                sum_t: 0.0,
+                sum_z: 0.0,
+                sum_b: 0.0,
+                sum_vr: 0.0,
+                xmin: f64::INFINITY,
+                ymin: f64::INFINITY,
+                zmin: f64::INFINITY,
+                xmax: f64::NEG_INFINITY,
+                ymax: f64::NEG_INFINITY,
+                zmax: f64::NEG_INFINITY,
+            },
+            |mut a, &i| {
+                let m = (snap.mass_msun[i] as f64).max(0.0);
+                let v = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let lnh = (snap.nh_cm3[i] as f64).max(1e-12).log10();
+                let lt = (snap.temp_k[i] as f64).max(10.0).log10();
+                let lz = (snap.metallicity_zsun[i] as f64).max(1e-6).log10();
+                let b = snap.b_mag_ug(i);
+                let dx = snap.x_kpc[i] as f64 - cx;
+                let dy = snap.y_kpc[i] as f64 - cy;
+                let dz = snap.z_kpc[i] as f64 - cz;
+                let r = (dx * dx + dy * dy + dz * dz).sqrt();
+                let vr = if r > 1e-9 {
+                    (snap.vx_kms[i] as f64 * dx
+                        + snap.vy_kms[i] as f64 * dy
+                        + snap.vz_kms[i] as f64 * dz)
+                        / r
+                } else {
+                    0.0
+                };
+                a.mass += m;
+                a.vol += v;
+                a.sum_nh += lnh;
+                a.sum_t += lt;
+                a.sum_z += lz;
+                a.sum_b += b;
+                a.sum_vr += vr;
+                a.xmin = a.xmin.min(dx);
+                a.ymin = a.ymin.min(dy);
+                a.zmin = a.zmin.min(dz);
+                a.xmax = a.xmax.max(dx);
+                a.ymax = a.ymax.max(dy);
+                a.zmax = a.zmax.max(dz);
+                a
+            },
+        )
+        .reduce(
+            || Acc {
+                mass: 0.0,
+                vol: 0.0,
+                sum_nh: 0.0,
+                sum_t: 0.0,
+                sum_z: 0.0,
+                sum_b: 0.0,
+                sum_vr: 0.0,
+                xmin: f64::INFINITY,
+                ymin: f64::INFINITY,
+                zmin: f64::INFINITY,
+                xmax: f64::NEG_INFINITY,
+                ymax: f64::NEG_INFINITY,
+                zmax: f64::NEG_INFINITY,
+            },
+            |a, b| Acc {
+                mass: a.mass + b.mass,
+                vol: a.vol + b.vol,
+                sum_nh: a.sum_nh + b.sum_nh,
+                sum_t: a.sum_t + b.sum_t,
+                sum_z: a.sum_z + b.sum_z,
+                sum_b: a.sum_b + b.sum_b,
+                sum_vr: a.sum_vr + b.sum_vr,
+                xmin: a.xmin.min(b.xmin),
+                ymin: a.ymin.min(b.ymin),
+                zmin: a.zmin.min(b.zmin),
+                xmax: a.xmax.max(b.xmax),
+                ymax: a.ymax.max(b.ymax),
+                zmax: a.zmax.max(b.zmax),
+            },
+        );
+
+    let mut nh_vals: Vec<f64> = Vec::with_capacity(cell_count);
+    let mut t_vals: Vec<f64> = Vec::with_capacity(cell_count);
+    let mut z_vals: Vec<f64> = Vec::with_capacity(cell_count);
+    let mut b_vals: Vec<f64> = Vec::with_capacity(cell_count);
+    let mut vr_vals: Vec<f64> = Vec::with_capacity(cell_count);
+
+    for &i in &selected_indices {
+        nh_vals.push((snap.nh_cm3[i] as f64).max(1e-12).log10());
+        t_vals.push((snap.temp_k[i] as f64).max(10.0).log10());
+        z_vals.push((snap.metallicity_zsun[i] as f64).max(1e-6).log10());
+        b_vals.push(snap.b_mag_ug(i));
+        let dx = snap.x_kpc[i] as f64 - cx;
+        let dy = snap.y_kpc[i] as f64 - cy;
+        let dz = snap.z_kpc[i] as f64 - cz;
+        let r = (dx * dx + dy * dy + dz * dz).sqrt();
+        let vr = if r > 1e-9 {
+            (snap.vx_kms[i] as f64 * dx
+                + snap.vy_kms[i] as f64 * dy
+                + snap.vz_kms[i] as f64 * dz)
+                / r
+        } else {
+            0.0
+        };
+        vr_vals.push(vr);
+    }
+
+    let inv_cnt = 1.0 / (cell_count as f64);
+    let bbox_kpc = if acc.xmin.is_finite() {
+        Some([acc.xmin, acc.ymin, acc.zmin, acc.xmax, acc.ymax, acc.zmax])
+    } else {
+        None
+    };
+
+    SubsetSummary {
+        cell_count,
+        total_cells: n,
+        cell_fraction: cell_count as f64 / n as f64,
+        mass_fraction: if total_mass > 0.0 {
+            (acc.mass / total_mass).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        volume_fraction: if total_vol > 0.0 {
+            (acc.vol / total_vol).clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        total_mass_msun: acc.mass,
+        total_volume_kpc3: acc.vol,
+        mean_log10_nh: Some(acc.sum_nh * inv_cnt),
+        median_log10_nh: median_sorted(&mut nh_vals),
+        mean_log10_t: Some(acc.sum_t * inv_cnt),
+        median_log10_t: median_sorted(&mut t_vals),
+        mean_log10_z: Some(acc.sum_z * inv_cnt),
+        median_log10_z: median_sorted(&mut z_vals),
+        mean_b_mag_ug: Some(acc.sum_b * inv_cnt),
+        median_b_mag_ug: median_sorted(&mut b_vals),
+        mean_v_r_kms: Some(acc.sum_vr * inv_cnt),
+        median_v_r_kms: median_sorted(&mut vr_vals),
+        bbox_kpc,
+    }
+}
+
+/// Build a deterministic representative LOS chord through `snap` when no explicit LOS parcels are provided.
+fn synthesize_reference_los(snap: &GasSnapshot) -> Vec<LosParcelInput> {
+    let n = snap.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let cx = snap.meta.center_kpc[0];
+    let cy = snap.meta.center_kpc[1];
+    let cz = snap.meta.center_kpc[2];
+    let hw = (snap.meta.box_size_kpc * 0.5).max(1.0);
+    let target_b = (snap.meta.rvir_kpc * 0.25).clamp(1.0, hw * 0.7);
+    let tube_r = (hw * 0.14).max(2.0);
+    let tube_r2 = tube_r * tube_r;
+
+    let mut hits: Vec<(f64, usize)> = Vec::new();
+    for i in 0..n {
+        let dx = snap.x_kpc[i] as f64 - cx - target_b;
+        let dy = snap.y_kpc[i] as f64 - cy;
+        if dx * dx + dy * dy <= tube_r2 {
+            hits.push((snap.z_kpc[i] as f64 - cz, i));
+        }
+    }
+    if hits.is_empty() {
+        let step = (n / 128).max(1);
+        for i in (0..n).step_by(step).take(128) {
+            hits.push((snap.z_kpc[i] as f64 - cz, i));
+        }
+    }
+    hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if hits.len() > 160 {
+        let step = hits.len() as f64 / 160.0;
+        let mut thinned = Vec::with_capacity(160);
+        for k in 0..160 {
+            thinned.push(hits[(k as f64 * step) as usize]);
+        }
+        hits = thinned;
+    }
+
+    let dl_default = (2.0 * hw) / (hits.len().max(1) as f64);
+    hits.into_iter()
+        .map(|(_, i)| LosParcelInput {
+            log_nh: (snap.nh_cm3[i] as f64).max(1e-12).log10(),
+            log_t: (snap.temp_k[i] as f64).max(10.0).log10(),
+            log_z: (snap.metallicity_zsun[i] as f64).max(1e-6).log10(),
+            dl_kpc: dl_default,
+            v_los_kms: snap.vz_kms[i] as f64,
+            v_r_kms: SelectionField::VrKms.evaluate_cell(snap, i),
+            b_mag_ug: snap.b_mag_ug(i),
+            radius_kpc: SelectionField::RadiusKpc.evaluate_cell(snap, i),
+        })
+        .collect()
+}
+
+/// Evaluate stacked GlueViz-style subsets on `snap` (and optional active LOS parcels) in `rayon`-parallel FP64.
+pub fn evaluate_subsets(
+    snap: &GasSnapshot,
+    subsets: &[SubsetSpec],
+    active_los_opt: Option<&[LosParcelInput]>,
+) -> SubsetEvalResult {
+    let n = snap.len();
+
+    // Total mass and volume of the entire snapshot (for exact conservation f_M + f_M(!S) == 1.0)
+    let (total_mass, total_vol) = (0..n)
+        .into_par_iter()
+        .map(|i| {
+            let m = (snap.mass_msun[i] as f64).max(0.0);
+            let v = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+            (m, v)
+        })
+        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+
+    let mut per_subset: Vec<PerSubsetSummary> = Vec::with_capacity(subsets.len());
+    let mut combined_opt: Option<Vec<bool>> = None;
+
+    for spec in subsets {
+        let local_mask = evaluate_single_subset_cells(snap, spec);
+        let display_mask = if spec.enabled && spec.combine_op == SubsetOp::Invert && !spec.predicates.is_empty() && combined_opt.is_none() {
+            invert_mask(&local_mask)
+        } else {
+            local_mask.clone()
+        };
+        let summary = summarize_mask(snap, &display_mask, total_mass, total_vol);
+        per_subset.push(PerSubsetSummary {
+            id: spec.id.clone(),
+            name: spec.name.clone(),
+            color: spec.color.clone(),
+            combine_op: spec.combine_op,
+            enabled: spec.enabled,
+            summary,
+        });
+        if spec.enabled {
+            let next = stack_mask(
+                combined_opt.as_deref(),
+                &local_mask,
+                spec.combine_op,
+                !spec.predicates.is_empty(),
+            );
+            combined_opt = Some(next);
+        }
+    }
+
+    let selected_mask = combined_opt.unwrap_or_else(|| vec![false; n]);
+    let combined = summarize_mask(snap, &selected_mask, total_mass, total_vol);
+
+    // Evaluate subset-isolated column densities across all 16 ions on active LOS (or representative chord)
+    let synth_los;
+    let los_parcels: &[LosParcelInput] = match active_los_opt {
+        Some(p) if !p.is_empty() => p,
+        _ => {
+            synth_los = synthesize_reference_los(snap);
+            &synth_los
+        }
+    };
+
+    let z_red = snap.meta.redshift;
+    let mut los_acc: Option<Vec<bool>> = None;
+    for spec in subsets {
+        if !spec.enabled {
+            continue;
+        }
+        let local_p = evaluate_single_subset_parcels(los_parcels, spec, z_red);
+        let next = stack_mask(
+            los_acc.as_deref(),
+            &local_p,
+            spec.combine_op,
+            !spec.predicates.is_empty(),
+        );
+        los_acc = Some(next);
+    }
+    let los_mask = los_acc.unwrap_or_else(|| vec![false; los_parcels.len()]);
+
+    let mut total_cols = [0.0_f64; NUM_IONS];
+    let mut subset_cols = [0.0_f64; NUM_IONS];
+    let mut matched_los_indices = Vec::new();
+
+    for (idx, parcel) in los_parcels.iter().enumerate() {
+        let nh = 10.0_f64.powf(parcel.log_nh).max(1e-12);
+        let t = 10.0_f64.powf(parcel.log_t).max(10.0);
+        let z = 10.0_f64.powf(parcel.log_z).max(1e-6);
+        let dl_cm = parcel.dl_kpc.max(1e-6) * KPC_CM;
+        let ion_n = all_16_ion_densities(nh, t, z, z_red);
+        let matched = los_mask.get(idx).copied().unwrap_or(false);
+        if matched {
+            matched_los_indices.push(idx);
+        }
+        for k in 0..NUM_IONS {
+            let dcol = ion_n[k] * dl_cm;
+            total_cols[k] += dcol;
+            if matched {
+                subset_cols[k] += dcol;
+            }
+        }
+    }
+
+    let ion_contributions: Vec<IonColumnContribution> = ALL_IONS
+        .iter()
+        .enumerate()
+        .map(|(k, &ion)| {
+            let spec = ion.spec();
+            let tot = total_cols[k];
+            let sub = subset_cols[k];
+            let frac = if tot > 0.0 {
+                (sub / tot).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            IonColumnContribution {
+                ion: spec.name.to_string(),
+                label: spec.label.to_string(),
+                subset_log_n: if sub > 0.0 { sub.log10() } else { 0.0 },
+                total_log_n: if tot > 0.0 { tot.log10() } else { 0.0 },
+                contribution_frac: frac,
+            }
+        })
+        .collect();
+
+    // Uniformly subsampled 3D preview cloud (up to 1500 points) relative to halo center [kpc]
+    let preview_cloud_xyz = extract_preview_cloud_xyz(snap, &selected_mask, 1500);
+
+    SubsetEvalResult {
+        selected_mask,
+        combined,
+        per_subset,
+        ion_contributions,
+        matched_los_indices,
+        preview_cloud_xyz,
+    }
+}
+
+fn extract_preview_cloud_xyz(
+    snap: &GasSnapshot,
+    mask: &[bool],
+    max_points: usize,
+) -> Vec<[f32; 3]> {
+    let n = snap.len();
+    if n == 0 || mask.len() != n || max_points == 0 {
+        return Vec::new();
+    }
+    let selected: Vec<usize> = (0..n).filter(|&i| mask[i]).collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let cx = snap.meta.center_kpc[0] as f32;
+    let cy = snap.meta.center_kpc[1] as f32;
+    let cz = snap.meta.center_kpc[2] as f32;
+    let stride = (selected.len() as f64 / max_points as f64).max(1.0);
+    let count = selected.len().min(max_points);
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let idx = selected[((k as f64) * stride).floor() as usize];
+        out.push([
+            snap.x_kpc[idx] - cx,
+            snap.y_kpc[idx] - cy,
+            snap.z_kpc[idx] - cz,
+        ]);
+    }
+    out
+}
+
+/// Fast `rayon`-parallel 3D `u8` GPU subset mask volume deposition (`dim` typically `64` or `128`).
+///
+/// Outputs exact WebGL2 **x-fastest** layout `index = ix + dim * (iy + dim * iz)` with each voxel
+/// encoding the local occupancy fraction (`0..=255`, with any non-zero selected voxel `>= 1`).
+pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> SubsetMaskVolume {
+    let d = if dim >= 96 { 128 } else if dim <= 64 { dim.clamp(16, 64) } else { 64 };
+    let total_vox = d * d * d;
+    let cx = snap.meta.center_kpc[0];
+    let cy = snap.meta.center_kpc[1];
+    let cz = snap.meta.center_kpc[2];
+    let half_w = (snap.meta.box_size_kpc * 0.5).max(1e-3);
+    let inv_span = (d as f64) / (2.0 * half_w);
+
+    let n = snap.len().min(mask.len());
+    if n == 0 {
+        return SubsetMaskVolume {
+            dim: d,
+            half_width_kpc: half_w,
+            center_kpc: snap.meta.center_kpc,
+            selected_voxels: 0,
+            data: vec![0u8; total_vox],
+        };
+    }
+
+    let chunk_size = (n / rayon::current_num_threads().max(1)).clamp(2048, 32_768);
+    let (sel_grid, tot_grid) = (0..n)
+        .into_par_iter()
+        .chunks(chunk_size)
+        .map(|chunk| {
+            let mut sel = vec![0.0_f32; total_vox];
+            let mut tot = vec![0.0_f32; total_vox];
+            let d_isize = d as isize;
+            let d2 = d * d;
+
+            for i in chunk {
+                let gx = (snap.x_kpc[i] as f64 - cx + half_w) * inv_span;
+                let gy = (snap.y_kpc[i] as f64 - cy + half_w) * inv_span;
+                let gz = (snap.z_kpc[i] as f64 - cz + half_w) * inv_span;
+                if gx < 0.0 || gx >= d as f64 || gy < 0.0 || gy >= d as f64 || gz < 0.0 || gz >= d as f64 {
+                    continue;
+                }
+                let ix = gx as isize;
+                let iy = gy as isize;
+                let iz = gz as isize;
+                let is_sel = mask[i];
+                let r_vox = ((snap.hsml_kpc[i] as f64) * inv_span * 0.5).round() as isize;
+                let rad = r_vox.clamp(0, 1);
+
+                if rad == 0 {
+                    let idx = (ix as usize) + d * (iy as usize) + d2 * (iz as usize);
+                    tot[idx] += 1.0;
+                    if is_sel {
+                        sel[idx] += 1.0;
+                    }
+                } else {
+                    let x0 = (ix - rad).max(0);
+                    let x1 = (ix + rad).min(d_isize - 1);
+                    let y0 = (iy - rad).max(0);
+                    let y1 = (iy + rad).min(d_isize - 1);
+                    let z0 = (iz - rad).max(0);
+                    let z1 = (iz + rad).min(d_isize - 1);
+                    for zz in z0..=z1 {
+                        let dz = (zz - iz) as f32;
+                        let z_off = (zz as usize) * d2;
+                        for yy in y0..=y1 {
+                            let dy = (yy - iy) as f32;
+                            let yz_off = z_off + (yy as usize) * d;
+                            for xx in x0..=x1 {
+                                let dx = (xx - ix) as f32;
+                                let w = 1.0 / (1.0 + dx * dx + dy * dy + dz * dz);
+                                let idx = yz_off + (xx as usize);
+                                tot[idx] += w;
+                                if is_sel {
+                                    sel[idx] += w;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (sel, tot)
+        })
+        .reduce(
+            || (vec![0.0_f32; total_vox], vec![0.0_f32; total_vox]),
+            |(mut sa, mut ta), (sb, tb)| {
+                for idx in 0..total_vox {
+                    sa[idx] += sb[idx];
+                    ta[idx] += tb[idx];
+                }
+                (sa, ta)
+            },
+        );
+
+    let mut data = vec![0u8; total_vox];
+    let mut selected_voxels = 0usize;
+    for idx in 0..total_vox {
+        let s = sel_grid[idx];
+        if s > 0.0 {
+            let t = tot_grid[idx].max(s);
+            let frac = (s / t).clamp(0.0, 1.0);
+            let q = ((frac * 255.0).round() as u8).max(1);
+            data[idx] = q;
+            selected_voxels += 1;
+        }
+    }
+
+    SubsetMaskVolume {
+        dim: d,
+        half_width_kpc: half_w,
+        center_kpc: snap.meta.center_kpc,
+        selected_voxels,
+        data,
+    }
+}
+
+/// Export selected cells as RFC-4180 CSV with full physical & derived thermodynamic columns.
+pub fn export_subset_csv(snap: &GasSnapshot, mask: &[bool], max_rows: usize) -> String {
+    let mut out = String::from(
+        "cell_index,x_kpc,y_kpc,z_kpc,radius_kpc,log10_nh,log10_t,log10_z,v_r_kms,v_los_kms,b_mag_ug,log10_pth,log10_entropy_k,mach,mass_msun\n",
+    );
+    let n = snap.len().min(mask.len());
+    let limit = max_rows.max(1);
+    let mut written = 0usize;
+    for (i, &sel) in mask.iter().enumerate().take(n) {
+        if !sel {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "{},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.5},{:.4},{:.4},{:.5},{:.5},{:.5},{:.4},{:.5e}",
+            i,
+            snap.x_kpc[i],
+            snap.y_kpc[i],
+            snap.z_kpc[i],
+            SelectionField::RadiusKpc.evaluate_cell(snap, i),
+            SelectionField::Log10Nh.evaluate_cell(snap, i),
+            SelectionField::Log10T.evaluate_cell(snap, i),
+            SelectionField::Log10Z.evaluate_cell(snap, i),
+            SelectionField::VrKms.evaluate_cell(snap, i),
+            SelectionField::VlosKms.evaluate_cell(snap, i),
+            SelectionField::BMagUg.evaluate_cell(snap, i),
+            SelectionField::Log10Pth.evaluate_cell(snap, i),
+            SelectionField::Log10EntropyK.evaluate_cell(snap, i),
+            SelectionField::Mach.evaluate_cell(snap, i),
+            snap.mass_msun[i],
+        );
+        written += 1;
+        if written >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// Export selected subset KPIs, ion contributions, and sampled cell rows as structured JSON.
+pub fn export_subset_json(
+    snap: &GasSnapshot,
+    eval: &SubsetEvalResult,
+    source_label: &str,
+    max_rows: usize,
+) -> serde_json::Value {
+    let n = snap.len().min(eval.selected_mask.len());
+    let limit = max_rows.max(1);
+    let mut rows = Vec::new();
+    for (i, &sel) in eval.selected_mask.iter().enumerate().take(n) {
+        if !sel {
+            continue;
+        }
+        rows.push(serde_json::json!({
+            "cell_index": i,
+            "x_kpc": snap.x_kpc[i],
+            "y_kpc": snap.y_kpc[i],
+            "z_kpc": snap.z_kpc[i],
+            "radius_kpc": SelectionField::RadiusKpc.evaluate_cell(snap, i),
+            "log10_nh": SelectionField::Log10Nh.evaluate_cell(snap, i),
+            "log10_t": SelectionField::Log10T.evaluate_cell(snap, i),
+            "log10_z": SelectionField::Log10Z.evaluate_cell(snap, i),
+            "v_r_kms": SelectionField::VrKms.evaluate_cell(snap, i),
+            "v_los_kms": SelectionField::VlosKms.evaluate_cell(snap, i),
+            "b_mag_ug": SelectionField::BMagUg.evaluate_cell(snap, i),
+            "log10_pth": SelectionField::Log10Pth.evaluate_cell(snap, i),
+            "log10_entropy_k": SelectionField::Log10EntropyK.evaluate_cell(snap, i),
+            "mach": SelectionField::Mach.evaluate_cell(snap, i),
+            "mass_msun": snap.mass_msun[i],
+        }));
+        if rows.len() >= limit {
+            break;
+        }
+    }
+    serde_json::json!({
+        "source": source_label,
+        "snapshot_name": snap.meta.name,
+        "combined": eval.combined,
+        "per_subset": eval.per_subset,
+        "ion_contributions": eval.ion_contributions,
+        "matched_los_indices": eval.matched_los_indices,
+        "rows_exported": rows.len(),
+        "cells": rows,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{SimFormat, SnapshotMeta};
+
+    fn make_test_snapshot() -> GasSnapshot {
+        // 8 cells spanning distinct phase-space & radial regimes with non-uniform masses
+        GasSnapshot {
+            meta: SnapshotMeta {
+                name: "test-selection-halo".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: 8,
+                redshift: 0.0,
+                box_size_kpc: 200.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+            },
+            x_kpc: vec![-50.0, -20.0, -5.0, 5.0, 20.0, 45.0, 60.0, 80.0],
+            y_kpc: vec![0.0, 10.0, 0.0, 0.0, -10.0, 15.0, -25.0, 30.0],
+            z_kpc: vec![0.0, 0.0, 5.0, -5.0, 15.0, -20.0, 35.0, -40.0],
+            vx_kms: vec![-80.0, -40.0, 20.0, 120.0, 200.0, 310.0, -150.0, 40.0],
+            vy_kms: vec![0.0, 10.0, 0.0, 0.0, -50.0, 40.0, 20.0, 15.0],
+            vz_kms: vec![-30.0, 10.0, 50.0, -90.0, 120.0, -180.0, 60.0, -10.0],
+            // log10_nh: [-1, -2, -3, -3.5, -4, -4.5, -5, -5.5]
+            nh_cm3: vec![1e-1, 1e-2, 1e-3, 3.162e-4, 1e-4, 3.162e-5, 1e-5, 3.162e-6],
+            // log10_t: [3.8, 4.1, 4.7, 5.3, 5.5, 6.1, 6.6, 7.0]
+            temp_k: vec![6.31e3, 1.26e4, 5.01e4, 2.0e5, 3.16e5, 1.26e6, 3.98e6, 1.0e7],
+            metallicity_zsun: vec![1.5, 0.8, 0.5, 0.4, 0.3, 0.25, 0.2, 0.1],
+            hsml_kpc: vec![1.0, 2.0, 4.0, 6.0, 8.0, 12.0, 16.0, 20.0],
+            mass_msun: vec![1e6, 2e6, 1.5e6, 1.2e6, 3e6, 2.5e6, 4e6, 5e6],
+            x_hi: vec![0.9, 0.2, 1e-3, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9],
+            bx_ug: vec![4.0, 2.0, 1.0, 0.8, 0.5, 0.3, 0.2, 0.1],
+            by_ug: vec![3.0, 0.0, 0.0, 0.6, 0.0, 0.4, 0.0, 0.0],
+            bz_ug: vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+        }
+    }
+
+    #[test]
+    fn test_point_in_polygon_convex_concave_and_boundary() {
+        // Convex square [0, 2] x [0, 2]
+        let sq = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+        assert!(point_in_polygon_2d(1.0, 1.0, &sq));
+        assert!(point_in_polygon_2d(0.0, 1.0, &sq), "left boundary should be included");
+        assert!(point_in_polygon_2d(2.0, 2.0, &sq), "vertex should be included");
+        assert!(!point_in_polygon_2d(2.01, 1.0, &sq));
+        assert!(!point_in_polygon_2d(-0.1, 0.5, &sq));
+
+        // Concave L-shape: [0,3]x[0,3] minus top-right [1,3]x[1,3]
+        let l_shape = [
+            [0.0, 0.0],
+            [3.0, 0.0],
+            [3.0, 1.0],
+            [1.0, 1.0],
+            [1.0, 3.0],
+            [0.0, 3.0],
+        ];
+        assert!(point_in_polygon_2d(0.5, 0.5, &l_shape), "lower-left arm");
+        assert!(point_in_polygon_2d(2.5, 0.5, &l_shape), "lower-right arm");
+        assert!(point_in_polygon_2d(0.5, 2.5, &l_shape), "upper-left arm");
+        assert!(point_in_polygon_2d(1.0, 1.0, &l_shape), "concave reflex vertex");
+        assert!(point_in_polygon_2d(1.0, 2.0, &l_shape), "inner vertical edge");
+        assert!(!point_in_polygon_2d(2.0, 2.0, &l_shape), "concave cutout must be outside");
+        assert!(!point_in_polygon_2d(1.5, 2.5, &l_shape), "concave cutout must be outside");
+    }
+
+    #[test]
+    fn test_box2d_range1d_and_boolean_algebra_de_morgan_laws() {
+        let snap = make_test_snapshot();
+
+        // Subset A: Box2D in (log10_nh, log10_t) capturing cells 1, 2, 3, 4 (log_nh in [-4.1, -1.9], log_t in [4.0, 5.6])
+        let pred_a = SelectionPredicate::Box2D {
+            x_field: SelectionField::Log10Nh,
+            y_field: SelectionField::Log10T,
+            x_min: -4.1,
+            x_max: -1.9,
+            y_min: 4.0,
+            y_max: 5.6,
+        };
+        // Subset B: Range1D on log10_t in [5.0, 6.7] capturing cells 3, 4, 5, 6
+        let pred_b = SelectionPredicate::Range1D {
+            field: SelectionField::Log10T,
+            min: 5.0,
+            max: 6.7,
+        };
+
+        let spec_a = SubsetSpec {
+            id: "a".into(),
+            name: "A".into(),
+            color: "#38bdf8".into(),
+            predicates: vec![pred_a.clone()],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let spec_b_union = SubsetSpec {
+            id: "b".into(),
+            name: "B".into(),
+            color: "#f59e0b".into(),
+            predicates: vec![pred_b.clone()],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let spec_b_inter = SubsetSpec {
+            combine_op: SubsetOp::Intersect,
+            ..spec_b_union.clone()
+        };
+        let spec_b_sub = SubsetSpec {
+            combine_op: SubsetOp::Subtract,
+            ..spec_b_union.clone()
+        };
+        let spec_invert_stack = SubsetSpec {
+            id: "inv".into(),
+            name: "Invert".into(),
+            color: "#f43f5e".into(),
+            predicates: vec![],
+            combine_op: SubsetOp::Invert,
+            enabled: true,
+        };
+
+        let res_a = evaluate_subsets(&snap, std::slice::from_ref(&spec_a), None);
+        let res_b = evaluate_subsets(&snap, std::slice::from_ref(&spec_b_union), None);
+        assert_eq!(res_a.combined.cell_count, 4); // indices 1,2,3,4
+        assert_eq!(res_b.combined.cell_count, 4); // indices 3,4,5,6
+
+        // Union: {1,2,3,4} U {3,4,5,6} = {1,2,3,4,5,6} -> 6
+        let res_union = evaluate_subsets(&snap, &[spec_a.clone(), spec_b_union.clone()], None);
+        assert_eq!(res_union.combined.cell_count, 6);
+
+        // Intersect: {1,2,3,4} ∩ {3,4,5,6} = {3,4} -> 2
+        let res_inter = evaluate_subsets(&snap, &[spec_a.clone(), spec_b_inter.clone()], None);
+        assert_eq!(res_inter.combined.cell_count, 2);
+
+        // Inclusion-Exclusion: |A U B| = |A| + |B| - |A ∩ B|
+        assert_eq!(
+            res_union.combined.cell_count,
+            res_a.combined.cell_count + res_b.combined.cell_count - res_inter.combined.cell_count
+        );
+
+        // Subtract: A \ B = {1,2} -> 2
+        let res_sub = evaluate_subsets(&snap, &[spec_a.clone(), spec_b_sub.clone()], None);
+        assert_eq!(res_sub.combined.cell_count, 2);
+        assert_eq!(
+            res_sub.combined.cell_count + res_inter.combined.cell_count,
+            res_a.combined.cell_count
+        );
+
+        // De Morgan Law #1: ¬(A ∪ B) == (¬A) ∩ (¬B)
+        let not_a_union_b = evaluate_subsets(
+            &snap,
+            &[spec_a.clone(), spec_b_union.clone(), spec_invert_stack.clone()],
+            None,
+        );
+        let spec_not_a = SubsetSpec {
+            combine_op: SubsetOp::Invert,
+            ..spec_a.clone()
+        };
+        let not_a_inter_not_b = evaluate_subsets(
+            &snap,
+            &[spec_not_a.clone(), spec_b_sub.clone()],
+            None,
+        );
+        assert_eq!(not_a_union_b.selected_mask, not_a_inter_not_b.selected_mask);
+        assert_eq!(not_a_union_b.combined.cell_count, 2); // indices 0, 7
+
+        // De Morgan Law #2: ¬(A ∩ B) == (¬A) ∪ (¬B)
+        let not_a_inter_b = evaluate_subsets(
+            &snap,
+            &[spec_a.clone(), spec_b_inter.clone(), spec_invert_stack.clone()],
+            None,
+        );
+        let mask_not_a = invert_mask(&res_a.selected_mask);
+        let mask_not_b = invert_mask(&res_b.selected_mask);
+        let not_a_union_not_b = combine_masks(&mask_not_a, &mask_not_b, SubsetOp::Union);
+        assert_eq!(not_a_inter_b.selected_mask, not_a_union_not_b);
+        assert_eq!(not_a_inter_b.combined.cell_count, 6);
+    }
+
+    #[test]
+    fn test_mass_and_volume_fraction_conservation() {
+        let snap = GasSnapshot::generate_synthetic_cgm(4_000, 42);
+        let warm_hot_pred = SelectionPredicate::Box2D {
+            x_field: SelectionField::Log10Nh,
+            y_field: SelectionField::Log10T,
+            x_min: -5.5,
+            x_max: -2.0,
+            y_min: 4.7,
+            y_max: 6.2,
+        };
+        let s_pos = SubsetSpec {
+            id: "wh".into(),
+            name: "Warm-Hot".into(),
+            color: "#f59e0b".into(),
+            predicates: vec![warm_hot_pred.clone()],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let s_neg = SubsetSpec {
+            id: "not-wh".into(),
+            name: "Complement".into(),
+            color: "#38bdf8".into(),
+            predicates: vec![warm_hot_pred],
+            combine_op: SubsetOp::Invert,
+            enabled: true,
+        };
+        let r_pos = evaluate_subsets(&snap, &[s_pos], None);
+        let r_neg = evaluate_subsets(&snap, &[s_neg], None);
+
+        assert_eq!(r_pos.combined.cell_count + r_neg.combined.cell_count, snap.len());
+        assert!(
+            (r_pos.combined.mass_fraction + r_neg.combined.mass_fraction - 1.0).abs() < 1e-12,
+            "f_M(S) + f_M(!S) must equal 1.0 exactly"
+        );
+        assert!(
+            (r_pos.combined.volume_fraction + r_neg.combined.volume_fraction - 1.0).abs() < 1e-12,
+            "f_V(S) + f_V(!S) must equal 1.0 exactly"
+        );
+    }
+
+    #[test]
+    fn test_subset_isolated_ion_column_density_summation() {
+        let snap = make_test_snapshot();
+        // Create 4 LOS parcels: 2 cool (logT ~ 4.1) and 2 warm-hot O VI (logT ~ 5.45)
+        let parcels = vec![
+            LosParcelInput {
+                log_nh: -2.0,
+                log_t: 4.1,
+                log_z: -0.3,
+                dl_kpc: 5.0,
+                v_los_kms: -40.0,
+                v_r_kms: -40.0,
+                b_mag_ug: 1.0,
+                radius_kpc: 30.0,
+            },
+            LosParcelInput {
+                log_nh: -2.3,
+                log_t: 4.2,
+                log_z: -0.3,
+                dl_kpc: 6.0,
+                v_los_kms: -20.0,
+                v_r_kms: -20.0,
+                b_mag_ug: 0.8,
+                radius_kpc: 45.0,
+            },
+            LosParcelInput {
+                log_nh: -4.0,
+                log_t: 5.45,
+                log_z: -0.3,
+                dl_kpc: 25.0,
+                v_los_kms: 80.0,
+                v_r_kms: 80.0,
+                b_mag_ug: 0.4,
+                radius_kpc: 80.0,
+            },
+            LosParcelInput {
+                log_nh: -4.2,
+                log_t: 5.5,
+                log_z: -0.3,
+                dl_kpc: 30.0,
+                v_los_kms: 110.0,
+                v_r_kms: 110.0,
+                b_mag_ug: 0.3,
+                radius_kpc: 110.0,
+            },
+        ];
+
+        let warm_hot = SubsetSpec {
+            id: "wh".into(),
+            name: "Warm-Hot O VI".into(),
+            color: "#f59e0b".into(),
+            predicates: vec![SelectionPredicate::Range1D {
+                field: SelectionField::Log10T,
+                min: 5.0,
+                max: 6.0,
+            }],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let cool = SubsetSpec {
+            id: "cool".into(),
+            name: "Cool".into(),
+            color: "#38bdf8".into(),
+            predicates: vec![SelectionPredicate::Range1D {
+                field: SelectionField::Log10T,
+                min: 3.5,
+                max: 4.99,
+            }],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+
+        let r_wh = evaluate_subsets(&snap, &[warm_hot], Some(&parcels));
+        let r_cool = evaluate_subsets(&snap, &[cool], Some(&parcels));
+
+        assert_eq!(r_wh.matched_los_indices, vec![2, 3]);
+        assert_eq!(r_cool.matched_los_indices, vec![0, 1]);
+        assert_eq!(r_wh.ion_contributions.len(), NUM_IONS);
+
+        // For every ion, linear sum of disjoint partitions equals total column (contribution_frac sums to 1.0)
+        for (a, b) in r_wh.ion_contributions.iter().zip(r_cool.ion_contributions.iter()) {
+            if a.total_log_n > 0.0 {
+                assert!(
+                    (a.contribution_frac + b.contribution_frac - 1.0).abs() < 1e-10,
+                    "ion {} fractions must sum to 1.0: {} + {}",
+                    a.ion,
+                    a.contribution_frac,
+                    b.contribution_frac
+                );
+            }
+        }
+        // Warm-hot subset must dominate O VI (> 90%) while cool subset dominates Mg II (> 90%)
+        let ovi_wh = r_wh.ion_contributions.iter().find(|c| c.ion == "OVI").unwrap();
+        let mgii_cool = r_cool.ion_contributions.iter().find(|c| c.ion == "MgII").unwrap();
+        assert!(ovi_wh.contribution_frac > 0.90, "Warm-Hot must dominate O VI: {}", ovi_wh.contribution_frac);
+        assert!(mgii_cool.contribution_frac > 0.90, "Cool must dominate Mg II: {}", mgii_cool.contribution_frac);
+    }
+
+    #[test]
+    fn test_64_cubed_u8_mask_voxelization_and_exports() {
+        let snap = GasSnapshot::generate_synthetic_cgm(8_000, 42);
+        let spec = SubsetSpec {
+            id: "hot".into(),
+            name: "Warm-Hot".into(),
+            color: "#f59e0b".into(),
+            predicates: vec![SelectionPredicate::Range1D {
+                field: SelectionField::Log10T,
+                min: 5.0,
+                max: 7.5,
+            }],
+            combine_op: SubsetOp::Union,
+            enabled: true,
+        };
+        let eval = evaluate_subsets(&snap, &[spec], None);
+        assert!(eval.combined.cell_count > 0);
+
+        let vol = voxelize_subset_mask(&snap, &eval.selected_mask, 64);
+        assert_eq!(vol.dim, 64);
+        assert_eq!(vol.data.len(), 64 * 64 * 64);
+        assert!(vol.selected_voxels > 0);
+        assert!(vol.data.iter().any(|&v| v > 0));
+
+        let csv = export_subset_csv(&snap, &eval.selected_mask, 25);
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 26); // header + 25 rows
+        assert!(lines[0].starts_with("cell_index,x_kpc,y_kpc,z_kpc"));
+
+        let js = export_subset_json(&snap, &eval, "test-source", 10);
+        assert_eq!(js["rows_exported"].as_u64().unwrap(), 10);
+        assert_eq!(js["source"].as_str().unwrap(), "test-source");
+    }
+}
