@@ -6,6 +6,7 @@ import {
   formatPhysicalLength,
   getPhysicalRayBounds,
   resolveHostedBaseUrl,
+  runObsCrossmatch,
   toServerAssetUrl,
   unitToKpcFactor,
   type AzimuthalBin,
@@ -13,6 +14,9 @@ import {
   type HostedCatalog,
   type HostedSightlineEntry,
   type HostedSightlineMeta,
+  type ObsCrossmatchResult,
+  type ObsPoint,
+  type ObsSurvey,
 } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { lut } from '../engine/colormaps';
@@ -46,6 +50,15 @@ import type {
 } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
+import {
+  ObsOverlayPicker,
+  drawObsEnvelopeBand,
+  drawObsPoints,
+  formatObsPointTooltip,
+  getObsDrawPalette,
+  renderScorecardIntoElement,
+  type ObsScreenHit,
+} from './ObsOverlayPicker';
 import { RadialProfilesPanel } from './RadialProfilesPanel';
 
 export interface AnalysisIonOption {
@@ -239,53 +252,60 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 660px) {
       .analysis-root .analysis-toolbar {
-        padding: 4px 8px;
+        padding: 4px 6px;
         gap: 4px;
       }
       .analysis-root .analysis-toolbar-row {
-        gap: 4px 5px;
+        gap: 3px 4px;
         overflow: hidden;
       }
       .analysis-root .analysis-toolbar-group {
-        gap: 4px;
+        gap: 3px;
       }
       .analysis-root .analysis-toolbar .segmented {
-        height: 23px;
+        height: 22px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
-        height: 17px;
-        padding: 0 5px;
-        font-size: 10.5px;
+        height: 16px;
+        padding: 0 3.5px;
+        font-size: 9.5px;
       }
       .analysis-root .analysis-field {
-        gap: 3px;
-        font-size: 11px;
+        gap: 2.5px;
+        font-size: 10px;
       }
       .analysis-root .analysis-select {
-        height: 23px;
-        max-width: 82px;
-        padding: 0 4px;
-        font-size: 11px;
+        height: 22px;
+        max-width: 68px;
+        padding: 0 3px;
+        font-size: 10px;
       }
       .analysis-root .analysis-cloudy-model {
-        max-width: 96px;
-        padding: 0 16px 0 5px;
-        font-size: 10.5px;
+        max-width: 74px;
+        padding: 0 12px 0 3.5px;
+        font-size: 9.5px;
       }
       .analysis-root .analysis-chip {
-        height: 23px;
+        height: 22px;
+        padding: 0 4.5px;
+        font-size: 9.5px;
+        gap: 2.5px;
+      }
+      .analysis-root button.obs-picker-btn {
+        height: 22px;
         padding: 0 5px;
-        font-size: 10.5px;
+        font-size: 10px;
+        box-sizing: border-box;
       }
       .analysis-root [data-slot="fc-thresh-slider"] {
-        width: 48px !important;
+        width: 46px !important;
       }
       .analysis-root [data-slot="fc-thresh-val"] {
         min-width: 24px !important;
-        font-size: 11px;
+        font-size: 10.5px;
       }
       .analysis-root [data-slot="ray-count"] {
-        font-size: 11px;
+        font-size: 10.5px;
       }
     }
     @media (max-width: 1180px) {
@@ -310,23 +330,31 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 500px) {
       .analysis-root .analysis-toolbar {
-        padding: 4px 6px;
+        padding: 4px 5px;
       }
       .analysis-root .analysis-toolbar-row {
-        gap: 3px 4px;
+        gap: 2px 3px;
       }
       .analysis-root .analysis-toolbar-group {
-        gap: 3px;
+        gap: 2.5px;
       }
       .analysis-root .analysis-toolbar .segmented-btn {
-        padding: 0 3.5px;
-        font-size: 10px;
+        padding: 0 3px;
+        font-size: 9.5px;
         letter-spacing: -0.02em;
       }
       .analysis-root .analysis-chip {
-        padding: 0 4px;
-        font-size: 10px;
+        padding: 0 3.5px;
+        font-size: 9.5px;
         gap: 2px;
+      }
+      .analysis-root button.obs-picker-btn {
+        padding: 0 4px;
+        font-size: 9.5px;
+      }
+      .analysis-root .analysis-cloudy-model {
+        max-width: 68px;
+        font-size: 9.5px;
       }
       .analysis-root [data-compare-pin] span {
         display: none;
@@ -334,9 +362,23 @@ function ensureAnalysisStyles(): void {
     }
     @container (max-width: 440px) {
       .analysis-root .analysis-toolbar .segmented-btn {
+        padding: 0 2px;
+        font-size: 8.5px;
+        letter-spacing: -0.03em;
+      }
+      .analysis-root .analysis-select {
+        max-width: 52px;
+        font-size: 9px;
+        padding: 0 2px;
+      }
+      .analysis-root .analysis-chip,
+      .analysis-root button.obs-picker-btn {
         padding: 0 3px;
-        font-size: 9.5px;
-        letter-spacing: -0.02em;
+        font-size: 8.5px;
+        gap: 2px;
+      }
+      .analysis-root .analysis-cloudy-model {
+        display: none !important;
       }
       .analysis-root [data-action="export-png"] span {
         display: none;
@@ -2086,6 +2128,17 @@ export class AnalysisView {
   private secondaryToolbarRowEl!: HTMLElement;
   private profilesHostEl!: HTMLElement;
   private profilesPanel!: RadialProfilesPanel;
+  private obsPicker!: ObsOverlayPicker;
+  private obsScorecardEl!: HTMLElement;
+  private activeObsSurvey: ObsSurvey | null = null;
+  private activeObsSubSample: string | null = null;
+  private activeObsCrossmatch: ObsCrossmatchResult | null = null;
+  private obsCrossmatchKey: string | null = null;
+  private obsCrossmatchAbort: AbortController | null = null;
+  private obsRadialHits: ObsScreenHit[] = [];
+  private obsFcHits: ObsScreenHit[] = [];
+  private obsAzHits: ObsScreenHit[] = [];
+  private hoveredObsPoint: ObsPoint | null = null;
 
   private radialPoints: RadialSightlinePoint[] = [];
   private radialIsEstimated = false;
@@ -3012,6 +3065,7 @@ export class AnalysisView {
               <option value="c17-fg11"${this.selectedCloudyModel === 'c17-fg11' ? ' selected' : ''}>c17.03 FG11</option>
               <option value="c23-fg20"${this.selectedCloudyModel === 'c23-fg20' ? ' selected' : ''}>c23.01 FG20</option>
             </select>
+            <span data-slot="obs-picker-slot" style="display:inline-flex;align-items:center;flex-shrink:0;"></span>
 
             <div
               class="analysis-toolbar-group"
@@ -3041,7 +3095,7 @@ export class AnalysisView {
       </div>
 
       <div class="analysis-grid" data-slot="analysis-grid">
-        <section class="analysis-panel" data-panel="radial">
+        <section class="analysis-panel" data-panel="radial" style="position:relative;">
           <canvas
             class="analysis-canvas"
             data-slot="radial-canvas"
@@ -3049,6 +3103,12 @@ export class AnalysisView {
             data-chart="radial-profile"
             aria-label="Radial N_ion(b) Profile"
           ></canvas>
+          <div
+            class="obs-scorecard-pill"
+            data-slot="obs-scorecard"
+            hidden
+            style="position:absolute;right:18px;top:36px;z-index:12;"
+          ></div>
         </section>
         <section class="analysis-panel" data-panel="phase">
           <canvas
@@ -3129,6 +3189,28 @@ export class AnalysisView {
     this.profilesHostEl = this.el.querySelector('[data-slot="profiles-host"]')!;
     this.profilesPanel = new RadialProfilesPanel();
     this.profilesHostEl.appendChild(this.profilesPanel.el);
+    this.obsScorecardEl = this.el.querySelector('[data-slot="obs-scorecard"]')!;
+    this.obsPicker = new ObsOverlayPicker({
+      label: 'Obs Overlay',
+      domains: ['cgm_radial', 'cgm_covering'],
+      defaultUploadDomain: 'cgm_radial',
+      showSubsamplePills: true,
+      onChange: (sel) => {
+        this.activeObsSurvey = sel.survey;
+        this.activeObsSubSample = sel.subSample;
+        this.activeObsCrossmatch = null;
+        this.obsCrossmatchKey = null;
+        this.hoveredObsPoint = null;
+        if (!sel.survey) {
+          this.obsCrossmatchAbort?.abort();
+          renderScorecardIntoElement(this.obsScorecardEl, null);
+        } else {
+          this.refreshObsCrossmatch();
+        }
+        this.draw();
+      },
+    });
+    this.el.querySelector('[data-slot="obs-picker-slot"]')?.appendChild(this.obsPicker.btnEl);
   }
 
   private syncToolbarForMode(): void {
@@ -3167,6 +3249,14 @@ export class AnalysisView {
     this.cloudyModelSelect.style.display = isLos || isAz ? 'none' : 'inline-block';
     this.losControlsGroupEl.hidden = !isLos;
     this.losControlsGroupEl.style.display = isLos ? 'inline-flex' : 'none';
+    const showObs = isRadial || isFc || isAz;
+    this.obsPicker.btnEl.hidden = !showObs;
+    this.obsPicker.btnEl.style.display = showObs ? 'inline-flex' : 'none';
+    if (!showObs || !this.activeObsSurvey) {
+      this.obsScorecardEl.hidden = true;
+    } else {
+      this.refreshObsCrossmatch();
+    }
 
     this.radialCanvas.dataset.chart = isAz
       ? 'azimuthal-polar-map'
@@ -3303,6 +3393,7 @@ export class AnalysisView {
         }
         this.ensureCloudyLocusLoaded();
         this.ensureCloudyRatioLoaded();
+        this.refreshObsCrossmatch();
         this.draw();
       }
     });
@@ -3332,6 +3423,7 @@ export class AnalysisView {
       if (this.analysisMode === 'azimuthal') {
         this.refreshAzimuthalProfile();
       }
+      this.refreshObsCrossmatch();
       this.draw();
     });
 
@@ -3606,6 +3698,7 @@ export class AnalysisView {
           this.rebuildRadialPoints();
           this.ensureCloudyLocusLoaded();
           this.ensureCloudyRatioLoaded();
+          this.refreshObsCrossmatch();
           this.draw();
         })
         .catch(() => {
@@ -5322,6 +5415,16 @@ export class AnalysisView {
     const bMin = 0;
     const bMax = Math.max(1e-3, dataBMax * 1.05);
 
+    const obsPts = this.getActiveObsPoints('radial');
+    if (obsPts.length > 0 && this.activeObsSurvey) {
+      for (const op of obsPts) {
+        if (Number.isFinite(op.y)) {
+          if (op.y - op.y_err_lo < dataYMin) dataYMin = op.y - op.y_err_lo;
+          if (op.y + op.y_err_hi > dataYMax) dataYMax = op.y + op.y_err_hi;
+        }
+      }
+    }
+
     if (!Number.isFinite(dataYMin) || !Number.isFinite(dataYMax)) {
       dataYMin = 12.0;
       dataYMax = 16.0;
@@ -5703,6 +5806,39 @@ export class AnalysisView {
           ctx.stroke();
         }
       }
+    }
+
+    // Observational survey real-data overlay (error bars, limit arrows, 1-sigma band)
+    const activeSurvey = this.activeObsSurvey;
+    if (activeSurvey && cmpMode !== 'diff') {
+      const obsPal = getObsDrawPalette(pal.isLight, Boolean(st.colorblindSafe));
+      const obsIonKey = normalizeCloudyIonKey(this.selectedIon).toLowerCase();
+      for (const band of activeSurvey.bands) {
+        if (band.quantity.toLowerCase() !== obsIonKey) continue;
+        if (
+          this.activeObsSubSample &&
+          band.sub_sample.toLowerCase() !== this.activeObsSubSample.toLowerCase()
+        ) {
+          continue;
+        }
+        drawObsEnvelopeBand(ctx, band, mapX, mapY, obsPal, {
+          isSecondary: band.sub_sample.toLowerCase() === 'passive',
+          xTransform: (xv) => this.mapObsXToPhysB(xv, null, activeSurvey, obj, bounds.unit),
+        });
+      }
+      if (obsPts.length > 0) {
+        const hits = drawObsPoints(ctx, obsPts, activeSurvey, mapX, mapY, obsPal, {
+          xTransform: (p) => this.mapObsXToPhysB(p.x, p.x_alt ?? null, activeSurvey, obj, bounds.unit),
+          hoveredPt: isExport ? null : this.hoveredObsPoint,
+        });
+        if (!isExport) {
+          this.obsRadialHits = hits;
+        }
+      } else if (!isExport) {
+        this.obsRadialHits = [];
+      }
+    } else if (!isExport) {
+      this.obsRadialHits = [];
     }
 
     // Hover crosshair drop-lines
@@ -6851,6 +6987,22 @@ export class AnalysisView {
     }
 
     // Subtle footer hint inside plot
+    if (this.activeObsSurvey) {
+      const obsFcPts = this.getActiveObsPoints('fc');
+      const obsPal = getObsDrawPalette(pal.isLight, Boolean(st.colorblindSafe));
+      if (obsFcPts.length > 0) {
+        const hits = drawObsPoints(ctx, obsFcPts, this.activeObsSurvey, mapX, mapY, obsPal, {
+          xTransform: (p) => this.mapObsXToPhysB(p.x, p.x_alt ?? null, this.activeObsSurvey!, obj, bounds.unit),
+          hoveredPt: isExport ? null : this.hoveredObsPoint,
+        });
+        if (!isExport) this.obsFcHits = hits;
+      } else if (!isExport) {
+        this.obsFcHits = [];
+      }
+    } else if (!isExport) {
+      this.obsFcHits = [];
+    }
+
     if (!isExport && plot.w >= 280 && plot.h >= 95) {
       ctx.font = `500 11.5px ${UI_SANS}`;
       ctx.fillStyle = pal.textMuted;
@@ -9094,6 +9246,22 @@ export class AnalysisView {
     }
 
     // Active sightline gold dot on top tier
+    if (this.activeObsSurvey) {
+      const obsAzPts = this.getActiveObsPoints('azimuthal');
+      const obsPal = getObsDrawPalette(pal.isLight, Boolean(st.colorblindSafe));
+      if (obsAzPts.length > 0) {
+        const hits = drawObsPoints(ctx, obsAzPts, this.activeObsSurvey, mapX, mapYTop, obsPal, {
+          xTransform: (p) => Math.max(0, Math.min(90, p.x)),
+          hoveredPt: isExport ? null : this.hoveredObsPoint,
+        });
+        if (!isExport) this.obsAzHits = hits;
+      } else if (!isExport) {
+        this.obsAzHits = [];
+      }
+    } else if (!isExport) {
+      this.obsAzHits = [];
+    }
+
     if (activePt && Number.isFinite(activePt.logN)) {
       const ax = mapX(foldAzimuthDeg(activePt.azimuthDeg));
       const ay = mapYTop(activePt.logN);
@@ -9397,11 +9565,29 @@ export class AnalysisView {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    const obsHit = this.findNearestObsHit(this.obsAzHits, x, y, 12);
+    if (obsHit && this.azProfileCache) {
+      const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredAzBinIdx !== null;
+      this.hoveredObsPoint = obsHit.pt;
+      this.hoveredAzBinIdx = null;
+      this.phaseCanvas.style.cursor = 'help';
+      this.showTooltip(
+        this.phaseCanvas,
+        obsHit.sx,
+        obsHit.sy,
+        formatObsPointTooltip(obsHit),
+        this.azProfileCache.card,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
     const bIdx = this.findNearestAzBin(x, y);
     if (bIdx !== null && this.azProfileCache) {
       const hit = this.azProfileCache.bins[bIdx];
       const b = hit.bin;
-      const changed = this.hoveredAzBinIdx !== bIdx;
+      const changed = this.hoveredAzBinIdx !== bIdx || this.hoveredObsPoint !== null;
+      this.hoveredObsPoint = null;
       this.hoveredAzBinIdx = bIdx;
       this.phaseCanvas.style.cursor = 'crosshair';
 
@@ -9664,11 +9850,32 @@ export class AnalysisView {
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    const obsHit = this.findNearestObsHit(this.obsFcHits, x, y, 12);
+    if (obsHit && this.fcCache) {
+      const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredFcBinIdx !== null;
+      this.hoveredObsPoint = obsHit.pt;
+      this.hoveredFcBinIdx = null;
+      this.radialCanvas.style.cursor = 'help';
+      this.showTooltip(
+        this.radialCanvas,
+        obsHit.sx,
+        obsHit.sy,
+        formatObsPointTooltip(obsHit),
+        this.fcCache.rect,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
     const bIdx = this.findNearestFcBin(x, y);
     if (bIdx !== null && this.fcCache && this.fcCache.bins[bIdx]) {
       const hit = this.fcCache.bins[bIdx];
       const bin = hit.bin;
-      const changed = this.hoveredFcBinIdx !== bIdx || this.hoveredIonIonIdx !== null;
+      const changed =
+        this.hoveredFcBinIdx !== bIdx ||
+        this.hoveredIonIonIdx !== null ||
+        this.hoveredObsPoint !== null;
+      this.hoveredObsPoint = null;
       this.hoveredFcBinIdx = bIdx;
       this.hoveredIonIonIdx = null;
       this.radialCanvas.style.cursor = 'crosshair';
@@ -9780,16 +9987,214 @@ export class AnalysisView {
     this.callbacks.onSelectSightline(pt);
   }
 
+  private getActiveObsPoints(kind: 'radial' | 'fc' | 'azimuthal'): ObsPoint[] {
+    const survey = this.activeObsSurvey;
+    if (!survey) return [];
+    const ionKey = normalizeCloudyIonKey(this.selectedIon).toLowerCase();
+    const wantSub = this.activeObsSubSample ? this.activeObsSubSample.toLowerCase() : null;
+
+    return survey.points.filter((pt) => {
+      const ptIon = pt.ion ? pt.ion.toLowerCase() : null;
+      const ionOk = !ptIon || ptIon === ionKey || (survey.is_custom && survey.ions.length <= 1);
+      if (!ionOk) return false;
+
+      const sub = (pt.sub_sample ?? '').toLowerCase();
+      if (kind === 'fc') {
+        return survey.domain === 'cgm_covering' || sub === 'fc';
+      }
+      if (kind === 'azimuthal') {
+        return sub === 'azimuthal' || (survey.is_custom && survey.x_unit.toLowerCase() === 'deg');
+      }
+      if (sub === 'fc' || sub === 'azimuthal') return false;
+      if (wantSub && sub !== wantSub) return false;
+      return true;
+    });
+  }
+
+  private mapObsXToPhysB(
+    x: number,
+    xAlt: number | null,
+    survey: ObsSurvey,
+    obj: CosmicObject,
+    unit: CosmicObject['unit'],
+  ): number {
+    const toKpc = unitToKpcFactor(unit);
+    const r200Kpc =
+      this.activeCatalog?.galaxy?.R200c_kpc ??
+      (obj.r200c && obj.r200c > 0 ? obj.r200c : null);
+    const xUnitLow = survey.x_unit.toLowerCase();
+    if (xUnitLow.includes('r_vir') || xUnitLow.includes('r200') || xUnitLow.includes('rvir')) {
+      if (r200Kpc && toKpc > 0) {
+        return (x * r200Kpc) / toKpc;
+      }
+      if (xAlt !== null && Number.isFinite(xAlt) && toKpc > 0) {
+        return xAlt / toKpc;
+      }
+      const bounds = getPhysicalRayBounds(obj);
+      return x * bounds.maxImpact;
+    }
+    if (xUnitLow === 'kpc' && toKpc > 0) {
+      return x / toKpc;
+    }
+    return x;
+  }
+
+  private refreshObsCrossmatch(): void {
+    const survey = this.activeObsSurvey;
+    const u = this.lastUpdate;
+    if (
+      !survey ||
+      !u ||
+      (this.analysisMode !== 'radial-phase' &&
+        this.analysisMode !== 'fc-ion' &&
+        this.analysisMode !== 'azimuthal')
+    ) {
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+
+    const obj = u.state.activeObject;
+    const bounds = getPhysicalRayBounds(obj);
+    const toKpc = unitToKpcFactor(bounds.unit);
+    const r200Kpc =
+      this.activeCatalog?.galaxy?.R200c_kpc ??
+      (obj.r200c && obj.r200c > 0 ? obj.r200c : bounds.maxImpact * toKpc);
+    const xUnitLow = survey.x_unit.toLowerCase();
+    const xIsRvir =
+      xUnitLow.includes('r_vir') || xUnitLow.includes('r200') || xUnitLow.includes('rvir');
+
+    let simX: number[] = [];
+    let simY: number[] = [];
+    let subSample: string | null = this.activeObsSubSample;
+    let unitSuffix = 'dex';
+
+    if (this.analysisMode === 'radial-phase') {
+      const pts = this.radialPoints;
+      for (const p of pts) {
+        const bKpc = p.bPhys * toKpc;
+        simX.push(xIsRvir && r200Kpc > 0 ? bKpc / r200Kpc : bKpc);
+        simY.push(p.logN);
+      }
+    } else if (this.analysisMode === 'fc-ion') {
+      const { bins } = this.computeCoveringFractionBins(this.radialPoints, this.fcThreshold);
+      for (const b of bins) {
+        const bKpc = b.bMid * toKpc;
+        simX.push(xIsRvir && r200Kpc > 0 ? bKpc / r200Kpc : bKpc);
+        simY.push(b.fc);
+      }
+      if (survey.domain !== 'cgm_covering') subSample = 'fc';
+      unitSuffix = '';
+    } else if (this.analysisMode === 'azimuthal') {
+      const azRes = this.getOrComputeAzimuthalProfile();
+      for (const b of azRes.bins) {
+        if (b.n_rays > 0 && b.median_log_n !== null) {
+          simX.push(0.5 * (b.phi_lo + b.phi_hi));
+          simY.push(b.median_log_n);
+        }
+      }
+      subSample = 'azimuthal';
+    }
+
+    const modeKind =
+      this.analysisMode === 'fc-ion'
+        ? 'fc'
+        : this.analysisMode === 'azimuthal'
+          ? 'azimuthal'
+          : 'radial';
+    const matchingObs = this.getActiveObsPoints(modeKind);
+    if (simX.length < 2 || matchingObs.length === 0) {
+      this.activeObsCrossmatch = null;
+      this.obsCrossmatchKey = null;
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+
+    const ionArg =
+      survey.is_custom && survey.ions.length === 0 ? null : normalizeCloudyIonKey(this.selectedIon);
+    const reqKey = `${survey.id}|${this.analysisMode}|${ionArg ?? ''}|${subSample ?? ''}|${obj.id}|${this.fcThreshold.toFixed(1)}|${simX.length}`;
+    if (this.obsCrossmatchKey === reqKey && this.activeObsCrossmatch) {
+      renderScorecardIntoElement(this.obsScorecardEl, this.activeObsCrossmatch, unitSuffix);
+      return;
+    }
+    this.obsCrossmatchKey = reqKey;
+    this.obsCrossmatchAbort?.abort();
+    const ctrl = new AbortController();
+    this.obsCrossmatchAbort = ctrl;
+
+    void runObsCrossmatch(
+      {
+        survey_id: survey.id,
+        ion: ionArg,
+        sub_sample: subSample,
+        use_log_y: false,
+        sim_x: simX,
+        sim_y: simY,
+      },
+      ctrl.signal,
+    )
+      .then((res) => {
+        if (ctrl.signal.aborted || this.obsCrossmatchKey !== reqKey) return;
+        this.activeObsCrossmatch = res;
+        renderScorecardIntoElement(this.obsScorecardEl, res, unitSuffix);
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        renderScorecardIntoElement(this.obsScorecardEl, null);
+      });
+  }
+
+  private findNearestObsHit(
+    hits: ObsScreenHit[],
+    mx: number,
+    my: number,
+    maxDistPx: number,
+  ): ObsScreenHit | null {
+    let best: ObsScreenHit | null = null;
+    let bestD2 = maxDistPx * maxDistPx;
+    for (const h of hits) {
+      const dx = h.sx - mx;
+      const dy = h.sy - my;
+      const d2 = dx * dx + dy * dy;
+      if (d2 < bestD2) {
+        bestD2 = d2;
+        best = h;
+      }
+    }
+    return best;
+  }
+
   private handleRadialPointerMove(e: PointerEvent): void {
     const rect = this.radialCanvas.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
 
+    // Check observational benchmark points first so hover citation tooltips work cleanly
+    const obsHit = this.findNearestObsHit(this.obsRadialHits, x, y, 12);
+    if (obsHit && this.radialCache) {
+      const changed = this.hoveredObsPoint !== obsHit.pt || this.hoveredRadialIdx !== null;
+      this.hoveredObsPoint = obsHit.pt;
+      this.hoveredRadialIdx = null;
+      this.radialCanvas.style.cursor = 'help';
+      this.showTooltip(
+        this.radialCanvas,
+        obsHit.sx,
+        obsHit.sy,
+        formatObsPointTooltip(obsHit),
+        this.radialCache.rect,
+      );
+      if (changed) this.draw();
+      return;
+    }
+
     const rIdx = this.findNearestRadial(x, y, 16);
     if (rIdx !== null && this.radialCache) {
       const hit = this.radialCache.screenPts[rIdx];
       const pt = hit.pt;
-      const changed = this.hoveredRadialIdx !== rIdx || this.hoveredPhaseIdx !== null;
+      const changed =
+        this.hoveredRadialIdx !== rIdx ||
+        this.hoveredPhaseIdx !== null ||
+        this.hoveredObsPoint !== null;
+      this.hoveredObsPoint = null;
       this.hoveredRadialIdx = rIdx;
       this.hoveredPhaseIdx = null;
       this.clearPhaseVelocityHighlight();
@@ -9808,8 +10213,9 @@ export class AnalysisView {
       return;
     }
 
-    if (this.hoveredRadialIdx !== null) {
+    if (this.hoveredRadialIdx !== null || this.hoveredObsPoint !== null) {
       this.hoveredRadialIdx = null;
+      this.hoveredObsPoint = null;
       this.radialCanvas.style.cursor = 'default';
       this.hideTooltip();
       this.draw();

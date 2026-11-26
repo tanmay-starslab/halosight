@@ -1,0 +1,335 @@
+//! Axum HTTP handlers for Observational Survey Benchmarks, Custom CSV/TSV Upload,
+//! and Quantitative Cross-Match Goodness-of-Fit Statistics.
+//!
+//! Exposes:
+//! - `GET  /api/obs/surveys`
+//! - `POST /api/obs/upload`
+//! - `POST /api/obs/crossmatch`
+
+use crate::AppState;
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    Json,
+};
+use cgs_core::obs_benchmarks::{
+    builtin_obs_surveys, crossmatch_observations_with_meta, filter_survey_points,
+    parse_obs_table_with_meta, ObsDomain, ObsSurvey, ObsTableMeta,
+};
+use serde::{Deserialize, Serialize};
+
+const MAX_CSV_BYTES: usize = 512 * 1024;
+const MAX_CUSTOM_SURVEYS: usize = 32;
+
+#[derive(Debug, Serialize)]
+pub struct ObsSurveysResponse {
+    pub surveys: Vec<ObsSurvey>,
+    pub builtin_count: usize,
+    pub custom_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ObsUploadRequest {
+    pub name: String,
+    pub csv_text: String,
+    #[serde(default)]
+    pub domain: Option<ObsDomain>,
+    #[serde(default)]
+    pub x_label: Option<String>,
+    #[serde(default)]
+    pub y_label: Option<String>,
+    #[serde(default)]
+    pub x_unit: Option<String>,
+    #[serde(default)]
+    pub y_unit: Option<String>,
+    #[serde(default)]
+    pub ion: Option<String>,
+    #[serde(default)]
+    pub citation: Option<String>,
+    #[serde(default)]
+    pub redshift_range: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ObsUploadResponse {
+    pub survey: ObsSurvey,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ObsCrossmatchRequest {
+    pub survey_id: String,
+    #[serde(default)]
+    pub ion: Option<String>,
+    #[serde(default)]
+    pub sub_sample: Option<String>,
+    #[serde(default)]
+    pub use_x_alt: bool,
+    #[serde(default)]
+    pub use_log_y: Option<bool>,
+    pub sim_x: Vec<f64>,
+    pub sim_y: Vec<f64>,
+}
+
+/// `GET /api/obs/surveys` — list all 6 built-in literature surveys plus any session custom surveys.
+pub async fn obs_surveys_handler(State(state): State<AppState>) -> Json<ObsSurveysResponse> {
+    let mut surveys = builtin_obs_surveys();
+    let builtin_count = surveys.len();
+    let custom = state
+        .custom_obs_surveys
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let custom_count = custom.len();
+    surveys.extend(custom);
+    Json(ObsSurveysResponse {
+        surveys,
+        builtin_count,
+        custom_count,
+    })
+}
+
+/// `POST /api/obs/upload` — validate and store a user-uploaded CSV/TSV observational table.
+pub async fn obs_upload_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ObsUploadRequest>,
+) -> Response {
+    if req.csv_text.len() > MAX_CSV_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("CSV/TSV table exceeds maximum allowed size ({MAX_CSV_BYTES} bytes)")
+            })),
+        )
+            .into_response();
+    }
+
+    let meta = ObsTableMeta {
+        domain: req.domain,
+        x_label: req.x_label,
+        y_label: req.y_label,
+        x_unit: req.x_unit,
+        y_unit: req.y_unit,
+        ion: req.ion,
+        citation: req.citation,
+        redshift_range: req.redshift_range,
+    };
+
+    let mut survey = match parse_obs_table_with_meta(&req.csv_text, &req.name, &meta) {
+        Ok(s) => s,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Ok(mut guard) = state.custom_obs_surveys.write() {
+        // Ensure unique ID if same name uploaded twice; replace existing custom survey with same ID.
+        if let Some(pos) = guard.iter().position(|s| s.id == survey.id) {
+            guard[pos] = survey.clone();
+        } else {
+            if guard.len() >= MAX_CUSTOM_SURVEYS {
+                guard.remove(0);
+            }
+            // Avoid colliding with built-in survey IDs
+            if builtin_obs_surveys().iter().any(|b| b.id == survey.id) {
+                survey.id = format!("{}_user", survey.id);
+            }
+            guard.push(survey.clone());
+        }
+    }
+
+    (StatusCode::OK, Json(ObsUploadResponse { survey })).into_response()
+}
+
+/// `POST /api/obs/crossmatch` — compute KS test, asymmetric/limit-aware $\chi^2_\nu$,
+/// median offset, MAD scatter, and ApJ LaTeX + BibTeX provenance in Rust.
+pub async fn obs_crossmatch_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ObsCrossmatchRequest>,
+) -> Response {
+    if req.sim_x.is_empty() || req.sim_y.is_empty() || req.sim_x.len() != req.sim_y.len() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "sim_x and sim_y must be non-empty arrays of equal length"
+            })),
+        )
+            .into_response();
+    }
+
+    let mut all = builtin_obs_surveys();
+    if let Ok(guard) = state.custom_obs_surveys.read() {
+        all.extend(guard.iter().cloned());
+    }
+
+    let survey = match all
+        .into_iter()
+        .find(|s| s.id.eq_ignore_ascii_case(req.survey_id.trim()))
+    {
+        Some(s) => s,
+        None => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": format!("Observational survey '{}' not found", req.survey_id)
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let filtered_points =
+        filter_survey_points(&survey, req.ion.as_deref(), req.sub_sample.as_deref());
+    if filtered_points.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "Survey '{}' has no points matching ion={:?}, sub_sample={:?}",
+                    survey.name, req.ion, req.sub_sample
+                )
+            })),
+        )
+            .into_response();
+    }
+
+    let use_log_y = req
+        .use_log_y
+        .unwrap_or(survey.domain == ObsDomain::IcmProfile);
+
+    let result = crossmatch_observations_with_meta(
+        &req.sim_x,
+        &req.sim_y,
+        &filtered_points,
+        use_log_y,
+        req.use_x_alt,
+        Some(&survey),
+        req.ion.as_deref(),
+        req.sub_sample.as_deref(),
+    );
+
+    (StatusCode::OK, Json(result)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{build_router, AppState};
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_app() -> axum::Router {
+        let tmp = std::env::temp_dir().join("cgs-obs-api-test");
+        let state = AppState::new(&tmp, &tmp);
+        build_router(state)
+    }
+
+    #[tokio::test]
+    async fn obs_surveys_upload_and_crossmatch_endpoints() {
+        let app = test_app();
+
+        // 1. GET /api/obs/surveys returns all 6 curated built-in surveys
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/obs/surveys")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["builtin_count"], 6);
+        assert_eq!(json["custom_count"], 0);
+        assert_eq!(json["surveys"].as_array().unwrap().len(), 6);
+
+        // 2. POST /api/obs/upload parses and stores a custom CSV table
+        let upload_payload = serde_json::json!({
+            "name": "Custom CGM Pilot",
+            "csv_text": "b_kpc,log_n,y_err_lo,y_err_hi,limit,ion\n30,14.5,0.1,0.1,=,OVI\n80,14.1,0.15,0.15,<,OVI\n120,13.9,0.12,0.12,=,OVI\n",
+            "domain": "cgm_radial",
+            "citation": "Pilot Survey 2026"
+        });
+        let resp_up = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/obs/upload")
+                    .header("content-type", "application/json")
+                    .body(Body::from(upload_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_up.status(), StatusCode::OK);
+        let up_body = resp_up.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_body).unwrap();
+        let custom_id = up_json["survey"]["id"].as_str().unwrap().to_string();
+        assert_eq!(up_json["survey"]["points"].as_array().unwrap().len(), 3);
+
+        // 3. POST /api/obs/crossmatch against built-in COS-Halos OVI
+        let cm_payload = serde_json::json!({
+            "survey_id": "cos_halos",
+            "ion": "OVI",
+            "sub_sample": "SF",
+            "sim_x": [0.1, 0.25, 0.4, 0.6],
+            "sim_y": [14.8, 14.55, 14.32, 13.95]
+        });
+        let resp_cm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/obs/crossmatch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(cm_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cm.status(), StatusCode::OK);
+        let cm_body = resp_cm.into_body().collect().await.unwrap().to_bytes();
+        let cm_json: serde_json::Value = serde_json::from_slice(&cm_body).unwrap();
+        assert!(cm_json["ks_p"].as_f64().unwrap() > 0.2);
+        assert!(cm_json["chi2_red"].as_f64().unwrap() < 2.0);
+        assert!(cm_json["n_det"].as_u64().unwrap() >= 8);
+        assert!(!cm_json["bibtex"].as_str().unwrap().is_empty());
+        assert!(!cm_json["latex_row"].as_str().unwrap().is_empty());
+
+        // 4. POST /api/obs/crossmatch against the newly uploaded custom survey
+        let cm_custom = serde_json::json!({
+            "survey_id": custom_id,
+            "ion": "OVI",
+            "sim_x": [20.0, 70.0, 130.0],
+            "sim_y": [14.55, 14.0, 13.85]
+        });
+        let resp_cm2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/obs/crossmatch")
+                    .header("content-type", "application/json")
+                    .body(Body::from(cm_custom.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cm2.status(), StatusCode::OK);
+        let cm2_body = resp_cm2.into_body().collect().await.unwrap().to_bytes();
+        let cm2_json: serde_json::Value = serde_json::from_slice(&cm2_body).unwrap();
+        assert_eq!(cm2_json["n_det"], 2);
+        assert_eq!(cm2_json["n_limits"], 1);
+        assert!((cm2_json["limit_satisfaction_frac"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    }
+}
