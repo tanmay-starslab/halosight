@@ -42,6 +42,7 @@ pub mod profiles;
 pub mod projections;
 pub mod radio;
 pub mod raycast;
+pub mod regions;
 pub mod roi;
 pub mod shocks;
 pub mod snapshot;
@@ -151,6 +152,12 @@ pub use raycast::{
     LosSample, MultiMessengerIntegrals, RayCastResult, RayCellSample, RaySpec, SpatialIndex,
     MAX_LOS_SAMPLES,
 };
+pub use regions::{
+    compute_region_stats, compute_region_stats_f32, extract_pv_slice, format_ds9_regions,
+    parse_ds9_regions, planck18_angular_diameter_distance_mpc, wcs_kpc_per_arcsec,
+    wcs_kpc_per_arcsec_or_distance, wcs_scale_info, Ds9RegionFile, PvSliceResult, PvSlit,
+    RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
+};
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
     compute_roi_3d_histogram, extract_roi_3d_histogram_from_snapshot, sigma_clipped_mean_std,
@@ -192,8 +199,9 @@ pub use snapshot::{
     CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
 };
 pub use stretch::{
-    asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
-    zscale_limits, StretchMode,
+    apply_contrast_bias, asinh_stretch, compute_stretch_limits, histogram_equalize, log_stretch,
+    minmax_limits, percentile_limits, quantize_with_stretch, quantize_with_stretch_and_transfer,
+    sqrt_stretch, zscale_limits, StretchMode,
 };
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,

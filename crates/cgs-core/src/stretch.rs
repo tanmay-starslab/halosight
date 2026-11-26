@@ -11,8 +11,11 @@ pub const DEFAULT_ZSCALE_SAMPLES: usize = 1000;
 pub const DEFAULT_ZSCALE_MAX_REJECT: f64 = 0.5;
 pub const DEFAULT_ZSCALE_K_REJ: f64 = 2.5;
 pub const DEFAULT_ASINH_SOFTEN: f64 = 0.1;
+pub const DEFAULT_LOG_ALPHA: f64 = 1000.0;
 pub const DEFAULT_PERCENTILE_LO: f64 = 1.0;
 pub const DEFAULT_PERCENTILE_HI: f64 = 99.5;
+pub const DEFAULT_CONTRAST: f64 = 1.0;
+pub const DEFAULT_BIAS: f64 = 0.5;
 
 /// Auto-stretch transfer mode for 3D volume cubes and 2D projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -21,14 +24,21 @@ pub enum StretchMode {
     /// Fixed physical bounds from manifest / field metadata (fallback: finite min/max).
     #[default]
     Manifest,
-    /// Strict finite `[min, max]` data bounds.
+    /// Strict finite `[min, max]` data bounds (linear transfer).
     MinMax,
+    /// Logarithmic transfer function `ln(1 + a*u) / ln(1 + a)` over `[z1, z2]`.
+    Log,
+    /// Square-root transfer function `sqrt(u)` over `[z1, z2]`.
+    Sqrt,
     /// Classic IRAF/DS9 iterative sigma-clipped linear `ZScale` bounds `[z1, z2]`.
     ZScale,
     /// Lupton et al. (2004) `asinh` non-linear transfer function anchored on `ZScale` `[z1, z2]`.
     Asinh,
     /// $O(N)$ `select_nth_unstable_by` robust percentile stretch (`[1.0, 99.5]` default).
     Percentile,
+    /// Empirical CDF histogram equalization over finite pixels in `[z1, z2]`.
+    #[serde(alias = "hist_eq", alias = "histeq", alias = "hist-eq")]
+    HistogramEqualization,
 }
 
 impl StretchMode {
@@ -36,9 +46,13 @@ impl StretchMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "manifest" | "fixed" | "default" => Some(Self::Manifest),
             "minmax" | "min-max" | "linear" => Some(Self::MinMax),
+            "log" | "logarithmic" => Some(Self::Log),
+            "sqrt" | "square-root" | "square_root" => Some(Self::Sqrt),
             "zscale" | "ds9" | "iraf" => Some(Self::ZScale),
             "asinh" | "lupton" => Some(Self::Asinh),
             "percentile" | "pct" | "robust" => Some(Self::Percentile),
+            "hist_eq" | "histeq" | "hist-eq" | "histogram_equalization"
+            | "histogramequalization" | "equalize" => Some(Self::HistogramEqualization),
             _ => None,
         }
     }
@@ -47,9 +61,12 @@ impl StretchMode {
         match self {
             Self::Manifest => "manifest",
             Self::MinMax => "minmax",
+            Self::Log => "log",
+            Self::Sqrt => "sqrt",
             Self::ZScale => "zscale",
             Self::Asinh => "asinh",
             Self::Percentile => "percentile",
+            Self::HistogramEqualization => "hist_eq",
         }
     }
 }
@@ -297,6 +314,95 @@ pub fn asinh_stretch(x: f64, z1: f64, z2: f64, soften: f64) -> f64 {
     ((u / s).asinh() / denom).clamp(0.0, 1.0)
 }
 
+/// Logarithmic stretch mapping `[z1, z2] -> [0.0, 1.0]` via `ln(1 + a*u) / ln(1 + a)`.
+#[inline]
+pub fn log_stretch(x: f64, z1: f64, z2: f64, alpha: f64) -> f64 {
+    if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
+        return 0.0;
+    }
+    let span = (z2 - z1).max(1e-12);
+    let u = ((x - z1) / span).clamp(0.0, 1.0);
+    let a = alpha.clamp(1.0, 1e6);
+    ((1.0 + a * u).ln() / (1.0 + a).ln()).clamp(0.0, 1.0)
+}
+
+/// Square-root stretch mapping `[z1, z2] -> [0.0, 1.0]`.
+#[inline]
+pub fn sqrt_stretch(x: f64, z1: f64, z2: f64) -> f64 {
+    if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
+        return 0.0;
+    }
+    let span = (z2 - z1).max(1e-12);
+    let u = ((x - z1) / span).clamp(0.0, 1.0);
+    u.sqrt().clamp(0.0, 1.0)
+}
+
+/// DS9/CARTA contrast and bias transfer function applied to a stretched `[0.0, 1.0]` value.
+///
+/// Default identity parameters are `contrast = 1.0`, `bias = 0.5`.
+#[inline]
+pub fn apply_contrast_bias(t: f64, contrast: f64, bias: f64) -> f64 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let c = if contrast.is_finite() {
+        contrast.clamp(0.05, 10.0)
+    } else {
+        DEFAULT_CONTRAST
+    };
+    let b = if bias.is_finite() {
+        bias.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_BIAS
+    };
+    ((t - b) * c + 0.5).clamp(0.0, 1.0)
+}
+
+/// Exact rank-order empirical CDF histogram equalization over finite pixels in `data`,
+/// mapping onto `[0.0, 1.0]` with tie averaging.
+///
+/// Works cleanly across arbitrary multi-decade astrophysical dynamic ranges (unlike fixed linear
+/// histogram bins which collapse faint tails into bin 0). Non-finite voxels map to `0.0`.
+pub fn histogram_equalize(data: &[f32], z1: f32, z2: f32) -> Vec<f64> {
+    let mut indexed: Vec<(f32, usize)> = Vec::with_capacity(data.len());
+    let lo = z1.min(z2);
+    let hi = z1.max(z2);
+    let clamp_bounds = lo.is_finite() && hi.is_finite() && hi > lo;
+    for (i, &v) in data.iter().enumerate() {
+        if v.is_finite() {
+            let vc = if clamp_bounds { v.clamp(lo, hi) } else { v };
+            indexed.push((vc, i));
+        }
+    }
+
+    let mut out = vec![0.0_f64; data.len()];
+    let n = indexed.len();
+    if n == 0 {
+        return out;
+    }
+    if n == 1 {
+        out[indexed[0].1] = 1.0;
+        return out;
+    }
+
+    indexed.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let denom = (n - 1) as f64;
+    let mut i = 0usize;
+    while i < n {
+        let mut j = i + 1;
+        while j < n && indexed[j].0 == indexed[i].0 {
+            j += 1;
+        }
+        let avg_rank = 0.5 * ((i + j - 1) as f64);
+        let eq_val = (avg_rank / denom).clamp(0.0, 1.0);
+        for &(_, orig_idx) in &indexed[i..j] {
+            out[orig_idx] = eq_val;
+        }
+        i = j;
+    }
+    out
+}
+
 /// Resolve `[z1, z2]` display/quantization limits for a requested [`StretchMode`].
 pub fn compute_stretch_limits(
     data: &[f32],
@@ -305,7 +411,9 @@ pub fn compute_stretch_limits(
 ) -> (f32, f32) {
     match mode {
         StretchMode::Manifest => manifest_bounds.unwrap_or_else(|| minmax_limits(data)),
-        StretchMode::MinMax => minmax_limits(data),
+        StretchMode::MinMax | StretchMode::Log | StretchMode::Sqrt | StretchMode::HistogramEqualization => {
+            minmax_limits(data)
+        }
         StretchMode::ZScale | StretchMode::Asinh => zscale_limits(
             data,
             DEFAULT_ZSCALE_CONTRAST,
@@ -319,6 +427,51 @@ pub fn compute_stretch_limits(
     }
 }
 
+/// Quantize a `f32` volume/image slice to `u8` under `mode`, `[z1, z2]`, and DS9 `contrast`/`bias`.
+pub fn quantize_with_stretch_and_transfer(
+    data: &[f32],
+    mode: StretchMode,
+    z1: f32,
+    z2: f32,
+    contrast: f64,
+    bias: f64,
+    reserve_zero_empty: bool,
+) -> Vec<u8> {
+    let span = ((z2 - z1) as f64).max(1e-12);
+    let z1_f64 = z1 as f64;
+    let z2_f64 = z2 as f64;
+    let hist_vals = if mode == StretchMode::HistogramEqualization {
+        Some(histogram_equalize(data, z1, z2))
+    } else {
+        None
+    };
+
+    data.iter()
+        .enumerate()
+        .map(|(idx, &v)| {
+            if !v.is_finite() {
+                return 0u8;
+            }
+            let base = match mode {
+                StretchMode::Asinh => asinh_stretch(v as f64, z1_f64, z2_f64, DEFAULT_ASINH_SOFTEN),
+                StretchMode::Log => log_stretch(v as f64, z1_f64, z2_f64, DEFAULT_LOG_ALPHA),
+                StretchMode::Sqrt => sqrt_stretch(v as f64, z1_f64, z2_f64),
+                StretchMode::HistogramEqualization => hist_vals.as_ref().map_or(0.0, |h| h[idx]),
+                StretchMode::Manifest
+                | StretchMode::MinMax
+                | StretchMode::ZScale
+                | StretchMode::Percentile => (((v as f64) - z1_f64) / span).clamp(0.0, 1.0),
+            };
+            let t = apply_contrast_bias(base, contrast, bias);
+            if reserve_zero_empty {
+                (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
+            } else {
+                (t * 255.0).round().clamp(0.0, 255.0) as u8
+            }
+        })
+        .collect()
+}
+
 /// Quantize a `f32` volume/image slice to `u8` under `mode` and `[z1, z2]`.
 ///
 /// When `reserve_zero_empty` is `true`, non-finite voxels map strictly to `0` (`raymarch.js`
@@ -330,28 +483,15 @@ pub fn quantize_with_stretch(
     z2: f32,
     reserve_zero_empty: bool,
 ) -> Vec<u8> {
-    let span = ((z2 - z1) as f64).max(1e-12);
-    let use_asinh = mode == StretchMode::Asinh;
-    let z1_f64 = z1 as f64;
-    let z2_f64 = z2 as f64;
-
-    data.iter()
-        .map(|&v| {
-            if !v.is_finite() {
-                return 0u8;
-            }
-            let t = if use_asinh {
-                asinh_stretch(v as f64, z1_f64, z2_f64, DEFAULT_ASINH_SOFTEN)
-            } else {
-                (((v as f64) - z1_f64) / span).clamp(0.0, 1.0)
-            };
-            if reserve_zero_empty {
-                (1.0 + t * 254.0).round().clamp(1.0, 255.0) as u8
-            } else {
-                (t * 255.0).round().clamp(0.0, 255.0) as u8
-            }
-        })
-        .collect()
+    quantize_with_stretch_and_transfer(
+        data,
+        mode,
+        z1,
+        z2,
+        DEFAULT_CONTRAST,
+        DEFAULT_BIAS,
+        reserve_zero_empty,
+    )
 }
 
 #[cfg(test)]
@@ -452,5 +592,51 @@ mod tests {
         assert_eq!(q[2], 1);
         assert!(q[3] > 128, "asinh midpoint should exceed linear midpoint: {}", q[3]);
         assert_eq!(q[4], 255);
+    }
+
+    #[test]
+    fn test_sqrt_log_hist_eq_and_contrast_bias_stretch() {
+        assert!((sqrt_stretch(0.0, 0.0, 100.0) - 0.0).abs() < 1e-12);
+        assert!((sqrt_stretch(25.0, 0.0, 100.0) - 0.5).abs() < 1e-12);
+        assert!((sqrt_stretch(100.0, 0.0, 100.0) - 1.0).abs() < 1e-12);
+
+        let l10 = log_stretch(10.0, 0.0, 100.0, DEFAULT_LOG_ALPHA);
+        let l50 = log_stretch(50.0, 0.0, 100.0, DEFAULT_LOG_ALPHA);
+        assert!(l10 > 0.5 && l10 < l50 && l50 < 1.0);
+
+        // Contrast/bias identity at (1.0, 0.5)
+        assert!((apply_contrast_bias(0.37, 1.0, 0.5) - 0.37).abs() < 1e-12);
+        assert!((apply_contrast_bias(0.75, 2.0, 0.5) - 1.0).abs() < 1e-12);
+
+        // Histogram equalization spreads a strongly skewed power-law distribution uniformly
+        let skewed: Vec<f32> = (0..1000)
+            .map(|i| {
+                let u = (i as f32) / 999.0;
+                u * u * u * 100.0
+            })
+            .collect();
+        let eq = histogram_equalize(&skewed, 0.0, 100.0);
+        // Median index (500) has raw value ~12.5 (12.5% of range) but equalized value ~0.50!
+        assert!(
+            (eq[500] - 0.5).abs() < 0.03,
+            "hist-eq median should map near 0.5, got {}",
+            eq[500]
+        );
+        assert!((eq[999] - 1.0).abs() < 1e-6);
+
+        // Quantize with Sqrt and HistogramEqualization
+        let q_sqrt = quantize_with_stretch(&skewed, StretchMode::Sqrt, 0.0, 100.0, false);
+        assert_eq!(q_sqrt[0], 0);
+        assert_eq!(q_sqrt[999], 255);
+        assert!(q_sqrt[500] > 80 && q_sqrt[500] < 105);
+
+        let q_eq = quantize_with_stretch(
+            &skewed,
+            StretchMode::HistogramEqualization,
+            0.0,
+            100.0,
+            false,
+        );
+        assert!((q_eq[500] as i32 - 128).abs() <= 8);
     }
 }
