@@ -906,7 +906,7 @@ fn resolve_spec_params(spec: &SimTargetSpec) -> (String, String, String, f64, f6
     let mstar = spec
         .mstar_msun
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| m200c * 0.045);
+        .unwrap_or(m200c * 0.045);
     let sfr = spec
         .sfr_msun_yr
         .filter(|v| v.is_finite() && *v >= 0.0)
@@ -1274,7 +1274,7 @@ pub fn meta_from_loaded_snapshot(snap: &GasSnapshot, source_label: &str, spec: &
     let mstar = spec
         .mstar_msun
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| m200c * 0.04);
+        .unwrap_or(m200c * 0.04);
     let scale = if r200c > 700.0 {
         "ICM".to_string()
     } else if r200c < 5.0 {
@@ -1871,6 +1871,7 @@ fn compute_phase_space_diff(
 
 /// Compute radial impact-parameter covering fraction comparison `f_c(b / R_200c)` for an ion
 /// directly from its matched `N×N` column-density maps.
+#[allow(clippy::too_many_arguments)]
 fn compute_ion_covering_comparison(
     ion: &str,
     threshold_log_n: f64,
