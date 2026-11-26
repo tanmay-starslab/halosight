@@ -1,0 +1,644 @@
+//! Zero-dependency pure-Rust FITS 2D/3D/4D datacube header inspector & loader.
+//!
+//! Supports standard 2880-byte FITS header blocks, `BITPIX = -32 / -64 / 16 / 32 / 8`,
+//! `BSCALE`/`BZERO` physical scaling, big-endian IEEE decoding (parallelized with `rayon`),
+//! WCS axis metadata (`CRVAL*`, `CDELT*`, `CRPIX*`, `CTYPE*`, `CUNIT*`), and automatic
+//! squeezing of degenerate trailing axes (such as `NAXIS4 = 1` Stokes I cubes).
+
+use super::IoError;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read};
+use std::path::Path;
+
+/// Standard FITS logical block size in bytes.
+pub const FITS_BLOCK_BYTES: usize = 2880;
+/// Standard FITS header card size in bytes.
+pub const FITS_CARD_BYTES: usize = 80;
+/// Guard against corrupted files lacking an `END` card (1024 blocks = 2.95 MB header max).
+const MAX_HEADER_BLOCKS: usize = 1024;
+
+/// Parsed primary-HDU FITS header metadata (zero pixel payload read).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitsHeader {
+    pub naxis: usize,
+    pub axes: Vec<usize>,
+    /// Effective `[nx, ny, nz]` dimensions after squeezing degenerate trailing axes (`1`)
+    /// and promoting 2D images to `nz = 1`.
+    pub dims_3d: [usize; 3],
+    pub bitpix: i32,
+    pub bscale: f64,
+    pub bzero: f64,
+    pub data_offset_bytes: u64,
+    pub data_bytes: u64,
+    pub ctype: [String; 3],
+    pub cunit: [String; 3],
+    pub crval: [f64; 3],
+    pub cdelt: [f64; 3],
+    pub crpix: [f64; 3],
+    pub unit: String,
+    pub object: String,
+    pub telescope: String,
+    pub rest_freq_hz: Option<f64>,
+}
+
+impl FitsHeader {
+    /// Bytes per pixel from `BITPIX`.
+    pub fn bytes_per_pixel(&self) -> Result<usize, IoError> {
+        bitpix_bytes(self.bitpix)
+    }
+
+    /// Data type label for manifests.
+    pub fn dtype_label(&self) -> &'static str {
+        match self.bitpix {
+            -32 => "f32",
+            -64 => "f64",
+            16 => "i16",
+            32 => "i32",
+            8 => "u8",
+            _ => "unknown",
+        }
+    }
+}
+
+/// Loaded 3D FITS datacube in native FITS Fortran layout (`x` fastest: `idx = x + nx * (y + ny * z)`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitsCube3D {
+    pub nx: usize,
+    pub ny: usize,
+    pub nz: usize,
+    pub data: Vec<f32>,
+    pub vmin: f32,
+    pub vmax: f32,
+    pub finite_count: usize,
+    pub ctype: [String; 3],
+    pub cunit: [String; 3],
+    pub crval: [f64; 3],
+    pub cdelt: [f64; 3],
+    pub crpix: [f64; 3],
+    pub unit: String,
+    pub object: String,
+}
+
+impl FitsCube3D {
+    /// Sample voxel `(x, y, z)` in FITS Fortran order (`x` fastest).
+    #[inline]
+    pub fn get(&self, x: usize, y: usize, z: usize) -> Option<f32> {
+        if x < self.nx && y < self.ny && z < self.nz {
+            Some(self.data[x + self.nx * (y + self.ny * z)])
+        } else {
+            None
+        }
+    }
+
+    /// Total number of voxels (`nx * ny * nz`).
+    #[inline]
+    pub fn voxel_count(&self) -> usize {
+        self.nx * self.ny * self.nz
+    }
+}
+
+fn bitpix_bytes(bitpix: i32) -> Result<usize, IoError> {
+    match bitpix {
+        8 => Ok(1),
+        16 => Ok(2),
+        32 | -32 => Ok(4),
+        -64 => Ok(8),
+        other => Err(IoError::InvalidFits(format!(
+            "unsupported BITPIX={other} (expected -32, -64, 16, 32, or 8)"
+        ))),
+    }
+}
+
+/// Parse a FITS card value field (bytes 10..80), handling single-quoted strings
+/// (including embedded `/` and `''` escaped quotes) and unquoted numeric/logical values.
+fn parse_fits_value(raw: &str) -> String {
+    let trimmed = raw.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = after_open.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out.trim().to_string();
+    }
+
+    // Unquoted value: strip trailing `/ comment`
+    let before_comment = match trimmed.find('/') {
+        Some(pos) => &trimmed[..pos],
+        None => trimmed,
+    };
+    before_comment.trim().to_string()
+}
+
+fn parse_fits_f64(raw: &str) -> Option<f64> {
+    let s = parse_fits_value(raw);
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<f64>() {
+        return Some(v);
+    }
+    // Support legacy Fortran 'D' exponents (e.g. 1.25D-03)
+    s.replace(['D', 'd'], "E").parse::<f64>().ok()
+}
+
+fn parse_fits_i64(raw: &str) -> Option<i64> {
+    let s = parse_fits_value(raw);
+    s.parse::<i64>().ok()
+}
+
+/// Inspect a FITS file's primary header in `< 2 ms` without reading any pixel data.
+pub fn inspect_fits_header(path: &Path) -> Result<FitsHeader, IoError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(FITS_BLOCK_BYTES * 2, file);
+    parse_fits_header_from_reader(&mut reader)
+}
+
+/// Parse a FITS primary header from any `Read` stream, stopping right at the 2880-byte
+/// block boundary immediately preceding the pixel data payload.
+pub fn parse_fits_header_from_reader<R: Read>(reader: &mut R) -> Result<FitsHeader, IoError> {
+    let mut simple_ok = false;
+    let mut bitpix: Option<i32> = None;
+    let mut naxis: Option<usize> = None;
+    let mut axis_lens = [0usize; 8];
+    let mut bscale = 1.0f64;
+    let mut bzero = 0.0f64;
+
+    let mut ctype = [String::new(), String::new(), String::new()];
+    let mut cunit = [String::new(), String::new(), String::new()];
+    let mut crval = [0.0f64; 3];
+    let mut cdelt = [1.0f64; 3];
+    let mut crpix = [1.0f64; 3];
+
+    let mut unit = String::new();
+    let mut object = String::new();
+    let mut telescope = String::new();
+    let mut rest_freq_hz: Option<f64> = None;
+
+    let mut block = [0u8; FITS_BLOCK_BYTES];
+    let mut blocks_read = 0usize;
+    let mut found_end = false;
+
+    while blocks_read < MAX_HEADER_BLOCKS {
+        reader.read_exact(&mut block).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                IoError::InvalidFits("unexpected EOF while reading FITS header blocks".into())
+            } else {
+                IoError::Io(e)
+            }
+        })?;
+        blocks_read += 1;
+
+        for card_idx in 0..(FITS_BLOCK_BYTES / FITS_CARD_BYTES) {
+            let start = card_idx * FITS_CARD_BYTES;
+            let card_bytes = &block[start..start + FITS_CARD_BYTES];
+            let card = std::str::from_utf8(card_bytes)
+                .unwrap_or("")
+                .trim_end_matches('\0');
+            if card.len() < 3 {
+                continue;
+            }
+
+            let key = card[..8.min(card.len())].trim();
+            if key == "END" && (card.len() < 10 || &card[8..10] != "= ") {
+                found_end = true;
+                break;
+            }
+
+            if card.len() < 10 || &card[8..10] != "= " {
+                continue;
+            }
+            let val_slice = &card[10..];
+
+            match key {
+                "SIMPLE" => {
+                    simple_ok = parse_fits_value(val_slice) == "T";
+                }
+                "BITPIX" => {
+                    bitpix = parse_fits_i64(val_slice).map(|v| v as i32);
+                }
+                "NAXIS" => {
+                    if let Some(n) = parse_fits_i64(val_slice) {
+                        if n >= 0 {
+                            naxis = Some(n as usize);
+                        }
+                    }
+                }
+                "BSCALE" => {
+                    if let Some(v) = parse_fits_f64(val_slice) {
+                        bscale = v;
+                    }
+                }
+                "BZERO" => {
+                    if let Some(v) = parse_fits_f64(val_slice) {
+                        bzero = v;
+                    }
+                }
+                "BUNIT" => {
+                    unit = parse_fits_value(val_slice);
+                }
+                "OBJECT" => {
+                    object = parse_fits_value(val_slice);
+                }
+                "TELESCOP" => {
+                    telescope = parse_fits_value(val_slice);
+                }
+                "RESTFRQ" | "RESTFREQ" => {
+                    rest_freq_hz = parse_fits_f64(val_slice);
+                }
+                _ => {
+                    if let Some(rest) = key.strip_prefix("NAXIS") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=8).contains(&idx) {
+                                if let Some(v) = parse_fits_i64(val_slice) {
+                                    if v >= 0 {
+                                        axis_lens[idx - 1] = v as usize;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("CTYPE") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=3).contains(&idx) {
+                                ctype[idx - 1] = parse_fits_value(val_slice);
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("CUNIT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=3).contains(&idx) {
+                                cunit[idx - 1] = parse_fits_value(val_slice);
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("CRVAL") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=3).contains(&idx) {
+                                if let Some(v) = parse_fits_f64(val_slice) {
+                                    crval[idx - 1] = v;
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("CDELT") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=3).contains(&idx) {
+                                if let Some(v) = parse_fits_f64(val_slice) {
+                                    cdelt[idx - 1] = v;
+                                }
+                            }
+                        }
+                    } else if let Some(rest) = key.strip_prefix("CRPIX") {
+                        if let Ok(idx) = rest.parse::<usize>() {
+                            if (1..=3).contains(&idx) {
+                                if let Some(v) = parse_fits_f64(val_slice) {
+                                    crpix[idx - 1] = v;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if found_end {
+            break;
+        }
+    }
+
+    if !found_end {
+        return Err(IoError::InvalidFits(
+            "FITS header END card not found within header limit".into(),
+        ));
+    }
+    if !simple_ok {
+        return Err(IoError::InvalidFits(
+            "FITS primary HDU missing SIMPLE = T".into(),
+        ));
+    }
+
+    let bitpix = bitpix.ok_or_else(|| IoError::InvalidFits("missing BITPIX keyword".into()))?;
+    let bpp = bitpix_bytes(bitpix)?;
+    let naxis = naxis.ok_or_else(|| IoError::InvalidFits("missing NAXIS keyword".into()))?;
+
+    if !(2..=4).contains(&naxis) {
+        return Err(IoError::InvalidFits(format!(
+            "unsupported NAXIS={naxis} (expected 2D, 3D, or 4D cube)"
+        )));
+    }
+
+    let axes = axis_lens[..naxis].to_vec();
+    if axes.contains(&0) {
+        return Err(IoError::InvalidFits(format!(
+            "zero-length axis in FITS dimensions: {axes:?}"
+        )));
+    }
+
+    // Squeeze degenerate trailing axes (e.g. NAXIS4 == 1 for Stokes I)
+    let mut squeezed = axes.clone();
+    while squeezed.len() > 3 && squeezed.last() == Some(&1) {
+        squeezed.pop();
+    }
+    if squeezed.len() > 3 {
+        return Err(IoError::InvalidFits(format!(
+            "non-degenerate 4D cube with NAXIS4={} is not directly squeezable to 3D",
+            squeezed[3]
+        )));
+    }
+
+    let dims_3d = match squeezed.len() {
+        2 => [squeezed[0], squeezed[1], 1],
+        3 => [squeezed[0], squeezed[1], squeezed[2]],
+        _ => unreachable!(),
+    };
+
+    let total_voxels = dims_3d[0]
+        .checked_mul(dims_3d[1])
+        .and_then(|v| v.checked_mul(dims_3d[2]))
+        .ok_or_else(|| IoError::InvalidFits("FITS dimensions overflow usize".into()))?;
+    let data_bytes = (total_voxels as u64)
+        .checked_mul(bpp as u64)
+        .ok_or_else(|| IoError::InvalidFits("FITS data byte size overflow".into()))?;
+
+    Ok(FitsHeader {
+        naxis,
+        axes,
+        dims_3d,
+        bitpix,
+        bscale,
+        bzero,
+        data_offset_bytes: (blocks_read * FITS_BLOCK_BYTES) as u64,
+        data_bytes,
+        ctype,
+        cunit,
+        crval,
+        cdelt,
+        crpix,
+        unit,
+        object,
+        telescope,
+        rest_freq_hz,
+    })
+}
+
+/// Load a full 2D/3D/4D (with degenerate `NAXIS4=1`) FITS cube from disk into `FitsCube3D`.
+pub fn load_fits_cube(path: &Path) -> Result<FitsCube3D, IoError> {
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    load_fits_cube_from_reader(&mut reader)
+}
+
+/// Parse a FITS cube directly from an in-memory byte slice.
+pub fn parse_fits_cube_from_bytes(bytes: &[u8]) -> Result<FitsCube3D, IoError> {
+    let mut cursor = Cursor::new(bytes);
+    load_fits_cube_from_reader(&mut cursor)
+}
+
+fn load_fits_cube_from_reader<R: Read>(reader: &mut R) -> Result<FitsCube3D, IoError> {
+    let hdr = parse_fits_header_from_reader(reader)?;
+    let data_len = usize::try_from(hdr.data_bytes)
+        .map_err(|_| IoError::InvalidFits("FITS payload exceeds addressable memory".into()))?;
+
+    let mut raw = vec![0u8; data_len];
+    reader.read_exact(&mut raw).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            IoError::InvalidFits(format!(
+                "truncated FITS data payload: expected {data_len} bytes"
+            ))
+        } else {
+            IoError::Io(e)
+        }
+    })?;
+
+    let scale_identity = (hdr.bscale - 1.0).abs() <= f64::EPSILON && hdr.bzero == 0.0;
+    let bscale = hdr.bscale;
+    let bzero = hdr.bzero;
+
+    let data: Vec<f32> = match hdr.bitpix {
+        -32 => raw
+            .par_chunks_exact(4)
+            .map(|c| {
+                let v = f32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+                if scale_identity {
+                    v
+                } else {
+                    ((v as f64) * bscale + bzero) as f32
+                }
+            })
+            .collect(),
+        -64 => raw
+            .par_chunks_exact(8)
+            .map(|c| {
+                let v = f64::from_be_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+                if scale_identity {
+                    v as f32
+                } else {
+                    (v * bscale + bzero) as f32
+                }
+            })
+            .collect(),
+        16 => raw
+            .par_chunks_exact(2)
+            .map(|c| {
+                let v = i16::from_be_bytes([c[0], c[1]]) as f64;
+                (v * bscale + bzero) as f32
+            })
+            .collect(),
+        32 => raw
+            .par_chunks_exact(4)
+            .map(|c| {
+                let v = i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64;
+                (v * bscale + bzero) as f32
+            })
+            .collect(),
+        8 => raw
+            .par_iter()
+            .map(|&b| ((b as f64) * bscale + bzero) as f32)
+            .collect(),
+        other => {
+            return Err(IoError::InvalidFits(format!(
+                "unsupported BITPIX={other}"
+            )));
+        }
+    };
+
+    let (vmin, vmax, finite_count) = data
+        .par_iter()
+        .fold(
+            || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
+            |(mn, mx, cnt), &v| {
+                if v.is_finite() {
+                    (mn.min(v), mx.max(v), cnt + 1)
+                } else {
+                    (mn, mx, cnt)
+                }
+            },
+        )
+        .reduce(
+            || (f32::INFINITY, f32::NEG_INFINITY, 0usize),
+            |(mn1, mx1, c1), (mn2, mx2, c2)| (mn1.min(mn2), mx1.max(mx2), c1 + c2),
+        );
+
+    let (vmin, vmax) = if finite_count > 0 {
+        (vmin, vmax)
+    } else {
+        (0.0, 0.0)
+    };
+
+    Ok(FitsCube3D {
+        nx: hdr.dims_3d[0],
+        ny: hdr.dims_3d[1],
+        nz: hdr.dims_3d[2],
+        data,
+        vmin,
+        vmax,
+        finite_count,
+        ctype: hdr.ctype,
+        cunit: hdr.cunit,
+        crval: hdr.crval,
+        cdelt: hdr.cdelt,
+        crpix: hdr.crpix,
+        unit: hdr.unit,
+        object: hdr.object,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_fits_bytes(cards: &[&str], payload: &[u8]) -> Vec<u8> {
+        let mut hdr = Vec::new();
+        for &c in cards {
+            let mut card = [b' '; FITS_CARD_BYTES];
+            let bytes = c.as_bytes();
+            let n = bytes.len().min(FITS_CARD_BYTES);
+            card[..n].copy_from_slice(&bytes[..n]);
+            hdr.extend_from_slice(&card);
+        }
+        let mut end_card = [b' '; FITS_CARD_BYTES];
+        end_card[..3].copy_from_slice(b"END");
+        hdr.extend_from_slice(&end_card);
+
+        let rem = hdr.len() % FITS_BLOCK_BYTES;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (FITS_BLOCK_BYTES - rem), b' ');
+        }
+
+        let mut out = hdr;
+        out.extend_from_slice(payload);
+        let drem = payload.len() % FITS_BLOCK_BYTES;
+        if drem != 0 {
+            out.resize(out.len() + (FITS_BLOCK_BYTES - drem), 0u8);
+        }
+        out
+    }
+
+    #[test]
+    fn test_parse_synthetic_4d_degenerate_stokes_f32_cube() {
+        let (nx, ny, nz) = (4, 3, 2);
+        let mut payload = Vec::with_capacity(nx * ny * nz * 4);
+        for z in 0..nz {
+            for y in 0..ny {
+                for x in 0..nx {
+                    let val = (x as f32) + 10.0 * (y as f32) + 100.0 * (z as f32);
+                    payload.extend_from_slice(&val.to_be_bytes());
+                }
+            }
+        }
+
+        let fits = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T / Standard FITS",
+                "BITPIX  =                  -32 / IEEE float32",
+                "NAXIS   =                    4",
+                "NAXIS1  =                    4",
+                "NAXIS2  =                    3",
+                "NAXIS3  =                    2",
+                "NAXIS4  =                    1",
+                "BUNIT   = 'Jy/beam '           / Brightness unit",
+                "OBJECT  = 'M61-TEST'           / Target name",
+                "CTYPE1  = 'RA---SIN'",
+                "CTYPE2  = 'DEC--SIN'",
+                "CTYPE3  = 'VOPT    '",
+                "CUNIT1  = 'deg     '",
+                "CUNIT2  = 'deg     '",
+                "CUNIT3  = 'm/s     '",
+                "CRVAL1  =   1.854787500000E+02",
+                "CDELT1  =  -2.777777777778E-03",
+                "CRPIX1  =   2.000000000000E+00",
+            ],
+            &payload,
+        );
+
+        let cube = parse_fits_cube_from_bytes(&fits).unwrap();
+        assert_eq!((cube.nx, cube.ny, cube.nz), (4, 3, 2));
+        assert_eq!(cube.data.len(), 24);
+        assert_eq!(cube.finite_count, 24);
+        assert_eq!(cube.unit, "Jy/beam");
+        assert_eq!(cube.object, "M61-TEST");
+        assert_eq!(cube.ctype, ["RA---SIN", "DEC--SIN", "VOPT"]);
+        assert_eq!(cube.cunit, ["deg", "deg", "m/s"]);
+        assert!((cube.crval[0] - 185.47875).abs() < 1e-6);
+        assert_eq!(cube.get(3, 2, 1), Some(123.0));
+        assert_eq!(cube.vmin, 0.0);
+        assert_eq!(cube.vmax, 123.0);
+    }
+
+    #[test]
+    fn test_parse_bitpix_16_bscale_bzero_and_bitpix_neg64() {
+        // BITPIX = 16 with BSCALE = 0.5, BZERO = 100.0
+        let raw_i16 = [0i16, 10i16, -20i16, 40i16];
+        let mut payload16 = Vec::new();
+        for v in raw_i16 {
+            payload16.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits16 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                   16",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "BSCALE  =                  0.5",
+                "BZERO   =                100.0",
+            ],
+            &payload16,
+        );
+        let cube16 = parse_fits_cube_from_bytes(&fits16).unwrap();
+        assert_eq!((cube16.nx, cube16.ny, cube16.nz), (2, 2, 1));
+        assert_eq!(cube16.data, vec![100.0, 105.0, 90.0, 120.0]);
+        assert_eq!(cube16.vmin, 90.0);
+        assert_eq!(cube16.vmax, 120.0);
+
+        // BITPIX = -64 with NaN ignored in vmin/vmax
+        let raw_f64 = [1.5f64, f64::NAN, -2.5f64, 4.25f64];
+        let mut payload64 = Vec::new();
+        for v in raw_f64 {
+            payload64.extend_from_slice(&v.to_be_bytes());
+        }
+        let fits64 = build_fits_bytes(
+            &[
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -64",
+                "NAXIS   =                    3",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "NAXIS3  =                    1",
+            ],
+            &payload64,
+        );
+        let cube64 = parse_fits_cube_from_bytes(&fits64).unwrap();
+        assert_eq!(cube64.finite_count, 3);
+        assert_eq!(cube64.vmin, -2.5);
+        assert_eq!(cube64.vmax, 4.25);
+    }
+}

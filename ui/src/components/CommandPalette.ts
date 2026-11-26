@@ -221,9 +221,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      '+ Open Local HDF5 Simulation…',
-      'POST /api/snapshot/open (Rust KD-Tree)',
-      'hdf5 open local native snapshot file load',
+      '+ Open Simulation / Snapshot…',
+      'Snapshots, multi-file snapdirs, FITS 3D cubes & NPZ (/api/simulation/open)',
+      'open simulation hdf5 h5 fits fit npz npy snapdir multi-file cutout local native snapshot file load inspect',
       30,
       () => store.patch({ hdf5ModalOpen: true }),
     );

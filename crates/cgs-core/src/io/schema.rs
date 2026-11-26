@@ -1,0 +1,801 @@
+//! Schema-agnostic simulation code classification and physical field alias resolution.
+//!
+//! Maps canonical astrophysical quantities (coordinates, mass, density, temperature,
+//! internal energy, electron abundance, metallicity, velocity, smoothing length, volume,
+//! neutral hydrogen, star formation rate, dust mass, magnetic field) across major
+//! cosmological simulation codes and grid/observational formats without hard-coding a
+//! single HDF5 schema.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// Canonical simulation family or dataset container kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SimCodeKind {
+    ArepoTng,
+    GizmoFire,
+    Simba,
+    Gadget4,
+    Eagle,
+    Swift,
+    AthenaGrid,
+    EnzoGrid,
+    FitsCube,
+    NumpyNpz,
+    GenericHdf5,
+}
+
+impl SimCodeKind {
+    /// Human-readable label for UI badges and logs.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ArepoTng => "AREPO / IllustrisTNG",
+            Self::GizmoFire => "GIZMO / FIRE-2",
+            Self::Simba => "SIMBA (GIZMO-MFM)",
+            Self::Gadget4 => "Gadget-4",
+            Self::Eagle => "EAGLE",
+            Self::Swift => "SWIFT",
+            Self::AthenaGrid => "Athena++ Grid",
+            Self::EnzoGrid => "Enzo AMR Grid",
+            Self::FitsCube => "FITS Data Cube",
+            Self::NumpyNpz => "NumPy Archive (NPZ/NPY)",
+            Self::GenericHdf5 => "Generic HDF5",
+        }
+    }
+
+    /// Returns `true` if this format represents a uniform or AMR grid rather than
+    /// unstructured Voronoi/SPH particles.
+    pub fn is_grid(self) -> bool {
+        matches!(self, Self::AthenaGrid | Self::EnzoGrid | Self::FitsCube)
+    }
+
+    /// Infer simulation code from discovered HDF5 gas dataset names, top-level group names,
+    /// and header attribute names.
+    pub fn detect_from_hdf5_schema(
+        gas_fields: &[&str],
+        top_groups: &[&str],
+        header_attrs: &[&str],
+    ) -> Self {
+        let has_field = |needle: &str| {
+            gas_fields.iter().any(|f| {
+                let leaf = f.rsplit('/').next().unwrap_or(f);
+                leaf.eq_ignore_ascii_case(needle) || f.eq_ignore_ascii_case(needle)
+            })
+        };
+        let has_group = |needle: &str| top_groups.iter().any(|g| g.eq_ignore_ascii_case(needle));
+        let has_attr = |needle: &str| header_attrs.iter().any(|a| a.eq_ignore_ascii_case(needle));
+
+        // SWIFT: explicit Units + Cosmology groups or pluralized field names
+        if (has_group("Units") && has_group("Cosmology"))
+            || has_field("InternalEnergies")
+            || has_field("MetalMassFractions")
+            || has_field("SmoothedMetalMassFractions")
+        {
+            return Self::Swift;
+        }
+
+        // SIMBA: Grackle ion fractions, dust masses, or AGS-Softening
+        if has_field("GrackleHI") || has_field("Dust_Masses") || has_field("AGS-Softening") {
+            return Self::Simba;
+        }
+
+        // EAGLE: SmoothedMetallicity or ElementAbundance subgroup
+        if has_field("SmoothedMetallicity")
+            || has_field("ElementAbundance")
+            || gas_fields
+                .iter()
+                .any(|f| f.contains("ElementAbundance/"))
+        {
+            return Self::Eagle;
+        }
+
+        // AREPO / IllustrisTNG: GFM_* fields or SubfindHsml without SPH SmoothingLength
+        if has_field("GFM_Metallicity")
+            || has_field("GFM_Metals")
+            || has_field("GFM_CoolingRate")
+            || has_field("GFM_AGNRadiation")
+            || has_attr("Git_commit")
+        {
+            return Self::ArepoTng;
+        }
+
+        // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
+        if has_field("SmoothingLength")
+            && (has_field("Metallicity")
+                || has_field("Potential")
+                || has_attr("Flag_Sfr")
+                || has_attr("Flag_Metals"))
+        {
+            return Self::GizmoFire;
+        }
+
+        // Athena++ uniform / MeshBlock grid HDF5
+        if has_group("MeshBlock")
+            || has_group("prim")
+            || (!has_group("PartType0") && (has_field("rho") || has_attr("MeshBlockSize")))
+        {
+            return Self::AthenaGrid;
+        }
+
+        // Enzo AMR grid hierarchy (Grid00000001, ...)
+        if top_groups.iter().any(|g| g.starts_with("Grid0000")) {
+            return Self::EnzoGrid;
+        }
+
+        // Gadget-4 / generic Gadget particle layout
+        if has_group("PartType0")
+            && has_field("Coordinates")
+            && (has_field("Density") || has_field("InternalEnergy"))
+        {
+            return Self::Gadget4;
+        }
+
+        Self::GenericHdf5
+    }
+}
+
+/// Particle/cell counts grouped by standard cosmological species.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartTypeCounts {
+    pub gas: u64,
+    pub dm: u64,
+    pub stars: u64,
+    pub bh: u64,
+}
+
+impl PartTypeCounts {
+    /// Total count across gas, dark matter, stars, and black holes.
+    #[inline]
+    pub fn total(self) -> u64 {
+        self.gas
+            .saturating_add(self.dm)
+            .saturating_add(self.stars)
+            .saturating_add(self.bh)
+    }
+}
+
+/// Canonical physical quantity key used by `FieldAliasTable`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CanonicalField {
+    Coordinates,
+    Mass,
+    Density,
+    Temperature,
+    InternalEnergy,
+    ElectronAbundance,
+    Metallicity,
+    Velocity,
+    SmoothingLength,
+    Volume,
+    NeutralHydrogen,
+    StarFormationRate,
+    DustMass,
+    MagneticField,
+}
+
+impl CanonicalField {
+    /// All canonical fields in deterministic discovery order.
+    pub const ALL: &'static [CanonicalField] = &[
+        Self::Coordinates,
+        Self::Mass,
+        Self::Density,
+        Self::Temperature,
+        Self::InternalEnergy,
+        Self::ElectronAbundance,
+        Self::Metallicity,
+        Self::Velocity,
+        Self::SmoothingLength,
+        Self::Volume,
+        Self::NeutralHydrogen,
+        Self::StarFormationRate,
+        Self::DustMass,
+        Self::MagneticField,
+    ];
+
+    /// Short canonical identifier string.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Coordinates => "coordinates",
+            Self::Mass => "mass",
+            Self::Density => "density",
+            Self::Temperature => "temperature",
+            Self::InternalEnergy => "internal_energy",
+            Self::ElectronAbundance => "electron_abundance",
+            Self::Metallicity => "metallicity",
+            Self::Velocity => "velocity",
+            Self::SmoothingLength => "smoothing_length",
+            Self::Volume => "volume",
+            Self::NeutralHydrogen => "neutral_hydrogen",
+            Self::StarFormationRate => "star_formation_rate",
+            Self::DustMass => "dust_mass",
+            Self::MagneticField => "magnetic_field",
+        }
+    }
+
+    /// Default expected vector component count for the canonical quantity.
+    pub fn default_components(self) -> usize {
+        match self {
+            Self::Coordinates | Self::Velocity | Self::MagneticField => 3,
+            _ => 1,
+        }
+    }
+
+    /// Default physical units hint string.
+    pub fn default_units_hint(self) -> &'static str {
+        match self {
+            Self::Coordinates | Self::SmoothingLength => "kpc",
+            Self::Mass | Self::DustMass => "Msun",
+            Self::Density => "cm^-3",
+            Self::Temperature => "K",
+            Self::InternalEnergy => "(km/s)^2",
+            Self::ElectronAbundance | Self::NeutralHydrogen => "dimensionless",
+            Self::Metallicity => "Z_sun",
+            Self::Velocity => "km/s",
+            Self::Volume => "kpc^3",
+            Self::StarFormationRate => "Msun/yr",
+            Self::MagneticField => "uG",
+        }
+    }
+}
+
+/// Discovered physical field available inside a simulation or cube dataset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredField {
+    pub canonical: String,
+    pub source_path: String,
+    pub dtype: String,
+    pub components: usize,
+    pub units_hint: String,
+}
+
+/// Complete resolved field mapping for a dataset's gas/grid schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedFieldMap {
+    pub coordinates: Option<String>,
+    pub mass: Option<String>,
+    pub density: Option<String>,
+    pub temperature: Option<String>,
+    pub internal_energy: Option<String>,
+    pub electron_abundance: Option<String>,
+    pub metallicity: Option<String>,
+    pub velocity: Option<String>,
+    pub smoothing_length: Option<String>,
+    pub volume: Option<String>,
+    pub neutral_hydrogen: Option<String>,
+    pub star_formation_rate: Option<String>,
+    pub dust_mass: Option<String>,
+    pub magnetic_field: Option<String>,
+}
+
+impl ResolvedFieldMap {
+    /// Returns `true` if minimum fields required for 3D thermodynamic visualization are present
+    /// (coordinates, density, and either direct temperature or internal energy).
+    pub fn has_minimum_gas_fields(&self) -> bool {
+        self.coordinates.is_some()
+            && self.density.is_some()
+            && (self.temperature.is_some() || self.internal_energy.is_some())
+    }
+}
+
+/// Schema-agnostic alias table mapping canonical astrophysical quantities across
+/// Arepo/TNG, FIRE-2/GIZMO, SIMBA, EAGLE, SWIFT, Gadget-4, and generic HDF5/NPZ layouts.
+#[derive(Debug, Clone)]
+pub struct FieldAliasTable {
+    aliases: HashMap<CanonicalField, Vec<&'static str>>,
+}
+
+impl Default for FieldAliasTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FieldAliasTable {
+    /// Construct the universal multi-code alias table covering all supported simulation families.
+    pub fn new() -> Self {
+        let mut aliases: HashMap<CanonicalField, Vec<&'static str>> = HashMap::new();
+
+        aliases.insert(
+            CanonicalField::Coordinates,
+            vec![
+                "PartType0/Coordinates",
+                "Coordinates",
+                "Gas/Coordinates",
+                "pos",
+                "positions",
+                "position",
+                "coords",
+                "x_kpc",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Mass,
+            vec![
+                "PartType0/Masses",
+                "Masses",
+                "PartType0/Mass",
+                "Mass",
+                "mass",
+                "m_msun",
+                "cell_mass",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Density,
+            vec![
+                "PartType0/Density",
+                "PartType0/Densities",
+                "Density",
+                "Densities",
+                "rho",
+                "density",
+                "nH",
+                "nh_cm3",
+                "NumberDensity",
+                "GasDensity",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Temperature,
+            vec![
+                "PartType0/Temperature",
+                "PartType0/Temperatures",
+                "Temperature",
+                "Temperatures",
+                "temp_k",
+                "temp",
+                "T_K",
+                "T",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::InternalEnergy,
+            vec![
+                "PartType0/InternalEnergy",
+                "PartType0/InternalEnergies",
+                "InternalEnergy",
+                "InternalEnergies",
+                "SpecificInternalEnergy",
+                "u_int",
+                "u",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::ElectronAbundance,
+            vec![
+                "PartType0/ElectronAbundance",
+                "ElectronAbundance",
+                "PartType0/ElectronNumberDensities",
+                "ElectronNumberDensities",
+                "ElectronFraction",
+                "ne",
+                "xe",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Metallicity,
+            vec![
+                "PartType0/GFM_Metallicity",
+                "GFM_Metallicity",
+                "PartType0/SmoothedMetallicity",
+                "SmoothedMetallicity",
+                "PartType0/SmoothedMetalMassFractions",
+                "SmoothedMetalMassFractions",
+                "PartType0/MetalMassFractions",
+                "MetalMassFractions",
+                "PartType0/Metallicity",
+                "Metallicity",
+                "z_solar",
+                "metallicity",
+                "Z",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Velocity,
+            vec![
+                "PartType0/Velocities",
+                "Velocities",
+                "PartType0/Velocity",
+                "Velocity",
+                "vel",
+                "velocities",
+                "v_kms",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::SmoothingLength,
+            vec![
+                "PartType0/SmoothingLength",
+                "PartType0/SmoothingLengths",
+                "SmoothingLength",
+                "SmoothingLengths",
+                "PartType0/AGS-Softening",
+                "AGS-Softening",
+                "PartType0/SubfindHsml",
+                "SubfindHsml",
+                "hsml_kpc",
+                "hsml",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::Volume,
+            vec![
+                "PartType0/Volume",
+                "PartType0/Volumes",
+                "Volume",
+                "Volumes",
+                "PartType0/CellVolume",
+                "CellVolume",
+                "volume",
+                "vol",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::NeutralHydrogen,
+            vec![
+                "PartType0/NeutralHydrogenAbundance",
+                "NeutralHydrogenAbundance",
+                "PartType0/GrackleHI",
+                "GrackleHI",
+                "PartType0/SpeciesFractions",
+                "SpeciesFractions",
+                "PartType0/ElementAbundance/Hydrogen",
+                "ElementAbundance/Hydrogen",
+                "x_hi",
+                "xHI",
+                "HI",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::StarFormationRate,
+            vec![
+                "PartType0/StarFormationRate",
+                "PartType0/StarFormationRates",
+                "StarFormationRate",
+                "StarFormationRates",
+                "SFR",
+                "sfr",
+            ],
+        );
+
+        aliases.insert(
+            CanonicalField::DustMass,
+            vec!["PartType0/Dust_Masses", "Dust_Masses", "DustMass", "dust"],
+        );
+
+        aliases.insert(
+            CanonicalField::MagneticField,
+            vec![
+                "PartType0/MagneticField",
+                "MagneticField",
+                "Bfield",
+                "B_field",
+                "B",
+            ],
+        );
+
+        Self { aliases }
+    }
+
+    /// Construct a code-prioritized alias table (puts the code's native field names first
+    /// while retaining all fallback aliases).
+    pub fn for_code(kind: SimCodeKind) -> Self {
+        let mut table = Self::new();
+        match kind {
+            SimCodeKind::ArepoTng => {
+                table.prioritize(
+                    CanonicalField::Metallicity,
+                    &["PartType0/GFM_Metallicity", "GFM_Metallicity"],
+                );
+                table.prioritize(
+                    CanonicalField::Volume,
+                    &["PartType0/Volume", "Volume"],
+                );
+            }
+            SimCodeKind::GizmoFire => {
+                table.prioritize(
+                    CanonicalField::Metallicity,
+                    &["PartType0/Metallicity", "Metallicity"],
+                );
+                table.prioritize(
+                    CanonicalField::SmoothingLength,
+                    &["PartType0/SmoothingLength", "SmoothingLength"],
+                );
+            }
+            SimCodeKind::Simba => {
+                table.prioritize(
+                    CanonicalField::NeutralHydrogen,
+                    &["PartType0/GrackleHI", "GrackleHI"],
+                );
+                table.prioritize(
+                    CanonicalField::SmoothingLength,
+                    &[
+                        "PartType0/SmoothingLength",
+                        "SmoothingLength",
+                        "PartType0/AGS-Softening",
+                        "AGS-Softening",
+                    ],
+                );
+            }
+            SimCodeKind::Eagle => {
+                table.prioritize(
+                    CanonicalField::Metallicity,
+                    &[
+                        "PartType0/SmoothedMetallicity",
+                        "SmoothedMetallicity",
+                        "PartType0/Metallicity",
+                    ],
+                );
+            }
+            SimCodeKind::Swift => {
+                table.prioritize(
+                    CanonicalField::Density,
+                    &["PartType0/Densities", "Densities"],
+                );
+                table.prioritize(
+                    CanonicalField::InternalEnergy,
+                    &["PartType0/InternalEnergies", "InternalEnergies"],
+                );
+                table.prioritize(
+                    CanonicalField::Metallicity,
+                    &[
+                        "PartType0/SmoothedMetalMassFractions",
+                        "PartType0/MetalMassFractions",
+                        "MetalMassFractions",
+                    ],
+                );
+                table.prioritize(
+                    CanonicalField::SmoothingLength,
+                    &["PartType0/SmoothingLengths", "SmoothingLengths"],
+                );
+            }
+            _ => {}
+        }
+        table
+    }
+
+    fn prioritize(&mut self, field: CanonicalField, preferred: &[&'static str]) {
+        if let Some(list) = self.aliases.get_mut(&field) {
+            for &name in preferred.iter().rev() {
+                list.retain(|&existing| existing != name);
+                list.insert(0, name);
+            }
+        }
+    }
+
+    /// Return ordered candidate aliases for a canonical field.
+    pub fn aliases_for(&self, field: CanonicalField) -> &[&'static str] {
+        self.aliases.get(&field).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Resolve a canonical quantity against a list of dataset field paths/names.
+    ///
+    /// Matching priority:
+    /// 1. Exact path match (case-sensitive)
+    /// 2. Exact leaf-name match after final `/` (case-sensitive)
+    /// 3. Case-insensitive path or leaf match
+    pub fn resolve_field(&self, field: CanonicalField, available: &[&str]) -> Option<String> {
+        let candidates = self.aliases_for(field);
+
+        // Pass 1: exact match
+        for &cand in candidates {
+            if let Some(&hit) = available.iter().find(|&&avail| avail == cand) {
+                return Some(hit.to_string());
+            }
+        }
+
+        // Pass 2: leaf name match (strips group prefix like "PartType0/" or trailing ".npy")
+        for &cand in candidates {
+            let cand_leaf = strip_path_and_npy(cand);
+            if let Some(&hit) = available
+                .iter()
+                .find(|&&avail| strip_path_and_npy(avail) == cand_leaf)
+            {
+                return Some(hit.to_string());
+            }
+        }
+
+        // Pass 3: case-insensitive match on leaf
+        for &cand in candidates {
+            let cand_leaf = strip_path_and_npy(cand);
+            if let Some(&hit) = available
+                .iter()
+                .find(|&&avail| strip_path_and_npy(avail).eq_ignore_ascii_case(cand_leaf))
+            {
+                return Some(hit.to_string());
+            }
+        }
+
+        None
+    }
+
+    /// Resolve all canonical gas fields in one pass.
+    pub fn resolve_all(&self, available: &[&str]) -> ResolvedFieldMap {
+        ResolvedFieldMap {
+            coordinates: self.resolve_field(CanonicalField::Coordinates, available),
+            mass: self.resolve_field(CanonicalField::Mass, available),
+            density: self.resolve_field(CanonicalField::Density, available),
+            temperature: self.resolve_field(CanonicalField::Temperature, available),
+            internal_energy: self.resolve_field(CanonicalField::InternalEnergy, available),
+            electron_abundance: self.resolve_field(CanonicalField::ElectronAbundance, available),
+            metallicity: self.resolve_field(CanonicalField::Metallicity, available),
+            velocity: self.resolve_field(CanonicalField::Velocity, available),
+            smoothing_length: self.resolve_field(CanonicalField::SmoothingLength, available),
+            volume: self.resolve_field(CanonicalField::Volume, available),
+            neutral_hydrogen: self.resolve_field(CanonicalField::NeutralHydrogen, available),
+            star_formation_rate: self.resolve_field(CanonicalField::StarFormationRate, available),
+            dust_mass: self.resolve_field(CanonicalField::DustMass, available),
+            magnetic_field: self.resolve_field(CanonicalField::MagneticField, available),
+        }
+    }
+
+    /// Build a list of `DiscoveredField` entries for every canonical field present in `available`.
+    pub fn discover_fields(&self, available: &[&str]) -> Vec<DiscoveredField> {
+        let mut out = Vec::new();
+        for &cf in CanonicalField::ALL {
+            if let Some(source_path) = self.resolve_field(cf, available) {
+                out.push(DiscoveredField {
+                    canonical: cf.key().to_string(),
+                    source_path,
+                    dtype: "unknown".to_string(),
+                    components: cf.default_components(),
+                    units_hint: cf.default_units_hint().to_string(),
+                });
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn strip_path_and_npy(name: &str) -> &str {
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    leaf.strip_suffix(".npy").unwrap_or(leaf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sim_code_detection_across_codes() {
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "ElectronAbundance",
+                    "GFM_Metallicity"
+                ],
+                &["Header", "PartType0", "PartType4"],
+                &["BoxSize", "Redshift"],
+            ),
+            SimCodeKind::ArepoTng
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "SmoothingLength",
+                    "Metallicity"
+                ],
+                &["Header", "PartType0", "PartType4"],
+                &["BoxSize", "Flag_Sfr"],
+            ),
+            SimCodeKind::GizmoFire
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "GrackleHI",
+                    "Dust_Masses",
+                    "AGS-Softening"
+                ],
+                &["Header", "PartType0"],
+                &["BoxSize"],
+            ),
+            SimCodeKind::Simba
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Densities", "InternalEnergies", "MetalMassFractions"],
+                &["Header", "Units", "Cosmology", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Swift
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Density", "Temperature", "SmoothedMetallicity"],
+                &["Header", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Eagle
+        );
+
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Density", "InternalEnergy", "Masses"],
+                &["Header", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Gadget4
+        );
+    }
+
+    #[test]
+    fn test_field_alias_resolution_across_schemas() {
+        // SWIFT pluralized schema
+        let swift_fields = [
+            "PartType0/Coordinates",
+            "PartType0/Masses",
+            "PartType0/Densities",
+            "PartType0/InternalEnergies",
+            "PartType0/MetalMassFractions",
+            "PartType0/SmoothingLengths",
+            "PartType0/Velocities",
+        ];
+        let swift_table = FieldAliasTable::for_code(SimCodeKind::Swift);
+        let resolved = swift_table.resolve_all(&swift_fields);
+        assert!(resolved.has_minimum_gas_fields());
+        assert_eq!(resolved.density.as_deref(), Some("PartType0/Densities"));
+        assert_eq!(
+            resolved.internal_energy.as_deref(),
+            Some("PartType0/InternalEnergies")
+        );
+        assert_eq!(
+            resolved.metallicity.as_deref(),
+            Some("PartType0/MetalMassFractions")
+        );
+        assert_eq!(
+            resolved.smoothing_length.as_deref(),
+            Some("PartType0/SmoothingLengths")
+        );
+
+        // NPZ flat layout with .npy extensions
+        let npz_fields = ["x_kpc.npy", "nh_cm3.npy", "temp_k.npy", "z_solar.npy", "hsml_kpc.npy"];
+        let generic_table = FieldAliasTable::new();
+        let npz_resolved = generic_table.resolve_all(&npz_fields);
+        assert!(npz_resolved.has_minimum_gas_fields());
+        assert_eq!(npz_resolved.coordinates.as_deref(), Some("x_kpc.npy"));
+        assert_eq!(npz_resolved.density.as_deref(), Some("nh_cm3.npy"));
+        assert_eq!(npz_resolved.temperature.as_deref(), Some("temp_k.npy"));
+        assert_eq!(npz_resolved.metallicity.as_deref(), Some("z_solar.npy"));
+        assert_eq!(
+            npz_resolved.smoothing_length.as_deref(),
+            Some("hsml_kpc.npy")
+        );
+    }
+
+    #[test]
+    fn test_part_type_counts_total() {
+        let counts = PartTypeCounts {
+            gas: 58_588_459,
+            dm: 50_000_000,
+            stars: 16_869_462,
+            bh: 1,
+        };
+        assert_eq!(counts.total(), 125_457_922);
+    }
+}

@@ -175,8 +175,14 @@ export class StatusBar {
       return;
     }
 
-    this.snapshotEl.innerHTML = renderSegments(['Local HDF5', t.snapshotLabel]);
-    this.snapshotEl.title = `Local HDF5 — ${t.snapshotLabel}`;
+    const localPathLower = (obj.hdf5Path ?? '').toLowerCase();
+    const localTag = /\.(fits|fit|fts)$/.test(localPathLower)
+      ? 'Local FITS'
+      : /\.(npz|npy)$/.test(localPathLower)
+        ? 'Local NPZ'
+        : 'Local HDF5';
+    this.snapshotEl.innerHTML = renderSegments([localTag, t.snapshotLabel]);
+    this.snapshotEl.title = `${localTag} — ${t.snapshotLabel}`;
     this.cellsEl.textContent = t.activeCells.toLocaleString();
     this.rayLatEl.textContent = `${t.rayLatencyMs.toFixed(1)} ms`;
     this.voxLatEl.textContent = `${t.voxelizeLatencyMs.toFixed(1)} ms`;

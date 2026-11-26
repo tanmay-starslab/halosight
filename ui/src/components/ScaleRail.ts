@@ -121,8 +121,8 @@ export class ScaleRail {
       </div>
 
       <div class="rail-top-actions rail-hide-collapsed">
-        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5" title="Load a local .hdf5 or .h5 snapshot">
-          + Open Local HDF5
+        <button type="button" class="rail-local-hdf5-btn" data-action="open-hdf5" title="Open local simulation snapshot, multi-file snapdir, FITS 3D cube, or NPZ (⌘O)">
+          Open Simulation…
         </button>
       </div>
 

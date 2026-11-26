@@ -338,8 +338,12 @@ interface TauriGlobalLike {
   };
 }
 
-function isHdf5Filename(name: string): boolean {
-  return /\.(hdf5|h5)$/i.test(name.trim());
+function isSimulationFilename(name: string): boolean {
+  const trimmed = name.trim();
+  return (
+    /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap)$/i.test(trimmed) ||
+    /(?:^|[\\/])snapdir[_-][^\\/]*$/i.test(trimmed)
+  );
 }
 
 function basenameOf(path: string): string {
@@ -424,7 +428,10 @@ function installWindowHdf5DropOverlay(
   overlay.className = 'cgs-dnd-overlay';
   overlay.dataset.slot = 'window-dnd-overlay';
   overlay.setAttribute('role', 'region');
-  overlay.setAttribute('aria-label', 'Drop HDF5 simulation snapshot');
+  overlay.setAttribute(
+    'aria-label',
+    'Drop simulation snapshot or 3D cube (.hdf5, .h5, .fits, .fit, .npz, .npy)',
+  );
   overlay.setAttribute('aria-hidden', 'true');
   overlay.innerHTML = `
     <div class="cgs-dnd-card">
@@ -435,17 +442,18 @@ function installWindowHdf5DropOverlay(
           <path d="M4 15.5v2.2A2.3 2.3 0 0 0 6.3 20h11.4a2.3 2.3 0 0 0 2.3-2.3v-2.2"/>
         </svg>
       </div>
-      <div class="cgs-dnd-title">Drop .hdf5 / .h5 Simulation Snapshot to Load in Rust Engine</div>
+      <div class="cgs-dnd-title">Drop .hdf5, .h5, .fits, .fit, .npz, or .npy Simulation to Load</div>
       <div class="cgs-dnd-sub">
-        Streams Voronoi, SPH, or AMR gas cells directly into the local Rust KD-tree &amp; CLOUDY c17.03 engine
+        Streams snapshots, multi-file snapdirs, cutouts, FITS 3D cubes, and NPZ volumes into the local Rust KD-tree &amp; CLOUDY c17.03 engine
       </div>
       <div class="cgs-dnd-badges mono">
         <span>IllustrisTNG</span>
         <span>FIRE-2</span>
-        <span>EAGLE</span>
         <span>SIMBA</span>
-        <span>Enzo / FOGGIE</span>
-        <span>Athena++</span>
+        <span>EAGLE</span>
+        <span>SWIFT</span>
+        <span>FITS 3D</span>
+        <span>NPZ</span>
       </div>
     </div>
   `;
@@ -500,7 +508,7 @@ function installWindowHdf5DropOverlay(
   const loadNativePath = async (fullPath: string) => {
     const fileLabel = basenameOf(fullPath);
     uisfx.play('select');
-    showToast('Loading HDF5 snapshot…', fileLabel);
+    showToast('Loading simulation…', fileLabel);
     try {
       const res = await openNativeSnapshot(fullPath);
       const existing = store.get().nativeSnapshots.filter((s) => s.id !== res.object.id);
@@ -516,23 +524,23 @@ function installWindowHdf5DropOverlay(
       });
       showToast(
         `Loaded ${res.object.name}`,
-        `${res.latencyMs.toFixed(1)} ms (${res.source === 'rust-local' ? 'Rust KD-tree' : 'Preview'})`,
+        `${res.latencyMs.toFixed(1)} ms (${res.source === 'rust-local' ? 'Rust Engine' : 'Preview'})`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      openHdf5ModalPrefilled(fullPath, `Failed to open dropped snapshot: ${msg}`);
+      openHdf5ModalPrefilled(fullPath, `Failed to open dropped simulation: ${msg}`);
     }
   };
 
   const handleNativePaths = (paths: string[]) => {
     const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
     if (cleaned.length === 0) return;
-    const target = cleaned.find(isHdf5Filename) ?? cleaned[0];
-    if (isHdf5Filename(target)) {
+    const target = cleaned.find(isSimulationFilename) ?? cleaned[0];
+    if (isSimulationFilename(target)) {
       void loadNativePath(target);
     } else {
       uisfx.play('click');
-      showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(target));
+      showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(target));
     }
   };
 
@@ -563,7 +571,7 @@ function installWindowHdf5DropOverlay(
   const onDrop = (e: DragEvent) => {
     const dt = e.dataTransfer;
     const files = Array.from(dt?.files ?? []);
-    const targetFile = files.find((f) => isHdf5Filename(f.name)) ?? files[0] ?? null;
+    const targetFile = files.find((f) => isSimulationFilename(f.name)) ?? files[0] ?? null;
     const nativePath = extractNativePathFromDrop(targetFile, dt);
     const isFileDrop = hasDraggedFiles(e) || files.length > 0 || nativePath !== null;
     resetOverlay();
@@ -573,23 +581,23 @@ function installWindowHdf5DropOverlay(
     e.stopPropagation();
 
     if (nativePath) {
-      if (isHdf5Filename(nativePath)) {
+      if (isSimulationFilename(nativePath)) {
         void loadNativePath(nativePath);
       } else {
         uisfx.play('click');
-        showToast('Drop an .hdf5 or .h5 snapshot', basenameOf(nativePath));
+        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', basenameOf(nativePath));
       }
       return;
     }
 
     if (targetFile) {
-      if (isHdf5Filename(targetFile.name)) {
+      if (isSimulationFilename(targetFile.name)) {
         uisfx.play('popover-open');
         openHdf5ModalPrefilled(targetFile.name);
-        showToast('HDF5 file ready to load', targetFile.name);
+        showToast('Simulation file ready to load', targetFile.name);
       } else {
         uisfx.play('click');
-        showToast('Drop an .hdf5 or .h5 snapshot', targetFile.name);
+        showToast('Drop a simulation file (.hdf5, .h5, .fits, .fit, .npz, .npy)', targetFile.name);
       }
     }
   };

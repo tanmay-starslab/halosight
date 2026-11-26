@@ -41,13 +41,15 @@ Chromium:
   - MacBook 13" `1280x800` viewport check (0 overlaps, 0 px overflow, 3-column Spectra readability -> 1440x900 restore)
   - Rust Telemetry Latency & Schema (`GET /api/telemetry` x10, HTTP 200, valid RSS/uptime/cache fields, median < 5.0 ms)
   - 3D Canvas Focus Shortcut Pass-Through (click 3D WebGL `<canvas>` -> `v` toggles stack/grid -> `?` opens shortcuts modal -> `Escape` closes)
+  - Real-Simulation Live Inspector API (`POST /api/simulation/inspect` on multi-file 8-shard FIRE-2 dir + shard-0 auto-stitch, TNG50-1 cutout, and FITS 3D cube, < 500 ms)
+  - Generalized Open Simulation Modal & Real FITS 3D Cube Load (`[data-sim-inspect-card]` preview + live 3D viewer load, 0 middle dots, 0 overlaps, 0 errors)
   - Dark Obsidian & Light Alabaster themes
   - Command Palette (Cmd/Ctrl+K)
   - HelpModal + Data Credits (BibTeX)
   - Software Updater modal
   - Local HDF5 (`cutout_slim_R400_sub488530.hdf5`, if present)
 
-Asserts (51 steps total):
+Asserts (53 steps total):
   - 0 browser console errors
   - 0 uncaught page errors
   - 0 HTTP >= 400 responses
@@ -2172,10 +2174,12 @@ def run_suite(args: argparse.Namespace) -> int:
                         after_screenshot=_after_favorites_bookmark,
                     )
 
-                    # Step 10f: Local HDF5 File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
+                    # Step 10f: Local Simulation File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
                     def _step_hdf5_file_browser() -> dict[str, Any]:
                         page.locator("[data-action='open-hdf5']").click()
-                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog = page.locator(
+                            "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                        ).first
                         dialog.wait_for(state="visible", timeout=10000)
                         browser_panel = dialog.locator("[data-slot='fs-browser']")
                         browser_panel.wait_for(state="visible", timeout=10000)
@@ -2195,6 +2199,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 const rows = Array.from(dlg.querySelectorAll("[data-slot='fs-entries'] button[data-fs-path]"));
                                 const dirs = rows.filter((r) => r.dataset.fsKind === 'dir').length;
                                 const hdf5 = rows.filter((r) => r.dataset.fsKind === 'hdf5').length;
+                                const simLoadable = rows.filter((r) => r.dataset.simLoadable === 'true').length;
                                 const shortcuts = Array.from(dlg.querySelectorAll("[data-slot='fs-shortcuts'] button"))
                                     .map((b) => (b.textContent || '').trim());
                                 const currentDir = (dlg.querySelector("[data-slot='fs-current-dir']")?.textContent || '').trim();
@@ -2204,20 +2209,23 @@ def run_suite(args: argparse.Namespace) -> int:
                                     entry_count: rows.length,
                                     dir_count: dirs,
                                     hdf5_count: hdf5,
+                                    sim_loadable_count: simLoadable,
                                     shortcuts,
                                     has_up_button: hasUp,
                                 };
                             }"""
                         )
                         if fs_info["entry_count"] < 1:
-                            raise AssertionError("HDF5 file browser populated 0 entries from GET /api/fs/list")
+                            raise AssertionError("Open Simulation file browser populated 0 entries from GET /api/fs/list")
                         if not fs_info["has_up_button"]:
-                            raise AssertionError("HDF5 file browser missing ↑ Up button")
+                            raise AssertionError("Open Simulation file browser missing ↑ Up button")
                         return fs_info
 
                     def _after_hdf5_file_browser() -> dict[str, Any]:
                         page.keyboard.press("Escape")
-                        dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                        dialog = page.locator(
+                            "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                        ).first
                         dialog.wait_for(state="hidden", timeout=5000)
                         page.wait_for_timeout(200)
                         return {"closed_with_esc": True}
@@ -2841,7 +2849,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     if hdf5_path is not None and hdf5_path.exists():
                         def _step_local_hdf5() -> dict[str, Any]:
                             page.locator("[data-action='open-hdf5']").click()
-                            dialog = page.locator("[role='dialog'][aria-label='Open Native HDF5']")
+                            dialog = page.locator(
+                                "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
+                            ).first
                             dialog.wait_for(state="visible")
                             dialog.locator("[data-slot='path-input']").fill(str(hdf5_path))
                             dialog.locator("[data-action='submit-path']").click()
@@ -7499,6 +7509,359 @@ def run_suite(args: argparse.Namespace) -> int:
                             _close_shortcuts_modal()
                         except Exception:  # noqa: BLE001
                             pass
+
+                    # Step 52: Real-Simulation Live Inspector API (POST /api/simulation/inspect on real Sol datasets)
+                    real_sim_fire_dir = Path("/scratch/tsingh65/FIRE/snapdir_600")
+                    real_sim_fire_shard0 = Path("/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5")
+                    real_sim_tng50 = Path("/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5")
+                    real_sim_fits = Path(
+                        "/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits"
+                    )
+
+                    def _extract_sim_inspect_metrics(payload: dict[str, Any]) -> dict[str, Any]:
+                        header = payload.get("header") if isinstance(payload.get("header"), dict) else {}
+                        shards_val = (
+                            payload.get("shard_count")
+                            if payload.get("shard_count") is not None
+                            else payload.get("num_shards")
+                            if payload.get("num_shards") is not None
+                            else payload.get("num_files")
+                        )
+                        if shards_val is None:
+                            for list_key in ("shards", "shard_paths"):
+                                if isinstance(payload.get(list_key), list):
+                                    shards_val = len(payload[list_key])
+                                    break
+                        if shards_val is None and header.get("num_files_per_snapshot") is not None:
+                            shards_val = header.get("num_files_per_snapshot")
+                        shard_count = int(shards_val) if isinstance(shards_val, (int, float)) else 1
+
+                        pt = {0: 0, 1: 0, 4: 0, 5: 0}
+
+                        def _record_pt(idx: int, val: Any) -> None:
+                            if idx not in pt:
+                                return
+                            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                                pt[idx] = max(pt[idx], int(val))
+                            elif isinstance(val, dict):
+                                for ck in ("count", "num_particles", "total", "n", "length"):
+                                    cv = val.get(ck)
+                                    if isinstance(cv, (int, float)) and not isinstance(cv, bool) and cv >= 0:
+                                        pt[idx] = max(pt[idx], int(cv))
+
+                        for src_key in (
+                            "part_types",
+                            "part_counts",
+                            "parttype_counts",
+                            "part_type_counts",
+                            "particle_counts",
+                            "particles",
+                        ):
+                            src = payload.get(src_key)
+                            if isinstance(src, dict):
+                                for k, v in src.items():
+                                    kl = str(k).lower()
+                                    if kl in ("parttype0", "0", "gas", "cells"):
+                                        _record_pt(0, v)
+                                    elif kl in ("parttype1", "1", "dm", "dark_matter", "darkmatter"):
+                                        _record_pt(1, v)
+                                    elif kl in ("parttype4", "4", "stars", "star"):
+                                        _record_pt(4, v)
+                                    elif kl in ("parttype5", "5", "bh", "black_holes", "blackholes"):
+                                        _record_pt(5, v)
+                            elif isinstance(src, list):
+                                for item in src:
+                                    if not isinstance(item, dict):
+                                        continue
+                                    lbl = str(
+                                        item.get("type")
+                                        or item.get("part_type")
+                                        or item.get("name")
+                                        or item.get("label")
+                                        or item.get("id")
+                                        or ""
+                                    ).lower()
+                                    if "parttype0" in lbl or lbl == "0" or "gas" in lbl:
+                                        _record_pt(0, item)
+                                    elif "parttype1" in lbl or lbl == "1" or "dark" in lbl or lbl == "dm":
+                                        _record_pt(1, item)
+                                    elif "parttype4" in lbl or lbl == "4" or "star" in lbl:
+                                        _record_pt(4, item)
+                                    elif "parttype5" in lbl or lbl == "5" or "black" in lbl or lbl == "bh":
+                                        _record_pt(5, item)
+
+                        npt = payload.get("num_part_total") or header.get("num_part_total")
+                        if isinstance(npt, list):
+                            for idx in (0, 1, 4, 5):
+                                if idx < len(npt):
+                                    _record_pt(idx, npt[idx])
+
+                        for k in ("parttype0_count", "part_type_0", "gas_count", "num_gas", "num_cells"):
+                            if payload.get(k) is not None:
+                                _record_pt(0, payload.get(k))
+                        for k in ("parttype1_count", "part_type_1", "dm_count", "dark_matter_count", "num_dm"):
+                            if payload.get(k) is not None:
+                                _record_pt(1, payload.get(k))
+                        for k in ("parttype4_count", "part_type_4", "star_count", "stars_count", "num_stars"):
+                            if payload.get(k) is not None:
+                                _record_pt(4, payload.get(k))
+                        for k in ("parttype5_count", "part_type_5", "bh_count", "black_hole_count", "num_bh"):
+                            if payload.get(k) is not None:
+                                _record_pt(5, payload.get(k))
+
+                        return {
+                            "shard_count": shard_count,
+                            "parttype0": pt[0],
+                            "parttype1": pt[1],
+                            "parttype4": pt[4],
+                            "parttype5": pt[5],
+                            "code": payload.get("code")
+                            or payload.get("sim_code")
+                            or payload.get("simulation_code")
+                            or payload.get("detected_code")
+                            or payload.get("format"),
+                        }
+
+                    real_inspect_targets: list[tuple[str, Path, dict[str, Any]]] = [
+                        ("fire2_snapdir", real_sim_fire_dir, {"expect_shards": 8, "expect_pt014": True}),
+                        ("fire2_shard0", real_sim_fire_shard0, {"expect_shards": 8, "expect_pt014": True}),
+                        ("tng50_cutout", real_sim_tng50, {"expect_pt014": True}),
+                        ("fits_3d_cube", real_sim_fits, {"expect_fits": True}),
+                    ]
+                    present_inspect_targets = [t for t in real_inspect_targets if t[1].exists()]
+
+                    if present_inspect_targets:
+                        def _step_open_simulation_inspect_real() -> dict[str, Any]:
+                            limit_ms = 500.0
+                            results: dict[str, Any] = {}
+                            conn = http.client.HTTPConnection("127.0.0.1", args.port, timeout=15.0)
+                            try:
+                                for label, target_path, checks in present_inspect_targets:
+                                    req_body = json.dumps({"path": str(target_path)}).encode("utf-8")
+                                    t0 = time.perf_counter()
+                                    conn.request(
+                                        "POST",
+                                        "/api/simulation/inspect",
+                                        body=req_body,
+                                        headers={"Content-Type": "application/json"},
+                                    )
+                                    resp = conn.getresponse()
+                                    raw_body = resp.read()
+                                    dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                    if resp.status != 200:
+                                        raise AssertionError(
+                                            f"POST /api/simulation/inspect ({label}: {target_path}) returned HTTP {resp.status}: "
+                                            f"{raw_body.decode('utf-8', errors='replace')[:240]}"
+                                        )
+                                    if dt_ms >= limit_ms:
+                                        raise AssertionError(
+                                            f"POST /api/simulation/inspect ({label}) latency {dt_ms:.2f} ms >= {limit_ms:.0f} ms limit"
+                                        )
+                                    payload = json.loads(raw_body.decode("utf-8"))
+                                    metrics = _extract_sim_inspect_metrics(payload)
+
+                                    if "expect_shards" in checks and metrics["shard_count"] != checks["expect_shards"]:
+                                        raise AssertionError(
+                                            f"Inspect ({label}) expected shard_count == {checks['expect_shards']}, "
+                                            f"got {metrics['shard_count']} (payload keys={sorted(payload.keys())})"
+                                        )
+                                    if checks.get("expect_pt014"):
+                                        for pt_key in ("parttype0", "parttype1", "parttype4"):
+                                            if metrics[pt_key] <= 0:
+                                                raise AssertionError(
+                                                    f"Inspect ({label}) expected {pt_key} > 0, got {metrics}"
+                                                )
+                                    if checks.get("expect_fits"):
+                                        code_str = str(metrics.get("code") or "").lower()
+                                        has_shape = any(
+                                            payload.get(k) is not None
+                                            for k in (
+                                                "grid_dims",
+                                                "fits_header",
+                                                "shape",
+                                                "cube_shape",
+                                                "dimensions",
+                                                "naxis_dims",
+                                                "num_voxels",
+                                                "voxel_count",
+                                            )
+                                        )
+                                        if "fits" not in code_str and not has_shape:
+                                            raise AssertionError(
+                                                f"Inspect ({label}) missing FITS 3D cube metadata: {payload}"
+                                            )
+
+                                    results[label] = {
+                                        "path": str(target_path),
+                                        "latency_ms": dt_ms,
+                                        **metrics,
+                                    }
+                            finally:
+                                conn.close()
+                            return {"limit_ms": limit_ms, "inspected": results}
+
+                        record_step(
+                            "open_simulation_inspect_real",
+                            _step_open_simulation_inspect_real,
+                        )
+                    else:
+                        steps.append(
+                            StepResult(
+                                name="open_simulation_inspect_real",
+                                status="skipped",
+                                duration_ms=0.0,
+                                details={"reason": "No real Sol simulation datasets present on disk"},
+                            )
+                        )
+                        print("  [SKIP] open_simulation_inspect_real (real Sol datasets not present)")
+
+                    # Step 53: Open Simulation Modal Inspect Preview & Real FITS 3D Cube Load
+                    modal_inspect_target = (
+                        real_sim_fits
+                        if real_sim_fits.exists()
+                        else (real_sim_tng50 if real_sim_tng50.exists() else None)
+                    )
+                    if modal_inspect_target is not None:
+                        def _step_open_simulation_modal_fits_load() -> dict[str, Any]:
+                            err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
+
+                            if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
+                                page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                                page.wait_for_timeout(300)
+
+                            split_btn = page.locator("[data-layout='split']").first
+                            if split_btn.count() > 0 and split_btn.is_visible():
+                                if "active" not in (split_btn.get_attribute("class") or ""):
+                                    split_btn.click(timeout=25000)
+                                    page.wait_for_timeout(250)
+
+                            # Verify generalized toolbar & rail button labels
+                            top_open_btn = page.locator(".header-right [data-cmd='open-hdf5']").first
+                            top_open_btn.wait_for(state="visible", timeout=10000)
+                            top_btn_text = (top_open_btn.inner_text() or "").strip()
+                            if "Open Sim" not in top_btn_text:
+                                raise AssertionError(f"Expected top-right button 'Open Sim', got {top_btn_text!r}")
+
+                            rail_open_btn = page.locator("[data-action='open-hdf5']").first
+                            rail_open_btn.wait_for(state="visible", timeout=10000)
+                            rail_btn_text = (rail_open_btn.inner_text() or "").strip()
+                            if "Open Simulation" not in rail_btn_text:
+                                raise AssertionError(f"Expected ScaleRail button 'Open Simulation…', got {rail_btn_text!r}")
+
+                            rail_open_btn.click(timeout=15000)
+                            dialog = page.locator(
+                                "[data-sim-modal], [role='dialog'][aria-label='Open Simulation']"
+                            ).first
+                            dialog.wait_for(state="visible", timeout=10000)
+
+                            dialog.locator("[data-slot='path-input']").fill(str(modal_inspect_target))
+                            dialog.locator("[data-action='inspect-path']").click(timeout=10000)
+
+                            inspect_card = dialog.locator("[data-sim-inspect-card]").first
+                            page.wait_for_function(
+                                """() => {
+                                    const card = document.querySelector("[data-sim-inspect-card]");
+                                    return Boolean(card && !card.hidden && card.dataset.inspectState === 'ready');
+                                }""",
+                                timeout=15000,
+                            )
+                            page.wait_for_timeout(250)
+
+                            card_audit = dialog.evaluate(
+                                """(dlg) => {
+                                    const card = dlg.querySelector("[data-sim-inspect-card]");
+                                    const dlgTxt = (dlg.innerText || '').trim();
+                                    const cardTxt = (card?.innerText || '').trim();
+                                    const codeBadge = (card?.querySelector("[data-sim-code]")?.textContent || '').trim();
+                                    return {
+                                        modal_middle_dots: (dlgTxt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                        card_middle_dots: (cardTxt.match(/[\\u00b7\\u2022]/g) || []).length,
+                                        code_badge: codeBadge,
+                                        card_text_len: cardTxt.length,
+                                    };
+                                }"""
+                            )
+                            if card_audit["modal_middle_dots"] > 0 or card_audit["card_middle_dots"] > 0:
+                                raise AssertionError(
+                                    f"Open Simulation modal/inspect card contains forbidden middle dots: {card_audit}"
+                                )
+                            if not card_audit["code_badge"]:
+                                raise AssertionError(
+                                    f"[data-sim-inspect-card] missing detected simulation code badge: {card_audit}"
+                                )
+
+                            inspect_overlaps = check_layout_overlaps(page, "open_simulation_inspect")
+                            if inspect_overlaps:
+                                overlap_violations.extend(inspect_overlaps)
+                                raise AssertionError(
+                                    f"Open Simulation inspect modal has overlaps: {inspect_overlaps[:3]}"
+                                )
+
+                            inspect_shot_path = out_dir / "open_simulation_inspect.png"
+                            page.screenshot(path=str(inspect_shot_path), full_page=False)
+
+                            # Load dataset into live 3D viewer
+                            dialog.locator("[data-action='submit-path']").click(timeout=15000)
+                            dialog.wait_for(state="hidden", timeout=max(45000, int(args.timeout * 1000)))
+
+                            page.locator(".header-breadcrumb .crumb-src").first.wait_for(
+                                state="visible", timeout=20000
+                            )
+                            frame = get_3d_frame(page, timeout_ms=max(45000, int(args.timeout * 1000)))
+                            canvas_loc = frame.locator("#v3d-root canvas").first
+                            canvas_loc.wait_for(state="visible", timeout=25000)
+                            frame.locator("#v3d-stage .v3d-leg").wait_for(
+                                state="visible", timeout=20000
+                            )
+                            stage_text = (frame.locator("#v3d-stage").inner_text() or "").strip()
+                            if "3D data not available" in stage_text:
+                                raise AssertionError(
+                                    f"3D viewer failed to render FITS cube: {stage_text[:200]}"
+                                )
+                            cbox = canvas_loc.bounding_box()
+                            if not cbox or cbox["width"] < 60 or cbox["height"] < 60:
+                                raise AssertionError(
+                                    f"3D canvas invalid after loading {modal_inspect_target.name}: {cbox}"
+                                )
+                            page.wait_for_timeout(400)
+
+                            new_console = len(console_errors) - err_counts_before[0]
+                            new_page = len(page_errors) - err_counts_before[1]
+                            new_http = len(http_errors) - err_counts_before[2]
+                            if new_console > 0 or new_page > 0 or new_http > 0:
+                                raise AssertionError(
+                                    f"open_simulation_modal_fits_load triggered errors: "
+                                    f"console={new_console}, page={new_page}, http={new_http}"
+                                )
+
+                            return {
+                                "target_path": str(modal_inspect_target),
+                                "inspect_screenshot": "open_simulation_inspect.png",
+                                "card_audit": card_audit,
+                                "top_button": top_btn_text,
+                                "rail_button": rail_btn_text,
+                                "breadcrumb": page.locator(".header-breadcrumb").inner_text().strip(),
+                                "iframe_url": frame.url,
+                                "canvas_box": cbox,
+                            }
+
+                        record_step(
+                            "open_simulation_modal_fits_load",
+                            _step_open_simulation_modal_fits_load,
+                            screenshot_name="open_simulation_fits_3d.png",
+                            page_ref=page,
+                            check_overlaps=True,
+                        )
+                    else:
+                        steps.append(
+                            StepResult(
+                                name="open_simulation_modal_fits_load",
+                                status="skipped",
+                                duration_ms=0.0,
+                                details={"reason": "No real FITS cube or TNG50 cutout present on disk"},
+                            )
+                        )
+                        print("  [SKIP] open_simulation_modal_fits_load (real FITS/TNG50 dataset not present)")
                 finally:
                     context.close()
                     browser.close()

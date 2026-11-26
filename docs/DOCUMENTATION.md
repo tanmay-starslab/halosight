@@ -143,18 +143,20 @@ Switch render mode to **Emission** in the 3D Controls Drawer to integrate physic
 
 ---
 
-## 7. Local HDF5 Snapshot Loading & Window Drag-and-Drop
+## 7. Generalized Open Simulation Browser, Live Inspector & Window Drag-and-Drop
 
-Open local HDF5 snapshots via **File → Open Local HDF5 Snapshot…**, the top-bar **HDF5** pill, the left-rail **+ Open Local HDF5** button (with built-in server-side local file browser via `GET /api/fs/list`), or **window-wide `.hdf5` / `.h5` drag-and-drop**:
+Open local simulations, multi-file snapshot directories, cutouts, FITS 3D cubes, and NPZ volumes via **File → Open Simulation / Snapshot…**, the top-right **`Open Sim`** toolbar button, the left-rail **`Open Simulation…`** button (with built-in server-side file browser via `GET /api/fs/list`), or **window-wide `.hdf5, .h5, .fits, .fit, .npz` drag-and-drop**:
 
-- **Window `.hdf5` / `.h5` Drag-and-Drop:** Drag any `.hdf5` or `.h5` simulation file anywhere over the Cosmic Gas Studio window to reveal the full-window glass drop overlay. In desktop/Tauri builds with native file paths, dropping streams the snapshot directly into the local Rust KD-tree & CLOUDY c17.03 engine; in standard browsers (which mask local directory paths for security), dropping opens the Local HDF5 modal pre-filled with the filename alongside the interactive local directory browser.
-- **Supported Simulation Formats:** **IllustrisTNG / Arepo**, **FIRE-2 / GIZMO**, **EAGLE / GADGET**, **SIMBA**, **Auriga**, **Enzo / FOGGIE**, and **Athena++**.
+- **Live Simulation Preview Card (`POST /api/simulation/inspect`):** Clicking any multi-file snapshot directory (e.g. `snapdir_600` showing `8 shards  8.4 GB`), shard-0 chunk (`snapshot_600.0.hdf5`, automatically stitched across all shards), single `.hdf5`/`.h5` cutout, `.fits`/`.fit` 3D cube, or `.npz`/`.npy` volume populates `[data-sim-inspect-card]` in `< 150 ms` with the detected simulation code (`AREPO / TNG`, `GIZMO / FIRE-2`, `FITS 3D Cube`, etc.), shard count, total size on disk, redshift $z$, box size or cube dimensions, **All PartType Counts** (`Gas`, `Dark Matter`, `Stars`, `Black Holes`), and detected fields.
+- **Generalized Loader (`POST /api/simulation/open`):** Clicking **Open Simulation** loads the inspected dataset directly into the unified 3D + Spectra workspace (with graceful fallback to `/api/hdf5/open` and `/api/snapshot/open`).
+- **Window Drag-and-Drop (`.hdf5, .h5, .fits, .fit, .npz`):** Drag any supported simulation file anywhere over the Cosmic Gas Studio window to reveal the full-window glass drop overlay. In desktop/Tauri builds with native file paths, dropping streams directly into the local Rust KD-tree & CLOUDY c17.03 engine; in standard browsers (which mask local directory paths for security), dropping opens the Open Simulation modal pre-filled with the filename alongside the interactive local browser.
+- **Supported Formats & Simulation Codes:** **IllustrisTNG / AREPO**, **FIRE-2 / GIZMO**, **SIMBA**, **EAGLE**, **SWIFT**, **Auriga**, **Enzo / FOGGIE**, **Athena++**, **FITS 3D Cubes**, and **NPZ / NPY**.
 
 ---
 
-## 8. 51-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
+## 8. 53-Step Unified Master Playwright Visual Regression, A11y & SSD Cache QA Suite
 
-Run the end-to-end 51-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
+Run the end-to-end 53-step visual regression, accessibility, and SSD cache benchmark suite with `scripts/qa_visual_suite.py`:
 
 ```bash
 python3 scripts/qa_visual_suite.py --port 8799 --out-dir qa-gallery
@@ -166,7 +168,7 @@ Optional flags:
 - `--viewport 1440x900` — headless Chromium desktop viewport geometry (restored automatically after `1024 × 700` and `1280 × 800` viewport checks)
 - `--timeout 60` / `--suite-timeout 420` — per-step and overall watchdog timeout guards
 
-**What the 51-step suite verifies:**
+**What the 53-step suite verifies:**
 1. Boots `cgs-server` in an isolated process group on `--port` and guarantees `try/finally` + signal cleanup with **zero leaked processes**.
 2. Benchmarks `/api/hf-cache?url=...` repeat hits (`X-CGS-Cache: HIT`) and asserts median latency **`< 10 ms`** (`ssd_cache_repeat_hit`).
 3. Exercises all 4 cosmic scales (**CGM**, **ISM**, **ICM**, **IGM**), **3D Controls Drawer**, **CLOUDY c17.03 Emission SB** (all 12 lines), **Detectability** view, **Dark Obsidian** & **Light Alabaster** themes, **`⌘K` Command Palette**, **HelpModal + Data Credits (BibTeX)**, **Updater modal**, **Linked 3D Parcel Highlight**, **Single-Ion Voigt Zoom Modal**, **Sightline Scrubber**, **ScaleRail Favorites Bookmark**, **Local HDF5 File Browser**, **Local HDF5** (`cutout_slim_R400_sub488530.hdf5` when available), and **URL Hash Deep-Link Restore** (`#scale=ICM&layout=split`).
@@ -210,7 +212,10 @@ Optional flags:
     - `macbook13_1280x800`: Verifies `0` overlaps, `0` horizontal overflow, and crisp 3-column Spectra readability at `1280 × 800` before restoring `1440 × 900` (`macbook13_1280x800.png`).
     - `telemetry_latency_sub5ms`: Benchmarks `GET /api/telemetry` × 10 and asserts HTTP 200, full schema (`rss_mb`, `ram_used_mb`, `uptime_sec`, `cache_files`, `cache_mb`, `core_version`), and median latency `< 5.0 ms`.
     - `canvas_focus_shortcut_forward`: Clicks the 3D WebGL `<canvas>` inside the iframe, verifies `v` toggles Stack/Grid and `?` opens `[data-shortcuts-modal]` (`canvas_shortcut_forward.png`), then closes cleanly via `Escape`.
-14. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **51 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
+14. Exercises **Generalized Open Simulation Live Inspector & Real FITS 3D Cube Load (Steps 52–53)**:
+    - `open_simulation_inspect_real`: Calls `POST /api/simulation/inspect` on real Sol datasets when present (`/scratch/tsingh65/FIRE/snapdir_600` 8-shard FIRE-2, `/scratch/tsingh65/FIRE/snapdir_600/snapshot_600.0.hdf5` shard-0 auto-stitch, `/scratch/tsingh65/FIRE_FINESST/cutout_590218.hdf5` TNG50-1 cutout, and `/scratch/tsingh65/FIRE_FINESST/J122154+042837-M61/Others/ID35_N4301_cube_pbcor_smoothed.fits` FITS 3D cube), asserting HTTP 200, `shard_count == 8` from both dir and shard-0, `PartType0/1/4 > 0`, and `< 500 ms` inspect latency.
+    - `open_simulation_modal_fits_load`: Opens the `Open Simulation` modal, inspects a real FITS 3D cube or TNG50 cutout in `[data-sim-inspect-card]` with `0` overlaps & `0` middle dots (`open_simulation_inspect.png`), and loads the real FITS 3D cube into the live 3D viewer (`open_simulation_fits_3d.png`) with `0` console/page/HTTP errors.
+15. Enforces **`0` console errors**, **`0` page errors**, **`0` HTTP `>= 400` responses**, and **`0` overlapping header / colorbar / stage overlay / HUD bounding boxes** across all **53 steps**, saving a browseable screenshot gallery (`<out-dir>/index.html`) and JSON report (`<out-dir>/report.json`).
 
 ---
 
