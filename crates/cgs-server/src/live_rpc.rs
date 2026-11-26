@@ -849,6 +849,99 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             rpc_ok(id, serde_json::to_value(updated).unwrap_or_default())
         }
 
+        "open_lab" => {
+            let lab = req
+                .params
+                .get("lab")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(lab_name) = lab else {
+                return if is_notification {
+                    None
+                } else {
+                    Some(rpc_err(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "open_lab requires a non-empty 'lab' string",
+                        None,
+                    ))
+                };
+            };
+            let tab = req
+                .params
+                .get("tab")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let notification = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "open_lab",
+                "params": {
+                    "lab": lab_name,
+                    "tab": tab,
+                }
+            });
+            if let Ok(text) = serde_json::to_string(&notification) {
+                let _ = hub.broadcast_tx.send(text);
+            }
+            rpc_ok(
+                id,
+                serde_json::json!({
+                    "status": "ok",
+                    "lab": lab_name,
+                    "tab": tab,
+                }),
+            )
+        }
+
+        "set_sightline" => {
+            let impact_b_kpc = req
+                .params
+                .get("impact_b_kpc")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let azimuth_deg = req
+                .params
+                .get("azimuth_deg")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
+            let inclination_deg = req
+                .params
+                .get("inclination_deg")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite());
+            let sightline_id = req
+                .params
+                .get("sightline_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let notification = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "set_sightline",
+                "params": {
+                    "impact_b_kpc": impact_b_kpc,
+                    "azimuth_deg": azimuth_deg,
+                    "inclination_deg": inclination_deg,
+                    "sightline_id": sightline_id,
+                }
+            });
+            if let Ok(text) = serde_json::to_string(&notification) {
+                let _ = hub.broadcast_tx.send(text);
+            }
+            rpc_ok(
+                id,
+                serde_json::json!({
+                    "status": "ok",
+                    "impact_b_kpc": impact_b_kpc,
+                    "azimuth_deg": azimuth_deg,
+                    "inclination_deg": inclination_deg,
+                    "sightline_id": sightline_id,
+                }),
+            )
+        }
+
         "get_frame" => {
             let params: GetFrameParams = match serde_json::from_value(req.params) {
                 Ok(p) => p,

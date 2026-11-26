@@ -15,6 +15,7 @@ const THEME_SUN_SVG = iconSvg('sun', 13);
 const THEME_MOON_SVG = iconSvg('moon', 13);
 const UPDATE_ICON_SVG = iconSvg('refresh', 13);
 const ASK_ICON_SVG = iconSvg('ask', 13);
+const TERMINAL_ICON_SVG = iconSvg('terminal', 13);
 const SETTINGS_ICON_SVG = iconSvg('settings', 14);
 const HELP_ICON_SVG = iconSvg('help', 14);
 const SIDEBAR_ICON_SVG = iconSvg('sidebar', 14);
@@ -51,6 +52,7 @@ export interface TopHeaderActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -58,6 +60,7 @@ export interface TopHeaderActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
@@ -70,6 +73,7 @@ export interface TopHeaderActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
   onOpenPerfProfiler?: () => void;
   onOpenArchiveCollector?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
@@ -164,6 +168,7 @@ export class TopHeader {
   private soundBtn!: HTMLButtonElement;
   private themeBtn!: HTMLButtonElement;
   private askBtn!: HTMLButtonElement;
+  private notebookBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
   private macroPillBtn!: HTMLButtonElement;
@@ -378,6 +383,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-voigt-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>Voigt &amp; AOD Lab</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-blind-finder">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('search', 13)}</span><span>Blind Line Finder &amp; BIC Voigt Fitter</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-bayesian-lab">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('scatter', 13)}</span><span>Bayesian Photoionization &amp; MCMC Lab</span></span>
                     </button>
@@ -468,6 +476,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-merger-history">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Merger Tree &amp; SubLink History</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-gw-smbh">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('shockwave', 13)}</span><span>GW SMBH Binary Merger &amp; Host Studio</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
@@ -480,6 +491,10 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="toggle-notebook-console">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('terminal', 13)}</span><span>Live Python &amp; Jupyter Console</span></span>
+                      <span class="menu-kbd">⇧⌘J</span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-perf-profiler">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('sliders', 13)}</span><span>Performance &amp; Memory Profiler Studio</span></span>
@@ -705,6 +720,20 @@ export class TopHeader {
         </button>
 
         <button
+          type="button"
+          class="icon-btn"
+          data-action="toggle-notebook"
+          data-tip-title="Live Python &amp; Jupyter Console"
+          data-tip="Run local Python / NumPy / Astropy / Matplotlib cells with pre-injected cgs_client v2 SDK."
+          data-tip-shortcut="⇧⌘J"
+          data-tip-physics="Loopback Local Python | Env Secrets Redacted"
+          aria-label="Live Python and Jupyter Console"
+          aria-expanded="false"
+        >
+          ${TERMINAL_ICON_SVG}
+        </button>
+
+        <button
           class="icon-btn"
           data-action="open-update"
           data-tip-title="Check for Updates"
@@ -775,6 +804,7 @@ export class TopHeader {
     this.soundBtn = this.el.querySelector('[data-action="toggle-sound"]')!;
     this.themeBtn = this.el.querySelector('[data-action="toggle-theme"]')!;
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
+    this.notebookBtn = this.el.querySelector('[data-action="toggle-notebook"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
     this.macroPillBtn = this.el.querySelector('[data-slot="macro-pill"]')!;
@@ -842,6 +872,10 @@ export class TopHeader {
 
     this.askBtn?.addEventListener('click', () => {
       this.actions.onToggleAsk?.();
+    });
+
+    this.notebookBtn?.addEventListener('click', () => {
+      this.actions.onToggleNotebookConsole?.();
     });
 
     this.el.querySelector('.github-btn')?.addEventListener('click', () => {
@@ -1204,6 +1238,9 @@ export class TopHeader {
       case 'open-xrism-sz':
         this.actions.onOpenXrismSz?.();
         break;
+      case 'open-gw-smbh':
+        this.actions.onOpenGwSmbh?.();
+        break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
         break;
@@ -1224,6 +1261,9 @@ export class TopHeader {
         break;
       case 'open-voigt-lab':
         this.actions.onOpenVoigtLab?.();
+        break;
+      case 'open-blind-finder':
+        this.actions.onOpenBlindFinder?.();
         break;
       case 'open-bayesian-lab':
         this.actions.onOpenBayesianLab?.();
@@ -1278,6 +1318,9 @@ export class TopHeader {
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'toggle-notebook-console':
+        this.actions.onToggleNotebookConsole?.();
         break;
       case 'open-macro-recorder':
         this.actions.onOpenMacroRecorder?.('ipynb');
@@ -1396,6 +1439,12 @@ export class TopHeader {
     if (!this.askBtn) return;
     this.askBtn.classList.toggle('active', open);
     this.askBtn.setAttribute('aria-expanded', String(open));
+  }
+
+  setNotebookConsoleOpen(open: boolean): void {
+    if (!this.notebookBtn) return;
+    this.notebookBtn.classList.toggle('active', open);
+    this.notebookBtn.setAttribute('aria-expanded', String(open));
   }
 
   setComputeTarget(opts: {

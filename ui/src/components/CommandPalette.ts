@@ -116,6 +116,7 @@ export interface CommandPaletteActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -123,6 +124,7 @@ export interface CommandPaletteActions {
   onOpenFrbTomography?: () => void;
   onOpenMultiSimCompare?: () => void;
   onOpenVoigtLab?: () => void;
+  onOpenBlindFinder?: () => void;
   onOpenBayesianLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
@@ -135,6 +137,7 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onToggleNotebookConsole?: () => void;
   onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onToggleMacroRecording?: () => void;
   onOpenAdaptiveLod?: () => void;
@@ -361,6 +364,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio',
+      'PhenomA h_c(f) vs LISA / NANOGrav 15-yr PTA / LVK O4, Peters (1964) inspiral, Final-Parsec hardening & NR recoil kick',
+      'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
+      31,
+      () => this.extraActions.onOpenGwSmbh?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Shocks, Jellyfish & X-Ray Cavities',
       '3D Rankine-Hugoniot Mach shocks (Kang+07), Gunn & Gott RPS lab & beta-model AGN cavities (4PV)',
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
@@ -546,6 +558,24 @@ export class CommandPalette {
       'adaptive spatial lod svo sparse voxel octree brick atlas ghost apron frustum streaming empty space skipping beer lambert vram hotspots wireframe',
       32,
       () => this.extraActions.onOpenAdaptiveLod?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Blind Absorption-Line Finder & BIC Voigt Fitter',
+      'VPFIT / linetools pipeline: sigma-clipped continuum, matched filter, doublet ranker & BIC auto-Voigt deblender',
+      'blind absorption line finder vpfit linetools continuum matched filter doublet redshift ranker bic voigt deblender mgii civ siiv ovi nv feii',
+      31,
+      () => this.extraActions.onOpenBlindFinder?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Live Python & Jupyter Console Drawer',
+      '⇧⌘J / Ctrl+` — Interactive local Python REPL, Matplotlib plots & cgs_client v2 SDK snippets',
+      'python jupyter notebook console repl drawer matplotlib astropy numpy cgs_client sdk snippet execute code',
+      31,
+      () => this.extraActions.onToggleNotebookConsole?.(),
     );
     this.pushItem(
       items,
