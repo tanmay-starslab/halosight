@@ -14,6 +14,7 @@ import {
 } from './components/AskChatDrawer';
 import { CommandPalette } from './components/CommandPalette';
 import { DiskIsmModal } from './components/DiskIsmModal';
+import { ExplorerHud } from './components/ExplorerHud';
 import { ExportModal, type ExportContext } from './components/ExportModal';
 import {
   FigureComposerModal,
@@ -108,6 +109,7 @@ import type {
   SpectraViewMode,
   ThemeMode,
   TransferPresetId,
+  UiMode,
 } from './types';
 import { uisfx } from './utils/uisfx';
 
@@ -945,6 +947,9 @@ function bootstrap(): void {
   });
 
   let openSettingsModal: () => void = () => {};
+  let setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void = (mode) => {
+    store.setUiMode(mode);
+  };
 
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
@@ -984,6 +989,7 @@ function bootstrap(): void {
     onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenLyaMcrt: () => openLyaMcrt(),
+    onSetUiMode: (mode) => setUiMode(mode),
   });
 
   const showToast = createToastController(root);
@@ -1005,6 +1011,51 @@ function bootstrap(): void {
     viewport.resize();
     spectra.resize();
   };
+
+  setUiMode = (mode: UiMode, opts?: { silentToast?: boolean }) => {
+    const prev = store.get().uiMode;
+    if (mode === 'explorer') {
+      modalManager.closeAll({ silent: true, includeNonExclusive: true });
+    }
+    store.setUiMode(mode);
+    requestAnimationFrame(handleResize);
+    window.setTimeout(handleResize, 210);
+    if (!opts?.silentToast && prev !== mode) {
+      showToast(
+        mode === 'explorer' ? 'Explorer Mode' : 'Research Mode',
+        mode === 'explorer'
+          ? 'Full-bleed 3D universe discovery | Shift+E to switch'
+          : 'Full astrophysics observatory restored | Shift+E to switch',
+      );
+    }
+  };
+
+  const explorerHud = new ExplorerHud({
+    onCameraPreset: (preset) => {
+      viewport.setCameraPreset(preset);
+    },
+    onExplorerLayer: (layer) => {
+      viewport.setExplorerLayer(layer);
+    },
+    onShootBeam: () => {
+      void spectra.castRay();
+    },
+    onInspectInResearch: () => {
+      setUiMode('research', { silentToast: true });
+      if (store.get().layoutMode === '3d') {
+        store.patch({ layoutMode: 'split' });
+      }
+      setActiveRightTab(spectra.el, 'spectra');
+      void spectra.castRay();
+      requestAnimationFrame(handleResize);
+      showToast('Inspecting Starlight Spectrum', 'Switched to Research Mode');
+    },
+    onSwitchToResearch: () => {
+      setUiMode('research');
+    },
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+  });
+  viewport.el.appendChild(explorerHud.el);
 
   const split = new SplitPane(viewport.el, spectra.el, handleResize);
   const statusBar = new StatusBar();
@@ -2554,7 +2605,13 @@ function bootstrap(): void {
       splitRatio: split.getRatio(),
       rightTab: curTab,
       theme: st.theme,
-      cameraPreset: lastCameraPreset,
+      cameraPreset:
+        lastCameraPreset === 'face-on' ||
+        lastCameraPreset === 'edge-on' ||
+        lastCameraPreset === 'iso' ||
+        lastCameraPreset === 'reset'
+          ? lastCameraPreset
+          : 'iso',
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
@@ -2966,6 +3023,7 @@ function bootstrap(): void {
       onOpenChemEvo: () => openChemEvo(),
       onOpenRemoteCompute: () => openRemoteCompute(),
       onOpenLyaMcrt: () => openLyaMcrt(),
+      onSetUiMode: (mode) => setUiMode(mode),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -3397,7 +3455,7 @@ function bootstrap(): void {
   });
 
   store.subscribe((state, changed) => {
-    if (changed.has('railCollapsed') || changed.has('layoutMode')) {
+    if (changed.has('railCollapsed') || changed.has('layoutMode') || changed.has('uiMode')) {
       window.setTimeout(handleResize, 165);
     }
     if (changed.has('activeObject') || changed.has('engineMode')) {
@@ -3753,6 +3811,10 @@ function bootstrap(): void {
       } else {
         pinComparisonReference();
       }
+    } else if (noModifiers && e.shiftKey && lowerKey === 'e') {
+      e.preventDefault();
+      uisfx.play('select');
+      setUiMode(st.uiMode === 'explorer' ? 'research' : 'explorer');
     } else if (noModifiers && !e.shiftKey && lowerKey === 'e') {
       e.preventDefault();
       openExportStudio('figure');
