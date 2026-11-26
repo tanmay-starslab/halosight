@@ -42,6 +42,7 @@ import type {
   VoigtComponent,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 const C_KMS = 299792.458;
@@ -2347,6 +2348,13 @@ export class IonZoomModal {
             <button
               type="button"
               class="mini-pill-btn"
+              data-action="open-voigt-lab"
+              title="Open this spectrum in the Interactive Voigt &amp; AOD Fitting Lab (LM + Jacobian 1-sigma + N_a(v))"
+              style="height:28px;padding:0 9px;font-size:12px;"
+            >Open in Voigt Lab</button>
+            <button
+              type="button"
+              class="mini-pill-btn"
               data-zoom-copy-latex
               title="Copy publication-ready LaTeX kinematics table row for this ion"
               style="height:28px;padding:0 9px;font-size:12px;"
@@ -2404,7 +2412,7 @@ export class IonZoomModal {
             <div class="segmented" role="group" aria-label="Ion zoom view mode">
               <button type="button" class="segmented-btn active" data-zoom-view="voigt" aria-pressed="true">Voigt Profile</button>
               <button type="button" class="segmented-btn" data-zoom-view="cog" aria-pressed="false">Curve of Growth</button>
-              <button type="button" class="segmented-btn" data-zoom-view="thermal" aria-pressed="false"><span>T / b<sub>nt</sub></span></button>
+              <button type="button" class="segmented-btn" data-zoom-view="thermal" aria-pressed="false">${formatMathHtml('T / b_nt')}</button>
             </div>
             <label
               class="ion-zoom-lsf-picker ion-zoom-partner-picker"
@@ -2420,8 +2428,8 @@ export class IonZoomModal {
               ></select>
             </label>
             <div class="segmented" role="group" aria-label="X-axis coordinate" data-voigt-only>
-              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">v [km/s]</button>
-              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">λ<sub>rest</sub> [Å]</button>
+              <button type="button" class="segmented-btn active" data-zoom-xaxis="vel" aria-pressed="true">${formatMathHtml('v [km s^-1]')}</button>
+              <button type="button" class="segmented-btn" data-zoom-xaxis="wave" aria-pressed="false">${formatMathHtml('λ_rest [Å]')}</button>
             </div>
             <button type="button" class="toggle-chip active" data-layer="obs" data-voigt-only title="Toggle observed steps-mid histogram">Obs</button>
             <button type="button" class="toggle-chip active" data-layer="intrinsic" data-voigt-only title="Toggle unconvolved intrinsic profile">Intrinsic</button>
@@ -2665,6 +2673,14 @@ export class IonZoomModal {
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.exportPng();
+    });
+
+    this.el.querySelector('[data-action="open-voigt-lab"]')?.addEventListener('click', () => {
+      if (!this.context) return;
+      const payload = { spec: this.context.spec, state: this.context.state };
+      uisfx.play('popover-open');
+      this.close();
+      window.dispatchEvent(new CustomEvent('cgs:open-voigt-lab', { detail: payload }));
     });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
@@ -3896,11 +3912,11 @@ export class IonZoomModal {
         ? `<span data-zoom-anomaly-chip style="color:${pal.gold};font-weight:600;" title="${matchingAnomalies.map((a) => `[${a.kind}] ${a.summary}`).join('\n')}">${iconSvg('alert', 11)} ${matchingAnomalies.length} ${matchingAnomalies.length === 1 ? 'Flag' : 'Flags'}</span>`
         : '';
     this.metricsEl.innerHTML = `
-      <span>R <strong>${this.activeR.toLocaleString()}</strong></span>
+      <span>${formatMathHtml('R')} <strong>${this.activeR.toLocaleString()}</strong></span>
       <span>S/N <strong>${state.spectraControls.snr}</strong></span>
-      <span>log₁₀ N <strong>${this.activeLogNTotal.toFixed(2)}</strong> cm⁻²</span>
+      <span>${formatMathHtml('log10 N')} <strong>${this.activeLogNTotal.toFixed(2)}</strong> ${formatMathHtml('cm^-2')}</span>
       <span>EW <strong>${ewStr}</strong> mÅ</span>
-      <span>χ²<sub>red</sub> <strong style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</strong></span>
+      <span>${formatMathHtml('chi^2_nu')} <strong style="color:${chiCol};">${this.globalChi2Red.toFixed(2)}</strong></span>
       <span>Comps <strong>${this.decomposed.length}</strong></span>
       ${provTag}
       ${anomalyTag}
@@ -4874,8 +4890,8 @@ export class IonZoomModal {
     ctx.textBaseline = 'middle';
 
     // Top-left: Multiphase / Unresolved Blend badge
-    const mpLabel = 'Multiphase / Blend (b_heavy > b_light)';
-    const mpW = Math.ceil(ctx.measureText(mpLabel).width) + 14;
+    const mpLabel = 'Multiphase / Blend (b_{heavy} > b_{light})';
+    const mpW = Math.ceil(ctx.measureText('Multiphase / Blend (b_heavy > b_light)').width) + 14;
     ctx.fillStyle = pal.isLight ? 'rgba(255,255,252,0.88)' : 'rgba(13,15,22,0.82)';
     ctx.strokeStyle = pal.borderHairline;
     ctx.lineWidth = 1;
@@ -4884,8 +4900,7 @@ export class IonZoomModal {
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = pal.outlierDot;
-    ctx.textAlign = 'left';
-    ctx.fillText(mpLabel, plotX + 17, plotY + 19.5);
+    drawMathText(ctx, mpLabel, plotX + 17, plotY + 19.5, { align: 'left', baseline: 'middle' });
 
     // Bottom-right: Pure Thermal line badge
     const ptLabel = 'Pure Thermal (b_nt = 0)';
@@ -4899,12 +4914,11 @@ export class IonZoomModal {
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = pal.accentText;
-    ctx.textAlign = 'left';
-    ctx.fillText(ptLabel, ptX + 7, ptY + 10.5);
+    drawMathText(ctx, ptLabel, ptX + 7, ptY + 10.5, { align: 'left', baseline: 'middle' });
 
     // Diagonal Pure Turbulent pill near upper-mid
-    const turbLabel = 'Pure Turbulent (b_light = b_heavy)';
-    const turbW = Math.ceil(ctx.measureText(turbLabel).width) + 14;
+    const turbLabel = 'Pure Turbulent (b_{light} = b_{heavy})';
+    const turbW = Math.ceil(ctx.measureText('Pure Turbulent (b_light = b_heavy)').width) + 14;
     const turbX = Math.max(
       plotX + mpW + 18,
       Math.min(plotX + plotW - turbW - 10, mapX(xMax * 0.56) - turbW * 0.5),
@@ -4917,7 +4931,7 @@ export class IonZoomModal {
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = pal.textSecondary;
-    ctx.fillText(turbLabel, turbX + 7, turbY + 10.5);
+    drawMathText(ctx, turbLabel, turbX + 7, turbY + 10.5, { align: 'left', baseline: 'middle' });
     ctx.restore();
 
     // 5. Plot velocity-matched components with error crosses
@@ -5091,12 +5105,12 @@ export class IonZoomModal {
 
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText(
-      `Light Ion Doppler Width b(${this.thermalLightLabel}) [km/s]`,
+    drawMathText(
+      ctx,
+      `Light Ion Doppler Width b(${this.thermalLightLabel}) [km s^-1]`,
       plotX + plotW * 0.5,
       plotY + plotH + 24,
+      { align: 'center', baseline: 'top' },
     );
 
     ctx.save();
@@ -5104,9 +5118,10 @@ export class IonZoomModal {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(`Heavy Ion b(${this.thermalHeavyLabel}) [km/s]`, 0, 0);
+    drawMathText(ctx, `Heavy Ion b(${this.thermalHeavyLabel}) [km s^-1]`, 0, 0, {
+      align: 'center',
+      baseline: 'middle',
+    });
     ctx.restore();
 
     ctx.restore();
@@ -5984,9 +5999,7 @@ export class IonZoomModal {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('log₁₀ W_r  [mÅ]', 0, 0);
+    drawMathText(ctx, 'log_10 W_r  [mÅ]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
 
     // Right Y-axis physical W_r reference labels on integer decades (0.1 mÅ, 1 mÅ, 10 mÅ, 100 mÅ, 1 Å, 10 Å)
@@ -6020,9 +6033,10 @@ export class IonZoomModal {
 
     ctx.font = `500 12px ${UI_SANS}`;
     ctx.fillStyle = pal.textSecondary;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'top';
-    ctx.fillText('log₁₀ N  [cm⁻²]', plotX + plotW / 2, plotY + plotH + 24);
+    drawMathText(ctx, 'log_10 N  [cm^-2]', plotX + plotW / 2, plotY + plotH + 24, {
+      align: 'center',
+      baseline: 'top',
+    });
 
     ctx.restore();
 

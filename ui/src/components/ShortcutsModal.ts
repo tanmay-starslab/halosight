@@ -64,6 +64,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroup[] = [
       { keys: ['T'], description: 'Dark / Light Theme' },
       { keys: ['L'], description: 'Copy Shareable Link' },
       { keys: ['⌘O'], description: 'Open Local HDF5 Snapshot' },
+      { keys: ['⌘,', 'Ctrl+,'], description: 'Open Studio Settings' },
       { keys: ['?'], description: 'Keyboard Shortcuts' },
       { keys: ['Esc'], description: 'Close Active Modal / Drawer' },
     ],

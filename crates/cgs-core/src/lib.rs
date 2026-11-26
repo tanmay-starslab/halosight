@@ -50,6 +50,7 @@ pub mod stretch;
 pub mod survey;
 pub mod timeseries;
 pub mod voigt;
+pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
@@ -220,6 +221,15 @@ pub use voigt::{
     synthesize_all_16_ions_scalar, synthesize_ion_spectrum, synthesize_ion_spectrum_scalar,
     voigt_profile_batch4, voigt_profile_scalar, voigt_profile_slice, IonSpectrum, SynthesisConfig,
     VoigtComponent, VoigtFitResult,
+};
+pub use voigt_fit::{
+    build_demo_spectrum, compute_aod_profile, decode_base64, evaluate_voigt_transition_flux,
+    fit_voigt_lm, format_voigt_apj_latex, format_voigt_csv, identify_lines_at_wavelength,
+    lookup_line, normalize_continuum_nodes, parse_ascii_spectrum, parse_fits_1d_spectrum,
+    parse_observed_spectrum, AodLineProfile, AodRequest, AodResult, AodTransitionInput,
+    AtomicLineEntry, ContinuumNode, ContinuumNormResult, FittedVoigtComponent, LineIdMatch,
+    ParsedDoubletPartner, ParsedObservedSpectrum, TransitionFitOutput, TransitionSpectrumInput,
+    VoigtComponentGuess, VoigtLmRequest, VoigtLmResult, LINE_ID_CATALOG,
 };
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,

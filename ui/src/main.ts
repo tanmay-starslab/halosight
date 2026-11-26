@@ -30,9 +30,11 @@ import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
+import { VoigtLabModal } from './components/VoigtLabModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
+import { SettingsModal } from './components/SettingsModal';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { SpectraPane } from './components/SpectraPane';
 import {
@@ -41,6 +43,7 @@ import {
 } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
+import { installTooltipManager } from './components/TooltipManager';
 import { TopHeader } from './components/TopHeader';
 import {
   Viewport3D,
@@ -67,6 +70,7 @@ import {
   type PinnedComparisonRef,
 } from './state/comparison';
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
+import { settingsStore } from './state/settings';
 import { store } from './state/store';
 import {
   isEditableShortcutTarget,
@@ -887,6 +891,7 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openVoigtLab = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -906,12 +911,15 @@ function bootstrap(): void {
     onOpenExplainer: () => openSpectrumExplainer(),
   });
 
+  let openSettingsModal: () => void = () => {};
+
   const header = new TopHeader({
     onRecenter: () => viewport.recenterCamera(),
     onExportCsv: () => spectra.exportCsv(),
     onSavePng: () => viewport.exportSnapshotPng(),
     onToggleHandsFree: () => viewport.toggleHandsFree(),
     onToggleAsk: () => toggleAskDrawer(),
+    onOpenSettings: () => openSettingsModal(),
     onOpenExplainer: () => openSpectrumExplainer(),
     onOpenScalingExplorer: () => openScalingExplorer(),
     onOpenDiskIsm: () => openDiskIsmLab(),
@@ -927,6 +935,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenVoigtLab: () => openVoigtLab(),
   });
 
   const showToast = createToastController(root);
@@ -962,7 +971,22 @@ function bootstrap(): void {
   const radioObservatoryModal = new RadioObservatoryModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
+  const voigtLabModal = new VoigtLabModal({
+    getActiveSpectra: () => spectra.getActiveSpectra(),
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const shortcutsModal = new ShortcutsModal();
+  const settingsModal = new SettingsModal({
+    onOpenTngApiTab: () => {
+      store.closeAllModals();
+      hdf5Modal.setActiveTab('tng');
+      store.patch({ hdf5ModalOpen: true });
+    },
+    onOpenShortcuts: () => {
+      shortcutsModal.open();
+    },
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   const perfHud = new PerfHud();
   const roiBundlePanel = new RoiBundlePanel({
     getActiveObject: () => store.get().activeObject,
@@ -1256,6 +1280,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1781,6 +1806,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -1801,6 +1827,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -1822,6 +1849,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1841,6 +1869,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1860,6 +1889,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1880,6 +1910,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1900,6 +1931,7 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     store.closeAllModals();
@@ -1919,12 +1951,36 @@ function bootstrap(): void {
     if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     store.closeAllModals();
     radioObservatoryModal.open();
+  };
+
+  openVoigtLab = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    voigtLabModal.open('demo_cos_ovi');
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -1940,6 +1996,7 @@ function bootstrap(): void {
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
     if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (voigtLabModal.isOpen()) voigtLabModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
@@ -2013,6 +2070,7 @@ function bootstrap(): void {
       shortcutsModal.close();
       return;
     }
+    if (settingsModal.isOpen()) settingsModal.close({ silent: true });
     if (explainerModal.isOpen()) explainerModal.close({ silent: true });
     if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
     if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
@@ -2030,6 +2088,32 @@ function bootstrap(): void {
     figureComposerModal.close({ silent: true });
     store.closeAllModals();
     shortcutsModal.open();
+  };
+
+  openSettingsModal = () => {
+    if (settingsModal.isOpen()) {
+      settingsModal.close();
+      return;
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    settingsModal.open();
   };
 
   const restoreHistoryEntry = async (
@@ -2591,8 +2675,10 @@ function bootstrap(): void {
       onOpenMorphEnv: () => openMorphEnv(),
       onOpenMultiMessenger: () => openMultiMessenger(),
       onOpenShocksCavities: () => openShocksCavities(),
+      onOpenSettings: () => openSettingsModal(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenVoigtLab: () => openVoigtLab(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2652,7 +2738,9 @@ function bootstrap(): void {
     exportBtn.type = 'button';
     exportBtn.className = 'icon-btn';
     exportBtn.dataset.openExport = 'true';
-    exportBtn.title = 'Export Figure & Session (E or ⌘⇧E)';
+    exportBtn.dataset.tipTitle = 'Export Publication Figure & Session';
+    exportBtn.dataset.tip = 'Export 2×/3× journal PNG composite figures or save/load .cgs-session.json snapshots.';
+    exportBtn.dataset.tipShortcut = '⌘⇧E';
     exportBtn.setAttribute('aria-label', 'Export Figure & Session');
     exportBtn.innerHTML = EXPORT_ICON_SVG;
     exportBtn.addEventListener('click', () => {
@@ -2855,6 +2943,7 @@ function bootstrap(): void {
     exportModal.el,
     figureComposerModal.el,
     shortcutsModal.el,
+    settingsModal.el,
     explainerModal.el,
     scalingExplorerModal.el,
     diskIsmModal.el,
@@ -2865,13 +2954,21 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    voigtLabModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
   );
 
+  installTooltipManager();
   installModalFocusTrap();
   initLiveRpcSync();
+
+  settingsStore.subscribe((_s, changed) => {
+    if (changed.has('showPerfFooter') || changed.has('uiDensity')) {
+      requestAnimationFrame(handleResize);
+    }
+  });
 
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
@@ -2881,6 +2978,25 @@ function bootstrap(): void {
   });
   window.addEventListener('cgs:copy-link', () => {
     void copyShareableLink();
+  });
+  window.addEventListener('cgs:open-voigt-lab', (ev) => {
+    const detail = (
+      ev as CustomEvent<{
+        spec?: import('./types').IonSpectrum;
+        state?: import('./types').StudioState;
+      } | null>
+    ).detail;
+    if (detail?.spec) {
+      if (askDrawer.isOpen()) {
+        askDrawer.close();
+        header.setAskOpen(false);
+      }
+      if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+      store.closeAllModals();
+      voigtLabModal.openWithIonSpectrum(detail.spec, detail.state);
+    } else {
+      openVoigtLab();
+    }
   });
   window.addEventListener('cgs:roi-mode-state', (ev) => {
     const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
@@ -3002,6 +3118,7 @@ function bootstrap(): void {
       if (exportModal.isOpen()) exportModal.close({ silent: true });
       if (figureComposerModal.isOpen()) figureComposerModal.close({ silent: true });
       if (shortcutsModal.isOpen()) shortcutsModal.close({ silent: true });
+      if (settingsModal.isOpen()) settingsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
@@ -3115,6 +3232,12 @@ function bootstrap(): void {
         Boolean(target?.isContentEditable));
     const lowerKey = typeof e.key === 'string' ? e.key.toLowerCase() : '';
 
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && (e.key === ',' || e.code === 'Comma')) {
+      e.preventDefault();
+      openSettingsModal();
+      return;
+    }
+
     if ((e.metaKey || e.ctrlKey) && !e.altKey && lowerKey === 'z') {
       if (!isInput && !isEditableShortcutTarget(e.target)) {
         e.preventDefault();
@@ -3141,6 +3264,7 @@ function bootstrap(): void {
       exportModal.close({ silent: true });
       figureComposerModal.close({ silent: true });
       shortcutsModal.close({ silent: true });
+      settingsModal.close({ silent: true });
       if (explainerModal.isOpen()) explainerModal.close({ silent: true });
       if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
       if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
@@ -3257,6 +3381,10 @@ function bootstrap(): void {
         header.setAskOpen(false);
         return;
       }
+      if (settingsModal.isOpen()) {
+        settingsModal.close();
+        return;
+      }
       if (shortcutsModal.isOpen()) {
         shortcutsModal.close();
         return;
@@ -3328,6 +3456,7 @@ function bootstrap(): void {
       exportModal.isOpen() ||
       figureComposerModal.isOpen() ||
       shortcutsModal.isOpen() ||
+      settingsModal.isOpen() ||
       explainerModal.isOpen() ||
       scalingExplorerModal.isOpen() ||
       diskIsmModal.isModalOpen() ||

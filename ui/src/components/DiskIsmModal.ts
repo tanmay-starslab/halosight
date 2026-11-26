@@ -8,6 +8,7 @@ import {
 } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
+import { drawMathText, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 export interface DiskIsmModalOptions {
@@ -719,19 +720,21 @@ export class DiskIsmModal {
     }
     if (catParts.length > 0) {
       this.catalogBadgeEl.hidden = false;
-      this.catalogBadgeEl.textContent = catParts.join(' | ');
+      this.catalogBadgeEl.innerHTML = formatMathHtml(catParts.join(' | '));
     } else {
       this.catalogBadgeEl.hidden = true;
       this.catalogBadgeEl.textContent = '';
     }
 
     const pill = (k: string, v: string, catVal?: string | null): string =>
-      `<span class="diskism-pill"><span class="diskism-pill-k">${k}</span><span class="diskism-pill-v">${v}</span>${
-        catVal ? `<span class="diskism-pill-cat">(TNG ${catVal})</span>` : ''
+      `<span class="diskism-pill"><span class="diskism-pill-k">${formatMathHtml(k)}</span><span class="diskism-pill-v">${formatMathHtml(v)}</span>${
+        catVal ? `<span class="diskism-pill-cat">(TNG ${formatMathHtml(catVal)})</span>` : ''
       }</span>`;
 
     const cKin = kin.catalog_comparison;
-    this.circSubEl.textContent = `R_ap = ${kin.aperture_kpc.toFixed(1)} kpc | R_1/2,* = ${kin.r_half_star_kpc.toFixed(1)} kpc`;
+    this.circSubEl.innerHTML = formatMathHtml(
+      `R_ap = ${kin.aperture_kpc.toFixed(1)} kpc | R_1/2,* = ${kin.r_half_star_kpc.toFixed(1)} kpc`,
+    );
     this.circPillsEl.innerHTML = [
       pill('f_disk', kin.circ_above_07_frac.toFixed(2), cKin?.circ_above_07_frac != null ? cKin.circ_above_07_frac.toFixed(2) : null),
       pill('f_bulge', kin.circ_twice_below_0_frac.toFixed(2), cKin?.circ_twice_below_0_frac != null ? cKin.circ_twice_below_0_frac.toFixed(2) : null),
@@ -751,7 +754,9 @@ export class DiskIsmModal {
       .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
     const peakGasVs = validGasVs.length > 0 ? Math.max(...validGasVs) : null;
 
-    this.rotSubEl.textContent = `M* = ${formatMassLog(kin.stellar_mass_msun)} | v_max = ${Math.round(kin.v_max_kms)} km/s`;
+    this.rotSubEl.innerHTML = formatMathHtml(
+      `M* = ${formatMassLog(kin.stellar_mass_msun)} | v_max = ${Math.round(kin.v_max_kms)} km/s`,
+    );
     this.rotPillsEl.innerHTML = [
       pill('v_max', `${kin.v_max_kms.toFixed(0)} km/s`),
       pill('Peak (v/σ)*', peakVs != null ? peakVs.toFixed(2) : 'N/A'),
@@ -760,7 +765,9 @@ export class DiskIsmModal {
     ].join('');
 
     const cH2 = h2.catalog_comparison;
-    this.radSubEl.textContent = `${h2.model_name}${h2.r_mol_transition_kpc != null ? ` | R_mol = ${h2.r_mol_transition_kpc.toFixed(1)} kpc` : ''}`;
+    this.radSubEl.innerHTML = formatMathHtml(
+      `${h2.model_name}${h2.r_mol_transition_kpc != null ? ` | R_mol = ${h2.r_mol_transition_kpc.toFixed(1)} kpc` : ''}`,
+    );
     this.radPillsEl.innerHTML = [
       pill('M_HI', formatMassLog(h2.m_hi_msun), cH2?.m_hi_msun != null ? formatMassLog(cH2.m_hi_msun) : null),
       pill('M_H2', formatMassLog(h2.m_h2_msun)),
@@ -935,12 +942,11 @@ export class DiskIsmModal {
 
     ctx.fillStyle = c.text;
     ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Stellar Circularity ε = j_z / j_circ(r)', pad.l + pw * 0.5, h - 5);
+    drawMathText(ctx, 'Stellar Circularity ε = j_z / j_circ(r)', pad.l + pw * 0.5, h - 5, { align: 'center' });
     ctx.save();
     ctx.translate(13, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('p(ε)', 0, 0);
+    drawMathText(ctx, 'p(ε)', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1051,9 +1057,8 @@ export class DiskIsmModal {
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = c.text;
-      ctx.textAlign = 'left';
-      ctx.fillText(item.label, lx + 18, ly);
-      lx += 18 + ctx.measureText(item.label).width + 10;
+      const drawnW = drawMathText(ctx, item.label, lx + 18, ly, { align: 'left' });
+      lx += 18 + drawnW + 10;
     }
 
     // Axes
@@ -1076,12 +1081,11 @@ export class DiskIsmModal {
 
     ctx.fillStyle = c.text;
     ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Cylindrical Radius R [kpc]', pad.l + pw * 0.5, h - 5);
+    drawMathText(ctx, 'Cylindrical Radius R [kpc]', pad.l + pw * 0.5, h - 5, { align: 'center' });
     ctx.save();
     ctx.translate(13, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Velocity [km/s]', 0, 0);
+    drawMathText(ctx, 'Velocity [km s^-1]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1145,10 +1149,10 @@ export class DiskIsmModal {
       ctx.stroke();
       ctx.restore();
       ctx.fillStyle = c.curveQuaternary;
-      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-      ctx.textAlign = rx > pad.l + pw * 0.72 ? 'right' : 'left';
+      ctx.font = '600 10px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+      const alignDir = rx > pad.l + pw * 0.72 ? 'right' : 'left';
       const tx = rx > pad.l + pw * 0.72 ? rx - 4 : rx + 4;
-      ctx.fillText(`R_mol ${h2.r_mol_transition_kpc.toFixed(1)} kpc`, tx, pad.t + 26);
+      drawMathText(ctx, `R_mol ${h2.r_mol_transition_kpc.toFixed(1)} kpc`, tx, pad.t + 26, { align: alignDir });
     }
 
     const drawLogCurve = (getter: (b: HiH2RadialBin) => number, color: string) => {
@@ -1197,9 +1201,8 @@ export class DiskIsmModal {
       ctx.lineTo(lx + 14, ly - 3);
       ctx.stroke();
       ctx.fillStyle = c.text;
-      ctx.textAlign = 'left';
-      ctx.fillText(label, lx + 18, ly);
-      lx += 18 + ctx.measureText(label).width + 12;
+      const drawnW = drawMathText(ctx, label, lx + 18, ly, { align: 'left' });
+      lx += 18 + drawnW + 12;
     }
 
     // Axes
@@ -1214,19 +1217,17 @@ export class DiskIsmModal {
       const rv = (rMax * i) / 4;
       ctx.fillText(rMax <= 5 ? rv.toFixed(2) : rv.toFixed(0), toX(rv), pad.t + ph + 13);
     }
-    ctx.textAlign = 'right';
     for (let lyTick = Math.ceil(yMin); lyTick <= Math.floor(yMax); lyTick++) {
-      ctx.fillText(`10^${lyTick}`, pad.l - 5, toY(lyTick) + 3);
+      drawMathText(ctx, `10^{${lyTick}}`, pad.l - 5, toY(lyTick) + 3, { align: 'right' });
     }
 
     ctx.fillStyle = c.text;
     ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.fillText('Galactocentric Radius R [kpc]', pad.l + pw * 0.5, h - 5);
+    drawMathText(ctx, 'Galactocentric Radius R [kpc]', pad.l + pw * 0.5, h - 5, { align: 'center' });
     ctx.save();
     ctx.translate(13, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('Σ [M☉ pc⁻²]', 0, 0);
+    drawMathText(ctx, 'Σ [M☉ pc⁻²]', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 
@@ -1368,16 +1369,15 @@ export class DiskIsmModal {
 
     ctx.fillStyle = c.text;
     ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
-    ctx.textAlign = 'center';
     const xTitle =
       this.ksBasis === 'h2'
-        ? `log10(Σ_H2 / [M☉ pc⁻²]) [${h2.model.toUpperCase()}]`
-        : 'log10(Σ_gas / [M☉ pc⁻²])';
-    ctx.fillText(xTitle, pad.l + pw * 0.5, h - 5);
+        ? `log_10(Σ_H2 / [M☉ pc⁻²]) [${h2.model.toUpperCase()}]`
+        : 'log_10(Σ_gas / [M☉ pc⁻²])';
+    drawMathText(ctx, xTitle, pad.l + pw * 0.5, h - 5, { align: 'center' });
     ctx.save();
     ctx.translate(13, pad.t + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillText('log10(Σ_SFR [M☉ yr⁻¹ kpc⁻²])', 0, 0);
+    drawMathText(ctx, 'log_10(Σ_SFR [M☉ yr⁻¹ kpc⁻²])', 0, 0, { align: 'center', baseline: 'middle' });
     ctx.restore();
   }
 

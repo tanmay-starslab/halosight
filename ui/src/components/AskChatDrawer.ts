@@ -1,4 +1,5 @@
 import { uisfx } from '../utils/uisfx';
+import { formatInlineLatexHtml } from '../utils/mathFormat';
 
 export interface AskTopIon {
   name: string;
@@ -487,30 +488,8 @@ function resolveConfiguredApiBase(explicit?: string): string | null {
 }
 
 function appendInlineFormatted(target: HTMLElement, text: string): void {
-  const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(text)) !== null) {
-    if (match.index > lastIdx) {
-      target.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
-    }
-    const token = match[0];
-    if (token.startsWith('**') && token.endsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      target.appendChild(strong);
-    } else if (token.startsWith('`') && token.endsWith('`')) {
-      const code = document.createElement('code');
-      code.textContent = token.slice(1, -1);
-      target.appendChild(code);
-    } else {
-      target.appendChild(document.createTextNode(token));
-    }
-    lastIdx = tokenRe.lastIndex;
-  }
-  if (lastIdx < text.length) {
-    target.appendChild(document.createTextNode(text.slice(lastIdx)));
-  }
+  // formatInlineLatexHtml escapes all HTML first (XSS-safe), preserves `code`, renders **bold**, $...$ LaTeX, and astro math.
+  target.innerHTML = formatInlineLatexHtml(text);
 }
 
 function appendMarkdownParagraph(container: HTMLElement, block: string): void {
@@ -2425,7 +2404,7 @@ export class AskChatDrawer {
     if (reply.heading) {
       const h = document.createElement('h3');
       h.className = 'ask-msg-heading';
-      h.textContent = reply.heading;
+      h.innerHTML = formatInlineLatexHtml(reply.heading);
       bubble.appendChild(h);
     }
 
@@ -2442,10 +2421,10 @@ export class AskChatDrawer {
         row.className = 'ask-msg-point';
         const lbl = document.createElement('span');
         lbl.className = 'ask-msg-point-label';
-        lbl.textContent = item.label;
+        lbl.innerHTML = formatInlineLatexHtml(item.label);
         const det = document.createElement('span');
         det.className = 'ask-msg-point-detail';
-        det.textContent = item.detail;
+        det.innerHTML = formatInlineLatexHtml(item.detail);
         row.append(lbl, det);
         list.appendChild(row);
       }
@@ -2487,7 +2466,7 @@ export class AskChatDrawer {
     if (reply.note) {
       const noteEl = document.createElement('p');
       noteEl.className = 'ask-msg-note';
-      noteEl.textContent = reply.note;
+      noteEl.innerHTML = formatInlineLatexHtml(reply.note);
       bubble.appendChild(noteEl);
     }
 
