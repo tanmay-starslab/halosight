@@ -122,6 +122,7 @@ export interface CommandPaletteActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -389,6 +390,15 @@ export class CommandPalette {
       'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
       30,
       () => this.extraActions.onOpenJwstAlma?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'IGM Lyα P_1D(k) & 21 cm EoR Observatory',
+      'Ly-alpha forest P_1D(k) vs DESI/eBOSS, tau_eff(z), T_0-gamma thermal state, 21 cm Delta^2_21(k) wedge & bubbles',
+      'igm lya lyman alpha forest p1d power spectrum desi edr eboss dr14 xqr30 bosman becker tau eff thermal state t0 gamma hui gnedin dark gap heii 21cm eor reionization hera lofar mwa foreground wedge bubble tomography',
+      31,
+      () => this.extraActions.onOpenIgmEor?.(),
     );
     this.pushItem(
       items,

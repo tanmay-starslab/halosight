@@ -32,6 +32,7 @@ pub mod emissivity;
 pub mod environment;
 pub mod galaxy_props;
 pub mod hih2;
+pub mod igm_eor;
 pub mod io;
 pub mod ionization;
 pub mod kinematics;
@@ -108,6 +109,20 @@ pub use hih2::{
     cell_sfr_msun_yr, compute_hih2_and_ks, default_ks_reference_lines, f_h2_br06, f_h2_gk11,
     f_h2_k13, H2Model, HiH2RadialBin, HiH2Request, HiH2Result, KennicuttSchmidtPixel,
     KsReferenceLine, BR06_ALPHA, BR06_P0_K_CM3,
+};
+pub use igm_eor::{
+    comoving_distance_mpc as igm_comoving_distance_mpc, compute_3d_power_spectra,
+    compute_eor_21cm_analysis, compute_lya_forest_analysis, compute_raw_p1d_modes,
+    differential_brightness_temp_mk, empirical_tau_eff_target, empirical_thermal_state,
+    fft_1d_radix2, fft_3d_radix2, fit_thermal_state_tdelta, foreground_wedge_slope,
+    format_igm_eor_apj_latex, format_igm_eor_csv, get_igm_eor_benchmarks, hubble_kms_mpc,
+    mean_nh_cm3, rescale_tau_bisection, t_cmb_k, velocity_to_comoving_k_factor, BibtexReference,
+    BubbleSizeBin, BubbleSizeDistribution, Complex64, DarkGapBin, DarkGapStats, Eor21cmRequest,
+    Eor21cmResult, Eor21cmUpperLimit, EorLimitScorecard, FluxPdfBin, HeiiHiOpacityStats,
+    IgmEorBenchmarksBundle, LyaForestRequest, LyaForestResult, LyaP1dBin, P1dBenchmarkDataset,
+    P1dBenchmarkPoint, P1dScorecard, Power21cmCylindrical, Power21cmSphericalBin,
+    SampleSkewerPreview, Ska1LowSensitivityPoint, SpinTempRegime, TauEffBenchmarkPoint,
+    TauEffEvolutionPoint, ThermalStateFit, DARK_GAP_FLUX_THRESHOLD,
 };
 pub use morphology::{
     analyze_image_morphology, analyze_optical_morphology, generate_preset_gri_cutout,

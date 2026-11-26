@@ -57,6 +57,7 @@ export interface TopHeaderActions {
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
   onOpenJwstAlma?: () => void;
+  onOpenIgmEor?: () => void;
   onOpenRemoteCompute?: () => void;
 }
 
@@ -320,6 +321,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-jwst-alma">
                 <span>JWST &amp; ALMA Nebular / SED Observatory</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-igm-eor">
+                <span>${formatMathHtml('IGM Ly$\\alpha$ $P_{\\rm 1D}(k)$ & 21 cm EoR Observatory')}</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-remote-compute">
                 <span>Remote SSH &amp; HPC Cluster Compute…</span>
@@ -1003,6 +1007,9 @@ export class TopHeader {
         break;
       case 'open-jwst-alma':
         this.actions.onOpenJwstAlma?.();
+        break;
+      case 'open-igm-eor':
+        this.actions.onOpenIgmEor?.();
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
