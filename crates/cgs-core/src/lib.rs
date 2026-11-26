@@ -43,6 +43,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod lensing;
 pub mod lya_mcrt;
+pub mod macro_recorder;
 pub mod merger_tree;
 pub mod mhd_topology;
 pub mod morphology;
@@ -71,6 +72,7 @@ pub mod voigt_fit;
 pub mod volume;
 pub mod voronoi_render;
 pub mod xray;
+pub mod xrism_sz;
 
 pub use atlas::{
     AtlasEntry, AtlasRegistry, AtlasScale, DiskCache, DiskCacheEntryStatus, DiskCacheRead,
@@ -253,6 +255,15 @@ pub use lya_mcrt::{
     LyaSurfaceBrightnessBin, LycLeakerPoint, MuseHaloBenchmarkPoint, PhotonTrajectorySummary,
     RadialGasShell, ScatteringHistBin, DEFAULT_DUST_ALBEDO, LYA_LAMBDA0_A, LYA_NU0_HZ,
 };
+pub use macro_recorder::{
+    build_demo_cgm_pipeline, compile_batch_plan, compile_ipynb, compile_python,
+    compute_pipeline_fingerprint, is_valid_py_ident, lift_parameters, py_float_literal,
+    py_string_literal, py_value_literal, safe_py_ident, stamp_pipeline, validate_pipeline,
+    BatchPlanResult, BatchSweepRequest, CompileOptions, CompiledNotebook, CompiledPython,
+    MacroParam, MacroParamKind, MacroPipeline, MacroStep, MacroStepKind, MacroValidationReport,
+    NotebookCellPreview, MACRO_SCHEMA_VERSION, MAX_BATCH_TARGETS, MAX_MACRO_STEPS,
+    NBFORMAT_MAJOR, NBFORMAT_MINOR,
+};
 pub use merger_tree::{
     build_assembly_history_from_raw, build_demo_assembly_history, detect_kinetic_switch_epoch,
     detect_quenching_epoch, eddington_mdot_msun_yr, parse_sublink_json,
@@ -363,6 +374,18 @@ pub use xray::{
     extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
     XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
     XraySynthesisConfig,
+};
+pub use xrism_sz::{
+    analytical_beta_model_compton_y, cie_fe_k_emissivities, compute_hse_mass_profile,
+    compute_xrism_sz_hydrostatic, format_xrism_sz_apj_latex, format_xrism_sz_csv,
+    get_xrism_sz_benchmarks, icm_sound_speed_kms, integrate_compton_y_los, ln_gamma,
+    non_thermal_pressure_fraction, polytropic_hydrostatic_profile, synthesize_xrism_fe_k_spectrum,
+    ClusterScalingPoint, HydrostaticBiasBenchmark, ScalingRelationBandPoint,
+    XrismBenchmarksBundle, XrismBibtexRef, XrismClusterPreset, XrismClusterPresetSpec,
+    XrismFeLineInfo, XrismRadialProfileBin, XrismSpectrumRequest, XrismSpectrumResult,
+    XrismSzHydrostaticRequest, XrismSzHydrostaticResult, XrismTurbulenceBenchmark,
+    FE25_W_KEV, FE25_X_KEV, FE25_Y_KEV, FE25_Z_KEV, FE26_LYA1_KEV, FE26_LYA2_KEV,
+    XRISM_RESOLVE_FWHM_EV,
 };
 pub use snapshot::{
     BlackHoleParticles, GasSnapshot, SimFormat, SnapshotError, SnapshotMeta, StarParticles,

@@ -115,6 +115,7 @@ export interface CommandPaletteActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -134,6 +135,8 @@ export interface CommandPaletteActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
+  onToggleMacroRecording?: () => void;
   onOpenLyaMcrt?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
@@ -346,6 +349,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'XRISM Fe-K Microcalorimeter, SZ & Hydrostatic Bias Lab',
+      'XRISM Resolve 5 eV Fe XXV/XXVI triplet, resonance scattering, tSZ/kSZ maps, 1-b(r) & Planck/ACT/SPT/eROSITA scaling',
+      'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
+      31,
+      () => this.extraActions.onOpenXrismSz?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Shocks, Jellyfish & X-Ray Cavities',
       '3D Rankine-Hugoniot Mach shocks (Kang+07), Gunn & Gott RPS lab & beta-model AGN cavities (4PV)',
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
@@ -540,6 +552,33 @@ export class CommandPalette {
       'frb fast radio burst dispersion measure dm macquart flimflam missing baryons igm cgm rm faraday scattering dsa110 chime craft',
       31,
       () => this.extraActions.onOpenFrbTomography?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Python Macro Recorder & Jupyter (.ipynb) Studio',
+      'ParaView-style pipeline trace -> PEP 8 Python (.py), nbformat 4.5 Jupyter Notebook & Batch Sweep',
+      'macro recorder python trace paraview jupyter notebook ipynb nbformat 4.5 script batch sweep reproducible pipeline export',
+      32,
+      () => this.extraActions.onOpenMacroRecorder?.('ipynb'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Export Macro Pipeline as Python (.py) Script',
+      'Compile recorded Cosmic Gas Studio workflow into standalone PEP 8 cgs_client Python',
+      'python script export py cgs_client macro pipeline reproducible',
+      30,
+      () => this.extraActions.onOpenMacroRecorder?.('python'),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Toggle Macro Recording (Start / Stop)',
+      'Start or stop background tracing of studio actions into the Python & Jupyter pipeline',
+      'macro record rec start stop toggle trace pipeline',
+      30,
+      () => this.extraActions.onToggleMacroRecording?.(),
     );
     this.pushItem(
       items,

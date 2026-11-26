@@ -1,4 +1,5 @@
 import { APP_VERSION, CATALOG_OBJECTS } from '../data/catalog';
+import { macroStore, type MacroStoreState } from '../state/macroStore';
 import { store } from '../state/store';
 import type { LayoutMode, ScaleId, StudioState, UiMode } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -49,6 +50,7 @@ export interface TopHeaderActions {
   onOpenIfuViewer?: () => void;
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
+  onOpenXrismSz?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -68,6 +70,7 @@ export interface TopHeaderActions {
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
+  onOpenMacroRecorder?: (tab?: 'ipynb' | 'python' | 'batch' | 'json') => void;
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
@@ -99,6 +102,53 @@ function ensureTopHeaderStyles(): void {
       outline: 2px solid var(--accent-border, var(--gold));
       outline-offset: -2px;
     }
+    .header-macro-pill {
+      gap: 5px;
+      padding: 0 8px;
+    }
+    .header-macro-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      flex-shrink: 0;
+      transition: background-color 180ms ease, box-shadow 180ms ease;
+    }
+    .header-macro-pill.has-steps:not(.is-recording) .header-macro-dot {
+      background: var(--gold);
+    }
+    .header-macro-pill.is-recording {
+      border-color: rgba(239, 68, 68, 0.72);
+      background: rgba(220, 38, 38, 0.16);
+      color: var(--text-primary);
+    }
+    .header-macro-pill.is-recording .header-macro-dot {
+      background: #ef4444;
+      box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28);
+      animation: cgsMacroHeaderPulse 1.3s ease-in-out infinite;
+    }
+    .header-macro-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      padding: 0 4px;
+      border-radius: 4px;
+      background: var(--bg-surface-2);
+      color: var(--text-primary);
+    }
+    @keyframes cgsMacroHeaderPulse {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.34); }
+      50% { box-shadow: 0 0 0 5px rgba(239, 68, 68, 0.08); }
+    }
+    @media (max-width: 1180px) {
+      .header-macro-pill {
+        padding: 0 6.5px;
+      }
+    }
+    @media (max-width: 1100px) {
+      .header-macro-label {
+        display: none;
+      }
+    }
   `;
   document.head.appendChild(style);
 }
@@ -113,6 +163,9 @@ export class TopHeader {
   private askBtn!: HTMLButtonElement;
   private computePillBtn!: HTMLButtonElement;
   private computePillLabelEl!: HTMLElement;
+  private macroPillBtn!: HTMLButtonElement;
+  private macroPillLabelEl!: HTMLElement;
+  private macroPillCountEl!: HTMLElement;
   private openMenu: MenuName = null;
   private actions: TopHeaderActions;
 
@@ -124,8 +177,10 @@ export class TopHeader {
     this.render();
     this.sync(store.get());
     this.syncSound(uisfx.isEnabled());
+    this.syncMacro(macroStore.get());
     store.subscribe((state) => this.sync(state));
     uisfx.subscribe((enabled) => this.syncSound(enabled));
+    macroStore.subscribe((mState) => this.syncMacro(mState));
   }
 
   private render(): void {
@@ -182,6 +237,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-vo-interop">
                 <span>Virtual Observatory, SAMP &amp; Auto-BibTeX…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-macro-recorder">
+                <span>Python Macro &amp; Jupyter (.ipynb) Studio…</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -367,6 +425,9 @@ export class TopHeader {
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-multimessenger">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('eye', 13)}</span><span>Multi-Messenger &amp; X-Ray Microcalorimeter</span></span>
                     </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-xrism-sz">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('explainer', 13)}</span><span>XRISM Fe-K, SZ &amp; Hydrostatic Bias Lab</span></span>
+                    </button>
                   </div>
 
                   <div class="menu-cat-group" role="group" aria-label="Comparison, Brushing and Movies">
@@ -408,6 +469,9 @@ export class TopHeader {
 
                   <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-macro-recorder">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('file', 13)}</span><span>Python Macro &amp; Jupyter (.ipynb) Studio</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-remote-compute">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('server-cluster', 13)}</span><span>Remote SSH &amp; HPC Cluster Compute</span></span>
                     </button>
@@ -580,6 +644,20 @@ export class TopHeader {
 
         <button
           type="button"
+          class="header-pill-btn header-macro-pill"
+          data-cmd="open-macro-recorder"
+          data-slot="macro-pill"
+          data-tip-title="Python Macro Recorder &amp; Jupyter (.ipynb)"
+          data-tip="Record studio actions into a reproducible PEP 8 Python script or nbformat 4.5 Jupyter Notebook."
+          aria-label="Python Macro Recorder and Jupyter Notebook Studio"
+        >
+          <span class="header-macro-dot" aria-hidden="true"></span>
+          <span class="header-macro-label" data-slot="macro-pill-label">Macro</span>
+          <span class="header-macro-count" data-slot="macro-pill-count" hidden>0</span>
+        </button>
+
+        <button
+          type="button"
           class="header-pill-btn"
           data-cmd="open-disk-ism"
           data-tip-title="Disk Kinematics &amp; HI/H₂ Lab"
@@ -687,6 +765,9 @@ export class TopHeader {
     this.askBtn = this.el.querySelector('[data-action="toggle-ask"]')!;
     this.computePillBtn = this.el.querySelector('[data-slot="compute-pill"]')!;
     this.computePillLabelEl = this.el.querySelector('[data-slot="compute-pill-label"]')!;
+    this.macroPillBtn = this.el.querySelector('[data-slot="macro-pill"]')!;
+    this.macroPillLabelEl = this.el.querySelector('[data-slot="macro-pill-label"]')!;
+    this.macroPillCountEl = this.el.querySelector('[data-slot="macro-pill-count"]')!;
 
     this.breadcrumbEl.addEventListener('click', () => {
       uisfx.play('popover-open');
@@ -1108,6 +1189,9 @@ export class TopHeader {
       case 'open-multimessenger':
         this.actions.onOpenMultiMessenger?.();
         break;
+      case 'open-xrism-sz':
+        this.actions.onOpenXrismSz?.();
+        break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
         break;
@@ -1182,6 +1266,9 @@ export class TopHeader {
         break;
       case 'open-remote-compute':
         this.actions.onOpenRemoteCompute?.();
+        break;
+      case 'open-macro-recorder':
+        this.actions.onOpenMacroRecorder?.('ipynb');
         break;
       case 'open-lya-mcrt':
         this.actions.onOpenLyaMcrt?.();
@@ -1318,5 +1405,19 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-preset-check]').forEach((node) => {
       node.textContent = presetId && node.dataset.presetCheck === presetId ? '✓' : '';
     });
+  }
+
+  private syncMacro(mState: MacroStoreState): void {
+    if (!this.macroPillBtn || !this.macroPillLabelEl || !this.macroPillCountEl) return;
+    const enabledCount = mState.steps.filter((s) => s.enabled).length;
+    this.macroPillBtn.classList.toggle('is-recording', mState.isRecording);
+    this.macroPillBtn.classList.toggle('has-steps', enabledCount > 0);
+    this.macroPillLabelEl.textContent = mState.isRecording ? 'Rec' : 'Macro';
+    if (enabledCount > 0) {
+      this.macroPillCountEl.hidden = false;
+      this.macroPillCountEl.textContent = String(enabledCount);
+    } else {
+      this.macroPillCountEl.hidden = true;
+    }
   }
 }

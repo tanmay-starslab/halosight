@@ -17,6 +17,7 @@ pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod lya_mcrt_api;
+pub mod macro_api;
 pub mod mhd_api;
 pub mod morph_env_api;
 pub mod nebular_sed_api;
@@ -34,6 +35,7 @@ pub mod tng_api;
 pub mod vo_api;
 pub mod voigt_api;
 pub mod xray_maps_api;
+pub mod xrism_sz_api;
 
 use axum::{
     extract::{
@@ -731,6 +733,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/xray/microcalorimeter",
             post(xray_maps_api::xray_microcalorimeter_handler),
         )
+        .route("/api/xrism/spectrum", post(xrism_sz_api::xrism_spectrum_handler))
+        .route(
+            "/api/xrism/sz-hydrostatic",
+            post(xrism_sz_api::xrism_sz_hydrostatic_handler),
+        )
+        .route(
+            "/api/xrism/benchmarks",
+            get(xrism_sz_api::xrism_benchmarks_handler),
+        )
+        .route("/api/xrism/export", post(xrism_sz_api::xrism_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))
@@ -772,6 +784,19 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/session/validate", post(vo_api::vo_session_validate_handler))
         .route("/api/vo/citations", post(vo_api::vo_citations_handler))
         .route("/api/session/bibtex", post(vo_api::vo_citations_handler))
+        .route(
+            "/api/macro/compile-python",
+            post(macro_api::macro_compile_python_handler),
+        )
+        .route(
+            "/api/macro/compile-ipynb",
+            post(macro_api::macro_compile_ipynb_handler),
+        )
+        .route("/api/macro/validate", post(macro_api::macro_validate_handler))
+        .route(
+            "/api/macro/batch-plan",
+            post(macro_api::macro_batch_plan_handler),
+        )
         .route("/api/lensing/analyze", post(lensing_api::lensing_analyze_handler))
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
