@@ -14,6 +14,7 @@ pub mod morph_env_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod regions_api;
+pub mod remote_ssh;
 pub mod shocks_api;
 pub mod timeseries_api;
 pub mod tng_api;
@@ -28,7 +29,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use cgs_core::{
@@ -256,6 +257,7 @@ pub struct AppState {
     pub live_rpc: live_rpc::LiveRpcHub,
     pub chat: chat::ChatState,
     pub tng_api: tng_api::TngApiConfig,
+    pub remote_ssh: remote_ssh::RemoteSshManager,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
 }
@@ -268,6 +270,8 @@ impl AppState {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+
+        let remote_ssh = remote_ssh::RemoteSshManager::new(cache_dir_buf.clone(), http_client.clone());
 
         Self {
             loaded: Arc::new(RwLock::new(None)),
@@ -299,6 +303,7 @@ impl AppState {
             live_rpc: live_rpc::LiveRpcHub::new(),
             chat: chat::ChatState::from_env(),
             tng_api: tng_api::TngApiConfig::from_env(),
+            remote_ssh,
             ui_dir: ui_dir.into(),
             portals_dir: PathBuf::from("portals"),
         }
@@ -362,6 +367,12 @@ impl AppState {
     /// Override the IllustrisTNG Web API configuration (useful for mock-server tests).
     pub fn with_tng_api_config(mut self, cfg: tng_api::TngApiConfig) -> Self {
         self.tng_api = cfg;
+        self
+    }
+
+    /// Override the Remote SSH & HPC Cluster manager (useful for deterministic mock-runner tests).
+    pub fn with_remote_ssh_manager(mut self, manager: remote_ssh::RemoteSshManager) -> Self {
+        self.remote_ssh = manager;
         self
     }
 
@@ -743,6 +754,25 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/lensing/raytrace", post(lensing_api::lensing_raytrace_handler))
         .route("/api/lensing/fits", post(lensing_api::lensing_fits_handler))
         .route("/api/phase-space/analyze", post(lensing_api::phase_space_analyze_handler))
+        .route(
+            "/api/remote/profiles",
+            get(remote_ssh::profiles_get_handler).post(remote_ssh::profiles_upsert_handler),
+        )
+        .route(
+            "/api/remote/profiles/{id}",
+            delete(remote_ssh::profiles_delete_handler),
+        )
+        .route("/api/remote/probe", post(remote_ssh::probe_handler))
+        .route(
+            "/api/remote/preview-script",
+            post(remote_ssh::preview_script_handler),
+        )
+        .route("/api/remote/connect", post(remote_ssh::connect_handler))
+        .route(
+            "/api/remote/disconnect",
+            post(remote_ssh::disconnect_handler),
+        )
+        .route("/api/remote/status", get(remote_ssh::status_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

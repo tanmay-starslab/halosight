@@ -121,6 +121,7 @@ export interface CommandPaletteActions {
   onOpenVoigtLab?: () => void;
   onOpenVoInterop?: (tab?: 'votable' | 'samp' | 'session' | 'bibtex') => void;
   onOpenLensingPhaseSpace?: () => void;
+  onOpenRemoteCompute?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
   onOpenSettings?: () => void;
@@ -378,6 +379,15 @@ export class CommandPalette {
       'gravitational lensing kappa gamma magnification einstein ring radius jwst euclid arcs critical curves caustic delta sigma weak lensing nfw sie cluster phase space rhee17 rhee infall quenched escape velocity',
       30,
       () => this.extraActions.onOpenLensingPhaseSpace?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Remote SSH & HPC Cluster Compute',
+      'Connect to Slurm / PBS / LSF / Direct SSH compute nodes with CPU, RAM, GPU sliders & auto-tunnel',
+      'remote ssh hpc cluster compute slurm pbs lsf sbatch qsub bsub tunnel port forward sol bridges2 perlmutter raven rayon gpu partition',
+      31,
+      () => this.extraActions.onOpenRemoteCompute?.(),
     );
     this.pushItem(
       items,
