@@ -1,0 +1,101 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 270" width="1140" height="270" role="img" aria-labelledby="pipe-title pipe-desc">
+  <title id="pipe-title">Cosmic Gas Studio Radiative-Transfer Physics Pipeline</title>
+  <desc id="pipe-desc">Six-stage pure-Rust pipeline from simulation snapshot or cutout through exact SALSA Voronoi bisector ray-stepping, 4D CLOUDY c17.03 ionization LUT, FP64 Weideman Voigt synthesis, LSF convolution and photon noise, to observational kinematics and Curve of Growth.</desc>
+  <defs>
+    <marker id="pipe-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d9a441"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect x="1" y="1" width="1138" height="268" rx="14" fill="#0e0e11" stroke="#2a2a30" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="26" y="32" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="1.4">PHYSICS PIPELINE | SNAPSHOT TO OBSERVATIONAL KINEMATICS</text>
+  <text x="1114" y="32" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" text-anchor="end">Zero-Approximation FP64 Spectroscopy (cgs-core)</text>
+  <line x1="24" y1="44" x2="1116" y2="44" stroke="#2a2a30" stroke-width="1"/>
+
+  <!-- Stage 1 -->
+  <g transform="translate(24, 66)">
+    <rect x="0" y="0" width="160" height="146" rx="9" fill="#15151a" stroke="#2a2a30" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 01</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Snapshot / Cutout</text>
+    <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">HDF5 | FITS | NPZ</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">CGS1 | Snapdirs</text>
+    <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Springel-Hernquist</text>
+    <text x="12" y="122" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">eEOS T_cold = 10^3 K</text>
+  </g>
+
+  <!-- Stage 2 -->
+  <g transform="translate(210, 66)">
+    <rect x="0" y="0" width="160" height="146" rx="9" fill="#15151a" stroke="#d9a441" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 02</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Voronoi Ray-Step</text>
+    <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">SALSA Appendix A</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Exact bisector step</text>
+    <text x="12" y="108" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">|Sum dl - L| &lt; 1e-12</text>
+    <text x="12" y="122" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">los_profile (&lt;=256)</text>
+  </g>
+
+  <!-- Stage 3 -->
+  <g transform="translate(396, 66)">
+    <rect x="0" y="0" width="160" height="146" rx="9" fill="#15151a" stroke="#2a2a30" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 03</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">4D CLOUDY LUT</text>
+    <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">CLOUDY c17.03</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">f_ion(n_H, T, Z, z)</text>
+    <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">FG11 UVB + GASS10</text>
+    <text x="12" y="122" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">&lt; 0.02 dex vs FP32</text>
+  </g>
+
+  <!-- Stage 4 -->
+  <g transform="translate(582, 66)">
+    <rect x="0" y="0" width="160" height="146" rx="9" fill="#15151a" stroke="#d9a441" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 04</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">FP64 Voigt Profile</text>
+    <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Weideman (1994)</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">40-term Faddeeva</text>
+    <text x="12" y="108" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">16 Ions (HI..FeXVII)</text>
+    <text x="12" y="122" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">H(a, u) &lt; 10^-12</text>
+  </g>
+
+  <!-- Stage 5 -->
+  <g transform="translate(768, 66)">
+    <rect x="0" y="0" width="160" height="146" rx="9" fill="#15151a" stroke="#2a2a30" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 05</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">LSF + Noise</text>
+    <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Gaussian LSF R</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">R = 300..150,000</text>
+    <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Seeded SplitMix64</text>
+    <text x="12" y="122" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">COS | HIRES | XRISM</text>
+  </g>
+
+  <!-- Stage 6 -->
+  <g transform="translate(954, 66)">
+    <rect x="0" y="0" width="162" height="146" rx="9" fill="#15151a" stroke="#d9a441" stroke-width="1.2"/>
+    <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 06</text>
+    <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Kinematics + CoG</text>
+    <line x1="12" y1="52" x2="150" y2="52" stroke="#2a2a30" stroke-width="1"/>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">W_r +/- sigma(W_r)</text>
+    <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">dv_90, log N_AOD</text>
+    <text x="12" y="108" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Voigt Curve of Growth</text>
+    <text x="12" y="122" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">LaTeX + CSV + JSON</text>
+  </g>
+
+  <!-- Arrows -->
+  <g stroke="#d9a441" stroke-width="1.8" fill="none">
+    <line x1="184" y1="139" x2="206" y2="139" marker-end="url(#pipe-arrow)"/>
+    <line x1="370" y1="139" x2="392" y2="139" marker-end="url(#pipe-arrow)"/>
+    <line x1="556" y1="139" x2="578" y2="139" marker-end="url(#pipe-arrow)"/>
+    <line x1="742" y1="139" x2="764" y2="139" marker-end="url(#pipe-arrow)"/>
+    <line x1="928" y1="139" x2="950" y2="139" marker-end="url(#pipe-arrow)"/>
+  </g>
+
+  <!-- Footer Note -->
+  <text x="26" y="246" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5">Benchmarked on 2.03M-cell TNG50-1 cutout: 1.01 ms ray cast + 58.06 ms 16-ion FP64 Voigt synthesis (59.07 ms total).</text>
+</svg>

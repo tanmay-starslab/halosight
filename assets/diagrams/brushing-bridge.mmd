@@ -1,0 +1,14 @@
+flowchart TB
+    subgraph Bridge["Host Studio Shell (ui/src/state/store.ts)"]
+        Store["Reactive Store + Event Bus<br/>cgs:highlight-velocity | setSelectedIon<br/>Monotonic loadId + 55 ms coalescing"]
+    end
+
+    V3D["3D WebGL2 Viewport<br/>portals/unified3d/index.html<br/>Shift+Click Aim | Parcel Callout<br/>cgs:keydown Pass-Through"]
+    Spec["16-Ion Spectra &amp; Velocity Stack<br/>ui/src/components/SpectraPane.ts<br/>Hover v_LOS | Drag Caliper | Ion Zoom"]
+    Ana["Quantitative Analysis Suite<br/>ui/src/components/AnalysisView.ts<br/>T-n_H Phase | Radial N(b) | f_c(b) | 1D LOS"]
+
+    Store -- "postMessage: cgs-sync-ray<br/>cgs-highlight-velocity | cgs-set-theme" --> V3D
+    V3D -- "postMessage: cgs-ray-selected<br/>cgs:keydown | ROI bounds" --> Store
+    Store <--> |"cgs:highlight-velocity<br/>selectedIon + sightline"| Spec
+    Store <--> |"source: phase-diagram<br/>click-to-jump sightline"| Ana
+    Spec <--> |"Synced Ion + Velocity Crosshair"| Ana
