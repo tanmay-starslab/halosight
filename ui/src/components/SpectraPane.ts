@@ -70,7 +70,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
 import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
@@ -3984,7 +3984,7 @@ export class SpectraPane {
         const activeSpec = visible[activeIdx] ?? null;
         this.hoverIonIdx = activeSpec ? activeIdx : null;
         if (activeSpec) {
-          this.hoverReadout.innerHTML = `<span>${activeSpec.label}</span><span class="v-sep" aria-hidden="true"></span><span>v = ${nextVel >= 0 ? '+' : ''}${nextVel.toFixed(0)} km/s</span>`;
+          this.hoverReadout.innerHTML = `<span>${escapeHtml(activeSpec.label)}</span><span class="v-sep" aria-hidden="true"></span><span>v = ${nextVel >= 0 ? '+' : ''}${nextVel.toFixed(0)} km/s</span>`;
           this.hoverReadout.classList.add('visible');
           window.dispatchEvent(
             new CustomEvent('cgs:highlight-velocity', {
@@ -4323,6 +4323,18 @@ export class SpectraPane {
 
   isSightlineFinderOpen(): boolean {
     return this.sightlineFinderOpen;
+  }
+
+  isIonZoomOpen(): boolean {
+    return this.zoomModal.isOpen();
+  }
+
+  closeIonZoom(): void {
+    this.zoomModal.close();
+  }
+
+  getIonZoomElement(): HTMLElement {
+    return this.zoomModal.el;
   }
 
   isSightlineFilterActive(): boolean {
@@ -5340,8 +5352,8 @@ export class SpectraPane {
       <div class="inspector-main">
         <span class="inspector-head">
           <span class="inspector-dot" style="background:${bandCol};"></span>
-          <span class="inspector-label">${spec.label}</span>
-          <span class="mono inspector-band">${spec.band}</span>
+          <span class="inspector-label">${escapeHtml(spec.label)}</span>
+          <span class="mono inspector-band">${escapeHtml(spec.band)}</span>
         </span>
         <span class="inspector-sep" aria-hidden="true"></span>
         <span class="mono inspector-metrics">
@@ -6319,20 +6331,20 @@ export class SpectraPane {
           this.activeHosted.totalComponents > 0
             ? `${this.activeHosted.totalComponents} comps`
             : `${this.spectra.length} ions`;
-        this.provenanceDetailEl.innerHTML = `<span>${this.activeHosted.sid}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span><span class="v-sep" aria-hidden="true"></span><span>${compTxt}</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${escapeHtml(compTxt)}</span>`;
         this.provenanceDetailEl.title = `Sightline ${this.activeHosted.sid} (${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus})`;
       } else if (hasLocalSurvey && this.activeHosted) {
         const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>${this.activeHosted.sid}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(this.activeHosted.sid)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} rays</span>`;
         this.provenanceDetailEl.title = `Local SALSA survey sightline ${this.activeHosted.sid} (b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°)`;
       } else if (isLocal) {
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
-        this.provenanceDetailEl.innerHTML = `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
         this.provenanceDetailEl.title = 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis';
       } else {
         const modeLabel = store.isCustomRayActive() ? 'Custom ray' : 'Rust fallback';
         const bTxt = formatPhysicalLength(physB, bounds.unit, false);
-        this.provenanceDetailEl.innerHTML = `<span>${modeLabel}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${bTxt}</span>`;
+        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(modeLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
         this.provenanceDetailEl.title = 'Live Rust SALSA + CLOUDY synthesis';
       }
     }
@@ -6588,7 +6600,7 @@ export class SpectraPane {
       anomalies.length > 0
         ? `${anomalies.length} ${anomalies.length === 1 ? 'Flag' : 'Flags'}`
         : parts[0] || 'Provenance';
-    this.anomalyChipEl.innerHTML = `${iconSvg(hasWarn ? 'alert' : 'shield-check', 11)}<span>${label}</span>`;
+    this.anomalyChipEl.innerHTML = `${iconSvg(hasWarn ? 'alert' : 'shield-check', 11)}<span>${escapeHtml(label)}</span>`;
     const tipLines: string[] = [];
     if (cap) {
       tipLines.push(

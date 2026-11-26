@@ -231,14 +231,14 @@ fn lookup_catalog_hih2(
 fn resolve_snapshot_or_demo(
     state: &AppState,
     fallback_preset: Option<&str>,
-) -> (Arc<GasSnapshot>, String, bool) {
+) -> Result<(Arc<GasSnapshot>, String, bool), &'static str> {
     if let Ok(guard) = state.loaded.read() {
         if let Some(loaded) = guard.as_ref() {
-            return (
+            return Ok((
                 Arc::new(loaded.snapshot.clone()),
                 loaded.source.clone(),
                 false,
-            );
+            ));
         }
     }
     let preset = fallback_preset
@@ -246,8 +246,9 @@ fn resolve_snapshot_or_demo(
         .filter(|s| !s.is_empty())
         .unwrap_or("demo-cgm");
     let snap = GasSnapshot::load_preset(preset, Some(24_000))
-        .unwrap_or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)).unwrap());
-    (Arc::new(snap), format!("preset:{preset}"), true)
+        .or_else(|| GasSnapshot::load_preset("demo-cgm", Some(24_000)))
+        .ok_or("No active snapshot loaded and fallback preset 'demo-cgm' is unavailable")?;
+    Ok((Arc::new(snap), format!("preset:{preset}"), true))
 }
 
 /// `POST /api/analysis/galaxy-kinematics`
@@ -256,7 +257,16 @@ pub async fn galaxy_kinematics_handler(
     Json(req): Json<GalaxyKinematicsApiRequest>,
 ) -> Response {
     let (snap, source, is_demo_fallback) =
-        resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref());
+        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
     let detected_subhalo_id = req
         .subhalo_id
         .or_else(|| extract_subhalo_id(&snap.meta.name, &source));
@@ -321,7 +331,16 @@ pub async fn hih2_handler(
     };
 
     let (snap, source, is_demo_fallback) =
-        resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref());
+        match resolve_snapshot_or_demo(&state, req.fallback_preset.as_deref()) {
+            Ok(v) => v,
+            Err(msg) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": msg })),
+                )
+                    .into_response();
+            }
+        };
     let detected_subhalo_id = req
         .subhalo_id
         .or_else(|| extract_subhalo_id(&snap.meta.name, &source));
