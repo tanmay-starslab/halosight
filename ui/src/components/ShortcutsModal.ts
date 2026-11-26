@@ -1,4 +1,5 @@
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export interface ShortcutItem {
   keys: readonly string[];
@@ -338,7 +339,7 @@ export class ShortcutsModal {
             data-shortcuts-close
             aria-label="Close keyboard shortcuts"
             title="Close (Esc)"
-          >✕</button>
+          >${iconSvg('close', 14)}</button>
         </div>
 
         <div class="shortcuts-body">

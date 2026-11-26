@@ -15,8 +15,9 @@ use axum::{
 };
 use cgs_core::{
     snapshot::GasSnapshot,
+    stretch::{compute_stretch_limits, StretchMode},
     volume::{
-        voxelize_multilevel_with_bounds, MultilevelVolumeRequest, VolumeField,
+        voxelize_multilevel_with_stretch, MultilevelVolumeRequest, VolumeField,
         MULTILEVEL_HALF_FRACTIONS, STARS_LEVEL_BOUNDS,
     },
 };
@@ -32,6 +33,9 @@ const LOCAL_VIZ_CACHE_LIMIT: usize = 24;
 #[derive(Debug, Clone)]
 pub struct CachedLocalVizLevels {
     pub levels_gz: [Vec<u8>; 5],
+    pub z1: f32,
+    pub z2: f32,
+    pub stretch: StretchMode,
 }
 
 pub type LocalVizCacheMap =
@@ -49,6 +53,8 @@ pub struct LocalVizQuery {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 struct FieldSpec {
@@ -428,14 +434,22 @@ pub async fn manifest_v2_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let meta = &loaded.snapshot.meta;
     let half_l0 = (meta.box_size_kpc * 0.5).max(1.0);
     let raw_gas_bytes = n * n * n;
     let raw_star_bytes = 4 * n * n * n;
 
-    let mut qparts: Vec<String> = Vec::with_capacity(6);
+    let mut qparts: Vec<String> = Vec::with_capacity(7);
     if n != DEFAULT_LOCAL_VIZ_N {
         qparts.push(format!("n={n}"));
+    }
+    if stretch_mode != StretchMode::Manifest {
+        qparts.push(format!("stretch={}", stretch_mode.as_str()));
     }
     qparts.push(format!("v={ver}"));
     if let Some(oid) = q.object_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -650,8 +664,38 @@ pub async fn manifest_v2_handler(
         }
     });
 
+    // Compute representative log10(nH) stretch limits for manifest x-cgs-z1/z2 headers
+    let nh_spec = &GAS_FIELD_SPECS[0];
+    let (z1, z2) = if stretch_mode == StretchMode::Manifest {
+        (nh_spec.vmin as f32, nh_spec.vmax as f32)
+    } else {
+        let log_nh: Vec<f32> = loaded
+            .snapshot
+            .nh_cm3
+            .iter()
+            .filter_map(|&v| {
+                if v.is_finite() && v > 0.0 {
+                    Some(v.log10())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        compute_stretch_limits(
+            &log_nh,
+            stretch_mode,
+            Some((nh_spec.vmin as f32, nh_spec.vmax as f32)),
+        )
+    };
+
     let mut headers = HeaderMap::new();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(stretch_mode.as_str()),
+    );
+    let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
+    let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
     (StatusCode::OK, headers, Json(manifest)).into_response()
 }
 
@@ -668,8 +712,14 @@ async fn get_or_compute_cached_levels(
     field: VolumeField,
     canonical_key: String,
     n: usize,
+    stretch: StretchMode,
 ) -> Result<Arc<CachedLocalVizLevels>, Box<Response>> {
-    let cache_key = (ver, canonical_key.clone(), n);
+    let cache_field_key = if stretch == StretchMode::Manifest {
+        canonical_key.clone()
+    } else {
+        format!("{canonical_key}:{}", stretch.as_str())
+    };
+    let cache_key = (ver, cache_field_key, n);
     if let Ok(guard) = state.local_viz_cache.read() {
         if let Some(hit) = guard.get(&cache_key) {
             return Ok(Arc::clone(hit));
@@ -703,12 +753,13 @@ async fn get_or_compute_cached_levels(
             field,
             redshift: None,
         };
-        let mv = voxelize_multilevel_with_bounds(
+        let mv = voxelize_multilevel_with_stretch(
             &loaded.snapshot,
             &loaded.index,
             &ml_req,
             fixed_gas_bounds,
             fixed_star_bounds,
+            stretch,
         );
         if let Ok(mut c) = counters.write() {
             c.last_voxelize_ms = Some(mv.elapsed_ms);
@@ -718,7 +769,7 @@ async fn get_or_compute_cached_levels(
             return Err("Multilevel voxelizer returned fewer than 5 levels".to_string());
         }
 
-        // Data is already x-fastest, single-quantized to exact manifest bounds,
+        // Data is already x-fastest, single-quantized to exact manifest/stretch bounds,
         // and stars_gri is already (R=i, G=r, B=g, A=dust 0..=254).
         let mut gz_levels: Vec<Vec<u8>> = Vec::with_capacity(5);
         for lvl in &mv.levels[..5] {
@@ -731,6 +782,9 @@ async fn get_or_compute_cached_levels(
             .map_err(|_| "expected 5 gzipped levels".to_string())?;
         Ok(CachedLocalVizLevels {
             levels_gz: [g0, g1, g2, g3, g4],
+            z1: mv.lo,
+            z2: mv.hi,
+            stretch,
         })
     })
     .await;
@@ -810,11 +864,26 @@ pub async fn gas_cube_handler(
     };
 
     let n = clamp_n(q.n);
+    let stretch_mode = q
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
     let canonical = field_spec_by_key(field_name)
         .map(|s| s.key.to_string())
         .unwrap_or_else(|| field.canonical_name());
 
-    let levels = match get_or_compute_cached_levels(&state, loaded, ver, field, canonical, n).await {
+    let levels = match get_or_compute_cached_levels(
+        &state,
+        loaded,
+        ver,
+        field,
+        canonical,
+        n,
+        stretch_mode,
+    )
+    .await
+    {
         Ok(l) => l,
         Err(resp) => return *resp,
     };
@@ -825,6 +894,14 @@ pub async fn gas_cube_handler(
         HeaderValue::from_static("application/octet-stream"),
     );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        "x-cgs-stretch",
+        HeaderValue::from_static(levels.stretch.as_str()),
+    );
+    let _ =
+        HeaderValue::from_str(&format!("{:.6}", levels.z1)).map(|v| headers.insert("x-cgs-z1", v));
+    let _ =
+        HeaderValue::from_str(&format!("{:.6}", levels.z2)).map(|v| headers.insert("x-cgs-z2", v));
     (StatusCode::OK, headers, levels.levels_gz[level_idx].clone()).into_response()
 }
 
@@ -870,6 +947,7 @@ pub async fn stars_cube_handler(
         VolumeField::StarsGri,
         "stars_gri".to_string(),
         n,
+        StretchMode::Manifest,
     )
     .await
     {

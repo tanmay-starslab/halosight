@@ -14,12 +14,20 @@ import {
   clearPinnedRef,
   cloneIonSpectra,
   formatShortCompareLabel,
+  getBlinkSide,
+  getCompareMode,
   getPinnedRef,
   patchPinnedRef,
+  setCompareMode,
   setPinnedRef,
+  subscribeCompareMode,
   subscribePinnedRef,
+  toggleBlinkSide,
+  type BlinkFrameSide,
+  type ComparisonViewMode,
   type PinnedComparisonRef,
 } from '../state/comparison';
+import { store } from '../state/store';
 import type {
   AnalysisIonKey,
   CosmicObject,
@@ -31,6 +39,7 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export interface AnalysisIonOption {
   key: AnalysisIonKey;
@@ -1390,6 +1399,7 @@ function formatTickValue(v: number): string {
 function readAnalysisPalette(isLight: boolean): AnalysisPalette {
   const cs = getComputedStyle(document.documentElement);
   const css = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+  const cvd = store.get().colorblindSafe;
   return {
     isLight,
     canvasBg: css('--canvas-bg', isLight ? '#ebebe5' : '#07080b'),
@@ -1401,34 +1411,34 @@ function readAnalysisPalette(isLight: boolean): AnalysisPalette {
     textPrimary: css('--text-primary', isLight ? '#111318' : '#f4f5f7'),
     textSecondary: css('--text-secondary', isLight ? '#2c303a' : '#b0b5c0'),
     textMuted: css('--text-muted', isLight ? '#3f4450' : '#7f8696'),
-    gold: css('--gold', isLight ? '#9a6508' : '#dca843'),
-    goldBright: isLight ? '#c27803' : '#fbbf24',
+    gold: cvd ? (isLight ? '#0072B2' : '#E69F00') : css('--gold', isLight ? '#9a6508' : '#dca843'),
+    goldBright: cvd ? '#E69F00' : isLight ? '#c27803' : '#fbbf24',
     goldGlow: isLight ? 'rgba(180, 114, 10, 0.30)' : 'rgba(251, 191, 36, 0.34)',
-    accentText: css('--accent-text', isLight ? '#5c3b00' : '#f0cb78'),
+    accentText: cvd ? (isLight ? '#005688' : '#E69F00') : css('--accent-text', isLight ? '#5c3b00' : '#f0cb78'),
     accentBorder: css('--accent-border', isLight ? 'rgba(154,101,8,0.52)' : 'rgba(217,164,65,0.44)'),
     accentSoft: css('--accent-soft', isLight ? 'rgba(154,101,8,0.14)' : 'rgba(217,164,65,0.145)'),
-    dotFill: isLight ? 'rgba(3, 105, 161, 0.72)' : 'rgba(56, 189, 248, 0.72)',
-    dotStroke: isLight ? 'rgba(12, 74, 110, 0.38)' : 'rgba(186, 230, 253, 0.35)',
+    dotFill: cvd ? 'rgba(0, 114, 178, 0.78)' : isLight ? 'rgba(3, 105, 161, 0.72)' : 'rgba(56, 189, 248, 0.72)',
+    dotStroke: cvd ? 'rgba(0, 114, 178, 0.45)' : isLight ? 'rgba(12, 74, 110, 0.38)' : 'rgba(186, 230, 253, 0.35)',
     dotHover: isLight ? '#0c4a6e' : '#e0f2fe',
-    medianStroke: isLight ? '#0369a1' : '#38bdf8',
-    bandFill: isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.14)',
-    bandStroke: isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.28)',
+    medianStroke: cvd ? '#0072B2' : isLight ? '#0369a1' : '#38bdf8',
+    bandFill: cvd ? 'rgba(0, 114, 178, 0.14)' : isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.14)',
+    bandStroke: cvd ? 'rgba(0, 114, 178, 0.34)' : isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.28)',
     contourStroke: isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(228, 228, 231, 0.24)',
     contourFill: isLight ? 'rgba(17, 19, 24, 0.03)' : 'rgba(255, 255, 255, 0.025)',
     contourLabel: isLight ? 'rgba(44, 48, 58, 0.78)' : 'rgba(176, 181, 192, 0.78)',
     isobarStroke: isLight ? 'rgba(17, 19, 24, 0.07)' : 'rgba(255, 255, 255, 0.055)',
-    phaseCold: isLight ? '#0284c7' : '#38bdf8',
-    phaseWarm: isLight ? '#d97706' : '#fbbf24',
-    phaseHot: isLight ? '#dc2626' : '#f87171',
+    phaseCold: cvd ? '#0072B2' : isLight ? '#0284c7' : '#38bdf8',
+    phaseWarm: cvd ? '#E69F00' : isLight ? '#d97706' : '#fbbf24',
+    phaseHot: cvd ? '#CC79A7' : isLight ? '#dc2626' : '#f87171',
     r200Stroke: isLight ? 'rgba(154, 101, 8, 0.45)' : 'rgba(220, 168, 67, 0.42)',
-    compareLine: isLight ? '#0369a1' : '#38bdf8',
-    compareBandFill: isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)',
-    compareBandStroke: isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.34)',
-    compareText: isLight ? '#0369a1' : '#38bdf8',
-    activeCompareLine: isLight ? '#9a6508' : '#fbbf24',
-    activeCompareBandFill: isLight ? 'rgba(154, 101, 8, 0.13)' : 'rgba(251, 191, 36, 0.14)',
-    activeCompareBandStroke: isLight ? 'rgba(154, 101, 8, 0.36)' : 'rgba(251, 191, 36, 0.36)',
-    activeCompareText: isLight ? '#784900' : '#fbbf24',
+    compareLine: cvd ? '#009E73' : isLight ? '#0369a1' : '#38bdf8',
+    compareBandFill: cvd ? 'rgba(0, 158, 115, 0.14)' : isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)',
+    compareBandStroke: cvd ? 'rgba(0, 158, 115, 0.38)' : isLight ? 'rgba(3, 105, 161, 0.34)' : 'rgba(56, 189, 248, 0.34)',
+    compareText: cvd ? '#009E73' : isLight ? '#0369a1' : '#38bdf8',
+    activeCompareLine: cvd ? '#E69F00' : isLight ? '#9a6508' : '#fbbf24',
+    activeCompareBandFill: cvd ? 'rgba(230, 159, 0, 0.14)' : isLight ? 'rgba(154, 101, 8, 0.13)' : 'rgba(251, 191, 36, 0.14)',
+    activeCompareBandStroke: cvd ? 'rgba(230, 159, 0, 0.40)' : isLight ? 'rgba(154, 101, 8, 0.36)' : 'rgba(251, 191, 36, 0.36)',
+    activeCompareText: cvd ? (isLight ? '#9a6508' : '#E69F00') : isLight ? '#784900' : '#fbbf24',
     losNhLine: isLight ? '#b45309' : '#f59e0b',
     losNhFill: isLight ? 'rgba(180, 83, 9, 0.09)' : 'rgba(245, 158, 11, 0.10)',
     losNhText: isLight ? '#92400e' : '#fbbf24',
@@ -1770,6 +1780,13 @@ export class AnalysisView {
   private activeCloudyRatio: CloudyIonRatioBand | null = null;
   private activeCloudyRatioKey: string | null = null;
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
+  private compareMode: ComparisonViewMode = getCompareMode();
+  private blinkSide: BlinkFrameSide = getBlinkSide();
+  private unsubCompareMode!: () => void;
+  private compareModesEl!: HTMLElement;
+  private compareModesSepEl!: HTMLElement;
+  private analysisRetryBarEl!: HTMLElement;
+  private analysisRetryMsgEl!: HTMLElement;
 
   private radialPoints: RadialSightlinePoint[] = [];
   private radialIsEstimated = false;
@@ -1809,6 +1826,14 @@ export class AnalysisView {
 
     this.unsubComparison = subscribePinnedRef((ref) => {
       this.pinnedRef = ref;
+      this.syncComparisonUi();
+      if (this.isVisible) {
+        this.draw();
+      }
+    });
+    this.unsubCompareMode = subscribeCompareMode((mode, side) => {
+      this.compareMode = mode;
+      this.blinkSide = side;
       this.syncComparisonUi();
       if (this.isVisible) {
         this.draw();
@@ -2147,9 +2172,26 @@ export class AnalysisView {
       this.compareDotEl.style.background = isLight ? '#0369a1' : '#38bdf8';
       const rayPart = ref.rayLabel ? `, ${ref.rayLabel}` : '';
       this.compareClearBtn.title = `Comparing against ${ref.label} (${ref.scale}${rayPart}) — click to clear`;
+      if (this.compareModesEl) {
+        this.compareModesEl.hidden = false;
+        this.compareModesSepEl.hidden = false;
+        this.compareModesEl.querySelectorAll<HTMLButtonElement>('[data-analysis-compare-mode]').forEach((btn) => {
+          const m = btn.dataset.analysisCompareMode as ComparisonViewMode;
+          const isAct = m === this.compareMode;
+          btn.classList.toggle('active', isAct);
+          btn.setAttribute('aria-pressed', String(isAct));
+          if (m === 'blink') {
+            btn.textContent = isAct ? `Blink (${this.blinkSide === 'active' ? 'A' : 'R'})` : 'Blink';
+          }
+        });
+      }
     } else {
       this.compareClearBtn.hidden = true;
       this.compareClearBtn.style.display = 'none';
+      if (this.compareModesEl) {
+        this.compareModesEl.hidden = true;
+        this.compareModesSepEl.hidden = true;
+      }
     }
   }
 
@@ -2366,16 +2408,14 @@ export class AnalysisView {
             </div>
           </div>
 
-          <div class="analysis-toolbar-group">
+          <div class="analysis-toolbar-group" style="flex-shrink:1;min-width:0;">
             <button
               type="button"
               class="analysis-chip"
               data-compare-pin
               title="Pin current galaxy &amp; sightline as comparison reference"
             >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M9.5 2.5L13.5 6.5L10 10L9 13.5L6.5 11L2.5 13.5L5 9.5L2.5 7L6 6L9.5 2.5Z"/>
-              </svg>
+              ${iconSvg('pin', 12)}
               <span>Pin Ref</span>
             </button>
             <button
@@ -2383,7 +2423,7 @@ export class AnalysisView {
               class="analysis-chip active mono"
               data-compare-clear
               hidden
-              style="display:none;max-width:104px;"
+              style="display:none;max-width:94px;"
               title="Clear pinned comparison reference"
             >
               <span data-slot="compare-dot" aria-hidden="true" style="width:6px;height:6px;border-radius:50%;flex-shrink:0;"></span>
@@ -2397,9 +2437,7 @@ export class AnalysisView {
               aria-label="Export PNG"
               title="Export active Analysis plots as 2× Retina PNG"
             >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M8 2v8M4.5 7L8 10.5 11.5 7M2.5 13h11"/>
-              </svg>
+              ${iconSvg('download', 12)}
               <span>PNG</span>
             </button>
           </div>
@@ -2407,6 +2445,20 @@ export class AnalysisView {
 
         <div class="analysis-toolbar-row is-secondary">
           <div class="analysis-toolbar-group">
+            <span class="v-sep" data-analysis-compare-sep aria-hidden="true" hidden></span>
+            <div
+              class="spectra-compare-modes"
+              data-analysis-compare-modes
+              role="group"
+              aria-label="Analysis comparison display mode"
+              hidden
+            >
+              <button type="button" class="spectra-compare-mode-btn active" data-analysis-compare-mode="overlay" aria-pressed="true" title="Overlay active and reference curves">Overlay</button>
+              <span class="v-sep" aria-hidden="true"></span>
+              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="diff" aria-pressed="false" title="Differential profile (Δlog N(b) / Δf_c(b))">Δ Diff</button>
+              <span class="v-sep" aria-hidden="true"></span>
+              <button type="button" class="spectra-compare-mode-btn" data-analysis-compare-mode="blink" aria-pressed="false" title="Blink Active and Reference profiles">Blink</button>
+            </div>
             <label class="analysis-field" data-slot="ion-field" title="Primary analysis ion">
               <span data-slot="ion-label" hidden>Ion</span>
               <select
@@ -2539,6 +2591,10 @@ export class AnalysisView {
           class="analysis-tooltip mono"
           aria-hidden="true"
         ></div>
+        <div class="spectra-retry-bar" data-analysis-retry-bar role="alert" hidden>
+          <span data-slot="analysis-retry-msg">Unable to refresh analysis catalog.</span>
+          <button type="button" class="mini-pill-btn" data-analysis-retry>Retry</button>
+        </div>
       </div>
     `;
 
@@ -2561,6 +2617,30 @@ export class AnalysisView {
     this.countPillEl = this.el.querySelector('[data-slot="ray-count"]')!;
     this.comparePinBtn = this.el.querySelector('[data-compare-pin]')!;
     this.compareClearBtn = this.el.querySelector('[data-compare-clear]')!;
+    this.compareModesEl = this.el.querySelector('[data-analysis-compare-modes]')!;
+    this.compareModesSepEl = this.el.querySelector('[data-analysis-compare-sep]')!;
+    this.analysisRetryBarEl = this.el.querySelector('[data-analysis-retry-bar]')!;
+    this.analysisRetryMsgEl = this.el.querySelector('[data-slot="analysis-retry-msg"]')!;
+    this.compareModesEl
+      .querySelectorAll<HTMLButtonElement>('[data-analysis-compare-mode]')
+      .forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const mode = btn.dataset.analysisCompareMode as ComparisonViewMode;
+          if (mode === 'blink' && this.compareMode === 'blink') {
+            toggleBlinkSide();
+            uisfx.play('click');
+          } else {
+            setCompareMode(mode);
+            uisfx.play('select');
+          }
+        });
+      });
+    this.el.querySelector<HTMLButtonElement>('[data-analysis-retry]')?.addEventListener('click', () => {
+      this.analysisRetryBarEl.hidden = true;
+      this.activeCatalogBaseUrl = null;
+      uisfx.play('click');
+      this.ensureDataLoaded(true);
+    });
     this.compareDotEl = this.el.querySelector('[data-slot="compare-dot"]')!;
     this.comparePillTextEl = this.el.querySelector('[data-slot="compare-pill-text"]')!;
     this.gridEl = this.el.querySelector('[data-slot="analysis-grid"]')!;
@@ -2933,18 +3013,31 @@ export class AnalysisView {
       this.catalogAbort?.abort();
       const ctrl = new AbortController();
       this.catalogAbort = ctrl;
+      if (this.radialPoints.length > 0) {
+        this.gridEl.style.opacity = '0.55';
+        this.gridEl.setAttribute('aria-busy', 'true');
+      }
+      if (this.analysisRetryBarEl) this.analysisRetryBarEl.hidden = true;
       void fetchCatalogCached(baseUrl, ctrl.signal)
         .then((cat) => {
           if (ctrl.signal.aborted) return;
           if (this.lastUpdate?.state.activeObject.id !== obj.id) return;
           this.activeCatalog = cat;
+          this.gridEl.style.opacity = '';
+          this.gridEl.removeAttribute('aria-busy');
           this.rebuildRadialPoints();
           this.ensureCloudyLocusLoaded();
           this.ensureCloudyRatioLoaded();
           this.draw();
         })
         .catch(() => {
-          // aborted or offline
+          if (ctrl.signal.aborted) return;
+          this.gridEl.style.opacity = '';
+          this.gridEl.removeAttribute('aria-busy');
+          if (this.analysisRetryBarEl && this.analysisRetryMsgEl) {
+            this.analysisRetryMsgEl.textContent = 'Catalog fetch failed — click Retry.';
+            this.analysisRetryBarEl.hidden = false;
+          }
         });
     } else if (!baseUrl) {
       this.activeCatalog = null;
@@ -4651,111 +4744,196 @@ export class AnalysisView {
       }
     }
 
-    // Pinned reference binned radial median + IQR band (rendered behind active galaxy's gold curve)
-    if (hasRefOverlay) {
-      ctx.save();
-      ctx.beginPath();
-      for (let i = 0; i < refProfile.length; i++) {
-        const sx = mapX(refProfile[i].b);
-        const sy = mapY(refProfile[i].p75);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      for (let i = refProfile.length - 1; i >= 0; i--) {
-        ctx.lineTo(mapX(refProfile[i].b), mapY(refProfile[i].p25));
-      }
-      ctx.closePath();
-      ctx.fillStyle = pal.compareBandFill;
-      ctx.fill();
-
-      // Subtle IQR edges
-      ctx.strokeStyle = pal.compareBandStroke;
-      ctx.lineWidth = 0.85;
-      ctx.setLineDash([2, 3]);
-      ctx.beginPath();
-      for (let i = 0; i < refProfile.length; i++) {
-        const sx = mapX(refProfile[i].b);
-        const sy = mapY(refProfile[i].p75);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      ctx.stroke();
-      ctx.beginPath();
-      for (let i = 0; i < refProfile.length; i++) {
-        const sx = mapX(refProfile[i].b);
-        const sy = mapY(refProfile[i].p25);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      ctx.stroke();
-
-      // Crisp dashed teal reference median curve
-      ctx.strokeStyle = pal.compareLine;
-      ctx.lineWidth = 2.0;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      for (let i = 0; i < refProfile.length; i++) {
-        const sx = mapX(refProfile[i].b);
-        const sy = mapY(refProfile[i].med);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
-    }
-
-    // Running median + 16-84th percentile shaded band (gold when comparing against a pinned ref)
+    // Pinned reference binned radial median + IQR band (Overlay | Δ Diff | Blink)
+    const cmpMode = hasRefOverlay ? this.compareMode : 'overlay';
     const profile = this.computeRunningProfile(this.radialPoints);
-    if (profile.length >= 2) {
-      // Shaded 16-84th percentile polygon
-      ctx.beginPath();
-      for (let i = 0; i < profile.length; i++) {
-        const sx = mapX(profile[i].b);
-        const sy = mapY(profile[i].p84);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      for (let i = profile.length - 1; i >= 0; i--) {
-        ctx.lineTo(mapX(profile[i].b), mapY(profile[i].p16));
-      }
-      ctx.closePath();
-      ctx.fillStyle = hasRefOverlay ? pal.activeCompareBandFill : pal.bandFill;
-      ctx.fill();
 
-      // Subtle 16th & 84th boundary curves
-      ctx.strokeStyle = hasRefOverlay ? pal.activeCompareBandStroke : pal.bandStroke;
-      ctx.lineWidth = 0.9;
-      ctx.setLineDash([3, 3]);
+    if (cmpMode === 'diff' && hasRefOverlay && profile.length >= 2) {
+      // Plot Δlog10 N(b) = log10 N_active(b) - log10 N_ref(b) centered on 0.0
+      const interpRef = (bVal: number): number => {
+        if (bVal <= refProfile[0].b) return refProfile[0].med;
+        const last = refProfile.length - 1;
+        if (bVal >= refProfile[last].b) return refProfile[last].med;
+        for (let k = 0; k < last; k++) {
+          if (bVal >= refProfile[k].b && bVal <= refProfile[k + 1].b) {
+            const span = Math.max(1e-9, refProfile[k + 1].b - refProfile[k].b);
+            const t = (bVal - refProfile[k].b) / span;
+            return refProfile[k].med + t * (refProfile[k + 1].med - refProfile[k].med);
+          }
+        }
+        return refProfile[last].med;
+      };
+      const diffs = profile.map((p) => ({ b: p.b, d: p.med - interpRef(p.b) }));
+      const maxAbs = Math.max(
+        0.5,
+        ...diffs.map((pt) => Math.abs(pt.d)),
+      );
+      const mapDiffY = (d: number) =>
+        plot.y + (1 - (Math.max(-maxAbs, Math.min(maxAbs, d)) + maxAbs) / (2 * maxAbs)) * plot.h;
+
+      // Clear standard grid interior & draw Δ = 0 baseline
+      ctx.save();
+      ctx.fillStyle = pal.cardBg;
+      ctx.fillRect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+      const yZero = mapDiffY(0);
+      ctx.strokeStyle = pal.borderStrong;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      for (let i = 0; i < profile.length; i++) {
-        const sx = mapX(profile[i].b);
-        const sy = mapY(profile[i].p84);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
-      ctx.stroke();
-      ctx.beginPath();
-      for (let i = 0; i < profile.length; i++) {
-        const sx = mapX(profile[i].b);
-        const sy = mapY(profile[i].p16);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
-      }
+      ctx.moveTo(plot.x, yZero);
+      ctx.lineTo(plot.x + plot.w, yZero);
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Running median curve
-      ctx.strokeStyle = hasRefOverlay ? pal.activeCompareLine : pal.medianStroke;
-      ctx.lineWidth = hasRefOverlay ? 2.2 : 2;
+      // Filled Δlog N(b) area vs 0
       ctx.beginPath();
-      for (let i = 0; i < profile.length; i++) {
-        const sx = mapX(profile[i].b);
-        const sy = mapY(profile[i].med);
+      ctx.moveTo(mapX(diffs[0].b), yZero);
+      for (const pt of diffs) ctx.lineTo(mapX(pt.b), mapDiffY(pt.d));
+      ctx.lineTo(mapX(diffs[diffs.length - 1].b), yZero);
+      ctx.closePath();
+      ctx.fillStyle = pal.activeCompareBandFill;
+      ctx.fill();
+
+      // Δlog N(b) line
+      ctx.strokeStyle = pal.activeCompareLine;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      for (let i = 0; i < diffs.length; i++) {
+        const sx = mapX(diffs[i].b);
+        const sy = mapDiffY(diffs[i].d);
         if (i === 0) ctx.moveTo(sx, sy);
         else ctx.lineTo(sx, sy);
       }
       ctx.stroke();
+
+      // Compact Δ-scale badge inside plot
+      ctx.font = `600 11px ${UI_MONO}`;
+      ctx.fillStyle = pal.activeCompareText;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      ctx.fillText(`Δlog₁₀ N(b) = Active − Ref  [±${maxAbs.toFixed(2)} dex]`, plot.x + 8, plot.y + 6);
+      ctx.restore();
+    } else {
+      const showRefCurve =
+        hasRefOverlay && (cmpMode === 'overlay' || (cmpMode === 'blink' && this.blinkSide === 'ref'));
+      const showActCurve =
+        !hasRefOverlay || cmpMode === 'overlay' || (cmpMode === 'blink' && this.blinkSide === 'active');
+
+      if (showRefCurve) {
+        ctx.save();
+        ctx.beginPath();
+        for (let i = 0; i < refProfile.length; i++) {
+          const sx = mapX(refProfile[i].b);
+          const sy = mapY(refProfile[i].p75);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        for (let i = refProfile.length - 1; i >= 0; i--) {
+          ctx.lineTo(mapX(refProfile[i].b), mapY(refProfile[i].p25));
+        }
+        ctx.closePath();
+        ctx.fillStyle = pal.compareBandFill;
+        ctx.fill();
+
+        // Subtle IQR edges
+        ctx.strokeStyle = pal.compareBandStroke;
+        ctx.lineWidth = 0.85;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < refProfile.length; i++) {
+          const sx = mapX(refProfile[i].b);
+          const sy = mapY(refProfile[i].p75);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < refProfile.length; i++) {
+          const sx = mapX(refProfile[i].b);
+          const sy = mapY(refProfile[i].p25);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+
+        // Crisp dashed reference median curve
+        ctx.strokeStyle = pal.compareLine;
+        ctx.lineWidth = 2.0;
+        ctx.setLineDash(cmpMode === 'blink' ? [] : [6, 4]);
+        ctx.beginPath();
+        for (let i = 0; i < refProfile.length; i++) {
+          const sx = mapX(refProfile[i].b);
+          const sy = mapY(refProfile[i].med);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+        if (cmpMode === 'blink') {
+          ctx.font = `600 10.5px ${UI_MONO}`;
+          ctx.fillStyle = pal.compareText;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText('BLINK: REF', plot.x + 8, plot.y + 6);
+        }
+        ctx.restore();
+      }
+
+      // Running median + 16-84th percentile shaded band (gold when comparing against a pinned ref)
+      if (showActCurve && profile.length >= 2) {
+        ctx.beginPath();
+        for (let i = 0; i < profile.length; i++) {
+          const sx = mapX(profile[i].b);
+          const sy = mapY(profile[i].p84);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        for (let i = profile.length - 1; i >= 0; i--) {
+          ctx.lineTo(mapX(profile[i].b), mapY(profile[i].p16));
+        }
+        ctx.closePath();
+        ctx.fillStyle = hasRefOverlay ? pal.activeCompareBandFill : pal.bandFill;
+        ctx.fill();
+
+        ctx.strokeStyle = hasRefOverlay ? pal.activeCompareBandStroke : pal.bandStroke;
+        ctx.lineWidth = 0.9;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        for (let i = 0; i < profile.length; i++) {
+          const sx = mapX(profile[i].b);
+          const sy = mapY(profile[i].p84);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.beginPath();
+        for (let i = 0; i < profile.length; i++) {
+          const sx = mapX(profile[i].b);
+          const sy = mapY(profile[i].p16);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle = hasRefOverlay ? pal.activeCompareLine : pal.medianStroke;
+        ctx.lineWidth = hasRefOverlay ? 2.2 : 2;
+        ctx.beginPath();
+        for (let i = 0; i < profile.length; i++) {
+          const sx = mapX(profile[i].b);
+          const sy = mapY(profile[i].med);
+          if (i === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
+        }
+        ctx.stroke();
+        if (cmpMode === 'blink') {
+          ctx.font = `600 10.5px ${UI_MONO}`;
+          ctx.fillStyle = pal.activeCompareText;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'top';
+          ctx.fillText('BLINK: ACTIVE', plot.x + 8, plot.y + 6);
+        }
+      }
     }
 
     // Plot all catalogued sightline dots
@@ -4763,24 +4941,34 @@ export class AnalysisView {
     let activeScreen: { pt: RadialSightlinePoint; sx: number; sy: number } | null = null;
     const dotRadius = this.radialPoints.length > 220 ? 2.6 : this.radialPoints.length > 90 ? 3.2 : 3.8;
 
-    for (let i = 0; i < this.radialPoints.length; i++) {
-      const pt = this.radialPoints[i];
-      const sx = mapX(pt.bPhys);
-      const sy = mapY(pt.logN);
-      screenPts.push({ pt, sx, sy });
-      if (pt.isActive) {
-        activeScreen = { pt, sx, sy };
-        continue;
-      }
+    if (cmpMode !== 'diff' && !(cmpMode === 'blink' && this.blinkSide === 'ref')) {
+      for (let i = 0; i < this.radialPoints.length; i++) {
+        const pt = this.radialPoints[i];
+        const sx = mapX(pt.bPhys);
+        const sy = mapY(pt.logN);
+        screenPts.push({ pt, sx, sy });
+        if (pt.isActive) {
+          activeScreen = { pt, sx, sy };
+          continue;
+        }
 
-      const isHov = !isExport && this.hoveredRadialIdx === i;
-      ctx.beginPath();
-      ctx.arc(sx, sy, isHov ? dotRadius + 2.2 : dotRadius, 0, Math.PI * 2);
-      ctx.fillStyle = isHov ? pal.dotHover : pal.dotFill;
-      ctx.fill();
-      ctx.strokeStyle = isHov ? pal.gold : pal.dotStroke;
-      ctx.lineWidth = isHov ? 1.6 : 0.8;
-      ctx.stroke();
+        const isHov = !isExport && this.hoveredRadialIdx === i;
+        ctx.beginPath();
+        ctx.arc(sx, sy, isHov ? dotRadius + 2.2 : dotRadius, 0, Math.PI * 2);
+        if (st.colorblindSafe && pt.isEstimated) {
+          ctx.fillStyle = pal.cardBg;
+          ctx.fill();
+          ctx.strokeStyle = isHov ? pal.gold : pal.medianStroke;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = isHov ? pal.dotHover : pal.dotFill;
+          ctx.fill();
+          ctx.strokeStyle = isHov ? pal.gold : pal.dotStroke;
+          ctx.lineWidth = isHov ? 1.6 : 0.8;
+          ctx.stroke();
+        }
+      }
     }
 
     // Hover crosshair drop-lines
@@ -5662,7 +5850,56 @@ export class AnalysisView {
         syLo: mapY(bin.lo),
         syHi: mapY(bin.hi),
       }));
-      if (refScreenBins.length >= 1) {
+      const fcCmpMode = hasRefOverlay ? this.compareMode : 'overlay';
+      if (fcCmpMode === 'diff' && refScreenBins.length >= 1 && screenBins.length >= 1) {
+        // Draw Δf_c(b) = f_c,active(b) - f_c,ref(b) over [-1, +1]
+        const mapDiffFcY = (dfc: number) =>
+          plot.y + yPad + (1 - (Math.max(-1, Math.min(1, dfc)) + 1) * 0.5) * (plot.h - yPad * 2);
+        const yZeroFc = mapDiffFcY(0);
+        const interpRefFc = (bMid: number): number => {
+          const rbs = refFcData!.bins;
+          let best = rbs[0];
+          let bestDist = Math.abs(bMid - rbs[0].bMid);
+          for (const rb of rbs) {
+            const d = Math.abs(bMid - rb.bMid);
+            if (d < bestDist) {
+              bestDist = d;
+              best = rb;
+            }
+          }
+          return best.fc;
+        };
+        ctx.save();
+        ctx.fillStyle = pal.cardBg;
+        ctx.fillRect(plot.x + 1, plot.y + 1, plot.w - 2, plot.h - 2);
+        ctx.strokeStyle = pal.borderStrong;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(plot.x, yZeroFc);
+        ctx.lineTo(plot.x + plot.w, yZeroFc);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle = pal.activeCompareLine;
+        ctx.lineWidth = 2.1;
+        ctx.beginPath();
+        for (let i = 0; i < screenBins.length; i++) {
+          const sb = screenBins[i];
+          const dfc = sb.bin.fc - interpRefFc(sb.bin.bMid);
+          const sy = mapDiffFcY(dfc);
+          if (i === 0) ctx.moveTo(sb.sxLo, sy);
+          else ctx.lineTo(sb.sxLo, sy);
+          ctx.lineTo(sb.sxHi, sy);
+        }
+        ctx.stroke();
+        ctx.font = `600 11px ${UI_MONO}`;
+        ctx.fillStyle = pal.activeCompareText;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('Δf_c(b) = Active − Ref  [-1.0 .. +1.0]', plot.x + 8, plot.y + 6);
+        ctx.restore();
+      } else if (refScreenBins.length >= 1 && (fcCmpMode === 'overlay' || (fcCmpMode === 'blink' && this.blinkSide === 'ref'))) {
         ctx.save();
         // Subtle reference 68% Wilson envelope
         ctx.beginPath();
@@ -5678,11 +5915,11 @@ export class AnalysisView {
         ctx.fillStyle = pal.compareBandFill;
         ctx.fill();
 
-        // Crisp dashed teal reference step curve
+        // Crisp dashed reference step curve
         ctx.strokeStyle = pal.compareLine;
         ctx.lineWidth = 2.0;
         ctx.lineJoin = 'round';
-        ctx.setLineDash([6, 4]);
+        ctx.setLineDash(fcCmpMode === 'blink' ? [] : [6, 4]);
         ctx.beginPath();
         for (let i = 0; i < refScreenBins.length; i++) {
           const rsb = refScreenBins[i];
@@ -5710,8 +5947,9 @@ export class AnalysisView {
     const activeFcStroke = hasRefOverlay ? pal.activeCompareLine : pal.medianStroke;
     const activeFcBandFill = hasRefOverlay ? pal.activeCompareBandFill : pal.bandFill;
     const activeFcBandStroke = hasRefOverlay ? pal.activeCompareBandStroke : pal.bandStroke;
+    const hideActiveFc = hasRefOverlay && (this.compareMode === 'diff' || (this.compareMode === 'blink' && this.blinkSide === 'ref'));
 
-    if (screenBins.length >= 1) {
+    if (!hideActiveFc && screenBins.length >= 1) {
       // Shaded 68% Wilson confidence envelope spanning radial annuli
       ctx.save();
       ctx.beginPath();
@@ -7890,6 +8128,7 @@ export class AnalysisView {
     this.clearLosVelocityHighlight();
     this.clearPhaseVelocityHighlight();
     this.unsubComparison();
+    this.unsubCompareMode();
     this.catalogAbort?.abort();
     this.samplesAbort?.abort();
     this.cloudyAbort?.abort();

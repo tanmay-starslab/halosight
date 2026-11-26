@@ -28,10 +28,18 @@ export interface PinnedComparisonRef {
   };
 }
 
+export type ComparisonViewMode = 'overlay' | 'diff' | 'blink';
+export type BlinkFrameSide = 'active' | 'ref';
+
 export type PinnedRefListener = (ref: PinnedComparisonRef | null) => void;
+export type CompareModeListener = (mode: ComparisonViewMode, blinkSide: BlinkFrameSide) => void;
 
 let pinnedRef: PinnedComparisonRef | null = null;
+let compareMode: ComparisonViewMode = 'overlay';
+let blinkSide: BlinkFrameSide = 'active';
+let blinkTimer: number | null = null;
 const listeners = new Set<PinnedRefListener>();
+const modeListeners = new Set<CompareModeListener>();
 
 function notify(): void {
   for (const fn of listeners) {
@@ -43,12 +51,86 @@ function notify(): void {
   }
 }
 
+function notifyMode(): void {
+  for (const fn of modeListeners) {
+    try {
+      fn(compareMode, blinkSide);
+    } catch {
+      // keep other subscribers isolated
+    }
+  }
+}
+
+function stopBlinkTimer(): void {
+  if (blinkTimer !== null && typeof window !== 'undefined') {
+    window.clearInterval(blinkTimer);
+    blinkTimer = null;
+  }
+}
+
+function syncBlinkTimer(): void {
+  stopBlinkTimer();
+  if (compareMode !== 'blink' || !pinnedRef || typeof window === 'undefined') return;
+  const reduced =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (reduced) return; // Manual-first when user prefers reduced motion
+  blinkTimer = window.setInterval(() => {
+    blinkSide = blinkSide === 'active' ? 'ref' : 'active';
+    notifyMode();
+  }, 950);
+}
+
+export function getCompareMode(): ComparisonViewMode {
+  return compareMode;
+}
+
+export function getBlinkSide(): BlinkFrameSide {
+  return blinkSide;
+}
+
+export function setCompareMode(mode: ComparisonViewMode): void {
+  if (compareMode === mode) return;
+  compareMode = mode;
+  blinkSide = 'active';
+  syncBlinkTimer();
+  notifyMode();
+}
+
+export function toggleBlinkSide(): BlinkFrameSide {
+  blinkSide = blinkSide === 'active' ? 'ref' : 'active';
+  notifyMode();
+  return blinkSide;
+}
+
+export function cycleCompareMode(): ComparisonViewMode {
+  const next: ComparisonViewMode =
+    compareMode === 'overlay' ? 'diff' : compareMode === 'diff' ? 'blink' : 'overlay';
+  setCompareMode(next);
+  return next;
+}
+
+export function subscribeCompareMode(fn: CompareModeListener): () => void {
+  modeListeners.add(fn);
+  return () => {
+    modeListeners.delete(fn);
+  };
+}
+
 export function getPinnedRef(): PinnedComparisonRef | null {
   return pinnedRef;
 }
 
 export function setPinnedRef(ref: PinnedComparisonRef | null): void {
   pinnedRef = ref;
+  if (!ref) {
+    compareMode = 'overlay';
+    blinkSide = 'active';
+    stopBlinkTimer();
+    notifyMode();
+  } else {
+    syncBlinkTimer();
+  }
   notify();
 }
 
@@ -65,6 +147,10 @@ export function patchPinnedRef(
 export function clearPinnedRef(): void {
   if (pinnedRef === null) return;
   pinnedRef = null;
+  compareMode = 'overlay';
+  blinkSide = 'active';
+  stopBlinkTimer();
+  notifyMode();
   notify();
 }
 

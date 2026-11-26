@@ -21,6 +21,7 @@ use crate::emissivity::{emissivity_cgs, line_index_by_id, EMISSION_LINES};
 use crate::ionization::{ion_number_density, IonId};
 use crate::raycast::SpatialIndex;
 use crate::snapshot::GasSnapshot;
+use crate::stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -246,6 +247,22 @@ impl VolumeCube {
             .iter()
             .map(|&v| ((v - self.min_val) * inv).clamp(0.0, 255.0) as u8)
             .collect()
+    }
+
+    /// Quantize to `u8` using an explicit [`StretchMode`], returning `(bytes, z1, z2)`.
+    /// Filters strictly finite voxels before computing stretch limits.
+    pub fn to_u8_stretched(
+        &self,
+        mode: StretchMode,
+        manifest_bounds: Option<(f32, f32)>,
+    ) -> (Vec<u8>, f32, f32) {
+        let (z1, z2) = compute_stretch_limits(
+            &self.data,
+            mode,
+            manifest_bounds.or(Some((self.min_val, self.max_val))),
+        );
+        let bytes = quantize_with_stretch(&self.data, mode, z1, z2, false);
+        (bytes, z1, z2)
     }
 }
 
@@ -1502,6 +1519,26 @@ pub fn voxelize_multilevel_with_bounds(
     fixed_gas_bounds: Option<(f32, f32)>,
     fixed_star_bounds: Option<&[(f32, f32); 5]>,
 ) -> MultilevelVolume {
+    voxelize_multilevel_with_stretch(
+        snapshot,
+        index,
+        req,
+        fixed_gas_bounds,
+        fixed_star_bounds,
+        StretchMode::Manifest,
+    )
+}
+
+/// Generate 5 concentric nested levels (`L0..L4` or `S0..S4`) in exact `raymarch.js` x-fastest
+/// format using an explicit [`StretchMode`] (`manifest`, `minmax`, `zscale`, `asinh`, `percentile`).
+pub fn voxelize_multilevel_with_stretch(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &MultilevelVolumeRequest,
+    fixed_gas_bounds: Option<(f32, f32)>,
+    fixed_star_bounds: Option<&[(f32, f32); 5]>,
+    stretch: StretchMode,
+) -> MultilevelVolume {
     let t0 = Instant::now();
     let n = req.resolution.clamp(16, 256);
     let hw_full = req.half_width_kpc.max(1e-3);
@@ -1644,47 +1681,71 @@ pub fn voxelize_multilevel_with_bounds(
         })
         .collect();
 
-    let (global_lo, global_hi) = if let Some((lo, hi)) = fixed_gas_bounds {
-        (lo, hi)
-    } else {
-        let mut lo = f32::INFINITY;
-        let mut hi = f32::NEG_INFINITY;
-        for rl in &raw_levels {
-            if rl.min_val.is_finite() && rl.min_val < lo {
-                lo = rl.min_val;
-            }
-            if rl.max_val.is_finite() && rl.max_val > hi {
-                hi = rl.max_val;
+    let (global_lo, global_hi) = match stretch {
+        StretchMode::Manifest => {
+            if let Some((lo, hi)) = fixed_gas_bounds {
+                (lo, hi)
+            } else {
+                let mut lo = f32::INFINITY;
+                let mut hi = f32::NEG_INFINITY;
+                for rl in &raw_levels {
+                    if rl.min_val.is_finite() && rl.min_val < lo {
+                        lo = rl.min_val;
+                    }
+                    if rl.max_val.is_finite() && rl.max_val > hi {
+                        hi = rl.max_val;
+                    }
+                }
+                if !lo.is_finite() || !hi.is_finite() {
+                    (0.0, 1.0)
+                } else if (hi - lo) < 1e-4 {
+                    (lo, lo + 1.0)
+                } else {
+                    (lo, hi)
+                }
             }
         }
-        if !lo.is_finite() || !hi.is_finite() {
-            (0.0, 1.0)
-        } else if (hi - lo) < 1e-4 {
-            (lo, lo + 1.0)
-        } else {
-            (lo, hi)
+        other_mode => {
+            // Strictly gather finite non-empty voxels across all levels before fitting stretch bounds
+            let mut finite_sample = Vec::with_capacity(raw_levels.len() * 2048);
+            for rl in &raw_levels {
+                for &v in &rl.data {
+                    if v.is_finite() {
+                        finite_sample.push(v);
+                    }
+                }
+            }
+            compute_stretch_limits(&finite_sample, other_mode, fixed_gas_bounds)
         }
     };
 
     let is_vel = req.field.is_linear_velocity();
     let v_cap = global_hi.abs().max(global_lo.abs()).max(1.0);
+    let use_stretched_quant = stretch != StretchMode::Manifest;
 
     let levels: Vec<MultilevelLevel> = raw_levels
         .into_par_iter()
         .map(|rl| {
-            let mut out = Vec::with_capacity(rl.data.len());
-            let mut non_empty = 0usize;
-            for &v in &rl.data {
-                let q = if is_vel {
-                    quantize_linear_velocity(v, v_cap)
-                } else {
-                    quantize_log10_raymarch(v, global_lo, global_hi)
-                };
-                if q > 0 {
-                    non_empty += 1;
+            let (out, non_empty) = if use_stretched_quant && !is_vel {
+                let qbuf = quantize_with_stretch(&rl.data, stretch, global_lo, global_hi, true);
+                let ne = qbuf.iter().filter(|&&b| b > 0).count();
+                (qbuf, ne)
+            } else {
+                let mut buf = Vec::with_capacity(rl.data.len());
+                let mut ne = 0usize;
+                for &v in &rl.data {
+                    let q = if is_vel {
+                        quantize_linear_velocity(v, v_cap)
+                    } else {
+                        quantize_log10_raymarch(v, global_lo, global_hi)
+                    };
+                    if q > 0 {
+                        ne += 1;
+                    }
+                    buf.push(q);
                 }
-                out.push(q);
-            }
+                (buf, ne)
+            };
             let byte_length = out.len();
             MultilevelLevel {
                 level_index: rl.level_index,

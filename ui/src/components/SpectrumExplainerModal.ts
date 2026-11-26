@@ -3,6 +3,7 @@ import { AOD_CONST, C_KMS } from '../lib/kinematics';
 import { store } from '../state/store';
 import type { CosmicObject, ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 export type ExplainerCaseId = 'ism' | 'cgm' | 'icm' | 'igm' | 'voronoi';
 
@@ -1679,11 +1680,7 @@ export class SpectrumExplainerModal {
         <div class="explainer-header">
           <div class="explainer-title-group">
             <span class="explainer-beam-badge" aria-hidden="true">
-              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
-                <path d="M2 10h11"/>
-                <circle cx="15.5" cy="10" r="2.4" fill="currentColor" stroke="none"/>
-                <path d="M5.5 6.2v7.6M8.8 7.5v5" opacity="0.65"/>
-              </svg>
+              ${iconSvg('explainer', 16)}
             </span>
             <div class="explainer-title-text">
               <h2 id="cgs-explainer-title" class="explainer-title">How Was This Spectrum Made?</h2>
@@ -1704,7 +1701,7 @@ export class SpectrumExplainerModal {
               data-explainer-close
               aria-label="Close spectrum explainer"
               title="Close (Esc)"
-            >✕</button>
+            >${iconSvg('close', 14)}</button>
           </div>
         </div>
 

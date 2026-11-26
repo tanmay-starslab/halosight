@@ -2,13 +2,15 @@ import { CATALOG_OBJECTS, SCALE_ORDER, SCALES } from '../data/catalog';
 import { store } from '../state/store';
 import type { CatalogSortId, CosmicObject, ScaleId, StudioState } from '../types';
 import { uisfx } from '../utils/uisfx';
+import { iconSvg } from './IconSprite';
 
 const FAVORITES_STORAGE_KEY = 'cgs_favorites_v1';
 const SAVED_SUITE_FILTER = 'SAVED';
 const FAVORITES_DATA_SUITE = '__favorites__';
 
-const STAR_OUTLINE_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
-const STAR_FILLED_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.8l2.85 5.77 6.37.93-4.61 4.49 1.09 6.35L12 17.34l-5.7 3 1.09-6.35-4.61-4.49 6.37-.93L12 2.8z"/></svg>`;
+const STAR_OUTLINE_SVG = iconSvg('star', 13);
+const STAR_FILLED_SVG = iconSvg('star-filled', 13);
+const HEX_LOCAL_SVG = iconSvg('hex', 12, 'obj-local-icon');
 
 function escapeHtml(value: string): string {
   return value
@@ -114,9 +116,7 @@ export class ScaleRail {
           <span class="rail-count" data-slot="atlas-count">901 objects</span>
         </div>
         <button type="button" class="icon-btn-flat rail-collapse-btn" data-action="collapse" title="Toggle Object Sidebar (\\ or ⌘B)" aria-label="Toggle Object Sidebar">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
-            <path d="M15 18l-6-6 6-6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
+          ${iconSvg('chevron-left', 14)}
         </button>
       </div>
 
@@ -154,7 +154,7 @@ export class ScaleRail {
             data-slot="favorites-toggle"
             aria-pressed="false"
             title="Show bookmarked objects across all scales"
-          >★ Saved (0)</button>
+          >${STAR_FILLED_SVG}<span>Saved (0)</span></button>
         </div>
 
         <div class="rail-objects-header">
@@ -186,6 +186,21 @@ export class ScaleRail {
 
     this.searchInput.addEventListener('input', () => {
       store.patch({ searchQuery: this.searchInput.value });
+    });
+
+    // Two-stage Esc: 1st Esc clears active search text (keeping focus); 2nd Esc blurs input
+    this.searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (this.searchInput.value.length > 0) {
+          this.searchInput.value = '';
+          store.patch({ searchQuery: '' });
+          uisfx.play('click');
+        } else {
+          this.searchInput.blur();
+        }
+      }
     });
 
     this.sortSelect.addEventListener('change', () => {
@@ -310,7 +325,7 @@ export class ScaleRail {
     this.suiteSelect.classList.toggle('is-saved-mode', isSavedMode);
 
     // Sync Saved toggle button
-    this.savedToggleBtn.textContent = `★ Saved (${savedCount})`;
+    this.savedToggleBtn.innerHTML = `${STAR_FILLED_SVG}<span>Saved (${savedCount})</span>`;
     this.savedToggleBtn.classList.toggle('active', isSavedMode);
     this.savedToggleBtn.classList.toggle('has-saved', savedCount > 0);
     this.savedToggleBtn.setAttribute('aria-pressed', String(isSavedMode));
@@ -366,7 +381,7 @@ export class ScaleRail {
       empty.textContent = isSavedMode
         ? q
           ? 'No saved objects match this search.'
-          : 'No saved objects yet. Hover any row and click ★ to pin favorite halos, clusters, or volumes.'
+          : 'No saved objects yet. Hover any row and click the star icon to pin favorite halos, clusters, or volumes.'
         : 'No matching objects.';
       frag.appendChild(empty);
     } else {
@@ -390,7 +405,7 @@ export class ScaleRail {
 
         item.innerHTML = `
           <div class="object-item-head">
-            <span class="object-name obj-name">${isLocal ? '⬡ ' : ''}${safeName}</span>
+            <span class="object-name obj-name">${isLocal ? `${HEX_LOCAL_SVG} ` : ''}${safeName}</span>
             <button
               type="button"
               class="rail-fav-btn${isFav ? ' is-fav' : ''}"

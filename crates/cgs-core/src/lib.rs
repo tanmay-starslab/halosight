@@ -23,6 +23,8 @@
 
 pub mod atlas;
 pub mod clipmap;
+pub mod compare;
+pub mod diagnostics;
 pub mod emissivity;
 pub mod io;
 pub mod ionization;
@@ -30,12 +32,21 @@ pub mod kinematics;
 pub mod raycast;
 pub mod roi;
 pub mod snapshot;
+pub mod stretch;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
 
 pub use atlas::{AtlasEntry, AtlasRegistry, AtlasScale, DiskCache};
 pub use clipmap::{AdaptiveClipmapBrick, AdaptiveClipmapCascade, ClipmapHysteresis};
+pub use compare::{
+    compare_cubes, estimate_subpixel_shift_2d, locked_joint_bounds, CompareMode, CompareResult,
+    SubpixelShift2D,
+};
+pub use diagnostics::{
+    flag_sightline_anomalies, AnomalyFlag, AnomalyKind, AnomalySeverity, ProvenanceCapsule,
+    SightlineDiagnostics,
+};
 pub use emissivity::{
     emissivity_cgs, line_index_by_id, log10_emissivity, log10_surface_brightness,
     surface_brightness_cgs, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
@@ -58,13 +69,18 @@ pub use roi::{
     sorted_quantile, BundleSummary, HistogramDist, RayBundleResult, RoiBox, RoiHistogramResult,
 };
 pub use snapshot::{GasSnapshot, SimFormat, SnapshotError, SnapshotMeta};
+pub use stretch::{
+    asinh_stretch, compute_stretch_limits, minmax_limits, percentile_limits, quantize_with_stretch,
+    zscale_limits, StretchMode,
+};
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,
     synthesize_ion_spectrum, IonSpectrum, SynthesisConfig, VoigtComponent, VoigtFitResult,
 };
 pub use volume::{
-    voxelize_cube, voxelize_multilevel, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_cube, voxelize_multilevel, voxelize_multilevel_with_bounds,
+    voxelize_multilevel_with_stretch, MultilevelLevel, MultilevelVolume, MultilevelVolumeRequest,
+    VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,
