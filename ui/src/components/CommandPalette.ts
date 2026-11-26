@@ -116,6 +116,7 @@ export interface CommandPaletteActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenXrismSz?: () => void;
+  onOpenGwSmbh?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -357,6 +358,15 @@ export class CommandPalette {
       'xrism resolve fe-k fe25 fe26 fexxv fexxvi microcalorimeter hitomi perseus a2029 coma centaurus virgo resonance scattering tau_w tsz ksz compton y hydrostatic mass bias non-thermal pressure p_nt planck act spt erosita y500 m500 lx tx',
       31,
       () => this.extraActions.onOpenXrismSz?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'GW SMBH Binary Merger & Multi-Messenger Host-Galaxy Studio',
+      'PhenomA h_c(f) vs LISA / NANOGrav 15-yr PTA / LVK O4, Peters (1964) inspiral, Final-Parsec hardening & NR recoil kick',
+      'gw gravitational wave smbh binary merger lisa nanograv pta epta ppta sgwb ligo virgo kagra lvk o4 gw150914 oj287 chirp mass strain phenoma peters final parsec recoil superkick cgm counterpart',
+      31,
+      () => this.extraActions.onOpenGwSmbh?.(),
     );
     this.pushItem(
       items,

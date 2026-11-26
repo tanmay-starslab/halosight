@@ -36,6 +36,7 @@ pub mod emissivity;
 pub mod environment;
 pub mod frb_tomography;
 pub mod galaxy_props;
+pub mod gw_smbh;
 pub mod hih2;
 pub mod igm_eor;
 pub mod io;
@@ -174,6 +175,20 @@ pub use galaxy_props::{
     synthesize_demo_disk_bulge_stars, CircularityBin, GalaxyKinematicsRequest,
     GalaxyKinematicsResult, RotationCurveBin, CIRC_HIST_BINS, CIRC_HIST_MAX, CIRC_HIST_MIN,
     G_KPC_KMS2_PER_MSUN,
+};
+pub use gw_smbh::{
+    analyze_gw_smbh_binary, chirp_mass_msun, circular_gw_freq_hz, compute_hardening_evolution,
+    compute_recoil_and_counterpart, format_gw_smbh_apj_latex, format_gw_smbh_bibtex,
+    format_gw_smbh_csv, get_gw_smbh_benchmarks, gw_smbh_bibtex_refs, kormendy_ho_sigma_kms,
+    lisa_hn, lisa_sn_hz_inv, lvk_hn, lvk_sn_hz_inv, matched_filter_snr,
+    peters_coalescence_time_circular_s, peters_coalescence_time_s, phenoma_characteristic_strain,
+    phenoma_frequencies_hz, planck18_comoving_distance_mpc, planck18_e_z,
+    planck18_lookback_time_gyr, planck18_luminosity_distance_mpc, pta_hn, sgwb_hc,
+    symmetric_mass_ratio, EmLightcurvePoint, GwBenchmarksBundle, GwBibtexRef,
+    GwSmbhAnalysisRequest, GwSmbhAnalysisResult, GwSmbhPreset, GwSmbhPresetSpec,
+    HardeningSummary, HardeningTrackPoint, HorizonMapGrid, InspiralFreqPoint,
+    NanogravFreeSpectrumBin, PtaSgwbBenchmarkPoint, RecoilCounterpartSummary, StrainSpectrumPoint,
+    NANOGRAV15_A_YR,
 };
 pub use hih2::{
     cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
