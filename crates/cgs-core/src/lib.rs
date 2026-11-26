@@ -44,6 +44,7 @@ pub mod shocks;
 pub mod snapshot;
 pub mod stretch;
 pub mod survey;
+pub mod timeseries;
 pub mod voigt;
 pub mod volume;
 pub mod voronoi_render;
@@ -178,6 +179,15 @@ pub use stretch::{
 pub use survey::{
     cast_sightline_survey, SurveyConfig, SurveyRayEntry, SurveyResult, DEFAULT_SURVEY_RAYS,
     DEFAULT_SURVEY_SEED, MAX_SURVEY_RAYS, MIN_SURVEY_RAYS,
+};
+pub use timeseries::{
+    build_synthetic_epoch_snapshot, compute_locked_global_bounds, compute_metrics_from_snapshot,
+    discover_local_epoch_paths, interpolate_frames, interpolate_volume_cubes, recenter_snapshot,
+    render_epoch_2d_frame, sort_epochs_chronologically, CachedEpochFrame, EpochDescriptor,
+    EpochMetrics, FrameCacheKey, TimeSeriesField, TimeSeriesFrameCache, TimeSeriesFrameRequest,
+    TimeSeriesFrameResponse, TimeSeriesManifestResponse, TimeSeriesMetricTrack,
+    TimeSeriesOpenRequest, TimeSeriesPreset, TimeSeriesSequence, TimeSeriesSession, TimeSeriesView,
+    DEFAULT_GRID_SIZE, DEFAULT_MAX_CACHED_FRAMES, MAX_CACHED_FRAMES, MIN_CACHED_FRAMES,
 };
 pub use voigt::{
     convolve_lsf, faddeeva_voigt_h, fit_voigt_components, synthesize_all_16_ions,

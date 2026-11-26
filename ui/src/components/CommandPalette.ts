@@ -108,6 +108,7 @@ export interface CommandPaletteActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenTimeSeries?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -270,6 +271,15 @@ export class CommandPalette {
       'shocks rankine hugoniot mach kang dissipation accretion merger jellyfish rps ram pressure stripping gunn gott xray x-ray cavities agn bubbles 4pv jet power beta model',
       30,
       () => this.extraActions.onOpenShocksCavities?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Multi-Epoch Time-Series & Movie Studio',
+      'IllustrisTNG subbox evolution, locked-colorbar scrubbing, sparklines & WebM / GIF / PNG movie export',
+      'time series timeseries multi epoch subbox movie studio animation gif webm png evolution outflow agn bubble merger scrubber playback lookback redshift',
+      30,
+      () => this.extraActions.onOpenTimeSeries?.(),
     );
     this.pushItem(
       items,

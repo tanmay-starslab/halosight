@@ -42,6 +42,7 @@ export interface TopHeaderActions {
   onOpenMorphEnv?: () => void;
   onOpenMultiMessenger?: () => void;
   onOpenShocksCavities?: () => void;
+  onOpenTimeSeries?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'window' | 'help' | null;
@@ -230,6 +231,9 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-shocks-cavities">
                 <span>Shocks, Jellyfish &amp; X-Ray Cavities</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-timeseries">
+                <span>Multi-Epoch Time-Series &amp; Movie Studio</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="layout-split">
@@ -736,6 +740,9 @@ export class TopHeader {
         break;
       case 'open-shocks-cavities':
         this.actions.onOpenShocksCavities?.();
+        break;
+      case 'open-timeseries':
+        this.actions.onOpenTimeSeries?.();
         break;
       case 'help-docs':
       case 'help-about':
