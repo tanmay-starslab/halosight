@@ -1587,27 +1587,85 @@
     left: 50%;
     width: 2px;
     margin-left: -1px;
-    background: var(--cgs-gold-ink, #d9a441);
+    background: var(--cgs-gold, #d9a441);
     z-index: 8;
     cursor: ew-resize;
     pointer-events: auto;
-    box-shadow: 0 0 10px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 0 10px rgba(0, 0, 0, 0.62), 0 0 6px rgba(217, 164, 65, 0.35);
   }
   #v3d-swipe-handle::after {
     content: "";
     position: absolute;
     top: 50%;
     left: 50%;
-    width: 18px;
-    height: 30px;
+    width: 20px;
+    height: 34px;
     transform: translate(-50%, -50%);
     border-radius: 999px;
-    background: rgba(14, 14, 17, 0.88);
-    border: 1.5px solid var(--cgs-gold-ink, #d9a441);
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    background: rgba(14, 14, 17, 0.90);
+    border: 1.5px solid var(--cgs-gold-ink, #e8c373);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
+  }
+  #v3d-swipe-handle::before {
+    content: "‹ ›";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -52%);
+    z-index: 1;
+    color: var(--cgs-gold-ink, #e8c373);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+    pointer-events: none;
+    white-space: nowrap;
   }
   [data-theme="light"] #v3d-swipe-handle::after {
-    background: rgba(250, 250, 248, 0.94);
+    background: rgba(250, 250, 248, 0.95);
+    border-color: var(--cgs-gold, #b88420);
+  }
+  [data-theme="light"] #v3d-swipe-handle::before {
+    color: var(--cgs-gold-ink, #8c6212);
+  }
+  #v3d-swipe-handle:focus-visible::after {
+    outline: 2px solid var(--cgs-focus-ring);
+    outline-offset: 2px;
+  }
+  .v3d-compare-side-label {
+    position: absolute;
+    top: 14px;
+    z-index: 9;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 9px;
+    border-radius: 999px;
+    background: rgba(12, 13, 18, 0.84);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 6px 18px rgba(0, 0, 0, 0.42);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    color: #f4f4f5;
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .v3d-compare-side-label .cmp-side-tag {
+    color: var(--cgs-gold-ink, #e8c373);
+    font-weight: 700;
+  }
+  [data-theme="light"] .v3d-compare-side-label {
+    background: rgba(250, 250, 248, 0.92);
+    border-color: rgba(24, 24, 27, 0.16);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), 0 6px 18px rgba(24, 24, 27, 0.16);
+    color: #18181b;
+  }
+  [data-theme="light"] .v3d-compare-side-label .cmp-side-tag {
+    color: var(--cgs-gold-ink, #8c6212);
   }
   #v3d-compare-badge {
     position: absolute;
@@ -1616,28 +1674,51 @@
     z-index: 9;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    height: 24px;
-    padding: 0 10px;
+    gap: 8px;
+    height: 26px;
+    padding: 0 11px;
     border-radius: 999px;
-    background: rgba(14, 14, 17, 0.84);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(14, 14, 17, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 8px 22px rgba(0, 0, 0, 0.42);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
     color: #f4f4f5;
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
     pointer-events: none;
+    white-space: nowrap;
+  }
+  .v3d-diff-legend {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .v3d-diff-bar {
+    display: inline-block;
+    width: 64px;
+    height: 7px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #38bdf8 0%, #0072b2 28%, #141822 50%, #d97706 72%, #fbbf24 100%);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+  }
+  [data-theme="light"] .v3d-diff-bar {
+    border-color: rgba(24, 24, 27, 0.22);
   }
   .v3d-compare-card .v3d-render-seg {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
   [data-theme="light"] #v3d-compare-badge {
-    background: rgba(250, 250, 248, 0.92);
+    background: rgba(250, 250, 248, 0.93);
     border-color: rgba(24, 24, 27, 0.16);
     color: #18181b;
   }
   #v3d-compare-badge[hidden],
-  #v3d-swipe-handle[hidden] {
+  #v3d-swipe-handle[hidden],
+  .v3d-compare-side-label[hidden] {
     display: none !important;
   }
   .v3d-compare-row {
@@ -1691,9 +1772,11 @@
     <canvas id="v3d-parttype-canvas" aria-hidden="true" data-dm-active="false" data-smbh-active="false"></canvas>
     <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
     <canvas id="v3d-voronoi-overlay" aria-hidden="true"></canvas>
-    <!-- Wave 20B Locked-Bounds 3D Swipe Curtain / Blink / Diff Comparator Overlay -->
+    <!-- Wave 23B True Real-Galaxy 256^3 Live WebGL2 GPU Field Comparator Overlay -->
     <canvas id="v3d-compare-overlay" aria-hidden="true"></canvas>
     <div id="v3d-swipe-handle" data-v3d-swipe-handle hidden role="slider" aria-label="3D swipe curtain split position" aria-valuemin="5" aria-valuemax="95" aria-valuenow="50" tabindex="0"></div>
+    <div id="v3d-compare-label-a" class="v3d-compare-side-label" data-v3d-cmp-label="a" hidden aria-hidden="true"></div>
+    <div id="v3d-compare-label-b" class="v3d-compare-side-label" data-v3d-cmp-label="b" hidden aria-hidden="true"></div>
     <div id="v3d-compare-badge" data-v3d-compare-badge hidden role="status" aria-live="polite"></div>
     <div id="v3d-superres-badge" data-v3d-superres-badge role="status" aria-live="polite" hidden>
       <span class="superres-dot" aria-hidden="true"></span>
@@ -1754,29 +1837,27 @@
         <output id="v3d-superres-opacity-val" for="v3d-superres-opacity">85%</output>
       </div>
     </section>
-    <section class="v3d-superres-card v3d-compare-card" aria-label="3D Locked-Bounds Field Comparator">
+    <section class="v3d-superres-card v3d-compare-card" aria-label="3D Live GPU Field Comparator">
       <div class="v3d-superres-head">
         <span class="v3d-superres-title">Field Comparator</span>
-        <span class="v3d-superres-hint" id="v3d-cmp-bounds-hint">Locked ZScale</span>
+        <span class="v3d-superres-hint" id="v3d-cmp-bounds-hint">Live 256³ GPU</span>
       </div>
-      <div class="v3d-render-seg" role="group" aria-label="3D locked-bounds comparison mode">
+      <div class="v3d-render-seg" role="group" aria-label="3D field comparison mode">
         <button type="button" class="v3d-render-btn active" data-v3d-cmp-mode="off" aria-pressed="true">Off</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="swipe" aria-pressed="false" title="Manual swipe curtain with locked joint bounds">Swipe</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="blink" aria-pressed="false" title="Manual-first blink between Field A and Field B">Blink</button>
-        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" title="Signed difference map (B - A) with empty non-overlap preserved">Δ Diff</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="swipe" aria-pressed="false" title="Live 256³ vertical split curtain comparing Field A and Field B">Swipe</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="blink" aria-pressed="false" title="Manual-first instant blink between Field A and Field B (Space to swap)">Blink</button>
+        <button type="button" class="v3d-render-btn" data-v3d-cmp-mode="diff" aria-pressed="false" title="Full-resolution diverging signed difference map (B − A)">Δ Diff</button>
       </div>
       <div class="v3d-compare-row">
         <select id="v3d-cmp-field-b" class="v3d-compare-select" aria-label="Comparison Field B">
-          <option value="HI">Compare vs H I (log cm⁻³)</option>
-          <option value="OVI">Compare vs O VI (log cm⁻³)</option>
-          <option value="OVII">Compare vs O VII (log cm⁻³)</option>
-          <option value="nH">Compare vs n_H (log cm⁻³)</option>
+          <option value="HI">Compare vs H I</option>
+          <option value="OVI">Compare vs O VI</option>
+          <option value="OVII">Compare vs O VII</option>
+          <option value="nH">Compare vs nH</option>
           <option value="T">Compare vs T (log K)</option>
           <option value="Z">Compare vs Z (Zsun)</option>
-          <option value="SB_Ha_6563">Compare vs SB Hα</option>
-          <option value="SB_OVI_1032">Compare vs SB O VI</option>
         </select>
-        <button type="button" class="v3d-render-btn" id="v3d-cmp-swap" style="flex:0 0 auto;padding:0 8px;" title="Toggle Blink A/B frame">Swap</button>
+        <button type="button" class="v3d-render-btn" id="v3d-cmp-swap" style="flex:0 0 auto;padding:0 8px;" title="Toggle Blink A/B frame (Space)">Swap</button>
       </div>
       <div class="v3d-compare-row" id="v3d-cmp-split-row" hidden>
         <input type="range" id="v3d-cmp-split" min="5" max="95" value="50" style="flex:1;" aria-label="Swipe curtain split percentage" />
@@ -2125,14 +2206,17 @@ function applyColorblindSafeMode(enabled) {
   if (currentRenderMode !== "clipmap" && superresLastFrame) {
     paintSuperresFrame(superresLastFrame);
   }
-  if (cmp3dMode !== "off" && cmp3dCache) {
-    render3dCompareOverlay();
+  if (cmp3dMode !== "off") {
+    cmpFrameLru.clear();
+    scheduleCompareCapture(40);
   }
 }
 
-// Wave 20B Locked-Bounds 3D Swipe Curtain / Blink / Diff Comparator
+// Wave 23B True Real-Galaxy 256^3 Live WebGL2 GPU Field Comparator (Swipe | Blink | Δ Diff)
 const cmpOverlayCanvas = document.getElementById("v3d-compare-overlay");
 const cmpSwipeHandle = document.getElementById("v3d-swipe-handle");
+const cmpLabelAEl = document.getElementById("v3d-compare-label-a");
+const cmpLabelBEl = document.getElementById("v3d-compare-label-b");
 const cmpBadgeEl = document.getElementById("v3d-compare-badge");
 const cmpFieldBSelect = document.getElementById("v3d-cmp-field-b");
 const cmpSplitRow = document.getElementById("v3d-cmp-split-row");
@@ -2141,291 +2225,577 @@ const cmpSplitValEl = document.getElementById("v3d-cmp-split-val");
 const cmpBoundsHintEl = document.getElementById("v3d-cmp-bounds-hint");
 const cmpModeBtns = Array.from(document.querySelectorAll("[data-v3d-cmp-mode]"));
 const cmpSwapBtn = document.getElementById("v3d-cmp-swap");
+
+const CMP_SETTLE_MS = 150;
+const CMP_LRU_MAX = 4;
+const cmpFrameLru = new Map();
 let cmp3dMode = "off";
 let cmp3dSplitPct = 50;
 let cmp3dBlinkSide = "A";
 let cmp3dCache = null;
+let cmpCaptureSeq = 0;
+let cmpDebounceTimer = 0;
+let cmpCaptureBusy = false;
+let cmpInteracting = false;
 
-function decodeBase64Bytes(b64) {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+const CMP_FALLBACK_LABELS = {
+  nH: "nH",
+  T: "T",
+  Z: "Z",
+  HI: "H I",
+  MgII: "Mg II",
+  SiII: "Si II",
+  CII: "C II",
+  SiIII: "Si III",
+  CIII: "C III",
+  SiIV: "Si IV",
+  CIV: "C IV",
+  NV: "N V",
+  OVI: "O VI",
+  NeVIII: "Ne VIII",
+  OVII: "O VII",
+  Pth: "Pth / kB",
+  K: "K",
+  EM: "EM",
+  tcool: "tcool",
+  Mach: "Mach",
+  vlos: "v_los",
+  vr: "v_r",
+  vphi: "v_phi",
+  vmag: "|v|",
+  sigmalos: "σ_los",
+};
+
+function cmpFieldDisplayLabel(key, fallbackLabel) {
+  if (fallbackLabel && String(fallbackLabel).trim()) return String(fallbackLabel).trim();
+  const raw = String(key || "").trim();
+  if (raw.startsWith("SB_")) {
+    const ln = raw.slice(3).replace(/_(\d+(?:\.\d+)?)$/, "");
+    return `SB ${ln === "Ha" ? "Hα" : ln === "Lya" ? "Lyα" : ln}`;
+  }
+  return CMP_FALLBACK_LABELS[raw] || raw || "nH";
+}
+
+function cmpActiveFieldAKey(v = viewer) {
+  if (v?.mode === "emission") {
+    return `SB_${v.emissionLine || "Ha_6563"}`;
+  }
+  const checked = document.querySelector('#v3-species input[name="v3-species"]:checked');
+  const sp =
+    v?.species ||
+    (checked && typeof checked.value === "string" && checked.value.trim()) ||
+    v?.getSceneSnapshot?.()?.species ||
+    qs.get("species") ||
+    "nH";
+  return String(sp || "nH").trim();
+}
+
+function collectAvailableCompareFields(v = viewer) {
+  if (typeof v?.availableCompareFields === "function") {
+    const list = v.availableCompareFields();
+    if (Array.isArray(list) && list.length > 0) return list;
+  }
+  const mFields = v?.manifest?.gas?.fields || {};
+  const out = [];
+  const gasOrder = ["nH", "T", "Z", "HI", "MgII", "SiII", "CII", "SiIII", "CIII", "SiIV", "CIV", "NV", "OVI", "NeVIII", "OVII"];
+  for (const k of gasOrder) {
+    if (mFields[k]?.cubes) {
+      out.push({
+        key: k,
+        label: cmpFieldDisplayLabel(k),
+        group: k === "nH" || k === "T" || k === "Z" ? "gas" : "ion",
+        units: mFields[k]?.proj?.units || mFields[k]?.units || "",
+        unitFamily: k === "T" ? "temperature" : k === "Z" ? "metallicity" : "density",
+        isEmission: false,
+      });
+    }
+  }
+  const radioInputs = Array.from(document.querySelectorAll('#v3-species input[name="v3-species"]:not(:disabled)'));
+  for (const inp of radioInputs) {
+    const k = String(inp.value || "").trim();
+    if (!k || out.some((x) => x.key === k)) continue;
+    out.push({
+      key: k,
+      label: cmpFieldDisplayLabel(k, inp.getAttribute("aria-label") || k),
+      group: "other",
+      units: "",
+      unitFamily: k === "T" ? "temperature" : k === "Z" ? "metallicity" : "other",
+      isEmission: false,
+    });
+  }
   return out;
 }
 
-function isIntensiveCompareField(name) {
-  const k = String(name || "").trim().toLowerCase();
-  return k === "t" || k === "z" || k === "pth" || k === "k" || k === "tcool" || k === "mach" || k === "vx" || k === "vy" || k === "vz";
-}
-
-function projectCubeCalibrated2d(cubeU8, n, fieldName) {
-  // Project across the central galactic slab [n/4, 3n/4) so outer foreground/background hot
-  // halo gas never masks the central galaxy disk. Intensive fields (T, Z, Pth, K) use pure
-  // slab mean; extensive density/ion/SB fields blend slab mean + peak for crisp filaments.
-  const img = new Uint8Array(n * n);
-  const z0 = Math.max(0, Math.floor(n * 0.25));
-  const z1 = Math.min(n, Math.max(z0 + 1, Math.ceil(n * 0.75)));
-  const intensive = isIntensiveCompareField(fieldName);
-  for (let iy = 0; iy < n; iy++) {
-    for (let ix = 0; ix < n; ix++) {
-      let sum = 0;
-      let cnt = 0;
-      let best = 0;
-      for (let iz = z0; iz < z1; iz++) {
-        const v = cubeU8[ix + n * (iy + n * iz)];
-        if (v > 0) {
-          sum += v;
-          cnt++;
-          if (v > best) best = v;
-        }
-      }
-      if (cnt === 0) {
-        img[iy * n + ix] = 0;
-      } else if (intensive) {
-        img[iy * n + ix] = Math.round(sum / cnt);
-      } else {
-        const mean = sum / cnt;
-        img[iy * n + ix] = Math.round(0.70 * mean + 0.30 * best);
-      }
-    }
+function populateCompareFieldOptions(v = viewer) {
+  if (!cmpFieldBSelect) return;
+  const list = collectAvailableCompareFields(v);
+  if (!list.length) return;
+  const prevVal = cmpFieldBSelect.value;
+  const fieldA = cmpActiveFieldAKey(v);
+  cmpFieldBSelect.textContent = "";
+  for (const item of list) {
+    const opt = document.createElement("option");
+    opt.value = item.key;
+    const unitNote =
+      item.key === "T" ? " (log K)"
+      : item.key === "Z" ? " (Zsun)"
+      : item.isEmission ? " (SB)"
+      : item.group === "vel" ? " (km/s)"
+      : "";
+    opt.textContent = `Compare vs ${item.label}${unitNote}`;
+    cmpFieldBSelect.appendChild(opt);
   }
-  return img;
-}
-
-function projectDiff2d(cubeU8, n) {
-  const img = new Uint8Array(n * n);
-  for (let iy = 0; iy < n; iy++) {
-    for (let ix = 0; ix < n; ix++) {
-      let sum = 0;
-      let cnt = 0;
-      for (let iz = 0; iz < n; iz++) {
-        const v = cubeU8[ix + n * (iy + n * iz)];
-        if (v > 0) {
-          sum += v;
-          cnt++;
-        }
-      }
-      img[iy * n + ix] = cnt > 0 ? Math.round(sum / cnt) : 0;
-    }
+  const hasKey = (k) => list.some((x) => x.key === k);
+  if (prevVal && hasKey(prevVal) && prevVal !== fieldA) {
+    cmpFieldBSelect.value = prevVal;
+  } else {
+    const preferred = ["HI", "OVI", "OVII", "T", "Z", "nH", "CIII", "CIV", "MgII", "Pth", "SB_Ha_6563"];
+    const pick = preferred.find((k) => k !== fieldA && hasKey(k)) || list.find((x) => x.key !== fieldA)?.key || list[0].key;
+    cmpFieldBSelect.value = pick;
   }
-  return img;
 }
 
-function sampleCividisRgb(t) {
-  const stops = [
-    [0, 32, 76],
-    [65, 77, 107],
-    [124, 123, 120],
-    [188, 175, 111],
-    [253, 231, 37],
-  ];
-  const u = Math.max(0, Math.min(1, t)) * (stops.length - 1);
-  const i0 = Math.floor(u);
-  const i1 = Math.min(stops.length - 1, i0 + 1);
-  const f = u - i0;
+function buildCompareCameraKey(v, fieldB) {
+  if (!v) return "";
+  const r2 = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n) * 100) / 100 : 0);
+  const snap = v.getSceneSnapshot?.() || {};
+  const cam = v.camera;
+  const ctl = v.controls;
+  const pos = cam?.position ? [r2(cam.position.x), r2(cam.position.y), r2(cam.position.z)] : snap.camera?.position || [0, 0, 0];
+  const tgt = ctl?.target ? [r2(ctl.target.x), r2(ctl.target.y), r2(ctl.target.z)] : snap.camera?.target || [0, 0, 0];
+  const up = cam?.up ? [r2(cam.up.x), r2(cam.up.y), r2(cam.up.z)] : snap.camera?.up || [0, 1, 0];
+  const proj = v.projectionMode || snap.camera?.projection || "persp";
+  const fov = r2(v.fov ?? snap.camera?.fov ?? 22);
+  const oz = proj === "ortho" ? r2(cam?.zoom ?? 1) : 1;
+  const db = Array.isArray(v.depthBounds) ? v.depthBounds.map((x) => r2(x)) : [0, 1];
+  const tr = snap.transfer || {};
+  const ly = snap.layers || {};
+  const cW = v.canvas?.width || 0;
+  const cH = v.canvas?.height || 0;
   return [
-    Math.round(stops[i0][0] + (stops[i1][0] - stops[i0][0]) * f),
-    Math.round(stops[i0][1] + (stops[i1][1] - stops[i0][1]) * f),
-    Math.round(stops[i0][2] + (stops[i1][2] - stops[i0][2]) * f),
-  ];
+    cmpActiveFieldAKey(v),
+    v.mode || "integral",
+    fieldB,
+    pos.join(","),
+    tgt.join(","),
+    up.join(","),
+    proj,
+    fov,
+    oz,
+    db.join(","),
+    r2(tr.lo),
+    r2(tr.hi),
+    r2(tr.opacity),
+    tr.cmap || "",
+    ly.stars ? 1 : 0,
+    ly.dust ? 1 : 0,
+    r2(ly.gasMix),
+    r2(ly.starMix),
+    snap.linesMode || "selected",
+    colorblindSafeMode ? 1 : 0,
+    cW,
+    cH,
+  ].join("|");
 }
 
-function sampleDivergingRgb(t) {
-  // t in [0, 1] centered at 0.5 (Okabe-Ito Blue <-> Neutral <-> Vermilion/Gold)
-  if (t < 0.5) {
-    const f = t * 2;
-    return [
-      Math.round(0 + (225 - 0) * f),
-      Math.round(114 + (225 - 114) * f),
-      Math.round(178 + (225 - 178) * f),
-    ];
+function buildPixelDiffCanvas(frameA, frameB) {
+  const w = Math.max(1, frameA.width || 1);
+  const h = Math.max(1, frameA.height || 1);
+  const ctxA = frameA.getContext("2d", { willReadFrequently: true });
+  const ctxB = frameB.getContext("2d", { willReadFrequently: true });
+  const out = document.createElement("canvas");
+  out.width = w;
+  out.height = h;
+  const octx = out.getContext("2d");
+  if (!ctxA || !ctxB || !octx) return out;
+
+  const dA = ctxA.getImageData(0, 0, w, h).data;
+  const dB = ctxB.getImageData(0, 0, w, h).data;
+  const nPx = w * h;
+  const signed = new Float32Array(nPx);
+  const sharedBase = new Float32Array(nPx);
+  const hist = new Uint32Array(256);
+  let activeCount = 0;
+
+  // Background stage RGB in WebGL2 is #05070b (5, 7, 11)
+  for (let i = 0, p = 0; i < nPx; i++, p += 4) {
+    const ar = Math.max(0, dA[p] - 5) / 250;
+    const ag = Math.max(0, dA[p + 1] - 7) / 248;
+    const ab = Math.max(0, dA[p + 2] - 11) / 244;
+    const vA = 0.72 * (0.2126 * ar + 0.7152 * ag + 0.0722 * ab) + 0.28 * Math.max(ar, ag, ab);
+
+    const br = Math.max(0, dB[p] - 5) / 250;
+    const bg = Math.max(0, dB[p + 1] - 7) / 248;
+    const bb = Math.max(0, dB[p + 2] - 11) / 244;
+    const vB = 0.72 * (0.2126 * br + 0.7152 * bg + 0.0722 * bb) + 0.28 * Math.max(br, bg, bb);
+
+    const diff = vB - vA;
+    signed[i] = diff;
+    sharedBase[i] = Math.min(vA, vB);
+    if (vA > 0.02 || vB > 0.02) {
+      const bin = Math.min(255, Math.floor(Math.abs(diff) * 255));
+      hist[bin]++;
+      activeCount++;
+    }
   }
-  const f = (t - 0.5) * 2;
-  return [
-    Math.round(225 + (213 - 225) * f),
-    Math.round(225 + (94 - 225) * f),
-    Math.round(225 + (0 - 225) * f),
-  ];
-}
 
-function buildCompareOffscreen(imgU8, n, diverging) {
-  const off = document.createElement("canvas");
-  off.width = n;
-  off.height = n;
-  const octx = off.getContext("2d");
-  if (!octx) return off;
-  const idata = octx.createImageData(n, n);
-  for (let y = 0; y < n; y++) {
-    for (let x = 0; x < n; x++) {
-      const idx = y * n + x;
-      const p = idx * 4;
-      const q = imgU8[idx];
-      if (q === 0) {
-        idata.data[p + 3] = 0;
-      } else if (diverging) {
-        const [r, g, b] = sampleDivergingRgb((q - 1) / 254);
-        idata.data[p] = r;
-        idata.data[p + 1] = g;
-        idata.data[p + 2] = b;
-        idata.data[p + 3] = 235;
-      } else {
-        const t = (q - 1) / 254;
-        const [r, g, b] = sampleCividisRgb(t);
-        idata.data[p] = r;
-        idata.data[p + 1] = g;
-        idata.data[p + 2] = b;
-        idata.data[p + 3] = 245;
+  let scale = 0.28;
+  if (activeCount > 32) {
+    const target = activeCount * 0.992;
+    let acc = 0;
+    for (let b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= target) {
+        scale = Math.max(0.14, b / 255);
+        break;
       }
     }
   }
-  octx.putImageData(idata, 0, 0);
-  return off;
+  const invScale = 1 / scale;
+
+  const outImg = octx.createImageData(w, h);
+  const od = outImg.data;
+  for (let i = 0, p = 0; i < nPx; i++, p += 4) {
+    const raw = signed[i] * invScale;
+    const absU = Math.min(1, Math.abs(raw));
+    const gU = Math.pow(absU, 0.78);
+    // Subtle neutral graphite silhouette lift where both fields have overlapping emission
+    const sil = sharedBase[i] * 28;
+    const nR = 6 + sil * 0.85;
+    const nG = 8 + sil * 0.92;
+    const nB = 14 + sil * 1.10;
+
+    let r, g, b;
+    if (raw < 0) {
+      // Field A stronger: Obsidian -> Deep Okabe-Ito Cobalt (#0072b2) -> Crisp Sky Blue (#38bdf8)
+      if (gU < 0.55) {
+        const f = gU / 0.55;
+        r = nR + (0 - nR) * f;
+        g = nG + (114 - nG) * f;
+        b = nB + (178 - nB) * f;
+      } else {
+        const f = (gU - 0.55) / 0.45;
+        r = 0 + (56 - 0) * f;
+        g = 114 + (189 - 114) * f;
+        b = 178 + (248 - 178) * f;
+      }
+    } else if (raw > 0) {
+      // Field B stronger: Obsidian -> Warm Amber (#d97706) -> Luminous Gold (#fbbf24)
+      if (gU < 0.55) {
+        const f = gU / 0.55;
+        r = nR + (217 - nR) * f;
+        g = nG + (119 - nG) * f;
+        b = nB + (6 - nB) * f;
+      } else {
+        const f = (gU - 0.55) / 0.45;
+        r = 217 + (251 - 217) * f;
+        g = 119 + (191 - 119) * f;
+        b = 6 + (36 - 6) * f;
+      }
+    } else {
+      r = nR;
+      g = nG;
+      b = nB;
+    }
+    od[p] = Math.max(0, Math.min(255, Math.round(r)));
+    od[p + 1] = Math.max(0, Math.min(255, Math.round(g)));
+    od[p + 2] = Math.max(0, Math.min(255, Math.round(b)));
+    od[p + 3] = 255;
+  }
+  octx.putImageData(outImg, 0, 0);
+  return out;
+}
+
+function hideCompareOverlayVisuals({ keepBadge = false } = {}) {
+  cmpOverlayCanvas?.classList.remove("visible");
+  if (cmpSwipeHandle) cmpSwipeHandle.hidden = true;
+  if (cmpLabelAEl) cmpLabelAEl.hidden = true;
+  if (cmpLabelBEl) cmpLabelBEl.hidden = true;
+  if (!keepBadge && cmpBadgeEl) cmpBadgeEl.hidden = true;
+}
+
+function positionSwipeSideLabels(stageW) {
+  if (!cmpLabelAEl || !cmpLabelBEl) return;
+  if (cmp3dMode !== "swipe" || !cmp3dCache || cmpInteracting) {
+    cmpLabelAEl.hidden = true;
+    cmpLabelBEl.hidden = true;
+    return;
+  }
+  const { labelA, labelB } = cmp3dCache;
+  cmpLabelAEl.innerHTML = `<span class="cmp-side-tag">A</span><span>${escHtmlAttr(labelA)}</span>`;
+  cmpLabelBEl.innerHTML = `<span class="cmp-side-tag">B</span><span>${escHtmlAttr(labelB)}</span>`;
+  cmpLabelAEl.hidden = false;
+  cmpLabelBEl.hidden = false;
+
+  const splitPx = (cmp3dSplitPct / 100) * stageW;
+  const wA = cmpLabelAEl.offsetWidth || 64;
+  const wB = cmpLabelBEl.offsetWidth || 64;
+  const safeLeftMin = 128;
+  const safeRightMax = Math.max(safeLeftMin + wA + wB + 24, stageW - 156);
+  const leftA = Math.max(safeLeftMin, Math.min(safeRightMax - wA - 12, Math.round(splitPx - wA - 10)));
+  const leftB = Math.max(leftA + wA + 16, Math.min(safeRightMax - wB, Math.round(splitPx + 10)));
+  cmpLabelAEl.style.left = `${leftA}px`;
+  cmpLabelAEl.style.right = "auto";
+  cmpLabelBEl.style.left = `${leftB}px`;
+  cmpLabelBEl.style.right = "auto";
+}
+
+function escHtmlAttr(s) {
+  return String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 }
 
 function render3dCompareOverlay() {
-  if (!cmpOverlayCanvas || cmp3dMode === "off" || !cmp3dCache) {
-    cmpOverlayCanvas?.classList.remove("visible");
-    if (cmpSwipeHandle) cmpSwipeHandle.hidden = true;
-    if (cmpBadgeEl) cmpBadgeEl.hidden = true;
+  if (!cmpOverlayCanvas || cmp3dMode === "off" || !cmp3dCache || cmpInteracting) {
+    hideCompareOverlayVisuals({ keepBadge: cmp3dMode !== "off" && cmpCaptureBusy });
     return;
   }
-  const rect = cmpOverlayCanvas.parentElement?.getBoundingClientRect();
-  const w = Math.max(1, Math.round(rect?.width || 400));
-  const h = Math.max(1, Math.round(rect?.height || 400));
+  const { frameA, frameB, labelA, labelB, lockedShared, lo, hi, loA, hiA, loB, hiB } = cmp3dCache;
+  const w = Math.max(1, frameA.width || 400);
+  const h = Math.max(1, frameA.height || 400);
   if (cmpOverlayCanvas.width !== w || cmpOverlayCanvas.height !== h) {
     cmpOverlayCanvas.width = w;
     cmpOverlayCanvas.height = h;
   }
   const ctx = cmpOverlayCanvas.getContext("2d");
   if (!ctx) return;
-  const { n, imgA, imgB, imgD, fieldA, fieldB, sameUnits, lo, hi, loA, hiA, loB, hiB } = cmp3dCache;
-  const isLight = document.documentElement.getAttribute("data-theme") === "light";
 
-  // Crisp neutral backdrop so the 1:1 square calibrated projection never stretches or clashes
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = isLight ? "rgba(244, 244, 240, 0.96)" : "rgba(7, 9, 14, 0.96)";
-  ctx.fillRect(0, 0, w, h);
-
-  const size = Math.max(1, Math.min(w, h));
-  const ox = Math.round((w - size) * 0.5);
-  const oy = Math.round((h - size) * 0.5);
-  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingEnabled = false;
 
   if (cmp3dMode === "diff") {
-    const offD = buildCompareOffscreen(imgD, n, true);
-    ctx.drawImage(offD, ox, oy, size, size);
+    if (!cmp3dCache.diffCanvas) {
+      cmp3dCache.diffCanvas = buildPixelDiffCanvas(frameA, frameB);
+    }
+    ctx.drawImage(cmp3dCache.diffCanvas, 0, 0, w, h);
   } else if (cmp3dMode === "swipe") {
-    const offA = buildCompareOffscreen(imgA, n, false);
-    const offB = buildCompareOffscreen(imgB, n, false);
     const splitX = Math.round((cmp3dSplitPct / 100) * w);
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(0, 0, splitX, h);
     ctx.clip();
-    ctx.drawImage(offA, ox, oy, size, size);
+    ctx.drawImage(frameA, 0, 0, w, h);
     ctx.restore();
 
     ctx.save();
     ctx.beginPath();
     ctx.rect(splitX, 0, w - splitX, h);
     ctx.clip();
-    ctx.drawImage(offB, ox, oy, size, size);
+    ctx.drawImage(frameB, 0, 0, w, h);
     ctx.restore();
   } else {
-    const offActive = buildCompareOffscreen(cmp3dBlinkSide === "B" ? imgB : imgA, n, false);
-    ctx.drawImage(offActive, ox, oy, size, size);
+    ctx.drawImage(cmp3dBlinkSide === "B" ? frameB : frameA, 0, 0, w, h);
   }
 
   cmpOverlayCanvas.classList.add("visible");
 
+  const stageRect = cmpOverlayCanvas.parentElement?.getBoundingClientRect();
+  const stageW = Math.max(1, Math.round(stageRect?.width || 600));
   if (cmpSwipeHandle) {
     cmpSwipeHandle.hidden = cmp3dMode !== "swipe";
     cmpSwipeHandle.style.left = `${cmp3dSplitPct}%`;
     cmpSwipeHandle.setAttribute("aria-valuenow", String(cmp3dSplitPct));
   }
+  positionSwipeSideLabels(stageW);
+
   if (cmpBadgeEl) {
     cmpBadgeEl.hidden = false;
     if (cmp3dMode === "swipe") {
-      cmpBadgeEl.textContent = sameUnits
-        ? `Swipe ${fieldA} | ${fieldB}  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
-        : `Swipe ${fieldA} | ${fieldB}  (ZScale)`;
+      cmpBadgeEl.textContent = lockedShared
+        ? `Swipe  ${labelA} | ${labelB}  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
+        : `Swipe  ${labelA} [${loA.toFixed(1)}, ${hiA.toFixed(1)}] | ${labelB} [${loB.toFixed(1)}, ${hiB.toFixed(1)}]`;
     } else if (cmp3dMode === "blink") {
-      const activeField = cmp3dBlinkSide === "A" ? fieldA : fieldB;
-      const bLo = sameUnits ? lo : (cmp3dBlinkSide === "A" ? loA : loB);
-      const bHi = sameUnits ? hi : (cmp3dBlinkSide === "A" ? hiA : hiB);
-      cmpBadgeEl.textContent = sameUnits
-        ? `Blink: ${activeField}  [${bLo.toFixed(1)}, ${bHi.toFixed(1)}]`
-        : `Blink: ${activeField}  [${bLo.toFixed(1)}, ${bHi.toFixed(1)}] (ZScale)`;
+      const isB = cmp3dBlinkSide === "B";
+      const activeLabel = isB ? labelB : labelA;
+      const bLo = lockedShared ? lo : (isB ? loB : loA);
+      const bHi = lockedShared ? hi : (isB ? hiB : hiA);
+      cmpBadgeEl.textContent = `Blink ${cmp3dBlinkSide}: ${activeLabel}  [${bLo.toFixed(1)}, ${bHi.toFixed(1)}]  Space to swap`;
     } else {
-      cmpBadgeEl.textContent = sameUnits
-        ? `Δ Diff (${fieldB} − ${fieldA})  [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
-        : `Δ Diff (${fieldB} − ${fieldA})  (ZScale)`;
+      cmpBadgeEl.innerHTML =
+        `<span>Δ Diff (${escHtmlAttr(labelB)} − ${escHtmlAttr(labelA)})</span>` +
+        `<span class="v3d-diff-legend" aria-hidden="true">` +
+        `<span style="color:#38bdf8">${escHtmlAttr(labelA)}</span>` +
+        `<span class="v3d-diff-bar"></span>` +
+        `<span style="color:#fbbf24">${escHtmlAttr(labelB)}</span>` +
+        `</span>`;
     }
   }
 }
 
-async function fetch3dCompareCubes() {
-  const fieldA = activeSuperresField().replace(/^slice_/, "") || "nH";
-  const fieldB = cmpFieldBSelect?.value || "T";
-  const oid = qs.get("object_id") || "cgm-488530";
-  const sc = qs.get("scale") || "CGM";
-  const su = qs.get("suite") || "TNG50-1";
-  const bs = Number(qs.get("box_size"));
-  const hw = Number.isFinite(bs) && bs > 0 ? bs * 0.22 : undefined;
-  try {
-    const resp = await fetch("/api/volume/compare", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        field_a: fieldA,
-        field_b: fieldB,
-        object_id_a: mode === "hosted" ? oid : undefined,
-        scale_a: mode === "hosted" ? sc : undefined,
-        suite_a: mode === "hosted" ? su : undefined,
-        box_size_a: mode === "hosted" && Number.isFinite(bs) && bs > 0 ? bs : undefined,
-        half_width_kpc: hw,
-        resolution: 64,
-        mode: "diff",
-        stretch: "zscale",
-        include_quantized: true,
-      }),
-    });
-    if (!resp.ok) return;
-    const json = await resp.json();
-    if (!json.quantized_a_b64 || !json.quantized_b_b64 || !json.quantized_delta_b64) return;
-    const n = Number(json.resolution) || 64;
-    const sameUnits = json.same_units !== false;
-    const lo = Number(json.lo_shared) || 0;
-    const hi = Number(json.hi_shared) || 1;
-    const loA = Number.isFinite(Number(json.lo_a)) ? Number(json.lo_a) : lo;
-    const hiA = Number.isFinite(Number(json.hi_a)) ? Number(json.hi_a) : hi;
-    const loB = Number.isFinite(Number(json.lo_b)) ? Number(json.lo_b) : lo;
-    const hiB = Number.isFinite(Number(json.hi_b)) ? Number(json.hi_b) : hi;
-    cmp3dCache = {
-      n,
-      fieldA: json.field_a || fieldA,
-      fieldB: json.field_b || fieldB,
-      sameUnits,
-      lo,
-      hi,
-      loA,
-      hiA,
-      loB,
-      hiB,
-      imgA: projectCubeCalibrated2d(decodeBase64Bytes(json.quantized_a_b64), n, json.field_a || fieldA),
-      imgB: projectCubeCalibrated2d(decodeBase64Bytes(json.quantized_b_b64), n, json.field_b || fieldB),
-      imgD: projectDiff2d(decodeBase64Bytes(json.quantized_delta_b64), n),
-    };
-    if (cmpBoundsHintEl) {
-      cmpBoundsHintEl.textContent = sameUnits
-        ? `Locked [${lo.toFixed(1)}, ${hi.toFixed(1)}]`
-        : `A [${loA.toFixed(1)}, ${hiA.toFixed(1)}] | B [${loB.toFixed(1)}, ${hiB.toFixed(1)}]`;
+async function captureViaSetSpeciesFallback(v, fieldB, seq) {
+  if (!v?.canvas || typeof v.setSpecies !== "function") return null;
+  const snapA = v.getSceneSnapshot?.() || {};
+  const fieldA = cmpActiveFieldAKey(v);
+  const trA = snapA.transfer || { lo: 18.4, hi: 21.5, cmap: "tng_dusk" };
+  const snapCanvas = () => {
+    const ugh = v.uniforms?.uGasHave?.value;
+    if (ugh) {
+      if (ugh.x > 0 && ugh.x < 1) ugh.x = 1;
+      if (ugh.y > 0 && ugh.y < 1) ugh.y = 1;
+      if (ugh.z > 0 && ugh.z < 1) ugh.z = 1;
     }
+    v.drawNow?.();
+    const out = document.createElement("canvas");
+    out.width = Math.max(1, v.canvas.width);
+    out.height = Math.max(1, v.canvas.height);
+    const octx = out.getContext("2d");
+    if (octx) octx.drawImage(v.canvas, 0, 0);
+    return out;
+  };
+  const waitForBound = async (timeoutMs = 5000) => {
+    const t0 = performance.now();
+    while (performance.now() - t0 < timeoutMs) {
+      if (seq !== cmpCaptureSeq || cmp3dMode === "off") return false;
+      const lv = v.levels?.()?.gas || {};
+      if (lv.L1 === "bound" || (lv.L0 === "bound" && lv.L1 !== "loading")) return true;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    return true;
+  };
+  await waitForBound(4000);
+  if (seq !== cmpCaptureSeq || cmp3dMode === "off") return null;
+  const frameA = snapCanvas();
+  let frameB = null;
+  let loB = trA.lo;
+  let hiB = trA.hi;
+  try {
+    const okB = await v.setSpecies(fieldB);
+    if (!okB || seq !== cmpCaptureSeq || cmp3dMode === "off") return null;
+    await waitForBound(6000);
+    if (seq !== cmpCaptureSeq || cmp3dMode === "off") return null;
+    const snapB = v.getSceneSnapshot?.() || {};
+    loB = Number(snapB.transfer?.lo ?? trA.lo);
+    hiB = Number(snapB.transfer?.hi ?? trA.hi);
+    frameB = snapCanvas();
+  } finally {
+    await v.setSpecies(fieldA);
+    v.drawNow?.();
+  }
+  if (!frameB) return null;
+  return {
+    frameA,
+    frameB,
+    width: frameA.width,
+    height: frameA.height,
+    fieldA,
+    fieldB,
+    labelA: cmpFieldDisplayLabel(fieldA),
+    labelB: cmpFieldDisplayLabel(fieldB),
+    sameUnits: false,
+    lockedShared: false,
+    lo: trA.lo,
+    hi: trA.hi,
+    loA: Number(trA.lo),
+    hiA: Number(trA.hi),
+    loB,
+    hiB,
+    levelsA: ["L0", "L1"],
+    levelsB: ["L0", "L1"],
+  };
+}
+
+async function captureLiveCompareFrames(seq) {
+  if (cancelled || cmp3dMode === "off" || !viewer || cmpInteracting || orbitActiveNow) return;
+  const fieldB = cmpFieldBSelect?.value || "HI";
+  const cacheKey = buildCompareCameraKey(viewer, fieldB);
+  if (cacheKey && cmpFrameLru.has(cacheKey)) {
+    const hit = cmpFrameLru.get(cacheKey);
+    cmpFrameLru.delete(cacheKey);
+    cmpFrameLru.set(cacheKey, hit);
+    cmp3dCache = hit;
+    cmpCaptureBusy = false;
+    updateCompareHintText(hit);
+    render3dCompareOverlay();
+    return;
+  }
+
+  cmpCaptureBusy = true;
+  if (cmpBoundsHintEl) cmpBoundsHintEl.textContent = "Capturing 256³…";
+  if (cmpBadgeEl && !cmp3dCache) {
+    cmpBadgeEl.hidden = false;
+    cmpBadgeEl.textContent = `Loading ${cmpFieldDisplayLabel(fieldB)} 256³ volume…`;
+  }
+
+  try {
+    let result = null;
+    if (typeof viewer.captureCompareFrames === "function") {
+      result = await viewer.captureCompareFrames(fieldB, {
+        colorblindSafe: colorblindSafeMode,
+        accPasses: 2,
+        isCancelled: () => cancelled || seq !== cmpCaptureSeq || cmp3dMode === "off" || cmpInteracting,
+      });
+    } else {
+      result = await captureViaSetSpeciesFallback(viewer, fieldB, seq);
+    }
+    if (!result || cancelled || seq !== cmpCaptureSeq || cmp3dMode === "off" || cmpInteracting) return;
+
+    const entry = {
+      ...result,
+      cacheKey,
+      diffCanvas: null,
+    };
+    if (cacheKey) {
+      cmpFrameLru.set(cacheKey, entry);
+      while (cmpFrameLru.size > CMP_LRU_MAX) {
+        const oldest = cmpFrameLru.keys().next().value;
+        cmpFrameLru.delete(oldest);
+      }
+    }
+    cmp3dCache = entry;
+    cmpCaptureBusy = false;
+    updateCompareHintText(entry);
     render3dCompareOverlay();
   } catch (err) {
-    console.warn("[unified3d] compare fetch failed:", err);
+    if (seq === cmpCaptureSeq) {
+      cmpCaptureBusy = false;
+      console.warn("[unified3d] live 256^3 comparator capture failed:", err);
+      if (cmpBoundsHintEl) cmpBoundsHintEl.textContent = "Live 256³ GPU";
+      hideCompareOverlayVisuals();
+    }
   }
+}
+
+function updateCompareHintText(entry) {
+  if (!cmpBoundsHintEl) return;
+  if (!entry) {
+    cmpBoundsHintEl.textContent = "Live 256³ GPU";
+    return;
+  }
+  cmpBoundsHintEl.textContent = entry.lockedShared
+    ? `Locked [${entry.lo.toFixed(1)}, ${entry.hi.toFixed(1)}]`
+    : `A [${entry.loA.toFixed(1)}, ${entry.hiA.toFixed(1)}] | B [${entry.loB.toFixed(1)}, ${entry.hiB.toFixed(1)}]`;
+}
+
+function onCompareInteractStart() {
+  if (cmp3dMode === "off") return;
+  cmpInteracting = true;
+  cmpCaptureSeq++;
+  if (cmpDebounceTimer) {
+    clearTimeout(cmpDebounceTimer);
+    cmpDebounceTimer = 0;
+  }
+  cmpCaptureBusy = false;
+  hideCompareOverlayVisuals({ keepBadge: false });
+}
+
+function scheduleCompareCapture(delayMs = CMP_SETTLE_MS) {
+  if (cancelled || cmp3dMode === "off" || !viewer) return;
+  if (orbitActiveNow || superresPointerDown) return;
+  cmpInteracting = false;
+  const seq = ++cmpCaptureSeq;
+  if (cmpDebounceTimer) {
+    clearTimeout(cmpDebounceTimer);
+    cmpDebounceTimer = 0;
+  }
+  if (delayMs <= 0) {
+    void captureLiveCompareFrames(seq);
+    return;
+  }
+  cmpDebounceTimer = window.setTimeout(() => {
+    cmpDebounceTimer = 0;
+    if (cancelled || seq !== cmpCaptureSeq || cmp3dMode === "off" || orbitActiveNow || superresPointerDown) return;
+    void captureLiveCompareFrames(seq);
+  }, delayMs);
 }
 
 function set3dCompareMode(nextMode) {
@@ -2437,11 +2807,51 @@ function set3dCompareMode(nextMode) {
   }
   if (cmpSplitRow) cmpSplitRow.hidden = cmp3dMode !== "swipe";
   if (cmp3dMode === "off") {
+    cmpCaptureSeq++;
+    if (cmpDebounceTimer) {
+      clearTimeout(cmpDebounceTimer);
+      cmpDebounceTimer = 0;
+    }
+    cmpCaptureBusy = false;
+    cmpInteracting = false;
+    updateCompareHintText(null);
+    hideCompareOverlayVisuals();
+    return;
+  }
+  if (orbitActiveNow) {
+    const orbBtn = document.getElementById("v3-orbit");
+    if (orbBtn && orbBtn.getAttribute("aria-pressed") === "true") {
+      orbBtn.click();
+    }
+  }
+  // If current cache already matches live camera + fields, switch mode at 60 FPS instantly!
+  const fieldB = cmpFieldBSelect?.value || "HI";
+  const curKey = viewer ? buildCompareCameraKey(viewer, fieldB) : "";
+  if (curKey && cmp3dCache?.cacheKey === curKey) {
+    cmpInteracting = false;
     render3dCompareOverlay();
     return;
   }
-  void fetch3dCompareCubes();
+  scheduleCompareCapture(0);
 }
+
+window.__cgsCompareState = () => ({
+  mode: cmp3dMode,
+  fieldA: cmp3dCache?.fieldA || cmpActiveFieldAKey(viewer),
+  fieldB: cmpFieldBSelect?.value || null,
+  labelA: cmp3dCache?.labelA || null,
+  labelB: cmp3dCache?.labelB || null,
+  ready: Boolean(cmp3dCache && !cmpCaptureBusy && !cmpInteracting && cmp3dMode !== "off"),
+  busy: cmpCaptureBusy,
+  width: cmp3dCache?.width || 0,
+  height: cmp3dCache?.height || 0,
+  sameUnits: Boolean(cmp3dCache?.sameUnits),
+  lockedShared: Boolean(cmp3dCache?.lockedShared),
+  levelsA: cmp3dCache?.levelsA || [],
+  levelsB: cmp3dCache?.levelsB || [],
+  splitPct: cmp3dSplitPct,
+  blinkSide: cmp3dBlinkSide,
+});
 
 for (const btn of cmpModeBtns) {
   btn.addEventListener("click", () => {
@@ -2455,12 +2865,37 @@ for (const btn of cmpModeBtns) {
   });
 }
 cmpFieldBSelect?.addEventListener("change", () => {
-  if (cmp3dMode !== "off") void fetch3dCompareCubes();
+  if (cmp3dMode !== "off") scheduleCompareCapture(0);
 });
 document.addEventListener("change", (ev) => {
   const target = ev.target;
-  if (cmp3dMode !== "off" && target && target.name === "v3-species") {
-    void fetch3dCompareCubes();
+  if (cmp3dMode === "off" || !target) return;
+  if (
+    target.name === "v3-species" ||
+    target.name === "v3-mode" ||
+    target.id === "v3-emis-line" ||
+    target.id === "v3-cmap" ||
+    target.id === "v3-stars" ||
+    target.id === "v3-dust" ||
+    target.id === "v3-dust-law" ||
+    target.id === "v3-lines"
+  ) {
+    scheduleCompareCapture(CMP_SETTLE_MS);
+  }
+});
+document.addEventListener("input", (ev) => {
+  const target = ev.target;
+  if (cmp3dMode === "off" || !target) return;
+  if (
+    target.id === "v3-lo" ||
+    target.id === "v3-hi" ||
+    target.id === "v3-op" ||
+    target.id === "v3-vw" ||
+    target.id === "v3-gasmix" ||
+    target.id === "v3-starmix" ||
+    target.id === "v3-mu0"
+  ) {
+    scheduleCompareCapture(CMP_SETTLE_MS);
   }
 });
 cmpSwapBtn?.addEventListener("click", () => {
@@ -2479,6 +2914,7 @@ cmpSplitInput?.addEventListener("input", () => {
 if (cmpSwipeHandle) {
   let draggingSwipe = false;
   cmpSwipeHandle.addEventListener("pointerdown", (ev) => {
+    ev.stopPropagation();
     draggingSwipe = true;
     cmpSwipeHandle.setPointerCapture?.(ev.pointerId);
   });
@@ -2493,6 +2929,22 @@ if (cmpSwipeHandle) {
   });
   cmpSwipeHandle.addEventListener("pointerup", () => { draggingSwipe = false; });
   cmpSwipeHandle.addEventListener("pointercancel", () => { draggingSwipe = false; });
+  cmpSwipeHandle.addEventListener("keydown", (ev) => {
+    if (cmp3dMode !== "swipe") return;
+    const step = ev.shiftKey ? 10 : 2;
+    if (ev.key === "ArrowLeft") {
+      ev.preventDefault();
+      cmp3dSplitPct = Math.max(5, cmp3dSplitPct - step);
+    } else if (ev.key === "ArrowRight") {
+      ev.preventDefault();
+      cmp3dSplitPct = Math.min(95, cmp3dSplitPct + step);
+    } else {
+      return;
+    }
+    if (cmpSplitInput) cmpSplitInput.value = String(cmp3dSplitPct);
+    if (cmpSplitValEl) cmpSplitValEl.textContent = `${cmp3dSplitPct}%`;
+    render3dCompareOverlay();
+  });
 }
 
 function activeColormapName() {
@@ -3171,6 +3623,7 @@ function attachSuperresCameraHooks(v) {
   const onPointerDown = () => {
     superresPointerDown = true;
     onSuperresCameraInteractStart();
+    onCompareInteractStart();
   };
   const onPointerUp = () => {
     if (!superresPointerDown) return;
@@ -3178,15 +3631,23 @@ function attachSuperresCameraHooks(v) {
     if (currentRenderMode !== "clipmap") {
       scheduleSuperresRender(SUPERRES_SETTLE_MS);
     }
+    if (cmp3dMode !== "off") {
+      scheduleCompareCapture(CMP_SETTLE_MS);
+    }
   };
   const onWheel = () => {
     if (currentRenderMode !== "clipmap") {
       onSuperresCameraSettling();
     }
+    if (cmp3dMode !== "off") {
+      onCompareInteractStart();
+      scheduleCompareCapture(CMP_SETTLE_MS);
+    }
   };
   const onCtlStart = () => {
     superresPointerDown = true;
     onSuperresCameraInteractStart();
+    onCompareInteractStart();
   };
   const onCtlChange = () => {
     if (currentRenderMode !== "clipmap") {
@@ -3196,11 +3657,20 @@ function attachSuperresCameraHooks(v) {
         onSuperresCameraSettling();
       }
     }
+    if (cmp3dMode !== "off") {
+      onCompareInteractStart();
+      if (!superresPointerDown && !orbitActiveNow) {
+        scheduleCompareCapture(CMP_SETTLE_MS);
+      }
+    }
   };
   const onCtlEnd = () => {
     superresPointerDown = false;
     if (currentRenderMode !== "clipmap") {
       scheduleSuperresRender(SUPERRES_SETTLE_MS);
+    }
+    if (cmp3dMode !== "off") {
+      scheduleCompareCapture(CMP_SETTLE_MS);
     }
   };
 
@@ -4716,6 +5186,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
 
   cancelCameraPresetAnimation({ clearActive: false });
   onSuperresCameraInteractStart();
+  onCompareInteractStart();
   currentCameraPreset = preset;
   postToParent({ type: "cgs:camera-preset-applied", preset });
   if (!silent) sfx("snap");
@@ -4759,6 +5230,9 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
       viewer.render?.();
       if (currentRenderMode !== "clipmap") {
         scheduleSuperresRender(SUPERRES_SETTLE_MS);
+      }
+      if (cmp3dMode !== "off") {
+        scheduleCompareCapture(CMP_SETTLE_MS);
       }
     }
   };
@@ -5405,6 +5879,21 @@ window.addEventListener("keydown", (e) => {
 
   if (typing) return;
 
+  if (
+    (key === " " || code === "Space") &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.altKey &&
+    cmp3dMode === "blink" &&
+    tag !== "BUTTON"
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    cmp3dBlinkSide = cmp3dBlinkSide === "A" ? "B" : "A";
+    render3dCompareOverlay();
+    return;
+  }
+
   if (key === "Escape") {
     e.preventDefault();
     e.stopPropagation();
@@ -5704,6 +6193,13 @@ function bindViewerObservers() {
           scheduleSuperresRender(SUPERRES_SETTLE_MS);
         }
       }
+      if (cmp3dMode !== "off") {
+        if (active) {
+          onCompareInteractStart();
+        } else {
+          scheduleCompareCapture(CMP_SETTLE_MS);
+        }
+      }
       postToParent({ type: "cgs-orbit-state", active });
     };
     syncOrbit();
@@ -5767,6 +6263,14 @@ function disposeStage() {
   cancelled = true;
   cancelCameraPresetAnimation({ clearActive: false });
   cancelSuperresWork({ hideOverlay: true, hideBadge: true });
+  cmpCaptureSeq++;
+  if (cmpDebounceTimer) {
+    clearTimeout(cmpDebounceTimer);
+    cmpDebounceTimer = 0;
+  }
+  cmpFrameLru.clear();
+  cmp3dCache = null;
+  hideCompareOverlayVisuals();
   detachSuperresCameraHooks();
   superresLastFrame = null;
   detachCanvasAimPicker();
@@ -5827,6 +6331,7 @@ app.loadHostedCatalog().finally(() => {
       Number(galMeta?.num_cells || 0) > 0 &&
       !galMeta?.is_fits_grid;
     syncVoronoiCardAvailability(hasRawParticles);
+    populateCompareFieldOptions(v);
     attachSuperresCameraHooks(v);
     if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
       scheduleSuperresRender(0);
@@ -5837,17 +6342,26 @@ app.loadHostedCatalog().finally(() => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
           scheduleSuperresRender(SUPERRES_SETTLE_MS);
         }
+        if (cmp3dMode !== "off") {
+          scheduleCompareCapture(CMP_SETTLE_MS);
+        }
         postToParent({ type: "cgs:depth-bounds-changed", startFrac: bounds[0], endFrac: bounds[1] });
       };
       v.hooks.onProjectionChanged = (info) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
           scheduleSuperresRender(SUPERRES_SETTLE_MS);
         }
+        if (cmp3dMode !== "off") {
+          scheduleCompareCapture(CMP_SETTLE_MS);
+        }
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap" && superresLastFrame) {
           paintSuperresFrame(superresLastFrame);
+        }
+        if (cmp3dMode !== "off") {
+          scheduleCompareCapture(CMP_SETTLE_MS);
         }
         postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
       };
@@ -5908,6 +6422,9 @@ window.addEventListener("message", (ev) => {
         syncPartTypeTheme3D();
         viewer?.render?.();
         renderPartTypeOverlay2D();
+      }
+      if (cmp3dMode !== "off" && cmp3dCache) {
+        render3dCompareOverlay();
       }
     });
   } else if (msg.type === "cgs:set-parttype-layer") {
@@ -5974,6 +6491,9 @@ window.addEventListener("message", (ev) => {
       viewer?.setLines?.(msg.value ? lastNonNoneLines : "none");
     } else if ((msg.layer === "dm" || msg.layer === "smbh") && typeof msg.value === "boolean") {
       setPartTypeLayer(msg.layer, msg.value, { silent: true });
+    }
+    if (cmp3dMode !== "off") {
+      scheduleCompareCapture(CMP_SETTLE_MS);
     }
   } else if (msg.type === "cgs-set-orbit" && typeof msg.value === "boolean") {
     const orbBtn = document.getElementById("v3-orbit");
@@ -6050,6 +6570,10 @@ window.addEventListener("resize", () => {
   }
   if (partTypeState.dm || partTypeState.smbh) {
     renderPartTypeOverlay2D();
+  }
+  if (cmp3dMode !== "off") {
+    cmpFrameLru.clear();
+    scheduleCompareCapture(CMP_SETTLE_MS);
   }
 });
 </script>

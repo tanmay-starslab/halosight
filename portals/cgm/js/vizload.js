@@ -72,7 +72,12 @@ function getDecodeGL() {
     const cv = typeof OffscreenCanvas !== "undefined" ? new OffscreenCanvas(1, 1)
       : (typeof document !== "undefined" ? Object.assign(document.createElement("canvas"), {width: 1, height: 1}) : null);
     const gl = cv?.getContext?.("webgl2", {alpha: true, premultipliedAlpha: false, antialias: false, depth: false, stencil: false});
-    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") { _gl = gl; return _gl; }
+    if (gl && typeof gl.createTexture === "function" && typeof gl.readPixels === "function") {
+      const dbg = gl.getExtension?.("WEBGL_debug_renderer_info");
+      const ren = String((dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter?.(gl.RENDERER)) || "");
+      if (/SwiftShader|llvmpipe|softpipe|Software|Basic Render Driver/i.test(ren)) { _glFailed = true; return null; }
+      _gl = gl; return _gl;
+    }
   } catch { /* fall back to 2d canvas */ }
   _glFailed = true; return null;
 }
