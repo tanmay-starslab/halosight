@@ -116,6 +116,7 @@ export interface CommandPaletteActions {
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
+  onOpenJwstAlma?: () => void;
   onToggleSightlineFinder?: () => void;
   onCastLocalSurvey?: (nRays?: number) => void;
 }
@@ -296,6 +297,15 @@ export class CommandPalette {
       'radio synchrotron lofar 150 mhz vla meerkat 1.4 ghz ska 10 ghz stokes q u polarimetry faraday depolarization b-field evpa hi 21cm 21 cm double horned w50 w20 btfr baryonic tully fisher sparc fits',
       30,
       () => this.extraActions.onOpenRadioObservatory?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'JWST & ALMA Nebular / SED Observatory',
+      'BPT/WHAN emission-line diagnostics, Balmer E(B-V), 12+log(O/H) gradients & UV-to-ALMA broadband SED',
+      'jwst nirspec nircam miri alma bpt whan emission lines halpha hbeta oiii nii sii oi oii balmer decrement ebv av calzetti cardelli dust metallicity gradient o3n2 n2 r23 sed pah modified blackbody irx beta',
+      30,
+      () => this.extraActions.onOpenJwstAlma?.(),
     );
     this.pushItem(
       items,

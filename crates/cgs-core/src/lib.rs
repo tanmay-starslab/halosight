@@ -37,6 +37,7 @@ pub mod ionization;
 pub mod kinematics;
 pub mod merger_tree;
 pub mod morphology;
+pub mod nebular_sed;
 pub mod obs_benchmarks;
 pub mod profiles;
 pub mod projections;
@@ -106,6 +107,19 @@ pub use morphology::{
     is_lotz08_merger, is_williams09_quiescent, lotz08_merger_stat, sersic_bn,
     synthesize_sersic_image, GalaxyPhotometry, MorphologyAnalysisResponse,
     OpticalMorphologyMetrics, OpticalView, PopulationGalaxyPoint, SersicProfileResult,
+};
+pub use nebular_sed::{
+    analyze_nebular_and_sed, balmer_decrement_to_ebv, build_bpt_curves, calzetti2000_k,
+    cardelli1989_k, classify_bpt_nii, classify_whan, compute_broadband_sed, compute_nebular_bpt,
+    export_nebular_map_fits, format_nebular_apj_latex, format_nebular_csv,
+    generate_demo_nebular_disk, generate_demo_starburst_ulirg, kauffmann03_nii_curve,
+    kewley01_nii_curve, kewley01_oi_curve, kewley01_sii_curve, kewley06_oi_seyfert_liner,
+    kewley06_sii_seyfert_liner, luminosity_distance_mpc, metallicity_marino13_o3n2,
+    metallicity_pp04_n2, metallicity_pp04_o3n2, metallicity_r23, schawinski07_nii_seyfert_liner,
+    BptClass, BptCurvePoint, BptDemarcationCurves, BptFractions, BptSpaxelPoint, DustLaw,
+    MetallicityGradientSummary, MetallicityRadialBin, NebularBptResult, NebularFitsLayer,
+    NebularSedAnalysisResult, NebularSedRequest, SedFilterPhotometry, SedResult,
+    CASE_B_HA_HB_RATIO, L_HA_PER_SFR_CGS, SOLAR_OH,
 };
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,

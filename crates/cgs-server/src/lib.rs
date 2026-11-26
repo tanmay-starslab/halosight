@@ -9,6 +9,7 @@ pub mod interop_api;
 pub mod live_rpc;
 pub mod local_viz;
 pub mod morph_env_api;
+pub mod nebular_sed_api;
 pub mod obs_api;
 pub mod radio_api;
 pub mod shocks_api;
@@ -704,6 +705,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/radio/synchrotron", post(radio_api::radio_synchrotron_handler))
         .route("/api/radio/fits", post(radio_api::radio_fits_handler))
         .route("/api/radio/hi21cm", post(radio_api::radio_hi21cm_handler))
+        .route(
+            "/api/nebular-sed/analyze",
+            post(nebular_sed_api::nebular_sed_analyze_handler),
+        )
+        .route("/api/nebular/bpt", post(nebular_sed_api::nebular_bpt_handler))
+        .route(
+            "/api/nebular/sed",
+            post(nebular_sed_api::nebular_sed_only_handler),
+        )
+        .route("/api/nebular/fits", post(nebular_sed_api::nebular_fits_handler))
         .route(
             "/api/volume",
             get(volume_get_handler).post(volume_post_handler),

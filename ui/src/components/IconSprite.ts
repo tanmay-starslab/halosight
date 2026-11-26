@@ -39,6 +39,7 @@ export type IconName =
   | 'shockwave'
   | 'timeseries'
   | 'radio-dish'
+  | 'jwst-prism'
   | 'fullscreen'
   | 'exit-fullscreen'
   | 'eye'
@@ -194,6 +195,11 @@ const SPRITE_MARKUP = `
       <path d="M4.2 14h5.4M6.8 11.4V14"/>
       <path d="M9.6 2.6a3.8 3.8 0 0 1 3.8 3.8" opacity="0.82"/>
       <path d="M10.4 4.5a1.9 1.9 0 0 1 1.9 1.9" opacity="0.9"/>
+    </symbol>
+    <symbol id="cgs-jwst-prism" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+      <polygon points="8,1.8 13.4,4.9 13.4,11.1 8,14.2 2.6,11.1 2.6,4.9"/>
+      <polygon points="8,4.6 10.9,6.3 10.9,9.7 8,11.4 5.1,9.7 5.1,6.3" opacity="0.72"/>
+      <circle cx="8" cy="8" r="1.2" fill="currentColor" stroke="none"/>
     </symbol>
     <symbol id="cgs-fullscreen" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
       <path d="M2.5 6V2.5H6M10 2.5h3.5V6M13.5 10v3.5H10M6 13.5H2.5V10"/>

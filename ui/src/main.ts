@@ -30,6 +30,7 @@ import { TimeSeriesStudioModal } from './components/TimeSeriesStudioModal';
 import { MultiMessengerModal } from './components/MultiMessengerModal';
 import { PerfHud } from './components/PerfHud';
 import { RadioObservatoryModal } from './components/RadioObservatoryModal';
+import { JwstAlmaModal } from './components/JwstAlmaModal';
 import { RoiBundlePanel, type RoiBoxPayload } from './components/RoiBundlePanel';
 import { ScaleRail } from './components/ScaleRail';
 import { ScalingExplorerModal } from './components/ScalingExplorerModal';
@@ -887,6 +888,7 @@ function bootstrap(): void {
   let openShocksCavities = (): void => {};
   let openTimeSeries = (): void => {};
   let openRadioObservatory = (): void => {};
+  let openJwstAlma = (): void => {};
 
   const rail = new ScaleRail({
     onOpenScalingExplorer: () => openScalingExplorer(),
@@ -896,6 +898,7 @@ function bootstrap(): void {
     onOpenMultiMessenger: () => openMultiMessenger(),
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenJwstAlma: () => openJwstAlma(),
   });
   const viewport = new Viewport3D();
 
@@ -927,6 +930,7 @@ function bootstrap(): void {
     onOpenShocksCavities: () => openShocksCavities(),
     onOpenTimeSeries: () => openTimeSeries(),
     onOpenRadioObservatory: () => openRadioObservatory(),
+    onOpenJwstAlma: () => openJwstAlma(),
   });
 
   const showToast = createToastController(root);
@@ -960,6 +964,9 @@ function bootstrap(): void {
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const radioObservatoryModal = new RadioObservatoryModal({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
+  const jwstAlmaModal = new JwstAlmaModal({
     onNotify: (msg, sub) => showToast(msg, sub),
   });
   const shortcutsModal = new ShortcutsModal();
@@ -1920,11 +1927,34 @@ function bootstrap(): void {
     if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
     if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
     if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (jwstAlmaModal.isOpen()) jwstAlmaModal.close({ silent: true });
     shortcutsModal.close({ silent: true });
     exportModal.close({ silent: true });
     figureComposerModal.close({ silent: true });
     store.closeAllModals();
     radioObservatoryModal.open();
+  };
+
+  openJwstAlma = () => {
+    if (askDrawer.isOpen()) {
+      askDrawer.close();
+      header.setAskOpen(false);
+    }
+    if (explainerModal.isOpen()) explainerModal.close({ silent: true });
+    if (scalingExplorerModal.isOpen()) scalingExplorerModal.close({ silent: true });
+    if (diskIsmModal.isModalOpen()) diskIsmModal.close({ silent: true });
+    if (mergerHistoryModal.isOpen()) mergerHistoryModal.close({ silent: true });
+    if (ifuViewerModal.isOpen()) ifuViewerModal.close({ silent: true });
+    if (morphEnvModal.isOpen()) morphEnvModal.close({ silent: true });
+    if (multiMessengerModal.isOpen()) multiMessengerModal.close({ silent: true });
+    if (shocksCavitiesModal.isOpen()) shocksCavitiesModal.close({ silent: true });
+    if (timeSeriesModal.isOpen()) timeSeriesModal.close({ silent: true });
+    if (radioObservatoryModal.isOpen()) radioObservatoryModal.close({ silent: true });
+    shortcutsModal.close({ silent: true });
+    exportModal.close({ silent: true });
+    figureComposerModal.close({ silent: true });
+    store.closeAllModals();
+    jwstAlmaModal.open();
   };
 
   openSpectrumExplainer = (initialCase?: ExplainerCaseId) => {
@@ -2593,6 +2623,7 @@ function bootstrap(): void {
       onOpenShocksCavities: () => openShocksCavities(),
       onOpenTimeSeries: () => openTimeSeries(),
       onOpenRadioObservatory: () => openRadioObservatory(),
+      onOpenJwstAlma: () => openJwstAlma(),
       onToggleSightlineFinder: () => {
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
@@ -2865,6 +2896,7 @@ function bootstrap(): void {
     shocksCavitiesModal.el,
     timeSeriesModal.el,
     radioObservatoryModal.el,
+    jwstAlmaModal.el,
     askDrawer.el,
     perfHud.el,
     roiBundlePanel.el,
@@ -3222,6 +3254,14 @@ function bootstrap(): void {
       }
       if (morphEnvModal.isOpen()) {
         morphEnvModal.close();
+        return;
+      }
+      if (jwstAlmaModal.isOpen()) {
+        jwstAlmaModal.close();
+        return;
+      }
+      if (radioObservatoryModal.isOpen()) {
+        radioObservatoryModal.close();
         return;
       }
       if (shocksCavitiesModal.isOpen()) {
