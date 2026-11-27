@@ -80,6 +80,7 @@ export interface TopHeaderActions {
   onOpenStarforgeGmc?: () => void;
   onOpenStellarEvo?: () => void;
   onOpenCosmoEvolution?: () => void;
+  onOpenGalacticDynamics?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -538,6 +539,9 @@ export class TopHeader {
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-cosmo-evolution">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Cosmological Halo Assembly &amp; Baryon-Cycle Lab</span></span>
+                    </button>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-galactic-dynamics">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>Galactic Dynamics, 3D Orbits &amp; Gaia DR3 Streams</span></span>
                     </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-agn-smbh">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('morph-web', 13)}</span><span>AGN Disk, Reverberation &amp; SMBH Scaling</span></span>
@@ -1423,6 +1427,9 @@ export class TopHeader {
         break;
       case 'open-cosmo-evolution':
         this.actions.onOpenCosmoEvolution?.();
+        break;
+      case 'open-galactic-dynamics':
+        this.actions.onOpenGalacticDynamics?.();
         break;
       case 'open-proto-disk':
         this.actions.onOpenProtoDisk?.();

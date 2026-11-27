@@ -145,6 +145,7 @@ export interface CommandPaletteActions {
   onOpenStarforgeGmc?: () => void;
   onOpenStellarEvo?: () => void;
   onOpenCosmoEvolution?: () => void;
+  onOpenGalacticDynamics?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
   onOpenLssBao?: () => void;
@@ -596,6 +597,15 @@ export class CommandPalette {
       'cosmological halo assembly baryon cycle redshift time slider fire2 m12i m11 tng50 simba agn jet cluster bcg fakhouri dekel birnboim cold stream virial shock speagle popesso sfms quenching behroozi moster shmr peeples tumlinson metal retention snapshot scanner',
       33,
       () => this.extraActions.onOpenCosmoEvolution?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Galactic Dynamics, 3D Orbits & Gaia DR3 Streams',
+      '4th-order symplectic Yoshida 3D Milky Way orbits, Fardal+15 tidal stellar streams (GD-1, Pal 5, Sgr, GSE), (E, Lz) Lindblad & Toomre planes',
+      'galactic dynamics 3d orbits milky way potential miyamoto nagai hernquist nfw flattened halo yoshida symplectic integrator tidal stellar streams fardal gd1 gd-1 palomar 5 pal5 sagittarius sgr gaia enceladus sausage gse solar orbit action angle jr jz lz energy lindblad toomre rotation curve eilers bovy galpy mcmillan',
+      33,
+      () => this.extraActions.onOpenGalacticDynamics?.(),
     );
     this.pushItem(
       items,

@@ -43,6 +43,7 @@ pub mod emissivity;
 pub mod environment;
 pub mod exoplanet_spec;
 pub mod frb_tomography;
+pub mod galactic_dynamics;
 pub mod galaxy_props;
 pub mod gw_smbh;
 pub mod hih2;
@@ -262,6 +263,18 @@ pub use frb_tomography::{
     HaloProfileRequest, HaloProfileResult, LocalizedFrbEntry, MacquartAnalysisResult,
     MacquartCurvePoint, MacquartPdfParams, MacquartQuantiles, MacquartRequest, PdfSamplePoint,
     ReferenceConstraintBox,
+};
+pub use galactic_dynamics::{
+    build_lindblad_boundary, build_rotation_curve, compute_gaia_benchmarks,
+    cylindrical_kinematics, eilers19_rotation_curve, format_galactic_dynamics_apj_latex,
+    format_galactic_dynamics_bibtex, format_galactic_dynamics_csv, galactic_dynamics_bibtex_refs,
+    get_galactic_dynamics_benchmarks, integrate_galactic_orbit, specific_lz, yoshida4_step,
+    EilersObsPoint, GaiaHaloBenchmark, GalacticBenchmarksBundle, GalacticBibtexRef,
+    GalacticDynamicsRequest, GalacticDynamicsResult, GalacticPreset, GalacticPresetSpec,
+    LindbladBoundaryPoint, MilkyWayPotential, OrbitDiagnostics, OrbitPoint, RotationCurveSample,
+    TidalStreamParticle, DEFAULT_A_BULGE_KPC, DEFAULT_A_DISK_KPC, DEFAULT_B_DISK_KPC,
+    DEFAULT_M_BULGE_MSUN, DEFAULT_M_DISK_MSUN, DEFAULT_M_VIR_HALO_MSUN, DEFAULT_Q_Z_HALO,
+    DEFAULT_R_S_HALO_KPC, G_GALDYN, KMS_TO_KPC_PER_GYR, R_SUN_KPC, Z_SUN_KPC,
 };
 pub use galaxy_props::{
     compute_galaxy_kinematics, compute_reduced_inertia_shape, infer_m200c_from_rvir,

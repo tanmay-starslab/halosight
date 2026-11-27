@@ -910,6 +910,7 @@ function bootstrap(): void {
   let openXrayBinary = (): void => {};
   let openStellarEvo = (): void => {};
   let openCosmoEvolution = (): void => {};
+  let openGalacticDynamics = (): void => {};
   let openOutflowsLab = (): void => {};
   let openMlPhaseSpace = (): void => {};
   let openAgnSmbh = (): void => {};
@@ -1006,6 +1007,7 @@ function bootstrap(): void {
     onOpenXrayBinary: () => openXrayBinary(),
     onOpenStellarEvo: () => openStellarEvo(),
     onOpenCosmoEvolution: () => openCosmoEvolution(),
+    onOpenGalacticDynamics: () => openGalacticDynamics(),
     onOpenOutflowsLab: () => openOutflowsLab(),
     onOpenMlPhaseSpace: () => openMlPhaseSpace(),
     onOpenAgnSmbh: () => openAgnSmbh(),
@@ -1367,6 +1369,12 @@ function bootstrap(): void {
     'cosmoEvolution',
     () => import('./components/CosmoEvolutionModal'),
     (m) => new m.CosmoEvolutionModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const galacticDynamicsModal = createLazyModal(
+    'galacticDynamics',
+    () => import('./components/GalacticDynamicsModal'),
+    (m) => new m.GalacticDynamicsModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const cosmicRaysModal = createLazyModal(
@@ -3246,6 +3254,10 @@ function bootstrap(): void {
     void cosmoEvolutionModal.open();
   };
 
+  openGalacticDynamics = () => {
+    void galacticDynamicsModal.open();
+  };
+
   openVoigtLab = () => {
     void voigtLabModal.open('demo_cos_ovi');
   };
@@ -4020,6 +4032,7 @@ function bootstrap(): void {
       onOpenXrayBinary: () => openXrayBinary(),
       onOpenStellarEvo: () => openStellarEvo(),
       onOpenCosmoEvolution: () => openCosmoEvolution(),
+      onOpenGalacticDynamics: () => openGalacticDynamics(),
       onOpenOutflowsLab: () => openOutflowsLab(),
       onOpenMlPhaseSpace: () => openMlPhaseSpace(),
       onOpenAgnSmbh: () => openAgnSmbh(),
