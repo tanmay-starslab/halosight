@@ -908,6 +908,7 @@ function bootstrap(): void {
   let openReionization = (): void => {};
   let openNeutronStar = (): void => {};
   let openXrayBinary = (): void => {};
+  let openGrbAfterglow = (): void => {};
   let openStellarEvo = (): void => {};
   let openStellarWind = (): void => {};
   let openCosmoEvolution = (): void => {};
@@ -1006,6 +1007,7 @@ function bootstrap(): void {
     onOpenReionization: () => openReionization(),
     onOpenNeutronStar: () => openNeutronStar(),
     onOpenXrayBinary: () => openXrayBinary(),
+    onOpenGrbAfterglow: () => openGrbAfterglow(),
     onOpenStellarEvo: () => openStellarEvo(),
     onOpenStellarWind: () => openStellarWind(),
     onOpenCosmoEvolution: () => openCosmoEvolution(),
@@ -1359,6 +1361,12 @@ function bootstrap(): void {
     'xrayBinary',
     () => import('./components/XrayBinaryModal'),
     (m) => new m.XrayBinaryModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    lazyModalBase,
+  );
+  const grbAfterglowModal = createLazyModal(
+    'grbAfterglow',
+    () => import('./components/GrbAfterglowModal'),
+    (m) => new m.GrbAfterglowModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
     lazyModalBase,
   );
   const stellarEvoModal = createLazyModal(
@@ -1881,6 +1889,50 @@ function bootstrap(): void {
       case 'outflowsLab':
         openOutflowsLab();
         break;
+      case 'protoDisk':
+        openProtoDisk();
+        break;
+      case 'exoplanetSpec':
+        openExoplanetSpec();
+        break;
+      case 'projectBundle':
+        openProjectBundler();
+        break;
+      case 'neutronStar':
+        openNeutronStar();
+        break;
+      case 'transients':
+        openTransients();
+        break;
+      case 'xrayBinary':
+        openXrayBinary();
+        break;
+      case 'cmbSpectra':
+        openCmbSpectra();
+        break;
+      case 'reionization':
+        openReionization();
+        break;
+      case 'lssBao':
+        openLssBao();
+        break;
+      case 'cosmoEvo':
+        openCosmoEvolution();
+        break;
+      case 'galacticDynamics':
+        openGalacticDynamics();
+        break;
+      case 'stellarEvo':
+        openStellarEvo();
+        break;
+      case 'scaleLadder':
+        openScaleLadder();
+        break;
+      default: {
+        const _exhaustive: never = actionId;
+        void _exhaustive;
+        break;
+      }
     }
   };
 
@@ -2177,6 +2229,26 @@ function bootstrap(): void {
         return true;
       case 'multisim-compare':
         openMultiSimCompare();
+        return true;
+      case 'neutron-star':
+      case 'tov':
+        openNeutronStar();
+        return true;
+      case 'xray-binary':
+      case 'bhxrb':
+        openXrayBinary();
+        return true;
+      case 'stellar-evo':
+      case 'gaia-cmd':
+        openStellarEvo();
+        return true;
+      case 'cosmo-evo':
+      case 'cosmo-evolution':
+        openCosmoEvolution();
+        return true;
+      case 'galactic-dynamics':
+      case 'mw-orbits':
+        openGalacticDynamics();
         return true;
       default:
         return false;
@@ -3254,6 +3326,10 @@ function bootstrap(): void {
     void xrayBinaryModal.open();
   };
 
+  openGrbAfterglow = () => {
+    void grbAfterglowModal.open();
+  };
+
   openStellarEvo = () => {
     void stellarEvoModal.open();
   };
@@ -4042,6 +4118,7 @@ function bootstrap(): void {
     onOpenReionization: () => openReionization(),
       onOpenNeutronStar: () => openNeutronStar(),
       onOpenXrayBinary: () => openXrayBinary(),
+      onOpenGrbAfterglow: () => openGrbAfterglow(),
       onOpenStellarEvo: () => openStellarEvo(),
       onOpenStellarWind: () => openStellarWind(),
       onOpenCosmoEvolution: () => openCosmoEvolution(),

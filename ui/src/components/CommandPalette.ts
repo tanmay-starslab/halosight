@@ -121,6 +121,7 @@ export interface CommandPaletteActions {
   onOpenTransients?: () => void;
   onOpenNeutronStar?: () => void;
   onOpenXrayBinary?: () => void;
+  onOpenGrbAfterglow?: () => void;
   onOpenShocksCavities?: () => void;
   onOpenTimeSeries?: () => void;
   onOpenRadioObservatory?: () => void;
@@ -584,6 +585,15 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
+      'GRB Relativistic Jets & Afterglow Observatory',
+      'Blandford-McKee ISM/Wind blastwaves, GW170817 off-axis structured jet, BOAT 221009A & MAGIC 190114C TeV SSC, Closure Relations & Amati plane',
+      'grb gamma ray burst afterglow relativistic jet structured off-axis gw170817 grb170817a boat grb221009a magic grb190114c grb130427a grb090510 blandford mckee sari piran narayan granot synchrotron ssc tev lhaaso cta vla chandra swift closure relations amati relation jet break',
+      33,
+      () => this.extraActions.onOpenGrbAfterglow?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
       'Stellar Evolution, Gaia DR3 CMD & Asteroseismology',
       'MIST/Hurley+00 isochrones, Gaia DR3 cluster CMDs (M67/Pleiades/Hyades/47 Tuc/NGC 6791) & Kepler/TESS Delta_nu / Delta_Pi_1 PSD',
       'stellar evolution gaia dr3 cmd isochrone hr diagram hertzsprung russell mist hurley asteroseismology kepler tess delta nu numax delta pi1 bedding mosser kjeldsen m67 pleiades hyades 47 tuc ngc6791 red clump rgb white dwarf main sequence turnoff',
@@ -810,7 +820,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Guided Science Workflows & Linked Research Workbench',
-      '6 curated multi-lab astrophysics pipelines with floating stepper, ?workflow= links & Python export',
+      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 16 orders of magnitude with floating stepper, ?workflow= links & Python export`,
       'guided science workflows linked research workbench pipeline multi-lab stepper deep link python cgs_client',
       33,
       () => this.extraActions.onOpenWorkflowWorkbench?.(),

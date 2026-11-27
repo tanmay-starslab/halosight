@@ -263,10 +263,10 @@ export class WorkflowWorkbenchModal {
   private renderFilters(): void {
     const counts: Record<WorkflowCategoryId, number> = {
       all: SCIENCE_WORKFLOWS.length,
-      'cgm-spectra': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cgm-spectra').length,
-      'simulations-lod': SCIENCE_WORKFLOWS.filter((w) => w.category === 'simulations-lod').length,
-      'galaxies-dm': SCIENCE_WORKFLOWS.filter((w) => w.category === 'galaxies-dm').length,
-      'cosmology-mm': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cosmology-mm').length,
+      'cgm-galaxies': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cgm-galaxies').length,
+      'stars-planets': SCIENCE_WORKFLOWS.filter((w) => w.category === 'stars-planets').length,
+      'compact-high-energy': SCIENCE_WORKFLOWS.filter((w) => w.category === 'compact-high-energy').length,
+      'cosmology-scale': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cosmology-scale').length,
     };
 
     this.filterBarEl.innerHTML = WORKFLOW_CATEGORIES.map((cat) => {
@@ -399,6 +399,10 @@ export class WorkflowWorkbenchModal {
             <div class="wf-card-context">
               <span class="wf-card-context-lbl">Shared context:</span>
               <span class="wf-card-context-text">${formatMathHtml(wf.sharedContextSummary)}</span>
+            </div>
+            <div class="wf-card-context">
+              <span class="wf-card-context-lbl">Key refs:</span>
+              <span class="wf-card-context-text">${escapeHtml(wf.citations.join('; '))}</span>
             </div>
 
             <div class="wf-card-actions">
