@@ -1,3 +1,13 @@
+import {
+  findNearestRungIndex,
+  formatDominantPhysicalSpan,
+  formatLightTravelTime,
+  formatSciValue,
+  logPcToUnits,
+  SCALE_LOG_MAX,
+  SCALE_LOG_MIN,
+  toUnicodeSupInt,
+} from '../lib/scaleUnits';
 import { store } from '../state/store';
 import type { ScaleId, UiMode } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
@@ -60,12 +70,8 @@ interface CosmicScaleRung {
   launches: readonly ScaleLaunchButton[];
 }
 
-const LOG_MIN = -9.0;
-const LOG_MAX = 9.0;
-const PC_TO_KM = 3.0856775814913673e13;
-const PC_TO_AU = 206264.80624709636;
-const PC_TO_LY = 3.261563777167433;
-const SEC_PER_YR = 31557600;
+const LOG_MIN = SCALE_LOG_MIN;
+const LOG_MAX = SCALE_LOG_MAX;
 
 const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
   {
@@ -454,85 +460,8 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
   },
 ];
 
-const SUPERSCRIPT_MAP: Record<string, string> = {
-  '-': '⁻',
-  '0': '⁰',
-  '1': '¹',
-  '2': '²',
-  '3': '³',
-  '4': '⁴',
-  '5': '⁵',
-  '6': '⁶',
-  '7': '⁷',
-  '8': '⁸',
-  '9': '⁹',
-};
-
-function toUnicodeSupInt(exp: number): string {
-  const s = String(Math.round(exp));
-  let out = '';
-  for (let i = 0; i < s.length; i += 1) {
-    const ch = s[i];
-    out += SUPERSCRIPT_MAP[ch] ?? ch;
-  }
-  return out;
-}
-
-function formatSciValue(val: number): string {
-  if (!Number.isFinite(val) || val <= 0) return '0';
-  if (val >= 0.1 && val < 1000) {
-    if (val >= 100) return val.toFixed(0);
-    if (val >= 10) return val.toFixed(1);
-    return val.toFixed(2);
-  }
-  const exp = Math.floor(Math.log10(val));
-  const mant = val / Math.pow(10, exp);
-  return `${mant.toFixed(1)} × 10${toUnicodeSupInt(exp)}`;
-}
-
-function formatLightTravelTime(pc: number): string {
-  const ly = pc * PC_TO_LY;
-  const sec = ly * SEC_PER_YR;
-  if (sec < 60) return `${sec < 1 ? sec.toFixed(2) : sec.toFixed(1)} sec`;
-  if (sec < 3600) return `${(sec / 60).toFixed(1)} min`;
-  if (sec < 86400) return `${(sec / 3600).toFixed(1)} hr`;
-  if (ly < 1) return `${(sec / 86400).toFixed(1)} days`;
-  if (ly < 1e3) return `${ly < 10 ? ly.toFixed(2) : ly.toFixed(0)} yr`;
-  if (ly < 1e6) return `${(ly / 1e3).toFixed(ly < 1e4 ? 2 : 1)} kyr`;
-  if (ly < 1e9) return `${(ly / 1e6).toFixed(ly < 1e7 ? 2 : 1)} Myr`;
-  return `${(ly / 1e9).toFixed(2)} Gyr`;
-}
-
-function formatDominantPhysicalSpan(pc: number): string {
-  if (pc < 1e-6) {
-    return `${formatSciValue(pc * PC_TO_KM)} km`;
-  }
-  if (pc < 0.05) {
-    return `${formatSciValue(pc * PC_TO_AU)} AU`;
-  }
-  if (pc < 1e3) {
-    return `${formatSciValue(pc)} pc`;
-  }
-  if (pc < 1e6) {
-    return `${formatSciValue(pc / 1e3)} kpc`;
-  }
-  if (pc < 1e9) {
-    return `${formatSciValue(pc / 1e6)} Mpc`;
-  }
-  return `${formatSciValue(pc / 1e9)} Gpc`;
-}
-
 function findNearestRung(log10Pc: number): CosmicScaleRung {
-  let best = COSMIC_RUNGS[0];
-  let bestDist = Math.abs(log10Pc - best.log10Pc);
-  for (let i = 1; i < COSMIC_RUNGS.length; i += 1) {
-    const d = Math.abs(log10Pc - COSMIC_RUNGS[i].log10Pc);
-    if (d < bestDist) {
-      bestDist = d;
-      best = COSMIC_RUNGS[i];
-    }
-  }
-  return best;
+  return COSMIC_RUNGS[findNearestRungIndex(log10Pc, COSMIC_RUNGS)];
 }
 
 const UI_SANS =
@@ -1491,13 +1420,15 @@ export class ScaleLadderModal {
 
   private syncScrubberAndReadout(): void {
     const logPc = this.currentLogPc;
-    const pc = Math.pow(10, logPc);
+    const units = logPcToUnits(logPc);
+    const { pc, km, au, kpc, mpc, gpc, ly, dominantUnit } = units;
+    const lightTime = units.lightTravelLabel;
     const active = findNearestRung(this.targetLogPc);
     const isLight = store.get().theme === 'light';
 
     this.scrubberInput.value = logPc.toFixed(2);
-    this.readoutPrimaryEl.textContent = formatDominantPhysicalSpan(pc);
-    this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc | Light travel: ${escapeHtml(formatLightTravelTime(pc))}`;
+    this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
+    this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc | Light travel: ${escapeHtml(lightTime)}`;
 
     for (const rung of COSMIC_RUNGS) {
       const btn = this.rungButtons.get(rung.id);
@@ -1507,17 +1438,6 @@ export class ScaleLadderModal {
       btn.setAttribute('aria-selected', String(isSelected));
       btn.style.setProperty('--rung-accent', isLight ? rung.accentLight : rung.accentDark);
     }
-
-    const km = pc * PC_TO_KM;
-    const au = pc * PC_TO_AU;
-    const kpc = pc / 1e3;
-    const mpc = pc / 1e6;
-    const gpc = pc / 1e9;
-    const ly = pc * PC_TO_LY;
-    const lightTime = formatLightTravelTime(pc);
-
-    const dominantUnit =
-      pc < 1e-6 ? 'km' : pc < 0.05 ? 'au' : pc < 1e3 ? 'pc' : pc < 1e6 ? 'kpc' : pc < 1e9 ? 'mpc' : 'gpc';
 
     const cells: Array<{ key: string; label: string; value: string; highlight?: boolean }> = [
       { key: 'km', label: 'Kilometers', value: `${formatSciValue(km)} km`, highlight: dominantUnit === 'km' },

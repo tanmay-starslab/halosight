@@ -1519,6 +1519,274 @@ pub fn build_adaptive_svo(
     AdaptiveSvo::build(snapshot, config)
 }
 
+/// Configuration for the deterministic Adaptive Spatial SVO micro-benchmark (`POST /api/svo/benchmark`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvoBenchmarkConfig {
+    /// Physical scalar field to voxelize and benchmark (default `VolumeField::NH`).
+    pub field: VolumeField,
+    /// Maximum octree depth `1..=5` (default `4`).
+    pub max_depth: u8,
+    /// Logical brick dimension `8` or `16` (default `16`).
+    pub brick_size: usize,
+    /// Maximum number of active leaf bricks to voxelize in parallel via Rayon (default `16`, `1..=32`).
+    pub brick_count: usize,
+    /// Number of deterministic sightline rays to trace through SVO vs. dense baseline (default `16`).
+    pub ray_count: usize,
+    /// Smoothing-length refinement factor (default `1.0`).
+    pub h_alpha: f64,
+    /// Physical gradient contrast threshold (default `0.35`).
+    pub grad_threshold: f64,
+}
+
+impl Default for SvoBenchmarkConfig {
+    fn default() -> Self {
+        Self {
+            field: VolumeField::NH,
+            max_depth: 4,
+            brick_size: 16,
+            brick_count: 16,
+            ray_count: 16,
+            h_alpha: 1.0,
+            grad_threshold: 0.35,
+        }
+    }
+}
+
+/// Deterministic wall-clock & compression benchmark report for the Adaptive Spatial SVO engine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SvoBenchmarkReport {
+    pub source_label: String,
+    pub snapshot_cells: usize,
+    pub field: String,
+    pub max_depth: u8,
+    pub brick_size: usize,
+    pub padded_brick_size: usize,
+    pub effective_uniform_dim: usize,
+    pub rayon_threads: usize,
+    pub octree_build_ms: f64,
+    pub brick_build_ms: f64,
+    pub brick_mcells_per_sec: f64,
+    pub sampled_bricks: usize,
+    pub voxels_per_brick: usize,
+    pub total_voxels_built: usize,
+    pub total_nodes: usize,
+    pub total_leaf_bricks: usize,
+    pub active_leaf_bricks: usize,
+    pub empty_leaf_bricks: usize,
+    pub empty_space_skip_fraction: f64,
+    pub empty_space_skip_pct: f64,
+    pub dense_equivalent_mb: f64,
+    pub svo_sparse_mb: f64,
+    pub memory_compression_ratio: f64,
+    pub ray_count: usize,
+    pub sightline_traversal_us: f64,
+    pub dense_traversal_us: f64,
+    pub traversal_speedup_x: f64,
+    pub svo_voxel_samples: usize,
+    pub dense_voxel_samples: usize,
+    pub ray_nodes_visited: usize,
+    pub ray_nodes_skipped: usize,
+    pub column_density_rel_diff: f64,
+    pub total_elapsed_ms: f64,
+}
+
+#[inline]
+fn finite_or(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() {
+        val
+    } else {
+        fallback
+    }
+}
+
+/// Run a deterministic wall-clock micro-benchmark of the Adaptive Spatial SVO engine on `snapshot`:
+/// 1. Fresh octree construction (`octree_build_ms`)
+/// 2. Rayon-parallel ghost-apron brick voxelization on up to `brick_count` active leaf bricks
+///    (`brick_build_ms`, `brick_mcells_per_sec`)
+/// 3. Sparse VRAM compression & empty-space skip accounting (`memory_compression_ratio`,
+///    `empty_space_skip_fraction`, `dense_equivalent_mb`, `svo_sparse_mb`)
+/// 4. 16-ray sightline traversal benchmark comparing SVO empty-space skipping against dense baseline
+///    (`sightline_traversal_us`, `dense_traversal_us`, `traversal_speedup_x`, `column_density_rel_diff`).
+pub fn run_svo_benchmark(snapshot: &GasSnapshot, config: SvoBenchmarkConfig) -> SvoBenchmarkReport {
+    let t_total = Instant::now();
+    let max_depth = config.max_depth.clamp(1, 5);
+    let brick_size = if config.brick_size <= 8 { 8 } else { 16 };
+    let target_bricks = config.brick_count.clamp(1, 32);
+    let ray_count = config.ray_count.clamp(4, 64);
+
+    let svo_cfg = AdaptiveSvoConfig {
+        field: config.field,
+        refinement_mode: RefinementMode::SimulationDriven,
+        max_depth,
+        brick_size,
+        h_alpha: config.h_alpha.clamp(0.1, 4.0),
+        grad_threshold: config.grad_threshold.clamp(0.05, 3.0),
+        ..Default::default()
+    };
+
+    // 1. Fresh Adaptive SVO octree construction
+    let t_octree = Instant::now();
+    let svo = AdaptiveSvo::build(snapshot, svo_cfg);
+    let octree_build_ms = (t_octree.elapsed().as_secs_f64() * 1000.0).max(1e-3);
+
+    // 2. Deterministic selection of top active fine leaf bricks + Rayon-parallel brick voxelization
+    let mut active_leaf_ids: Vec<(u8, f32, u32)> = svo
+        .nodes
+        .iter()
+        .filter(|n| n.is_leaf && !n.empty)
+        .map(|n| (n.depth, n.gradient_score, n.id))
+        .collect();
+    active_leaf_ids.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let mut sample_ids: Vec<u32> = active_leaf_ids
+        .into_iter()
+        .take(target_bricks)
+        .map(|(_, _, id)| id)
+        .collect();
+    if sample_ids.is_empty() && !svo.nodes.is_empty() {
+        sample_ids.push(0);
+    }
+
+    let t_bricks = Instant::now();
+    let packed_bricks: Vec<GhostApronBrick> = sample_ids
+        .par_iter()
+        .filter_map(|&nid| svo.pack_ghost_apron_brick(nid))
+        .collect();
+    let brick_build_ms = (t_bricks.elapsed().as_secs_f64() * 1000.0).max(1e-3);
+
+    let padded_dim = svo.config.padded_brick_size();
+    let voxels_per_brick = padded_dim * padded_dim * padded_dim;
+    let sampled_bricks = packed_bricks.len();
+    let total_voxels_built = sampled_bricks * voxels_per_brick;
+    let brick_mcells_per_sec = finite_or(
+        (total_voxels_built as f64) / ((brick_build_ms / 1000.0).max(1e-6) * 1.0e6),
+        0.0,
+    )
+    .max(1e-4);
+
+    // 3. Exact occupancy & memory compression metrics
+    let active_leaf_bricks = svo.non_empty_leaf_nodes;
+    let empty_space_skip_pct = finite_or(svo.empty_space_skip_pct, 0.0).clamp(0.0, 100.0);
+    let empty_space_skip_fraction = (empty_space_skip_pct / 100.0).clamp(0.0, 1.0);
+    let dense_equivalent_mb = finite_or(svo.uniform_equiv_vram_mb, 1.0).max(1e-4);
+    let svo_sparse_mb = finite_or(svo.total_bricks_vram_mb, 1e-4).max(1e-4);
+    let memory_compression_ratio =
+        finite_or(dense_equivalent_mb / svo_sparse_mb, 1.0).max(1.0);
+
+    // 4. Deterministic 16-ray sightline traversal benchmark: SVO vs. dense baseline
+    let side = (ray_count as f64).sqrt().ceil().max(2.0) as usize;
+    let c = svo.domain_center_kpc;
+    let hw = svo.domain_half_size_kpc.max(1.0);
+    let mut rays: Vec<SightlineRay> = Vec::with_capacity(ray_count);
+    'outer: for iy in 0..side {
+        let fy = if side > 1 {
+            -0.65 + 1.30 * (iy as f64) / ((side - 1) as f64)
+        } else {
+            0.0
+        };
+        for ix in 0..side {
+            let fx = if side > 1 {
+                -0.65 + 1.30 * (ix as f64) / ((side - 1) as f64)
+            } else {
+                0.0
+            };
+            rays.push(SightlineRay {
+                origin_kpc: [c[0] + fx * hw, c[1] + fy * hw, c[2] - 1.10 * hw],
+                direction: [0.0, 0.0, 1.0],
+            });
+            if rays.len() >= ray_count {
+                break 'outer;
+            }
+        }
+    }
+
+    let kappa_cm2 = 1.0e-21;
+    let t_svo_rays = Instant::now();
+    let svo_ray_results: Vec<SvoRaymarchResult> = rays
+        .iter()
+        .map(|&ray| svo.raymarch_svo(ray, kappa_cm2, 1))
+        .collect();
+    let svo_rays_us_total = (t_svo_rays.elapsed().as_secs_f64() * 1.0e6).max(0.1);
+    let sightline_traversal_us =
+        finite_or(svo_rays_us_total / (rays.len().max(1) as f64), 1.0).max(0.01);
+
+    let dense_step_kpc = (2.0 * hw) / 48.0;
+    let t_dense_rays = Instant::now();
+    let dense_ray_results: Vec<SvoRaymarchResult> = rays
+        .iter()
+        .map(|&ray| svo.raymarch_dense_baseline(ray, kappa_cm2, dense_step_kpc))
+        .collect();
+    let dense_rays_us_total = (t_dense_rays.elapsed().as_secs_f64() * 1.0e6).max(0.1);
+    let dense_traversal_us =
+        finite_or(dense_rays_us_total / (rays.len().max(1) as f64), 1.0).max(0.01);
+    let traversal_speedup_x =
+        finite_or(dense_traversal_us / sightline_traversal_us.max(1e-3), 1.0).clamp(0.01, 10_000.0);
+
+    let svo_voxel_samples: usize = svo_ray_results.iter().map(|r| r.voxel_samples).sum();
+    let dense_voxel_samples: usize = dense_ray_results.iter().map(|r| r.voxel_samples).sum();
+    let ray_nodes_visited: usize = svo_ray_results.iter().map(|r| r.nodes_visited).sum();
+    let ray_nodes_skipped: usize = svo_ray_results.iter().map(|r| r.nodes_skipped).sum();
+
+    let mut rel_diff_sum = 0.0_f64;
+    let mut rel_diff_n = 0usize;
+    for (s_res, d_res) in svo_ray_results.iter().zip(dense_ray_results.iter()) {
+        let denom = d_res.column_density_cm2.max(s_res.column_density_cm2);
+        if denom > 1.0e10 {
+            let diff = (s_res.column_density_cm2 - d_res.column_density_cm2).abs() / denom;
+            if diff.is_finite() {
+                rel_diff_sum += diff;
+                rel_diff_n += 1;
+            }
+        }
+    }
+    let column_density_rel_diff = if rel_diff_n > 0 {
+        finite_or(rel_diff_sum / (rel_diff_n as f64), 0.0).clamp(0.0, 10.0)
+    } else {
+        0.0
+    };
+
+    let total_elapsed_ms = (t_total.elapsed().as_secs_f64() * 1000.0).max(1e-3);
+
+    SvoBenchmarkReport {
+        source_label: snapshot.meta.name.clone(),
+        snapshot_cells: snapshot.len(),
+        field: svo.config.field.canonical_name(),
+        max_depth: svo.config.max_depth,
+        brick_size: svo.config.normalized_brick_size(),
+        padded_brick_size: padded_dim,
+        effective_uniform_dim: svo.effective_uniform_dim,
+        rayon_threads: rayon::current_num_threads(),
+        octree_build_ms: finite_or(octree_build_ms, 0.01),
+        brick_build_ms: finite_or(brick_build_ms, 0.01),
+        brick_mcells_per_sec,
+        sampled_bricks,
+        voxels_per_brick,
+        total_voxels_built,
+        total_nodes: svo.total_nodes,
+        total_leaf_bricks: svo.leaf_nodes,
+        active_leaf_bricks,
+        empty_leaf_bricks: svo.empty_leaf_nodes,
+        empty_space_skip_fraction,
+        empty_space_skip_pct,
+        dense_equivalent_mb,
+        svo_sparse_mb,
+        memory_compression_ratio,
+        ray_count: rays.len(),
+        sightline_traversal_us,
+        dense_traversal_us,
+        traversal_speedup_x,
+        svo_voxel_samples,
+        dense_voxel_samples,
+        ray_nodes_visited,
+        ray_nodes_skipped,
+        column_density_rel_diff,
+        total_elapsed_ms: finite_or(total_elapsed_ms, 0.01),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_node_recursive(
     cells: &[PreparedCell],
@@ -2365,5 +2633,34 @@ mod tests {
             sightline_hits > 0,
             "Tight VRAM budget must prioritize bricks intersecting the active sightline"
         );
+    }
+
+    #[test]
+    fn test_run_svo_benchmark_metrics_and_finite() {
+        let snap = build_off_center_cloud_snapshot();
+        let report = run_svo_benchmark(
+            &snap,
+            SvoBenchmarkConfig {
+                max_depth: 4,
+                brick_size: 8,
+                brick_count: 8,
+                ray_count: 16,
+                ..Default::default()
+            },
+        );
+        assert!(report.octree_build_ms.is_finite() && report.octree_build_ms > 0.0);
+        assert!(report.brick_build_ms.is_finite() && report.brick_build_ms > 0.0);
+        assert!(report.brick_mcells_per_sec.is_finite() && report.brick_mcells_per_sec > 0.0);
+        assert!(report.active_leaf_bricks > 0);
+        assert!(report.sampled_bricks > 0 && report.sampled_bricks <= 8);
+        assert!(
+            report.empty_space_skip_fraction >= 0.0 && report.empty_space_skip_fraction <= 1.0
+        );
+        assert!(report.dense_equivalent_mb > 0.0 && report.svo_sparse_mb > 0.0);
+        assert!(report.memory_compression_ratio >= 1.0);
+        assert_eq!(report.ray_count, 16);
+        assert!(report.sightline_traversal_us.is_finite() && report.sightline_traversal_us > 0.0);
+        assert!(report.dense_traversal_us.is_finite() && report.dense_traversal_us > 0.0);
+        assert!(report.column_density_rel_diff.is_finite() && report.column_density_rel_diff >= 0.0);
     }
 }
