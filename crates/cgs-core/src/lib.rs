@@ -77,6 +77,7 @@ pub mod substructure;
 pub mod survey;
 pub mod tap_archive;
 pub mod timeseries;
+pub mod transients;
 pub mod universal_import;
 pub mod vo_interop;
 pub mod voigt;
@@ -546,6 +547,26 @@ pub use timeseries::{
     TimeSeriesFrameResponse, TimeSeriesManifestResponse, TimeSeriesMetricTrack,
     TimeSeriesOpenRequest, TimeSeriesPreset, TimeSeriesSequence, TimeSeriesSession, TimeSeriesView,
     DEFAULT_GRID_SIZE, DEFAULT_MAX_CACHED_FRAMES, MAX_CACHED_FRAMES, MIN_CACHED_FRAMES,
+};
+pub use transients::{
+    arnett_diffusion_lum_erg_s, arnett_tau_m_days, build_hills_mass_plane_curve,
+    builtin_at2017gfo_photometry, builtin_tde_benchmarks, compute_kilonova_diagnostics,
+    compute_snr_feedback, compute_tde_diagnostics, compute_transient_lightcurve,
+    extract_snapshot_ism_environment, format_transients_apj_latex, format_transients_bibtex,
+    format_transients_csv, gamma_ray_trapping_days, get_transients_benchmarks,
+    kilonova_component_state, kilonova_r_process_eps_cgs, kilonova_thermalization_eff,
+    kim_ostriker_p_term_msun_kms, main_sequence_radius_rsun, popov_sn_iip_plateau,
+    radioactive_ni56_co56_lum_erg_s, rubin_lsst_filter_bands, schwarzschild_radius_cm,
+    sedov_taylor_radius_pc, snr_shell_formation_time_yr, tde_fallback_time_days,
+    tde_hills_mass_kerr_msun, tde_hills_mass_schwarzschild_msun, tde_mdot_peak_msun_yr,
+    tde_tidal_radius_cm, transient_luminosity_distance_mpc, transients_bibtex_refs,
+    At2017gfoObsPoint, HillsPlaneCurvePoint, KilonovaDiagnostics, LightcurvePoint,
+    SnapshotIsmEnvironment, SnrDensityScalingPoint, SnrEvolutionPoint, SnrFeedbackRequest,
+    SnrFeedbackResult, TdeDiagnostics, TdeFallbackPoint, TdeObsBenchmark, TransientBibtexRef,
+    TransientFilterBand, TransientKind, TransientLightcurveRequest, TransientLightcurveResult,
+    TransientPresetSpec, TransientsBenchmarksBundle, EPS_CO56_CGS, EPS_NI56_CGS,
+    KO15_P_TERM_FIDUCIAL_MSUN_KMS, SEDOV_XI0, TAU_CO56_DAYS, TAU_NI56_DAYS,
+    TRANSIENT_L_EDD_PER_MSUN_CGS,
 };
 pub use universal_import::{
     apply_inferred_units_from_strings, convert_to_gas_snapshot, detect_dataset_format,
