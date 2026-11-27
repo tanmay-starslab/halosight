@@ -48,6 +48,7 @@ pub mod galactic_dynamics;
 pub mod galaxy_props;
 pub mod grb_afterglow;
 pub mod gw_smbh;
+pub mod habitability_ebm;
 pub mod hih2;
 pub mod igm_eor;
 pub mod io;
@@ -325,6 +326,21 @@ pub use gw_smbh::{
     HardeningSummary, HardeningTrackPoint, HorizonMapGrid, InspiralFreqPoint,
     NanogravFreeSpectrumBin, PtaSgwbBenchmarkPoint, RecoilCounterpartSummary, StrainSpectrumPoint,
     NANOGRAV15_A_YR,
+};
+pub use habitability_ebm::{
+    analyze_habitability, build_hz_boundary_curves, build_tidal_lock_curves,
+    builtin_hz_reference_planets, classify_hz_status, co2_radiative_forcing_w_m2,
+    earth_similarity_index, effective_albedos_for_teff, effective_olr_a,
+    format_habitability_apj_latex, format_habitability_bibtex, format_habitability_csv,
+    get_habitability_benchmarks, habitability_bibtex_refs, kopparapu13_hz_boundaries,
+    surface_albedo, tidal_locking_timescale_gyr, EbmLatitudeBand, EbmStartState, EsiBreakdown,
+    HabitabilityBenchmarkRow, HabitabilityBenchmarksBundle, HabitabilityBibtexRef,
+    HabitabilityPreset, HabitabilityPresetSpec, HabitabilityRequest, HabitabilityResult,
+    HysteresisPoint, HzBoundaryCurvePoint, HzReferencePlanet, KopparapuHzBoundaries,
+    SeasonalHeatmap, TidalLockCurvePoint, ALBEDO_ICE_G2V, ALBEDO_OCEAN_G2V, DT_ICE_WIDTH_K,
+    EBM_N_HYST, EBM_N_LAT, EBM_N_SEASON, HZ_N_TEFF, OCEAN_HEAT_CAPACITY_J_M2_K, OLR_A0_W_M2,
+    OLR_B_W_M2_K, PCO2_EARTH_BAR, SOLAR_CONSTANT_W_M2, TIDAL_N_MASS, T_BOIL_K, T_EARTH_REF_K,
+    T_FREEZE_K, T_ICE_MID_K,
 };
 pub use hih2::{
     cell_midplane_pressure_k_cm3, cell_n_h2_cm3_br06, cell_sfr_density_msun_yr_kpc3,
