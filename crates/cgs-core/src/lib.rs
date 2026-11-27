@@ -60,6 +60,7 @@ pub mod mock_sps;
 pub mod morphology;
 pub mod multisim_compare;
 pub mod nebular_sed;
+pub mod neutron_star;
 pub mod obs_benchmarks;
 pub mod outflows;
 pub mod perf_accel;
@@ -533,6 +534,20 @@ pub use exoplanet_spec::{
     ExoplanetObsBenchmark, ExoplanetPreset, ExoplanetPresetSpec, ExoplanetSpecRequest,
     ExoplanetSpecResult, GasSpecies, JwstInstrument, MockJwstDataPoint, SpeciesBreakdownCurve,
     SpectralPoint, TpLayerPoint, TransitSnPoint,
+};
+pub use neutron_star::{
+    analyze_neutron_star, binary_lambda_tilde, builtin_nicer_gw_constraints, builtin_pulsar_catalog,
+    compute_eos_curve, compute_love_k2_and_lambda, compute_mr_sequence, dispersion_delay_ms,
+    emg_pulse_profile, format_neutron_star_apj_latex, format_neutron_star_bibtex,
+    format_neutron_star_csv, get_neutron_star_benchmarks, interpolate_star_at_mass,
+    neutron_star_bibtex_refs, pulsar_char_age_yr, pulsar_death_line_pdot, pulsar_dipole_b_gauss,
+    pulsar_spindown_edot_erg_s, scattering_tau_ms, solve_target_mass_star, solve_tov_star,
+    solve_tov_star_with_profile, DispersedWaterfallGrid, DispersionSweepPoint, EosComparisonCurve,
+    EosCurvePoint, EosPreset, EosPresetSpec, EosScorecardRow, InteriorProfilePoint,
+    NeutronStarBenchmarksBundle, NeutronStarBibtexRef, NeutronStarRequest, NeutronStarResult,
+    NicerContourConstraint, PiecewisePolytropeEos, PulsarCatalogEntry, ScatteredPulsePoint,
+    TovStarSolution, BUCHDAHL_COMPACTNESS_LIMIT, B_QED_GAUSS, CAUSAL_R_OVER_GM_LIMIT,
+    GW170817_LAMBDA14_UPPER, HEAVY_PULSAR_MASS_BOUND_MSUN,
 };
 pub use reionization::{
     alpha_b_case_b_cm3_s, analyze_reionization, builtin_radio_21cm_experiments,
