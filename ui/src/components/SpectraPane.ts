@@ -73,7 +73,7 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, escapeHtml, formatMathHtml, measureMathText } from '../utils/mathFormat';
 import { AnalysisView } from './AnalysisView';
 import { iconSvg } from './IconSprite';
-import { IonZoomModal, type IonVoigtRefitPayload } from './IonZoomModal';
+import type { IonVoigtRefitPayload, IonZoomModal } from './IonZoomModal';
 
 const C_KMS = 299792.458;
 const UI_FONT = "-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif";
@@ -2349,7 +2349,8 @@ export class SpectraPane {
   private onWindowClickBound: () => void;
   private onWindowKeyDownBound: (ev: KeyboardEvent) => void;
   private onZoomStepIonBound: (ev: Event) => void;
-  private zoomModal: IonZoomModal;
+  private zoomModal: IonZoomModal | null = null;
+  private zoomModalPromise: Promise<IonZoomModal> | null = null;
   private zoomIonId: string | null = null;
   private prefetchedUrls = new Set<string>();
   private prefetchTimer: number | null = null;
@@ -2370,7 +2371,6 @@ export class SpectraPane {
     this.onOpenExplainer = opts?.onOpenExplainer;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
-    this.zoomModal = new IonZoomModal();
     this.analysisView = new AnalysisView({
       onSelectSightline: (pt) => this.handleAnalysisSightlineSelect(pt),
     });
@@ -2581,7 +2581,7 @@ export class SpectraPane {
   }
 
   private handleWindowKeyDown(e: KeyboardEvent): void {
-    if (this.zoomModal.isOpen()) return;
+    if (this.zoomModal?.isOpen()) return;
     if (this.sightlineFinderOpen) {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -2861,7 +2861,7 @@ export class SpectraPane {
   }
 
   private handleStepSightlineEvent(ev: Event): void {
-    if (this.zoomModal.isOpen()) return;
+    if (this.zoomModal?.isOpen()) return;
     const detail = (ev as CustomEvent<{ delta?: number } | null>).detail;
     const rawDelta = Number(detail?.delta);
     if (!Number.isFinite(rawDelta) || rawDelta === 0) return;
@@ -3096,6 +3096,23 @@ export class SpectraPane {
     return ordered.length > 0 ? ordered : this.spectra;
   }
 
+  private ensureZoomModal(): Promise<IonZoomModal> {
+    if (this.zoomModal) return Promise.resolve(this.zoomModal);
+    if (!this.zoomModalPromise) {
+      this.zoomModalPromise = import('./IonZoomModal')
+        .then((mod) => {
+          const inst = new mod.IonZoomModal();
+          this.zoomModal = inst;
+          return inst;
+        })
+        .catch((err) => {
+          this.zoomModalPromise = null;
+          throw err;
+        });
+    }
+    return this.zoomModalPromise;
+  }
+
   openIonZoom(spec: IonSpectrum): void {
     this.selectedIonId = spec.ionId;
     this.zoomIonId = spec.ionId;
@@ -3106,7 +3123,7 @@ export class SpectraPane {
     this.draw();
 
     const st = store.get();
-    this.zoomModal.open({
+    const payload = {
       spec,
       ionList: this.getZoomIonList(),
       hostedMeta: this.activeHosted,
@@ -3115,8 +3132,16 @@ export class SpectraPane {
       sourceLabel: this.lastProvenance,
       provenanceCapsule: this.lastProvenanceCapsule,
       anomalies: this.lastAnomalies,
-      onVoigtRefit: (ionId, updated) => this.applyLiveVoigtRefit(ionId, updated),
-    });
+      onVoigtRefit: (ionId: string, updated: IonVoigtRefitPayload) =>
+        this.applyLiveVoigtRefit(ionId, updated),
+    };
+    if (this.zoomModal) {
+      this.zoomModal.open(payload);
+    } else {
+      void this.ensureZoomModal().then((modal) => {
+        modal.open(payload);
+      });
+    }
   }
 
   private applyLiveVoigtRefit(ionId: string, updated: IonVoigtRefitPayload): void {
@@ -4326,15 +4351,15 @@ export class SpectraPane {
   }
 
   isIonZoomOpen(): boolean {
-    return this.zoomModal.isOpen();
+    return this.zoomModal?.isOpen() ?? false;
   }
 
   closeIonZoom(): void {
-    this.zoomModal.close();
+    this.zoomModal?.close();
   }
 
-  getIonZoomElement(): HTMLElement {
-    return this.zoomModal.el;
+  getIonZoomElement(): HTMLElement | undefined {
+    return this.zoomModal?.el;
   }
 
   isSightlineFilterActive(): boolean {
@@ -6760,7 +6785,7 @@ export class SpectraPane {
       if (this.activeHosted) {
         this.prefetchAdjacentSightlines(latestState.activeObject, this.activeHosted);
       }
-      if (this.zoomModal.isOpen() && this.zoomIonId) {
+      if (this.zoomModal?.isOpen() && this.zoomIonId) {
         const refreshed = this.spectra.find((s) => s.ionId === this.zoomIonId);
         if (refreshed) {
           this.zoomModal.update(
