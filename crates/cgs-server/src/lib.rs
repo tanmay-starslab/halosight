@@ -22,6 +22,7 @@ pub mod jupyter_bridge;
 pub mod lensing_api;
 pub mod live_rpc;
 pub mod local_viz;
+pub mod lss_bao_api;
 pub mod lya_mcrt_api;
 pub mod macro_api;
 pub mod mhd_api;
@@ -842,6 +843,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/exoplanet/export",
             post(exoplanet_api::exoplanet_export_handler),
         )
+        .route("/api/lss/analyze", post(lss_bao_api::lss_analyze_handler))
+        .route(
+            "/api/lss/benchmarks",
+            get(lss_bao_api::lss_benchmarks_handler),
+        )
+        .route("/api/lss/export", post(lss_bao_api::lss_export_handler))
         .route("/api/shocks/analyze", post(shocks_api::shocks_analyze_handler))
         .route("/api/rps/analyze", post(shocks_api::rps_analyze_handler))
         .route("/api/xray/cavities", post(shocks_api::xray_cavities_handler))

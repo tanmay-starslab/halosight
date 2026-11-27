@@ -142,6 +142,7 @@ export interface CommandPaletteActions {
   onOpenStarforgeGmc?: () => void;
   onOpenProtoDisk?: () => void;
   onOpenExoplanetSpec?: () => void;
+  onOpenLssBao?: () => void;
   onOpenCosmicRays?: () => void;
   onOpenChemEvo?: () => void;
   onOpenRemoteCompute?: () => void;
@@ -596,6 +597,15 @@ export class CommandPalette {
       'exoplanet atmosphere transmission emission spectroscopy jwst nirspec prism g395h miri lrs wasp39b wasp-39b k2-18b k218b trappist-1e trappist1e hd209458b wasp96b biosignature co2 4.3 so2 4.05 ch4 3.3 o3 9.6 h2o guillot tp profile secondary eclipse brightness temperature scale height cloud deck rayleigh haze',
       32,
       () => this.extraActions.onOpenExoplanetSpec?.(),
+    );
+    this.pushItem(
+      items,
+      'Actions',
+      'Large-Scale Structure, BAO & RSD Observatory (DESI Y1 / Euclid / Planck18)',
+      'Matter P(k), EH98 BAO sound horizon, baryonic feedback (TNG300 / SIMBA / FLAMINGO), 2D Kaiser+FoG RSD, ξ(r), fσ₈ & Tinker+08/10 HMF',
+      'lss bao rsd large scale structure matter power spectrum pk sound horizon rd desi y1 euclid planck18 w0wa dark energy halofit baryonic feedback tng300 simba flamingo kaiser finger of god multipoles quadrupole correlation function xi fsigma8 growth rate halo mass function tinker bias',
+      32,
+      () => this.extraActions.onOpenLssBao?.(),
     );
     this.pushItem(
       items,
