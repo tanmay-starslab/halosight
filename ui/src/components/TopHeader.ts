@@ -83,6 +83,7 @@ export interface TopHeaderActions {
   onOpenAdaptiveLod?: () => void;
   onOpenIonZoom?: () => void;
   onOpenLyaMcrt?: () => void;
+  onOpenWorkflowWorkbench?: () => void;
   onSetUiMode?: (mode: UiMode) => void;
 }
 
@@ -495,6 +496,9 @@ export class TopHeader {
 
                   <div class="menu-cat-group" role="group" aria-label="Workflow, Compute and Interop">
                     <div class="menu-cat-head">Workflow, Compute &amp; Interop</div>
+                    <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-workflow-workbench">
+                      <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('history-tree', 13)}</span><span>Guided Science Workflows &amp; Workbench</span></span>
+                    </button>
                     <button class="menu-option menu-lab-opt" role="menuitem" data-cmd="open-universal-importer">
                       <span class="menu-opt-lead"><span class="menu-opt-icon">${iconSvg('folder-layers', 13)}</span><span>Universal Multi-Code Simulation Importer</span></span>
                     </button>
@@ -1360,6 +1364,9 @@ export class TopHeader {
         break;
       case 'open-archive-collector':
         this.actions.onOpenArchiveCollector?.();
+        break;
+      case 'open-workflow-workbench':
+        this.actions.onOpenWorkflowWorkbench?.();
         break;
       case 'help-docs':
       case 'help-about':

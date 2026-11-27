@@ -11,6 +11,7 @@ export interface ExplorerHudActions {
   onShootBeam: () => void;
   onInspectInResearch: () => void;
   onSwitchToResearch: () => void;
+  onOpenWorkflows?: () => void;
   getActiveSpectra: () => IonSpectrum[];
 }
 
@@ -492,6 +493,10 @@ export class ExplorerHud {
           </div>
 
           <div class="exp-story-foot">
+            <button type="button" class="exp-research-bridge exp-workflows-bridge" data-action="open-workflows">
+              <span>Guided Research Workflows</span>
+              <span aria-hidden="true">→</span>
+            </button>
             <button type="button" class="exp-research-bridge" data-action="switch-research">
               <span>Switch to Research Mode</span>
               <span aria-hidden="true">→</span>
@@ -644,6 +649,11 @@ export class ExplorerHud {
       } else {
         this.stopTour();
       }
+    });
+
+    this.el.querySelector('[data-action="open-workflows"]')?.addEventListener('click', () => {
+      uisfx.play('select');
+      this.actions.onOpenWorkflows?.();
     });
 
     this.el.querySelector('[data-action="switch-research"]')?.addEventListener('click', () => {
